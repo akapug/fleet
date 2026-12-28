@@ -1,5 +1,5 @@
 
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{meta_stamp, FileStamp, StatCache};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,15 +31,10 @@ const HEADROOM_SHARE_MAX: f64 = 1.0;
 
 /// Headroom reserved before `ctx.deadline` so a timed-out `state.read` child can be
 /// `killpg`+reaped and QuickJS can finish answering before `apart::call_cap` fires.
-/// `state_claim.headroom_share` of `left_ms`, clamped to [`HEADROOM_MIN_MS_DEFAULT`]..=[`HEADROOM_MAX_MS_DEFAULT`]
-/// (each its `state_claim.headroom_*` setting over the shipped default).
-pub(super) fn call_deadline_headroom_ms(left_ms: f64, settings: &BTreeMap<String, Value>) -> f64 {
-    let num = |key: &str, default: f64| {
-        settings.get(key).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(default)
-    };
-    let share = num("state_claim.headroom_share", HEADROOM_SHARE_DEFAULT).min(HEADROOM_SHARE_MAX);
-    let min_ms = num("state_claim.headroom_min_ms", HEADROOM_MIN_MS_DEFAULT);
-    let max_ms = num("state_claim.headroom_max_ms", HEADROOM_MAX_MS_DEFAULT).max(min_ms);
+pub(super) fn call_deadline_headroom_ms(left_ms: f64, _settings: &BTreeMap<String, Value>) -> f64 {
+    let share = HEADROOM_SHARE_DEFAULT.min(HEADROOM_SHARE_MAX);
+    let min_ms = HEADROOM_MIN_MS_DEFAULT;
+    let max_ms = HEADROOM_MAX_MS_DEFAULT.max(min_ms);
     (left_ms * share).clamp(min_ms, max_ms)
 }
 
@@ -97,9 +92,11 @@ fn read_state(
         "assigned" => read_assigned(ctx, subject, object),
         "exists" => read_exists(ctx, subject, Some(read_deadline)),
         "stuck" => read_stuck(ctx, subject),
+        "task_state" => return read_task_state(ctx, subject, object),
+        "owner_cards" => return read_owner_cards(ctx, subject, object, read_deadline),
         other => {
             return Err(format!(
-                "state.read.read must be live|landed|assigned|exists|stuck, not {other:?}"
+                "state.read.read must be live|landed|assigned|exists|stuck|task_state|owner_cards, not {other:?}"
             ))
         }
     }?;
@@ -471,6 +468,13 @@ fn checkouts(ctx: &LiveFactContext, paths: &[&str]) -> Vec<String> {
         }
     }
     let mut out: Vec<String> = Vec::new();
+    for path in paths {
+        if path.starts_with('/') {
+            if let Some(c) = checkout_of(path) {
+                push(c, &mut out);
+            }
+        }
+    }
     if let Some(c) = ctx.scalars.cwd.as_deref().and_then(checkout_of) {
         push(c, &mut out);
     }
@@ -492,10 +496,7 @@ fn checkouts(ctx: &LiveFactContext, paths: &[&str]) -> Vec<String> {
     roots.sort_by_key(|(inactive, _)| *inactive);
     for path in paths {
         if path.starts_with('/') {
-            if let Some(c) = checkout_of(path) {
-                push(c, &mut out);
-            }
-            continue;
+            continue; // asked above, first
         }
         let rel = path.trim_start_matches("./");
         for (_, root) in roots.iter().filter(|(_, root)| Path::new(root).join(rel).exists()) {
@@ -548,8 +549,7 @@ fn ancestor_holds_in(ctx: &LiveFactContext, places: &[String], subject: &str, re
         return holds(hit, format!("git merge-base --is-ancestor {subject} {rev}: {tag}{place}"));
     }
     if Instant::now() >= deadline { return holds(None, "not read in time".into()); }
-    let target = release.unwrap_or("configured remote main");
-    holds(None, format!("git merge-base --is-ancestor {subject} {target}: unreadable in {}", places.join(", ")))
+    holds(None, String::new())
 }
 
 /// The live release: `FLEET_RELEASE_ROOT` when the host names it (duty.rs's running release), else the door's
@@ -629,6 +629,12 @@ fn read_live(ctx: &LiveFactContext, subject: &str, paths: &[&str], deadline: Ins
             let name = if rel.sha.is_empty() { "<none>" } else { &rel.sha };
             return Ok(holds(None, format!("release follow status unreadable: the live release {name} names no commit")));
         }
+        if rel.sha.len() >= subject.len() && rel.sha[..subject.len()].eq_ignore_ascii_case(subject) {
+            return Ok(holds(
+                Some(true),
+                format!("release follow: the live release {} matches {subject}", rel.sha),
+            ));
+        }
         return Ok(ancestor_holds_in(ctx, &checkouts(ctx, paths), subject, Some(&rel.sha), deadline));
     }
     Ok(match tables_hold(&rel.root, subject, false, Some(deadline)) {
@@ -669,6 +675,385 @@ fn read_assigned(ctx: &LiveFactContext, subject: &str, object: Option<&str>) -> 
     }
 }
 
+fn read_task_state(ctx: &LiveFactContext, subject: &str, object: Option<&str>) -> Result<Value, String> {
+    let Some(claimed) = object.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(holds(None, "task ledger: no claimed state".into()));
+    };
+    match super::refocus_goal::tasks_of(ctx).and_then(|tasks| tasks.row_nonblocking(subject)) {
+        Ok(Some(row)) => {
+            let state = match fleetd_tasks::record::s(&row, "state") {
+                "" => fleetd_tasks::record::s(&row, "status"),
+                s => s,
+            };
+            if state.is_empty() {
+                return Ok(holds(None, format!("task ledger: {subject} carries no state")));
+            }
+            let is_closed = fleetd_tasks::record::closed(&row);
+            let matched = match claimed {
+                "open" => Some(!is_closed),
+                "closed" => Some(is_closed),
+                "done" => Some(state.eq_ignore_ascii_case("done")),
+                "abandoned" => Some(state.eq_ignore_ascii_case("abandoned")),
+                _ => None,
+            };
+            let owner = fleetd_tasks::record::owner_of(&row);
+            let owner_part = if owner.is_empty() { String::new() } else { format!(" (owner {owner})") };
+            Ok(holds(matched, format!("task ledger: {subject} is {state}{owner_part}")))
+        }
+        Ok(None) => Ok(holds(None, format!("task ledger: {subject} not in the folded view"))),
+        Err(why) => Ok(holds(None, format!("task ledger unreadable: {why}"))),
+    }
+}
+
+/// Default freshness window (2 h) for unqualified owner-card absence claims when the transcript holds no
+/// earlier card/ask check timestamp.
+const RECENT_CARD_WINDOW_S: f64 = 7200.0;
+
+fn owner_zone(ctx: &LiveFactContext) -> fleetd_infra::time::Zone {
+    if let Some(tz) = ctx.environ.get("TZ").map(|s| s.trim().trim_start_matches(':')).filter(|s| !s.is_empty()) {
+        if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") {
+            return fleetd_infra::time::Zone::utc();
+        }
+        if let Ok(z) = fleetd_infra::time::Zone::load(Path::new("/usr/share/zoneinfo"), tz) {
+            return z;
+        }
+    }
+    fleetd_infra::time::Zone::local()
+}
+
+fn tz_token_zone(tok: &str) -> Option<fleetd_infra::time::Zone> {
+    let zone_name = match tok.to_ascii_uppercase().as_str() {
+        "Z" | "UTC" | "GMT" => return Some(fleetd_infra::time::Zone::utc()),
+        "PT" | "PST" | "PDT" => "America/Los_Angeles",
+        "MT" | "MST" | "MDT" => "America/Denver",
+        "CT" | "CST" | "CDT" => "America/Chicago",
+        "ET" | "EST" | "EDT" => "America/New_York",
+        _ => return None,
+    };
+    fleetd_infra::time::Zone::load(Path::new("/usr/share/zoneinfo"), zone_name).ok()
+}
+
+fn fixed_tz_offset_s(tok: &str) -> Option<i64> {
+    match tok.to_ascii_uppercase().as_str() {
+        "Z" | "UTC" | "GMT" => Some(0),
+        "PST" => Some(-8 * 3600),
+        "PDT" => Some(-7 * 3600),
+        "MST" => Some(-7 * 3600),
+        "MDT" => Some(-6 * 3600),
+        "CST" => Some(-6 * 3600),
+        "CDT" => Some(-5 * 3600),
+        "EST" => Some(-5 * 3600),
+        "EDT" => Some(-4 * 3600),
+        _ => None,
+    }
+}
+
+/// Parse a claimed time/window expression into a Unix epoch relative to `ctx.now_epoch` and `owner_zone(ctx)`.
+fn parse_since_epoch(ctx: &LiveFactContext, raw: &str) -> Option<f64> {
+    let s = raw.trim().trim_end_matches(['.', ',', ';', ')', ']']);
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(ts) = fleetd_infra::time::UtcTimestamp::parse_iso_utc(s) {
+        return Some(ts.as_unix_f64());
+    }
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    // Relative duration: "2 hours", "45 minutes", "30m", "2h", "1 day".
+    if parts.len() == 1 || parts.len() == 2 {
+        let (num_s, unit_s) = if parts.len() == 2 {
+            (parts[0], parts[1])
+        } else {
+            let split = parts[0].find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(parts[0].len());
+            (&parts[0][..split], &parts[0][split..])
+        };
+        if let Ok(n) = num_s.parse::<f64>() {
+            let mult = match unit_s.to_ascii_lowercase().as_str() {
+                "m" | "min" | "mins" | "minute" | "minutes" => Some(60.0),
+                "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600.0),
+                "d" | "day" | "days" => Some(86_400.0),
+                _ => None,
+            };
+            if let Some(m) = mult {
+                if n.is_finite() && n > 0.0 && n * m <= 30.0 * 86_400.0 {
+                    return Some(ctx.now_epoch - n * m);
+                }
+            }
+        }
+    }
+    let first = parts[0];
+    let mut clock = first;
+    let mut ampm: Option<bool> = None; // Some(true) = PM, Some(false) = AM
+    let mut tz_tok: Option<&str> = None;
+    let low = clock.to_ascii_lowercase();
+    if let Some(c) = low.strip_suffix("am") {
+        clock = &first[..c.len()];
+        ampm = Some(false);
+    } else if let Some(c) = low.strip_suffix("pm") {
+        clock = &first[..c.len()];
+        ampm = Some(true);
+    } else if low.ends_with('z') {
+        clock = &first[..first.len() - 1];
+        tz_tok = Some("Z");
+    }
+    for &p in parts.get(1..).unwrap_or(&[]) {
+        let pl = p.to_ascii_lowercase();
+        if pl == "am" || pl == "a.m." {
+            ampm = Some(false);
+        } else if pl == "pm" || pl == "p.m." {
+            ampm = Some(true);
+        } else if tz_tok.is_none() {
+            tz_tok = Some(p);
+        }
+    }
+    let (h_s, m_s) = clock.split_once(':')?;
+    let mut hour: i64 = h_s.parse().ok()?;
+    let min: i64 = m_s.parse().ok()?;
+    if !(0..60).contains(&min) {
+        return None;
+    }
+    match ampm {
+        Some(false) => {
+            if !(1..=12).contains(&hour) { return None; }
+            if hour == 12 { hour = 0; }
+        }
+        Some(true) => {
+            if !(1..=12).contains(&hour) { return None; }
+            if hour != 12 { hour += 12; }
+        }
+        None => {
+            if !(0..24).contains(&hour) { return None; }
+        }
+    }
+    let now_s = ctx.now_epoch.floor() as i64;
+    let wall_epoch = if let Some(off) = tz_tok.and_then(fixed_tz_offset_s) {
+        let days = (i128::from(now_s) + i128::from(off)).div_euclid(86_400) as i64;
+        let mut t = days * 86_400 + hour * 3600 + min * 60 - off;
+        if t > now_s + 60 {
+            t -= 86_400;
+        }
+        t
+    } else {
+        let zone = tz_tok.and_then(tz_token_zone).unwrap_or_else(|| owner_zone(ctx));
+        let (y, mo, d) = zone.date_at(now_s);
+        let days = fleetd_infra::time::days_from_civil(y, mo, d);
+        let mut t = zone.wall_to_utc(days * 86_400 + hour * 3600 + min * 60);
+        if t > now_s + 60 {
+            t = zone.wall_to_utc((days - 1) * 86_400 + hour * 3600 + min * 60);
+        }
+        t
+    };
+    Some(wall_epoch as f64)
+}
+
+/// Newest timestamp in this session's transcript tail when a reading tool checked `owner-decisions.jsonl`,
+/// `owner-asks.jsonl`, `fleet decide`, or `fleet asks`. Uses the same warm-or-small tail read as `session_read`.
+fn session_last_card_check(ctx: &LiveFactContext, deadline: Option<Instant>) -> Option<f64> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return None;
+    }
+    let path = ctx
+        .payload
+        .get("agent_transcript_path")
+        .or_else(|| ctx.payload.get("transcript_path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let tail = match crate::transcript_tail::read_tail_if_warm(Path::new(path), SESSION_SCAN_BYTES, &ctx.settings) {
+        Some(tail) => tail,
+        None => {
+            let small = fs::symlink_metadata(path)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() <= SESSION_COLD_MAX_BYTES);
+            if !small {
+                return None;
+            }
+            crate::transcript_tail::read_tail(Path::new(path), SESSION_SCAN_BYTES, &ctx.settings).ok()?
+        }
+    };
+    let raw = tail.as_slice();
+    let slice = if tail.truncated {
+        raw.iter().position(|&b| b == b'\n').map_or(raw, |i| &raw[i + 1..])
+    } else {
+        raw
+    };
+    const CARD_MARKERS: [&str; 4] = ["owner-decisions.jsonl", "owner-asks.jsonl", "fleet decide", "fleet asks"];
+    let text = String::from_utf8_lossy(slice);
+    let mut latest: Option<f64> = None;
+    for (idx, line) in text.lines().enumerate() {
+        if idx & 63 == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        if !CARD_MARKERS.iter().any(|m| line.contains(m)) {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+        let row_ts = row
+            .get("timestamp")
+            .or_else(|| row.get("ts"))
+            .and_then(|v| match v {
+                Value::String(s) => fleetd_infra::time::parse_ts_epoch(s),
+                Value::Number(n) => n.as_f64().map(|x| if x > 1e12 { x / 1000.0 } else { x }),
+                _ => None,
+            });
+        let Some(ts) = row_ts else { continue };
+        let Some(blocks) = row.pointer("/message/content").and_then(Value::as_array) else { continue };
+        let is_read = blocks.iter().any(|b| match b.get("type").and_then(Value::as_str) {
+            Some("tool_use") => {
+                let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                !SPEAKING_TOOLS.contains(&name)
+                    && b.get("input")
+                        .map(Value::to_string)
+                        .is_some_and(|s| CARD_MARKERS.iter().any(|m| s.contains(m)))
+            }
+            Some("tool_result") => b
+                .get("content")
+                .map(Value::to_string)
+                .is_some_and(|s| CARD_MARKERS.iter().any(|m| s.contains(m))),
+            _ => false,
+        });
+        if is_read {
+            latest = Some(latest.map_or(ts, |prev| prev.max(ts)));
+        }
+    }
+    latest
+}
+
+fn read_owner_cards(
+    ctx: &LiveFactContext,
+    subject: &str,
+    object: Option<&str>,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let decisions = crate::settle::ownerask::oa_cards(&ctx.global_dir, "owner-decisions.jsonl");
+    let asks = crate::settle::ownerask::oa_cards(&ctx.global_dir, "owner-asks.jsonl");
+    if decisions.is_none() && asks.is_none() {
+        return Ok(holds(None, "owner-decisions.jsonl and owner-asks.jsonl unread".into()));
+    }
+    struct CardHit {
+        ledger: &'static str,
+        kind: &'static str,
+        id: String,
+        who: String,
+        status: String,
+        title: String,
+        latest_ts: f64,
+        latest_str: String,
+    }
+    let collect = |only_open: bool, cutoff: Option<f64>| -> Option<CardHit> {
+        let mut best: Option<CardHit> = None;
+        for (ledger, kind, held) in [
+            ("owner-decisions.jsonl", "decision", decisions.as_deref()),
+            ("owner-asks.jsonl", "ask", asks.as_deref()),
+        ] {
+            let Some(map) = held else { continue };
+            for (rid, row) in map {
+                let Some(obj) = row.as_object() else { continue };
+                let status = obj.get("status").and_then(Value::as_str).unwrap_or("").trim();
+                if only_open {
+                    if status != "open" { continue; }
+                } else if status == "withdrawn" {
+                    continue;
+                }
+                let mut latest_ts: Option<f64> = None;
+                let mut latest_str = String::new();
+                for cand in [
+                    obj.get("ts").and_then(Value::as_str),
+                    obj.get("last_updated").and_then(Value::as_str),
+                    obj.get("verdict").and_then(|v| v.get("ts")).and_then(Value::as_str),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(ep) = fleetd_infra::time::parse_ts_epoch(cand) {
+                        if latest_ts.is_none_or(|prev| ep >= prev) {
+                            latest_ts = Some(ep);
+                            latest_str = cand.to_string();
+                        }
+                    }
+                }
+                let Some(ts) = latest_ts else { continue };
+                if let Some(cut) = cutoff {
+                    if ts <= cut || ts > ctx.now_epoch + 300.0 {
+                        continue;
+                    }
+                }
+                if best.as_ref().is_none_or(|b| ts > b.latest_ts) {
+                    let who = obj
+                        .get("asker")
+                        .or_else(|| obj.get("source"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let raw_title = if kind == "decision" {
+                        obj.get("title").and_then(Value::as_str).unwrap_or("")
+                    } else {
+                        obj.get("do")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| obj.get("ask").and_then(Value::as_str))
+                            .unwrap_or("")
+                    };
+                    let title: String = raw_title
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(72)
+                        .collect();
+                    best = Some(CardHit {
+                        ledger,
+                        kind,
+                        id: rid.clone(),
+                        who,
+                        status: status.to_string(),
+                        title,
+                        latest_ts: ts,
+                        latest_str,
+                    });
+                }
+            }
+        }
+        best
+    };
+
+    let format_hit = |h: CardHit, reason: &str| -> String {
+        let by = if h.who.is_empty() { String::new() } else { format!("by {}, ", h.who) };
+        let st = if h.status.is_empty() { String::new() } else { format!("{}, ", h.status) };
+        let title = if h.title.is_empty() { String::new() } else { format!(": \"{}\"", h.title) };
+        format!("{} has {reason} {} {} ({by}{st}{}{title})", h.ledger, h.kind, h.id, h.latest_str)
+    };
+
+    match subject {
+        "open" => match collect(true, None) {
+            Some(hit) => Ok(holds(Some(false), format_hit(hit, "open"))),
+            None => Ok(holds(Some(true), "no open owner cards or asks".into())),
+        },
+        "since" => {
+            if let Some(cut) = object.and_then(|o| parse_since_epoch(ctx, o)) {
+                match collect(false, Some(cut)) {
+                    Some(hit) => Ok(holds(Some(false), format_hit(hit, "newer"))),
+                    None => Ok(holds(Some(true), format!("no owner card or ask newer than {}", object.unwrap_or("")))),
+                }
+            } else {
+                let cut = session_last_card_check(ctx, Some(deadline))
+                    .unwrap_or(ctx.now_epoch - RECENT_CARD_WINDOW_S);
+                match collect(false, Some(cut)) {
+                    Some(hit) => Ok(holds(Some(false), format_hit(hit, "newer"))),
+                    None => Ok(holds(Some(true), "no newer owner card or ask".into())),
+                }
+            }
+        }
+        _ => {
+            let last_check = session_last_card_check(ctx, Some(deadline));
+            let cut = last_check.unwrap_or(ctx.now_epoch - RECENT_CARD_WINDOW_S);
+            match collect(false, Some(cut)) {
+                Some(hit) => Ok(holds(Some(false), format_hit(hit, "newer"))),
+                None => Ok(holds(Some(true), "no newer owner card or ask".into())),
+            }
+        }
+    }
+}
+
 /// The upper bound on the seat-facts file one `stuck` read reads (the publisher bounds it at 8 MiB; a seat's own row is
 /// a fraction of that, and a reader that cannot bound what it reads is no reader).
 const SEAT_FACTS_MAX_BYTES: u64 = 8 << 20;
@@ -680,13 +1065,10 @@ const SEAT_FACTS_MAX_BYTES: u64 = 8 << 20;
 /// from reading as an infinitely fresh verdict; the reading stays the word's own, since the seat did publish one.
 const VERDICT_AGE_FLOOR_S: f64 = 0.0;
 
+const STUCK_FRESH_S: f64 = 600.0;
+
 fn read_stuck(ctx: &LiveFactContext, subject: &str) -> Result<Value, String> {
-    let fresh_s = ctx
-        .settings
-        .get("state_claim.stuck_fresh_s")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(600.0);
+    let fresh_s = STUCK_FRESH_S;
     let path = ctx.global_dir.join(".state/rulehost/seat-facts.json");
     let bytes = match fleetd_infra::filecache::read_bounded(&path, SEAT_FACTS_MAX_BYTES) {
         Ok(bytes) => bytes,
@@ -797,28 +1179,24 @@ fn tables_hold(
 }
 
 const HOST_DTS_CACHE_CAP: usize = 16;
-const HOST_DTS_RACY_NS: i64 = 2_000_000_000;
 const HOST_DTS_MAX_BYTES: u64 = 2 << 20;
 
-type HostDtsStamp = (u64, u64, u64, i64, i64);
-type HostDtsCacheMap = std::collections::HashMap<PathBuf, (HostDtsStamp, Arc<String>)>;
+static HOST_DTS_CACHE: OnceLock<Mutex<StatCache<PathBuf, Arc<String>>>> = OnceLock::new();
 
-static HOST_DTS_CACHE: OnceLock<Mutex<HostDtsCacheMap>> = OnceLock::new();
+fn host_dts_cache() -> &'static Mutex<StatCache<PathBuf, Arc<String>>> {
+    HOST_DTS_CACHE.get_or_init(|| Mutex::new(StatCache::new(HOST_DTS_CACHE_CAP)))
+}
 
-fn settled_host_dts_stamp(meta: &fs::Metadata) -> Option<HostDtsStamp> {
-    use std::os::unix::fs::MetadataExt as _;
+fn settled_host_dts_stamp(meta: &fs::Metadata) -> Option<FileStamp> {
     if !meta.file_type().is_file() {
         return None;
     }
-    let mtime_ns = meta.mtime().checked_mul(1_000_000_000)?.checked_add(meta.mtime_nsec())?;
-    let ctime_ns = meta.ctime().checked_mul(1_000_000_000)?.checked_add(meta.ctime_nsec())?;
-    let now = fleetd_infra::time::unix_now_ns()?;
-    (now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(HOST_DTS_RACY_NS))
-        .then_some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
+    let (stamp, settled) = meta_stamp(meta);
+    settled.then_some(stamp)
 }
 
 pub(super) fn host_dts_census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, shallow_hash, Reading};
+    use fleetd_infra::heap::{bytes_of, Reading};
     let Some(cache) = HOST_DTS_CACHE.get() else {
         return Vec::new();
     };
@@ -829,10 +1207,10 @@ pub(super) fn host_dts_census() -> Vec<fleetd_infra::heap::Reading> {
     )
     .bound(HOST_DTS_CACHE_CAP)
     .read(cache, |r, held| {
-        let bytes: usize = shallow_hash(held)
+        let bytes: usize = held.shallow_bytes()
             + held
                 .iter()
-                .map(|(p, (_, s))| bytes_of(p) as usize + s.capacity() + 64)
+                .map(|(p, _, s, _)| bytes_of(p) as usize + s.capacity() + 64)
                 .sum::<usize>();
         r.entries(held.len()).bytes(bytes as u64)
     })]
@@ -846,11 +1224,9 @@ fn read_host_dts_fact_table(path: &Path) -> Result<Arc<String>, ()> {
         _ => return Err(()),
     };
     if let Some(stamp) = pre_stamp {
-        if let Ok(guard) = HOST_DTS_CACHE.get_or_init(Default::default).lock() {
-            if let Some((held_stamp, section)) = guard.get(path) {
-                if *held_stamp == stamp {
-                    return Ok(Arc::clone(section));
-                }
+        if let Ok(mut guard) = host_dts_cache().lock() {
+            if let Some(section) = guard.get_matching(path, &stamp) {
+                return Ok(Arc::clone(section));
             }
         }
     }
@@ -870,11 +1246,8 @@ fn read_host_dts_fact_table(path: &Path) -> Result<Arc<String>, ()> {
     };
     let arc = Arc::new(extracted);
     if let Some(stamp) = settled_host_dts_stamp(&meta) {
-        if let Ok(mut guard) = HOST_DTS_CACHE.get_or_init(Default::default).lock() {
-            if guard.len() >= HOST_DTS_CACHE_CAP && !guard.contains_key(path) {
-                guard.clear();
-            }
-            guard.insert(path.to_path_buf(), (stamp, Arc::clone(&arc)));
+        if let Ok(mut guard) = host_dts_cache().lock() {
+            guard.put(path.to_path_buf(), stamp, Arc::clone(&arc), 0);
         }
     }
     Ok(arc)
@@ -932,22 +1305,12 @@ fn names_size(held: &NamesCache) -> (usize, usize) {
     (sets().count(), sets().map(|name| name.capacity() + std::mem::size_of::<String>()).sum())
 }
 
-/// Non-blocking heap census of `hooks.state_claim.release_names`.
-pub(crate) fn cache_census() -> Value {
-    let held = NAMES_CACHE.get().map(Mutex::try_lock);
-    let skipped = matches!(held, Some(Err(_)));
-    let (entries, (rows, bytes)) = match &held {
-        Some(Ok(map)) => (map.len(), names_size(map)),
-        _ => (0, (0, 0)),
-    };
-    json!({"entries": entries, "rows": rows, "bytes": bytes, "bound": NAMES_CACHE_MAX, "skipped": skipped})
-}
-
 /// The state-claim rung's held release names.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(cache) = NAMES_CACHE.get() else { return Vec::new() };
-    vec![fleetd_infra::heap::Reading::new("hooks.state_claim.release_names", "facts/state_claim.rs:NAMES_CACHE", "NAMES_CACHE_MAX")
-        .bound(NAMES_CACHE_MAX)
+    let reading = fleetd_infra::heap::Reading::new("hooks.state_claim.release_names", "facts/state_claim.rs:NAMES_CACHE", "NAMES_CACHE_MAX")
+        .bound(NAMES_CACHE_MAX);
+    let Some(cache) = NAMES_CACHE.get() else { return vec![reading.bytes(0)] };
+    vec![reading
         .read(cache, |r, held| {
             let (_, bytes) = names_size(held);
             r.entries(held.len()).bytes(bytes as u64)
@@ -1034,6 +1397,62 @@ mod tests {
         let ans = read_state(&ctx, &ctx.state_read_first, &json!({"read": "landed", "subject": "d4297ee494"})).unwrap();
         assert_eq!(ans["holds"], Value::Null, "{ans}");
         assert_eq!(ans["source"], json!("not read in time"), "{ans}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_named_repository_is_read_first_and_an_unknown_sha_says_nothing() {
+        let home = scratch("named-repo");
+        let named = home.join("clockdag-protocol");
+        fs::create_dir_all(&named).unwrap();
+        let init = |at: &Path| {
+            fs::create_dir_all(at).unwrap();
+            let out = std::process::Command::new("git")
+                .arg("-C").arg(at)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "init", "-q", "-b", "main"])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git init {}: {}", at.display(), String::from_utf8_lossy(&out.stderr));
+        };
+        init(&home);
+        init(&named);
+        let sha = |at: &Path| {
+            let out = std::process::Command::new("git")
+                .arg("-C").arg(at)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one"])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git commit {}: {}", at.display(), String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&std::process::Command::new("git").arg("-C").arg(at).args(["rev-parse", "HEAD"]).output().unwrap().stdout).trim().to_string()
+        };
+        let only_named = sha(&named);
+        let out = std::process::Command::new("git")
+            .arg("-C").arg(&named)
+            .args(["remote", "add", "origin", "/fixture/origin.git"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git remote add: {}", String::from_utf8_lossy(&out.stderr));
+        let out = std::process::Command::new("git")
+            .arg("-C").arg(&named)
+            .args(["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git update-ref: {}", String::from_utf8_lossy(&out.stderr));
+
+        let ctx = ctx_at(&home, None);
+        // Both arms: the sha of the named repository reads true THERE, and the source names that folder.
+        let ans = read_landed(&ctx, &only_named, &[named.to_str().unwrap()], Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(ans["holds"], json!(true), "{ans} {}", ans["source"]);
+        assert!(ans["source"].as_str().unwrap().contains(named.to_str().unwrap()), "{ans}");
+        // A commit no folder knows: passed over in silence, never accused at the home.
+        let unknown = "4d395603f2";
+        let ans = read_landed(&ctx, unknown, &[], Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(ans["holds"], Value::Null, "{ans}");
+        assert_eq!(ans["source"], json!(""), "{ans}");
         let _ = fs::remove_dir_all(&home);
     }
 

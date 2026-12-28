@@ -13,6 +13,8 @@ struct Main {
     cures: bool,
     /// Another red takes c1 out right after c4, which overtakes the proof.
     overtaken: bool,
+    /// What that undo, c5, does to the test.
+    undo: Undo,
     /// The look beside the round that proves reads main after it has moved, else before.
     late: bool,
     /// An outside push becomes a landing in the log only on the next follow.
@@ -27,6 +29,16 @@ struct Main {
     /// Runs asked on each head of main from c4 on.
     asked: Mutex<BTreeMap<Oid, usize>>,
     out: Mutex<Vec<String>>,
+}
+
+/// The test is red on c5 as before; c1 and c2 were a pair, and c1 goes out only while c4 is looked at; or c4 breaks
+/// the test for another reason, and the red on c5 says so or has no words.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Undo {
+    Same,
+    Pair,
+    Another,
+    Silent,
 }
 
 const NOW: u64 = 1_000_000_000;
@@ -60,11 +72,11 @@ struct Came {
 
 impl Main {
     fn hunt(reached: Option<bool>, cures: bool, overtaken: bool, late: bool) -> (Came, Vec<String>) {
-        Self::hunt_with(reached, cures, overtaken, late, None, None)
+        Self::hunt_with(reached, cures, overtaken, late, None, None, Undo::Same)
     }
 
-    fn hunt_with(reached: Option<bool>, cures: bool, overtaken: bool, late: bool, outside: Option<AtomicBool>, at_push: Option<(&'static str, &'static str)>) -> (Came, Vec<String>) {
-        let main = Self { log: Rows::default(), reached, cures, overtaken, late, outside, at_push, pending: AtomicBool::new(at_push.is_some_and(|(name, _)| name.ends_with("~3"))), proving: AtomicBool::new(false), jobs: AtomicU64::new(0), asked: Mutex::default(), out: Mutex::default() };
+    fn hunt_with(reached: Option<bool>, cures: bool, overtaken: bool, late: bool, outside: Option<AtomicBool>, at_push: Option<(&'static str, &'static str)>, undo: Undo) -> (Came, Vec<String>) {
+        let main = Self { log: Rows::default(), reached, cures, overtaken, undo, late, outside, at_push, pending: AtomicBool::new(at_push.is_some_and(|(name, _)| name.ends_with("~3"))), proving: AtomicBool::new(false), jobs: AtomicU64::new(0), asked: Mutex::default(), out: Mutex::default() };
         for (n, path) in ["base", "other", "a", "b"].into_iter().enumerate() {
             main.log.append(n as u64, Event::Landed(land(n, path, None))).unwrap();
         }
@@ -114,22 +126,35 @@ impl Main {
         self.log.after(0, usize::MAX).unwrap().iter().any(|e| matches!(&e.event, Event::Landed(l) if l.change.0 == last))
     }
 
+    fn has(&self, n: usize) -> bool {
+        self.log.after(0, usize::MAX).unwrap().iter().any(|e| matches!(&e.event, Event::Landed(l) if l.place == place(n)))
+    }
+
     /// Main moves on once, while the take-out is proven.
     fn moves_on(&self) {
-        if self.moved() || self.at_push.is_some() {
+        if self.has(4) || self.at_push.is_some() {
+            // With both, c4 lands in the red's own file while the take-out is proven, cures nothing, and c5 comes at the push.
+            if self.overtaken && !self.has(4) {
+                self.log.append(NOW, Event::Landed(land(4, "pkg/tests/suite.rs", None))).unwrap();
+            }
             return;
         }
         self.log.append(NOW, Event::Landed(land(4, "cure", None))).unwrap();
-        if self.overtaken {
-            self.log.append(NOW, Event::Landed(land(5, "other", Some(ChangeId("c1".into()))))).unwrap();
+        if self.overtaken && self.undo != Undo::Pair {
+            self.undoes_c1();
         }
+    }
+
+    fn undoes_c1(&self) {
+        self.log.append(NOW, Event::Landed(land(5, "other", Some(ChangeId("c1".into()))))).unwrap();
     }
 
     /// Main moves on as the take-out is about to be pushed.
     fn lands_at_push(&self) {
         let Some((name, path)) = self.at_push else { return };
-        if !self.log.after(0, usize::MAX).unwrap().iter().any(|e| matches!(&e.event, Event::Landed(l) if l.place == place(4))) {
-            self.log.append(NOW, Event::Landed(Landed { change: ChangeId(name.into()), ..land(4, path, None) })).unwrap();
+        let n = if self.overtaken { 5 } else { 4 };
+        if !self.has(n) {
+            self.log.append(NOW, Event::Landed(Landed { change: ChangeId(name.into()), ..land(n, path, None) })).unwrap();
         }
     }
 
@@ -139,12 +164,15 @@ impl Main {
             if self.late {
                 self.moves_on();
             }
-            return Answer::Passed;
+            return if on(WITHOUT + 5) && matches!(self.undo, Undo::Another | Undo::Silent) { Answer::Failed } else { Answer::Passed };
         }
         if on(4) || on(5) {
             *held(&self.asked).entry(at.clone()).or_default() += 1;
         }
-        let red = on(2) || on(3) || (!self.cures && (on(4) || on(5)));
+        if self.undo == Undo::Pair && on(4) && !self.has(5) {
+            self.undoes_c1();
+        }
+        let red = on(2) || on(3) || on(4) && self.overtaken && self.at_push.is_some() || (!self.cures && (on(4) || on(5) && self.undo != Undo::Pair));
         if red { Answer::Failed } else { Answer::Passed }
     }
 }
@@ -162,7 +190,7 @@ impl Run for Main {
         let runner = if not_on.contains("b1") { "b2" } else { "b1" };
         let say = |ask: &Ask| {
             let job = format!("job{}", self.jobs.fetch_add(1, Ordering::SeqCst));
-            Proof { check: ask.check.clone(), place: ask.place.clone(), answer: self.says(&ask.place.commit), inputs: None, runner: runner.into(), job, started_ms: NOW, ended_ms: NOW, core_ms: 1 }
+            Proof { check: ask.check.clone(), place: ask.place.clone(), answer: self.says(&ask.place.commit), inputs: None, runner: runner.into(), job, started_ms: NOW, ended_ms: NOW, core_ms: 1 , tests_ms: 0 }
         };
         // Only the proof asks on another box, after its round and the look beside it have ended.
         if !self.late && !not_on.is_empty() {
@@ -173,6 +201,11 @@ impl Run for Main {
             }
         }
         asks.iter().map(say).collect()
+    }
+    fn words(&self, proof: &Proof) -> Option<String> {
+        let c5 = proof.place.commit == oid(5);
+        let line = if self.undo == Undo::Another && c5 { "the page is blank" } else { "left is not right" };
+        (proof.answer == Answer::Failed && !(self.undo == Undo::Silent && c5)).then(|| format!("---- t1 stdout ----\nthread 't1' panicked at tests/cart.rs:9:5:\n{line}\n\ntest result: FAILED. 0 passed"))
     }
 }
 impl Shop for Main {
@@ -235,20 +268,29 @@ impl Enter for Main {
 /// danger: revert: an outside cure pushed during the proof has not reached the log when the engine decides to skip its last look.
 #[test]
 fn a_cure_seen_only_on_follow_spares_the_change() {
-    let (came, _) = Main::hunt_with(None, true, false, false, Some(AtomicBool::new(false)), None);
+    let (came, _) = Main::hunt_with(None, true, false, false, Some(AtomicBool::new(false)), None, Undo::Same);
     assert!(came.out.is_empty() && came.end == Ending::Cured && came.on_c4 > 0, "{came:?}");
 }
 
-/// danger: stuck: an overtaken proof waits for the newest head to be asked, and is then made again on that head all the same.
+/// danger: reached-people: a proven bad change stays on main for a whole new proof because another one went out.
+///
+/// danger: revert: of a pair one went out while main was looked at, and the other half goes on that look, from before it went.
 #[test]
-fn an_overtaken_proof_is_made_again_without_a_look_first() {
-    // The look beside the proof's round is sent when nobody knows yet that the proof will be overtaken. Where it reads main
-    // late it asks the newest head, and what it says is unwritten: no proof, so the proof still asks there itself.
-    for (late, asked, looked) in [(false, 1, 0), (true, 2, 1)] {
+fn one_that_went_out_behind_the_proof_owes_a_look_without_it() {
+    for late in [false, true] {
         let (came, _) = Main::hunt(Some(true), false, true, late);
-        assert_eq!((came.out.clone(), came.end, came.on_c5, came.looks), (vec!["c2".to_owned()], Ending::TookOut, asked, looked), "{late} {came:?}");
+        assert_eq!((came.out.clone(), came.end, came.looks), (vec!["c2".to_owned()], Ending::TookOut, 1), "{late} {came:?}");
+        // One that runs beside the round may have been sent there just as it was called off.
+        assert!((1..=1 + usize::from(late)).contains(&came.on_c5), "asked again there: {late} {came:?}");
     }
-    // The cure landed meanwhile: the proof made again sees it, and nobody goes.
+    let (came, beats) = Main::hunt_with(Some(true), false, true, false, None, None, Undo::Pair);
+    assert_eq!((came.out.clone(), came.end, came.on_c4), (Vec::new(), Ending::Cured, 1), "{came:?} {beats:?}");
+    // Red there with other words, or with none that anybody knows, may be another one's: the proof made again shows that it is.
+    for undo in [Undo::Another, Undo::Silent] {
+        let (came, _) = Main::hunt_with(Some(true), false, true, false, None, None, undo);
+        assert!(came.out.is_empty() && came.looks == 1 && came.on_c5 > 1, "{undo:?} {came:?}");
+    }
+    // The cure landed meanwhile: the look sees it, and nobody goes.
     let (came, _) = Main::hunt(Some(true), true, true, false);
     assert_eq!((came.out.clone(), came.end), (Vec::new(), Ending::Cured), "{came:?}");
 }
@@ -263,15 +305,25 @@ fn what_may_reach_the_test_is_asked_before_going() {
     for reached in [Some(true), None] {
         let (came, _) = Main::hunt(reached, true, false, false);
         assert_eq!((came.out.clone(), came.end, came.on_c4 > 0), (Vec::new(), Ending::Cured, true), "{reached:?} {came:?}");
-        // The look beside the round that proves is asked alone: where it has read c4, nothing is asked again before going.
+        // One look on c4 says enough. The one beside the round may have been sent there just as it was called off.
         for late in [false, true] {
             let (came, _) = Main::hunt(reached, false, false, late);
-            assert_eq!((came.out.clone(), came.on_c4, came.looks), (vec!["c2".to_owned()], 1, 1), "{reached:?} {late} {came:?}");
+            assert_eq!((came.out.clone(), came.looks), (vec!["c2".to_owned()], 1), "{reached:?} {late} {came:?}");
+            assert!((1..=1 + usize::from(late)).contains(&came.on_c4), "{reached:?} {late} {came:?}");
         }
     }
     // It is asked there and stays. A landing that has nothing to do with it stops nothing and costs no ask.
     for (cures, lands, out, end) in [(true, ("c2~2", "pkg/tests/suite.rs"), vec![], Ending::Cured), (false, ("c4", "elsewhere"), vec!["c2".to_owned()], Ending::TookOut), (true, ("c2~3", "elsewhere"), vec![], Ending::Cured), (false, ("c2~4", "elsewhere"), vec![], Ending::NoAnswer)] {
-        let (came, beats) = Main::hunt_with(None, cures, false, false, None, Some(lands));
+        let (came, beats) = Main::hunt_with(None, cures, false, false, None, Some(lands), Undo::Same);
         assert_eq!((came.out.clone(), came.end, came.on_c4 > 0), (out, end, cures), "{lands:?} {came:?} {beats:?}");
+    }
+}
+
+/// danger: revert: a look said red on c4 after the proof was made on c3. That answers for c4 and not for what lands behind it.
+#[test]
+fn a_push_is_held_against_the_newest_head_seen_red() {
+    for (cures, lands, out, end) in [(false, ("c5", "elsewhere"), vec!["c2".to_owned()], Ending::TookOut), (true, ("c5", "pkg/tests/suite.rs"), vec![], Ending::Cured)] {
+        let (came, beats) = Main::hunt_with(None, cures, true, false, None, Some(lands), Undo::Same);
+        assert_eq!((came.out.clone(), came.end, came.on_c4, came.on_c5 > 0), (out, end, 1, cures), "{lands:?} {came:?} {beats:?}");
     }
 }

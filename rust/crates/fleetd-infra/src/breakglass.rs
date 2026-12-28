@@ -1,4 +1,3 @@
-//! Who breaks glass: the caller as proved, never a name a flag gave.
 
 use serde_json::Value;
 use std::path::Path;
@@ -33,24 +32,6 @@ pub fn admin_public_key(state_root: &Path) -> Option<String> {
 /// The administrator's public key for an estate whose fleet global dir is `global`: the front's state root is `<global>/fleetd-front` on the routed default and `global` itself when the front was pointed at it (`FLEETD_STATE_ROOT`).
 pub fn estate_admin_public_key(global: &Path) -> Option<String> {
     admin_public_key(&global.join("fleetd-front")).or_else(|| admin_public_key(global))
-}
-
-/// `breakglass.admit`: `None` when `ctx` carries a proved identity matching `integrator` or, from no seat, the administrator's own key (`admin_key`, the public half of `admin-key.json`); otherwise the refusal reason.
-pub fn admit(ctx: &CallerContext, integrator: &str, admin_key: &str, what: &str) -> Option<String> {
-    let name = ctx.name.trim();
-    if name.is_empty() || ctx.principal_id.as_deref().is_none_or(|p| p.trim().is_empty()) {
-        let who = if name.is_empty() { "an unnamed caller" } else { name };
-        return Some(format!("{who} carries no proved identity; {what}"));
-    }
-    let integ = integrator.trim();
-    let admin = admin_key.trim();
-    let owner = !ctx.seated && !admin.is_empty() && ctx.public_key_hex.as_deref() == Some(admin);
-    if (!integ.is_empty() && name == integ) || owner {
-        return None;
-    }
-    let shown = if integ.is_empty() { "unset" } else { integ };
-    let name = if ctx.seated { format!("the seat {name}") } else { name.to_owned() };
-    Some(format!("{name} is neither the integrator (seats.integrator_seat: {shown}) nor the owner; {what}"))
 }
 
 /// What a row says of a name nobody proved (a rollback's alone: it is never refused for want of a proof).

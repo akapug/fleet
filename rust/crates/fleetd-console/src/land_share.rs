@@ -4,7 +4,7 @@
 //! counts once per `(seat, lane, tip)`: landed when it came to main, not landed when it was sent back. A second answer for
 //! a tip already counted is a re-submission, counted apart.
 //!
-//! Three settings steer it (shipped_fleet.json): [`WINDOW_KEY`], [`READ_FIRST_BELOW_KEY`] and [`MIN_DECIDED_KEY`].
+//! Two settings steer it (shipped_fleet.json): [`READ_FIRST_BELOW_KEY`] and [`MIN_DECIDED_KEY`].
 //! The card shows the share; `fleet seat land-rate <seat>` prints the one line.
 
 use crate::backing::BackingStore;
@@ -12,12 +12,8 @@ use crate::estate_readers::{read_land_runs, EstateSettings, LandRun};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Seconds of door answers a seat's share is read over (default 43200, 12 h).
-pub const WINDOW_KEY: &str = "land.seat_rate.window_s";
 /// The share under which the queue-time line asks a seat for another family's read first (default 0.5).
 pub const READ_FIRST_BELOW_KEY: &str = "land.seat_rate.read_first_below";
-/// The fewest decided tickets in the window before a share asks anything (default 3).
-pub const MIN_DECIDED_KEY: &str = "land.seat_rate.min_decided";
 
 /// One seat's decided tickets over the window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,10 +50,10 @@ impl Policy {
     fn read(settings: &EstateSettings) -> Policy {
         let d = Policy::SHIPPED;
         Policy {
-            window_s: settings.get(WINDOW_KEY).and_then(Value::as_u64).filter(|s| *s > 0).unwrap_or(d.window_s),
+            window_s: d.window_s,
             read_first_below: settings.get(READ_FIRST_BELOW_KEY).and_then(Value::as_f64)
                 .filter(|f| (0.0..=1.0).contains(f)).unwrap_or(d.read_first_below),
-            min_decided: settings.get(MIN_DECIDED_KEY).and_then(Value::as_u64).unwrap_or(d.min_decided),
+            min_decided: d.min_decided,
         }
     }
 

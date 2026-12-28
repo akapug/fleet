@@ -475,6 +475,7 @@ fn show(say: &mut Say, r: &Row, chat: &dyn Chat) {
         say.out(&format!("  verdict {} ({}): {}{}", py(v.get("ts")), py(v.get("by")), py(v.get("label")), fmt_comment(&v)));
         if let Some(Value::Object(g)) = v.get("authorize") {
             say.out(&format!("  authorized: {}", fmt_grant(g)));
+            if truthy(v.get("set")) { say.out(&format!("  set at his press: {}", py(v.get("set")))); }
         }
     }
     if s(r, "status") == "delivered" {

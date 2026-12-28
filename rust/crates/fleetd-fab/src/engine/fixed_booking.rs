@@ -97,11 +97,11 @@ impl JobEngine {
             return Err(short);
         }
         Ok(super::CpuFit { free, measured: false, want_limit: u32::MAX, short_reason: (free < max_cores).then(said), borrowed: BTreeMap::new(), borrowed_least: false,
-            blocking_jobs, now: now_ms(), is_reserve, booked_mem_gb: 0, booked_mem_resident: 0, booked_mem_owner: None })
+            blocking_jobs, now: now_ms(), is_reserve, booked_mem: Default::default() })
     }
 
-    /// The cores of booking `key`, if it asked fixed ones, held on its node: what its record gains. Its run is not started
-    /// where the node cannot hold them, and the booking stays the count it was.
+    /// The cores of booking `key`, if it asked fixed ones, held on its node: what its record gains. Where the node cannot hold
+    /// them its run is not started: one made to start at once is given back, one made before stays the count it was.
     pub(super) fn take_fixed(&self, host: &str, key: &str) -> Result<BTreeMap<String, Value>, FabError> {
         let ask = {
             let guard = self.lock_store()?;
@@ -111,7 +111,7 @@ impl JobEngine {
         let Some((cores, until, yielded)) = ask else { return Ok(BTreeMap::new()) };
         if yielded { return Err(FabError::conflict(format!("NOT_FIXED: booking {key} gave its cores back to queued fab work; book again once it ran"))); }
         let list = self.executor.book_cores(host, key, Some((cores, until)))
-            .map_err(|e| FabError::conflict(format!("NOT_FIXED: booking {key} stays a count of {cores} cores, its run not started: {}", e.message)))?;
+            .map_err(|e| FabError::conflict(format!("NOT_FIXED: the run of booking {key} is not started (the CPUs asked are held as {cores} whole cores): {}", e.message)))?;
         Ok(BTreeMap::from([("cores".to_owned(), json!(cpus_in(&list))), ("fixed_cpus".to_owned(), json!(list))]))
     }
 

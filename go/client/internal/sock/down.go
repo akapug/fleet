@@ -12,18 +12,18 @@ import (
 // dial that finds nobody says them too (DialError.Error).
 type ServerDown struct {
 	Start   string    // the command that starts this server; "": this program does not know it
-	Stopped time.Time // when a person stopped it on purpose; zero: it ended by itself, or nobody knows
+	Stopped time.Time // when it was stopped on purpose (the record knows no name); zero: it ended by itself, or nobody knows
 	Person  bool      // a person's own terminal reads this
 }
 
 func (d *ServerDown) Error() string {
 	const lost = "so this call did not reach it"
 	if !d.Stopped.IsZero() {
-		at := d.Stopped.Local().Format("2006-01-02 15:04 MST")
+		said := "fleet's server was stopped on purpose at " + d.Stopped.Local().Format("2006-01-02 15:04 MST") + ", " + lost
 		if !d.Person {
-			return "a person stopped this server at " + at + ", " + lost + ". Ask them, do not start it"
+			return said + ". Ask who stopped it, do not start it"
 		}
-		return "fleet's server was stopped on purpose at " + at + ", " + lost + d.next()
+		return said + d.next()
 	}
 	return "fleet's server does not run, " + lost + d.next()
 }

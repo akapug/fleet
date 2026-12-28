@@ -169,6 +169,23 @@ fn leads_from(all_teams: &[(String, Vec<TeamMember>)], seat: &str) -> BTreeSet<S
     all_teams.iter().filter(|(_, m)| is_lead(m, &want)).map(|(k, _)| k.clone()).collect()
 }
 
+/// Fail-closed check whether enrolled `seat` is the authored `role == "lead"` of `project`
+/// according to `registry.json` + `registry-authored.json`. Ordinary team members return `false`.
+pub(crate) fn leads_project(fold: &Fold, seat: &str, project: &str) -> bool {
+    if seat.is_empty() || project.is_empty() { return false; }
+    let Some(fleet) = fold.fleet.as_ref() else { return false };
+    let abs = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
+    let reg_path = abs(fleet.state_root.join("registry.json"));
+    let auth_path = abs(fold.fab.as_ref().map_or_else(
+        || fleet.state_root.join("registry-authored.json"),
+        |f| f.state_root.join("registry-authored.json"),
+    ));
+    let Ok(registry) = Registry::new(&reg_path, &auth_path) else { return false };
+    let lookup = |k: &str| lookup_from_product(fleet, k);
+    let all_teams = teams(Some(&registry), &lookup);
+    leads_from(&all_teams, seat).contains(project)
+}
+
 fn roster_from(all_teams: &[(String, Vec<TeamMember>)], seat: &str) -> BTreeSet<String> {
     if seat.is_empty() { return BTreeSet::new(); }
     let want = py_casefold(seat);

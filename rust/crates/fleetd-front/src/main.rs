@@ -5,6 +5,7 @@ fn main() {
     // Before any thread: an arena glibc made before the bound stays (fleetd_infra::alloc).
     fleetd_infra::alloc::bound();
     fleetd_infra::alloc::keep_to_self();
+    fleetd_gates::land::stand::hand_seat_reads(fleetd_front::seat_reads);
     let args = fleetd_infra::argv::process_args();
     // The command line is read whole against one table before anything opens: help, the version and every word the table
     // does not hold answer here, never by starting a front (fleetd_front::invocation).
@@ -40,9 +41,7 @@ fn main() {
         Invocation::Verb("fab-alarm") => fleetd_front::fab_alarm::cli(&args[1..]),
         Invocation::Verb("fab-share-check") => fleetd_front::fab_share::cli(&args[1..]),
         Invocation::Verb("twice") => fleetd_infra::twice::cli(&args[1..]),
-        Invocation::Verb("fire") => fleetd_actuators::fire_stop_verb::cli(&args[1..]),
         Invocation::Verb("project-setup") => fleetd_front::project_setup::cli(&args[1..]),
-        Invocation::Verb("interview") => fleetd_actuators::interview::cli(&args[1..]),
         Invocation::Verb("guest") => fleetd_seats::guest::cli(&args[1..]),
         Invocation::Verb("watch") => fleetd_seats::duty::watch::cli(&args[1..]),
         Invocation::Verb("desktop-wake") => fleetd_bones::desktop_wake::child_main(&args[1..]),
@@ -63,6 +62,8 @@ fn main() {
         Invocation::Verb("export") => {
             fleetd_release::export::approve::cli(&args[1..], fleetd_front::tick::global_dir(&[]).as_deref())
         }
+        Invocation::Verb("seat-exec") => fleetd_seats::isolated_exec::cli_exec(&args[1..]),
+        Invocation::Verb("seat-prepare-home") => fleetd_seats::isolated_exec::cli_prepare_home(&args[1..]),
         Invocation::Verb(other) => {
             eprintln!("fleetd: the verb {other:?} is in the table but has no arm");
             2

@@ -28,9 +28,6 @@ use crate::inject::{
 
 pub const OBSERVE_FIRES_KEY: &str = "relevance.observe_fires";
 pub const SCORER_URL_KEY: &str = "relevance.scorer_url";
-pub const OBSERVATION_MAX_BYTES_KEY: &str = "relevance.observation_max_bytes";
-pub const THRESHOLD_KEY: &str = "relevance.threshold";
-pub const CANDIDATES_KEY: &str = "relevance.candidates";
 
 pub const DEFAULT_OBSERVATION_MAX_BYTES: u64 = 6_291_456;
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -318,24 +315,9 @@ impl FireObserver {
         inject_config: InjectConfig,
         scorer: Option<ScorerFn>,
     ) -> Self {
-        let max_bytes = match settings.get(OBSERVATION_MAX_BYTES_KEY) {
-            None => DEFAULT_OBSERVATION_MAX_BYTES,
-            Some(v) if v.is_boolean() => 0,
-            Some(v) => v
-                .as_u64()
-                .filter(|&n| n > 0)
-                .unwrap_or(0),
-        };
-        let threshold = settings
-            .get(THRESHOLD_KEY)
-            .and_then(json_probability)
-            .unwrap_or(DEFAULT_RELEVANCE_THRESHOLD);
-        let cap = settings
-            .get(CANDIDATES_KEY)
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(DEFAULT_CANDIDATES_CAP);
+        let max_bytes = DEFAULT_OBSERVATION_MAX_BYTES;
+        let threshold = DEFAULT_RELEVANCE_THRESHOLD;
+        let cap = DEFAULT_CANDIDATES_CAP;
         let slow_workers = AfterPoolConfig::from_settings(settings).slow_workers;
         Self {
             ledger_path: global_dir.join(".state").join("relevance-ledger.jsonl"),

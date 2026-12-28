@@ -24,7 +24,7 @@ pub(crate) const CENSUS_BOUND: &str = "dispatches (active + active chains + at m
 
 pub(super) const USAGE: &str = "usage: fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build|review --new-work|--supersedes ID [--repo PATH] [--task T] [--deadline-s S] [--plan-cases PATH [--part PART] [--plan-rev REV]] [--to-named] (or OMIT the message and pipe the body on stdin)
        fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build --new-work --repo PATH --unit task/<parent>:<op> (requires bound unit authority)
-       fab dispatch send auto <lane> <message> --ref TIP --kind review --new-work --repo PATH [--land-ticket ID --land-author SEAT]  (the paired family's reader, by land.read.pairs; a review naming the lead goes there too unless --to-named or dispatch.review_lead_redirect is off; a seat whose family is rationed, as SIP, is passed over by name unless the message opens with READ FIRST: logins, release tools, deletes, money)
+       fab dispatch send auto <lane> <message> --ref TIP --kind review --new-work --repo PATH [--land-ticket ID --land-author SEAT]  (the paired family's reader, by land.read.pairs; a review naming the lead goes there too unless --to-named; a seat whose family is rationed, as SIP, is passed over by name unless the message opens with READ FIRST: logins, release tools, deletes, money)
        fab dispatch list [--open] [--held] [--json] [--id-prefix P]... [--mine] [--issued] [--to SEAT] [--lane L] [--all] [--all-projects]
        fab dispatch show <row-id-prefix>  (triage is the same verb)
        fab dispatch verdict <row-id-prefix> <tip> --concur|--fix [--measured|--inferred|--unverified] [--patch-tip SHA] [--finding TEXT]... [--reviewer-model M --reviewer-run R [--author-model A]] <evidence...>

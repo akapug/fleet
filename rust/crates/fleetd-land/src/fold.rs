@@ -114,7 +114,7 @@ pub(crate) fn fold(rows: &[Entry], now_ms: u64) -> Vec<Entry> {
                     }
                 }
             }
-            Event::Answered(Proof { check: Check::Test(t), answer: Answer::Passed, place, inputs, runner, job, started_ms, ended_ms, core_ms }) if heads.contains_key(&place.commit) => {
+            Event::Answered(Proof { check: Check::Test(t), answer: Answer::Passed, place, inputs, runner, job, started_ms, ended_ms, core_ms, tests_ms: _ }) if heads.contains_key(&place.commit) => {
                 let tests = vec![PassedTest { test: t.clone(), inputs: inputs.clone(), core_ms: None }];
                 let batch = PassedBatch { place: place.clone(), runner: runner.clone(), job: job.clone(), started_ms: *started_ms, ended_ms: *ended_ms, core_ms: *core_ms, tests };
                 kept.push(Entry::new(e.seq, e.at_ms, Event::PassedBatch(batch)));
@@ -144,7 +144,7 @@ mod tests {
         let test = TestId::try_from(["crate-a".to_string(), "suite".into(), "late_green".into()]).unwrap();
         let land = |n: u64| Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen: vec![], asked_at_ms: n, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None });
         let listed = |n: u64, r: &str| Event::Listed { place: place(n), reads: vec![(test.clone(), Some(r.into()))], guards: vec![], gone: vec![] };
-        let passed = |n: u64, r: &str, at: u64| Event::Answered(Proof { check: Check::Test(test.clone()), place: place(n), answer: Answer::Passed, inputs: Some(r.into()), runner: "box".into(), job: format!("j{n}"), started_ms: at, ended_ms: at, core_ms: 1 });
+        let passed = |n: u64, r: &str, at: u64| Event::Answered(Proof { check: Check::Test(test.clone()), place: place(n), answer: Answer::Passed, inputs: Some(r.into()), runner: "box".into(), job: format!("j{n}"), started_ms: at, ended_ms: at, core_ms: 1 , tests_ms: 0 });
         let events = vec![
             land(1),
             listed(1, "r1"),

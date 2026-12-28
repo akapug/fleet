@@ -518,7 +518,8 @@ impl Reading {
     }
 
     fn sense(&mut self, s: &Settings, now: f64, lead: Option<&Lead>, tell: Option<&Tell>) -> (usize, bool) {
-        let fresh = s.number("agentcost.sensor_fresh_s").unwrap_or(3600.0);
+        const SENSOR_FRESH_S: f64 = 3600.0;
+        let fresh = SENSOR_FRESH_S;
         let Some(fold) = self.fold.as_ref() else { return (0, false) };
         let (mut told, mut owed) = (0, false);
         let mut out = Vec::new();
@@ -551,10 +552,15 @@ impl Reading {
         let by = args.windows(2).find(|w| w[0] == "--by").map(|w| w[1].as_str()).unwrap_or("model");
         if !["model", "agent", "session", "seat", "kind"].contains(&by) { return CliAnswer::refuse(2, "cost: --by takes model, agent, session, seat or kind".into()); }
         let retain_s = s.number("agentcost.retain_h").unwrap_or(48.0).max(1.0) * HOUR;
+        let asked = match args.windows(2).find(|w| w[0] == "--hours").map(|w| w[1].parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0)) {
+            Some(None) => return CliAnswer::refuse(2, "cost: --hours takes a number of hours".into()),
+            Some(h) => h,
+            None => None,
+        };
         self.refresh(root, &s, now);
-        if by == "kind" { return self.by_kind(root, &s, args, now); }
+        if by == "kind" { return self.by_kind(root, &s, asked, now); }
         let fold = self.fold.as_ref().expect("initialized");
-        let win_h = s.number("agentcost.window_h").unwrap_or(24.0).clamp(1.0, retain_s / HOUR);
+        let win_h = asked.unwrap_or(24.0).min(retain_s / HOUR);
         let since = (now - win_h * HOUR).max(now - retain_s);
         let (setting, mut groups): (_, BTreeMap<String, GroupSum>) = (tokencost::setting_of(&s), BTreeMap::new());
         let rates = tokencost::ratios(Some(&setting));
@@ -598,15 +604,10 @@ impl Reading {
         CliAnswer::out(0, out)
     }
 
-    fn by_kind(&self, root: &Path, s: &Settings, args: &[String], now: f64) -> CliAnswer {
+    fn by_kind(&self, root: &Path, s: &Settings, asked_h: Option<f64>, now: f64) -> CliAnswer {
         let fold = self.fold.as_ref().expect("initialized");
         let kept_h = fold.retain_s / HOUR;
-        let asked = args.windows(2).find(|w| w[0] == "--hours").map(|w| w[1].parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0));
-        let hours = match asked {
-            Some(None) => return CliAnswer::refuse(2, "cost: --hours takes a number of hours".into()),
-            Some(Some(h)) => h,
-            None => s.number("agentcost.window_h").unwrap_or(24.0),
-        }.min(kept_h);
+        let hours = asked_h.unwrap_or(24.0).min(kept_h);
         let since = now - hours * HOUR;
         let helpers: Vec<helperresults::Helper> = fold.agents.iter().filter(|(_, a)| a.last_at >= since).filter_map(|(id, a)| {
             // A helper that ran two models counts under the one that answered most.
@@ -636,11 +637,7 @@ impl Reading {
             .and_then(|w| w[1].parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.0);
-        let lifetime_s = s
-            .number("agentcost.cache_lifetime_s")
-            .filter(|v| v.is_finite())
-            .unwrap_or(3600.0)
-            .clamp(0.0, 86_400.0);
+        let lifetime_s = 3600.0_f64;
         self.refresh(root, s, now);
         let fold = self.fold.as_ref().expect("initialized");
         let mut matches: BTreeMap<String, (String, u64)> = BTreeMap::new();
@@ -688,12 +685,11 @@ impl Reading {
 }
 
 pub(crate) fn serve_bounded(reading: &Mutex<Reading>, root: &Path, args: &[String], now: f64) -> CliAnswer {
-    let wall_s = Settings::load(root)
-        .ok()
-        .and_then(|s| s.number("agentcost.read_wall_s"))
-        .filter(|v| v.is_finite())
-        .unwrap_or(20.0)
-        .clamp(1.0, 600.0);
+    const READ_WALL_S: f64 = 20.0;
+    serve_bounded_with_wall(reading, root, args, now, READ_WALL_S)
+}
+
+fn serve_bounded_with_wall(reading: &Mutex<Reading>, root: &Path, args: &[String], now: f64, wall_s: f64) -> CliAnswer {
     let deadline = std::time::Instant::now() + fleetd_infra::time::safe_duration_secs(wall_s);
     loop {
         match reading.try_lock() {
@@ -960,6 +956,24 @@ mod tests {
         let (got, caught_up) = r.refresh(&root, &s, now + 1.0);
         assert!(caught_up);
         assert_eq!(got, more.len() as u64, "caught up, a run reads only the appended line");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn q_cost_hours_sets_the_window_and_the_rows_counted_in_it() {
+        let root = scratch();
+        let proj = root.join("home/projects/demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let now = UtcTimestamp::now().unwrap().as_unix_f64();
+        std::fs::write(proj.join("sess-a.jsonl"), line(1, now - 12.0 * HOUR) + &line(2, now - 60.0)).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"seatconfig.claude_homes": [root.join("home").to_string_lossy()]}).to_string()).unwrap();
+        let mut r = Reading::new(&root);
+        let mut ask = |hours: &str| r.serve(&root, &["--hours".to_owned(), hours.to_owned()], now);
+        let got = ask("6");
+        assert!(got.lines[0].contains("(6.0h;"), "{:?}", got.lines);
+        let row = got.lines.iter().find(|l| l.contains("claude-opus-5-5")).expect("the model's row");
+        assert_eq!(row.split_whitespace().nth(1), Some("1"), "only the request inside 6 h is counted: {row}");
+        assert_eq!(ask("x").notes, ["cost: --hours takes a number of hours"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1393,9 +1407,7 @@ mod hardening_w3_tests {
         std::fs::write(
             dir.join("settings.json"),
             json!({
-                "seatconfig.claude_homes": [dir.join("home").display().to_string()],
-                "agentcost.cache_lifetime_s": 120,
-                "agentcost.read_wall_s": 1
+                "seatconfig.claude_homes": [dir.join("home").display().to_string()]
             }).to_string(),
         ).unwrap();
 
@@ -1404,26 +1416,14 @@ mod hardening_w3_tests {
         assert_eq!(warm.rc, 0);
         assert!(warm.lines[0].contains("cache-read"), "{:?}", warm.lines);
 
-        let cold_5m = r.serve(&dir, &["what-if".into(), "sess-abc".into(), "--idle-s".into(), "200".into()], now);
-        assert_eq!(cold_5m.rc, 0);
-        assert!(cold_5m.lines[0].contains("cache-write-5m"), "{:?}", cold_5m.lines);
-
-        std::fs::write(
-            dir.join("settings.json"),
-            json!({
-                "seatconfig.claude_homes": [dir.join("home").display().to_string()],
-                "agentcost.cache_lifetime_s": 3600,
-                "agentcost.read_wall_s": 1
-            }).to_string(),
-        ).unwrap();
         let cold_1h = r.serve(&dir, &["what-if".into(), "sess-abc".into(), "--idle-s".into(), "4000".into()], now);
         assert_eq!(cold_1h.rc, 0);
         assert!(cold_1h.lines[0].contains("cache-write-1h"), "{:?}", cold_1h.lines);
 
-        // Busy fold lock honors agentcost.read_wall_s
+        // Busy fold lock honors the wall bound
         let shared = Arc::new(Mutex::new(r));
         let _held = shared.lock().unwrap();
-        let busy = serve_bounded(&shared, &dir, &[], now);
+        let busy = serve_bounded_with_wall(&shared, &dir, &[], now, 1.0);
         assert_eq!(busy.rc, 0);
         assert!(busy.lines[0].contains("still running; ask again"), "{:?}", busy.lines);
         drop(_held);

@@ -144,6 +144,10 @@ fn unread() -> String { "<em>not read</em>".into() }
 fn said(v: Option<f64>) -> String { v.map_or_else(unread, nice) }
 fn pct(part: f64, whole: f64) -> f64 { if whole > 0.0 { (part / whole * 100.0).clamp(0.0, 100.0) } else { 0.0 } }
 
+/// Whether a box in this state is down, here and on Home. MAINT is held on purpose; a VISITED computer is never probed, so
+/// no reading of it is no sign that it is down.
+pub(crate) fn is_down(state: &str) -> bool { !matches!(state, "UP" | "MAINT" | "VISITED") }
+
 /// One box: fab's row and what the page works out of it.
 struct Node<'a> { row: &'a Value, name: &'a str, state: &'a str }
 
@@ -387,10 +391,23 @@ fn controls(view: &View, w: Option<&Window>, names: &[&str]) -> String {
     out + "</span></div>"
 }
 
+/// What a hold that fab itself set for a power change says to a person; its reason is fab's own record, not words.
+fn power_change(reason: &str) -> Option<&'static str> {
+    let record = reason.strip_prefix("node-power:")?;
+    let mode = serde_json::from_str::<Value>(record).ok();
+    Some(match mode.as_ref().map(|m| sv(m, "mode")) {
+        Some("down") => "powered off on purpose; it stays out until it is powered on",
+        Some("sleep") => "being put to sleep",
+        _ => "its power is being changed",
+    })
+}
+
 fn node_press(n: &Node) -> String {
     // A booking is not a hold these doors end (`fab book` is its own), so Free stands only for a maintenance or RED hold.
     let freeable = n.holds().iter().any(|h| matches!(sv(h, "source"), "maint" | "red"));
-    if !freeable && !n.up() {
+    // fab says which boxes it has a power switch for; an older fab says nothing, and then the press asks it.
+    let down = n.up() && n.row["power_bound"].as_bool() != Some(false);
+    if !freeable && !down {
         return String::new();
     }
     let reason = n.holds().iter()
@@ -403,13 +420,16 @@ fn node_press(n: &Node) -> String {
         fixed["reason"] = serde_json::json!(reason);
     }
     let mut out = crate::press::form("/api/owner/node", &format!("node:{}", n.name), &fixed);
-    if freeable {
+    // A power change ends once the box is on and ready, by `fab wake` and then `fab up`; a clear would only drop its fence.
+    if n.holds().iter().any(|h| power_change(sv(h, "reason")).is_some()) {
+        out.push_str(r#"<button name="action" value="up" data-busy="Powering on…">Power on</button>"#);
+    } else if freeable {
         let _ = write!(out, r#"<button name="action" value="free" data-busy="Freeing…">Free</button>"#);
     }
-    if n.up() {
+    if down {
         let _ = write!(
             out,
-            r#"<button name="action" value="down" class="risky" data-ask="Power {} off? It leaves the fleet until fab up brings it back." data-busy="Powering off…">Down</button>"#,
+            r#"<button name="action" value="down" class="risky" data-ask="Power {} off? It takes no work until Power on is pressed here." data-busy="Powering off…">Down</button>"#,
             esc(n.name)
         );
     }
@@ -422,7 +442,7 @@ fn row(n: &Node, view: &View, chart: &str, (used, missing): (Option<f64>, u64), 
     let toggle = view.with(|v| if open { v.open.retain(|o| o != n.name) } else { v.open.push(n.name.to_owned()) });
     // An opened box is brought into sight: its charts can be under the last row of the screen.
     let toggle = if open { toggle } else { format!("{toggle}#{}", esc(&qenc(n.name))) };
-    let state = match n.state { "UP" => String::new(), "" => " <span class=\"pill warn\">state not read</span>".into(), s => format!(" <span class=\"pill {}\">{}</span>", if matches!(s, "MAINT" | "VISITED") { "warn" } else { "bad" }, match s { "MAINT" => "in maintenance".into(), "VISITED" => "visited: not probed".into(), s => esc(s) }) };
+    let state = match n.state { "UP" => String::new(), "" => " <span class=\"pill warn\">state not read</span>".into(), s => format!(" <span class=\"pill {}\">{}</span>", if is_down(s) { "bad" } else { "warn" }, match s { "MAINT" => "in maintenance".into(), "VISITED" => "visited: not probed".into(), s => esc(s) }) };
     let also = sopt(n.row, "also").map(|a| format!(" <small>{}</small>", esc(a))).unwrap_or_default();
     let cores = match (n.free(), n.budget()) {
         _ if !n.up() && !n.state.is_empty() => "no cores to offer".into(),
@@ -462,7 +482,10 @@ fn row(n: &Node, view: &View, chart: &str, (used, missing): (Option<f64>, u64), 
 }
 
 /// The reason a hold or a waiting job gives in fab's own answer.
-fn said_here<'a>(view: &View, row: &'a Value) -> &'a str { signed::said(!view.signed_in, row, &["reason"]).unwrap_or("no reason given") }
+fn said_here<'a>(view: &View, row: &'a Value) -> &'a str { 
+    let said = signed::said(!view.signed_in, row, &["reason"]).unwrap_or("no reason given");
+    power_change(said).unwrap_or(said)
+}
 
 fn until(hold: &Value) -> String { fopt(hold, "expires_at").map_or_else(|| "no end said".into(), |t| format!("until {}", esc(&look::moment(t)))) }
 

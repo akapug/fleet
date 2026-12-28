@@ -7,10 +7,12 @@
 
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The largest registry, authored or settings file this reader decodes.
 const MAX_BYTES: usize = 4 << 20;
+const TEAM_OBJ_CACHE_CAP: usize = 32;
 /// `project_state.team_roles`'s default.
 const ROLES_DEFAULT: [&str; 4] = ["lead", "builder", "reviewer", "checker"];
 
@@ -32,10 +34,17 @@ impl Policy {
         let (share_min, share_max) = (int_or("project_state.share_min", 0)?, int_or("project_state.share_max", 100)?);
         let roles = match get("project_state.team_roles") {
             None => ROLES_DEFAULT.iter().map(|r| (*r).to_owned()).collect(),
-            Some(Value::Array(a)) if !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())) => {
-                a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()
+            Some(v) => {
+                let base: Vec<String> = ROLES_DEFAULT.iter().map(|r| (*r).to_owned()).collect();
+                let list = fleetd_infra::settings_keyed::resolve_delta(&base, &v).or_else(|| {
+                    let Value::Array(a) = v else { return None };
+                    a.iter().map(|w| w.as_str().filter(|s| !s.is_empty()).map(str::to_owned)).collect()
+                });
+                match list {
+                    Some(roles) if !roles.is_empty() && roles.iter().all(|s| !s.is_empty()) => roles,
+                    _ => return Err("project_state.team_roles is not a list of role words".into()),
+                }
             }
-            Some(_) => return Err("project_state.team_roles is not a list of role words".into()),
         };
         if share_min > share_max {
             return Err("project_state.share_min exceeds project_state.share_max".into());
@@ -43,6 +52,11 @@ impl Policy {
         Ok(Policy { share_min, share_max, roles })
     }
 }
+
+/// The most characters a team's wish for the week holds.
+const WISH_MAX: usize = 200;
+/// How old a wish grows before its lead is asked once whether it still holds, in seconds.
+pub(crate) const WISH_OLD_S: f64 = 7.0 * 86_400.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Team {
@@ -57,21 +71,78 @@ impl Team {
         let leads: Vec<&str> = self.members.iter().filter(|m| m["role"] == "lead").filter_map(|m| m["seat"].as_str()).collect();
         (leads.len() == 1).then(|| leads[0].to_owned())
     }
+
+    /// What the owner wants from this team this week, as its record holds it: the words, who wrote them and when.
+    pub fn wish(&self) -> Option<(&str, &str, i64)> {
+        let wish = self.said.get("wish")?;
+        Some((wish["text"].as_str().filter(|t| !t.is_empty())?, wish["by"].as_str()?, wish["ts"].as_i64()?))
+    }
+
+    /// The members the team names to stand in for its lead, in its order (`stands_in`, 1 first).
+    pub fn stand_ins(&self) -> Vec<String> {
+        let mut named: Vec<(i64, &str)> = self.members.iter().filter(|m| m["role"] != "lead")
+            .filter_map(|m| Some((m["stands_in"].as_i64()?, m["seat"].as_str()?))).collect();
+        named.sort_unstable();
+        named.into_iter().map(|(_, seat)| seat.to_owned()).collect()
+    }
+}
+
+/// The JSON object at `path`, decoded strictly and cached by settled `FileStamp` so repeat
+/// team/lead lookups over unchanged `registry.json`, `registry-authored.json` and `settings.json`
+/// pay 0 read bytes and 0 JSON decode; Ok(None) when the file is absent. Never caches failed reads.
+pub(crate) fn read_obj_shared(path: &Path) -> Result<Option<Arc<Map<String, Value>>>, String> {
+    use fleetd_infra::filecache::{hold_newest, settled_file, touch, FileStamp};
+    type Entry = (PathBuf, FileStamp, Arc<Map<String, Value>>);
+    static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let shown = path.display();
+    let before = settled_file(path);
+    if let Some((stamp, true)) = before {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, _)| p == path && *s == stamp) {
+            let doc = Arc::clone(&held[pos].2);
+            touch(&mut held, pos);
+            return Ok(Some(doc));
+        }
+    }
+    let bytes = match fleetd_infra::filecache::read_bounded(path, MAX_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+            return Ok(None);
+        }
+        Err(e) => {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+            return Err(format!("{shown} does not read ({e})"));
+        }
+    };
+    let map = match fleetd_infra::json::decode_strict(&bytes).map_err(|e| format!("{shown} does not decode ({e})")) {
+        Ok(Value::Object(map)) => Arc::new(map),
+        Ok(_) => {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+            return Err(format!("{shown} is not a JSON object"));
+        }
+        Err(why) => {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+            return Err(why);
+        }
+    };
+    if let Some((stamp, true)) = before {
+        if settled_file(path).is_some_and(|(after, settled)| settled && after == stamp) {
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            hold_newest(&mut held, TEAM_OBJ_CACHE_CAP, (path.to_path_buf(), stamp, Arc::clone(&map)), |a, b| a.0 == b.0);
+        } else {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+        }
+    } else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+    }
+    Ok(Some(map))
 }
 
 /// The JSON object at `path`, decoded strictly; Ok(None) when the file is absent.
 pub(crate) fn read_obj(path: &Path) -> Result<Option<Map<String, Value>>, String> {
-    let shown = path.display();
-    // Shared while the file's stat holds: a list of leads asks this once for each project.
-    let bytes = match fleetd_infra::filecache::read_bounded(path, MAX_BYTES as u64) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{shown} does not read ({e})")),
-    };
-    match fleetd_infra::json::decode_strict(&bytes).map_err(|e| format!("{shown} does not decode ({e})"))? {
-        Value::Object(map) => Ok(Some(map)),
-        _ => Err(format!("{shown} is not a JSON object")),
-    }
+    Ok(read_obj_shared(path)?.map(|arc| (*arc).clone()))
 }
 
 /// The registered projects (`<global>/registry.json` `projects`, resolved through a front's shared file link); a home
@@ -79,12 +150,48 @@ pub(crate) fn read_obj(path: &Path) -> Result<Option<Map<String, Value>>, String
 pub(crate) fn registered(global: &Path) -> Result<Map<String, Value>, String> {
     let link = global.join("registry.json");
     let path = fleetd_infra::fs::shared_target(&link).map_err(|e| format!("{} does not read ({e})", link.display()))?;
-    let Some(doc) = read_obj(&path)? else { return Ok(Map::new()) };
+    let Some(doc) = read_obj_shared(&path)? else { return Ok(Map::new()) };
     match doc.get("projects") {
         None | Some(Value::Null) => Ok(Map::new()),
         Some(Value::Object(p)) => Ok(p.clone()),
         Some(_) => Err("the registry's projects are not a mapping".into()),
     }
+}
+
+/// The registered projects document (`registry.json`) held behind an `Arc`, for batch lookups.
+pub(crate) fn registered_doc_shared(global: &Path) -> Result<Option<Arc<Map<String, Value>>>, String> {
+    let link = global.join("registry.json");
+    let path = fleetd_infra::fs::shared_target(&link).map_err(|e| format!("{} does not read ({e})", link.display()))?;
+    let Some(doc) = read_obj_shared(&path)? else { return Ok(None) };
+    match doc.get("projects") {
+        None | Some(Value::Null) | Some(Value::Object(_)) => Ok(Some(doc)),
+        Some(_) => Err("the registry's projects are not a mapping".into()),
+    }
+}
+
+/// The one project of `projects` registered as `name` (its name, else its key), with its key. None for two of one name.
+pub(crate) fn registered_as<'a>(projects: &'a Map<String, Value>, name: &str) -> Option<(&'a String, &'a Value)> {
+    let mut hits = projects.iter().filter(|(key, rec)| rec.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(key) == name);
+    hits.next().filter(|_| hits.next().is_none())
+}
+
+/// The key a project answers to now: `name` when the registry holds it, else the one registered project whose authored
+/// record lists it in `aliases` (a rename writes them). This crate cannot call fleetd-tasks' `project_key`.
+fn led_on(global: &Path, projects: &Map<String, Value>, name: &str) -> String {
+    let doc = if projects.contains_key(name) { None } else { authored_doc_shared(global).ok().flatten() };
+    let mut hits = doc.as_deref().and_then(|d| d.get("projects")).and_then(Value::as_object).into_iter().flatten().filter(|(key, entry)| {
+        projects.contains_key(*key) && entry.get("aliases").and_then(Value::as_array).is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)))
+    });
+    match (hits.next(), hits.next()) {
+        (Some((key, _)), None) => key.clone(),
+        _ => name.to_owned(),
+    }
+}
+
+/// The room of project `key`: its registered name, else its key.
+pub fn room_of(global: &Path, key: &str) -> String {
+    let name = registered(global).ok().and_then(|p| p.get(key)?.get("name")?.as_str().filter(|n| !n.is_empty()).map(str::to_owned));
+    name.unwrap_or_else(|| key.to_owned())
 }
 
 /// The authored file this reader reads and [`write_team`] writes: the one beside the registry when it is there, else fab's
@@ -99,8 +206,26 @@ pub fn authored_path(global: &Path) -> std::path::PathBuf {
 }
 
 /// The authored file ([`authored_path`]); Ok(None) when it is not there.
+pub(crate) fn authored_doc_shared(global: &Path) -> Result<Option<Arc<Map<String, Value>>>, String> {
+    read_obj_shared(&authored_path(global))
+}
+
 fn authored_doc(global: &Path) -> Result<Option<Map<String, Value>>, String> {
-    read_obj(&authored_path(global))
+    Ok(authored_doc_shared(global)?.map(|arc| (*arc).clone()))
+}
+
+/// Whether `repo` (a real path) is the checkout of a project somebody registered: an authored entry names it, and not as
+/// external. `registry.json` is no answer here: it lists every repository its scan met on the disk, a download too.
+pub(crate) fn registered_checkout(global: &Path, repo: &Path) -> Result<bool, String> {
+    let doc = authored_doc(global)?.unwrap_or_default();
+    let own = |entry: &Value| entry.get("external").is_none_or(|v| v.is_null() || v == false);
+    let stands = |entry: &Value| entry.get("path").and_then(Value::as_str).filter(|p| Path::new(p).is_absolute())
+        .and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p == repo);
+    match doc.get("projects") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Object(projects)) => Ok(projects.values().any(|entry| own(entry) && stands(entry))),
+        Some(_) => Err("the authored registry's projects are not a mapping".into()),
+    }
 }
 
 /// The projects whose light the owner set red, by name: every authored entry of the name says so (`fleet projects state`).
@@ -186,9 +311,20 @@ pub(crate) fn team_in_doc(doc: &Map<String, Value>, key: &str, rec_path: &str, p
         let word = |k: &str| member.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
         let (Some(seat), Some(_family), Some(role)) = (word("seat"), word("family"), word("role")) else { return Err(bad("has a member without seat, family or role")) };
         let named = seat.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-        if !named || !seen.insert(seat.to_ascii_lowercase()) || !policy.roles.iter().any(|r| r == role) {
-            return Err(bad(&format!("names {seat} badly, twice or in a role outside project_state.team_roles")));
+        let allowed = policy.roles.join(", ");
+        let why = if !named {
+            Some(format!("names {seat} badly (a seat is letters, digits, dot, underscore and dash)"))
+        } else if seen.contains(&seat.to_ascii_lowercase()) {
+            Some(format!("names {seat} twice"))
+        } else if !policy.roles.iter().any(|r| r == role) {
+            Some(format!("gives {seat} the role {role:?}, which is outside project_state.team_roles ({allowed})"))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(bad(&why));
         }
+        seen.insert(seat.to_ascii_lowercase());
     }
     let mut shares = std::collections::BTreeMap::new();
     match team.get("shares") {
@@ -230,10 +366,47 @@ pub fn lead(global: &Path, key: &str, policy: &Policy) -> Result<Option<String>,
 
 /// The team policy this home's settings file holds (`<global>/settings.json`, a missing file the defaults).
 pub fn home_policy(global: &Path) -> Result<Policy, String> {
-    let settings = read_obj(&global.join("settings.json"))?.unwrap_or_default();
-    Policy::of(|k| settings.get(k).cloned())
+    let settings = read_obj_shared(&global.join("settings.json"))?;
+    Policy::of(|k| settings.as_deref().and_then(|m| m.get(k)).cloned())
 }
 
+
+/// The one line that says a team's wish, dated on the owner's clock (`clock.zone`); None where nobody wrote one.
+pub fn wish_line(global: &Path, team: &Team) -> Option<String> {
+    let (text, by, ts) = team.wish()?;
+    let settings = read_obj(&global.join("settings.json")).ok().flatten().unwrap_or_default();
+    let (_, month, day) = fleetd_infra::stepins::owner_zone(settings.get("clock.zone").and_then(Value::as_str)).1.date_at(ts);
+    Some(format!("This week: {text} ({by}, {month:02}-{day:02})"))
+}
+
+// ---------------------------------------------------------------- who stands in for a lead (written by [`crate::standin`])
+
+pub(crate) fn stand_ins_path(global: &Path) -> std::path::PathBuf {
+    global.join("stand-ins.json")
+}
+
+/// The record that holds for `key` at `now` while `lead` leads it; Err when the file does not read, which is not nobody.
+pub(crate) fn stand_in(global: &Path, key: &str, lead: &str, now: f64) -> Result<Option<Map<String, Value>>, String> {
+    Ok(read_obj(&stand_ins_path(global))?.and_then(|doc| holding(&doc, key, lead, now).cloned()))
+}
+
+/// [`stand_in`] in a document already read.
+pub(crate) fn holding<'a>(doc: &'a Map<String, Value>, key: &str, lead: &str, now: f64) -> Option<&'a Map<String, Value>> {
+    doc.get(key)?.as_object().filter(|record| record.get("until").and_then(Value::as_f64).is_some_and(|until| now < until)
+        && record.get("lead").and_then(Value::as_str).is_some_and(|of| of.eq_ignore_ascii_case(lead)))
+}
+
+/// Who is told, asked and handed what `lead`, the authored lead of `project` (its key or its name), is: the seat that
+/// stands in for it, else `lead`, also where the file does not read: an ask goes somewhere.
+pub fn instead(global: &Path, project: &str, lead: String, now: f64) -> String {
+    let named = |key: &str| stand_in(global, key, &lead, now).ok().flatten().and_then(|r| r.get("seat").and_then(Value::as_str).map(str::to_owned));
+    named(project)
+        .or_else(|| {
+            let projects = stand_ins_path(global).exists().then(|| registered(global).ok()).flatten()?;
+            named(registered_as(&projects, project)?.0)
+        })
+        .unwrap_or(lead)
+}
 
 
 /// What a team write answers instead of writing. None of them writes anything.
@@ -262,6 +435,8 @@ pub struct TeamWrite<'a> {
     pub by: &'a str,
     pub reason: &'a str,
     pub no_lead: bool,
+    /// The team's wish for the week: None keeps the one that stands, "" removes it, words replace it, dated by this write.
+    pub wish: Option<&'a str>,
     pub apply: bool,
     pub lock_wait: std::time::Duration,
 }
@@ -275,7 +450,7 @@ pub struct Written {
     pub path: std::path::PathBuf,
 }
 
-fn registry_lock(global: &Path, wait: std::time::Duration) -> Result<fleetd_infra::fs::LockGuard, WriteRefusal> {
+pub(crate) fn registry_lock(global: &Path, wait: std::time::Duration) -> Result<fleetd_infra::fs::LockGuard, WriteRefusal> {
     let link = global.join("registry.json");
     let reg = fleetd_infra::fs::shared_target(&link).map_err(|e| WriteRefusal::Unread(format!("{} does not read ({e})", link.display())))?;
     let state = reg.parent().unwrap_or(global).join(".state");
@@ -293,7 +468,11 @@ fn registry_lock(global: &Path, wait: std::time::Duration) -> Result<fleetd_infr
 fn member_py(m: &Value) -> fleetd_infra::pyjson::PyJson {
     use fleetd_infra::pyjson::PyJson;
     let word = |k: &str| m.get(k).and_then(Value::as_str).map_or(PyJson::Null, PyJson::str);
-    PyJson::obj([("seat", word("seat")), ("family", word("family")), ("role", word("role"))])
+    let mut member = PyJson::obj([("seat", word("seat")), ("family", word("family")), ("role", word("role"))]);
+    if let Some(place) = m.get("stands_in").and_then(Value::as_i64) {
+        member.set("stands_in", PyJson::int(place));
+    }
+    member
 }
 
 pub fn write_team(global: &Path, w: &TeamWrite<'_>, policy: &Policy) -> Result<Written, WriteRefusal> {
@@ -316,6 +495,10 @@ pub fn write_team(global: &Path, w: &TeamWrite<'_>, policy: &Policy) -> Result<W
     }
     if leads == 0 && !w.no_lead {
         return Err(Invalid("the team would name no lead; name one (SEAT:lead:FAMILY or --role SEAT:lead), or say the project goes without one (--no-lead)".into()));
+    }
+    let wish = w.wish.map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+    if let Some(n) = wish.as_ref().map(|text| text.chars().count()).filter(|n| *n > WISH_MAX) {
+        return Err(Invalid(format!("the wish is {n} characters and at most {WISH_MAX} are kept")));
     }
     let _guard = if w.apply { Some(registry_lock(global, w.lock_wait)?) } else { None };
     let projects = registered(global).map_err(Unread)?;
@@ -354,7 +537,7 @@ pub fn write_team(global: &Path, w: &TeamWrite<'_>, policy: &Policy) -> Result<W
     }
     let shares: Vec<(String, PyJson)> = was.as_ref().map(|t| t.shares.iter().map(|(f, n)| (f.clone(), PyJson::int(n.as_i64().unwrap_or(0)))).collect()).unwrap_or_default();
     let ts = fleetd_infra::time::UtcTimestamp::now().map_or(0, |t| t.as_unix_f64() as i64);
-    let team = PyJson::obj([
+    let mut team = PyJson::obj([
         ("members", PyJson::Array(w.members.iter().map(member_py).collect())),
         ("shares", PyJson::Object(shares)),
         ("v", PyJson::int(now_v + 1)),
@@ -362,6 +545,14 @@ pub fn write_team(global: &Path, w: &TeamWrite<'_>, policy: &Policy) -> Result<W
         ("ts", PyJson::int(ts)),
         ("reason", PyJson::str(&reason)),
     ]);
+    // The members this write replaces, for the owner's take-back.
+    if let Some(was) = &was {
+        team.set("before", PyJson::Array(was.members.iter().map(member_py).collect()));
+    }
+    let kept = was.as_ref().and_then(Team::wish).map(|(text, by, at)| (text.to_owned(), by.to_owned(), at));
+    if let Some((text, by, at)) = wish.map_or(kept, |text| (!text.is_empty()).then(|| (text, by.to_owned(), ts))) {
+        team.set("wish", PyJson::obj([("text", PyJson::str(&text)), ("by", PyJson::str(&by)), ("ts", PyJson::int(at))]));
+    }
     let mut slots: Vec<String> = hits.iter().map(|(k, _)| k.clone()).collect();
     if slots.is_empty() {
         slots.push(if sprojects.contains_key(w.key) { stamped(w.key, rec_path) } else { w.key.to_owned() });
@@ -407,6 +598,83 @@ pub fn write_team(global: &Path, w: &TeamWrite<'_>, policy: &Policy) -> Result<W
     Ok(Written { was, team: written, path })
 }
 
+// ---------------------------------------------------------------- a rename's relabel (`fleet seat rename`)
+
+/// One project's team that names a seat under the name it is leaving, and the same list as the rename leaves it: the
+/// name swapped where it stands, role and family kept. A list that holds both names keeps the new name's entry, in the
+/// old name's role. No list gains a member.
+pub struct Relabel {
+    key: String,
+    v: i64,
+    role: String,
+    /// What the line adds when the list held both names.
+    also: Option<String>,
+    was: Vec<Value>,
+    now: Vec<Value>,
+    reason: String,
+}
+
+impl Relabel {
+    /// The plan's line.
+    pub fn line(&self) -> String {
+        format!("team {}: {}, version {}{}", self.key, self.role, self.v, self.also.as_deref().unwrap_or(""))
+    }
+
+    fn write(&self, global: &Path, by: &str, expect: i64, members: &[Value], reason: &str, apply: bool) -> Result<(), String> {
+        let policy = home_policy(global)?;
+        // A relabel is not the place to demand a lead: a list that had none keeps none.
+        let w = TeamWrite { key: &self.key, expect, members, by, reason, no_lead: true, wish: None, apply, lock_wait: LOCK_WAIT };
+        write_team(global, &w, &policy).map(drop).map_err(|why| format!("the team of {}: {why}", self.key))
+    }
+
+    /// Write the list, one version up.
+    pub fn apply(&self, global: &Path, by: &str) -> Result<(), String> {
+        self.write(global, by, self.v, &self.now, &self.reason, true)
+    }
+
+    /// Put the members back as they stood, again one version up; refused when somebody wrote the team since.
+    pub fn undo(&self, global: &Path, by: &str) -> Result<(), String> {
+        self.write(global, by, self.v + 1, &self.was, &format!("{}: undone, the rename did not finish", self.reason), true)
+    }
+}
+
+/// Every registered project whose authored team names `old`, each checked through the writer's dry run, so a list that
+/// could not be written stops the rename before its first write. Reads nothing more when no authored team names `old`.
+pub fn relabels(global: &Path, old: &str, new: &str, by: &str) -> Result<Vec<Relabel>, String> {
+    let is = |m: &Value, name: &str| m["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(name));
+    let names = |entry: &Value| entry.pointer("/team/members").and_then(Value::as_array).is_some_and(|m| m.iter().any(|m| is(m, old)));
+    let doc = authored_doc(global)?.unwrap_or_default();
+    let Some(entries) = doc.get("projects").and_then(Value::as_object).filter(|p| p.values().any(names)) else { return Ok(Vec::new()) };
+    let policy = home_policy(global)?;
+    let mut out = Vec::new();
+    for (key, rec) in registered(global)? {
+        // The project's own entry, or a path-stamped one.
+        if !entries.iter().any(|(k, e)| k.strip_prefix(key.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) && names(e)) {
+            continue;
+        }
+        let path = rec.get("path").and_then(Value::as_str).unwrap_or("");
+        let Some(team) = team_in_doc(&doc, &key, path, &policy)? else { continue };
+        let Some(role) = team.members.iter().find(|m| is(m, old)).and_then(|m| m["role"].as_str()).map(str::to_owned) else { continue };
+        let also = team.members.iter().find(|m| is(m, new)).and_then(|m| m["role"].as_str())
+            .map(|was| format!("; {new} was on it too as {was}: one entry stays, as {role}"));
+        let mut now = team.members.clone();
+        if also.is_some() {
+            now.retain(|m| !is(m, old));
+        }
+        for m in &mut now {
+            if is(m, old) {
+                m["seat"] = Value::from(new);
+            } else if is(m, new) {
+                m["role"] = Value::from(role.as_str());
+            }
+        }
+        let one = Relabel { key, v: team.v, role, also, was: team.members, now, reason: format!("renamed {old} -> {new}") };
+        one.write(global, by, one.v, &one.now, &one.reason, false)?;
+        out.push(one);
+    }
+    Ok(out)
+}
+
 pub fn edit(members: &[Value], add: &[String], remove: &[String], roles: &[String]) -> Result<Vec<Value>, String> {
     fn at(out: &[Value], seat: &str) -> Option<usize> {
         out.iter().position(|m| m["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(seat)))
@@ -436,8 +704,56 @@ pub fn edit(members: &[Value], add: &[String], remove: &[String], roles: &[Strin
             .ok_or_else(|| format!("a role change is SEAT:ROLE for a seat on the team, not {spec:?}"))?;
         let i = at(&out, seat).ok_or_else(|| format!("{seat} is not on the team"))?;
         out[i]["role"] = Value::from(role);
+        // A lead stands in for nobody, and its old place among them does not come back when it stops leading.
+        if let Some(member) = out[i].as_object_mut().filter(|_| role == "lead") {
+            member.remove("stands_in");
+        }
     }
     Ok(out)
+}
+
+/// A seat whose OWN record names this project joins its team as a builder by itself, so naming it a stand-in needs
+/// no second write first. None when the record does not read or names another project.
+pub fn member_of_own_record(global: &Path, key: &str, seat: &str) -> Option<Value> {
+    let record = crate::carryoptin::record_of(None, global, seat)?;
+    let named = record.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty())?;
+    // Its own word for the project, or the registry's key of that word (the two differ for a renamed project).
+    let ours = named == key || registered(global).ok().is_some_and(|projects| registered_as(&projects, key).is_some_and(|(k, _)| named == k));
+    if !ours {
+        return None;
+    }
+    let family = record.get("family").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).unwrap_or("");
+    if family.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({"seat": seat, "family": family, "role": "builder"}))
+}
+
+/// `fleet team set --stand-ins A,B`: these members stand in for the lead, in this order, and no other; "none" names nobody.
+pub fn name_stand_ins(global: &Path, key: &str, members: &mut Vec<Value>, names: &str) -> Result<(), String> {
+    for member in members.iter_mut().filter_map(Value::as_object_mut) {
+        member.remove("stands_in");
+    }
+    // The rank is the order NAMED (`at + 1` of the old loop, kept); the place is where the member stands, which for a
+    // seat joined by its own record is the end of the list.
+    for (rank, name) in names.split(',').filter(|n| *n != "none").enumerate() {
+        let found = members.iter().position(|m| m["role"] != "lead" && m["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)));
+        let at = match found {
+            Some(i) => i,
+            None => match member_of_own_record(global, key, name) {
+                Some(member) => {
+                    members.push(member);
+                    members.len() - 1
+                }
+                None => {
+                    let v = home_policy(global).and_then(|p| team_of(global, key, &p)).map_or_else(|_| "V".to_owned(), |t| t.map_or(0, |t| t.v).to_string());
+                    return Err(format!("{name:?} is not on the team beside its lead, and its own record names no project, so it cannot stand in for it; put it on the team first (fleet team set {key} --expect {v} --add {name}:builder:FAMILY --reason TEXT --apply)"))
+                }
+            },
+        };
+        members[at]["stands_in"] = Value::from(rank as i64 + 1);
+    }
+    Ok(())
 }
 
 pub fn diff(before: &[Value], after: &[Value]) -> Vec<String> {
@@ -463,10 +779,10 @@ pub fn diff(before: &[Value], after: &[Value]) -> Vec<String> {
     out
 }
 
-pub const SET_USAGE: &str = "usage: fleet team set PROJECT --expect V [--add SEAT:ROLE:FAMILY]... [--remove SEAT]... [--role SEAT:ROLE]... [--no-lead] --reason TEXT [--apply]\n  --expect is the version you read (fleet team PROJECT; 0 when none is authored). Leaving off --apply is a preview that writes nothing.\n  Only the project's lead, the owner's door, or a seat holding seats.manage may change a team.";
+pub const SET_USAGE: &str = "usage: fleet team set PROJECT --expect V [--add SEAT:ROLE:FAMILY]... [--remove SEAT]... [--role SEAT:ROLE]... [--stand-ins SEAT,SEAT|none] [--wish TEXT|none] [--no-lead] --reason TEXT [--apply]\n  --expect is the version you read (fleet team PROJECT; 0 when none is authored). Leaving off --apply is a preview that writes nothing.\n  --stand-ins names who answers for the lead while it is out (seats.stand_in_after_min), the first one that can.\n  --wish is what the owner wants from the team this week, said to each of its agents; at most 200 characters.\n  Only the project's lead, the owner's door, or a seat holding seats.manage may change a team.";
 
 /// `fleet team`'s usage: the read, and where the write is.
-pub const USAGE: &str = "usage: fleet team PROJECT [--json]\n  Who is on the project's team, in which role, the version, who set it and why, and the line that puts a seat on it. Reads only; fleet projects list names the projects.\n  fleet team set --help changes a team.";
+pub const USAGE: &str = "usage: fleet team PROJECT... [--json] [--places: without counting helpers]\n  The team in its places: the chief, the lead and who stands in, then every agent of the project with who fills its place now, what it may change and its helpers; the version, who set it and why. Several projects are read together, with --json only. Reads only; fleet projects list names the projects.\n  fleet team set --help changes a team.";
 
 /// Who may land in the project without being on its team. The right (fleetd-land right.rs) lets a key land in the checkout it
 /// is bound to, and every ordinary seat's is the server's own repository. The server takes the only local project of the list
@@ -488,37 +804,104 @@ fn set_line(key: &str, v: i64, spec: &str, reason: &str) -> String {
 /// What an add and a start say while `seat` is not on its project's team, so it cannot land until somebody puts it there:
 /// the line to run, filled in, for whoever may (it is printed, never run here, and gives nobody a right). None once the
 /// seat is on the team, or when its record names no registered project.
-pub(crate) fn join_line(global: &Path, seat: &str, record: &Map<String, Value>) -> Option<String> {
+fn join_line(global: &Path, seat: &str, record: &Map<String, Value>) -> Option<String> {
     let word = |k: &str| record.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let project = word("project")?;
     let unknown = |why: String| Some(format!("team: whether {seat} is on the team of {project} is UNKNOWN: {why}; fleet team {project} reads it"));
     let projects = match registered(global) { Ok(p) => p, Err(why) => return unknown(why) };
-    let (key, _) = projects.iter().find(|(key, rec)| rec.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(key) == project)?;
+    let (key, _) = registered_as(&projects, project)?;
     let (policy, team) = match home_policy(global).and_then(|p| team_of(global, key, &p).map(|t| (p, t))) { Ok(read) => read, Err(why) => return unknown(why) };
     if team.as_ref().is_some_and(|t| t.members.iter().any(|m| m["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(seat)))) { return None; }
-    // A second lead is one the writer refuses, so a record that says lead joins as a builder.
-    let role = word("role").filter(|r| *r != "lead" && policy.roles.iter().any(|p| p == r)).unwrap_or("builder");
+    let role = member_role(record, &policy);
     let line = set_line(key, team.map_or(0, |t| t.v), &format!("{seat}:{role}:{}", word("family").unwrap_or("FAMILY")), &format!("'new agent {seat}'"));
     Some(format!("team: {seat} is not on the team of {key}; its lead, a seat holding {TEAM_GRANT} or the owner puts it there: {line}"))
 }
 
-fn show(global: &Path, args: &[String], now: f64) -> Result<Vec<String>, (i32, String)> {
+pub(crate) fn join_at_open(global: &Path, seat: &str, record: &Map<String, Value>, caller: Option<&Value>) -> Vec<String> {
+    let word = |k: &str| record.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let projects = registered(global).unwrap_or_default();
+    let checkout = word("worktree").and_then(|room| std::fs::canonicalize(crate::seattree::repo_of_new_room(room).unwrap_or_else(|| room.into())).ok());
+    let code = projects.iter().find(|(_, p)| p["path"].as_str().and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| Some(p) == checkout));
+    let mut named: Vec<&str> = word("project").map(|p| registered_as(&projects, p).map_or(p, |(key, _)| key.as_str())).into_iter().collect();
+    named.extend(code.map(|(key, _)| key.as_str()).filter(|key| !named.contains(key)));
+    named.into_iter().filter_map(|project| {
+        let mut record = record.clone();
+        record.insert("project".into(), Value::from(project));
+        let line = join_line(global, seat, &record)?;
+        let put = || -> Option<Result<String, String>> {
+            if !crate::record::never_started(&record) { return None; }
+            let by = caller?.get("name")?.as_str().filter(|n| !n.is_empty())?;
+            let family = record.get("family")?.as_str().filter(|f| !f.is_empty())?;
+            let (key, _) = registered_as(&projects, project)?;
+            let policy = home_policy(global).ok()?;
+            let team = team_of(global, key, &policy).ok()?;
+            may_author(caller, team.as_ref().and_then(Team::lead).as_deref()).ok()?;
+            let (v, was) = team.as_ref().map_or((0, Vec::new()), |t| (t.v, t.members.clone()));
+            let role = member_role(&record, &policy);
+            Some(edit(&was, &[format!("{seat}:{role}:{family}")], &[], &[]).and_then(|members| {
+                let w = TeamWrite { key, expect: v, members: &members, by, reason: &format!("new agent {seat}"), no_lead: true, wish: None, apply: true, lock_wait: LOCK_WAIT };
+                write_team(global, &w, &policy).map(|done| format!("team: {seat} is now on the team of {key} as {role} ({family}), version {}", done.team.v)).map_err(|why| why.to_string())
+            }))
+        };
+        Some(match put() {
+            Some(Ok(done)) => done,
+            Some(Err(why)) => format!("{line} (not put there now: {why})"),
+            None => line,
+        })
+    }).collect()
+}
+
+/// The role an agent joins a team in. A second lead is one the writer refuses, so a record that says lead joins as a builder.
+fn member_role<'a>(record: &'a Map<String, Value>, policy: &Policy) -> &'a str {
+    record.get("role").and_then(Value::as_str).map(str::trim).filter(|r| *r != "lead" && policy.roles.iter().any(|p| p == r)).unwrap_or("builder")
+}
+
+fn show(global: &Path, args: &[String], now: f64, chart: Option<&ChartFn<'_>>) -> Result<Vec<String>, (i32, String)> {
     let json = args.iter().any(|a| a == "--json");
-    let words: Vec<&String> = args.iter().filter(|a| *a != "--json").collect();
+    let words: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "--json" | "--places")).collect();
+    if json && words.len() > 1 {
+        // One list, over one read of the agents; a project that does not read says so in its own entry.
+        let docs = words.iter().map(|key| match show(global, &[(*key).clone(), "--json".to_owned()], now, chart) {
+            Ok(doc) => doc.concat(),
+            Err((_, why)) => serde_json::json!({"project": key, "chart_unknown": why}).to_string(),
+        });
+        return Ok(vec![format!("[{}]", docs.collect::<Vec<_>>().join(","))]);
+    }
     let [key] = words.as_slice() else { return Err((2, format!("fleet team: name one project\n{USAGE}"))) };
     if key.starts_with('-') {
         return Err((2, format!("fleet team: unknown flag {key}\n{USAGE}")));
     }
     let unknown = |why: String| (1, format!("fleet team {key}: UNKNOWN: {why}"));
     let projects = registered(global).map_err(unknown)?;
+    let key = &led_on(global, &projects, key);
     let Some(project) = projects.get(key.as_str()) else {
         return Err((1, format!("fleet team {key}: no such project. Next: fleet projects list")));
     };
     let team = home_policy(global).and_then(|policy| team_of(global, key, &policy)).map_err(unknown)?;
     let said = |k: &str| team.as_ref().and_then(|t| t.said.get(k)).cloned().unwrap_or(Value::Null);
     let (v, members) = team.as_ref().map_or((0, Vec::new()), |t| (t.v, t.members.clone()));
+    let style = fleetd_infra::teamstyle::worn(global);
+    let post = |role: &str| style.as_ref().map(|style| style.title(role, "").to_owned());
+    // The chart (duty::chart) is every agent's place; without it the authored list alone is shown.
+    let chart = chart.map(|read| read(key, team.as_ref()));
     if json {
-        return Ok(vec![serde_json::json!({"project": key, "v": v, "members": members, "by": said("by"), "ts": said("ts"), "reason": said("reason")}).to_string()]);
+        let members: Vec<Value> = members
+            .iter()
+            .map(|m| {
+                let mut o = m.as_object().cloned().unwrap_or_default();
+                if let Some(p) = post(m["role"].as_str().unwrap_or("")) {
+                    o.insert("post".into(), Value::String(p));
+                }
+                Value::Object(o)
+            })
+            .collect();
+        let mut doc = serde_json::json!({"project": key, "v": v, "members": members, "by": said("by"), "ts": said("ts"), "reason": said("reason"), "wish": said("wish")});
+        match chart {
+            Some(Ok((_, chart))) => doc["chart"] = chart,
+            Some(Err(why)) => doc["chart_unknown"] = Value::from(why),
+            None => {}
+        }
+        return Ok(vec![doc.to_string()]);
     }
     let mut lines = match &team {
         None => vec![format!("{key}: no team is set (version 0)")],
@@ -531,22 +914,65 @@ fn show(global: &Path, args: &[String], now: f64) -> Result<Vec<String>, (i32, S
             vec![format!("{key}: version {v}, set by {} {ago}", said("by").as_str().unwrap_or("an unknown seat"))]
         }
     };
-    lines.extend(members.iter().map(|m| format!("  {:<9} {} ({})", m["role"].as_str().unwrap_or("?"), m["seat"].as_str().unwrap_or("?"), m["family"].as_str().unwrap_or("?"))));
+    lines.extend(team.as_ref().and_then(|t| wish_line(global, t)));
+    let listed = || members.iter().map(|m| {
+        let role = m["role"].as_str().unwrap_or("?");
+        let seat = m["seat"].as_str().unwrap_or("?");
+        let family = m["family"].as_str().unwrap_or("?");
+        match post(role) {
+            Some(p) => format!("  {:<9} {} ({}) — {p}", role, seat, family),
+            None => format!("  {:<9} {} ({})", role, seat, family),
+        }
+    });
+    match chart {
+        Some(Ok((chart, _))) => lines.extend(chart),
+        Some(Err(why)) => lines.extend(listed().chain([format!("  who is in which place is UNKNOWN: {why}")])),
+        None => lines.extend(listed()),
+    }
     if let Some(why) = said("reason").as_str().filter(|r| !r.is_empty()) {
         lines.push(format!("  why: {why}"));
     }
     lines.push(also_lands(key, project, projects.len()));
     lines.push(format!("Put a seat on it: {}", set_line(key, v, "SEAT:builder:FAMILY", "TEXT")));
-    lines.push(format!("Who may: its lead, a seat holding {TEAM_GRANT}, or the owner on the Projects page"));
+    lines.push(format!("Who may: its lead, a seat holding {TEAM_GRANT}, or the owner on the Team tab of the Agents page"));
     Ok(lines)
 }
 
 pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Whether a project is on the shelf: nobody leads it and no seat's record names it (`named`:
+/// [`crate::record::seat_projects_of`]; unread, nobody is).
+pub fn shelved(led: bool, project: &str, named: &Option<BTreeSet<String>>) -> bool {
+    !led && named.as_ref().is_some_and(|named| !named.contains(project))
+}
+
 /// The capability that writes any project's team from a seat (the registry grant): the integrator's `seats.manage`.
 pub const TEAM_GRANT: &str = "seats.manage";
 
+/// Whether `caller` may write a project's own record from a seat: its `lead` may, and a seat holding [`TEAM_GRANT`]. The
+/// owner writes through his own doors. Err: who does lead it.
+pub fn may_author(caller: Option<&Value>, lead: Option<&str>) -> Result<(), String> {
+    let name = caller.and_then(|c| c.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty());
+    if holds_grant(caller) || matches!((name, lead), (Some(n), Some(l)) if l.eq_ignore_ascii_case(n)) {
+        return Ok(());
+    }
+    Err(lead.map_or_else(|| "nobody leads it".to_owned(), |l| format!("its lead is {l}")))
+}
+
+fn holds_grant(caller: Option<&Value>) -> bool {
+    caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|c| c.as_str().is_some_and(|c| c == TEAM_GRANT || c == "*")))
+}
+
 pub fn serve(global: &Path, words: &[String], caller: Option<&Value>, lock_wait: std::time::Duration) -> Value {
+    serve_charted(global, words, caller, lock_wait, None)
+}
+
+/// A project's chart, over the team its caller read, as (its lines, its object), or why it does not read.
+pub type ChartFn<'a> = dyn Fn(&str, Option<&Team>) -> Result<(Vec<String>, Value), String> + 'a;
+
+/// [`serve`] with the reader of a project's chart, which the read shows in place of the authored list.
+pub fn serve_charted(global: &Path, words: &[String], caller: Option<&Value>, lock_wait: std::time::Duration, chart: Option<&ChartFn<'_>>) -> Value {
     let answer = |rc: i32, lines: Vec<String>, notes: Vec<String>| serde_json::json!({"lines": lines, "notes": notes, "rc": rc});
     let refuse = |rc: i32, note: String| answer(rc, Vec::new(), vec![note]);
     let args = words.get(1..).unwrap_or_default();
@@ -556,10 +982,10 @@ pub fn serve(global: &Path, words: &[String], caller: Option<&Value>, lock_wait:
     }
     if !set {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        return show(global, args, now).map_or_else(|(rc, why)| refuse(rc, why), |lines| answer(0, lines, Vec::new()));
+        return show(global, args, now, chart).map_or_else(|(rc, why)| refuse(rc, why), |lines| answer(0, lines, Vec::new()));
     }
     let (mut pos, mut add, mut remove, mut roles) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut expect, mut reason, mut no_lead, mut apply) = (None, None, false, false);
+    let (mut expect, mut reason, mut stand_ins, mut wish, mut no_lead, mut apply) = (None, None, None, None, false, false);
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         let mut value = |flag: &str| it.next().filter(|v| !v.starts_with("--")).cloned().ok_or_else(|| format!("{flag} wants a value"));
@@ -571,7 +997,9 @@ pub fn serve(global: &Path, words: &[String], caller: Option<&Value>, lock_wait:
             "--role" => value("--role").map(|v| roles.push(v)),
             "--expect" if expect.is_none() => value("--expect").map(|v| expect = Some(v)),
             "--reason" if reason.is_none() => value("--reason").map(|v| reason = Some(v)),
-            "--expect" | "--reason" => Err(format!("{a} given twice")),
+            "--stand-ins" if stand_ins.is_none() => value("--stand-ins").map(|v| stand_ins = Some(v)),
+            "--wish" if wish.is_none() => value("--wish").map(|v: String| wish = Some(v)),
+            "--expect" | "--reason" | "--stand-ins" | "--wish" => Err(format!("{a} given twice")),
             flag if flag.starts_with('-') => Err(format!("unknown flag {flag}")),
             word => { pos.push(word.to_owned()); Ok(()) }
         };
@@ -584,19 +1012,22 @@ pub fn serve(global: &Path, words: &[String], caller: Option<&Value>, lock_wait:
         return refuse(2, format!("fleet team set: --expect V is required: the version you were looking at (0 when no team is authored; fleet team {key} prints it)"));
     };
     let Some(reason) = reason.filter(|r| !r.trim().is_empty()) else { return refuse(2, "fleet team set: --reason is required (it rides the team record)".into()) };
-    if add.is_empty() && remove.is_empty() && roles.is_empty() {
-        return refuse(2, "fleet team set: nothing to change: --add, --remove or --role".into());
+    if add.is_empty() && remove.is_empty() && roles.is_empty() && stand_ins.is_none() && wish.is_none() {
+        return refuse(2, "fleet team set: nothing to change: --add, --remove, --role, --stand-ins or --wish".into());
     }
+    if wish.as_deref().is_some_and(|text| text.trim().is_empty()) {
+        return refuse(2, "fleet team set: --wish takes the words, or none".into());
+    }
+    let wish = wish.as_deref().map(|text| if text.trim() == "none" { "" } else { text });
     let Some(name) = caller.and_then(|c| c.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty()) else {
         return refuse(1, "fleet team set: no seat identity on this call; a team change records who made it, so nothing was written".into());
     };
-    let granted = caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
-        .is_some_and(|caps| caps.iter().any(|c| c.as_str().is_some_and(|c| c == TEAM_GRANT || c == "*")));
     let unknown = |why: String| refuse(1, format!("fleet team set: UNKNOWN: {why}; nothing was written"));
     let policy = match home_policy(global) {
         Ok(p) => p,
         Err(why) => return unknown(why),
     };
+    let key = &registered(global).map_or_else(|_| key.clone(), |p| led_on(global, &p, key));
     let rec_path = match registered(global) {
         Ok(p) => match p.get(key.as_str()).and_then(|r| r.get("path")).and_then(Value::as_str) {
             Some(path) => path.to_owned(),
@@ -606,25 +1037,48 @@ pub fn serve(global: &Path, words: &[String], caller: Option<&Value>, lock_wait:
     };
     let current = match team_at(global, key, &rec_path, &policy) {
         Ok(t) => t,
-        Err(_) if granted => None,
+        Err(_) if holds_grant(caller) => None,
         Err(why) => return unknown(why),
     };
     let lead = current.as_ref().and_then(Team::lead);
-    if !granted && !lead.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(name)) {
-        let led = lead.map_or_else(|| "nobody leads it".to_owned(), |l| format!("its lead is {l}"));
-        return refuse(1, format!("fleet team set: {name} may not change {key}'s team ({led}): only the project's lead, the owner's door (Projects page), or a seat holding {TEAM_GRANT} may; nothing was written"));
+    if let Err(led) = may_author(caller, lead.as_deref()) {
+        return refuse(1, format!("fleet team set: {name} may not change {key}'s team ({led}): only the project's lead, the owner's door (the Team tab), or a seat holding {TEAM_GRANT} may; nothing was written"));
     }
     let base = current.as_ref().map(|t| t.members.clone()).unwrap_or_default();
-    let members = match edit(&base, &add, &remove, &roles) {
+    let edited = edit(&base, &add, &remove, &roles).and_then(|mut m| {
+        stand_ins.as_deref().map_or(Ok(()), |names| name_stand_ins(global, key, &mut m, names))?;
+        Ok(m)
+    });
+    let members = match edited {
         Ok(m) => m,
         Err(problem) => return refuse(2, format!("fleet team set: {problem}")),
     };
-    let w = TeamWrite { key, expect, members: &members, by: name, reason: &reason, no_lead, apply, lock_wait };
+    // An added name no record knows may be a planned agent: said, not refused. A record's family is the agent's.
+    let mut unrecorded = Vec::new();
+    for spec in &add {
+        let mut part = spec.split(':');
+        let (Some(seat), Some(role), Some(family)) = (part.next(), part.next(), part.next()) else { continue };
+        let Some(record) = crate::carryoptin::record_of(None, global, seat) else {
+            unrecorded.push(format!("  {seat}: no agent of that name is recorded yet"));
+            continue;
+        };
+        if let Some(own) = record.get("family").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case(family)) {
+            return refuse(2, format!("fleet team set: {seat} is recorded as family {own}, not {family}; --add {seat}:{role}:{own}; nothing was written"));
+        }
+    }
+    let w = TeamWrite { key, expect, members: &members, by: name, reason: &reason, no_lead, wish, apply, lock_wait };
     match write_team(global, &w, &policy) {
         Ok(done) => {
             let mut lines = vec![format!("fleet team set: {} {key} v{expect} -> v{}", if apply { "applied" } else { "dry-run" }, done.team.v)];
             let changed = diff(&base, &done.team.members);
             lines.extend(if changed.is_empty() { vec!["  (no member changed)".to_owned()] } else { changed.into_iter().map(|l| format!("  {l}")).collect() });
+            lines.append(&mut unrecorded);
+            if stand_ins.is_some() {
+                lines.push(format!("  stands in for the lead, in order: {}", Some(done.team.stand_ins().join(", ")).filter(|s| !s.is_empty()).unwrap_or_else(|| "nobody".into())));
+            }
+            if wish.is_some() {
+                lines.push(format!("  {}", wish_line(global, &done.team).unwrap_or_else(|| "This week: nothing".into())));
+            }
             if !apply {
                 lines.push("  repeat with --apply to author it".into());
             }
@@ -633,5 +1087,20 @@ pub fn serve(global: &Path, words: &[String], caller: Option<&Value>, lock_wait:
         Err(WriteRefusal::Stale { said, .. }) => refuse(1, format!("fleet team set: STALE: {said}")),
         Err(WriteRefusal::Invalid(why)) => refuse(2, format!("fleet team set: {why}")),
         Err(WriteRefusal::Busy(why) | WriteRefusal::Unread(why)) => unknown(why),
+    }
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+
+    #[test]
+    fn policy_of_resolves_team_roles_words_delta() {
+        let policy = Policy::of(|k| match k {
+            "project_state.team_roles" => Some(serde_json::json!({"add": ["qa"], "drop": ["ops"]})),
+            _ => None,
+        }).expect("valid delta on project_state.team_roles must succeed");
+        assert!(policy.roles.iter().any(|r| r == "lead") && policy.roles.iter().any(|r| r == "qa"), "roles: {:?}", policy.roles);
+        assert!(!policy.roles.iter().any(|r| r == "ops"), "dropped role must be omitted: {:?}", policy.roles);
     }
 }

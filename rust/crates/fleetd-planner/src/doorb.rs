@@ -122,6 +122,8 @@ impl Mode {
 /// One gate's `GET /engine` JSON reading (`cc_gate.mjs:1236-1239`, cards list at `:1641`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineSample {
+    /// Canonical identity; only older answers omit this and use `seat`.
+    pub fleet_seat: String,
     pub seat: String,
     pub own_engine: String,
     pub now: String,
@@ -152,6 +154,8 @@ pub struct CardSample {
     pub shut: Option<String>,
     /// Tokens that still fit a runner there, as published; `None` when not published.
     pub runner_room: Option<u64>,
+    /// New runners the gate can take now, including its waits. Missing is unknown.
+    pub runners_new: Option<u64>,
 }
 
 impl CardSample {
@@ -167,7 +171,7 @@ impl CardSample {
     }
 }
 
-/// Free room on a local card, strictly in tokens (Law 5: never a number of places for a card).
+/// Free room in tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CardRoom {
     Open {
@@ -201,6 +205,9 @@ impl CardRoom {
                 format!("card {engine}: {free_tokens} free tokens (floor {min_helper_tokens} tokens)")
             }
             CardRoom::Full { engine, free_tokens, min_helper_tokens } => match free_tokens {
+                Some(tokens) if tokens >= min_helper_tokens => {
+                    format!("card {engine} full: no room for a new runner despite {tokens} free tokens (floor {min_helper_tokens} tokens)")
+                }
                 Some(tokens) => {
                     format!("card {engine} full: {tokens} free tokens under floor {min_helper_tokens} tokens")
                 }
@@ -443,7 +450,7 @@ pub fn read_door(root: &Path, seat: &str, now: f64, held: &crate::resident::Held
     let unsure = pool_reading_uncertain(&held.room, &family, project, held.publication_fresh_until, now, s);
     DoorReading {
         today: held.inputs.limit_today(seat).map_or(Limit::Unknown, |cap| cap.limit),
-        card_room: gate.map(|spec| check_card_room(&spec, &fetch_engine_http)),
+        card_room: gate.map(|spec| gate_room(&spec, &fetch_engine_http, Some(seat))),
         prior_size: yesterday_peak_in_room(&held.room, seat, now),
         wall_hits: seat_wall_hits_24h(root, seat, Some(&held.room), now),
         live_walls: row.map(|row| build_live_walls(seat, &family, rec, row, s)),
@@ -1278,12 +1285,17 @@ pub fn parse_engine_json(raw: &str) -> Result<EngineSample, String> {
                             Value::String(s) if !s.trim().is_empty() => s.trim().to_owned(),
                             other => other.to_string(),
                         }),
+                    runners_new: card.get("runners_new").and_then(Value::as_u64),
                     runner_room: card.get("runner_room").and_then(Value::as_u64),
                 })
                 .collect()
         })
         .unwrap_or_default();
-    Ok(EngineSample { seat, own_engine, now, open_requests, open_tokens, handover, cards })
+    let fleet_seat = match doc.get("fleet_seat") {
+        None => seat.clone(),
+        Some(value) => value.as_str().unwrap_or_default().trim().to_owned(),
+    };
+    Ok(EngineSample { fleet_seat, seat, own_engine, now, open_requests, open_tokens, handover, cards })
 }
 
 /// Parse `capacity.door_b.card_gates`: `<family>=<budget_tokens>[:<min_helper_tokens>]@<url1>,<url2>,...`.
@@ -1363,11 +1375,17 @@ pub fn fetch_engine_http(url: &str) -> Result<String, String> {
 
 /// Evaluate card token room across every gate in `spec`.
 pub fn check_card_room(spec: &CardGateSpec, fetch: &dyn Fn(&str) -> Result<String, String>) -> CardRoom {
+    gate_room(spec, fetch, None)
+}
+
+// Fleet launches a fresh runner for a row. Returns within that chat go straight to the gate.
+fn gate_room(spec: &CardGateSpec, fetch: &dyn Fn(&str) -> Result<String, String>, row_seat: Option<&str>) -> CardRoom {
     if spec.urls.is_empty() {
         return CardRoom::Unread { url: String::new(), why: "no gate urls configured".into() };
     }
     let mut by_engine: BTreeMap<String, u64> = BTreeMap::new();
-    let mut cards: Vec<CardSample> = Vec::new();
+    let mut cards = Vec::new();
+    let mut matching = Vec::new();
     for url in &spec.urls {
         let raw = match fetch(url) {
             Ok(body) => body,
@@ -1383,11 +1401,22 @@ pub fn check_card_room(spec: &CardGateSpec, fetch: &dyn Fn(&str) -> Result<Strin
                 seat: if sample.seat.is_empty() { url.clone() } else { sample.seat },
             };
         }
-        cards.extend(sample.cards);
+        if row_seat == Some(sample.fleet_seat.as_str()) && !sample.fleet_seat.is_empty() {
+            matching.extend(sample.cards);
+        } else {
+            cards.extend(sample.cards);
+        }
         let entry = by_engine.entry(sample.own_engine).or_insert(0);
         *entry = entry.saturating_add(sample.open_tokens);
     }
-    if let Some(room) = cards_verdict(&cards, spec.min_helper_tokens) {
+    // Never borrow another seat's places. Without matching evidence keep the family token test.
+    let for_row = matching.iter().any(|c| c.up.is_some() && c.runners_new.is_some());
+    if for_row {
+        cards = matching;
+    } else {
+        cards.extend(matching);
+    }
+    if let Some(room) = cards_verdict(&cards, spec.min_helper_tokens, for_row) {
         return room;
     }
     let mut worst: Option<CardRoom> = None;
@@ -1424,19 +1453,20 @@ pub fn check_card_room(spec: &CardGateSpec, fetch: &dyn Fn(&str) -> Result<Strin
 }
 
 /// The verdict over the gate answer's `cards` list: `Open` naming the card with the most runner room
-/// when any card that is up and not shut has `runner_room` at or above `floor`; `Full` naming the
-/// closest such card (the most runner room under the floor) when none does; `None` when the list
+/// among up, unshut cards meeting the floor and, for a row, not reporting zero new runners.
+/// `Full` names the card with most tokens when none qualifies; `None` when the list
 /// carries no card that publishes `up` (older plain `/engine` cards), so the caller keeps the limit
 /// of today. A card with no published `runner_room` never admits. `Full.free_tokens` is `None` when
 /// the closest card publishes no number: the gate leaves `runner_room` out when every place for
 /// helpers on the card is taken (cc_gate.mjs:1647), and the word says so instead of a fabricated 0.
-fn cards_verdict(cards: &[CardSample], floor: u64) -> Option<CardRoom> {
+fn cards_verdict(cards: &[CardSample], floor: u64, for_row: bool) -> Option<CardRoom> {
     if !cards.iter().any(|c| c.up.is_some()) {
         return None;
     }
     let eligible: Vec<&CardSample> = cards.iter().filter(|c| c.up == Some(true) && c.shut.is_none()).collect();
-    let best = eligible.iter().max_by_key(|c| c.runner_room.unwrap_or(0));
-    match best.filter(|c| c.runner_room.is_some_and(|room| room >= floor)) {
+    let best = eligible.iter().max_by_key(|c| c.runner_room);
+    match eligible.iter().filter(|c| !for_row || c.runners_new != Some(0))
+        .filter(|c| c.runner_room.is_some_and(|room| room >= floor)).max_by_key(|c| c.runner_room) {
         Some(card) => Some(CardRoom::Open {
             engine: card.named().to_owned(),
             free_tokens: card.runner_room.unwrap_or(0),

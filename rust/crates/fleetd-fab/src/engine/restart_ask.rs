@@ -2,7 +2,7 @@
 //! (`JobEngine::recover_orphans`). Every node is asked at once now, for as many attempts at a time as it takes
 //! (`node.adopt_ssh_per_node`): a restart waits for its slowest node.
 
-use super::{JobEngine, PersistedAttempt, PersistedStopTarget};
+use super::{stop_was_unconfirmed, JobEngine, JobState, PersistedAttempt, PersistedStopTarget, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
@@ -11,7 +11,7 @@ pub(super) type Plan = (String, Option<PersistedStopTarget>, Option<String>);
 
 #[derive(Default)]
 pub(super) struct Answers {
-    /// Jobs whose attempt still runs or has ended with its exit code kept.
+    /// Jobs whose attempt still runs, has ended with its exit code kept, or is on a node that gave no answer.
     pub adopt: BTreeSet<String>,
     /// For each other job on a node, whether the node confirmed that nothing of it runs.
     pub stop_confirmed: BTreeMap<String, bool>,
@@ -24,7 +24,7 @@ impl JobEngine {
         for plan in plans {
             if let Some((host, ..)) = &plan.1 { nodes.entry(host).or_default().push_back(plan); }
         }
-        let at_once = self.config.extra.get("node.adopt_ssh_per_node").and_then(super::Value::as_u64)
+        let at_once = self.config.extra.get("node.adopt_ssh_per_node").and_then(Value::as_u64)
             .unwrap_or(crate::node_runner::DEFAULT_ADOPT_SSH_PER_NODE).max(1);
         let answers = Mutex::new(Answers::default());
         std::thread::scope(|scope| {
@@ -48,14 +48,47 @@ impl JobEngine {
         let Some((host, keys, executor)) = target else { return };
         let told = |note: &dyn Fn(&mut Answers)| note(&mut answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if let Some(attempt) = adoptable {
-            if matches!(self.executor.probe_persisted_attempt(host, attempt, executor.as_deref()), Ok(PersistedAttempt::Alive | PersistedAttempt::Exited(_))) {
-                told(&|a| { a.adopt.insert(job.clone()); });
-                return;
+            match self.executor.probe_persisted_attempt(host, attempt, executor.as_deref()) {
+                Ok(PersistedAttempt::Alive | PersistedAttempt::Exited(_)) | Err(crate::FabError { code: crate::ErrorCode::Unavailable, .. }) => {
+                    told(&|a| { a.adopt.insert(job.clone()); });
+                    return;
+                }
+                _ => {}
             }
             told(&|a| a.failed_probes.push(job.clone()));
         }
         let stopped = keys.iter().all(|k| self.executor.cancel_persisted_attempt(host, k, executor.as_deref()).is_ok());
         told(&|a| { a.stop_confirmed.insert(job.clone(), stopped); });
+    }
+
+    /// `host` has answered its probe. What it left open while it was silent (`stop_unconfirmed`) is settled by the road
+    /// every lost run takes (`Executor::adopt_attempt`): one that goes on is taken over, one that ended gives its exit,
+    /// and one that is gone, as after a reboot, goes back to the queue. A cancel asked meanwhile ends.
+    pub fn settle_silent(&self, host: &str) {
+        if self.is_draining() { return; }
+        let (mut lost, mut cancelled) = (Vec::new(), Vec::new());
+        {
+            let Ok(guard) = self.lock_store() else { return };
+            let snap = guard.snapshot();
+            for job in self.live_job_ids(snap).iter(snap) {
+                if job.assigned_host.as_deref() != Some(host) || !stop_was_unconfirmed(job) { continue; }
+                let Some(attempt) = job.current_attempt_id.clone() else { continue };
+                // A run its node knows by another key too is not taken over (`reconcile_jobs` asks for that one, and stops it).
+                if self.persisted_stop_target(snap, job).is_none_or(|(_, keys, _)| keys != [attempt.as_str()]) { continue; }
+                if self.attempts_in_flight.lock().map_or(true, |set| set.contains(&attempt)) { continue; }
+                match job.state {
+                    JobState::Unknown => lost.push((job.job_id.clone(), Some(attempt), host.to_owned())),
+                    JobState::CancelRequested => cancelled.push(job.job_id.clone()),
+                    _ => {}
+                }
+            }
+        }
+        if lost.is_empty() && cancelled.is_empty() { return; }
+        eprintln!("fabd: {host} answers again: asked for the runs of {:?}, and to stop those of {cancelled:?}", lost.iter().map(|(id, ..)| id).collect::<Vec<_>>());
+        if let Err(e) = self.adopt_lost(lost) { eprintln!("fabd: {host}: its runs stay UNKNOWN until its next answer: {e}"); }
+        for id in cancelled {
+            if let Err(e) = self.cancel_job(&id) { eprintln!("fabd: {host}: {id} is not stopped yet: {e}"); }
+        }
     }
 }
 

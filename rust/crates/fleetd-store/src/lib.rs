@@ -33,6 +33,7 @@ mod store_cmd_read;
 mod store_cmd_write;
 mod store_command;
 pub mod door_rules;
+pub mod casebook;
 mod store_coverage;
 mod store_miss_ledger;
 mod store_miss_readers;
@@ -65,6 +66,7 @@ pub use settings::SettingsDuty;
 pub use store_cmd_write::dry_check;
 pub use store_command::{caller_is_owner, ResolveDuty};
 pub use store_scope::scope_table;
+pub use store_settings::warrant_names_owner;
 pub mod time;
 
 use std::path::{Path, PathBuf};

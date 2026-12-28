@@ -1,22 +1,21 @@
 //! Bounded background probes for `NodeRecord` and the `JobEngine` quarantine map.
 
-use crate::engine::JobEngine;
+use crate::engine::{JobEngine, OUTSIDE_MEM_KEY};
 use crate::node_runner::{ssh_refused_at_handshake, NodeRunner, RUST_TARGET_SH, SshOutput};
 use crate::requirements::{self, BROWSER, HOST_FACT, INSTALLED_TARGETS_LIMIT, JOB_ASK_KINDS, LEAN_TOOLCHAIN, PROBE, RUST_TARGET, RUST_TOOLCHAIN_TARGET};
 
 /// Every `capabilities` key the node probe writes into a node record, in the order of the readings
 /// `commit_outcome` zips with it. Tests that compare state across the async local probe strip exactly these.
-pub const PROBE_CAPABILITIES: [&str; 12] = [RUST_TARGET, RUST_TOOLCHAIN_TARGET, BROWSER, PROBE, HOST_FACT, LEAN_TOOLCHAIN,
-    JOB_ASK_KINDS[0], JOB_ASK_KINDS[1], JOB_ASK_KINDS[2], JOB_ASK_KINDS[3], JOB_ASK_KINDS[4], JOB_ASK_KINDS[5]];
+pub const PROBE_CAPABILITIES: [&str; 11] = [RUST_TARGET, RUST_TOOLCHAIN_TARGET, BROWSER, PROBE, HOST_FACT, LEAN_TOOLCHAIN,
+    JOB_ASK_KINDS[0], JOB_ASK_KINDS[1], JOB_ASK_KINDS[2], JOB_ASK_KINDS[3], JOB_ASK_KINDS[4]];
 /// A node record's kinds of PROBE_CAPABILITIES whose last reading stands though a later probe did not read them: each with
 /// the first such probe's time in ms. One missed answer never empties what a node was measured to hold.
 pub const CAPABILITIES_UNREAD: &str = "capabilities_unread";
 /// When a node's slow facts (PROBE_CAPABILITIES but its browser folder) were last asked and how that went (`ToolsRead`). Kept
 /// with the readings over a restart of fabd (sqlite_store); gone, the next probe asks them.
 pub(crate) const TOOLS_READ: &str = "tools_read";
-/// How long those readings stand before a probe asks them again, in seconds; 0 asks at every probe.
-pub(crate) const TOOLS_EVERY_S: &str = "placement.probe_tools_every_s";
-const DEFAULT_TOOLS_EVERY_S: u64 = 600;
+/// How many probes those readings stand for before one asks them again: ten minutes at the shipped placement.probe_interval_ms.
+const TOOLS_EVERY_PROBES: u64 = 120;
 use crate::store::{FabStore, NodeRecord};
 use crate::{now_ms, ErrorCode, FabConfig, FabError};
 use serde::{Deserialize, Serialize};
@@ -147,51 +146,28 @@ fn read_psi_full_avg60(path: &Path) -> Option<f64> {
 pub fn read_io_pressure_full_pct(proc_root: &Path) -> Option<f64> { read_psi_full_avg60(&proc_root.join("pressure").join("io")) }
 pub fn read_memory_pressure_full_pct(proc_root: &Path) -> Option<f64> { read_psi_full_avg60(&proc_root.join("pressure").join("memory")) }
 
-/// How the probe reads a node's stall: placement.stall_psi_scope ("fab", or empty: fab's own slices; "node": node-wide)
-/// and, under fab, placement.host_io_pressure_max_pct: 0 (shipped) lets a readable fab slice decide; above 0, the bar
-/// past which the host's own I/O stall counts over it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StallScope { pub scope: String, pub host_io_bar: f64 }
-
-/// The shipped placement.host_io_pressure_max_pct: off. PSI names no device, so a host-wide stall past a bar fenced
-/// fab work off disks it never touches.
+/// The shipped placement.host_io_pressure_max_pct: 0, off, so a readable fab slice decides; above 0, the bar past
+/// which the host's own I/O stall counts over it. PSI names no device, so a host-wide stall past a bar fenced fab
+/// work off disks it never touches.
 pub const DEFAULT_HOST_IO_BAR: f64 = 0.0;
 
-impl StallScope {
-    pub fn of(cfg: &FabConfig) -> Self {
-        Self { scope: if cfg.stall_psi_scope.is_empty() { "fab".to_owned() } else { cfg.stall_psi_scope.clone() }, host_io_bar: cfg.host_io_pressure_max_pct }
-    }
-}
-
-impl From<&str> for StallScope {
-    fn from(scope: &str) -> Self { Self { scope: scope.to_owned(), host_io_bar: DEFAULT_HOST_IO_BAR } }
-}
-
-impl From<&StallScope> for StallScope {
-    fn from(s: &StallScope) -> Self { s.clone() }
-}
-
-pub fn read_stall_psi(paths: &SensorPaths, stall: impl Into<StallScope>) -> (Option<f64>, Option<f64>, Option<String>) {
-    let stall = stall.into();
+pub fn read_stall_psi(paths: &SensorPaths, host_io_bar: f64) -> (Option<f64>, Option<f64>, Option<String>) {
     let host = (read_io_pressure_full_pct(&paths.proc_root), read_memory_pressure_full_pct(&paths.proc_root));
-    if stall.scope != "node" {
-        if let Some(dir) = paths.local_cgroup_root.clone().or_else(|| detect_self_cgroup_path(paths)) {
-            let (io, mem) = (read_psi_full_avg60(&dir.join("io.pressure")), read_psi_full_avg60(&dir.join("memory.pressure")));
-            if io.is_some() || mem.is_some() {
-                let own = (exclude_self_stall(io, &read_attempt_psi(&dir, "io.pressure"), host.0),
-                    exclude_self_stall(mem, &read_attempt_psi(&dir, "memory.pressure"), host.1));
-                return scoped_stall(&stall, own, host);
-            }
+    if let Some(dir) = paths.local_cgroup_root.clone().or_else(|| detect_self_cgroup_path(paths)) {
+        let (io, mem) = (read_psi_full_avg60(&dir.join("io.pressure")), read_psi_full_avg60(&dir.join("memory.pressure")));
+        if io.is_some() || mem.is_some() {
+            let own = (exclude_self_stall(io, &read_attempt_psi(&dir, "io.pressure"), host.0),
+                exclude_self_stall(mem, &read_attempt_psi(&dir, "memory.pressure"), host.1));
+            return scoped_stall(host_io_bar, own, host);
         }
     }
     (host.0, host.1, Some("node".to_owned()))
 }
 
-/// Under scope fab, fab's own figure (`own`, without an attempt stalling alone), unless the host's own I/O full
-/// avg60 is past placement.host_io_pressure_max_pct: then the node reads stalled at the host's figure (source
-/// "host").
-fn scoped_stall(stall: &StallScope, own: (Option<f64>, Option<f64>), host: (Option<f64>, Option<f64>)) -> (Option<f64>, Option<f64>, Option<String>) {
-    match host.0.filter(|h| stall.host_io_bar > 0.0 && h.is_finite() && *h > stall.host_io_bar && own.0.is_none_or(|o| *h > o)) {
+/// Fab's own figure (`own`, without an attempt stalling alone), unless the host's own I/O full avg60 is past
+/// placement.host_io_pressure_max_pct: then the node reads stalled at the host's figure (source "host").
+fn scoped_stall(host_io_bar: f64, own: (Option<f64>, Option<f64>), host: (Option<f64>, Option<f64>)) -> (Option<f64>, Option<f64>, Option<String>) {
+    match host.0.filter(|h| host_io_bar > 0.0 && h.is_finite() && *h > host_io_bar && own.0.is_none_or(|o| *h > o)) {
         Some(h) => (Some(h), own.1, Some("host".to_owned())),
         // Without slice I/O, use node I/O even with the override off; keep slice memory.
         None if own.0.is_none() && host.0.is_some() => (host.0, own.1, Some("node".to_owned())),
@@ -472,6 +448,8 @@ pub struct RemoteAnswer {
     pub boot_id: String,
     /// `book_hold KEY LIST`: the CPUs the node holds for each booking of fixed cores (own_cores::BOOK_CORES_SH).
     pub book_holds: BTreeMap<String, String>,
+    /// `outside_mem BYTES PATH`: what each cgroup outside fab's slices holds that the kernel cannot drop, from a GiB up.
+    pub outside_mem: BTreeMap<String, u64>,
     pub load_1m: Option<f64>,
     pub mem_avail_bytes: Option<u64>,
     /// A probe tried to read usable memory and failed, unlike a legacy reply without the tag.
@@ -494,8 +472,8 @@ pub struct RemoteAnswer {
     /// (`<work volume>/fab-spill/.target`) as its last exit left it; None when the answer read no work volume. Never
     /// credited against the hot store's free space, whose slots go by the same names.
     pub work_slot_idle_bytes: Option<BTreeMap<String, u64>>,
-    /// `io_psi_full_avg60`: the node-wide I/O full stall, whatever placement.stall_psi_scope reads for the node's own
-    /// stall; the overflow volume's health bar reads it (engine overflow_health, placement.overflow_max_io_full_pct).
+    /// `io_psi_full_avg60`: the node-wide I/O full stall, whatever is read for the node's own
+    /// stall; the overflow volume's health bar reads it (engine overflow_health, OVERFLOW_MAX_IO_FULL_PCT).
     pub host_io_full_pct: Option<f64>,
     /// `slot_now_kb ATT KB`: each running attempt's leased warm slot as this answer read it, after its free space
     /// (SlotNow); an attempt whose du did not finish is absent.
@@ -645,16 +623,13 @@ fn attempt_pcts(lines: &[&str], tag: &str) -> Vec<f64> {
     words.into_iter().filter(|w| *w != "-").map(psi_pct).collect::<Option<Vec<f64>>>().unwrap_or_default()
 }
 
-pub fn remote_stall_psi(lines: &[&str], stall: impl Into<StallScope>) -> (Option<f64>, Option<f64>, Option<String>) {
-    let stall = stall.into();
+pub fn remote_stall_psi(lines: &[&str], host_io_bar: f64) -> (Option<f64>, Option<f64>, Option<String>) {
     let (io, mem) = (tagged_pct(lines, "io_psi_full_avg60"), tagged_pct(lines, "mem_psi_full_avg60"));
-    if stall.scope != "node" {
-        let (own_io, own_mem) = (own_pct(lines, "fab_io_psi_full_avg60"), own_pct(lines, "fab_mem_psi_full_avg60"));
-        if own_io.is_some() || own_mem.is_some() {
-            let own = (exclude_self_stall(own_io, &attempt_pcts(lines, "fab_att_io_psi_full_avg60"), io),
-                exclude_self_stall(own_mem, &attempt_pcts(lines, "fab_att_mem_psi_full_avg60"), mem));
-            return scoped_stall(&stall, own, (io, mem));
-        }
+    let (own_io, own_mem) = (own_pct(lines, "fab_io_psi_full_avg60"), own_pct(lines, "fab_mem_psi_full_avg60"));
+    if own_io.is_some() || own_mem.is_some() {
+        let own = (exclude_self_stall(own_io, &attempt_pcts(lines, "fab_att_io_psi_full_avg60"), io),
+            exclude_self_stall(own_mem, &attempt_pcts(lines, "fab_att_mem_psi_full_avg60"), mem));
+        return scoped_stall(host_io_bar, own, (io, mem));
     }
     let source = (io.is_some() || mem.is_some()).then(|| "node".to_owned());
     (io, mem, source)
@@ -723,12 +698,11 @@ fn scan_browsers_dir(dir: &Path) -> Vec<String> {
     found.into_iter().collect()
 }
 
-/// A remote probe's reply read as an outcome under `placement.stall_psi_scope`: `None` is a probe its deadline
+/// A remote probe's reply read as an outcome: `None` is a probe its deadline
 /// ended unanswered.
-pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u64, timeout_ms: u64, stall: impl Into<StallScope>) -> ProbeOutcome {
+pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u64, timeout_ms: u64, host_io_bar: f64) -> ProbeOutcome {
     // Callers with only a duration round out the fractional millisecond. The live runner records the exact start.
     let start = now_ms().saturating_sub(elapsed_ms.saturating_add(1));
-    let stall = stall.into();
     match reply {
         None => ProbeOutcome::TimedOut { elapsed_ms, timeout_ms },
         Some(Err(err)) if err.message.contains("timed out") => ProbeOutcome::TimedOut { elapsed_ms, timeout_ms },
@@ -775,12 +749,13 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
                 .and_then(|(s, a, d)| Some((s.checked_mul(1024)?, a.checked_mul(1024)?, d)));
             let work_disk_mount = work_disk_bytes.and(work_words.as_deref())
                 .and_then(|w| w.get(3..)).map(|m| m.join(" ")).filter(|m| m.starts_with('/'));
-            let (io_pressure_full_pct, memory_pressure_full_pct, stall_source) = remote_stall_psi(&tags, &stall);
+            let (io_pressure_full_pct, memory_pressure_full_pct, stall_source) = remote_stall_psi(&tags, host_io_bar);
             ProbeOutcome::Answered(RemoteAnswer {
                 boot_id: boot.to_owned(), load_1m, mem_avail_bytes, memory_unread: memory.is_some() && mem_avail_bytes.is_none(),
                 hot_disk_bytes, hot_disk_mount, io_next_job_pct: next_job_stall(&tags), work_disk_bytes, work_disk_mount, work_slot_idle_bytes: idle_lines(&tags, "work_slot_idle"),
                 host_io_full_pct: tagged_pct(&tags, "io_psi_full_avg60"),
                 book_holds: tags.iter().filter_map(|l| l.strip_prefix("book_hold ")?.split_once(' ')).map(|(k, c)| (k.to_owned(), c.to_owned())).collect(),
+                outside_mem: tags.iter().filter_map(|l| l.strip_prefix("outside_mem ")?.split_once(' ')).filter_map(|(b, path)| Some((path.to_owned(), b.parse().ok()?))).collect(),
                 slot_now_bytes: slot_now_lines(&tags), slot_idle_bytes: slot_idle_lines(&tags), slot_held: slot_held_lines(&tags), hot_io: hot_io(&tags, boot),
                 hot_io_memory: matches!(tagged(&tags, "hot_io_memory").as_deref(), Some(["1"]))
                     && !tags.iter().any(|line| line.starts_with("hot_io ")),
@@ -832,9 +807,9 @@ impl RustTargetInventory {
 
     /// Each reading, in PROBE_CAPABILITIES order.
     fn readings(self) -> [Value; PROBE_CAPABILITIES.len()] {
-        let [sandbox, root, userns, user_manager, os, docker] = self.job_asks;
+        let [sandbox, root, userns, os, docker] = self.job_asks;
         [self.default_targets, self.toolchain_targets, self.browsers, self.probes, self.host_facts, self.lean_toolchains,
-            sandbox, root, userns, user_manager, os, docker]
+            sandbox, root, userns, os, docker]
     }
 }
 
@@ -851,7 +826,7 @@ pub trait NodeProber: Send + Sync {
 pub struct LocalHostProber {
     paths: SensorPaths, local_hosts: HashSet<String>,
     prev_stat: Mutex<HashMap<String, CpuStatSample>>,
-    initial_delta_delay: Duration, stall: StallScope,
+    initial_delta_delay: Duration, host_io_bar: f64,
     browsers_dir: Option<PathBuf>,
     inventory_script: String,
 }
@@ -865,13 +840,13 @@ impl LocalHostProber {
         if let Some(sys_host) = read_system_hostname(&paths.proc_root) { hosts.insert(sys_host); }
         let browsers_dir = crate::node_runner::configured_browsers_dir(cfg).and_then(|d| resolve_local_browsers_dir(&d));
         let caps = requirements::capability_probes_sh(cfg.extra.get(requirements::CAPABILITY_PROBES_SETTING), requirements::configured_userns_helper(&cfg.extra)).unwrap_or_default();
-        Self { paths, local_hosts: hosts, prev_stat: Mutex::new(HashMap::new()), initial_delta_delay: Duration::from_millis(cfg.probe_initial_delta_ms), stall: StallScope::of(cfg), browsers_dir,
+        Self { paths, local_hosts: hosts, prev_stat: Mutex::new(HashMap::new()), initial_delta_delay: Duration::from_millis(cfg.probe_initial_delta_ms), host_io_bar: cfg.host_io_pressure_max_pct, browsers_dir,
             inventory_script: format!("{caps}\n{RUST_TARGET_SH}") }
     }
 
     pub fn with_paths(paths: SensorPaths, local_hosts: impl IntoIterator<Item = String>, initial_delta_delay: Duration) -> Self {
         let browsers_dir = resolve_local_browsers_dir(crate::node_runner::DEFAULT_BROWSERS_DIR);
-        Self { paths, local_hosts: local_hosts.into_iter().collect(), prev_stat: Mutex::new(HashMap::new()), initial_delta_delay, stall: StallScope::from("fab"), browsers_dir,
+        Self { paths, local_hosts: local_hosts.into_iter().collect(), prev_stat: Mutex::new(HashMap::new()), initial_delta_delay, host_io_bar: DEFAULT_HOST_IO_BAR, browsers_dir,
             inventory_script: format!("{}\n{RUST_TARGET_SH}", requirements::capability_probes_sh(None, "").unwrap_or_default()) }
     }
 
@@ -879,7 +854,7 @@ impl LocalHostProber {
     pub fn sample_host(&self, host: &str, timeout: Duration) -> NodeProbeReading {
         let (load, psi, threads) = (read_loadavg(&self.paths.proc_root), read_cpu_pressure_some_pct(&self.paths.proc_root), read_cpu_threads(&self.paths.proc_root));
         let (cgroup_weight, measured_idle_pct) = (read_cgroup_weight(&self.paths), self.sample_idle_pct(host, timeout));
-        let (io_pressure_full_pct, memory_pressure_full_pct, stall_source) = read_stall_psi(&self.paths, &self.stall);
+        let (io_pressure_full_pct, memory_pressure_full_pct, stall_source) = read_stall_psi(&self.paths, self.host_io_bar);
         NodeProbeReading {
             host: host.to_owned(), measured_at_ms: now_ms(),
             measured_load_1m: load.map(|(l1, _)| l1), measured_load_5m: load.map(|(_, l5)| l5),
@@ -969,7 +944,7 @@ pub(crate) const WORK_DISK_KEY: &str = "work_disk";
 /// In the work volume's record: each unleased warm slot on it by name, as its last exit left it (`work_slot_idle`).
 pub(crate) const WORK_SLOT_IDLE_KEY: &str = "slot_idle_bytes";
 /// A node record's node-wide I/O full stall (avg60 %) as its last answered probe read it, `{pct, at_ms}`, the probe's
-/// `io_psi_full_avg60` whatever placement.stall_psi_scope reads for its own stall (engine overflow_health).
+/// `io_psi_full_avg60` whatever is read for its own stall (engine overflow_health).
 pub(crate) const HOST_IO_FULL_KEY: &str = "host_io_full";
 /// A node record whose I/O stall was one job's while its hot disk wrote quickly (engine one_jobs_stall): `{io_pct, fsync_ms}`,
 /// the stall as the slice read it and the small synced write's wait. Its `io_pressure_full_pct` is then the next job's.
@@ -1100,6 +1075,9 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
                 Some(l1) => { node.extra.insert(REMOTE_PROBE_LOAD_KEY.to_owned(), json!(l1)); }
                 None => { node.extra.remove(REMOTE_PROBE_LOAD_KEY); }
             }
+            // Beside the free memory of the same answer, never an older one: a server that ended gave its part back there.
+            if answer.outside_mem.is_empty() { node.extra.remove(OUTSIDE_MEM_KEY); }
+            else { node.extra.insert(OUTSIDE_MEM_KEY.to_owned(), json!(answer.outside_mem)); }
             if let Some(mem) = answer.mem_avail_bytes.filter(|&b| b > 0) {
                 node.memory_available_bytes = mem;
                 node.extra.remove(MEMORY_UNREAD_KEY);
@@ -1509,7 +1487,7 @@ fn timely_probe(started: Instant, answered_at: Instant, deadline: Duration) -> O
 
 /// Tools, versions, kernel modules and what the login may do change with a person's act, so a probe does not ask them each
 /// time: only on a new boot, after a silence, when placement or a failed job wants them (`ask_tools_again`), and every
-/// TOOLS_EVERY_S. An asking that brought no whole answer is repeated at the probe's own pace doubled each time.
+/// TOOLS_EVERY_PROBES. An asking that brought no whole answer is repeated at the probe's own pace doubled each time.
 #[derive(Clone)]
 struct ToolsPace { every_ms: u64, interval_ms: u64, asks: String }
 
@@ -1527,9 +1505,8 @@ fn tools_read(node: &NodeRecord) -> Option<ToolsRead> { serde_json::from_value(n
 
 impl ToolsPace {
     fn of(config: &FabConfig) -> Self {
-        let every_s = config.extra.get(TOOLS_EVERY_S).and_then(Value::as_u64).unwrap_or(DEFAULT_TOOLS_EVERY_S);
         let asks = requirements::capability_probes_sh(config.extra.get(requirements::CAPABILITY_PROBES_SETTING), requirements::configured_userns_helper(&config.extra)).unwrap_or_default() + RUST_TARGET_SH;
-        Self { every_ms: every_s.saturating_mul(1000), interval_ms: config.probe_interval_ms, asks: fleetd_infra::crypto::sha256_hex(asks.as_bytes())[..16].to_owned() }
+        Self { every_ms: config.probe_interval_ms.saturating_mul(TOOLS_EVERY_PROBES), interval_ms: config.probe_interval_ms, asks: fleetd_infra::crypto::sha256_hex(asks.as_bytes())[..16].to_owned() }
     }
 
     /// The boot whose readings still stand on NODE, None when its next probe asks.
@@ -1582,8 +1559,8 @@ pub struct NodeProbeRunner {
     contact: Arc<crate::node_contact::NodeContact>,
     /// The computers a job only visits (crate::visit): never probed, never fenced for having no inventory row.
     visited: HashSet<String>,
-    /// `placement.stall_psi_scope` and `placement.host_io_pressure_max_pct`, read over each remote answer's stall PSI (`remote_stall_psi`).
-    stall: StallScope,
+    /// `placement.host_io_pressure_max_pct`, read over each remote answer's stall PSI (`remote_stall_psi`).
+    host_io_bar: f64,
     probe_timeout_ms: u64,
     probe_interval_ms: u64,
     tools: ToolsPace,
@@ -1604,7 +1581,7 @@ impl NodeProbeRunner {
         Self {
             store, engine, prober, remote: None, contact: Arc::clone(&config.node_contact),
             visited: crate::visit::rows(config).0.into_keys().collect(),
-            stall: StallScope::of(config),
+            host_io_bar: config.host_io_pressure_max_pct,
             probe_timeout_ms: config.probe_timeout_ms,
             probe_interval_ms: config.probe_interval_ms,
             tools: ToolsPace::of(config),
@@ -1710,6 +1687,7 @@ impl NodeProbeRunner {
         if let (Some(remote), Ok(guard)) = (&self.remote, self.store.lock()) {
             remote.follow_cache_credit(guard.snapshot().settings.get(crate::node_runner::CACHE_CREDIT_PRESSURE));
         }
+        if let Some(remote) = &self.remote { remote.watch(&hosts.iter().filter(|(_, local)| !local).map(|(host, _)| host.clone()).collect::<Vec<_>>(), Arc::new(|| {})); }
 
         let timeout_ms = self.probe_timeout_ms.max(1);
         let timeout = Duration::from_millis(timeout_ms);
@@ -1736,10 +1714,10 @@ impl NodeProbeRunner {
                 if earlier.hung(timeout) { already_hung.push((host, local)); }
                 continue;
             }
-            let (slot_w, prober, store, engine, in_flight, stopped, host_w, scope) = (
+            let (slot_w, prober, store, engine, in_flight, stopped, host_w, host_io_bar) = (
                 Arc::clone(&slot), Arc::clone(&self.prober), Arc::clone(&self.store),
                 Arc::clone(&self.engine), InFlight { host: host.clone(), slot: Arc::clone(&slot), in_flight: Arc::clone(&self.in_flight) },
-                Arc::clone(&self.stopped), host.clone(), self.stall.clone(),
+                Arc::clone(&self.stopped), host.clone(), self.host_io_bar,
             );
             let remote = if local { None } else { self.remote.clone() };
             let (contact, tools) = (Arc::clone(&self.contact), self.tools.clone());
@@ -1771,7 +1749,7 @@ impl NodeProbeRunner {
                     let (late, got) = (remaining().is_zero(), replies.remove(&host_w));
                     if late && matches!(&got, Some(Ok(out)) if out.rc == 0) { note_thrown(&store, &host_w, started.elapsed()); }
                     let reply = if late { None } else { got };
-                    let mut outcome = remote_outcome(reply.as_ref(), started.elapsed().as_millis() as u64, timeout_ms, &scope);
+                    let mut outcome = remote_outcome(reply.as_ref(), started.elapsed().as_millis() as u64, timeout_ms, host_io_bar);
                     let mut targets = reply.as_ref().and_then(|r| r.as_ref().ok()).map(remote_target_inventory).unwrap_or_default();
                     targets.asks = tools.asks;
                     if let ProbeOutcome::Answered(ref mut answer) = outcome {
@@ -1781,7 +1759,7 @@ impl NodeProbeRunner {
                         targets.probes = answer.probes.as_ref().map_or(Value::Null, |p| json!(p));
                     }
                     publish(&outcome, Some(targets));
-                    if matches!(outcome, ProbeOutcome::Answered(_)) { engine.give_dead_holds(&host_w); }
+                    if matches!(outcome, ProbeOutcome::Answered(_)) { engine.give_dead_holds(&host_w); engine.settle_silent(&host_w); }
                 } else {
                     let outcome = prober.probe(&host_w, timeout);
                     publish(&outcome, None);
@@ -2257,7 +2235,7 @@ mod remote_probe_tests {
     fn hot_io_parsers_take_no_missing_or_ambiguous_sample() {
         let sample = |tags: &str| {
             let out = ssh_ok(&format!("boot-a\n0 0 0 1/1 1\nhot_disk_kb 10 2\n{tags}\n"));
-            let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(out)), 1, 1000, "fab") else { panic!() };
+            let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(out)), 1, 1000, 0.0) else { panic!() };
             assert_eq!(a.hot_disk_bytes, Some((10240, 2048)));
             a.hot_io
         };
@@ -2284,7 +2262,7 @@ mod remote_probe_tests {
     #[test]
     fn remote_outcome_parses_boot_load_and_mem_avail_kb() {
         let with_mem = Ok(ssh_ok("boot-build-b\n2.35 1.80 1.20 2/300 42\nmem_avail_kb 67108864\n"));
-        match remote_outcome(Some(&with_mem), 12, 5000, "fab") {
+        match remote_outcome(Some(&with_mem), 12, 5000, 0.0) {
             ProbeOutcome::Answered(ans) => {
                 assert_eq!(ans.boot_id, "boot-build-b");
                 assert_eq!(ans.load_1m, Some(2.35));
@@ -2295,7 +2273,7 @@ mod remote_probe_tests {
 
         // Legacy 2-line probe output (no mem_avail_kb) stays valid with mem_avail_bytes = None.
         let legacy = Ok(ssh_ok("boot-legacy\n0.50 0.40 0.30 1/100 1\n"));
-        match remote_outcome(Some(&legacy), 10, 5000, "fab") {
+        match remote_outcome(Some(&legacy), 10, 5000, 0.0) {
             ProbeOutcome::Answered(ans) => {
                 assert_eq!(ans.boot_id, "boot-legacy");
                 assert_eq!(ans.load_1m, Some(0.5));
@@ -2306,7 +2284,7 @@ mod remote_probe_tests {
 
         // Zero or malformed mem_avail_kb and non-finite load are ignored cleanly.
         let bad = Ok(ssh_ok("boot-bad\nNaN 0.0 0.0 1/1 1\nmem_avail_kb 0\n"));
-        match remote_outcome(Some(&bad), 10, 5000, "fab") {
+        match remote_outcome(Some(&bad), 10, 5000, 0.0) {
             ProbeOutcome::Answered(ans) => {
                 assert_eq!(ans.load_1m, None);
                 assert_eq!(ans.mem_avail_bytes, None);
@@ -2319,20 +2297,18 @@ mod remote_probe_tests {
     fn remote_stall_psi_reads_fab_slices_first_then_node_wide() {
         let lines = |s: &'static str| s.lines().collect::<Vec<&str>>();
         let both = lines("io_psi_full_avg60 1.00\nmem_psi_full_avg60 2.00\nfab_io_psi_full_avg60 93.79 0.00\nfab_mem_psi_full_avg60 0.00 -\n");
-        assert_eq!(remote_stall_psi(&both, "fab"), (Some(93.79), Some(0.0), Some("fab".to_owned())), "the highest fab slice; '-' unread");
-        assert_eq!(remote_stall_psi(&both, ""), (Some(93.79), Some(0.0), Some("fab".to_owned())), "an empty scope is fab's (55b6d1c52693)");
-        assert_eq!(remote_stall_psi(&both, "node"), (Some(1.0), Some(2.0), Some("node".to_owned())));
+        assert_eq!(remote_stall_psi(&both, 0.0), (Some(93.79), Some(0.0), Some("fab".to_owned())), "the highest fab slice; '-' unread");
         let unread = lines("io_psi_full_avg60 30.00\nmem_psi_full_avg60 -\nfab_io_psi_full_avg60 -\nfab_mem_psi_full_avg60 -\n");
-        assert_eq!(remote_stall_psi(&unread, "fab"), (Some(30.0), None, Some("node".to_owned())), "no fab figure read: node-wide");
-        assert_eq!(remote_stall_psi(&lines("boot\n"), "fab"), (None, None, None), "an older probe says no source");
+        assert_eq!(remote_stall_psi(&unread, 0.0), (Some(30.0), None, Some("node".to_owned())), "no fab figure read: node-wide");
+        assert_eq!(remote_stall_psi(&lines("boot\n"), 0.0), (None, None, None), "an older probe says no source");
         let bad = lines("io_psi_full_avg60 7\nio_psi_full_avg60 8\nmem_psi_full_avg60 nan\nfab_io_psi_full_avg60 3 x\n");
-        assert_eq!(remote_stall_psi(&bad, "fab"), (None, None, None), "duplicate, non-finite and malformed figures are unknown");
+        assert_eq!(remote_stall_psi(&bad, 0.0), (None, None, None), "duplicate, non-finite and malformed figures are unknown");
     }
 
     #[test]
     fn remote_outcome_reads_stall_psi_and_a_rust_target_record_after_it() {
         let reply = ssh_ok("boot-build-io\n91.0 80.0 60.0 9/900 1\nmem_avail_kb 1024\ncpu_psi_some_avg10 2.50\nio_psi_full_avg60 89.50\nmem_psi_full_avg60 0.00\nfab_io_psi_full_avg60 93.79 0.00\nfab_mem_psi_full_avg60 0.00 0.00\nrust_target installed\nx86_64-unknown-linux-gnu\nrust_target end\n");
-        match remote_outcome(Some(&Ok(reply.clone())), 10, 5000, "fab") {
+        match remote_outcome(Some(&Ok(reply.clone())), 10, 5000, 0.0) {
             ProbeOutcome::Answered(ans) => {
                 assert_eq!((ans.load_1m, ans.mem_avail_bytes, ans.cpu_pressure_some_pct), (Some(91.0), Some(1024 * 1024), Some(2.5)));
                 assert_eq!((ans.io_pressure_full_pct, ans.memory_pressure_full_pct, ans.stall_source.as_deref()), (Some(93.79), Some(0.0), Some("fab")));
@@ -2344,7 +2320,7 @@ mod remote_probe_tests {
             "host": "build-io", "total_cores": 48, "status": "online",
             "labels": {}, "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
         })).unwrap();
-        apply_probe_outcome(&mut node, &remote_outcome(Some(&Ok(reply)), 10, 5000, "fab"));
+        apply_probe_outcome(&mut node, &remote_outcome(Some(&Ok(reply)), 10, 5000, 0.0));
         assert_eq!((node.io_pressure_full_pct, node.stall_source.as_deref()), (Some(93.79), Some("fab")));
         assert_eq!(node.measured_at_ms, None, "a remote answer is no measured idle reading");
         apply_probe_outcome(&mut node, &ProbeOutcome::Unreachable { reason: "ssh refused".into() });
@@ -2412,7 +2388,7 @@ mod remote_probe_tests {
             let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore(snap))));
             let engine = Arc::new(JobEngine::new(cfg, store.clone(), Arc::new(crate::engine::LocalProcessExecutor::new(dir.join("results"), 1))));
             let reply = ssh_ok(&format!("boot-w\n8.0 8.0 8.0 9/900 1\nhot_disk_kb 1000 400 /hot disk\nio_psi_full_avg60 27.00\nmem_psi_full_avg60 0.00\nfab_io_psi_full_avg60 24.40\nfab_att_io_psi_full_avg60{attempts}\nfab_mem_psi_full_avg60 0.00\n"));
-            let outcome = remote_outcome(Some(&Ok(reply)), 10, 5000, "fab");
+            let outcome = remote_outcome(Some(&Ok(reply)), 10, 5000, 0.0);
             NodeProbeRunner::commit_outcome(&store, &engine, "worker", &outcome, 0, None, false);
             let node = store.lock().unwrap().snapshot().nodes["worker"].clone();
             assert_eq!(node.extra.contains_key(ONE_JOB_STALL_KEY), node.io_pressure_full_pct != Some(24.4));
@@ -2427,7 +2403,6 @@ mod remote_probe_tests {
         assert_eq!(judged(quick.clone(), 3600, one, on.clone()), held, "a stale reading");
         assert_eq!(judged(quick.clone(), 60, " 41.20 -", on.clone()), held, "an attempt unread");
         assert_eq!(judged(quick.clone(), 60, "", on.clone()), held, "no attempt named");
-        assert_eq!(judged(quick.clone(), 60, one, json!({"placement.disk_stall_fsync_ms": 0})), held, "switched off");
         assert_eq!(judged(quick, 60, one, json!({"placement.overflow_health_file": ""})), held, "no readings file");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2463,27 +2438,25 @@ mod remote_probe_tests {
         for want in ["cpu_psi_some_avg10 2.50", "io_psi_full_avg60 89.50", "mem_psi_full_avg60 0.00", "fab_io_psi_full_avg60 93.79 0.00", "fab_mem_psi_full_avg60 0.00 -"] {
             assert!(tags.contains(&want), "{want:?} in {out}");
         }
-        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(93.79), Some(0.0), Some("fab".to_owned())));
+        assert_eq!(remote_stall_psi(&tags, 0.0), (Some(93.79), Some(0.0), Some("fab".to_owned())));
         let nested = slice.join("fab-build.slice/fab-build-heavy.slice");
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("io.pressure"), psi("84.00", "83.79")).unwrap();
         let nested_out = run("fab-build-heavy.slice");
         let tags: Vec<&str> = nested_out.lines().skip(2).collect();
-        let bar_off = StallScope { scope: "fab".into(), host_io_bar: 0.0 };
-        assert_eq!(remote_stall_psi(&tags, &bar_off), (Some(83.79), None, Some("fab".to_owned())));
-        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(83.79), None, Some("fab".to_owned())), "the shipped host bar is off: the slice decides");
-        let bar25 = StallScope { scope: "fab".into(), host_io_bar: 25.0 };
-        assert_eq!(remote_stall_psi(&tags, &bar25), (Some(89.5), None, Some("host".to_owned())), "the host's 89.5 is past a bar of 25 and above the slice");
+        assert_eq!(remote_stall_psi(&tags, 0.0), (Some(83.79), None, Some("fab".to_owned())), "the shipped host bar is off: the slice decides");
+        let bar25 = 25.0;
+        assert_eq!(remote_stall_psi(&tags, bar25), (Some(89.5), None, Some("host".to_owned())), "the host's 89.5 is past a bar of 25 and above the slice");
         let invalid = run("../fab.slice");
         let tags: Vec<&str> = invalid.lines().skip(2).collect();
-        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(89.5), Some(0.0), Some("node".to_owned())));
+        assert_eq!(remote_stall_psi(&tags, 0.0), (Some(89.5), Some(0.0), Some("node".to_owned())));
         // No slice of that name: no fab job runs there to stall, 0; no cgroup v2 tree: unknown, node-wide.
         assert!(run("gone.slice").lines().any(|l| l == "fab_io_psi_full_avg60 0"), "an absent slice reads 0");
         fs::remove_file(cg.join("cgroup.controllers")).unwrap();
         let no_tree = run("fab.slice");
         let tags: Vec<&str> = no_tree.lines().skip(2).collect();
         assert!(tags.contains(&"fab_io_psi_full_avg60 -"), "{no_tree}");
-        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(89.5), Some(0.0), Some("node".to_owned())));
+        assert_eq!(remote_stall_psi(&tags, 0.0), (Some(89.5), Some(0.0), Some("node".to_owned())));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2514,7 +2487,7 @@ mod remote_probe_tests {
         let tags: Vec<&str> = idle.lines().skip(2).collect();
         assert!(tags.contains(&"fab_io_psi_full_avg60 0"), "{idle}");
         assert!(tags.contains(&"fab_mem_psi_full_avg60 0"), "{idle}");
-        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(0.0), Some(0.0), Some("fab".to_owned())));
+        assert_eq!(remote_stall_psi(&tags, 0.0), (Some(0.0), Some(0.0), Some("fab".to_owned())));
         // Systemd host whose login has no user@$UID.service (even if a system fab.slice exists): jobs run outside fab.slice -> unknown -> node-wide.
         fs::remove_dir_all(&user_mgr).unwrap();
         fs::create_dir_all(cg.join("fab.slice")).unwrap();
@@ -2524,7 +2497,7 @@ mod remote_probe_tests {
         let tags: Vec<&str> = unmanaged.lines().skip(2).collect();
         assert!(tags.contains(&"fab_io_psi_full_avg60 -"), "{unmanaged}");
         assert!(tags.contains(&"fab_mem_psi_full_avg60 -"), "{unmanaged}");
-        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(89.5), Some(42.0), Some("node".to_owned())));
+        assert_eq!(remote_stall_psi(&tags, 0.0), (Some(89.5), Some(42.0), Some("node".to_owned())));
         // Sliceless init (no user.slice, no fab.slice): unknown -> node-wide stall PSI, never false 0.
         fs::remove_dir_all(cg.join("user.slice")).unwrap();
         fs::remove_dir_all(cg.join("fab.slice")).unwrap();
@@ -2532,7 +2505,7 @@ mod remote_probe_tests {
         let tags: Vec<&str> = sliceless.lines().skip(2).collect();
         assert!(tags.contains(&"fab_io_psi_full_avg60 -"), "{sliceless}");
         assert!(tags.contains(&"fab_mem_psi_full_avg60 -"), "{sliceless}");
-        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(89.5), Some(42.0), Some("node".to_owned())));
+        assert_eq!(remote_stall_psi(&tags, 0.0), (Some(89.5), Some(42.0), Some("node".to_owned())));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2574,25 +2547,25 @@ mod remote_probe_tests {
         let mut got: Vec<&str> = atts.split_whitespace().skip(1).collect();
         got.sort_unstable();
         assert_eq!(got, ["0.00", "0.10", "53.00"], "{out}");
-        let (_, mem, source) = remote_stall_psi(&tags, "fab");
+        let (_, mem, source) = remote_stall_psi(&tags, 0.0);
         assert_eq!((mem, source.as_deref()), (Some(0.4), Some("fab")), "the stalling attempt is excluded: the host's 0.40 over the calm siblings");
         assert!(mem.unwrap() <= bar, "a new job is admitted at bar {bar}");
-        assert_eq!(read_stall_psi(&SensorPaths { proc_root: dir.clone(), local_cgroup_root: Some(slice.clone()), ..SensorPaths::default() }, "fab").1,
+        assert_eq!(read_stall_psi(&SensorPaths { proc_root: dir.clone(), local_cgroup_root: Some(slice.clone()), ..SensorPaths::default() }, 0.0).1,
             Some(0.4), "the local reading keeps the same rule");
         // Real host-wide pressure still refuses: the slice's 38 stands (never more than the slice read).
         fs::write(pp.join("memory"), psi("40.00")).unwrap();
         let out = run();
         let tags: Vec<&str> = out.lines().skip(2).collect();
-        assert_eq!(remote_stall_psi(&tags, "fab").1, Some(38.0), "{out}");
+        assert_eq!(remote_stall_psi(&tags, 0.0).1, Some(38.0), "{out}");
         // Every attempt stalling (a node-wide collapse in fab's slice): no sibling reads calm, the slice's figure stands.
         fs::write(pp.join("memory"), psi("0.40")).unwrap();
         for s in ["fab-att_calm1.scope", "fab-att_calm2.scope"] { fs::write(slice.join(s).join("memory.pressure"), psi("41.00")).unwrap(); }
         let out = run();
         let tags: Vec<&str> = out.lines().skip(2).collect();
-        assert_eq!(remote_stall_psi(&tags, "fab").1, Some(38.0), "{out}");
+        assert_eq!(remote_stall_psi(&tags, 0.0).1, Some(38.0), "{out}");
         // An older probe with no attempt lines reads the slice as before.
         let old: Vec<&str> = tags.iter().copied().filter(|l| !l.starts_with("fab_att_")).collect();
-        assert_eq!(remote_stall_psi(&old, "fab").1, Some(38.0));
+        assert_eq!(remote_stall_psi(&old, 0.0).1, Some(38.0));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2600,17 +2573,16 @@ mod remote_probe_tests {
     #[test]
     fn a_host_io_stall_past_its_own_bar_counts_and_one_under_it_does_not() {
         let lines = |s: &'static str| s.lines().collect::<Vec<&str>>();
-        assert_eq!((crate::FabConfig::default().stall_psi_scope.as_str(), crate::FabConfig::default().host_io_pressure_max_pct), ("fab", 0.0));
-        let bar25 = StallScope { scope: "fab".into(), host_io_bar: 25.0 };
+        assert_eq!(crate::FabConfig::default().host_io_pressure_max_pct, 0.0);
+        let bar25 = 25.0;
         let stalled = lines("io_psi_full_avg60 27.00\nmem_psi_full_avg60 0.00\nfab_io_psi_full_avg60 3.00\nfab_mem_psi_full_avg60 0.00\n");
-        assert_eq!(remote_stall_psi(&stalled, &bar25), (Some(27.0), Some(0.0), Some("host".to_owned())), "host 27 past a bar of 25: stalled");
+        assert_eq!(remote_stall_psi(&stalled, bar25), (Some(27.0), Some(0.0), Some("host".to_owned())), "host 27 past a bar of 25: stalled");
         let busy = lines("io_psi_full_avg60 15.00\nmem_psi_full_avg60 0.00\nfab_io_psi_full_avg60 3.00\nfab_mem_psi_full_avg60 0.00\n");
-        assert_eq!(remote_stall_psi(&busy, &bar25), (Some(3.0), Some(0.0), Some("fab".to_owned())), "host 15 under its bar: the slice's calm 3");
-        assert_eq!(remote_stall_psi(&stalled, "fab"), (Some(3.0), Some(0.0), Some("fab".to_owned())), "the shipped bar 0: off, slice reading");
-        assert_eq!(remote_stall_psi(&busy, "node"), (Some(15.0), Some(0.0), Some("node".to_owned())), "scope node reads the host at the slice bar");
+        assert_eq!(remote_stall_psi(&busy, bar25), (Some(3.0), Some(0.0), Some("fab".to_owned())), "host 15 under its bar: the slice's calm 3");
+        assert_eq!(remote_stall_psi(&stalled, 0.0), (Some(3.0), Some(0.0), Some("fab".to_owned())), "the shipped bar 0: off, slice reading");
         // An attempt stalling alone is still excluded; the host bar never touches memory.
         let alone = lines("io_psi_full_avg60 0.40\nmem_psi_full_avg60 0.40\nfab_io_psi_full_avg60 0.00\nfab_mem_psi_full_avg60 38.00\nfab_att_mem_psi_full_avg60 53.00 0.00\n");
-        assert_eq!(remote_stall_psi(&alone, "fab").1, Some(0.4));
+        assert_eq!(remote_stall_psi(&alone, 0.0).1, Some(0.4));
     }
 
     #[test]
@@ -2633,18 +2605,18 @@ mod remote_probe_tests {
             assert!(out.status.success(), "{out:?}");
             String::from_utf8(out.stdout).unwrap()
         };
-        let shipped = StallScope::of(&crate::FabConfig::default());
+        let shipped = crate::FabConfig::default().host_io_pressure_max_pct;
         // (a) the host at 64 from a disk fab never touches, fab's slice calm at 2.49: the slice's figure.
         fs::write(slice.join("io.pressure"), psi("2.62", "2.49")).unwrap();
         let out = run();
         let tags: Vec<&str> = out.lines().skip(2).collect();
         assert!(tags.contains(&"io_psi_full_avg60 64.00"), "{out}");
-        assert_eq!(remote_stall_psi(&tags, &shipped), (Some(2.49), Some(0.0), Some("fab".to_owned())), "{out}");
+        assert_eq!(remote_stall_psi(&tags, shipped), (Some(2.49), Some(0.0), Some("fab".to_owned())), "{out}");
         // (b) fab's own slice stalled at 47: still stalled, by its own figure.
         fs::write(slice.join("io.pressure"), psi("48.00", "47.00")).unwrap();
         let out = run();
         let tags: Vec<&str> = out.lines().skip(2).collect();
-        assert_eq!(remote_stall_psi(&tags, &shipped), (Some(47.0), Some(0.0), Some("fab".to_owned())), "{out}");
+        assert_eq!(remote_stall_psi(&tags, shipped), (Some(47.0), Some(0.0), Some("fab".to_owned())), "{out}");
         // (c) slice memory alone cannot stand in for missing slice I/O.
         fs::remove_file(slice.join("io.pressure")).unwrap();
         fs::write(slice.join("memory.pressure"), psi("3.00", "3.00")).unwrap();
@@ -2653,17 +2625,16 @@ mod remote_probe_tests {
         assert!(tags.contains(&"fab_io_psi_full_avg60 -"), "{out}");
         let paths = SensorPaths { proc_root: dir.clone(), local_cgroup_root: Some(slice.clone()), ..SensorPaths::default() };
         let fallback = (Some(64.0), Some(3.0), Some("node".to_owned()));
-        assert_eq!(remote_stall_psi(&tags, &shipped), fallback, "{out}");
-        assert_eq!(read_stall_psi(&paths, &shipped), fallback);
-        assert_eq!(remote_stall_psi(&tags, "node"), (Some(64.0), Some(0.0), Some("node".to_owned())));
-        let bar25 = StallScope { scope: "fab".into(), host_io_bar: 25.0 };
-        assert_eq!(remote_stall_psi(&tags, &bar25), (Some(64.0), Some(3.0), Some("host".to_owned())));
+        assert_eq!(remote_stall_psi(&tags, shipped), fallback, "{out}");
+        assert_eq!(read_stall_psi(&paths, shipped), fallback);
+        let bar25 = 25.0;
+        assert_eq!(remote_stall_psi(&tags, bar25), (Some(64.0), Some(3.0), Some("host".to_owned())));
         // (d) no slice figure readable (no cgroup v2 tree): node-wide, as before.
         fs::remove_file(cg.join("cgroup.controllers")).unwrap();
         let out = run();
         let tags: Vec<&str> = out.lines().skip(2).collect();
         assert!(tags.contains(&"fab_io_psi_full_avg60 -"), "{out}");
-        assert_eq!(remote_stall_psi(&tags, &shipped), (Some(64.0), Some(0.0), Some("node".to_owned())), "{out}");
+        assert_eq!(remote_stall_psi(&tags, shipped), (Some(64.0), Some(0.0), Some("node".to_owned())), "{out}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2685,7 +2656,7 @@ mod remote_probe_tests {
         })).unwrap();
         let parse = |boot: &str, cpu: u64, at_ms| {
             let out = ssh_ok(&format!("{boot}\n0\ncompute user {cpu} -\ncompute docker 0 -\n"));
-            let ProbeOutcome::Answered(mut a) = remote_outcome(Some(&Ok(out)), 1, 1000, "fab") else { panic!() };
+            let ProbeOutcome::Answered(mut a) = remote_outcome(Some(&Ok(out)), 1, 1000, 0.0) else { panic!() };
             a.at_ms = at_ms;
             ProbeOutcome::Answered(a)
         };
@@ -2710,7 +2681,7 @@ mod remote_probe_tests {
             "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0, "boot_id": "boot-a"
         })).unwrap();
         let out = ssh_ok("boot-a\n0\ncompute user 42 -\ncompute docker 8 -\n");
-        let ProbeOutcome::Answered(mut answer) = remote_outcome(Some(&Ok(out)), 1, 1000, "fab") else { panic!() };
+        let ProbeOutcome::Answered(mut answer) = remote_outcome(Some(&Ok(out)), 1, 1000, 0.0) else { panic!() };
         answer.at_ms = 1234;
         apply_probe_outcome(&mut node, &ProbeOutcome::Answered(answer));
         assert_eq!(node.extra.get("fence"), Some(&json!(1)));
@@ -2722,13 +2693,13 @@ mod remote_probe_tests {
         let mut node: NodeRecord = serde_json::from_value(json!({
             "host": "node-a", "total_cores": 32, "status": "online", "labels": {}, "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
         })).unwrap();
-        let parse = |s| remote_outcome(Some(&Ok(ssh_ok(s))), 1, 1000, "fab");
+        let parse = |s| remote_outcome(Some(&Ok(ssh_ok(s))), 1, 1000, 0.0);
         let good = parse("boot-a\n0\ncompute user 11 1\ncompute docker 12 2\n");
         let ProbeOutcome::Answered(mut bootless) = good.clone() else { panic!() };
         bootless.boot_id.clear();
         for outcome in [
             parse("boot-a\n0\n"), parse("boot-a\n0\ncompute user bad 1\ncompute docker 12 2\n"),
-            ProbeOutcome::Answered(bootless), remote_outcome(None, 1000, 1000, "fab"), parse(""),
+            ProbeOutcome::Answered(bootless), remote_outcome(None, 1000, 1000, 0.0), parse(""),
             ProbeOutcome::Measured(serde_json::from_value(json!({
                 "host":"node-a", "measured_at_ms":9876, "cgroup_weight":CgroupWeightReading::unknown(None)
             })).unwrap()),
@@ -2763,7 +2734,7 @@ mod remote_probe_tests {
         let out = run("fab-docker.slice");
         assert!(out.lines().any(|l| l == "compute user 123456789 4096"), "{out}");
         assert!(out.lines().any(|l| l == "compute docker 1000 8192"), "{out}");
-        let answered = match remote_outcome(Some(&Ok(ssh_ok(&out))), 1, 1000, "fab") { ProbeOutcome::Answered(a) => a, other => panic!("{other:?}") };
+        let answered = match remote_outcome(Some(&Ok(ssh_ok(&out))), 1, 1000, 0.0) { ProbeOutcome::Answered(a) => a, other => panic!("{other:?}") };
         let mut node: NodeRecord = serde_json::from_value(json!({
             "host": "node-a", "total_cores": 32, "status": "online", "labels": {}, "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
         })).unwrap();
@@ -2895,7 +2866,7 @@ mod remote_probe_tests {
         assert_eq!(slots.keys().map(String::as_str).collect::<Vec<_>>(), ["att_other"], "{shared}");
         let _ = fs::remove_dir_all(&dir);
 
-        let answered = |stdout: &str| match remote_outcome(Some(&Ok(ssh_ok(stdout))), 1, 1000, "fab") { ProbeOutcome::Answered(a) => a, other => panic!("{other:?}") };
+        let answered = |stdout: &str| match remote_outcome(Some(&Ok(ssh_ok(stdout))), 1, 1000, 0.0) { ProbeOutcome::Answered(a) => a, other => panic!("{other:?}") };
         let a = answered("boot-x\n1.0 1.0 1.0 1/1 1\nhot_disk_kb 1000 400\nslot_now_kb att_a 100\nslot_now_kb att_b -\nslot_now_kb att_c 5\nslot_now_kb att_c 6\nslot_now_kb att_d 7\nslot_now_kb att_d\n");
         assert_eq!(a.slot_now_bytes, BTreeMap::from([("att_a".to_owned(), 100 * 1024)]), "an unread or repeated attempt is absent");
         let mut node: NodeRecord = serde_json::from_value(json!({
@@ -2936,7 +2907,7 @@ mod remote_probe_tests {
     #[test]
     fn a_probes_cpu_window_is_the_remote_nodes_measured_idle_and_an_unread_one_clears_it() {
         assert!(crate::node_runner::PROBE_SH.contains("cpu_idle_pct"));
-        let answered = |stdout: &str| match remote_outcome(Some(&Ok(ssh_ok(stdout))), 1, 1000, "fab") { ProbeOutcome::Answered(a) => a, other => panic!("{other:?}") };
+        let answered = |stdout: &str| match remote_outcome(Some(&Ok(ssh_ok(stdout))), 1, 1000, 0.0) { ProbeOutcome::Answered(a) => a, other => panic!("{other:?}") };
         let read = answered("boot-build-b\n13.0 1.0 1.0 1/1 1\ncpu_idle_pct 64.50\n");
         assert_eq!(read.cpu_idle_pct, Some(64.5));
         assert_eq!(answered("boot-build-b\n1.0 1.0 1.0 1/1 1\ncpu_weight 100 1100\n").cpu_weights, Some((100, 1100)));
@@ -2982,7 +2953,7 @@ mod remote_probe_tests {
     fn a_probes_measured_hot_disk_replaces_the_inventory_figure_and_an_unread_one_fails_closed() {
         assert!(crate::node_runner::PROBE_SH.contains("hot_disk_kb"));
         let gib = 1024u64 * 1024 * 1024;
-        let answered = |stdout: &str| match remote_outcome(Some(&Ok(ssh_ok(stdout))), 1, 1000, "fab") { ProbeOutcome::Answered(a) => a, other => panic!("{other:?}") };
+        let answered = |stdout: &str| match remote_outcome(Some(&Ok(ssh_ok(stdout))), 1, 1000, 0.0) { ProbeOutcome::Answered(a) => a, other => panic!("{other:?}") };
         let a = answered(&format!("boot-build-b\n1.0 1.0 1.0 1/1 1\nhot_disk_kb {} {}\n", 890 * 1024 * 1024, 86 * 1024 * 1024));
         assert_eq!(a.hot_disk_bytes, Some((890 * gib, 86 * gib)));
         for bad in ["hot_disk_kb -", "hot_disk_kb 10", "hot_disk_kb 10 20", "hot_disk_kb 0 0"] {
@@ -3005,7 +2976,7 @@ mod remote_probe_tests {
             "host": "build-b", "total_cores": 32, "status": "online", "labels": {},
             "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
         })).unwrap();
-        let probe = |tags: &str| remote_outcome(Some(&Ok(ssh_ok(&format!("boot-x\n1.0 1.0 1.0 1/1 1\n{tags}\n")))), 1, 1000, "fab");
+        let probe = |tags: &str| remote_outcome(Some(&Ok(ssh_ok(&format!("boot-x\n1.0 1.0 1.0 1/1 1\n{tags}\n")))), 1, 1000, 0.0);
         let memory = probe("hot_io_memory 1");
         for other in [probe(""), probe("hot_io_memory 0"), probe("hot_io_memory 1 extra"),
                       probe("hot_io_memory 1\nhot_io_memory 1"), probe("hot_io_memory 1\nhot_io 8:0 1230"),
@@ -3025,7 +2996,7 @@ mod remote_probe_tests {
             let out = std::process::Command::new("bash").arg("-uc").arg(format!("CS=fab.slice\n{}", crate::node_runner::PROBE_SH))
                 .env("FABD_SYS_ROOT", &root).output().unwrap();
             assert!(out.status.success(), "{out:?}");
-            let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(ssh_ok(&String::from_utf8(out.stdout).unwrap()))), 1, 1000, "fab") else { panic!() };
+            let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(ssh_ok(&String::from_utf8(out.stdout).unwrap()))), 1, 1000, 0.0) else { panic!() };
             a.power_ac
         };
         assert_eq!(probe(), None, "missing power class is not proof of mains");
@@ -3070,7 +3041,7 @@ mod remote_probe_tests {
                 .env("FABD_PROC_ROOT", &proc).env("FABD_SYS_ROOT", root.join("sys")).env("FABD_CGROUP_ROOT", &cg)
                 .env("FABD_PRESSURE_ROOT", root.join("pressure")).env("HOME", &root).env("R", &root).output().unwrap();
             assert!(out.status.success(), "{out:?}");
-            let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(ssh_ok(&String::from_utf8(out.stdout).unwrap()))), 1, 1000, "fab") else { panic!() };
+            let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(ssh_ok(&String::from_utf8(out.stdout).unwrap()))), 1, 1000, 0.0) else { panic!() };
             assert_eq!(a.memory_unread, a.mem_avail_bytes.is_none(), "the probe must explicitly report failed reads");
             a.mem_avail_bytes.map(|b| b / 1024)
         };
@@ -3177,7 +3148,7 @@ mod remote_probe_tests {
                 .env("FABD_PRESSURE_ROOT", root.join("pressure")).env("FABD_PROBE_CPU_WINDOW_S", "0")
                 .env("HOME", &root).env("R", &root).output().unwrap();
             assert!(out.status.success(), "{out:?}");
-            let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(ssh_ok(&String::from_utf8(out.stdout).unwrap()))), 1, 1000, "fab") else { panic!() };
+            let ProbeOutcome::Answered(a) = remote_outcome(Some(&Ok(ssh_ok(&String::from_utf8(out.stdout).unwrap()))), 1, 1000, 0.0) else { panic!() };
             a.mem_avail_bytes.map(|b| b / 1024)
         };
         let probe = || probe_at(json!({}));
@@ -3240,7 +3211,7 @@ mod remote_probe_tests {
 
         // Present browsers_dir emits sorted valid <engine>-<build> dirs and ignores files/non-matching names.
         let stdout_present = run_probe(&login_home, ".cache/ms-playwright");
-        let out_present = remote_outcome(Some(&Ok(ssh_ok(&stdout_present))), 10, 5000, "fab");
+        let out_present = remote_outcome(Some(&Ok(ssh_ok(&stdout_present))), 10, 5000, 0.0);
         let ProbeOutcome::Answered(ref ans_present) = out_present else { panic!("expected Answered: {out_present:?}") };
         assert_eq!(ans_present.browsers, Some(vec!["chromium_headless_shell-1217".to_owned(), "firefox-1495".to_owned()]));
 
@@ -3262,7 +3233,7 @@ mod remote_probe_tests {
         fs::create_dir_all(&empty_home).unwrap();
         let stdout_missing = run_probe(&empty_home, ".cache/ms-playwright");
         assert!(stdout_missing.lines().any(|l| l == "browsers -"), "expected 'browsers -' in:\n{stdout_missing}");
-        let out_missing = remote_outcome(Some(&Ok(ssh_ok(&stdout_missing))), 10, 5000, "fab");
+        let out_missing = remote_outcome(Some(&Ok(ssh_ok(&stdout_missing))), 10, 5000, 0.0);
         let ProbeOutcome::Answered(ref ans_missing) = out_missing else { panic!("expected Answered: {out_missing:?}") };
         assert_eq!(ans_missing.browsers, Some(vec![]));
         apply_probe_outcome(&mut node, &out_missing);
@@ -3272,7 +3243,7 @@ mod remote_probe_tests {
 
         // Absent browsers tag -> None (unread).
         let stdout_absent = run_probe(&login_home, "");
-        let out_absent = remote_outcome(Some(&Ok(ssh_ok(&stdout_absent))), 10, 5000, "fab");
+        let out_absent = remote_outcome(Some(&Ok(ssh_ok(&stdout_absent))), 10, 5000, 0.0);
         let ProbeOutcome::Answered(ref ans_absent) = out_absent else { panic!("expected Answered: {out_absent:?}") };
         assert_eq!(ans_absent.browsers, None);
         let _ = fs::remove_dir_all(&dir);
@@ -3296,7 +3267,10 @@ mod remote_probe_tests {
                 .env("FABD_PROBE_CPU_WINDOW_S", "0").env("PATH", "/usr/bin:/bin").env("FAB_PROBE_ROOT", root)
                 .output().expect("run the probe");
             assert!(out.status.success(), "probe failed: {}", String::from_utf8_lossy(&out.stderr));
-            remote_target_inventory(&ssh_ok(&String::from_utf8(out.stdout).unwrap())).host_facts
+            let mut read = remote_target_inventory(&ssh_ok(&String::from_utf8(out.stdout).unwrap())).host_facts;
+            // fab_account is the login's name, which no root stands in for: on a node that runs jobs as fab, it is read.
+            if let Some(facts) = read.as_array_mut() { facts.retain(|f| f != "fab_account"); }
+            read
         };
         let kernel = String::from_utf8(std::process::Command::new("uname").arg("-r").output().unwrap().stdout).unwrap();
         let modules = |root: &Path| root.join("lib/modules").join(kernel.trim());
@@ -3407,7 +3381,7 @@ mod remote_probe_tests {
             n.extra.insert("capabilities".into(), Value::Object(PROBE_CAPABILITIES.into_iter().map(str::to_owned).zip(remote_target_inventory(reply).readings()).collect()));
             requirements::evidence(&n, need)
         };
-        let asks = ["sandbox=bwrap", "root=uid0", "userns=1", "user_manager=bus", "docker=socket"];
+        let asks = ["sandbox=bwrap", "root=uid0", "userns=1", "docker=socket"];
         // The box's own programs, as its login finds them; its socket stands where the login's manager keeps it.
         let (able, bare, old) = (dir.join("able"), dir.join("bare"), dir.join("old"));
         program(able.join("login/.local/bin/bwrap"), "exit 0");
@@ -3699,7 +3673,7 @@ mod remote_probe_tests {
     fn login_probe_answer(dir: &Path, home: &Path, cfg: &FabConfig) -> RemoteAnswer {
         let script = crate::node_runner::probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(cfg));
         let stdout = run_login_probe(&script, dir, home);
-        match remote_outcome(Some(&Ok(ssh_ok(&stdout))), 10, 5000, "fab") {
+        match remote_outcome(Some(&Ok(ssh_ok(&stdout))), 10, 5000, 0.0) {
             ProbeOutcome::Answered(a) => a,
             other => panic!("expected Answered: {other:?}\n{stdout}"),
         }

@@ -1,7 +1,7 @@
 
 use super::super::shared::{common_gitdir, realpath, train_root};
 use super::{git, homes, job, repogate, select, Push, RungSettings, Said, Unit};
-use crate::gate_reuse::PINNED_GIT;
+use super::git::PINNED_GIT;
 use fleetd_infra::crypto::{random_bytes, sha256_hex};
 use fleetd_infra::fs::{read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
 use serde_json::{json, Value};
@@ -191,7 +191,7 @@ fn runtime(s: &RungSettings) -> Option<String> {
         _ => return None,
     };
     let identity = json!([tool(&std::env::current_exe().ok()?)?, tool(&fab)?, runner, s.runner,
-        s.rust_test_threads, s.reruns, s.cores, s.cores_min, s.cores_follow, s.budget_s, s.audits_budget_s, s.answer_s]);
+        s.rust_test_threads, s.reruns, s.cores, s.cores_min, s.cores_follow, s.budget_s, s.audits_budget_s, super::ANSWER_S]);
     Some(sha256_hex(identity.to_string().as_bytes()))
 }
 
@@ -245,8 +245,9 @@ pub(super) fn culprit_clause(root: &Path, base: &str, head: &str, caused: &[&Uni
     Some(clause)
 }
 
-/// The partials snapshot's lock poll: short enough that a waiter notices the holder's release inside the 1 s bound
-/// (push.tests_partials_lock_s), long enough not to spin.
+/// The wait for the partials snapshot's lock: past it the snapshot is skipped and the push runs every module.
+const PARTIALS_LOCK_WAIT: Duration = Duration::from_secs(1);
+/// The lock's poll: short enough that a waiter notices the holder's release inside that wait, long enough not to spin.
 const PARTIALS_LOCK_POLL: Duration = Duration::from_millis(5);
 
 fn lock(path: &Path, wait: Duration) -> Option<LockGuard> {
@@ -286,12 +287,12 @@ impl Retry {
         let scope = sha256_hex(json!(["push-partials-v1", common.to_str()?, push.trunk_ref, s.destination, push.land]).to_string().as_bytes());
         let dir = home.join("_global/.state/push-partials");
         let path = dir.join(format!("{scope}.json"));
-        let enabled = s.reuse && s.reuse_age_s > 0 && s.input.is_none() && git::is_oid(base);
+        let enabled = s.reuse && s.reuse_age_s > 0 && git::is_oid(base);
         if !enabled && !path.exists() { return None; }
         std::fs::create_dir_all(&dir).ok()?;
         let nonce = serde_json::to_vec(&random_bytes::<16>().ok()?).ok()?;
         let history = {
-            let _guard = lock(&path, Duration::from_secs(s.tests_partials_lock_s))?;
+            let _guard = lock(&path, PARTIALS_LOCK_WAIT)?;
             let rows = read(&path, home, &scope).unwrap_or_default();
             replace_atomic(&path, &nonce, PRIVATE).ok()?;
             rows
@@ -374,7 +375,7 @@ impl Retry {
         doc["mac"] = json!(repogate::receipt_mac(&key, doc.as_object()?));
         let bytes = serde_json::to_vec(&doc).ok()?;
         if bytes.len() as u64 > MAX_BYTES { return None; }
-        let _guard = lock(&self.path, Duration::from_secs(s.tests_partials_lock_s))?;
+        let _guard = lock(&self.path, PARTIALS_LOCK_WAIT)?;
         let (marker, cut) = read_no_follow(&self.path, MAX_BYTES, false).ok()?;
         if cut || marker != self.nonce {
             // Overlap: neither refusal can certify the other's chronology.

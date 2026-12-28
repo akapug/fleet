@@ -116,7 +116,7 @@ func nodeStates(nodes []any) string {
 		case fabd.Truthy(row["up"]):
 			up = "yes"
 		}
-		fmt.Fprintf(&b, "%-12s up %-4s hold %s\n", fabd.PyStr(row["node"]), up, holdWord(row))
+		fmt.Fprintf(&b, "%-12s up %-4s hold %s\n", fabd.PyStr(row["node"]), up, fabd.HoldWord(row))
 	}
 	return b.String()
 }
@@ -155,6 +155,9 @@ func cmdNode(argv []string) int {
 		return die(err.Error())
 	}
 	if len(argv) != 2 || strings.HasPrefix(argv[1], "-") {
+		if len(argv) > 2 {
+			errf("fab node %s: unknown argument(s): %s", argv[0], strings.Join(argv[2:], " "))
+		}
 		return die(nodeUsage)
 	}
 	action, node := argv[0], argv[1]
@@ -225,7 +228,7 @@ func nodeDrainCall(binding *fabd.Binding, fields map[string]any) (map[string]any
 	if fields["action"] == "status" {
 		return fabd.CallRetrying(binding, proto.Request{Op: "node.drain", Fields: fields}, "")
 	}
-	if by := caller(); len(by) > 0 {
+	if by := fabd.Caller(); len(by) > 0 {
 		fields["from"] = by
 	}
 	return fabd.Call(binding, proto.Request{Op: "node.drain", Fields: fields}, "", 0)
@@ -246,6 +249,22 @@ func holdLine(node string, reply map[string]any) string {
 		gen = "none (a fab maint hold)"
 	}
 	return fmt.Sprintf("NODE %s held by %s (%s), %s, generation %s, reason: %s", node, fabd.Str(hold["holder"]), fabd.Str(hold["kind"]), until, gen, fabd.Str(hold["reason"]))
+}
+
+func holdGens(status map[string]any) map[string]bool {
+	gens := map[string]bool{}
+	holds, _ := status["holds"].([]any)
+	for _, one := range holds {
+		if hold, ok := one.(map[string]any); ok {
+			if g := fabd.Str(hold["gen"]); g != "" {
+				gens[g] = true
+			}
+		}
+	}
+	if g := fabd.Str(status["gen"]); g != "" {
+		gens[g] = true
+	}
+	return gens
 }
 
 func runningRows(reply map[string]any) []string { return runningRowsWhere(reply, nil) }
@@ -376,8 +395,17 @@ func nodeReturn(binding *fabd.Binding, node, gen string) int {
 		gen = current
 	}
 	if gen != current {
-		errf("node return: generation %s no longer holds %s; %s does: its own return clears it", gen, node, current)
-		return fabd.ExitRefused
+		if !holdGens(status)[gen] {
+			errf("node return: generation %s no longer holds %s; %s does: its own return clears it", gen, node, current)
+			return fabd.ExitRefused
+		}
+		if _, err := nodeDrainCall(binding, map[string]any{"action": "return", "node": node, "gen": gen, "canary_job": "none"}); err != nil {
+			answerErr(err)
+			errf("node return: fabd refused the return; %s stays held (generation %s)", node, gen)
+			return 1
+		}
+		fmt.Printf("RETURNED %s: generation %s cleared; it stood under the hold on top, so no probe or canary ran\n", node, gen)
+		return 0
 	}
 	held := func(why string) int {
 		errf("node return: %s; %s stays held (generation %s)", why, node, gen)

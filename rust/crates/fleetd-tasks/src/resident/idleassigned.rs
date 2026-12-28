@@ -52,31 +52,22 @@ pub const LATCH: [&str; 2] = [".state", "idle-assigned.json"];
 /// The label the door marks the line with, and the pass the sweep acts as.
 pub const SENDER: &str = "seat-events";
 
-/// The setting that switches this sensor and says how long an assignment sits unstarted before the seat is told.
-pub const AFTER_S: &str = "seats.idle_assigned.after_s";
 /// The setting that bounds the lines one seat gets: at most one in any window of this many seconds, whatever its rows,
 /// revisions or door answers (the wake-storm guard).
 pub const REPEAT_S: &str = "seats.idle_assigned.repeat_s";
-/// The setting that paces the sweep.
-pub const LOOK_S: &str = "seats.idle_assigned.look_s";
-/// The setting that bounds the lines one sweep types (each through the door's box, up to its own budget).
-pub const PER_SWEEP: &str = "seats.idle_assigned.per_sweep";
 /// The setting that makes the owner's own answer on a row (its last act at or after anyone else's) hold the row.
 pub const OWNER_ANSWER_HOLDS: &str = "seats.idle_assigned.owner_answer_holds";
-pub const STANDDOWN_LIFT_H: &str = "tasks.standdown.principal_lift_max_h";
 /// The shipped defaults (shipped_fleet.json carries each with its bounds; a missing or unreadable value reads these).
 pub const AFTER_DEFAULT: f64 = 120.0;
 pub const REPEAT_DEFAULT: f64 = 600.0;
+/// Seconds between idle-assigned sweeps (prior default of seats.idle_assigned.look_s).
 pub const LOOK_DEFAULT: f64 = 60.0;
+/// Maximum lines typed per idle-assigned sweep (prior default of seats.idle_assigned.per_sweep).
 pub const PER_SWEEP_DEFAULT: usize = 3;
 pub const OWNER_ANSWER_HOLDS_DEFAULT: bool = true;
-pub const STANDDOWN_LIFT_H_DEFAULT: f64 = 72.0;
-
-/// [`STANDDOWN_LIFT_H`] in seconds, as [`crate::actuator::standdown_hold`] takes it: every nudge that names an owned row
-/// reads the bound here.
-pub fn standdown_lift_s(v: &Map<String, Value>) -> f64 {
-    v.get(STANDDOWN_LIFT_H).and_then(Value::as_f64).filter(|h| h.is_finite()).unwrap_or(STANDDOWN_LIFT_H_DEFAULT).max(0.0) * 3600.0
-}
+/// How long past its written end a stand-down whose re-test is owed still holds its row, as
+/// [`crate::actuator::standdown_hold`] takes it: three days, so a weekend passes before a parked row counts as work again.
+pub const STANDDOWN_LIFT_S: f64 = 72.0 * 3600.0;
 
 /// The ledger registration this body is (`ledger/duty5.jsonl`).
 pub const TICK: &str = "timer:kernel:tick:idle-assigned";
@@ -238,15 +229,6 @@ pub fn plan_with_rules(
 
 fn owner_matches(owner: &str, seat_lower: &str, seat_aliases: &BTreeMap<String, String>) -> bool {
     !owner.trim().is_empty() && same_seat(owner.trim(), seat_lower, seat_aliases)
-}
-
-/// The rows `seat` owns and has not started: status still `open`, no `claimed:` ref of any seat, cleared by the shared
-/// offer judge ([`super::offer::Rules::why_not_offer`]: not held by the door, stood down, blocked, waiting on an event,
-/// or waiting on the owner), not answered by its owner (while `owner_answer_holds`), its progress stamp as the
-/// assignment instant.
-pub fn unstarted(seat_lower: &str, rows: &[(String, Value)], now: f64, timing: Timing, seat_aliases: &BTreeMap<String, String>) -> Vec<Assignment> {
-    let rules = super::offer::Rules::of_values(&Map::new(), None).with_lift_s(timing.lift_max_s);
-    unstarted_with_rules(seat_lower, rows, now, timing, seat_aliases, &rules)
 }
 
 /// [`unstarted`] judged against `rules` (wired from live settings in [`sweep`] / [`run_sweep_with_door`]).
@@ -454,11 +436,10 @@ struct Tick {
 fn timing(root: &Path) -> (Timing, f64) {
     let v = values(root);
     let num = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(d);
-    let per_sweep = v.get(PER_SWEEP).and_then(Value::as_u64).map_or(PER_SWEEP_DEFAULT, |n| n.clamp(1, 100) as usize);
     let owner_answer_holds = v.get(OWNER_ANSWER_HOLDS).and_then(Value::as_bool).unwrap_or(OWNER_ANSWER_HOLDS_DEFAULT);
-    let lift_max_s = standdown_lift_s(&v);
-    let timing = Timing { after_s: num(AFTER_S, AFTER_DEFAULT), repeat_s: num(REPEAT_S, REPEAT_DEFAULT).max(0.0), per_sweep, lift_max_s, owner_answer_holds };
-    (timing, num(LOOK_S, LOOK_DEFAULT).clamp(10.0, 3600.0))
+    let lift_max_s = STANDDOWN_LIFT_S;
+    let timing = Timing { after_s: AFTER_DEFAULT, repeat_s: num(REPEAT_S, REPEAT_DEFAULT).max(0.0), per_sweep: PER_SWEEP_DEFAULT, lift_max_s, owner_answer_holds };
+    (timing, LOOK_DEFAULT)
 }
 
 /// Filter union rows to `status == "open"` entries owned by an eligible seat before deep-cloning into `Value::Object`.

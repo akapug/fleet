@@ -187,6 +187,21 @@ fn api_addresses() -> BTreeSet<String> {
     out
 }
 
+/// danger: login: what stands in the address gets into the link that starts a call on his phone
+#[test]
+fn only_a_plain_address_becomes_a_link_and_android_calls_with_one_press() {
+    let script = [r#"const all=[];const node=t=>{const n={tag:t,kids:[],append(...k){this.kids.push(...k)},replaceChildren(){this.kids=[]},setAttribute(){}};all.push(n);return n};
+let address,agent;const document={createElement:node,body:{dataset:{}},addEventListener(){},querySelector:()=>({after(){}}),getElementById:()=>null};
+Object.defineProperty(globalThis,"navigator",{value:{get userAgent(){return agent}}});
+globalThis.fetch=async()=>({ok:true,json:async()=>({state:"on",address})});"#, &include_str!("../../assets/console_call.js").replace("export ", ""),
+        r#"(async()=>{for(const a of["Linux; Android 15","X11"])for(const s of["sip:fleet@192.0.2.1:5070;transport=tcp","sip:fleet@1.2.3.4#Intent;package=other;end"]){
+agent=a;address=s;all.length=0;await draw();console.log(all.filter(n=>n.tag==="a"&&!n.target).map(n=>n.href).join(" ")||"-")}})();"#].join("\n");
+    let out = fleetd_infra::child::capped(&mut std::process::Command::new("node"), Some(script.as_bytes()), Duration::from_secs(60), 1 << 20).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.out).lines().collect::<Vec<_>>(), [
+        "intent:fleet@192.0.2.1:5070;transport=tcp#Intent;scheme=sip;action=android.intent.action.CALL;end", "-",
+        "sip:fleet@192.0.2.1:5070;transport=tcp", "-"], "{}", String::from_utf8_lossy(&out.err));
+}
+
 /// danger: login: the key of a call opens an address that is not the call's
 #[test]
 fn a_call_key_opens_the_voice_fronts_lane_and_nothing_else() {
@@ -209,7 +224,7 @@ fn a_call_key_opens_the_voice_fronts_lane_and_nothing_else() {
     assert_eq!((status(&other), line.rows().len()), ("403", before), "an agent's own lane: {other:.300}");
 
     let (front, private) = (format!("/chat/{}", dm_room("voice-front")), format!("chat/{}", dm_room("keeper")));
-    let pages = crate::registry::PAGES.iter().map(|p| p.key).chain(["", "node-history", "activity", "map", "chat/main", &private, "sensors/keeper"]);
+    let pages = crate::registry::PAGES.iter().map(|p| p.key).chain(["", "node-history", "activity", "map", "chat/main", &private]);
     for page in pages {
         for query in ["", "?stream=1&max_events=1", "?format=json", "?q=WORDS", "?part=receipts", "?dms=1", "?last=500"] {
             let answer = line.send(0, &format!("GET /{page}{query}"), &headers, "");
@@ -336,7 +351,7 @@ fn a_call_key_is_the_one_phones() {
 /// The stand-in for the program that speaks a call: it keeps what it was given, answers on file 3, and hangs up when told.
 /// The signals held back from it come first: a shell lets them all through once it has waited for a command.
 const CHILD: &str = r#"h=$(grep SigBlk /proc/self/status); d=$1/$$; mkdir "$d"; echo "$h" >"$d/held"; cat <&4 >"$d/note"; cat /proc/$$/environ >"$d/environ"; cat /proc/$$/cmdline >"$d/cmdline"
-ls /proc/$$/fd >"$d/files"; sleep 300 & echo $! >"$d/helper"; trap 'echo bye >&3; exit 0' TERM; echo ready >&3; while :; do sleep 0.05; done"#;
+ls /proc/$$/fd >"$d/files"; echo "a fault of kind X" >&2; sleep 300 & echo $! >"$d/helper"; trap 'echo bye >&3; exit 0' TERM; echo ready >&3; while :; do sleep 0.05; done"#;
 
 /// A console whose line for calls listens on this machine's own device, and the folder its children leave their papers in.
 fn with_line(name: &str) -> (Line, PathBuf) {
@@ -464,12 +479,14 @@ fn the_key_stands_in_file_4_alone_and_a_restart_makes_a_new_one() {
     let open = line.start();
     line.caller.store(5, Ordering::SeqCst);
     let pressed = line.call_on();
+    let log = line.root.join("run/calls.log");
+    std::fs::write(&log, vec![b'.'; 256 * 1024 + 1]).unwrap();
     let mut s = dial(&line);
     hear(&mut s, "ready\n");
     let child = children(&papers).remove(0);
     let said = note(&child);
     let key = said["key"].as_str().unwrap().to_owned();
-    assert_eq!((said["v"].as_u64(), said["base"].as_str(), said["page_token"].as_str(), said["front"].as_str(), said["most_s"].as_u64()), (Some(1), Some("http://127.0.0.1:7433"), Some("tok"), Some("voice-front"), Some(600)));
+    assert_eq!((said["v"].as_u64(), said["base"].as_str(), said["page_token"].as_str(), said["front"].as_str(), said["most_s"].as_u64()), (Some(1), Some("http://127.0.0.1:7433"), Some("tok"), Some("voice-front"), Some(7200)));
     assert_eq!((said["lane"].as_str(), said["media_ip"].as_str(), said["peer"].as_str()), (Some(format!("/chat/{}", dm_room("voice-front")).as_str()), Some("127.0.0.1"), Some(s.local_addr().unwrap().to_string().as_str())));
 
     let read = |name: &str| std::fs::read_to_string(child.join(name)).unwrap();
@@ -479,6 +496,11 @@ fn the_key_stands_in_file_4_alone_and_a_restart_makes_a_new_one() {
     // 10 is the stand-in shell's own copy while it writes this list.
     assert_eq!(read("held"), "SigBlk:\t0000000000000000\n", "it can be told to hang up");
     assert_eq!(read("files").split_whitespace().filter(|n| *n != "10").collect::<Vec<_>>(), ["0", "1", "2", "3", "4"]);
+    // What the child says on standard error is kept, private, beside one old log; the key does not stand in it.
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("console: a call begins\na fault of kind X\n") && !logged.contains(&key) && logged.len() < 200, "{logged}");
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&log).unwrap().permissions()) & 0o777, 0o600);
+    assert!(log.with_extension("log.1").exists());
     assert_eq!(status(&line.words(&key, "Hello.")), "200");
     let state = line.press(5, &line.cookie, "call");
     let lane = line.send(0, &format!("GET /chat/{}", dm_room("voice-front")), &key_headers(&key), "");

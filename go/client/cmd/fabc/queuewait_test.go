@@ -48,6 +48,37 @@ func TestQueuedWaitReportsNativeUpdatesAndTerminalDeparture(t *testing.T) {
 	}
 }
 
+func TestWaitDistinguishesJobFailureFromInfrastructureFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, class, reason, ending string
+		exit, wantExit              int
+	}{
+		{"job wall", "test", "WALL_EXCEEDED: ran past its 720s wall", "FAILED, job failure: WALL_EXCEEDED: ran past its 720s wall", -1, 1},
+		{"command exit", "test", "", "FAILED, exit 1, job failure", 1, 1},
+		{"node loss", "infra", "node lost during execution", "FAILED, infra failure: node lost during execution", -1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupEnv(t, func(op string, fields map[string]any) map[string]any {
+				switch op {
+				case "job.wait":
+					return map[string]any{"ok": true, "job": fabdtest.Job("FAILED", map[string]any{
+						"job_id": fields["job"], "failure_class": tc.class, "exit_code": tc.exit, "reason": tc.reason,
+					})}
+				case "job.log":
+					return map[string]any{"ok": true, "text": "", "next": 0, "eof": true, "total": 0}
+				}
+				t.Errorf("unexpected op %q", op)
+				return map[string]any{"ok": false}
+			})
+			code, out, stderr := captureLogCommand(t, "job", "wait", "job")
+			if code != tc.wantExit || !strings.Contains(out, "job job ended: "+tc.ending) ||
+				!strings.Contains(stderr, "fab job log job > FILE") {
+				t.Fatalf("exit=%d out=%q stderr=%q; want exit=%d and terminal line %q", code, out, stderr, tc.wantExit, tc.ending)
+			}
+		})
+	}
+}
+
 func TestQueuedStatusAndCapacityKeepMissingEvidenceUnknown(t *testing.T) {
 	for _, verb := range []string{"status", "capacity"} {
 		t.Run(verb, func(t *testing.T) {

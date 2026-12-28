@@ -239,6 +239,22 @@ fn read_fire_logs(cfg: &Cfg) -> FireLogs {
     FireLogs { state: "ok".into(), seats }
 }
 
+/// The store hints each prompt turn was sent, by session, oldest first: `(time, bare ids)`, one entry a turn that sent
+/// any. The fire log is what names them: a hint's first delivery is its gloss alone, with no tag and no id, so the
+/// transcript's text cannot say which hint it was.
+pub(super) fn sent_hints(cfg: &Cfg) -> HashMap<String, Vec<(f64, Vec<String>)>> {
+    let mut by_session: HashMap<String, Vec<(f64, Vec<String>)>> = HashMap::new();
+    for (t, line) in read_fire_logs(cfg).seats.into_values().flat_map(|s| s.turns) {
+        let ids: Vec<String> = line.get("fired").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|v| v.as_str()?.split_once(':'))
+            .filter(|(kind, _)| matches!(*kind, "prior" | "heuristic" | "lexicon" | "reference"))
+            .map(|(_, id)| id.to_string()).collect();
+        if !ids.is_empty() { by_session.entry(jstr(&line, "session").to_string()).or_default().push((t, ids)); }
+    }
+    for turns in by_session.values_mut() { turns.sort_by(|a, b| a.0.total_cmp(&b.0)); }
+    by_session
+}
+
 fn probability(v: &Value) -> bool {
     !v.is_boolean() && v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)).is_some_and(|f| f.is_finite() && (0.0..=1.0).contains(&f))
 }
@@ -351,8 +367,25 @@ fn turn_key(v: &Value) -> (String, String, String) {
     (s("session"), s("turn"), s("arrival"))
 }
 
-fn match_fire_logs(cfg: &Cfg, ledger: &FireLedger, logs: &FireLogs) -> JoinedLogs {
-    let join_s = cfg.f64("calibrate.fire_join_s", 10.0);
+/// Window (seconds) matching a seat fire-log entry to its inject-ledger row on session/turn/arrival.
+const FIRE_JOIN_S: f64 = 10.0;
+/// Settle margin (seconds) after an interval's end so in-flight turns land before recording.
+const FIRES_SETTLE_S: f64 = 120.0;
+/// Path template of the shared inject ledger read by the fire census.
+const FIRE_LEDGER_TEMPLATE: &str = "{global}/.state/inject-ledger.jsonl";
+/// Path template of the relevance score ledger joined by the fire census.
+const RELEVANCE_LEDGER_TEMPLATE: &str = "{global}/.state/relevance-ledger.jsonl";
+/// Alignment anchor UTC timestamp for fire-census intervals.
+const FIRES_ANCHOR: &str = "2026-11-02T19:21:57Z";
+/// Length of one fire-census interval in seconds.
+const FIRES_INTERVAL_S: i64 = 3600;
+/// Hours of fire-census history backfilled when the record is empty or stale.
+const FIRES_BACKFILL_H: f64 = 24.0;
+/// Hours of recorded fire-census intervals re-checked for late-arriving rows.
+const FIRES_REVISE_H: f64 = 24.0;
+
+fn match_fire_logs(ledger: &FireLedger, logs: &FireLogs) -> JoinedLogs {
+    let join_s = FIRE_JOIN_S;
     let mut by_attempt: HashMap<&str, usize> = HashMap::new();
     let mut by_key: HashMap<(String, String, String), Vec<(i64, usize)>> = HashMap::new();
     for (n, (at, writer, row, attempt)) in ledger.rows.iter().enumerate() {
@@ -392,7 +425,7 @@ fn match_fire_logs(cfg: &Cfg, ledger: &FireLedger, logs: &FireLogs) -> JoinedLog
 fn span_overlaps(span: Span, start: i64, end: i64) -> bool { span.0.is_none_or(|lo| lo < end) && span.1.is_none_or(|hi| hi >= start) }
 fn round6(v: f64) -> f64 { (v * 1_000_000.0).round() / 1_000_000.0 }
 
-fn fire_interval(cfg: &Cfg, start: i64, end: i64, sources: &FireSources, joined: &JoinedLogs, now: f64) -> Value {
+fn fire_interval(start: i64, end: i64, sources: &FireSources, joined: &JoinedLogs, now: f64) -> Value {
     let (ledger, logs, scores) = (&sources.ledger, &sources.logs, &sources.scores);
     let mut why: Vec<String> = Vec::new();
     if ledger.state != "ok" { why.push(format!("fire ledger {}", ledger.state)); }
@@ -433,7 +466,7 @@ fn fire_interval(cfg: &Cfg, start: i64, end: i64, sources: &FireSources, joined:
     }
     let bad_scores = scores.malformed.iter().filter(|&&s| span_overlaps(s, start, end)).count();
     if bad_scores > 0 { why.push(format!("{bad_scores} unreadable relevance line(s) could be stamped here")); }
-    if (end as f64) > now - cfg.f64("calibrate.fires_settle_s", 120.0) { why.push("interval not yet closed".into()); }
+    if (end as f64) > now - FIRES_SETTLE_S { why.push("interval not yet closed".into()); }
 
     let mut writers: BTreeMap<String, (usize, usize, usize, BTreeSet<String>, usize)> = BTreeMap::new();
     let (mut fires_n, mut scored_n, mut dropped_n, mut rows_here, mut rows_with_fired) = (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -493,17 +526,17 @@ fn fire_interval(cfg: &Cfg, start: i64, end: i64, sources: &FireSources, joined:
 
 fn fire_sources(cfg: &Cfg) -> FireSources {
     FireSources {
-        ledger: read_fire_ledger(cfg, &cfg.expand(&cfg.str("calibrate.fire_ledger", "{global}/.state/inject-ledger.jsonl"))),
+        ledger: read_fire_ledger(cfg, &cfg.expand(FIRE_LEDGER_TEMPLATE)),
         logs: read_fire_logs(cfg),
-        scores: read_scores(&cfg.expand(&cfg.str("calibrate.relevance_ledger", "{global}/.state/relevance-ledger.jsonl"))),
+        scores: read_scores(&cfg.expand(RELEVANCE_LEDGER_TEMPLATE)),
     }
 }
 
 const MAX_INTERVAL_ENDS: usize = 100_000;
 
-fn interval_ends(cfg: &Cfg, since: f64, until: f64) -> (Vec<i64>, i64) {
-    let anchor = strict_iso_epoch(&cfg.str("calibrate.fires_anchor", "2026-11-02T19:21:57Z")).unwrap_or(0);
-    let step = cfg.i64("calibrate.fires_interval_s", 3600).max(1);
+fn interval_ends(since: f64, until: f64) -> (Vec<i64>, i64) {
+    let anchor = strict_iso_epoch(FIRES_ANCHOR).unwrap_or(0);
+    let step = FIRES_INTERVAL_S;
     if !since.is_finite() || !until.is_finite() || until < since {
         return (Vec::new(), step);
     }
@@ -532,9 +565,9 @@ fn interval_ends(cfg: &Cfg, since: f64, until: f64) -> (Vec<i64>, i64) {
 fn fire_census(cfg: &Cfg, since: f64, until: f64, sources: Option<&FireSources>, now: f64, ends: Option<&[i64]>) -> Vec<Value> {
     let owned;
     let src = match sources { Some(s) => s, None => { owned = fire_sources(cfg); &owned } };
-    let joined = match_fire_logs(cfg, &src.ledger, &src.logs);
-    let (grid, step) = interval_ends(cfg, since, until);
-    ends.unwrap_or(&grid).iter().map(|&e| fire_interval(cfg, e - step, e, src, &joined, now)).collect()
+    let joined = match_fire_logs(&src.ledger, &src.logs);
+    let (grid, step) = interval_ends(since, until);
+    ends.unwrap_or(&grid).iter().map(|&e| fire_interval(e - step, e, src, &joined, now)).collect()
 }
 
 fn read_fire_records(cfg: &Cfg) -> Vec<Value> {
@@ -566,11 +599,11 @@ pub(crate) fn record_fires(cfg: &Cfg, now: Option<f64>, sources: Option<&FireSou
     let owned;
     let src = match sources { Some(s) => s, None => { owned = fire_sources(cfg); &owned } };
     let last = latest.keys().filter_map(|e| strict_iso_epoch(e)).max().unwrap_or(0) as f64;
-    let since = last.max(now - cfg.f64("calibrate.fires_backfill_h", 24.0) * 3600.0);
-    let until = now - cfg.f64("calibrate.fires_settle_s", 120.0);
+    let since = last.max(now - FIRES_BACKFILL_H * 3600.0);
+    let until = now - FIRES_SETTLE_S;
     let mut new = if until > since { fire_census(cfg, since, until, Some(src), now, None) } else { Vec::new() };
-    let step = cfg.i64("calibrate.fires_interval_s", 3600).max(1);
-    let floor = (now - cfg.f64("calibrate.fires_revise_h", 24.0) * 3600.0)
+    let step = FIRES_INTERVAL_S;
+    let floor = (now - FIRES_REVISE_H * 3600.0)
         .max(src.ledger.oldest.map_or(now, |o| o as f64))
         .max(src.scores.oldest.map_or(now, |o| o as f64));
     let mut again: Vec<i64> = latest.keys().filter_map(|e| strict_iso_epoch(e)).filter(|&e| (e - step) as f64 >= floor).collect();
@@ -705,7 +738,7 @@ pub(crate) fn fires_cli(cfg: &Cfg, hours: Option<f64>, compare: Option<&(String,
         }
         return 0;
     }
-    let recs = fire_census(cfg, now - hours.unwrap_or(24.0) * 3600.0, now - cfg.f64("calibrate.fires_settle_s", 120.0), None, now, None);
+    let recs = fire_census(cfg, now - hours.unwrap_or(24.0) * 3600.0, now - FIRES_SETTLE_S, None, now, None);
     if as_json {
         let _ = writeln!(out, "{}", dumps_value(&Value::Array(recs), Some(1), false));
     } else {
@@ -750,14 +783,12 @@ mod ledger_stream_tooth {
 
     #[test]
     fn interval_ends_is_bounded_and_safe_on_extreme_inputs() {
-        let d = std::env::temp_dir().join(format!("fleet-fires-bounds-{}", std::process::id()));
-        let cfg = Cfg::new(d);
-        assert!(interval_ends(&cfg, f64::NAN, 100.0).0.is_empty());
-        assert!(interval_ends(&cfg, 100.0, f64::INFINITY).0.is_empty());
-        assert!(interval_ends(&cfg, f64::NEG_INFINITY, 100.0).0.is_empty());
-        assert!(interval_ends(&cfg, 200.0, 100.0).0.is_empty());
-        assert!(interval_ends(&cfg, 0.0, 1e18).0.len() <= MAX_INTERVAL_ENDS);
-        let (normal, step) = interval_ends(&cfg, 1_796_500_000.0, 1_796_510_800.0);
+        assert!(interval_ends(f64::NAN, 100.0).0.is_empty());
+        assert!(interval_ends(100.0, f64::INFINITY).0.is_empty());
+        assert!(interval_ends(f64::NEG_INFINITY, 100.0).0.is_empty());
+        assert!(interval_ends(200.0, 100.0).0.is_empty());
+        assert!(interval_ends(0.0, 1e18).0.len() <= MAX_INTERVAL_ENDS);
+        let (normal, step) = interval_ends(1_796_500_000.0, 1_796_510_800.0);
         assert_eq!(step, 3600);
         assert_eq!(normal.len(), 3);
     }

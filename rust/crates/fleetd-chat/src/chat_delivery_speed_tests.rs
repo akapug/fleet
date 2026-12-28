@@ -169,8 +169,7 @@ fn chat_delivery_hot_reads_stay_bounded_and_invalidate() {
         seat: "alice",
         session: Some("harness-sess-quiet"),
         primary: "room-00",
-        sidechain: false,
-    };
+        sidechain: false, helper_to: None };
     let warm = boundary::pass(&store, &ask_quiet, false); // warm caches
     assert!(warm.moves.is_empty(), "all 24 rooms are carried-quiet, so no move hold is armed");
     let b0 = rchar();
@@ -295,7 +294,7 @@ fn boundary_pass_dirty_room_reads_window_once_and_preserves_coalesce() {
     let _ = crate::delivery::seat_scope(&store, "alice");
     let _ = store.settings().int("chat.wake_coalesce_s");
 
-    let ask = Ask { seat: "alice", session: Some("sess-r5"), primary: room, sidechain: false };
+    let ask = Ask { seat: "alice", session: Some("sess-r5"), primary: room, sidechain: false, helper_to: None };
     let b0 = rchar();
     let pass = boundary::pass(&store, &ask, false);
     let delta = rchar() - b0;

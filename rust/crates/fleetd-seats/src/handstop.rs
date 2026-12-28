@@ -8,8 +8,9 @@ use serde_json::{Map, Value};
 /// A person who presses Esc to change his text goes on typing at once: the cut is said only after this.
 const SAY_AFTER_S: f64 = 180.0;
 /// An older cut is history: it is neither said nor answered. Past the largest wait the setting takes.
-const NEWS_S: f64 = 7200.0;
-pub const WAIT_KEY: &str = "seats.hand_stop_wait_min";
+pub(crate) const NEWS_S: f64 = 7200.0;
+/// Minutes after an Esc-cut turn with nobody writing before telling the agent to carry on (prior default of seats.hand_stop_wait_min).
+pub const WAIT_MIN: f64 = 10.0;
 const MARK: &str = "[Request interrupted by user";
 /// What fleet's line opens with, by which the tail shows that it went in.
 const LINE: &str = "Your turn was cut by Esc at";
@@ -93,19 +94,33 @@ fn standing(lines: &[String]) -> Option<f64> {
     None
 }
 
+/// Evaluate the standing cut in a transcript path already resolved (used by both [`cut`] and `HealthReadCache::handstop_cut_cached`).
+/// Returns `Err(())` when reading transcript metadata or tail fails so callers do not cache a read error as "no cut".
+pub(crate) fn cut_at_path(path: &Path, now: f64) -> Result<Option<f64>, ()> {
+    // A conversation nobody wrote to lately holds no news, so an idle agent's is not read.
+    let written = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map_err(|_| ())?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ())?
+        .as_secs_f64();
+    if now - written >= NEWS_S {
+        return Ok(None);
+    }
+    let Some(lines) = crate::gather::tail_lines_if_contains(path, TAIL_BYTES, MARK.as_bytes()).ok_or(())? else {
+        return Ok(None);
+    };
+    Ok(standing(&lines).filter(|at| now - at < NEWS_S))
+}
+
 /// The standing cut of a Claude agent, and its conversation.
 fn cut(record: &Map<String, Value>, now: f64) -> Option<(f64, PathBuf)> {
     let word = |k: &str| record.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
-    if word("harness") != Some(crate::recipe::CLAUDE_NATIVE) {
+    if !crate::duty::claude_harness(record) {
         return None;
     }
     let path = crate::facts::newest_transcript(word("config_home")?, word("session")?)?;
-    // A conversation nobody wrote to lately holds no news, so an idle agent's is not read.
-    let written = std::fs::metadata(&path).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
-    if now - written >= NEWS_S {
-        return None;
-    }
-    let at = standing(&crate::gather::tail_lines(&path, TAIL_BYTES)?).filter(|at| now - at < NEWS_S)?;
+    let at = cut_at_path(&path, now).ok()??;
     Some((at, path))
 }
 
@@ -122,13 +137,19 @@ pub fn said(global: &Path, record: &Map<String, Value>, now: f64) -> Option<Stri
 
 /// The one line for an agent cut `wait_s` ago or longer that does nothing. None for a cut fleet made itself (the typed
 /// record names its Escape, and a start after the cut answers it) and while a turn runs.
-pub fn line(global: &Path, record: &Map<String, Value>, now: f64, wait_s: f64) -> Option<String> {
+#[cfg(test)]
+pub(crate) fn line(global: &Path, record: &Map<String, Value>, now: f64, wait_s: f64) -> Option<String> {
     if wait_s <= 0.0 {
         return None;
     }
     let (at, path) = cut(record, now).filter(|(at, _)| now - at >= wait_s)?;
+    line_from_cut(global, record, at, &path)
+}
+
+/// [`line`] given an already-evaluated `(at, path)` cut with `now - at >= wait_s`.
+pub(crate) fn line_from_cut(global: &Path, record: &Map<String, Value>, at: f64, path: &Path) -> Option<String> {
     if record.get("started_at").and_then(Value::as_f64).is_some_and(|started| started > at)
-        || !matches!(crate::working::ending(&path, TAIL_BYTES), Some(crate::working::Ending::Ended))
+        || !matches!(crate::working::ending(path, TAIL_BYTES), Some(crate::working::Ending::Ended))
     {
         return None;
     }
@@ -206,6 +227,24 @@ mod tests {
         let said_line = line(&global, &record, now, 600.0).expect("a carry-on line past the wait");
         assert!(said_line.contains(LINE), "the line names the cut: {said_line}");
         assert!(said_line.contains("Carry on"), "it tells the agent to carry on: {said_line}");
+        // Claude Code in front of another family's model writes the same conversation.
+        let mut proxied = record.clone();
+        proxied.insert("harness".to_owned(), Value::String(crate::recipe::CLAUDE_PROXY.to_owned()));
+        assert_eq!(line(&global, &proxied, now, 600.0).as_ref(), Some(&said_line));
+        // ONE ANSWER to "is this a Claude Code seat" ([`crate::duty::claude_harness`]): the legacy word, and a record
+        // naming none, are the same question answered the same way here as everywhere else.
+        for harness in ["claude", crate::recipe::CLAUDE_NATIVE, crate::recipe::CLAUDE_PROXY] {
+            let mut worded = record.clone();
+            worded.insert("harness".to_owned(), Value::String(harness.to_owned()));
+            assert_eq!(line(&global, &worded, now, 600.0).as_ref(), Some(&said_line), "the harness {harness} is read");
+        }
+        let mut wordless = record.clone();
+        wordless.remove("harness");
+        assert_eq!(line(&global, &wordless, now, 600.0).as_ref(), Some(&said_line), "a record naming no harness is native");
+        // A vendor's own CLI is not a Claude Code seat: its cut is not fleet's to answer.
+        let mut vendor = record.clone();
+        vendor.insert("harness".to_owned(), Value::String(crate::recipe::VENDOR_CLI.to_owned()));
+        assert!(line(&global, &vendor, now, 600.0).is_none(), "a vendor CLI is left alone");
 
         // Before the wait has passed, nothing is typed.
         assert!(line(&global, &record, now, 1000.0).is_none(), "the cut is younger than the wait");

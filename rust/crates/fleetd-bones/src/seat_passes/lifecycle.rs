@@ -1,10 +1,10 @@
-//! Seat memory, value, idle-seat, rest-live & reserve-park passes.
+//! Seat memory, idle-seat, rest-live & reserve-park passes.
 
 #![forbid(unsafe_code)]
 
 use super::{clock_day_hm, compact_text, format_span, parse_ts_epoch};
 use fleetd_infra::time::pk_span;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 // ============================================================================
@@ -12,17 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 // ============================================================================
 
 pub const SEAT_MEM_CEILING_KEY: &str = "seats.memory_ceiling_mb";
-
-/// A JSON number as Python's `str` prints it: an integer bare, a float with its `.0`.
-fn py_number_str(v: &Value) -> String {
-    match v.as_i64() {
-        Some(n) if !v.is_f64() => n.to_string(),
-        _ => {
-            let f = v.as_f64().unwrap_or(0.0);
-            if f.fract() == 0.0 && f.is_finite() { format!("{f:.1}") } else { f.to_string() }
-        }
-    }
-}
 
 #[derive(Clone, Debug, Default)]
 pub struct SeatMemState {
@@ -94,381 +83,6 @@ impl SeatMemState {
 }
 
 // ============================================================================
-// 5. Seat Value (`seatvalue.py`)
-// ============================================================================
-
-pub const UNATTRIBUTED_SEAT: &str = "(unattributed)";
-
-#[derive(Clone, Debug, Default)]
-pub struct ValueCounts {
-    pub lands: i64,
-    pub inferred_lands: i64,
-    pub closed_rows: i64,
-    pub reds: i64,
-    pub reverts: i64,
-    pub walls: i64,
-    pub wall_seconds: f64,
-    pub open_walls: i64,
-    pub wall_starts: f64,
-    pub walls_unknown: i64,
-}
-
-impl ValueCounts {
-    fn add(&mut self, other: &ValueCounts) {
-        self.lands += other.lands;
-        self.inferred_lands += other.inferred_lands;
-        self.closed_rows += other.closed_rows;
-        self.reds += other.reds;
-        self.reverts += other.reverts;
-        self.walls += other.walls;
-        self.wall_seconds += other.wall_seconds;
-        self.open_walls += other.open_walls;
-        self.wall_starts += other.wall_starts;
-        self.walls_unknown += other.walls_unknown;
-    }
-
-    fn sub(&mut self, other: &ValueCounts) {
-        self.lands -= other.lands;
-        self.inferred_lands -= other.inferred_lands;
-        self.closed_rows -= other.closed_rows;
-        self.reds -= other.reds;
-        self.reverts -= other.reverts;
-        self.walls -= other.walls;
-        self.wall_seconds -= other.wall_seconds;
-        self.open_walls -= other.open_walls;
-        self.wall_starts -= other.wall_starts;
-        self.walls_unknown -= other.walls_unknown;
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct DeclaredPrice {
-    pub price_month: Option<f64>,
-    pub price_text: Option<String>,
-    pub plan: Option<String>,
-    pub vendor: Option<String>,
-}
-
-type ProfileKey = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, bool);
-
-#[derive(Clone, Debug)]
-pub struct SeatValueState {
-    pub seats: BTreeMap<String, ValueCounts>,
-    pub contributions: BTreeMap<(String, String), (String, ValueCounts)>,
-    pub lands: BTreeMap<String, Value>,
-    pub attribution: BTreeMap<String, Value>,
-    pub prices: BTreeMap<String, DeclaredPrice>,
-    pub plan_prices: BTreeMap<(String, String), Option<DeclaredPrice>>,
-    pub profiles: BTreeMap<String, BTreeMap<ProfileKey, i64>>,
-    pub land_profiles: BTreeMap<String, (String, ProfileKey)>,
-    pub wall_seats: BTreeMap<String, (String, String)>,
-    pub mood: BTreeMap<String, (f64, String, Option<String>)>,
-    pub gaps: BTreeMap<String, String>,
-    pub review_why: Option<String>,
-    pub reviews: Option<BTreeMap<String, serde_json::Map<String, Value>>>,
-}
-
-impl Default for SeatValueState {
-    fn default() -> Self {
-        Self {
-            seats: BTreeMap::new(),
-            contributions: BTreeMap::new(),
-            lands: BTreeMap::new(),
-            attribution: BTreeMap::new(),
-            prices: BTreeMap::new(),
-            plan_prices: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            land_profiles: BTreeMap::new(),
-            wall_seats: BTreeMap::new(),
-            mood: BTreeMap::new(),
-            gaps: BTreeMap::new(),
-            review_why: Some("review finding/confirmation owner is not yet bound".into()),
-            reviews: None,
-        }
-    }
-}
-
-impl SeatValueState {
-    fn replace(&mut self, kind: &str, id: &str, seat: Option<&str>, counts: ValueCounts) {
-        let key = (kind.to_string(), id.to_string());
-        if let Some((old_seat, old_counts)) = self.contributions.get(&key).cloned() {
-            self.seats.entry(old_seat).or_default().sub(&old_counts);
-        }
-        let name = seat.unwrap_or(UNATTRIBUTED_SEAT).to_string();
-        self.seats.entry(name.clone()).or_default().add(&counts);
-        self.contributions.insert(key, (name, counts));
-    }
-
-    fn fold_land(&mut self, sha: &str) {
-        let Some(row) = self.lands.get(sha).cloned() else { return };
-        let identity = row.get("identity").and_then(Value::as_object);
-        let inferred = self.attribution.get(sha).and_then(Value::as_object);
-        let recorded_seat = identity
-            .and_then(|i| i.get("seat").and_then(Value::as_str))
-            .or_else(|| row.get("by").and_then(Value::as_str));
-        let inferred_seat = inferred.and_then(|i| i.get("seat").and_then(Value::as_str));
-        let seat = recorded_seat.or(inferred_seat).map(str::to_string);
-        let mut guessed = identity.and_then(|i| i.get("inferred").and_then(Value::as_bool)) == Some(true);
-        let can_enrich = inferred_seat.is_some_and(|s| recorded_seat.is_none() || recorded_seat == Some(s));
-        if can_enrich && recorded_seat.is_none() && inferred_seat.is_some_and(|s| !s.is_empty()) {
-            guessed = true;
-        }
-        let mut field = |name: &str| -> Option<String> {
-            if let Some(v) = identity.and_then(|i| i.get(name)).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                return Some(v.to_string());
-            }
-            if can_enrich {
-                if let Some(v) = inferred.and_then(|i| i.get(name)).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    if name != "seat" || recorded_seat.is_none() {
-                        guessed = true;
-                        return Some(v.to_string());
-                    }
-                }
-            }
-            None
-        };
-        let pkey: ProfileKey = (field("harness"), field("provider"), field("model"), field("account"), field("plan"), guessed);
-        self.replace("land", sha, seat.as_deref(), ValueCounts { lands: 1, inferred_lands: i64::from(guessed), ..Default::default() });
-        if let Some((old_seat, old_key)) = self.land_profiles.get(sha).cloned() {
-            if let Some(cnt) = self.profiles.get_mut(&old_seat).and_then(|m| m.get_mut(&old_key)) {
-                *cnt -= 1;
-            }
-        }
-        let name = seat.unwrap_or_else(|| UNATTRIBUTED_SEAT.to_string());
-        *self.profiles.entry(name.clone()).or_default().entry(pkey.clone()).or_insert(0) += 1;
-        self.land_profiles.insert(sha.to_string(), (name, pkey));
-    }
-
-    pub fn apply(&mut self, ev_type: &str, ev_at: f64, data: &Value) {
-        match ev_type {
-            "land.cost" => {
-                if let Some(sha) = data.get("sha").and_then(Value::as_str) {
-                    let mut row = data.clone();
-                    if let Some(m) = row.as_object_mut() {
-                        m.insert("at".into(), json!(ev_at));
-                    }
-                    self.lands.insert(sha.to_string(), row);
-                    self.fold_land(sha);
-                }
-            }
-            "land.pushed" => {
-                if let Some(sha) = data.get("new").and_then(Value::as_str) {
-                    for commit in data.get("commits").and_then(Value::as_array).into_iter().flatten() {
-                        if commit.get("sha").and_then(Value::as_str) != Some(sha) {
-                            continue;
-                        }
-                        let trailer = commit.get("seat_trailer").and_then(Value::as_str).unwrap_or("");
-                        let seats: BTreeSet<&str> = trailer.lines().map(str::trim).filter(|s| fleetd_infra::seat_name::valid_name(s)).collect();
-                        if seats.len() == 1 {
-                            let seat = seats.into_iter().next().unwrap_or_default();
-                            self.attribution.entry(sha.to_string()).or_insert_with(|| {
-                                json!({"sha": sha, "seat": seat, "inferred": true, "evidence": [format!("git Fleet-Seat trailer:{sha}")]})
-                            });
-                        }
-                    }
-                    self.lands.entry(sha.to_string()).or_insert_with(|| {
-                        json!({"sha": sha, "at": ev_at, "range": {"base": data.get("old").cloned().unwrap_or(Value::Null), "head": sha}})
-                    });
-                    self.fold_land(sha);
-                }
-            }
-            "seat.value_prices" => {
-                let accounts = data.get("accounts").and_then(Value::as_object);
-                self.prices = BTreeMap::new();
-                self.plan_prices = BTreeMap::new();
-                for (account, value) in accounts.into_iter().flatten() {
-                    let text = |k: &str| value.get(k).and_then(Value::as_str).map(str::to_owned);
-                    let price = value.get("price_month").filter(|v| v.is_number());
-                    let declared = DeclaredPrice {
-                        price_month: price.and_then(Value::as_f64),
-                        price_text: price.map(py_number_str),
-                        plan: text("plan"),
-                        vendor: text("vendor"),
-                    };
-                    if let (Some(vendor), Some(plan)) = (declared.vendor.clone(), declared.plan.clone()) {
-                        let key = (vendor, plan);
-                        let slot = if self.plan_prices.contains_key(&key) { None } else { Some(declared.clone()) };
-                        self.plan_prices.insert(key, slot);
-                    }
-                    self.prices.insert(account.clone(), declared);
-                }
-                self.gaps.remove("prices");
-                if let Some(why) = data.get("why").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.gaps.insert("prices".into(), why.to_owned());
-                }
-            }
-            "review.findings" => {
-                if let Some(seats) = data.get("seats").and_then(Value::as_object) {
-                    self.reviews = Some(seats.iter().map(|(k, v)| (k.clone(), v.as_object().cloned().unwrap_or_default())).collect());
-                    self.review_why = data.get("why").and_then(Value::as_str).map(str::to_owned);
-                    for name in seats.keys() {
-                        self.seats.entry(name.clone()).or_default();
-                    }
-                    self.gaps.remove("review-findings");
-                }
-            }
-            "seat.value_attribution" => {
-                if let Some(sha) = data.get("sha").and_then(Value::as_str) {
-                    self.attribution.insert(sha.to_string(), data.clone());
-                    if self.lands.contains_key(sha) {
-                        self.fold_land(sha);
-                    }
-                }
-            }
-            "keeper.episode" => {
-                if let Some(id) = data.get("id").and_then(Value::as_str) {
-                    let rev = data.get("revert").and_then(Value::as_bool).unwrap_or(false)
-                        || data.get("state").and_then(Value::as_str) == Some("REVERTED");
-                    self.replace(
-                        "red",
-                        id,
-                        data.get("seat").and_then(Value::as_str),
-                        ValueCounts { reds: 1, reverts: i64::from(rev), ..Default::default() },
-                    );
-                }
-            }
-            "follow.record" => {
-                if let Some(id) = data.get("id").and_then(Value::as_str) {
-                    let closed = data.get("state").and_then(Value::as_str) == Some("done") && id.starts_with("task/");
-                    self.replace(
-                        "task",
-                        id,
-                        data.get("owner").and_then(Value::as_str),
-                        ValueCounts { closed_rows: i64::from(closed), ..Default::default() },
-                    );
-                }
-            }
-            "seat.wall_park" => {
-                let seat = data.get("seat").and_then(Value::as_str);
-                if let Some(wall) = data.get("wall_park").and_then(Value::as_object) {
-                    if let (Some(id), Some(s)) = (wall.get("id").and_then(Value::as_str), seat) {
-                        self.wall_seats.insert(s.to_string(), ("wall".into(), id.to_string()));
-                        let start = wall.get("observed_at").and_then(Value::as_f64).filter(|x| x.is_finite());
-                        let end = wall.get("ended_at").and_then(Value::as_f64).filter(|x| x.is_finite());
-                        let ended = start.zip(end).filter(|(a, b)| b >= a);
-                        let active = start.is_some() && end.is_none();
-                        let counts = ValueCounts {
-                            walls: 1,
-                            wall_seconds: ended.map_or(0.0, |(a, b)| b - a),
-                            open_walls: i64::from(active),
-                            wall_starts: if active { start.unwrap_or(0.0) } else { 0.0 },
-                            walls_unknown: i64::from(!(active || ended.is_some())),
-                            ..Default::default()
-                        };
-                        self.replace("wall", id, Some(s), counts);
-                    }
-                } else if let Some(s) = seat {
-                    if let Some((k, id)) = self.wall_seats.remove(s) {
-                        if self.contributions.get(&(k.clone(), id.clone())).is_some_and(|(_, c)| c.open_walls > 0) {
-                            self.replace(&k, &id, Some(s), ValueCounts { walls: 1, walls_unknown: 1, ..Default::default() });
-                        }
-                    }
-                }
-            }
-            "seat.value_mood" => {
-                if let (Some(seat), Some(word)) = (
-                    data.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()),
-                    data.get("word").and_then(Value::as_str).filter(|s| !s.is_empty()),
-                ) {
-                    self.seats.entry(seat.to_string()).or_default();
-                    let prev_at = self.mood.get(seat).map_or(f64::NEG_INFINITY, |(t, _, _)| *t);
-                    if ev_at >= prev_at {
-                        let lane = data.get("lane").and_then(Value::as_str).map(String::from);
-                        self.mood.insert(seat.to_string(), (ev_at, word.to_string(), lane));
-                    }
-                }
-            }
-            "source.gap" => {
-                if let Some(src) = data.get("source").and_then(Value::as_str) {
-                    let why = data.get("why").and_then(Value::as_str).unwrap_or("source gap");
-                    self.gaps.insert(src.to_string(), why.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub fn query(&self, seat_filter: Option<&str>, now: f64) -> Vec<String> {
-        let mut lines = vec![
-            "seat-value: observed resident facts; gaps can undercount; closed rows are native task rows only; UNKNOWN is not zero".into(),
-        ];
-        let review_gap = self.review_why.clone().or_else(|| self.gaps.get("review-findings").cloned());
-        let bound = self.reviews.is_some();
-        let mut unknown_reviews = false;
-        let unknown = |v: Option<i64>| v.map_or_else(|| "UNKNOWN".to_owned(), |n| n.to_string());
-        for (name, c) in &self.seats {
-            if seat_filter.is_some_and(|f| f != name) {
-                continue;
-            }
-            let hours = if c.walls_unknown > 0 {
-                "UNKNOWN".to_string()
-            } else {
-                let sec = c.wall_seconds + (now * c.open_walls as f64 - c.wall_starts).max(0.0);
-                format!("{:.2}", sec / 3600.0)
-            };
-            let mood_str = match self.mood.get(name) {
-                Some((_, word, Some(lane))) => format!("{word} (lane {lane})"),
-                Some((_, word, None)) => word.clone(),
-                None => "UNKNOWN".into(),
-            };
-            let review = self.reviews.as_ref().and_then(|r| r.get(name));
-            let count = |k: &str| review.and_then(|m| m.get(k)).and_then(Value::as_i64).unwrap_or(0);
-            let (known_raised, known_upheld) = (count("known_raised"), count("known_upheld"));
-            let (unknown_raised, unknown_upheld) = (count("unknown_raised_rows"), count("unknown_upheld_rows"));
-            unknown_reviews = unknown_reviews || unknown_raised != 0 || unknown_upheld != 0;
-            let clean = bound && review_gap.is_none();
-            let raised = (clean && unknown_raised == 0).then_some(known_raised);
-            let upheld = (clean && unknown_upheld == 0).then_some(known_upheld);
-            lines.push(format!(
-                "  {name}: {} lands ({} inferred), {} tasks closed, {} reds, {} reverts, {} walls, {hours} hours; mood {mood_str}; review raised/upheld {}/{}",
-                c.lands, c.inferred_lands, c.closed_rows, c.reds, c.reverts, c.walls, unknown(raised), unknown(upheld)
-            ));
-            if raised.is_none() || upheld.is_none() {
-                let b = |v: i64| unknown(bound.then_some(v));
-                lines.push(format!(
-                    "    review known raised/upheld {}/{}; unknown raised/upheld rows {}/{}",
-                    b(known_raised), b(known_upheld), b(unknown_raised), b(unknown_upheld)
-                ));
-            }
-            if let Some(profs) = self.profiles.get(name) {
-                for (pkey, &lands) in profs {
-                    if lands == 0 { continue; }
-                    let (harness, provider, model, account, plan, inferred) = pkey;
-                    let mut declared = account.as_ref().and_then(|a| self.prices.get(a));
-                    if declared.is_none() {
-                        if let (Some(p), Some(pl)) = (provider.as_ref().filter(|s| !s.is_empty()), plan.as_ref().filter(|s| !s.is_empty())) {
-                            declared = self.plan_prices.get(&(p.clone(), pl.clone())).and_then(Option::as_ref);
-                        }
-                    }
-                    let (amount, basis) = match declared {
-                        Some(d) => (d.price_text.clone().unwrap_or_else(|| "UNKNOWN".into()), "current declared inventory; not historical spend"),
-                        None => ("UNKNOWN".to_owned(), "unknown"),
-                    };
-                    lines.push(format!(
-                        "    {} / {}; account {}; plan {}; monthly price {amount} ({basis}){}",
-                        harness.as_deref().unwrap_or("UNKNOWN"),
-                        model.as_deref().unwrap_or("UNKNOWN"),
-                        account.as_deref().unwrap_or("UNKNOWN"),
-                        plan.as_deref().unwrap_or("UNKNOWN"),
-                        if *inferred { "; inferred metadata" } else { "" }
-                    ));
-                }
-            }
-        }
-        let mut gaps = self.gaps.clone();
-        if review_gap.is_some() || unknown_reviews {
-            gaps.insert(
-                "review".into(),
-                review_gap.unwrap_or_else(|| "some finding counts or findings-answered confirmations are UNKNOWN".into()),
-            );
-        }
-        let gap_str = gaps.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("; ");
-        lines.push(format!("  gaps: {gap_str}"));
-        lines
-    }
-}
-
-// ============================================================================
 // 6. Idle Seat & Reader (`idleseat.py` + `idleseatread.py`)
 // ============================================================================
 
@@ -512,8 +126,9 @@ pub fn awaiting_close_confirmation(
     seat: &str,
     seat_aliases: &BTreeMap<String, String>,
     project_matches: impl FnMut(&str) -> bool,
+    is_project_lead: impl Fn(&str) -> bool,
 ) -> bool {
-    awaiting_close_fields_with(row, seat, seat_aliases, project_matches)
+    awaiting_close_fields_with(row, seat, seat_aliases, project_matches, &is_project_lead)
 }
 
 fn awaiting_close_fields_with(
@@ -521,6 +136,7 @@ fn awaiting_close_fields_with(
     seat: &str,
     seat_aliases: &BTreeMap<String, String>,
     mut project_matches: impl FnMut(&str) -> bool,
+    is_project_lead: &impl Fn(&str) -> bool,
 ) -> bool {
     let Some(proposal) = row.field("close_proposal") else {
         return false;
@@ -562,13 +178,13 @@ fn awaiting_close_fields_with(
             let before = at(proposal.get("at")).zip(at(observed.get("ts"))).is_some_and(|(prop, obs)| obs < prop);
             observed.get("rank").and_then(Value::as_str) == Some("measured")
                 && !before
-                && unanswered(row, proposal, seat, seat_aliases)
+                && unanswered(row, proposal, seat, seat_aliases, is_project_lead)
         }
-        Some("comment") => bounded.is_some() && unanswered(row, proposal, seat, seat_aliases),
+        Some("comment") => bounded.is_some() && unanswered(row, proposal, seat, seat_aliases, is_project_lead),
         Some("handoff") => {
             bounded.is_some()
                 && row.field("by").and_then(Value::as_str) == Some(MACHINE_SENDER)
-                && unanswered(row, proposal, seat, seat_aliases)
+                && unanswered(row, proposal, seat, seat_aliases, is_project_lead)
         }
         _ => false,
     }
@@ -577,14 +193,220 @@ fn awaiting_close_fields_with(
 /// The name the resident's own passes write under (fleetd-tasks `SENDER`).
 const MACHINE_SENDER: &str = "fleetd";
 
-/// Whether nobody but the proposing seat has spoken on the row since its close proposal: no other seat's comment and no
-/// observation short of a machine's. On a proposal with no `hold_until` the seat's own comment counts too. A proposal with
-/// no readable time and a `hold_until` proves no order, so only a row without comments reads unanswered then.
+const COMMENT_MARKUP: [char; 5] = ['*', '_', '`', '#', '>'];
+
+fn strip_leading_markup(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c.is_whitespace() || COMMENT_MARKUP.contains(&c))
+}
+
+fn is_hex_sha_token(tok: &str) -> bool {
+    let t = tok.trim_matches(|c: char| matches!(c, ':' | ',' | ';' | '.' | '(' | ')' | '[' | ']' | '`'));
+    let t = t.strip_prefix("commit:").unwrap_or(t);
+    (6..=40).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn starts_with_word_ci<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let w = word.as_bytes();
+    if bytes.len() < w.len() || !bytes[..w.len()].eq_ignore_ascii_case(w) {
+        return None;
+    }
+    let rest = &s[w.len()..];
+    if rest.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+        return None;
+    }
+    Some(rest)
+}
+
+fn is_non_answer_comment(text: &str) -> bool {
+    let first_line = text
+        .lines()
+        .map(strip_leading_markup)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return true;
+    }
+    if let Some(rest) = starts_with_word_ci(first_line, "read") {
+        let after_read = rest.trim_start();
+        let next_tok = after_read.split_whitespace().next().unwrap_or("");
+        if is_hex_sha_token(next_tok)
+            || (rest.starts_with('-')
+                && (starts_with_word_ci(&rest[1..], "ok").is_some()
+                    || starts_with_word_ci(&rest[1..], "fault").is_some()))
+            || starts_with_word_ci(after_read, "clean").is_some()
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = starts_with_word_ci(first_line, "seen") {
+        let after = rest.trim_start_matches(COMMENT_MARKUP);
+        let after_ws = after.trim_start();
+        let in_part = starts_with_word_ci(after_ws, "in")
+            .and_then(|r| starts_with_word_ci(r.trim_start(), "part"))
+            .is_some();
+        if !in_part
+            && (after.is_empty()
+                || after.starts_with([':', ',', '('])
+                || (after.starts_with(char::is_whitespace)
+                    && after_ws.starts_with(|c: char| c.is_alphanumeric())))
+        {
+            return true;
+        }
+    }
+    if starts_with_word_ci(first_line, "landed").is_some() {
+        return true;
+    }
+    if starts_with_word_ci(first_line, "part").is_some() {
+        let tokens: Vec<&str> = first_line.split_whitespace().take(12).collect();
+        if tokens.iter().any(|t| {
+            t.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .eq_ignore_ascii_case("landed")
+        }) {
+            return true;
+        }
+    }
+    if starts_with_word_ci(first_line, "lead").is_none() {
+        let tokens: Vec<&str> = first_line.split_whitespace().take(10).collect();
+        if tokens.windows(2).any(|w| {
+            w[0].trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .eq_ignore_ascii_case("landed")
+                && is_hex_sha_token(w[1])
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn says_yes_or_no_to_close(text: &str) -> bool {
+    const YES_NO_STANDALONE: &[&str] = &[
+        "yes", "no", "not yet", "confirmed", "approved", "agreed", "lgtm", "rejected", "declined", "denied", "nack",
+    ];
+    const CLOSE_PHRASES: &[&str] = &[
+        "not closed",
+        "not closing",
+        "not ended",
+        "not done",
+        "not met",
+        "not seen",
+        "seen in part",
+        "close not taken",
+        "close rejected",
+        "close declined",
+        "close refused",
+        "close denied",
+        "do not close",
+        "don't close",
+        "cannot close",
+        "can't close",
+        "won't close",
+        "hold close",
+        "keep open",
+        "keep it open",
+        "kept open",
+        "stay open",
+        "stays open",
+        "reopen",
+        "reopened",
+        "wrong end",
+        "still broken",
+        "no to close",
+        "no to the close",
+        "yes to close",
+        "yes to the close",
+        "confirm close",
+        "confirm the close",
+        "close confirmed",
+        "approve close",
+        "approve the close",
+        "close approved",
+        "agree to close",
+        "ok to close",
+        "good to close",
+        "ready to close",
+        "close it",
+        "end it",
+        "end the row",
+        "ship it",
+    ];
+    let matches_clause = |clause: &str| -> bool {
+        let s = strip_leading_markup(clause);
+        if s.is_empty() {
+            return false;
+        }
+        for w in YES_NO_STANDALONE {
+            if let Some(rest) = starts_with_word_ci(s, w) {
+                let tail = rest.trim_start_matches(|c: char| c.is_whitespace() || COMMENT_MARKUP.contains(&c));
+                if tail.is_empty() || tail.starts_with([':', ',', ';', '.', '!', '-', '—']) {
+                    return true;
+                }
+            }
+        }
+        CLOSE_PHRASES.iter().any(|phrase| starts_with_word_ci(s, phrase).is_some())
+    };
+    for line in text.lines() {
+        let trimmed = strip_leading_markup(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches_clause(trimmed) {
+            return true;
+        }
+        for sep in [": ", ". "] {
+            if let Some((head, tail)) = trimmed.split_once(sep) {
+                if head.len() <= 80 && matches_clause(tail) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn row_is_project_lead(
+    row: &impl RowFields,
+    by: &str,
+    seat_aliases: Option<&BTreeMap<String, String>>,
+    is_project_lead: &impl Fn(&str) -> bool,
+) -> bool {
+    let by = by.trim();
+    if by.is_empty() {
+        return false;
+    }
+    if row
+        .field("lead")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|lead| match seat_aliases {
+            Some(aliases) => same_seat(by, lead, aliases),
+            None => by.eq_ignore_ascii_case(lead),
+        })
+    {
+        return true;
+    }
+    is_project_lead(by)
+}
+
+fn comment_answers_close_proposal(comment: &Value, is_project_lead: impl Fn(&str) -> bool) -> bool {
+    let text = comment.get("text").and_then(Value::as_str).unwrap_or("");
+    if is_non_answer_comment(text) {
+        return false;
+    }
+    let by = comment.get("by").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if !by.is_empty() && is_project_lead(by) {
+        return true;
+    }
+    says_yes_or_no_to_close(text)
+}
+
 fn unanswered(
     row: &impl RowFields,
     proposal: &Value,
     seat: &str,
     seat_aliases: &BTreeMap<String, String>,
+    is_project_lead: &impl Fn(&str) -> bool,
 ) -> bool {
     let bounded = proposal.get("hold_until").is_some_and(Value::is_number);
     let proposed = proposal.get("at").and_then(parse_ts_epoch);
@@ -598,32 +420,40 @@ fn unanswered(
     let answered = row.field("comments").and_then(Value::as_array).into_iter().flatten().any(|c| {
         since(c.get("at").or_else(|| c.get("ts")))
             && !(bounded && c.get("by").and_then(Value::as_str).is_some_and(|by| same_seat(by, seat, seat_aliases)))
+            && comment_answers_close_proposal(c, |by| row_is_project_lead(row, by, Some(seat_aliases), is_project_lead))
     });
     !told && !answered
 }
 
 /// Whether `row` carries a close proposal that still STANDS: its `close_proposal` field is set, its `hold_until` (when it
-/// has one) has not lapsed, and nobody has answered it since — no comment, no handoff and no observation short of a
-/// machine's after the proposal's own `at`.
-pub fn close_proposal_stands(row: &Map<String, Value>, now: f64) -> bool {
-    let Some(proposal) = row.get("close_proposal") else {
+/// has one) has not lapsed, and nobody has answered it since — no answering comment (from the project lead, or saying
+/// yes/no to the close in words; never a `READ <sha>` line, a landing line, or `SEEN`), no handoff, and no observation
+/// short of a machine's after the proposal's own `at`.
+fn close_proposal_active(
+    row: &Map<String, Value>,
+    hold_until_now: Option<f64>,
+    seat_aliases: Option<&BTreeMap<String, String>>,
+    is_project_lead: impl Fn(&str) -> bool,
+) -> bool {
+    let Some(proposal) = row.get("close_proposal").filter(|p| p.is_object()) else {
         return false;
     };
-    if proposal.is_null() {
-        return false;
-    }
     let bounded = proposal.get("hold_until").and_then(Value::as_f64);
-    if bounded.is_some_and(|until| now >= until) {
-        return false;
+    if let Some(now) = hold_until_now {
+        if bounded.is_some_and(|until| now >= until) {
+            return false;
+        }
     }
     let proposer = proposal.get("by").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let proposed = proposal.get("at").and_then(parse_ts_epoch);
-    let since = |at: Option<&Value>| {
-        match (proposed, at.and_then(parse_ts_epoch)) {
-            (Some(prop), Some(at)) => at > prop,
-            // No readable order of the acts proves nothing: only a dated answer answers.
-            _ => false,
-        }
+    let since = |at: Option<&Value>| match (proposed, at.and_then(parse_ts_epoch)) {
+        (Some(prop), Some(at)) => at > prop,
+        // No readable order of the acts proves nothing: only a dated answer answers.
+        _ => false,
+    };
+    let same = |a: &str, b: &str| match seat_aliases {
+        Some(aliases) => same_seat(a, b, aliases),
+        None => a.eq_ignore_ascii_case(b),
     };
     let told = row.get("observed").and_then(Value::as_object).is_some_and(|o| {
         o.get("rank").and_then(Value::as_str) != Some("measured") && since(o.get("ts"))
@@ -632,12 +462,39 @@ pub fn close_proposal_stands(row: &Map<String, Value>, now: f64) -> bool {
         since(c.get("at").or_else(|| c.get("ts")))
             && !(bounded.is_some()
                 && proposer.is_some_and(|p| {
-                    c.get("by").and_then(Value::as_str).is_some_and(|by| by.trim().eq_ignore_ascii_case(p))
+                    c.get("by").and_then(Value::as_str).is_some_and(|by| same(by.trim(), p))
                 }))
+            && comment_answers_close_proposal(c, |by| row_is_project_lead(row, by, seat_aliases, &is_project_lead))
     });
-    // A handoff after the proposal is the lead's word too: the row has a new hand on it.
-    let handed = row.get("ev").and_then(Value::as_str) == Some("handoff") && since(row.get("at"));
-    !told && !answered && !handed
+    let ev = row.get("ev").and_then(Value::as_str);
+    let handed = ev == Some("handoff")
+        && since(row.get("at"))
+        && (hold_until_now.is_some()
+            || !row.get("by").and_then(Value::as_str).is_some_and(|by| {
+                let by = by.trim();
+                let owner = row.get("owner").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                by == MACHINE_SENDER
+                    || proposer.is_some_and(|p| same(by, p))
+                    || owner.is_some_and(|o| same(by, o))
+            }));
+    let reopened = hold_until_now.is_none() && ev == Some("reopen") && since(row.get("at"));
+    !told && !answered && !handed && !reopened
+}
+
+pub fn close_proposal_stands(
+    row: &Map<String, Value>,
+    now: f64,
+    is_project_lead: impl Fn(&str) -> bool,
+) -> bool {
+    close_proposal_active(row, Some(now), None, is_project_lead)
+}
+
+pub fn close_proposal_unanswered(
+    row: &Map<String, Value>,
+    seat_aliases: &BTreeMap<String, String>,
+    is_project_lead: impl Fn(&str) -> bool,
+) -> bool {
+    close_proposal_active(row, None, Some(seat_aliases), is_project_lead)
 }
 
 fn filed_at_fields(row: &impl RowFields) -> f64 {
@@ -769,36 +626,44 @@ pub struct IdleIndex {
 impl IdleIndex {
     pub fn build(rows: &BTreeMap<String, Value>, include_stale: bool) -> Self {
         let empty = BTreeMap::new();
-        Self::build_from_with(rows.iter(), include_stale, &empty, |a, b| a == b, |_| false, |_, _| false)
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        Self::build_from_with(rows.iter(), include_stale, now, &empty, |a, b| a == b, |_| false, |_, _| false, |_, _| false)
     }
 
     /// Build over map rows with `stood_down` naming the ids held by a live stand-down (so no caller builds an owed index
     /// without answering it; cached clock-free callers use [`Self::build_maps_resolved`] and filter at wake time).
     pub fn build_maps<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, include_stale: bool, stood_down: impl Fn(&str) -> bool) -> Self {
         let empty = BTreeMap::new();
-        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, &empty, |a, b| a == b, stood_down, |_, _| false)
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, now, &empty, |a, b| a == b, stood_down, |_, _| false, |_, _| false)
     }
 
     /// [`Self::build_maps`] with rename-lineage seat aliases, project alias matching for
-    /// close-proposal confirmation checks, and project-lead / integrator / owner authority for
-    /// `UNBLOCKED:` comments (`can_unblock(project, by)`), matching `fleetd-tasks::actuator::row_block`.
+    /// close-proposal confirmation checks, project-lead / integrator / owner authority for
+    /// `UNBLOCKED:` comments (`can_unblock(project, by)`), and authored project-lead authority for
+    /// close-proposal answers (`is_project_lead(project, by)`).
     pub fn build_maps_resolved<R: std::borrow::Borrow<Map<String, Value>>>(
         rows: &BTreeMap<String, R>,
         include_stale: bool,
         seat_aliases: &BTreeMap<String, String>,
         same_project: impl FnMut(&str, &str) -> bool,
         can_unblock: impl Fn(Option<&str>, &str) -> bool,
+        is_project_lead: impl Fn(Option<&str>, &str) -> bool,
     ) -> Self {
-        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, seat_aliases, same_project, |_| false, can_unblock)
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        Self::build_from_with(rows.iter().map(|(id, row)| (id, row.borrow())), include_stale, now, seat_aliases, same_project, |_| false, can_unblock, is_project_lead)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_from_with<'a, R: RowFields + 'a>(
         rows: impl IntoIterator<Item = (&'a String, &'a R)>,
         include_stale: bool,
+        now: f64,
         seat_aliases: &BTreeMap<String, String>,
         mut same_project: impl FnMut(&str, &str) -> bool,
         stood_down: impl Fn(&str) -> bool,
         can_unblock: impl Fn(Option<&str>, &str) -> bool,
+        is_project_lead: impl Fn(Option<&str>, &str) -> bool,
     ) -> Self {
         let mut idx = Self::default();
         for (rid, row) in rows {
@@ -815,7 +680,28 @@ impl IdleIndex {
             for r in row.field("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                 let lower = r.to_lowercase();
                 if let Some(holder) = lower.strip_prefix("claimed:") {
-                    marks.insert(holder.to_owned());
+                    let placed = row.field("placed").and_then(Value::as_object);
+                    let is_lapsed = placed.is_some_and(|p| {
+                        let state = p.get("state").and_then(Value::as_str).unwrap_or("");
+                        let seat = p.get("seat").and_then(Value::as_str).unwrap_or("");
+                        // This claim's placed record matches if state is placed/picked and seat matches the holder
+                        let matches_holder = matches!(state, "placed" | "picked") && !seat.is_empty() && seat.eq_ignore_ascii_case(holder);
+
+                        if !matches_holder {
+                            return false; // Not this claim's placed record
+                        }
+
+                        // Check if it has ended (until <= now)
+                        match p.get("until") {
+                            None | Some(Value::Null) => 0.0 <= now,
+                            Some(v) => v.as_f64().is_none_or(|until| until <= now),
+                        }
+                    });
+
+                    // Only insert the mark if the claim hasn't lapsed
+                    if !is_lapsed {
+                        marks.insert(holder.to_owned());
+                    }
                 } else if r.starts_with("dispatch:") || r.strip_prefix("lane:").is_some_and(|l| !l.is_empty()) {
                     carried = true;
                 }
@@ -850,7 +736,13 @@ impl IdleIndex {
                 let project = row.field("project").and_then(Value::as_str).filter(|p| !p.is_empty());
                 let mut actionable = |seat: &str| {
                     !project.is_some_and(|p| {
-                        awaiting_close_fields_with(row, seat, seat_aliases, |prop_proj| same_project(prop_proj, p))
+                        awaiting_close_fields_with(
+                            row,
+                            seat,
+                            seat_aliases,
+                            |prop_proj| same_project(prop_proj, p),
+                            &|by| is_project_lead(Some(p), by),
+                        )
                     })
                 };
                 if !marks.is_empty() || owner.as_deref().is_some_and(&mut actionable) {
@@ -1322,6 +1214,7 @@ impl ReserveParkState {
 #[cfg(test)]
 mod idle_index_build_maps_tests {
     use super::*;
+    use serde_json::json;
     use std::sync::Arc;
 
     #[test]

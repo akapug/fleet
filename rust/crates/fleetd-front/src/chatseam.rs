@@ -41,7 +41,7 @@ impl ChatBoundary for Seam {
             store,
             Some(self.chat.wake()),
             Some(self.chat.room_watch()),
-            &Ask { seat: ask.seat, session: ask.session, primary: &primary, sidechain: ask.sidechain },
+            &Ask { seat: ask.seat, session: ask.session, primary: &primary, sidechain: ask.sidechain, helper_to: ask.helper_to },
             ask.resting,
             ask.stamps,
         );

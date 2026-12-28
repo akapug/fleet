@@ -1,7 +1,7 @@
 //! The cap word expiry notice: a time-bounded capacity word (`subagent_cap.by_family` or `subagent_cap.family_lanes` with `valid_until`) never ends silently.
 //!
 //! THE PASS (`pass`, run by the capacity probe's clock body, probe.rs `Pass`, every `capacity.probe_interval_s`): each word
-//! carrying a `valid_until` is told to its owners twice, once when its day ends within `capacity.expiry_notice_lead_s`
+//! carrying a `valid_until` is told to its owners twice, once when its day ends within 24 h (86 400 s)
 //! (PRE) and once when it has ended (EXPIRED). A word first seen already ended is told EXPIRED alone. Owners: a word naming
 //! a register seat goes to that seat and to the lead its record names; a family budget goes to its split seats and their
 //! leads; each goes to the seat that set it, and to every seat running helpers whose cap falls with it. A word none of
@@ -59,7 +59,8 @@ fn running(root: &Path, s: &crate::settings::Settings, seat: &str, now: f64) -> 
     fresh.then(|| memo.running.and_then(|n| u64::try_from(n).ok())).flatten()
 }
 
-pub const LEAD_KEY: &str = "capacity.expiry_notice_lead_s";
+/// Seconds before a word's owner-zone day ends that its owners are told (24 h).
+const LEAD_S: f64 = 86_400.0;
 pub const STATE_KEY: &str = "capacity.expiry_notice_state_file";
 pub const STATE_MAX_KEY: &str = "capacity.expiry_notice_state_max_bytes";
 
@@ -527,15 +528,13 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
     if let Some(note) = &inputs.clock.zone_note {
         return Err(format!("cap expiry notice UNKNOWN: {note}; a day's end is not read, nothing told"));
     }
-    let lead_s = s.number(LEAD_KEY).filter(|n| n.is_finite() && *n >= 0.0)
-        .ok_or_else(|| format!("cap expiry notice UNKNOWN: {LEAD_KEY} does not read as seconds; nothing told"))?;
     let max = s.number(STATE_MAX_KEY).filter(|n| n.is_finite() && *n >= 1.0 && *n <= u64::MAX as f64)
         .ok_or_else(|| format!("cap expiry notice UNKNOWN: {STATE_MAX_KEY} does not read as bytes; nothing told"))? as u64;
     let path = s.path(root, STATE_KEY);
     let mut told = load(&path, max).map_err(|why| format!("cap expiry notice UNKNOWN: its record {why}; nothing told"))?;
     let mut rec = json!({"told": [], "owed": [], "errors": []});
     let heard = told.heard.clone();
-    let (owed, mut standing) = due(inputs, lead_s);
+    let (owed, mut standing) = due(inputs, LEAD_S);
     let fab = doors.fab.as_ref().map(|f| f.join("_global"));
     // Pre-prime the incremental settings-ledger cache with every key this pass will read per home
     // so even a cold pass scans each `settings-changes.jsonl` at most once instead of once per key.
@@ -562,7 +561,7 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
         let mut keys = if name == "fleet" { std::mem::take(&mut fleet_prime) } else { tell_keys(name) };
         if let Ok(ref d) = doc {
             for e in ends(name, d, &inputs.clock) {
-                if e.at - now <= lead_s && !told.told.contains_key(&e.key()) {
+                if e.at - now <= LEAD_S && !told.told.contains_key(&e.key()) {
                     keys.push(e.setting);
                 }
             }
@@ -577,8 +576,8 @@ pub(crate) fn pass_with_inputs(root: &Path, inputs: &Inputs, doors: &Doors) -> R
             Ok(doc) => {
                 for e in ends(name, &doc, &inputs.clock) {
                     standing.push(e.standing());
-                    if e.at - now <= lead_s && !told.told.contains_key(&e.key()) {
-                        pending.extend(timed_notice(home, inputs, &e, lead_s, doors));
+                    if e.at - now <= LEAD_S && !told.told.contains_key(&e.key()) {
+                        pending.extend(timed_notice(home, inputs, &e, LEAD_S, doors));
                     }
                 }
             }
@@ -993,11 +992,7 @@ mod tests {
                 assert!(tell.is_none() || tell.and_then(Held::as_str) == Some(TELL_LEAD), "{key}: a tell nobody reads");
             }
         }
-        // The lead of an end is 0 here: it is for ends alone.
         let dir = root(&["seat-a=6"]);
-        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
-        doc[LEAD_KEY] = json!(0);
-        std::fs::write(dir.join("settings.json"), doc.to_string()).unwrap();
         let key = "console.worker_devices";
         let product = Product::fleet(&dir, None, Catalog::shipped_fleet());
         let set = |key: &str, words: &[&str], because: &str, until: Option<&str>| {

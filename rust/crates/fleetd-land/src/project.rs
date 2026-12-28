@@ -3,7 +3,7 @@
 //! Two keys hold every project: land.next.projects has one row per project, NAME={"url":..,"trunk":..,"types":[..],..}
 //! with the fields of kinds::Project, and land.next.on names those that enter by this system. A row alone changes nothing.
 
-use crate::kinds::{Answer, Check, Fault, Place, Project, TestId};
+use crate::kinds::{Answer, Check, Digest, Fault, Place, Project, TestId};
 use crate::right::Entry;
 use fleetd_infra::routeread::normalize_remote;
 use serde::de::DeserializeOwned;
@@ -237,19 +237,22 @@ pub struct Row {
     pub danger: bool,
     /// A digest of all it can read there.
     #[serde(default)]
-    pub reads: Option<String>,
+    pub reads: Option<Digest>,
     #[serde(default)]
     pub passed: Option<bool>,
     /// It ran and said by itself that it can say nothing there, and why.
     #[serde(default)]
     pub skipped: Option<String>,
+    /// The runner listed or built its program cleanly and this test is not there (deleted, renamed, or ignored).
+    #[serde(default)]
+    pub gone: bool,
     #[serde(default)]
     pub core_ms: Option<u64>,
 }
 
 impl Row {
     pub fn is_answer(&self) -> bool {
-        self.passed.is_some() || self.skipped.is_some()
+        self.passed.is_some() || self.skipped.is_some() || self.gone
     }
 }
 
@@ -303,11 +306,11 @@ pub fn listed_rows(by: &str, printed: &str) -> Result<Vec<Row>, Fault> {
 }
 
 /// How the reason begins of a job that ran no such test: it is not there any more, or it skips itself.
-pub(crate) const RAN_NOTHING: &str = "ran nothing: it ended without an error";
+pub const RAN_NOTHING: &str = "ran nothing: it ended without an error";
 
-/// Why a test has no answer that is not there any more, deleted or renamed: that is an answer of its own. Older runners
-/// wrote it; the engine still reads it off their proofs.
-pub(crate) const NO_SUCH_TEST: &str = "no such test there";
+/// Why a test has no answer that is not there any more, deleted, renamed, or ignored: that is an answer of its own.
+/// Both older single-test runners and `--run` runners via `Row::gone` produce it; the engine reads it off their proofs.
+pub const NO_SUCH_TEST: &str = "no such test there";
 
 /// The answer of a check whose command ended without an error and printed this. A test passed only where the project's own
 /// words for a pass of it stand in its output (`Project::proof`); any other check has passed.

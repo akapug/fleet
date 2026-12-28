@@ -1,5 +1,5 @@
-//! WHAT TRIGGERS. Within `proxyanswers.window_s` of the proxy's answers on a model route (`MODEL_ROUTES`): at least
-//! `proxyanswers.min_failures` failures and successes at most `proxyanswers.max_success_share` of all answers. A failure is a
+//! WHAT TRIGGERS. Within 90s of the proxy's answers on a model route (`MODEL_ROUTES`): at least
+//! 10 failures and successes at most 20% of all answers. A failure is a
 //! 'failed in transit' answer on a held connection, or a local 'unavailable' refusal such a failure caused. Never a 429,
 //! a rate-limit or cooling-down refusal, a dial or DNS failure (no connection was held), a client cancel or another route.
 //!
@@ -24,6 +24,11 @@ use fleetd_infra::wait::{Signal, Waiter};
 use serde_json::{json, Value};
 
 use crate::proxyaddr::{int, num, words, Setting};
+
+/// Sliding window (seconds) over which proxy answers are judged.
+const WINDOW_S: f64 = 90.0;
+/// Maximum success share of answers inside the window that still counts as a dead upstream.
+const MAX_SUCCESS_SHARE: f64 = 0.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
@@ -238,7 +243,9 @@ impl Answers {
     }
 
     fn log_name(&self) -> String {
-        (self.setting)("proxyanswers.log_name").as_str().unwrap_or("proxy.log").to_owned()
+        /// Proxy log filename inside each seat's directory.
+        const PROXY_LOG_NAME: &str = "proxy.log";
+        PROXY_LOG_NAME.to_owned()
     }
 
     fn valid_log_name(name: &str) -> bool {
@@ -436,13 +443,14 @@ impl Answers {
 
     /// One answer at `at` (monotonic seconds); fires the act when the window holds a dead upstream.
     pub fn feed(&mut self, seat: &str, at: f64, kind: Kind, host: &mut dyn Host) {
-        let window = num(&self.setting, "proxyanswers.window_s");
+        let window = WINDOW_S;
         let judge = self.judges.entry(seat.to_owned()).or_default();
         judge.add(at, kind, window);
         if judge.restarted_at.is_some() {
             return; // inside a re-probe: the restart's result is judged at its due time, never re-fired
         }
-        if judge.due(int(&self.setting, "proxyanswers.min_failures"), num(&self.setting, "proxyanswers.max_success_share")) {
+        const MIN_FAILURES: i64 = 10;
+        if judge.due(MIN_FAILURES, MAX_SUCCESS_SHARE) {
             self.act(seat, at, host);
         }
     }
@@ -479,7 +487,7 @@ impl Answers {
     }
 
     fn act(&mut self, seat: &str, at: f64, host: &mut dyn Host) {
-        let window = num(&self.setting, "proxyanswers.window_s");
+        let window = WINDOW_S;
         let limit = int(&self.setting, "proxyanswers.restarts_per_hour");
         let units = words(&self.setting, "proxyaddr.units");
         let (ok, transit, refused) = self.judges.get(seat).map(Judge::counts).unwrap_or_default();
@@ -670,19 +678,16 @@ mod tests {
     fn unit_rejects_option_injection_control_chars_and_invalid_seat() {
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_a = Arc::clone(&seen);
-        let setting = crate::proxyaddr::defaults(&[
-            (
-                "proxyaddr.units",
-                json!([
-                    "--host=evil:%s.service",
-                    "-bad-%s.service",
-                    "bad\n%s.service",
-                    "bad/%s.service",
-                    "../%s.service"
-                ]),
-            ),
-            ("proxyanswers.min_failures", json!(1)),
-        ]);
+        let setting = crate::proxyaddr::defaults(&[(
+            "proxyaddr.units",
+            json!([
+                "--host=evil:%s.service",
+                "-bad-%s.service",
+                "bad\n%s.service",
+                "bad/%s.service",
+                "../%s.service"
+            ]),
+        )]);
         let mut answers = Answers::new(
             setting,
             Path::new("/nonexistent"),
@@ -694,17 +699,16 @@ mod tests {
             Box::new(|| 1_762_899_720.0),
         );
         let mut host = RecHost { restarts: Vec::new() };
-        answers.feed("lead-seat", 100.0, Kind::Transit, &mut host);
+        for i in 0..10 {
+            answers.feed("lead-seat", 100.0 + f64::from(i), Kind::Transit, &mut host);
+        }
         let got = seen.lock().unwrap();
         assert!(got.is_empty(), "malicious template reached active: {got:?}");
         assert!(host.restarts.is_empty(), "malicious template reached restart: {:?}", host.restarts);
 
         let seen_b = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_b2 = Arc::clone(&seen_b);
-        let setting_b = crate::proxyaddr::defaults(&[
-            ("proxyaddr.units", json!(["%s.service"])),
-            ("proxyanswers.min_failures", json!(1)),
-        ]);
+        let setting_b = crate::proxyaddr::defaults(&[("proxyaddr.units", json!(["%s.service"]))]);
         let mut answers_b = Answers::new(
             setting_b,
             Path::new("/nonexistent"),
@@ -716,7 +720,9 @@ mod tests {
             Box::new(|| 1_762_899_720.0),
         );
         let mut host_b = RecHost { restarts: Vec::new() };
-        answers_b.feed("--evil", 100.0, Kind::Transit, &mut host_b);
+        for i in 0..10 {
+            answers_b.feed("--evil", 100.0 + f64::from(i), Kind::Transit, &mut host_b);
+        }
         let got_b = seen_b.lock().unwrap();
         assert!(got_b.is_empty(), "invalid seat reached active: {got_b:?}");
         assert!(host_b.restarts.is_empty(), "invalid seat reached restart: {:?}", host_b.restarts);

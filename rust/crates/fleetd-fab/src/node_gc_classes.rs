@@ -262,6 +262,8 @@ pub fn classes_and_never<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> Result<
     let list = |key: &str, default: &[&str]| -> Result<Vec<String>, String> {
         match get(key) {
             None | Some(Value::Null) => Ok(default.iter().map(|s| (*s).to_owned()).collect()),
+            // An empty list somebody set is the shipped one, as the catalog says: never no protection at all.
+            Some(Value::Array(items)) if items.is_empty() => Ok(default.iter().map(|s| (*s).to_owned()).collect()),
             Some(Value::Array(items)) => items.iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| format!("policy.{key} must be a list of strings"))).collect(),
             Some(_) => Err(format!("policy.{key} must be a list of strings")),
         }

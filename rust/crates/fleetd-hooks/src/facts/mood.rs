@@ -15,6 +15,8 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use fleetd_infra::checkpoint::{load_tail_proven, SaveCadence};
+use fleetd_infra::filecache::{meta_stamp, FileStamp, StatCache};
 use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, ReplaceOptions};
 use fleetd_infra::heap::Reading;
 use fleetd_infra::pyjson::{self, PyJson};
@@ -32,12 +34,9 @@ const KEEP_ASKS: usize = 8;
 const MOOD_CACHE_CAP: usize = 64;
 /// Tail overlap verified before trusting append-only growth on `seat-mood.jsonl`.
 const MOOD_VERIFY_BYTES: usize = 4096;
-/// Git racy-clean window (2 s).
-const MOOD_RACY_NS: i64 = 2_000_000_000;
 /// Max unparseable lines retained per file before falling back to a full scan.
 const MAX_BAD_LINES: usize = 64;
 
-type MoodStamp = (u64, u64, u64, i64, i64);
 type SeatMoodFold = Result<(Value, Value), (usize, &'static str)>;
 
 /// History bytes this process read from `seat-mood.jsonl*` files (the fold's whole-reads, append tails and overlap
@@ -60,7 +59,7 @@ fn note_history_bytes(n: u64) {
 
 #[derive(Clone)]
 struct MoodFileEntry {
-    stamp: MoodStamp,
+    stamp: FileStamp,
     settled: bool,
     offset: u64,
     tail_bytes: Vec<u8>,
@@ -181,199 +180,98 @@ impl MoodFileEntry {
     }
 }
 
-#[derive(Default)]
-struct MoodHistoryCache {
-    tick: std::sync::atomic::AtomicU64,
-    entries: HashMap<PathBuf, (std::sync::atomic::AtomicU64, Arc<MoodFileEntry>)>,
+static MOOD_HISTORY_CACHE: OnceLock<Mutex<StatCache<PathBuf, Arc<MoodFileEntry>>>> = OnceLock::new();
+
+fn mood_history_cache() -> &'static Mutex<StatCache<PathBuf, Arc<MoodFileEntry>>> {
+    MOOD_HISTORY_CACHE.get_or_init(|| Mutex::new(StatCache::new(MOOD_CACHE_CAP)))
 }
 
-impl MoodHistoryCache {
-    fn get(&self, path: &Path) -> Option<Arc<MoodFileEntry>> {
-        let tick = self.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
-        let (last_used, entry) = self.entries.get(path)?;
-        last_used.store(tick, std::sync::atomic::Ordering::Relaxed);
-        Some(Arc::clone(entry))
-    }
-
-    fn remove(&mut self, path: &Path) {
-        self.entries.remove(path);
-    }
-
-    fn put(&mut self, path: PathBuf, entry: Arc<MoodFileEntry>) {
-        if !self.entries.contains_key(&path) && self.entries.len() >= MOOD_CACHE_CAP {
-            if let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (t, _))| t.load(std::sync::atomic::Ordering::Relaxed))
-                .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest);
-            }
-        }
-        let tick = self.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
-        self.entries.insert(path, (std::sync::atomic::AtomicU64::new(tick), entry));
-    }
-}
-
-static MOOD_HISTORY_CACHE: OnceLock<Mutex<MoodHistoryCache>> = OnceLock::new();
-
-fn mood_history_cache() -> &'static Mutex<MoodHistoryCache> {
-    MOOD_HISTORY_CACHE.get_or_init(Default::default)
-}
-
-// The cache above is process memory, so a front swap dropped every seat's first read into a whole-file fold of up to
-// HISTORY_MAX_BYTES — the largest single cold re-read behind the 4.4 MB/s post-swap burst. The cure is the shape of
-// fleetd-seats' health_read.rs `ApiFold` over fleetd_infra::ledger_resume (a cursor of device, inode, offset and tail
-// verification plus the small fold state needed to resume, checkpointed under `.state` on a bounded every-S cadence):
-// here the tail verification is the fold's own overlap window (MOOD_VERIFY_BYTES, where ledger_resume hashes 64), the
-// checkpoint sits beside its history file as `<file>.ckpt`, and a cold start whose stat matches the cursor's device and
-// inode proves the prefix by re-reading only the window ending at the offset. A replaced, rotated, truncated or
-// rewritten history fails the proof and falls back to today's whole read — never wrong data. (ledger_resume's own
-// save/load is not reused because its cursor is private to its fold loop, and the mood fold state — per-seat rows —
-// is more than a bare offset; the pattern, not the crate, is what ports.)
-const CKPT_SCHEMA: i64 = 1;
+// Process-memory cache drops on restart; sidecar `<file>.ckpt` persists the fold cursor and per-seat state via
+// `fleetd_infra::checkpoint` (`SaveCadence` + `load_tail_proven`) so a cold start proves the prefix by re-reading
+// only MOOD_VERIFY_BYTES and resumes without a full scan.
 const CKPT_KIND: &str = "mood-history-fold";
 /// A checkpoint bigger than this is no checkpoint (a fold state is a row a seat, never megabytes of them).
 const CKPT_MAX_BYTES: u64 = 8 << 20;
 /// Checkpoint writes per history file, gated as `bones.seathealth.checkpoint_every_s` gates the api fold's (300 s).
 const CKPT_WRITE_EVERY_S: f64 = 300.0;
 
-fn fold_ckpt_path(history: &Path) -> PathBuf {
-    let mut name = history.as_os_str().to_owned();
-    name.push(".ckpt");
-    PathBuf::from(name)
+#[derive(serde::Serialize, serde::Deserialize)]
+enum MoodCkptSeat {
+    Ok(Value, Value),
+    TsErr(usize),
 }
 
-fn hexu(v: Option<&Value>) -> Option<u64> {
-    u64::from_str_radix(v?.as_str()?, 16).ok()
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MoodCkptState {
+    lines: usize,
+    seats: HashMap<String, MoodCkptSeat>,
+    bad: Vec<(usize, String)>,
+    bad_overflow: bool,
 }
 
-/// Serialize a fold entry as its checkpoint doc: the cursor and the state the fold needs to resume (never the whole
-/// derived output: `tail_bytes` re-proves the prefix, the per-seat rows and bad lines carry the fold forward).
-fn fold_ckpt_doc(entry: &MoodFileEntry) -> Value {
-    let seats: Map<String, Value> = entry
+static MOOD_CKPT_CADENCE: OnceLock<SaveCadence> = OnceLock::new();
+
+fn maybe_write_mood_ckpt(path: &Path, entry: &MoodFileEntry) {
+    let seats = entry
         .per_seat
         .iter()
         .map(|(seat, fold)| {
             let cell = match fold {
-                Ok((row, at)) => json!({ "row": row, "at": at }),
-                Err((no, why)) => json!({ "err": [no, why] }),
+                Ok((row, at)) => MoodCkptSeat::Ok(row.clone(), at.clone()),
+                Err((no, _)) => MoodCkptSeat::TsErr(*no),
             };
             (seat.clone(), cell)
         })
         .collect();
-    json!({
-        "schema": CKPT_SCHEMA,
-        "kind": CKPT_KIND,
-        "dev": format!("{:x}", entry.stamp.0),
-        "ino": format!("{:x}", entry.stamp.1),
-        "offset": format!("{:x}", entry.offset),
-        "tail": fleetd_infra::crypto::hex_encode(&entry.tail_bytes),
-        "lines": entry.line_count,
-        "seats": seats,
-        "bad": entry.bad_lines,
-        "bad_overflow": entry.bad_overflow,
-    })
+    let state = MoodCkptState {
+        lines: entry.line_count,
+        seats,
+        bad: entry.bad_lines.clone(),
+        bad_overflow: entry.bad_overflow,
+    };
+    MOOD_CKPT_CADENCE.get_or_init(Default::default).save_if_due(
+        path,
+        CKPT_KIND,
+        entry.stamp.dev,
+        entry.stamp.ino,
+        entry.offset,
+        &entry.tail_bytes,
+        &state,
+        CKPT_MAX_BYTES,
+        CKPT_WRITE_EVERY_S,
+    );
 }
 
-static MOOD_CKPT_WRITES: OnceLock<Mutex<HashMap<PathBuf, (f64, u64)>>> = OnceLock::new();
-
-/// Write the entry's checkpoint beside its history file, at most one write per CKPT_WRITE_EVERY_S a file (and none
-/// when the cursor has not moved since the last): a cold fold writes its first checkpoint ungated.
-fn maybe_write_fold_ckpt(path: &Path, entry: &MoodFileEntry) {
-    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-    {
-        let Ok(writes) = MOOD_CKPT_WRITES.get_or_init(Default::default).lock() else { return };
-        if let Some((at, offset)) = writes.get(path) {
-            if *offset == entry.offset || now - at < CKPT_WRITE_EVERY_S {
-                return;
-            }
-        }
-    }
-    let Ok(bytes) = fleetd_infra::json::encode(&fold_ckpt_doc(entry)) else { return };
-    if bytes.len() as u64 > CKPT_MAX_BYTES {
-        return;
-    }
-    if replace_atomic(&fold_ckpt_path(path), &bytes, ReplaceOptions { mode: 0o644 }).is_ok() {
-        if let Ok(mut writes) = MOOD_CKPT_WRITES.get_or_init(Default::default).lock() {
-            writes.insert(path.to_path_buf(), (now, entry.offset));
-        }
-    }
-}
-
-/// Seed a fold entry from the history file's checkpoint when its cursor proves against the live file: same device and
-/// inode, the file at least as long as the offset, and the bytes ending at the offset exactly the checkpointed tail
-/// window. Anything less — no checkpoint, a rotated or replaced file, a truncated or rewritten history, a corrupted
-/// doc — is None, and the caller falls back to the whole read. The proof re-reads at most MOOD_VERIFY_BYTES.
-fn fold_ckpt_seed(path: &Path, stamp: MoodStamp, settled: bool) -> Option<MoodFileEntry> {
-    let (bytes, _) = read_no_follow(&fold_ckpt_path(path), CKPT_MAX_BYTES, false).ok()?;
-    let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
-    let m = doc.as_object()?;
-    if m.get("schema").and_then(Value::as_i64) != Some(CKPT_SCHEMA) || m.get("kind").and_then(Value::as_str) != Some(CKPT_KIND) {
-        return None;
-    }
-    if hexu(m.get("dev"))? != stamp.0 || hexu(m.get("ino"))? != stamp.1 {
-        return None;
-    }
-    let offset = hexu(m.get("offset"))?;
-    if offset > stamp.2 {
-        return None;
-    }
-    let tail = fleetd_infra::crypto::hex_decode_lower(m.get("tail")?.as_str()?)?;
-    if tail.len() as u64 > offset {
-        return None;
-    }
-    if !tail.is_empty() {
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        // fail-open-allow: the resume proof only; a failure is no seed, and the whole read enforces symlink/size refusal
-        let mut fh = open_no_follow(path, &mut opts, false).ok()?;
-        let fm = fh.metadata().ok()?;
-        if !fm.is_file() || fm.dev() != stamp.0 || fm.ino() != stamp.1 {
-            return None;
-        }
-        let mut proof = vec![0u8; tail.len()];
-        if fh.seek(SeekFrom::Start(offset - tail.len() as u64)).is_err() || fh.read_exact(&mut proof).is_err() {
-            return None;
-        }
-        note_history_bytes(tail.len() as u64);
-        if proof != tail {
-            return None;
-        }
-    }
-    let line_count = m.get("lines")?.as_u64()? as usize;
-    let mut per_seat = HashMap::new();
-    for (seat, cell) in m.get("seats")?.as_object()? {
-        let fold = if let Some(err) = cell.get("err").and_then(Value::as_array) {
-            let no = err.first()?.as_u64()? as usize;
-            let why = match err.get(1)?.as_str()? {
-                "ts" => "ts",
-                _ => return None,
-            };
-            Err((no, why))
-        } else {
-            let row = cell.get("row")?.clone();
-            if !row.is_object() {
-                return None;
-            }
-            let at = cell.get("at")?.clone();
-            if !at.is_number() {
-                return None;
-            }
-            Ok((row, at))
+fn load_mood_ckpt(path: &Path, stamp: FileStamp, settled: bool) -> Option<MoodFileEntry> {
+    let (offset, tail_bytes, state): (u64, Vec<u8>, MoodCkptState) = load_tail_proven(
+        path,
+        CKPT_KIND,
+        None,
+        stamp.dev,
+        stamp.ino,
+        stamp.len,
+        CKPT_MAX_BYTES,
+        note_history_bytes,
+    )?;
+    let mut per_seat = HashMap::with_capacity(state.seats.len());
+    for (seat, cell) in state.seats {
+        let fold = match cell {
+            MoodCkptSeat::Ok(row, at) if row.is_object() && at.is_number() => Ok((row, at)),
+            MoodCkptSeat::TsErr(no) => Err((no, "ts")),
+            _ => return None,
         };
-        per_seat.insert(seat.clone(), fold);
+        per_seat.insert(seat, fold);
     }
-    let mut bad_lines = Vec::new();
-    for pair in m.get("bad")?.as_array()? {
-        let pair = pair.as_array()?;
-        if pair.len() != 2 {
-            return None;
-        }
-        bad_lines.push((pair[0].as_u64()? as usize, pair[1].as_str()?.to_string()));
-    }
-    let bad_overflow = m.get("bad_overflow")?.as_bool()?;
-    Some(MoodFileEntry { stamp, settled, offset, tail_bytes: tail, line_count, per_seat, bad_lines, bad_overflow })
+    Some(MoodFileEntry {
+        stamp,
+        settled,
+        offset,
+        tail_bytes,
+        line_count: state.lines,
+        per_seat,
+        bad_lines: state.bad,
+        bad_overflow: state.bad_overflow,
+    })
 }
 
 /// Process-wide heap census reading for cached `seat-mood.jsonl*` folds.
@@ -388,17 +286,9 @@ pub(crate) fn census() -> Vec<Reading> {
     )
     .bound(MOOD_CACHE_CAP)
     .read(c, |r, held| {
-        let bytes: u64 = held.entries.iter().map(|(p, (_, e))| p.as_os_str().len() as u64 + e.approx_bytes()).sum();
-        r.entries(held.entries.len()).bytes(bytes).estimate()
+        let bytes: u64 = held.iter().map(|(p, _, e, _)| p.as_os_str().len() as u64 + e.approx_bytes()).sum();
+        r.entries(held.len()).bytes(bytes).estimate()
     })]
-}
-
-fn meta_stamp_and_settled(meta: &fs::Metadata) -> (MoodStamp, bool) {
-    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
-    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
-    let now_ns = fleetd_infra::time::unix_now_ns();
-    let settled = now_ns.is_some_and(|now| now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(MOOD_RACY_NS));
-    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
 }
 
 /// `mood._file`'s key: the seat lowercased when it is a seat token (`_SEAT`).
@@ -516,29 +406,29 @@ fn last_rows(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Resul
         }
         return last_rows_uncached(path, key, last);
     }
-    let (stamp, settled) = meta_stamp_and_settled(&meta);
+    let (stamp, settled) = meta_stamp(&meta);
     // A cold start (the cache is process memory; a front swap drops it) seeds the fold from its checkpoint when the
     // cursor proves against the live file: a file the checkpoint already covers answers with no further read, a grown
     // file folds forward from the cursor through the append path below, and anything else falls to the streaming read.
-    if mood_history_cache().lock().ok().is_some_and(|c| c.get(path).is_none()) {
-        if let Some(seed) = fold_ckpt_seed(path, stamp, settled) {
+    if mood_history_cache().lock().ok().is_some_and(|c| c.get_entry(path).is_none()) {
+        if let Some(seed) = load_mood_ckpt(path, stamp, settled) {
             let arc = Arc::new(seed);
             if let Ok(mut c) = mood_history_cache().lock() {
-                c.put(path.to_path_buf(), Arc::clone(&arc));
+                c.put(path.to_path_buf(), stamp, Arc::clone(&arc), arc.approx_bytes() as usize);
             }
             if meta.len() == arc.offset && !arc.bad_overflow {
                 return arc.query(key, last);
             }
         }
     }
-    let cached = mood_history_cache().lock().ok().and_then(|c| c.get(path));
+    let cached = mood_history_cache().lock().ok().and_then(|mut c| c.get_if(path, |_, _| true).cloned());
     if let Some(ref entry) = cached {
         if entry.stamp == stamp && entry.settled && settled && !entry.bad_overflow {
             return entry.query(key, last);
         }
-        if entry.stamp.0 == stamp.0
-            && entry.stamp.1 == stamp.1
-            && stamp.2 > entry.offset
+        if entry.stamp.dev == stamp.dev
+            && entry.stamp.ino == stamp.ino
+            && stamp.len > entry.offset
             && !entry.bad_overflow
             && !entry.tail_bytes.is_empty()
         {
@@ -547,7 +437,7 @@ fn last_rows(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Resul
             // fail-open-allow: incremental append fast path only; any failure falls through to open_no_follow below which enforces symlink/file-type refusal
             if let Ok(mut fh) = open_no_follow(path, &mut opts, true) {
                 if let Ok(fm) = fh.metadata() {
-                    if fm.is_file() && fm.dev() == stamp.0 && fm.ino() == stamp.1 && fm.len() > entry.offset {
+                    if fm.is_file() && fm.dev() == stamp.dev && fm.ino() == stamp.ino && fm.len() > entry.offset {
                         let verify_len = entry.tail_bytes.len();
                         let verify_start = entry.offset.saturating_sub(verify_len as u64);
                         let mut verify_buf = vec![0u8; verify_len];
@@ -559,15 +449,15 @@ fn last_rows(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Resul
                             let mut updated = (**entry).clone();
                             if let Ok(appended_bytes) = updated.fold_stream(&fh, entry.offset) {
                                 note_history_bytes(appended_bytes);
-                                let (new_stamp, new_settled) = meta_stamp_and_settled(&fm);
+                                let (new_stamp, new_settled) = meta_stamp(&fm);
                                 updated.stamp = new_stamp;
                                 updated.settled = new_settled;
                                 if !updated.bad_overflow {
                                     let arc = Arc::new(updated);
                                     if let Ok(mut c) = mood_history_cache().lock() {
-                                        c.put(path.to_path_buf(), Arc::clone(&arc));
+                                        c.put(path.to_path_buf(), new_stamp, Arc::clone(&arc), arc.approx_bytes() as usize);
                                     }
-                                    maybe_write_fold_ckpt(path, &arc);
+                                    maybe_write_mood_ckpt(path, &arc);
                                     return arc.query(key, last);
                                 }
                             }
@@ -615,7 +505,7 @@ fn last_rows(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Resul
     let post = fs::symlink_metadata(path)
         .ok()
         .filter(|m| m.file_type().is_file())
-        .map(|m| meta_stamp_and_settled(&m));
+        .map(|m| meta_stamp(&m));
     let (post_stamp, post_settled) = post.unwrap_or((stamp, false));
     entry.stamp = post_stamp;
     entry.settled = post_settled && post_stamp == stamp;
@@ -628,9 +518,9 @@ fn last_rows(path: &Path, key: &str, last: &mut Option<(Value, Value)>) -> Resul
     let arc = Arc::new(entry);
     if post_stamp == stamp {
         if let Ok(mut c) = mood_history_cache().lock() {
-            c.put(path.to_path_buf(), Arc::clone(&arc));
+            c.put(path.to_path_buf(), post_stamp, Arc::clone(&arc), arc.approx_bytes() as usize);
         }
-        maybe_write_fold_ckpt(path, &arc);
+        maybe_write_mood_ckpt(path, &arc);
     }
     arc.query(key, last)
 }
@@ -760,10 +650,6 @@ fn mood_words(settings: &BTreeMap<String, Value>, key: &str) -> BTreeMap<String,
     got
 }
 
-fn mood_i64(settings: &BTreeMap<String, Value>, key: &str, default: i64) -> i64 {
-    settings.get(key).or_else(|| crate::facts::catalog_default(key)).and_then(Value::as_i64).unwrap_or(default)
-}
-
 fn measure_mood(settings: &BTreeMap<String, Value>, refusals: &[(f64, String)], now: f64) -> (&'static str, i64, String, &'static str) {
     let pts_w = mood_words(settings, "mood.measured_points");
     let (each, repeat, cap) = (*pts_w.get("refusal").unwrap_or(&6), *pts_w.get("repeat").unwrap_or(&10), *pts_w.get("cap").unwrap_or(&50));
@@ -793,8 +679,8 @@ fn measure_mood(settings: &BTreeMap<String, Value>, refusals: &[(f64, String)], 
     if run >= loop_at {
         return ("stuck", score, format!("{run} refusals in a row by {}", guard.unwrap_or("")), "loop:refusal");
     }
-    let state = if score >= mood_i64(settings, "mood.measured_stuck_at", 60) { "stuck" }
-        else if score >= mood_i64(settings, "mood.measured_grind_at", 25) { "grinding" } else { "flowing" };
+    let state = if score >= 60 { "stuck" }
+        else if score >= 25 { "grinding" } else { "flowing" };
     (state, score, why.clone().unwrap_or_else(|| "no refusal in the window".into()), if why.is_some() { "refusals" } else { "none" })
 }
 
@@ -813,36 +699,6 @@ fn mood_entry_bytes(key: &(PathBuf, String), rec: &SeatMood) -> usize {
         + rec.mood.as_ref().map_or(0, String::capacity)
         + rec.seen.capacity() * std::mem::size_of::<String>()
         + rec.seen.iter().map(String::capacity).sum::<usize>()
-}
-
-fn cache_census_locked(map: &HashMap<(PathBuf, String), SeatMood>) -> Value {
-    let bytes: usize = map.capacity() * std::mem::size_of::<((PathBuf, String), SeatMood)>()
-        + map.iter().map(|(k, v)| mood_entry_bytes(k, v)).sum::<usize>();
-    json!({
-        "entries": map.len(),
-        "bytes": bytes as u64,
-        "bound": MOODS_MAX_SEATS,
-        "bound_refusals": MOODS_MAX_REFUSALS,
-        "skipped": false,
-    })
-}
-
-fn cache_census_of(lock: &Mutex<HashMap<(PathBuf, String), SeatMood>>) -> Value {
-    match lock.try_lock() {
-        Ok(map) => cache_census_locked(&map),
-        Err(std::sync::TryLockError::Poisoned(p)) => cache_census_locked(&p.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            json!({"entries": 0, "bytes": 0, "bound": MOODS_MAX_SEATS, "bound_refusals": MOODS_MAX_REFUSALS, "skipped": true})
-        }
-    }
-}
-
-/// Non-blocking heap census of `hooks.mood.seats`.
-pub(crate) fn cache_census() -> Value {
-    let Some(lock) = MOODS.get() else {
-        return json!({"entries": 0, "bytes": 0, "bound": MOODS_MAX_SEATS, "bound_refusals": MOODS_MAX_REFUSALS, "skipped": false});
-    };
-    cache_census_of(lock)
 }
 
 /// Non-blocking `Reading` for `hooks.mood.seats` (`MOODS`), for `HooksDuty::census()`.
@@ -885,7 +741,8 @@ pub(crate) fn note_measured_mood(
             }
         }
         if event != "Stop" && refused.is_none() { return; }
-        let window = mood_i64(settings, "mood.measured_window_s", 3600) as f64;
+        const MEASURED_WINDOW_S: f64 = 3600.0;
+        let window = MEASURED_WINDOW_S;
         while rec.refusals.front().is_some_and(|(t, _)| *t < at - window) { rec.refusals.pop_front(); }
         let refusals: Vec<(f64, String)> = rec.refusals.iter().cloned().collect();
         let (state, score, reason, cause) = measure_mood(settings, &refusals, at);
@@ -1073,7 +930,7 @@ mod tests {
     }
 
     #[test]
-    fn moods_cache_enforces_seat_and_refusal_caps_and_reports_exact_bytes() {
+    fn moods_cache_enforces_seat_and_refusal_caps() {
         let dir = tmp("mood-caps");
         let settings = BTreeMap::new();
         for i in 0..(MOODS_MAX_SEATS + 40) {
@@ -1087,12 +944,8 @@ mod tests {
                 1_700_000_000.0 + i as f64,
             );
         }
-        let census = cache_census_locked(&MOODS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()));
-        assert_eq!(census["skipped"], json!(false), "{census}");
-        let entries = census["entries"].as_u64().unwrap() as usize;
-        assert!(entries > 0 && entries <= MOODS_MAX_SEATS, "{census}");
-        assert!(census["bytes"].as_u64().unwrap() > 0, "{census}");
-        assert_eq!(census["bound"].as_u64(), Some(MOODS_MAX_SEATS as u64));
+        let entries = MOODS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(entries > 0 && entries <= MOODS_MAX_SEATS, "{entries}");
 
         for j in 0..(MOODS_MAX_REFUSALS + 50) {
             note_measured_mood(
@@ -1110,24 +963,5 @@ mod tests {
         assert!(rec.refusals.len() <= MOODS_MAX_REFUSALS, "refusals={}", rec.refusals.len());
         drop(locked);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn moods_cache_census_reports_skipped_when_lock_is_held() {
-        let mut map = HashMap::new();
-        map.insert((PathBuf::from("/tmp/mood-lock"), "seat-a".to_string()), SeatMood::default());
-        let local = Mutex::new(map);
-
-        let unlocked = cache_census_of(&local);
-        assert_eq!(unlocked["skipped"], json!(false), "{unlocked}");
-        assert_eq!(unlocked["entries"], json!(1), "{unlocked}");
-        assert!(unlocked["bytes"].as_u64().unwrap() > 0, "{unlocked}");
-
-        let _guard = local.lock().unwrap();
-        let skipped = cache_census_of(&local);
-        assert_eq!(skipped["skipped"], json!(true), "{skipped}");
-        assert_eq!(skipped["entries"], json!(0), "{skipped}");
-        assert_eq!(skipped["bytes"], json!(0), "{skipped}");
-        assert_eq!(skipped["bound"].as_u64(), Some(MOODS_MAX_SEATS as u64));
     }
 }

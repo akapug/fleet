@@ -40,6 +40,10 @@ func inputDirHint(args []string, here string) string {
 		return err == nil
 	}
 	for _, text := range args[at+1:] {
+		// Text that still holds the variable's name was not filled in by the caller's shell: "$FAB_INPUT_DIR"/x.sh.
+		if strings.Contains(text, "FAB_INPUT_DIR") {
+			continue
+		}
 		for _, word := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune(" \t\n\"';|&()<>=", r) }) {
 			rest, ok := strings.CutPrefix(word, here+"/")
 			if !ok || !carries(rest) {

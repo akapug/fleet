@@ -546,19 +546,7 @@ fn collect_overlay_blobs(fleet_global: Option<&Path>) -> Result<Vec<String>, Rel
     let Some(fg) = fleet_global else {
         return Ok(Vec::new());
     };
-    let mut overlay_name = DEFAULT_INCIDENT_OVERLAY.to_owned();
-    if let Some(flat) = read_optional_json_object(&fg.join("settings.json"), "settings")? {
-        if let Some(val) = flat.get("incidents.overlay_file") {
-            let name = val
-                .as_str()
-                .ok_or_else(|| census_err(format!("incidents.overlay_file is not a file name: {val}")))?;
-            overlay_name = name.to_owned();
-        }
-    }
-    if overlay_name.is_empty() || overlay_name.contains('/') || overlay_name == "." || overlay_name == ".." {
-        return Err(census_err(format!("incidents.overlay_file is invalid: {overlay_name:?}")));
-    }
-    let overlay_path = fg.join(&overlay_name);
+    let overlay_path = fg.join(DEFAULT_INCIDENT_OVERLAY);
     let Some(doc) = read_optional_json_object(&overlay_path, "incident overlay")? else {
         return Ok(Vec::new());
     };

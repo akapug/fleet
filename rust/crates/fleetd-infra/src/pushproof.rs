@@ -6,15 +6,12 @@
 
 use crate::fs::{create_private_dirs, read_no_follow, replace_atomic, LockGuard, ReplaceError, ReplaceOptions};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const SHOWN_DAYS_KEY: &str = "notify.shown_days";
 pub const SHOWN_DAYS_DEFAULT: f64 = 14.0;
-pub const SHOWN_WAIT_KEY: &str = "notify.shown_wait_s";
 pub const SHOWN_WAIT_DEFAULT: f64 = 60.0;
 /// The word of `notify.phone` under which the rail is chosen by kind.
 pub const PROVEN: &str = "proven";
@@ -45,6 +42,8 @@ pub struct Sent {
     pub kind: String,
     pub at: f64,
     pub owed: Option<Owed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,6 +51,9 @@ pub struct Shown {
     pub at: f64,
     /// The device's `login/node` binding.
     pub device: String,
+    /// When the owner tapped a pushed message of this kind; proves nothing about `notify.phone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tapped_at: Option<f64>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -67,7 +69,7 @@ pub struct Book {
 impl Book {
     /// Whether a phone showed a message of this kind within the last `days`.
     pub fn proven(&self, kind: &str, now: f64, days: f64) -> bool {
-        self.phone.get(kind).is_some_and(|s| now - s.at <= days * 86_400.0)
+        self.phone.get(kind).is_some_and(|s| s.at > 0.0 && now - s.at <= days * 86_400.0)
     }
 }
 
@@ -76,13 +78,8 @@ pub fn path(global: &Path) -> PathBuf {
 }
 
 /// How long a message of `kind` waits for "shown".
-pub fn wait_s(kind: &str, setting: Option<&Value>) -> f64 {
-    let wait = setting.and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(SHOWN_WAIT_DEFAULT);
-    if URGENT.contains(&kind) { wait.min(URGENT_WAIT_S) } else { wait }
-}
-
-pub fn days(setting: Option<&Value>) -> f64 {
-    setting.and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(SHOWN_DAYS_DEFAULT)
+pub fn wait_s(kind: &str) -> f64 {
+    if URGENT.contains(&kind) { SHOWN_WAIT_DEFAULT.min(URGENT_WAIT_S) } else { SHOWN_WAIT_DEFAULT }
 }
 
 /// The record; no file is an empty one, a file that does not read or parse is an error.
@@ -129,6 +126,19 @@ pub fn note_sent(global: &Path, row: Sent) -> io::Result<bool> {
     })
 }
 
+pub fn note_devices(global: &Path, id: &str, devices: &[String]) -> io::Result<bool> {
+    if devices.is_empty() || !read(global)?.sent.iter().any(|r| r.id == id) {
+        return Ok(false);
+    }
+    update(global, |book| {
+        let Some(row) = book.sent.iter_mut().find(|r| r.id == id) else { return false };
+        for d in devices {
+            if !row.devices.iter().any(|k| k == d) { row.devices.push(d.clone()); }
+        }
+        true
+    })
+}
+
 /// A signed-in device says it showed `id`. An id nothing was sent under writes nothing. Only with `phone` is it
 /// proof, and only then is the other rail no longer owed.
 pub fn note_shown(global: &Path, id: &str, device: &str, phone: bool, now: f64) -> io::Result<bool> {
@@ -142,10 +152,32 @@ pub fn note_shown(global: &Path, id: &str, device: &str, phone: bool, now: f64) 
             row.owed = None;
         }
         let answers = if phone { &mut book.phone } else { &mut book.shown };
-        answers.insert(kind, Shown { at: now, device: device.to_owned() });
+        answers.insert(kind, Shown { at: now, device: device.to_owned(), tapped_at: None });
         while answers.len() > KINDS_MAX {
             let Some(oldest) = answers.iter().min_by(|a, b| a.1.at.total_cmp(&b.1.at)).map(|(k, _)| k.clone()) else { break };
             answers.remove(&oldest);
+        }
+        true
+    })
+}
+
+/// A signed-in device says the owner tapped `id`.
+pub fn note_opened(global: &Path, id: &str, device: &str, phone: bool, now: f64) -> io::Result<bool> {
+    if !read(global)?.sent.iter().any(|r| r.id == id && r.devices.iter().any(|d| d == device)) {
+        return Ok(false);
+    }
+    update(global, |book| {
+        let Some(row) = book.sent.iter().find(|r| r.id == id && r.devices.iter().any(|d| d == device)) else { return false };
+        let kind = row.kind.clone();
+        let answers = if phone { &mut book.phone } else { &mut book.shown };
+        match answers.get_mut(&kind) {
+            Some(entry) => {
+                if entry.at == 0.0 { entry.device = device.to_owned(); }
+                entry.tapped_at = Some(now);
+            }
+            None => {
+                answers.insert(kind, Shown { at: 0.0, device: device.to_owned(), tapped_at: Some(now) });
+            }
         }
         true
     })

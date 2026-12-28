@@ -65,7 +65,7 @@ Keep this layout: `live` points to `releases/<full commit>`, with `bin/fleetd` a
 
 `stage-fleetd` builds the command line and copies it, the server, Fab, the hook rules and the guides into a temporary folder. If staging fails, stop here. The block leaves `live` alone and never replaces an existing release.
 
-A message that `bin/fab-gate-mint` is missing refers to an optional tool for building Fleet itself. It is expected here. You can still test and push your changes with `fleet land enter`.
+A message that `bin/fab-gate-mint` is missing is expected here and harmless: that program only says that the old `fab gate` command is gone. You can still test and push your changes with `fleet land enter`.
 
 To upgrade, pull, build and run this step again, then restart the server. To go back, point `live` at the earlier folder and restart.
 

@@ -502,10 +502,7 @@ pub(crate) fn parse_bash_cold_kinds(value: &Value) -> Result<usize, String> {
         .ok_or_else(|| format!("policy.{BASH_COLD_KINDS} must be an integer >= 1"))
 }
 
-pub(crate) const NET_PERCENTILE: &str = "placement.scratch_net_percentile";
 pub(crate) const NET_MARGIN: &str = "placement.scratch_net_margin_pct";
-pub(crate) const NET_FAMILY_RUNS: &str = "placement.scratch_net_family_runs";
-pub(crate) const NET_REPO_RUNS: &str = "placement.scratch_net_repo_runs";
 
 /// How a job no run of its own kind measured is charged (`ScratchBook::net_scratch`): the `percentile` of what
 /// builds from nothing wrote in its repo under its own compiler use, its program family's runs there when the book
@@ -519,13 +516,10 @@ impl Default for NetRule {
 }
 
 impl NetRule {
-    /// The rule as `get` reads its settings; None at percentile 0, every job on its family's prior.
-    pub(crate) fn read<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> Option<Self> {
-        let of = |key: &str, default: u64| get(key).and_then(|v| parse_net_rule(key, v).ok()).unwrap_or(default);
+    /// The rule with its margin as `get` reads it (placement.scratch_net_margin_pct: a house short of disk lowers it).
+    pub(crate) fn read<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> Self {
         let d = Self::default();
-        let percentile = of(NET_PERCENTILE, d.percentile);
-        (percentile > 0).then(|| Self { percentile, margin_pct: of(NET_MARGIN, d.margin_pct),
-            family_runs: of(NET_FAMILY_RUNS, d.family_runs as u64) as usize, repo_runs: of(NET_REPO_RUNS, d.repo_runs as u64) as usize })
+        Self { margin_pct: get(NET_MARGIN).and_then(|v| parse_net_margin(v).ok()).unwrap_or(d.margin_pct), ..d }
     }
 
     pub(crate) fn raised(&self, bytes: u64) -> u64 {
@@ -533,10 +527,8 @@ impl NetRule {
     }
 }
 
-/// placement.scratch_net_percentile (0..=100, 0 off), _margin_pct (0..=1000), _family_runs and _repo_runs (1..=100000).
-pub(crate) fn parse_net_rule(key: &str, value: &Value) -> Result<u64, String> {
-    let (min, max) = match key { NET_PERCENTILE => (0, 100), NET_MARGIN => (0, 1000), _ => (1, 100_000) };
-    value.as_u64().filter(|n| (min..=max).contains(n)).ok_or_else(|| format!("policy.{key} must be an integer from {min} to {max}"))
+pub(crate) fn parse_net_margin(value: &Value) -> Result<u64, String> {
+    value.as_u64().filter(|n| *n <= 1000).ok_or_else(|| format!("policy.{NET_MARGIN} must be an integer from 0 to 1000"))
 }
 
 /// What `ScratchBook::net_scratch` read a build from nothing by: the kind's own such runs (`proven` once
@@ -741,6 +733,19 @@ impl ScratchBook {
         let at = |runs: &[u64], least: usize| (runs.len() >= least).then(|| quantile_u64(runs, rule.percentile as f64 / 100.0)).flatten().map(|b| rule.raised(b));
         at(&family, rule.family_runs).zip(key.family.clone()).map(|(bytes, of)| NetScratch::Prior { bytes, of })
             .or_else(|| at(&repo, rule.repo_runs).map(|bytes| NetScratch::Prior { bytes, of: format!("* of {}/{}", key.project, key.repo) }))
+    }
+
+    /// The most a run of `key`'s program held in this repo, its warm slot included, since the next one may build that from
+    /// nothing, once `runs` of its runs under the same compiler use were read; None before that. An unmetered run (docker)
+    /// says nothing of what it wrote.
+    pub(crate) fn family_most(&self, key: &KindKey, compiler_use: CompilerUse, runs: usize) -> Option<u64> {
+        key.family.as_ref()?;
+        let rust = |cu: Option<CompilerUse>| cu == Some(CompilerUse::Rust);
+        let held: Vec<u64> = self.rows.range((key.project.clone(), key.repo.clone(), String::new(), String::new())..)
+            .take_while(|((p, r, _, _), _)| *p == key.project && *r == key.repo).filter(|(_, row)| row.family == key.family)
+            .flat_map(|(_, row)| row.samples.iter()).filter(|s| !s.unmetered && s.scratch_target.is_some() && rust(s.compiler_use) == rust(Some(compiler_use)))
+            .filter_map(|s| s.scratch_bytes).collect();
+        held.iter().max().copied().filter(|_| held.len() >= runs)
     }
 
     pub fn family_peak(&self, family: &str, metric: Metric, target: ScratchTarget) -> Option<(u64, String)> {

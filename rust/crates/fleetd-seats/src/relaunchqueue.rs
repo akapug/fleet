@@ -1,3 +1,10 @@
+//! AN EXIT TYPED INTO A RUNNING TURN DOES NOT WAIT FOR ITS END (Claude Code 2.1.358): with no background work it ends the
+//! process at once, turn and all; with some, the exit question opens at once and stands after the work ends.
+//!
+//! A relaunch without `--now` types the family's exit text (`seats.relaunch_now_exit_text`, `/exit`) into the seat's pane by PID custody (crate::relaunchstop::custody_pane), through the one gated pane typer (the hold gate, and
+//! nothing while a person's text stands in the box), with no Escape before it, and writes this queued
+//! record. Nothing else waits in the request.
+//!
 //! THE FIRE is the seat waker's look (crate::waketick, every `bones.seat_wake.look_s`), [`step`] per record:
 //! * the queued process still runs and its pane shows Claude Code's exit dialog (its "Background work is running"
 //!   question, a `seats.blocking_prompts` row, whose menu draws `seats.relaunch_now_dialog`, "Exit and stop tasks";
@@ -17,7 +24,9 @@
 //! ([`crate::host::PaneHost::tail_readable`]); one that stays narrow is queued with nothing typed, [`WAITS`] saying
 //! why, `--force` or not. A typed queue's pane gone narrow is fitted at the look, and one that stays so says it.
 //!
-//! No record expires: it stays in `fleet seat status` until it fires, and asking again joins it: its exit is typed once.
+//! A record stays in `fleet seat status` until it fires, and asking again joins it: its exit is typed once, and once more if it
+//! was lost. Only one an agent asked of a Claude Code seat has an end: if it does not come by its door's
+//! (crate::helperdoor `Door::end`), it is called off (duty/relaunch.rs `past_its_end`).
 //!
 //! THE CLASS: that work REFUSED the ask instead. Busy lead seats nearly always run subagents, so the Orca seat roll
 //! (crate::orcaroll) asked six of them every look, every ask was refused, none ever moved, and each refused ask
@@ -31,8 +40,8 @@ use std::path::{Path, PathBuf};
 
 /// The queued record's file under the seat records directory: `<seat>.relaunch.queued`.
 pub const QUEUED: &str = ".relaunch.queued";
-/// The pane-row marks of a live background agent (settings words).
-pub const AGENT_MARKS: &str = "seats.relaunch_agent_row_marks";
+/// The pane-row marks of a live background agent (prior default of seats.relaunch_agent_row_marks).
+pub const AGENT_MARKS: &[&str] = &["\u{25ef}"];
 /// A vendor CLI's queue: nothing was typed, and it waits for the seat's turn to end (true when so).
 pub const TURN_END: &str = "turn_end";
 /// A Claude Code drain held by its seat's own background work: nothing was typed, and `live_work`'s words at the ask
@@ -189,10 +198,18 @@ pub fn fresh_start_drain(records_dir: &Path, seat: &str, now: f64, bound_h: f64)
     fresh_start_drain_of(&doc, now, bound_h)
 }
 
-/// Whether `seat` is still promised a restart: one is queued and its word was not taken back. While it is, nothing asks
-/// the seat for new helpers.
+/// Whether `seat` is still promised a restart: one is queued and its word was not taken back. Whether it holds new work off
+/// the seat now is [`crate::helperdoor::pauses`].
 pub fn promised(records_dir: &Path, seat: &str) -> bool {
     read(records_dir, seat).is_some_and(|d| !d.contains_key(TAKEN_BACK))
+}
+
+/// What the seat's running turn is told as it ends for its restart, or None: written by the waker's look, read at each
+/// PostToolUse of the seat's own.
+pub fn ends_turn(records_dir: &Path, seat: &str) -> Option<String> {
+    let doc = read(records_dir, seat).filter(|d| d.contains_key(ENDS_TURN) && !d.contains_key(TAKEN_BACK))?;
+    let by = doc.get("by").and_then(Value::as_str).unwrap_or("?");
+    Some(format!("This seat restarts now (asked by {by}); fleet ended the turn here, between two tool calls. You go on in the new process, and its first turn lists each helper to continue."))
 }
 
 /// The ask behind a seat's down reading when a restart WAS ASKED FOR but never came back: its promise elapsed
@@ -228,8 +245,16 @@ pub const LONG_TURN_S: &str = "seats.restart_long_turn_s";
 /// Why the queue's restart door is held shut (a version alone, or another lead's restart first), in words. The promise may be
 /// taken back meanwhile; the door that then opens gives it anew (duty/relaunch.rs `queued_door`).
 pub const DOOR_HELD: &str = "door_held";
+/// Set by the seat waker's look once the restart's end has come and the seat's own turn still runs: fleet's PostToolUse hook
+/// reads it ([`ends_turn`]) and ends that turn between two tool calls, so that the exit goes into no running turn.
+pub const ENDS_TURN: &str = "ends_turn";
 /// When the queue's exit was typed.
 pub const TYPED_AT: &str = "typed_at";
+/// Set once a typed exit that was lost went back to wait for its turn's end: it is typed once more, never a third time.
+pub const TYPED_AGAIN: &str = "typed_again";
+/// Set once a look read the exit question of the typed exit: gone later with the process living, somebody answered Stay,
+/// and an asked restart is not typed again. Fleet's own Esc takes it off, and a fresh typing writes a queue without it.
+pub const QUESTION_SEEN: &str = "question_seen";
 /// When a seat was last told that its version-only restart waits.
 pub const SAID_AT: &str = "said_at";
 /// Set on a queue once the seat's lead was told that what it waits on does not read.
@@ -276,7 +301,7 @@ pub fn write(records_dir: &Path, seat: &str, doc: &Map<String, Value>) -> Result
     // A re-ask writes a new record over the old one: the promise's clock and its take-back are the seat's, not the ask's.
     let mut doc = doc.clone();
     if let Some(was) = read(records_dir, seat) {
-        for key in [QUIET_AT, TAKEN_BACK, QUEUED_AT, DOOR_HELD, SAID_AT, FRESH_START, DRAIN_EXPIRED, LONG_TURN_TOLD, REFUSED_WHY, REFUSED_TOLD_DAY] {
+        for key in [QUIET_AT, TAKEN_BACK, QUEUED_AT, DOOR_HELD, TYPED_AGAIN, SAID_AT, FRESH_START, DRAIN_EXPIRED, LONG_TURN_TOLD, REFUSED_WHY, REFUSED_TOLD_DAY] {
             if let Some(v) = was.get(key) { doc.entry(key).or_insert_with(|| v.clone()); }
         }
     }

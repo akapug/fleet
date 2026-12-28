@@ -1,5 +1,4 @@
-//! Dependency upgrade registry reader, release-watch pass (decoupled from `seats.do_not_track`),
-//! and overdue old-Orca-daemon notifier.
+//! Dependency upgrade registry reader and release-watch pass (decoupled from `seats.do_not_track`).
 //!
 //! Reads `upgrades.dependencies` (`<name>=<json>` keyed rows) so any site or operator can list its own
 //! dependencies with `owner`, `new_version`, optional `release_source`, `what_to_read`, `rehearsal`,
@@ -26,8 +25,6 @@ pub const DEPENDENCIES_KEY: &str = "upgrades.dependencies";
 pub const LEAD_SEAT_KEY: &str = "incidents.lead_seat";
 /// Orca release feed tag file written by `orca-release-check`.
 pub const ORCA_TAG_KEY: &str = "seats.orca_release_tag_file";
-/// Days before an old Orca daemon holding live seats is overdue.
-pub const LAG_DAYS_KEY: &str = "seats.version_lag_days";
 
 const STATE_MAX_BYTES: u64 = 1024 * 1024;
 const TAG_MAX_BYTES: u64 = 4096;
@@ -101,13 +98,6 @@ pub struct DependencySpec {
     /// The aside trial the row asks for (`claude`); a row without it is only read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<String>,
-}
-
-/// Summary returned by [`notify_overdue_old_daemons`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotifySummary {
-    pub filed: usize,
-    pub deduped: usize,
 }
 
 /// A dependency name is a file name under the engine's own folders: `[A-Za-z0-9._-]`, never starting with `.`. One rule for the
@@ -413,11 +403,9 @@ where
     }
     let mut refused = None;
     if let Some(src) = dep.release_source.as_deref() {
-        let timeout_s = settings.int("upstream_watch.fetch_timeout_s").clamp(1, 600);
-        let max_bytes = settings
-            .int("upstream_watch.fetch_max_bytes")
-            .clamp(4096, 16_777_216) as usize;
-        match probe_release_source(&crate::upgrade_engine::filled(src, ""), timeout_s, max_bytes, http_get) {
+        const FETCH_TIMEOUT_S: i64 = 45;
+        const FETCH_MAX_BYTES: usize = 2_097_152;
+        match probe_release_source(&crate::upgrade_engine::filled(src, ""), FETCH_TIMEOUT_S, FETCH_MAX_BYTES, http_get) {
             Ok(tag) => return Ok(Some(tag)),
             Err(why) => refused = Some(why),
         }
@@ -668,7 +656,7 @@ fn engine_pass<'d>(
     // middle of the next.
     let mut hold: Option<&str> = None;
     let begun = std::time::Instant::now();
-    let room_s = settings.int("upstream_watch.timeout_s") - settings.int(crate::upgrade_engine::DOWNLOAD_S_KEY) - 180;
+    let room_s = settings.int("upstream_watch.timeout_s") - crate::upgrade_engine::DOWNLOAD_TIMEOUT_S - 180;
     let room_s = room_s.max(1);
     for dep in order {
         if let Some(end) = engine.as_mut().and_then(|e| e.mend(dep)) {
@@ -786,7 +774,6 @@ where
     let settings = Settings::load(fleet_global);
     let deps: Vec<DependencySpec> = dependencies(&settings).into_iter().filter(|d| d.mode != "off").collect();
     let lead_seat = lead_seat(fleet_global, &settings);
-    let lag_days = settings.int(LAG_DAYS_KEY).max(0) as u64;
 
     if !fleetd_infra::parts::watch_releases(Some(&settings.text(fleetd_infra::parts::RELEASE))) {
         return vec![ReportRow {
@@ -1106,55 +1093,6 @@ where
         }
     }
 
-    // Check registered seats under `<fleet_global>/fleetd-front/{seats,harness-sessions}` (and legacy `<fleet_global>/seats`)
-    // for seats stuck on an old Orca daemon past `seats.version_lag_days`, taking the lock only when overdue seats exist.
-    if !dry_run {
-        let seat_pids = read_seat_pids_under(fleet_global);
-        if !seat_pids.is_empty() {
-            let orca_owner = deps
-                .iter()
-                .find(|d| d.name == "orca")
-                .map(|d| resolve_owner(&d.owner, &lead_seat))
-                .unwrap_or_else(|| resolve_owner("lead", &lead_seat));
-            let tag_raw = settings.text(ORCA_TAG_KEY);
-            let tag_path = (!tag_raw.trim().is_empty()).then(|| expand_path(tag_raw.trim(), None));
-            let runtime_raw = settings.text(fleetd_seats::versionlag::RUNTIME_KEY);
-            let runtime_path = (!runtime_raw.trim().is_empty()).then(|| expand_path(runtime_raw.trim(), None));
-            let proc_root = Path::new("/proc");
-            let uid = {
-                use std::os::unix::fs::MetadataExt as _;
-                fs::metadata(proc_root.join("self")).ok().map(|m| m.uid())
-            };
-            let look = fleetd_seats::versionlag::OrcaLook {
-                proc_root,
-                uid,
-                runtime_file: runtime_path.as_deref(),
-                release_tag_file: tag_path.as_deref(),
-            };
-            let report = fleetd_seats::versionlag::read_old_daemon_seats(&look, &seat_pids, now_s as f64, lag_days);
-            let overdue_count = report.get("overdue_count").and_then(Value::as_u64).unwrap_or(0);
-            if overdue_count > 0 {
-                let mut post_mut = |t: &str, k: &str| poster(t, k);
-                if notify_overdue_old_daemons(fleet_global, &report, &orca_owner, now_s, &mut post_mut)
-                    .is_ok_and(|summary| summary.filed > 0)
-                {
-                    rows.push(ReportRow {
-                        watch: Some("upgrades".into()),
-                        day: Some(day.clone()),
-                        stage: "orca-old-daemon".into(),
-                        outcome: "updated".into(),
-                        posted: true,
-                        deduped: false,
-                        row: None,
-                        key: None,
-                        text: report.get("line").and_then(Value::as_str).map(str::to_owned),
-                        why: None,
-                    });
-                }
-            }
-        }
-    }
-
     if rows.is_empty() {
         rows.push(ReportRow {
             watch: Some("upgrades".into()),
@@ -1170,136 +1108,6 @@ where
         });
     }
     rows
-}
-
-/// Emit one deduplicated row to the upgrades owner for every seat still running on an old Orca daemon
-/// past the configured overdue threshold (`seats.version_lag_days`, default 1 day).
-pub fn notify_overdue_old_daemons<P>(
-    fleet_global: &Path,
-    report: &Value,
-    owner: &str,
-    now_s: i64,
-    poster: &mut P,
-) -> Result<NotifySummary, String>
-where
-    P: FnMut(&str, &str) -> Result<Option<String>, String>,
-{
-    let state_path = state_path_under(fleet_global);
-    let lock_path = PathBuf::from(format!("{}.lock", state_path.display()));
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create upgrades state dir ({e})"))?;
-    }
-    let _guard = LockGuard::try_exclusive(&lock_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::WouldBlock {
-            "upgrades state lock is held by another pass".to_owned()
-        } else {
-            format!("lock upgrades state ({e})")
-        }
-    })?;
-
-    let mut state = load_state(&state_path)?;
-    let mut filed = state
-        .get("filed_old_daemons")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut summary = NotifySummary::default();
-    let mut changed = false;
-
-    for row in report.get("seats").and_then(Value::as_array).into_iter().flatten() {
-        if row.get("overdue").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        let seat = row.get("seat").and_then(Value::as_str).unwrap_or("unknown");
-        let dpid = row
-            .get("daemon_pid")
-            .and_then(Value::as_u64)
-            .or_else(|| row.get("host_pid").and_then(Value::as_u64))
-            .unwrap_or(0);
-        let dver = row.get("daemon_version").and_then(Value::as_str).unwrap_or("unknown");
-        let dexe = row
-            .get("daemon_exe")
-            .and_then(Value::as_str)
-            .or_else(|| row.get("host_exe").and_then(Value::as_str))
-            .unwrap_or("unknown");
-        let since_iso = row.get("since_iso").and_then(Value::as_str).unwrap_or("unknown");
-        let hours = row.get("age_s").and_then(Value::as_f64).unwrap_or(0.0) / 3600.0;
-        let key = format!("upgrades:old-daemon:{seat}:{dpid}");
-
-        if filed.contains_key(&key) {
-            summary.deduped += 1;
-            continue;
-        }
-
-        let target = if owner.trim().is_empty() { "lead" } else { owner.trim() };
-        let text = format!(
-            "@{target} OLD ORCA DAEMON OVERDUE (cause: upgrade/orca-old-daemon/{seat}/{dpid}): seat {seat} still runs on daemon {dver} (pid {dpid}, {dexe}) since {since_iso} ({hours:.1}h ago). Finish Half B of fleet-maintenance Upgrades by rolling {seat} at a quiet pause onto the current daemon."
-        );
-        let row_id = poster(&text, &key)?
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| "the machine row returned no id; no cursor advanced".to_owned())?;
-        filed.insert(
-            key,
-            json!({"seat": seat, "daemon_pid": dpid, "daemon_version": dver, "since_iso": since_iso, "row": row_id, "at": now_s}),
-        );
-        summary.filed += 1;
-        changed = true;
-    }
-
-    if changed {
-        state.insert("schema".into(), json!(1));
-        state.insert("filed_old_daemons".into(), Value::Object(filed));
-        save_state(&state_path, &state)?;
-    }
-
-    Ok(summary)
-}
-
-/// Discover live `(seat, pid)` pairs under `<fleet_global>`, preferring `<fleet_global>/fleetd-front/seats`
-/// (`session_pid` or `pid`), then `<fleet_global>/fleetd-front/harness-sessions`, then legacy `<fleet_global>/seats`,
-/// verifying PID liveness against `/proc`.
-pub fn read_seat_pids_under(fleet_global: &Path) -> Vec<(String, u32)> {
-    read_seat_pids_under_proc(fleet_global, Path::new("/proc"))
-}
-
-/// Discover live `(seat, pid)` pairs under `<fleet_global>` against `proc_root` (`/proc` in production,
-/// or a synthetic procfs root in tests). Dead or PID-reused entries are skipped; among multiple live
-/// `harness-sessions/*.json` entries for one seat, the highest `at` timestamp wins (tie-broken by highest PID).
-pub fn read_seat_pids_under_proc(fleet_global: &Path, proc_root: &Path) -> Vec<(String, u32)> {
-    let mut by_seat: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-    let front = fleet_global.join("fleetd-front");
-    for (seat, pid) in read_seat_pids(&front.join("seats")) {
-        if proc_root.join(pid.to_string()).is_dir() {
-            by_seat.entry(seat).or_insert(pid);
-        }
-    }
-    for (seat, pid) in fleetd_seats::versionlag::harness_session_pids(proc_root, &front.join("harness-sessions")) {
-        by_seat.entry(seat).or_insert(pid);
-    }
-    by_seat.into_iter().collect()
-}
-
-fn read_seat_pids(seats_dir: &Path) -> Vec<(String, u32)> {
-    let Ok(entries) = fs::read_dir(seats_dir) else { return Vec::new() };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let file = entry.file_name();
-        let Some(stem) = file.to_str().and_then(fleetd_infra::seat_name::record_of) else { continue };
-        let Ok((bytes, _)) = read_no_follow(&path, 256 * 1024, false) else { continue };
-        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else { continue };
-        let seat = map.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(stem).to_owned();
-        let pid = map
-            .get("session_pid")
-            .and_then(Value::as_u64)
-            .or_else(|| map.get("pid").and_then(Value::as_u64))
-            .and_then(|p| u32::try_from(p).ok())
-            .filter(|p| *p > 0);
-        if let Some(pid) = pid {
-            out.push((seat, pid));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1329,20 +1137,5 @@ mod live_register_tests {
         assert_eq!(probe_release_source("npm:tool", 5, 4096, &get), Ok("9.9.9".to_owned()));
         assert_eq!(asked.borrow()[1], "https://registry.npmjs.org/tool/latest");
         assert!(probe_release_source("npm:bad tag!", 5, 4096, &get).is_err());
-    }
-
-    #[test]
-    fn a_seat_pid_comes_from_the_live_register_and_no_frozen_record() {
-        let global = std::env::temp_dir().join(format!("frozen-records-upgrades-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&global);
-        let (live, old) = (global.join("fleetd-front/seats"), global.join("seats"));
-        std::fs::create_dir_all(&live).unwrap();
-        std::fs::create_dir_all(&old).unwrap();
-        let proc_root = global.join("proc");
-        for pid in ["11", "22"] { std::fs::create_dir_all(proc_root.join(pid)).unwrap(); }
-        std::fs::write(live.join("livealone.json"), r#"{"seat":"livealone","pid":11}"#).unwrap();
-        std::fs::write(old.join("frozenalone.json"), r#"{"seat":"frozenalone","pid":22,"session":"other"}"#).unwrap();
-        assert_eq!(read_seat_pids_under_proc(&global, &proc_root), [("livealone".to_owned(), 11)]);
-        let _ = std::fs::remove_dir_all(&global);
     }
 }

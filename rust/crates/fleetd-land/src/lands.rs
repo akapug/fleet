@@ -29,6 +29,9 @@ pub struct Land {
     pub at_ms: u64,
     /// The commit that took it out of main again.
     pub out: Option<Oid>,
+    /// When it was taken out; 0 while it stands.
+    #[serde(default)]
+    pub out_at_ms: u64,
     /// Dangers touched by this landing (from `Landed::touched.dangers`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub dangers: BTreeSet<Danger>,
@@ -55,6 +58,9 @@ pub struct Land {
     /// or `fleet land read SHA --no WHY` recorded as `words::No`) on this landing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finding_by: Vec<String>,
+    /// Who named the commit that cures the last finding, and that commit. None while that finding waits for its cure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cured: Option<(String, Oid)>,
     /// Clean other-family `(seat, family)` readers kept to evaluate `readers::enough` when `author_family` is unknown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     clean_readers: Vec<(String, String)>,
@@ -77,6 +83,8 @@ struct SeenRead {
     at_ms: u64,
     #[serde(default)]
     finding: bool,
+    #[serde(default)]
+    fix: Option<Oid>,
 }
 
 /// Follows one log.
@@ -127,7 +135,7 @@ impl Lands {
                 self.families.insert(c.id.clone(), c.author_family);
                 self.open.insert(branch_of(&c.id).to_owned(), (c.id, c.tip, c.asked_at_ms));
             }
-            Event::Refused { change, author, why } => {
+            Event::Refused { change, author, why, .. } => {
                 let tip = asked.map(|(tip, _)| tip);
                 if let (crate::kinds::Refusal::ReadFirst(_), Some(tip)) = (&why, &tip) {
                     self.held.insert(branch_of(&change).to_owned(), tip.clone());
@@ -155,6 +163,7 @@ impl Lands {
                     parent: l.place.parent,
                     at_ms,
                     out: None,
+                    out_at_ms: 0,
                     dangers: l.touched.dangers,
                     danger_where: l.touched.danger_where,
                     unread: l.unread,
@@ -163,46 +172,51 @@ impl Lands {
                     read_by: Vec::new(),
                     clean_read_at_ms: None,
                     finding_by: Vec::new(),
+                    cured: None,
                     clean_readers: Vec::new(),
                 };
                 for r in &seen_reads {
-                    Self::apply_read(&mut land, &r.by, &r.family, r.at_ms, r.finding);
+                    Self::apply_read(&mut land, r);
                 }
                 self.landed.push(land);
             }
             Event::Read { tip, by, family } => {
                 let who = seat_of(&by).to_owned();
-                self.record_read(&tip, &who, &family, at_ms, false);
+                self.record_read(&tip, SeenRead { by: who, family, at_ms, finding: false, fix: None });
             }
             Event::ReadAfter { change, commits, by, family, fix, why } => {
                 let who = seat_of(&by).to_owned();
                 let finding = fix.is_some() || !why.trim().is_empty();
-                self.record_read(&change, &who, &family, at_ms, finding);
+                let read = SeenRead { by: who, family, at_ms, finding, fix };
+                self.record_read(&change, read.clone());
                 for c in commits {
-                    self.record_read(&c, &who, &family, at_ms, finding);
+                    self.record_read(&c, read.clone());
                 }
             }
             Event::Beat { did, .. } => {
                 if let Some(no) = crate::words::no(&did) {
                     let who = seat_of(&no.by).to_owned();
-                    self.record_read(&no.tip, &who, &no.family, at_ms, true);
+                    self.record_read(&no.tip, SeenRead { by: who, family: no.family, at_ms, finding: true, fix: None });
                 }
             }
             Event::TakenOut { change, commit, .. } => {
                 if let Some(l) = self.landed.iter_mut().rev().find(|l| l.change == change) {
                     l.out = Some(commit);
+                    l.out_at_ms = at_ms;
                 }
             }
             _ => {}
         }
     }
 
-    fn apply_read(land: &mut Land, who: &str, family: &str, at_ms: u64, finding: bool) {
+    fn apply_read(land: &mut Land, read: &SeenRead) {
+        let SeenRead { by: who, family, at_ms, finding, fix } = read;
         let af = land.author_family.as_deref().unwrap_or(crate::readers::UNKNOWN);
         if !crate::readers::counts(who, family, &land.author, af) {
             return;
         }
-        if finding {
+        if *finding {
+            land.cured = fix.clone().map(|commit| (who.clone(), commit));
             if !land.finding_by.iter().any(|r| r == who) {
                 land.finding_by.push(who.to_owned());
             }
@@ -219,16 +233,16 @@ impl Lands {
             && land.clean_read_at_ms.is_none()
             && crate::readers::enough(&land.author, af, &land.clean_readers)
         {
-            land.clean_read_at_ms = Some(at_ms);
+            land.clean_read_at_ms = Some(*at_ms);
         }
     }
 
-    fn record_read(&mut self, oid: &Oid, who: &str, family: &str, at_ms: u64, finding: bool) {
+    fn record_read(&mut self, oid: &Oid, read: SeenRead) {
         let mut matched = false;
         for l in &mut self.landed {
             if l.commit == *oid || l.asked.as_ref().is_some_and(|(t, _)| *t == *oid) {
                 matched = true;
-                Self::apply_read(l, who, family, at_ms, finding);
+                Self::apply_read(l, &read);
             }
         }
         if !matched {
@@ -237,12 +251,7 @@ impl Lands {
                     self.reads.remove(&first);
                 }
             }
-            self.reads.entry(oid.clone()).or_default().push(SeenRead {
-                by: who.to_owned(),
-                family: family.to_owned(),
-                at_ms,
-                finding,
-            });
+            self.reads.entry(oid.clone()).or_default().push(read);
         }
     }
 
@@ -268,9 +277,9 @@ impl Lands {
         self.held.values()
     }
 
-    /// The branches that were handed in and have no answer, and since when.
-    pub fn waits(&self) -> impl Iterator<Item = (&str, u64)> {
-        self.open.iter().map(|(branch, (_, _, at))| (branch.as_str(), *at))
+    /// The branches that were handed in and have no answer, with what was handed in and since when.
+    pub fn waits(&self) -> impl Iterator<Item = (&str, &Oid, u64)> {
+        self.open.iter().map(|(branch, (_, tip, at))| (branch.as_str(), tip, *at))
     }
 }
 
@@ -662,7 +671,7 @@ mod tests {
         let (tip, merge) = (oid('7'), oid('8'));
         let rows = land_rows("lane/held", "claude", &tip, &merge, 1_000);
         let Event::Asked(c) = rows[0].event.clone() else { panic!("the first row is the ask") };
-        let no = |why| Entry::new(2, 2_000, Event::Refused { change: c.id.clone(), author: "ann".into(), why });
+        let no = |why| Entry::new(2, 2_000, Event::Refused { change: c.id.clone(), author: "ann".into(), why, legs: vec![] });
         let first = || no(crate::kinds::Refusal::ReadFirst(BTreeSet::from([Danger::Asked])));
         let mut lands = Lands::default();
         lands.add(vec![rows[0].clone()]);

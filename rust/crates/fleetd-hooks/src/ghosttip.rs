@@ -67,18 +67,12 @@ pub(crate) fn log_path(global_dir: &Path, home: Option<&str>, settings: &Setting
     })
 }
 
-pub(crate) fn max_chars(settings: &Settings) -> usize {
-    setting(settings, "away.ghost_tip_max_chars")
-        .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)))
-        .map(|n| n.clamp(20, 4000) as usize)
-        .unwrap_or(400)
+pub(crate) fn max_chars(_settings: &Settings) -> usize {
+    400
 }
 
-pub(crate) fn next_max_bytes(settings: &Settings) -> usize {
-    setting(settings, "away.ghost_tip_next_max_bytes")
-        .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)))
-        .map(|n| n.clamp(4096, 16_777_216) as usize)
-        .unwrap_or(262_144)
+pub(crate) fn next_max_bytes(_settings: &Settings) -> usize {
+    262_144
 }
 
 fn hint_re() -> &'static Regex {
@@ -205,7 +199,10 @@ fn transcript_size(path: Option<&str>) -> Option<u64> {
 }
 
 pub(crate) fn what_next(transcript: &str, offset: u64, settings: &Settings) -> (Option<String>, Vec<String>) {
-    let cap = next_max_bytes(settings);
+    what_next_with_cap(transcript, offset, next_max_bytes(settings), max_chars(settings))
+}
+
+pub(crate) fn what_next_with_cap(transcript: &str, offset: u64, cap: usize, char_cap: usize) -> (Option<String>, Vec<String>) {
     let mut opts = OpenOptions::new();
     opts.read(true);
     let mut f = match open_no_follow(Path::new(transcript), &mut opts, true) {
@@ -254,7 +251,7 @@ pub(crate) fn what_next(transcript: &str, offset: u64, settings: &Settings) -> (
         }
     }
     let flat = words.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
-    let clipped: String = flat.chars().take(max_chars(settings)).collect();
+    let clipped: String = flat.chars().take(char_cap).collect();
     (Some(clipped), tools)
 }
 
@@ -299,6 +296,18 @@ pub(crate) fn predictions(
     log: &Path,
     now: f64,
     settings: &Settings,
+) {
+    predictions_with_cap(global_dir, seat, session, log, now, settings, next_max_bytes(settings));
+}
+
+fn predictions_with_cap(
+    global_dir: &Path,
+    seat: &str,
+    session: &str,
+    log: &Path,
+    now: f64,
+    settings: &Settings,
+    cap: usize,
 ) {
     let records = read_tail_records(log);
     let done: BTreeSet<String> = records
@@ -353,7 +362,6 @@ pub(crate) fn predictions(
             _ => emit(&tip, "UNKNOWN: transcript offset unavailable", None),
         }
     }
-    let cap = next_max_bytes(settings);
     let ledgers = Ledgers::new(global_dir, settings);
     for (transcript, tips) in groups {
         let start = tips
@@ -651,8 +659,8 @@ mod overcap_tests {
         });
         append_jsonl(&log, &tip);
 
-        let settings = BTreeMap::from([("away.ghost_tip_next_max_bytes".into(), json!(4096))]);
-        predictions(&dir, "seat-a", "sess-1", &log, 120.0, &settings);
+        let settings = BTreeMap::new();
+        predictions_with_cap(&dir, "seat-a", "sess-1", &log, 120.0, &settings, 4096);
 
         let raw = fleetd_infra::fs::read_regular(&log).unwrap();
         let _ = std::fs::remove_dir_all(&dir);

@@ -8,6 +8,8 @@ description = "The landing system: a change enters main at once, single tests ru
 
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
+# The rename lineage: what a seat is called now (src/right.rs).
+fleetd-seats = { path = "../fleetd-seats" }
 # The project list, the teams, the settings and what the forge last said of a repository's visibility.
 fleetd-store = { path = "../fleetd-store" }
 # Tells a danger that changes only its own test modules from one that changes the program (src/danger.rs). Vendored.

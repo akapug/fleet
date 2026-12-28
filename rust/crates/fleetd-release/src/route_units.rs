@@ -9,7 +9,6 @@ use crate::{release_follower::LIVE_LINK, units, ReleaseError};
 
 const SCHEDULER_ARGV: &str = "fabd_node.argv";
 const SCHEDULER_EVERY: &str = "fabd_node.every";
-const CALIBRATE_ENABLED: &str = "calibrate.enabled";
 
 /// Canonical built-in timer setting keys (matches `go/kept-client/routes.json` `timers`).
 /// When a timer row omits `argv`, `at`/`every`, or `timeout_s`, its canonical setting key is used.
@@ -193,9 +192,8 @@ pub fn render_route_units(
             .as_str()
             .filter(|s| allowed_slice(s))
             .ok_or_else(|| row.bad("invalid servicetier.slice"))?;
-        let memory = settings("servicetier.pass_memory_max_gb")?.unwrap_or_else(|| Value::from(2));
-        let memory = positive(&memory)
-            .ok_or_else(|| row.bad("servicetier.pass_memory_max_gb must be a positive integer"))?;
+        const PASS_MEMORY_MAX_GB: u64 = 2;
+        let memory = PASS_MEMORY_MAX_GB;
         let service = units::scoped_unit_name(scope.as_deref(), &format!("{}.service", row.unit))?;
         let timer = units::scoped_unit_name(scope.as_deref(), &format!("{}.timer", row.unit))?;
         let stem = service
@@ -302,9 +300,6 @@ pub fn render_route_units(
                 kind: RouteUnitKind::Path,
                 body,
             });
-        }
-        if row.unit == "fleet-calibrate" && matches!(settings(CALIBRATE_ENABLED)?, Some(Value::Bool(false))) {
-            continue;
         }
         files.push(RouteUnitFile {
             name: service,
@@ -720,7 +715,7 @@ mod tests {
             json!({
                 "daily.argv":["{release}/bin/fleetd", "tick", "daily"], "daily.at":"05:52",
                 "path.argv":["{release}/entry-points/fab", "watch", "--home={fleet_home}"], "path.every":"1h 30.5min", "path.boot":"3min", "path.spread":"0", "path.watch":["~/.settings/selected", "/tmp/clock"],
-                "time":47, "servicetier.slice":"my-worker.slice", "servicetier.pass_memory_max_gb":6
+                "time":47, "servicetier.slice":"my-worker.slice"
             }),
         )
     }
@@ -774,7 +769,7 @@ mod tests {
             "Environment=FLEETD_SCHEDULED=fleet-scope-try-it--z-daily",
             "SuccessExitStatus=3 7",
             "Slice=my-worker.slice",
-            "MemoryMax=6G",
+            "MemoryMax=2G",
             "TimeoutStartSec=47",
         ] {
             assert!(daily.lines().any(|l| l == line), "{line}: {daily}");
@@ -855,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_timers_resolve_default_settings_and_calibrate_enabled_gates_timer() {
+    fn canonical_timers_resolve_default_settings() {
         let routes = json!({
             "timers": {
                 "burndown": { "unit": "fleet-burndown" },
@@ -864,26 +859,22 @@ mod tests {
                 "corpus": { "unit": "fleet-corpus-backup" }
             }
         });
-        let settings = |cal_enabled: bool| {
-            json!({
-                "burndown.argv": ["{release}/bin/fleetd", "tick", "burndown", "run"],
-                "burndown.at": "23:45",
-                "burndown.timeout_s": 500,
-                "calibrate.argv": ["{release}/bin/fleetd", "tick", "calibrate", "run"],
-                "calibrate.every": "2h",
-                "calibrate.timeout_s": 1200,
-                "calibrate.enabled": cal_enabled,
-                "consolefollow.argv": ["{release}/bin/fleetd", "tick", "console_follow", "run"],
-                "consolefollow.every": "90s",
-                "consolefollow.timeout_s": 1800,
-                "corpus.argv": ["{release}/bin/fleetd", "tick", "corpus", "backup"],
-                "corpus.at": "01:15",
-                "corpus.timeout_s": 2400
-            })
-        };
-        let on_map = settings(true);
+        let settings = json!({
+            "burndown.argv": ["{release}/bin/fleetd", "tick", "burndown", "run"],
+            "burndown.at": "23:45",
+            "burndown.timeout_s": 500,
+            "calibrate.argv": ["{release}/bin/fleetd", "tick", "calibrate", "run"],
+            "calibrate.every": "2h",
+            "calibrate.timeout_s": 1200,
+            "consolefollow.argv": ["{release}/bin/fleetd", "tick", "console_follow", "run"],
+            "consolefollow.every": "90s",
+            "consolefollow.timeout_s": 1800,
+            "corpus.argv": ["{release}/bin/fleetd", "tick", "corpus", "backup"],
+            "corpus.at": "01:15",
+            "corpus.timeout_s": 2400
+        });
         let plan_on = render_route_units(&routes, live(RELEASE), Path::new(HOME), |_, k| {
-            Ok(on_map.get(k).cloned())
+            Ok(settings.get(k).cloned())
         }).unwrap();
         assert!(text(&plan_on, "fleet-burndown.timer").contains("OnCalendar=*-*-* 23:45:00"));
         assert!(text(&plan_on, "fleet-burndown.service").contains("TimeoutStartSec=500"));
@@ -892,13 +883,6 @@ mod tests {
         assert!(text(&plan_on, "fab-console-follow.timer").contains("OnUnitActiveSec=90s"));
         assert!(text(&plan_on, "fleet-corpus-backup.timer").contains("OnCalendar=*-*-* 01:15:00"));
         assert!(text(&plan_on, "fleet-corpus-backup.service").contains("TimeoutStartSec=2400"));
-
-        let off_map = settings(false);
-        let plan_off = render_route_units(&routes, live(RELEASE), Path::new(HOME), |_, k| {
-            Ok(off_map.get(k).cloned())
-        }).unwrap();
-        assert!(!plan_off.files.iter().any(|f| f.name == "fleet-calibrate.service"));
-        assert!(!plan_off.files.iter().any(|f| f.name == "fleet-calibrate.timer"));
     }
 
     #[test]

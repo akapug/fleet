@@ -157,6 +157,15 @@ pub fn detect_harness(environ: &BTreeMap<String, String>) -> Option<String> {
     None
 }
 
+/// May the answer change what this call runs? A changed input goes back with a yes ([`render_judgment`]), and a yes from a hook
+/// skips Claude Code's own question to the agent's rules, so a Claude call is changed only in `bypassPermissions`, where nothing
+/// is asked. The mode is the call's own: a helper has one apart from its seat's.
+pub(crate) fn may_change_input(vendor: Option<&str>, environ: &BTreeMap<String, String>, payload: &Object) -> bool {
+    vendor.is_some()
+        || detect_harness(environ).is_some_and(|harness| harness != "claude")
+        || payload.get("permission_mode").and_then(Value::as_str).is_none_or(|mode| mode == "bypassPermissions")
+}
+
 pub fn should_deny_json(
     environ: &BTreeMap<String, String>,
     settings: &BTreeMap<String, Value>,
@@ -607,20 +616,13 @@ impl AdapterRuntime {
                             .to_string()
                     };
                     out_err.clear();
-                    py_json_obj(&[
-                        ("decision", Value::String("deny".to_string())),
-                        ("reason", Value::String(why)),
-                    ])
+                    encode_json(&json!({ "decision": "deny", "reason": why }))
                 } else if decision == Some("ask") {
                     let why = spec
                         .and_then(|s| s.get("permissionDecisionReason"))
                         .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    py_json_obj(&[
-                        ("decision", Value::String("ask".to_string())),
-                        ("reason", Value::String(why)),
-                    ])
+                        .unwrap_or("");
+                    encode_json(&json!({ "decision": "ask", "reason": why }))
                 } else if let Some(upd) = spec
                     .and_then(|s| s.get("updatedInput"))
                     .and_then(Value::as_object)
@@ -629,12 +631,9 @@ impl AdapterRuntime {
                     if let Some(Value::String(cmd)) = given.remove("command") {
                         given.insert("CommandLine".to_string(), Value::String(cmd));
                     }
-                    py_json_obj(&[
-                        ("decision", Value::String("allow".to_string())),
-                        ("overwrite", Value::Object(given)),
-                    ])
+                    encode_json(&json!({ "decision": "allow", "overwrite": Value::Object(given) }))
                 } else {
-                    py_json_obj(&[("decision", Value::String("ask".to_string()))])
+                    encode_json(&json!({ "decision": "ask" }))
                 };
                 if let Some(ref ctx) = context {
                     if !ctx.is_empty() {
@@ -681,13 +680,10 @@ impl AdapterRuntime {
                 };
                 if !why.is_empty() {
                     out_err.clear();
-                    py_json_obj(&[
-                        ("decision", Value::String("continue".to_string())),
-                        ("reason", Value::String(why)),
-                    ])
+                    encode_json(&json!({ "decision": "continue", "reason": why }))
                 } else {
                     dropped = context.as_deref().is_some_and(|s| !s.is_empty());
-                    py_json_obj(&[("decision", Value::String(String::new()))])
+                    encode_json(&json!({ "decision": "" }))
                 }
             }
             _ => {
@@ -835,10 +831,7 @@ fn devin_answer(
     }
     let said = out.trim();
     if matches!(event, Event::SessionStart | Event::UserPromptSubmit | Event::SubagentStart) && code == 0 && !said.is_empty() && !said.starts_with('{') {
-        let inner = py_json_obj(&[
-            ("hookEventName", Value::String(event.as_str().to_string())),
-            ("additionalContext", Value::String(said.to_string())),
-        ]);
+        let inner = encode_json(&json!({ "hookEventName": event.as_str(), "additionalContext": said }));
         return AdaptedAnswer {
             action: format!("{{\"hookSpecificOutput\": {inner}}}"),
             stderr: err.to_string(),
@@ -864,7 +857,7 @@ fn devin_answer(
             };
             if changed {
                 return AdaptedAnswer {
-                    action: py_json_dumps(&Value::Object(doc)),
+                    action: encode_json(&Value::Object(doc)),
                     stderr: err.to_string(),
                     exit: code,
                     context_dropped: false,
@@ -977,32 +970,20 @@ fn cursor_answer(event: Event, out: &str, err: &str, code: i64) -> AdaptedAnswer
                         .to_string()
                 };
                 out_err.clear();
-                py_json_obj(&[
-                    ("permission", Value::String("deny".to_string())),
-                    ("user_message", Value::String(why.clone())),
-                    ("agent_message", Value::String(why)),
-                ])
+                encode_json(&json!({ "permission": "deny", "user_message": why, "agent_message": why }))
             } else if decision == Some("ask") {
                 let why = spec
                     .and_then(|s| s.get("permissionDecisionReason"))
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                py_json_obj(&[
-                    ("permission", Value::String("ask".to_string())),
-                    ("user_message", Value::String(why.clone())),
-                    ("agent_message", Value::String(why)),
-                ])
+                    .unwrap_or("");
+                encode_json(&json!({ "permission": "ask", "user_message": why, "agent_message": why }))
             } else if let Some(upd) = spec
                 .and_then(|s| s.get("updatedInput"))
                 .filter(|v| v.is_object())
             {
-                py_json_obj(&[
-                    ("permission", Value::String("allow".to_string())),
-                    ("updated_input", upd.clone()),
-                ])
+                encode_json(&json!({ "permission": "allow", "updated_input": upd }))
             } else {
-                py_json_obj(&[("permission", Value::String("allow".to_string()))])
+                encode_json(&json!({ "permission": "allow" }))
             };
             dropped = context.as_deref().is_some_and(|s| !s.is_empty());
             body
@@ -1010,20 +991,17 @@ fn cursor_answer(event: Event, out: &str, err: &str, code: i64) -> AdaptedAnswer
         Event::PostToolUse | Event::SessionStart => {
             let said = join_non_empty(&[context.as_deref(), blocked.as_deref()]);
             if !said.is_empty() {
-                py_json_obj(&[("additional_context", Value::String(said))])
+                encode_json(&json!({ "additional_context": said }))
             } else {
                 "{}".to_string()
             }
         }
         Event::UserPromptSubmit => {
             if let Some(reason) = blocked {
-                py_json_obj(&[
-                    ("continue", Value::Bool(false)),
-                    ("user_message", Value::String(reason)),
-                ])
+                encode_json(&json!({ "continue": false, "user_message": reason }))
             } else {
                 dropped = context.as_deref().is_some_and(|s| !s.is_empty());
-                py_json_obj(&[("continue", Value::Bool(true))])
+                encode_json(&json!({ "continue": true }))
             }
         }
         Event::Stop => {
@@ -1034,7 +1012,7 @@ fn cursor_answer(event: Event, out: &str, err: &str, code: i64) -> AdaptedAnswer
             };
             if !why.is_empty() {
                 out_err.clear();
-                py_json_obj(&[("followup_message", Value::String(why))])
+                encode_json(&json!({ "followup_message": why }))
             } else {
                 "{}".to_string()
             }
@@ -1348,8 +1326,8 @@ fn agy_canonical(spoken: &str) -> Option<Event> {
 
 fn agy_neutral(spoken: &str) -> String {
     match spoken {
-        "agy:PreToolUse" => py_json_obj(&[("decision", Value::String("ask".to_string()))]),
-        "agy:Stop" => py_json_obj(&[("decision", Value::String(String::new()))]),
+        "agy:PreToolUse" => encode_json(&json!({ "decision": "ask" })),
+        "agy:Stop" => encode_json(&json!({ "decision": "" })),
         _ => "{}".to_string(),
     }
 }
@@ -1766,17 +1744,6 @@ fn first_string(map: &Object, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn json_as_py_str(v: &Value) -> String {
-    match v {
-        Value::Null => "None".to_string(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        other => py_json_dumps(other),
-    }
-}
-
 fn read_out_json(out: &str) -> (Object, String) {
     let text = out.trim();
     if text.starts_with('{') {
@@ -1794,7 +1761,7 @@ fn extract_context_and_blocked(doc: &Object, text: &str) -> (Option<String>, Opt
         .filter(|v| json_truthy(v))
         .or_else(|| doc.get("additionalContext").filter(|v| json_truthy(v)));
     let context = if let Some(v) = ctx_val {
-        Some(json_as_py_str(v))
+        Some(crate::settle::py_str(v))
     } else if !text.is_empty() {
         Some(text.to_string())
     } else {
@@ -1803,7 +1770,7 @@ fn extract_context_and_blocked(doc: &Object, text: &str) -> (Option<String>, Opt
     let blocked = if doc.get("decision").and_then(Value::as_str) == Some("block") {
         doc.get("reason").map(|v| match v {
             Value::Null => String::new(),
-            other => json_as_py_str(other),
+            other => crate::settle::py_str(other),
         })
     } else {
         None
@@ -1841,19 +1808,6 @@ pub fn deny_json(event: Event, why: &str) -> String {
     )]))
 }
 
-/// Alias for [`encode_json`].
-pub fn py_json_dumps(v: &Value) -> String {
-    encode_json(v)
-}
-
-fn py_json_obj(pairs: &[(&str, Value)]) -> String {
-    let mut map = Map::new();
-    for (k, v) in pairs {
-        map.insert((*k).to_string(), v.clone());
-    }
-    encode_json(&Value::Object(map))
-}
-
 /// Bounded tail read window for AGY `CHECKPOINT` compaction-boundary detection (4 MiB).
 const AGY_CHECKPOINT_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 /// Progressive cold-read initial tail window (64 KiB) before reading the remaining prefix.
@@ -1870,8 +1824,6 @@ const AGY_CHECKPOINT_HEAD_PROBE: usize = 256;
 const AGY_CHECKPOINT_MAX_TRAILING: usize = 64 * 1024;
 /// Idle eviction TTL for cached AGY checkpoint entries (10 min).
 const AGY_CHECKPOINT_IDLE: Duration = Duration::from_secs(600);
-/// Git racy-clean window (2 s).
-const AGY_CHECKPOINT_RACY_NS: i64 = 2_000_000_000;
 
 /// Observation of AGY's `transcript.jsonl` compaction checkpoints (`type == "CHECKPOINT"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1891,11 +1843,7 @@ pub(crate) enum AgyTranscriptCheckpoint {
 
 #[derive(Clone)]
 struct AgyCheckpointEntry {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: i64,
-    ctime_ns: i64,
+    stamp: fleetd_infra::filecache::FileStamp,
     settled_proof: bool,
     window_start: u64,
     truncated: bool,
@@ -2024,20 +1972,6 @@ pub(crate) fn checkpoint_census() -> fleetd_infra::heap::Reading {
         }
         Err(why) => reading.skipped(why),
     }
-}
-
-fn cp_stat_ns(secs: i64, nsec: i64) -> Option<i64> {
-    secs.checked_mul(1_000_000_000)?.checked_add(nsec)
-}
-
-fn cp_is_settled(mtime_ns: Option<i64>, ctime_ns: Option<i64>) -> bool {
-    let Some(now_ns) = fleetd_infra::time::unix_now_ns().and_then(|n| i64::try_from(n).ok()) else {
-        return false;
-    };
-    let (Some(m), Some(c)) = (mtime_ns, ctime_ns) else {
-        return false;
-    };
-    i128::from(now_ns) - i128::from(m.max(c)) > i128::from(AGY_CHECKPOINT_RACY_NS)
 }
 
 fn cp_read_exact(fh: &mut std::fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -2236,10 +2170,8 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
         return Some(AgyTranscriptCheckpoint::Unread);
     }
 
-    let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
-    let mtime_opt = cp_stat_ns(meta.mtime(), meta.mtime_nsec());
-    let ctime_opt = cp_stat_ns(meta.ctime(), meta.ctime_nsec());
-    let settled = cp_is_settled(mtime_opt, ctime_opt);
+    let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
+    let size = stamp.len;
     let now = Instant::now();
 
     if size == 0 {
@@ -2257,12 +2189,9 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
         .touch_and_clone(path, now);
 
     if let Some(mut entry) = cached {
-        if entry.dev == dev && entry.ino == ino {
+        if entry.stamp.dev == stamp.dev && entry.stamp.ino == stamp.ino {
             // Case 1: unchanged size & stat.
-            if size == entry.size
-                && mtime_opt == Some(entry.mtime_ns)
-                && ctime_opt == Some(entry.ctime_ns)
-            {
+            if stamp == entry.stamp {
                 if entry.settled_proof && settled {
                     return Some(entry.to_observation());
                 }
@@ -2278,7 +2207,7 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
                 let still_same = tail_ok
                     && fh
                         .metadata()
-                        .is_ok_and(|m| m.len() == size && m.dev() == dev && m.ino() == ino);
+                        .is_ok_and(|m| m.len() == size && m.dev() == stamp.dev && m.ino() == stamp.ino);
                 if still_same {
                     if settled && !entry.settled_proof {
                         entry.settled_proof = true;
@@ -2293,16 +2222,16 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
             }
 
             // Case 2: append-only growth — verify overlap and scan only appended bytes.
-            if size > entry.size {
-                let delta = size - entry.size;
+            if size > entry.stamp.len {
+                let delta = size - entry.stamp.len;
                 let complete_trailing = entry
                     .scanned_end
                     .saturating_add(entry.trailing_partial.len() as u64)
-                    == entry.size;
+                    == entry.stamp.len;
                 if delta < AGY_CHECKPOINT_TAIL_BYTES && complete_trailing && !entry.tail_overlap.is_empty() {
                     let vlen = entry.tail_overlap.len();
                     if let Ok(need) = usize::try_from((vlen as u64).saturating_add(delta)) {
-                        if let Some(patch) = cp_read_exact(&mut fh, entry.size - vlen as u64, need) {
+                        if let Some(patch) = cp_read_exact(&mut fh, entry.stamp.len - vlen as u64, need) {
                             if patch[..vlen] == entry.tail_overlap[..] {
                                 let appended = &patch[vlen..];
                                 let mut combined =
@@ -2351,11 +2280,7 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
                                         patch.clone()
                                     };
                                     let updated = AgyCheckpointEntry {
-                                        dev,
-                                        ino,
-                                        size,
-                                        mtime_ns: mtime_opt.unwrap_or(0),
-                                        ctime_ns: ctime_opt.unwrap_or(0),
+                                        stamp,
                                         settled_proof: settled,
                                         window_start: new_window_start,
                                         truncated: new_truncated,
@@ -2369,12 +2294,10 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
                                         last_access: now,
                                     };
                                     let obs = updated.to_observation();
-                                    if mtime_opt.is_some() && ctime_opt.is_some() {
-                                        agy_checkpoint_cache()
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .put(path.to_path_buf(), updated, now);
-                                    }
+                                    agy_checkpoint_cache()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .put(path.to_path_buf(), updated, now);
                                     return Some(obs);
                                 }
                             }
@@ -2412,11 +2335,7 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
         };
         if let Some((head_probe, earliest_step)) = head_and_earliest {
             let built = AgyCheckpointEntry {
-                dev,
-                ino,
-                size,
-                mtime_ns: mtime_opt.unwrap_or(0),
-                ctime_ns: ctime_opt.unwrap_or(0),
+                stamp,
                 settled_proof: settled,
                 window_start,
                 truncated,
@@ -2430,12 +2349,10 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
                 last_access: now,
             };
             let obs = built.to_observation();
-            if mtime_opt.is_some() && ctime_opt.is_some() {
-                agy_checkpoint_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .put(path.to_path_buf(), built, now);
-            }
+            agy_checkpoint_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(path.to_path_buf(), built, now);
             return Some(obs);
         }
     }
@@ -2455,11 +2372,7 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
     };
     let head_probe = full_buf[..full_buf.len().min(AGY_CHECKPOINT_HEAD_PROBE)].to_vec();
     let built = AgyCheckpointEntry {
-        dev,
-        ino,
-        size,
-        mtime_ns: mtime_opt.unwrap_or(0),
-        ctime_ns: ctime_opt.unwrap_or(0),
+        stamp,
         settled_proof: settled,
         window_start,
         truncated,
@@ -2473,12 +2386,10 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
         last_access: now,
     };
     let obs = built.to_observation();
-    if mtime_opt.is_some() && ctime_opt.is_some() {
-        agy_checkpoint_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(path.to_path_buf(), built, now);
-    }
+    agy_checkpoint_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(path.to_path_buf(), built, now);
     Some(obs)
 }
 

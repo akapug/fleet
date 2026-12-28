@@ -565,6 +565,7 @@ pub enum Lock {
     Moved,
 }
 
+/// own-stamp: the lock heal compares the lock file's own metadata to its age
 /// Inspect and optionally move a stale unheld `.git/index.lock` aside into `.git/fleet-stale-locks/`.
 ///
 /// Returns `None` when no `index.lock` exists, or what was found and its evidence. Never treats an

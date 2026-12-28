@@ -37,8 +37,8 @@ pub const GUIDE_BEGIN: &str =
 pub const GUIDE_END: &str = "<!-- fleet seat guide: end -->";
 const GUIDES_PART: &str = "seat-guides";
 
-pub const RULES_HEADER_KEY: &str = "seat.rules_header";
-pub const RULES_FEEDBACK_KEY: &str = "seat.rules_feedback";
+pub const RULES_HEADER_DEFAULT: &str = "# fleet seat rules — seeded at each `fleet seat launch`/`start`/`resume` (settings seat.rules_header, seat.rules_feedback, seat.rules_imports). Lines you add here are kept.";
+pub const RULES_FEEDBACK_DEFAULT: &str = "Feedback about fleet, the fleet or its processes goes to a fab task row (fab task add) or to the integrator in the fleet room, never to Claude Code's /feedback or /bug mechanism, which submits to Anthropic and is invisible to the fleet.";
 pub const RULES_IMPORTS_KEY: &str = "seat.rules_imports";
 pub const RULES_SKIP_KEY: &str = "seat.rules_imports_skip_families";
 /// The file each vendor CLI's guide goes in, one `<cli>=<file>` word each: `~` is the home the seat's line launches in and
@@ -67,7 +67,7 @@ const GUIDE_FILE_MAX_BYTES: u64 = 1 << 20;
 const FRONT_MATTER: [(&str, &str); 1] = [("agy", "---\ntrigger: always_on\ndescription: How a fleet seat works with its teammates, and its tools\n---\n")];
 
 /// The seat rules seed: the header a new file starts with, the standing lines (the feedback line) and the imports.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Seed { pub header: String, pub lines: Vec<String>, pub imports: Vec<String>, pub skip_families: Vec<String> }
 
 impl Seed {
@@ -81,7 +81,7 @@ impl Seed {
             };
             words.into_iter().map(str::trim_end).filter(|l| !l.trim().is_empty()).map(str::to_owned).collect()
         };
-        Seed { header: lines(RULES_HEADER_KEY).join("\n"), lines: lines(RULES_FEEDBACK_KEY), imports: lines(RULES_IMPORTS_KEY),
+        Seed { header: RULES_HEADER_DEFAULT.to_owned(), lines: vec![RULES_FEEDBACK_DEFAULT.to_owned()], imports: lines(RULES_IMPORTS_KEY),
                skip_families: lines(RULES_SKIP_KEY).into_iter().map(|w| w.trim().to_owned()).collect() }
     }
 
@@ -90,6 +90,15 @@ impl Seed {
     /// the header and the standing lines and loses the imports. `user_home` is what `~` names in an import.
     pub fn for_file(&self, path: &Path, family: Option<&str>, user_home: &Path) -> Option<Seed> {
         if self.imports_file(path, user_home) { return None; }
+        let mut seed = self.clone();
+        if family.is_some_and(|f| seed.skip_families.iter().any(|s| s == f)) { seed.imports.clear(); }
+        (!(seed.header.is_empty() && seed.lines.is_empty() && seed.imports.is_empty())).then_some(seed)
+    }
+
+    /// Pure algebraic variant of [`Self::for_file`] for an isolated OS user whose `0700` home the front cannot inspect:
+    /// checks path equality only, performing zero filesystem `stat`/`canonicalize` syscalls inside `user_home`.
+    pub fn for_isolated_file(&self, path: &Path, family: Option<&str>, user_home: &Path) -> Option<Seed> {
+        if self.imported(path, user_home).iter().any(|own| own == path) { return None; }
         let mut seed = self.clone();
         if family.is_some_and(|f| seed.skip_families.iter().any(|s| s == f)) { seed.imports.clear(); }
         (!(seed.header.is_empty() && seed.lines.is_empty() && seed.imports.is_empty())).then_some(seed)
@@ -321,7 +330,7 @@ pub(crate) fn keep_tool_guide(path: &Path, guide: &str, frame: &str, backups: Op
 }
 
 // writes: <the agent's home>/rules, ~/.gemini/config/rules, ~/.grok/rules: at a start, and again while the agent runs when it is no longer fleet's; shipped seats.dot_remedies
-fn render_file(path: &Path, guide: Option<Option<&str>>, seed: Option<&Seed>, front: &str, backups: Option<&Path>) -> Result<Option<PathBuf>, String> {
+pub(crate) fn render_file(path: &Path, guide: Option<Option<&str>>, seed: Option<&Seed>, front: &str, backups: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let Some(backups) = backups else {
         let got = configwrite::read_cached(path).map_err(|e| format!("seat guide: {e}"))?;
         return Ok(rendered(&got, guide, seed, front)?.map(|_| path.to_path_buf()));
@@ -693,7 +702,7 @@ fn text<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 /// The rules file one seat's program reads: where it is, the family whose guide goes in it (None for a Claude seat that names
 /// none), the folder of the program's that must stand before a release writes there (a start makes it), and its front matter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target { pub path: PathBuf, pub family: Option<String>, pub home: PathBuf, front: &'static str }
+pub struct Target { pub path: PathBuf, pub family: Option<String>, pub home: PathBuf, pub(crate) front: &'static str }
 
 /// Whether a rules file the Claude home `home` loads holds `words`. Claude Code loads the home's `CLAUDE.md` and every `.md`
 /// of its `rules/` (Claude Code 2.1.348) into every session and every helper, so a helper there needs no second copy in its
@@ -807,27 +816,51 @@ impl Reads {
         if folder && !owners { home.join(CLAUDE_GUIDE) } else { md }
     }
 
+    pub fn isolated_target(&self, record: &Map<String, Value>, principal_home: &Path) -> Option<Target> {
+        let harness = text(record, "harness")?;
+        if harness == crate::recipe::VENDOR_CLI {
+            return self.vendor_place_for_home(record, principal_home);
+        }
+        if harness != crate::recipe::CLAUDE_NATIVE && harness != crate::recipe::CLAUDE_PROXY {
+            return None;
+        }
+        let native = self.native_family.as_deref().filter(|_| harness == crate::recipe::CLAUDE_NATIVE);
+        let home = crate::home::expand_tilde(text(record, "config_home")?, principal_home);
+        Some(Target {
+            path: home.join(CLAUDE_GUIDE),
+            family: text(record, "family").or(native).map(str::to_owned),
+            home,
+            front: "",
+        })
+    }
+
+    pub(crate) fn isolated_guide(&self, target: &Target) -> Result<Option<Option<String>>, String> {
+        let (Some(family), Some(guides)) = (&target.family, guides_dir(self.culture.as_deref())) else { return Ok(None) };
+        let (Some((name, said)), Some(culture)) = (seat_guide(guides.as_deref(), family)?, &self.culture) else { return Ok(Some(None)) };
+        crate::roles::fill_text(culture, &self.slots, &said).map(|t| Some(Some(t))).map_err(|e| format!("seat guide {name}.md: {e}"))
+    }
+
     fn place(&self, record: &Map<String, Value>) -> Option<Target> {
         let harness = text(record, "harness")?;
-        if harness == crate::recipe::VENDOR_CLI { return self.vendor_place(record); }
+        if harness == crate::recipe::VENDOR_CLI { return self.vendor_place_for_home(record, &self.user_home); }
         if harness != crate::recipe::CLAUDE_NATIVE && harness != crate::recipe::CLAUDE_PROXY { return None; }
         let native = self.native_family.as_deref().filter(|_| harness == crate::recipe::CLAUDE_NATIVE);
         let home = PathBuf::from(text(record, "config_home")?);
         Some(Target { path: home.join(CLAUDE_GUIDE), family: text(record, "family").or(native).map(str::to_owned), home, front: "" })
     }
 
-    fn vendor_place(&self, record: &Map<String, Value>) -> Option<Target> {
-        if let Some(dir) = crate::recipe::pi_config_dir(record).map(PathBuf::from) {
+    fn vendor_place_for_home(&self, record: &Map<String, Value>, user_home: &Path) -> Option<Target> {
+        if let Some(dir) = crate::recipe::pi_config_dir(record).map(|raw| crate::home::expand_tilde(&raw, user_home)) {
             return Some(Target { path: dir.join("CLAUDE.md"), family: Some(text(record, "family").unwrap_or("pi").to_owned()), home: dir, front: "" });
         }
         let cli = text(record, "cli")
             .or_else(|| crate::recipe::program_row(record).and_then(|f| f.cli))
             .or_else(|| text(record, "family"))?;
         let (path, home) = if cli == "devin" {
-            let home = PathBuf::from(text(record, "config_home")?);
+            let home = crate::home::expand_tilde(text(record, "config_home")?, user_home);
             (home.join("devin").join("AGENTS.md"), home)
         } else {
-            let path = self.vendor_file(record, cli)?;
+            let path = self.vendor_file_for_home(record, cli, user_home)?;
             let home = path.parent()?.parent()?.to_path_buf();
             (path, home)
         };
@@ -837,17 +870,20 @@ impl Reads {
 
     /// The file [`VENDOR_GUIDE_KEY`] names for `cli`, as this seat's line launches it: under its literal `HOME=`, and for Grok
     /// under its `GROK_HOME=`, which stands for `~/.grok`.
-    fn vendor_file(&self, record: &Map<String, Value>, cli: &str) -> Option<PathBuf> {
+    fn vendor_file_for_home(&self, record: &Map<String, Value>, cli: &str, user_home: &Path) -> Option<PathBuf> {
         let word = self.vendor_files.iter().filter_map(|w| w.split_once('=')).find(|(c, _)| c.trim() == cli)?.1.trim();
         if let Some(rest) = word.strip_prefix("{seatdir}/") {
-            return Some(crate::record::seat_dir(&self.seats_dir, text(record, "seat")?).ok()?.join(rest));
+            let seat = text(record, "seat")?;
+            let own = crate::record::seat_dir(&self.seats_dir, seat).ok()?;
+            let dir = if cli == "opencode" { crate::opencodestore::seat_folder(self.seats_dir.parent()?, &self.seats_dir, seat) } else { own };
+            return Some(dir.join(rest));
         }
         let line = text(record, "agent_cmd").unwrap_or_default();
         if let Some(rest) = word.strip_prefix("~/.grok/") {
             let own = crate::recipe::launch_env(line).into_iter().find(|(name, dir)| name == "GROK_HOME" && dir.starts_with('/'));
             if let Some((_, dir)) = own { return Some(Path::new(&dir).join(rest)); }
         }
-        let home = crate::foldcarry::launch_home(line).unwrap_or_else(|| self.user_home.clone());
+        let home = crate::foldcarry::launch_home(line).unwrap_or_else(|| user_home.to_path_buf());
         let path = crate::home::expand_tilde(word, &home);
         path.is_absolute().then_some(path)
     }
@@ -866,7 +902,7 @@ impl Reads {
 
     /// What the guide block of `target`'s file should hold: Some(guide or none) sets or removes it; None (no family, or a
     /// culture that does not read, which licenses no removal) leaves it as it stands.
-    fn guide(&self, target: &Target) -> Result<Option<Option<String>>, String> {
+    pub(crate) fn guide(&self, target: &Target) -> Result<Option<Option<String>>, String> {
         let (Some(family), Some(guides)) = (&target.family, guides_dir(self.culture.as_deref())) else { return Ok(None) };
         if self.owners_rules(&target.path) { return Ok(Some(None)); }
         let (Some((name, said)), Some(culture)) = (seat_guide(guides.as_deref(), family)?, &self.culture) else { return Ok(Some(None)) };

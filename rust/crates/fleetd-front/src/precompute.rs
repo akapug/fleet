@@ -244,7 +244,9 @@ pub fn latch_with_homes(
         Ok(to)
     });
 
-    let every = fleetd_infra::time::safe_duration_secs(setting.num("bones.latch.every_s").unwrap_or(60.0).max(1.0));
+    /// Seconds between latch-source polls.
+    const LATCH_EVERY_S: u64 = 60;
+    let every = std::time::Duration::from_secs(LATCH_EVERY_S);
     let again = setting.clone();
     let window = setting.clone();
     let limit = fleetd_bones::latch::Limit {

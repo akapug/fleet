@@ -17,6 +17,28 @@ use std::sync::Arc;
 /// The audit chain a `FileStore` appends beside its state.json.
 pub const DEFAULT_AUDIT_FILE_NAME: &str = "audit_outbox.jsonl";
 
+/// Only for single-service fixtures that never reopen state or inspect the audit trail.
+pub struct Quiet(pub FileStore);
+
+impl FabStore for Quiet {
+    fn writer_epoch(&self) -> u64 { self.0.writer_epoch() }
+    fn writer_instance(&self) -> &str { self.0.writer_instance() }
+    fn snapshot(&self) -> &StoreSnapshot { self.0.snapshot() }
+    fn snapshot_mut(&mut self) -> &mut StoreSnapshot { self.0.snapshot_mut() }
+    fn commit(&mut self) -> Result<(), FabError> { Ok(()) }
+    fn append_audit(&mut self, actor: &str, op: &str, hash: &str) -> Result<AuditEntry, FabError> {
+        let seq = self.0.snapshot().audit_seq + 1;
+        self.0.snapshot_mut().audit_seq = seq;
+        Ok(AuditEntry { seq, ts_ms: fleetd_fab::now_ms(), actor: actor.into(), op: op.into(), payload_hash: hash.into(), prev_hash: String::new(), entry_hash: String::new(), extra: BTreeMap::new() })
+    }
+    fn verify_audit_chain(&self) -> Result<u64, FabError> { Ok(0) }
+}
+
+pub fn transient(config: FabConfig) -> Result<FabService, FabError> {
+    let store = Quiet(FileStore::open(&config)?);
+    FabService::with_store(config, Box::new(store))
+}
+
 /// A `FabService` on a `FileStore` under `config.data_dir`, with the production executor and Duty 4 land bridge.
 pub fn init(config: FabConfig) -> Result<FabService, FabError> {
     let store = FileStore::open(&config)?;
@@ -26,7 +48,8 @@ pub fn init(config: FabConfig) -> Result<FabService, FabError> {
 /// A `FabService` on a `FileStore` with a custom `NodeProber` (a remote or test prober).
 pub fn with_prober(config: FabConfig, prober: Arc<dyn NodeProber>) -> Result<FabService, FabError> {
     let store = FileStore::open(&config)?;
-    FabService::with_prober(config, Box::new(store), prober)
+    let executor = FabService::default_executor(&config, store.snapshot());
+    FabService::with_executor_and_prober(config, Box::new(store), executor, prober)
 }
 
 pub struct FileStore {

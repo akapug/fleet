@@ -23,23 +23,7 @@ export const descriptor: RungDescriptor = {
     "payload:agent_id",
     "payload:last_assistant_message",
     "setting:state_claim.enabled",
-    "setting:state_claim.shell_acts",
-    "setting:state_claim.spawn_tools",
-    "setting:state_claim.live_verbs",
-    "setting:state_claim.not_live_verbs",
-    "setting:state_claim.landed_verbs",
-    "setting:state_claim.not_landed_verbs",
-    "setting:state_claim.assigned_verbs",
-    "setting:state_claim.exists_verbs",
-    "setting:state_claim.absent_verbs",
-    "setting:state_claim.has_no_verbs",
-    "setting:state_claim.stuck_verbs",
     "setting:state_claim.subject_words",
-    "setting:state_claim.hedge_words",
-    "setting:state_claim.sentence_chars",
-    "setting:state_claim.max_claims",
-    "setting:state_claim.unchecked_enabled",
-    "setting:state_claim.unchecked_phrases",
     "payload:stop_hook_active",
     "stop.turn_owner",
     "shell.parse",
@@ -50,7 +34,27 @@ export const descriptor: RungDescriptor = {
   effects: ["mark_scope_note"],
 };
 
+const CLAIM_SHELL_ACTS: readonly string[] = ["fleet chat post", "fleet chat dm", "fleet dm", "fleet store add"];
+const CLAIM_SPAWN_TOOLS: readonly string[] = ["Agent", "Task", "Workflow"];
+const CLAIM_HEDGE_WORDS: readonly string[] = [
+  "unchecked", "unknown", "inferred", "i think", "probably", "maybe", "might", "if", "unless", "whether",
+  "when", "until", "once", "as soon as", "after", "before",
+];
+const CLAIM_SENTENCE_CHARS = 160;
+const CLAIM_MAX_CLAIMS = 3;
+const CLAIM_UNCHECKED_ENABLED = true;
+const CLAIM_UNCHECKED_PHRASES: readonly string[] = [
+  "i haven't checked", "i have not checked", "i haven't rechecked", "i have not rechecked",
+  "i didn't check", "i did not check", "i haven't verified", "i have not verified",
+  "i didn't verify", "i did not verify", "i haven't looked", "i have not looked",
+  "i didn't look", "i did not look", "i never checked", "i never verified",
+  "not sure why", "unclear why", "haven't checked", "has not checked",
+  "not checked", "unverified", "unchecked",
+];
+
 const TAG = "[fleet state-claim]";
+/** After a command's code span: what it answered. Quoted so, it is what was seen run, no claim about the release. */
+const ANSWERED = /^\s+(?:answers|answered|says|said|prints|printed|returns|returned)\b/;
 const SHELL_TOOLS: readonly string[] = ["Bash", "Monitor"];
 /** Python's Unicode word character, as a class body: `\w` is `[\p{L}\p{N}_]`; the lookarounds spell `\b`. */
 const W = "\\p{L}\\p{N}_";
@@ -208,18 +212,16 @@ function hasWordMatch(text: string, re: RegExp): boolean {
   return false;
 }
 
-/** [setting key, state.read's `read`, the polarity the verb asserts] — the row's verb tables, longest phrase first
- *  inside each (alternation sorts), and `has no` reads its target after the verb. */
-const LISTS: readonly (readonly [string, string, boolean])[] = [
-  ["state_claim.live_verbs", "live", true],
-  ["state_claim.not_live_verbs", "live", false],
-  ["state_claim.landed_verbs", "landed", true],
-  ["state_claim.not_landed_verbs", "landed", false],
-  ["state_claim.assigned_verbs", "assigned", true],
-  ["state_claim.exists_verbs", "exists", true],
-  ["state_claim.absent_verbs", "exists", false],
-  ["state_claim.has_no_verbs", "exists", false],
-  ["state_claim.stuck_verbs", "stuck", true],
+const LISTS: readonly (readonly [readonly string[], string, boolean, boolean])[] = [
+  [["is live", "are live", "is in the live release"], "live", true, false],
+  [["isn't live", "is not live", "aren't live", "are not live"], "live", false, false],
+  [["landed", "has landed", "is on main"], "landed", true, false],
+  [["hasn't landed", "has not landed", "never landed", "is not on main", "is not landed", "isn't landed", "was not landed", "wasn't landed", "did not land", "didn't land", "not yet landed", "not landed"], "landed", false, false],
+  [["was assigned to", "is assigned to"], "assigned", true, false],
+  [["exists", "already exists"], "exists", true, false],
+  [["was never built", "never built", "doesn't exist", "does not exist"], "exists", false, false],
+  [["has no", "have no"], "exists", false, true],
+  [["is stuck", "are stuck", "is hung", "are hung", "is jammed", "are jammed", "is frozen", "are frozen"], "stuck", true, false],
 ];
 
 function truthy(value: Json | null | undefined): boolean {
@@ -376,8 +378,7 @@ function loadVerbGroups(host: Host): {
   const groups: VerbGroup[] = [];
   const allLower: string[] = [];
   const anchorSet: Set<string> = new Set();
-  for (const [key, read, asserts] of LISTS) {
-    const words = settingWords(host, key);
+  for (const [words, read, asserts, hasNo] of LISTS) {
     if (words.length === 0) continue;
     const lowerWords: string[] = [];
     let ascii = true;
@@ -395,7 +396,7 @@ function loadVerbGroups(host: Host): {
       ascii,
       read,
       asserts,
-      hasNo: key === "state_claim.has_no_verbs",
+      hasNo,
       re: null,
       reAscii: null,
     });
@@ -504,10 +505,36 @@ function tokens(sentence: string): Tok[] {
   return out.sort((a, b) => a.start - b.start || b.end - a.end);
 }
 
-/** The claim's target: the nearest code span, task id or sha before the verb; else the phrase from the last subject
- *  word to the verb. `has no` names its target after the verb instead (the row's spec.trigger). `command` is true for
- *  a token, or the fallback's phrase when that phrase is one joined word (`state-claim`, `rule-host`) and so names a
- *  table's own row. False for a MULTI-WORD phrase, which is prose and is never looked up in the tables. */
+function clauseBounds(masked: string, start: number, end: number): readonly [number, number] {
+  let lo = 0;
+  for (let i = start - 1; i >= 0; i--) {
+    const ch = masked.charCodeAt(i);
+    if (ch === 59 || ch === 124) { // ';' or '|'
+      lo = i + 1;
+      break;
+    }
+  }
+  let hi = masked.length;
+  for (let i = end; i < masked.length; i++) {
+    const ch = masked.charCodeAt(i);
+    if (ch === 59 || ch === 124) { // ';' or '|'
+      hi = i;
+      break;
+    }
+  }
+  return [lo, hi];
+}
+
+function isSeatToken(text: string): boolean {
+  if (text === "" || /\s|\//.test(text) || isSha(text)) return false;
+  return /^[A-Za-z][A-Za-z0-9_.-]*$/.test(text);
+}
+
+/** The claim's target: the nearest code span, task id or sha before the verb in the same clause; else the phrase from
+ *  the last subject word in the same clause to the verb. `has no` names its target after the verb instead (the row's
+ *  spec.trigger). `command` is true for a token, or the fallback's phrase when that phrase is one joined word
+ *  (`state-claim`, `rule-host`) and so names a table's own row. False for a MULTI-WORD phrase, which is prose and is
+ *  never looked up in the tables. */
 function targetOf(
   sentence: string,
   hit: Hit,
@@ -519,16 +546,17 @@ function targetOf(
     text,
     command: true,
   });
+  const [clauseStart, clauseEnd] = clauseBounds(sentence, hit.start, hit.end);
   if (hit.hasNo) {
-    const after = toks.filter((t) => t.start >= hit.end);
+    const after = toks.filter((t) => t.start >= hit.end && t.end <= clauseEnd);
     return after.length > 0 ? token(after[0], after[0].text) : null;
   }
-  const before = toks.filter((t) => t.end <= hit.start);
-  const prefix = sentence.slice(0, hit.start);
+  const before = toks.filter((t) => t.start >= clauseStart && t.end <= hit.start);
+  const prefix = sentence.slice(clauseStart, hit.start);
   if (hit.read === "landed") {
     const bareRef = lastBareRef(prefix);
     const tok = before.length > 0 ? before[before.length - 1] : null;
-    if (bareRef !== null && (tok === null || bareRef.end > tok.end)) {
+    if (bareRef !== null && (tok === null || clauseStart + bareRef.end > tok.end)) {
       return token(bareRef, bareRef.text);
     }
     if (tok !== null) {
@@ -541,6 +569,9 @@ function targetOf(
     // A release table names rules, verbs, settings and facts: never a path, a ref, a task, a glob or another program's command.
     if (hit.read === "live" || hit.read === "exists") {
       return namesATable(text) || (hit.read === "live" && isSha(text)) ? token(tok, text) : null;
+    }
+    if (hit.read === "stuck") {
+      return isSeatToken(text) ? token(tok, text) : null;
     }
     return token(tok, text);
   }
@@ -557,17 +588,22 @@ function targetOf(
     }
   }
   if (lastIndex < 0) return null;
+  let absLast = clauseStart + lastIndex;
   if (hit.read === "landed") {
-    while (lastIndex > 0 && isGitRevTokenChar(prefix.charCodeAt(lastIndex - 1))) {
-      lastIndex -= 1;
+    while (absLast > clauseStart && isGitRevTokenChar(sentence.charCodeAt(absLast - 1))) {
+      absLast -= 1;
     }
     if (landedTailPunctRe === null) landedTailPunctRe = /[\s,;:!?)\]]+$/;
-    const phrase = sentence.slice(lastIndex, hit.start).replace(landedTailPunctRe, "").trim();
+    const phrase = sentence.slice(absLast, hit.start).replace(landedTailPunctRe, "").trim();
     return isValidGitRev(phrase) && hasRevStructure(phrase) ? { text: phrase, command: false } : null;
   }
-  const phrase = sentence.slice(lastIndex, hit.start).replace(TAIL_PUNCT, "").trim();
+  const phrase = sentence.slice(absLast, hit.start).replace(TAIL_PUNCT, "").trim();
   // A task is owned by its id, never by a phrase about it.
   if (hit.read === "assigned") return null;
+  if (hit.read === "stuck") {
+    // A seat is one joined identifier (`fleet-demonc-qwen-2`); prose like "fleet nothing" or bare "seat" is never a seat name.
+    return JOINED_WORD.test(phrase) && isSeatToken(phrase) ? { text: phrase, command: false } : null;
+  }
   if (hit.read === "live" || hit.read === "exists") {
     return JOINED_WORD.test(phrase) ? { text: phrase, command: true } : null;
   }
@@ -644,14 +680,14 @@ function actText(host: Host, facts: Facts): string | null {
     return typeof last === "string" && last.trim() !== "" ? last : null;
   }
   if (facts.tool === null) return null;
-  if (settingWords(host, "state_claim.spawn_tools").includes(facts.tool)) {
+  if (CLAIM_SPAWN_TOOLS.includes(facts.tool)) {
     const tin = host.fact("payload", "tool_input");
     const prompt = isObject(tin) ? tin["prompt"] : null;
     return typeof prompt === "string" && prompt.trim() !== "" ? prompt : null;
   }
   if (SHELL_TOOLS.includes(facts.tool)) {
     if (facts.command === null || facts.command === "") return null;
-    const acts = settingWords(host, "state_claim.shell_acts");
+    const acts = CLAIM_SHELL_ACTS;
     if (acts.length === 0 || !mayMatchShellAct(facts.command, acts)) return null;
     const act = new RegExp("(?<![" + W + "\\-])(?:" + alternation(acts) + ")(?![" + W + "\\-])", "u");
     const sent: string[] = [];
@@ -680,10 +716,10 @@ function uncheckedNote(host: Host, facts: Facts, text: string): Verdict {
  *  turn it is. `stop_hook_active` says a Stop chain is already running, so the re-stop is not a new turn. 
 */
 function uncheckedSaid(host: Host, text: string): string | null {
-  if (!truthy(host.fact("setting", "state_claim.unchecked_enabled"))) return null;
+  if (!CLAIM_UNCHECKED_ENABLED) return null;
   if (truthy(host.fact("payload", "stop_hook_active"))) return null;
   if (host.fact("stop.turn_owner") !== true) return null;
-  const phrases = settingWords(host, "state_claim.unchecked_phrases");
+  const phrases = CLAIM_UNCHECKED_PHRASES;
   if (phrases.length === 0) return null;
   const re = new RegExp(alternation(phrases), "giu");
   for (const sentence of sentences(maskBlocks(text))) {
@@ -692,11 +728,128 @@ function uncheckedSaid(host: Host, text: string): string | null {
     // (the claim scan's maskQuoted).
     if (!hasWordMatch(maskQuoted(sentence), re)) continue;
     return [
-      TAG + " you told the owner something was not checked: " + clip(sentence, settingInt(host, "state_claim.sentence_chars")),
+      TAG + " you told the owner something was not checked: " + clip(sentence, CLAIM_SENTENCE_CHARS),
       "  Can one command settle it now? Then check it and say what you saw — or say why you cannot.",
     ].join("\n");
   }
   return null;
+}
+
+const TASK_STATE_PHRASES: readonly (readonly [readonly string[], string])[] = [
+  [[
+    "is not done", "isn't done", "not yet done", "not done",
+    "is not closed", "isn't closed", "not yet closed", "not closed",
+    "hasn't closed", "has not closed", "hasn't been closed", "has not been closed",
+    "is still open", "is open", "stays open", "remains open",
+    "is still active", "is active", "is still in progress", "is in progress",
+    "is still pending", "is pending",
+  ], "open"],
+  [["is not open", "isn't open", "no longer open", "is closed", "was closed", "has closed", "has been closed", "already closed"], "closed"],
+  [["is done", "is finished", "is complete", "is completed", "already done"], "done"],
+  [["is abandoned", "was abandoned", "has been abandoned"], "abandoned"],
+];
+
+const OWNER_CARD_OPEN_RE = /\b(?:no|zero|0)\s+(?:open|pending)\s+(?:owner\s+|decision\s+)?(?:cards?|decisions?|asks?)\b|\b(?:no|zero|0)\s+(?:owner\s+)?(?:cards?|decisions?|asks?)\s+(?:waiting|pending|open)\b/i;
+const OWNER_CARD_ABSENCE_RE = /\b(?:(?:still\s+)?(?:no|zero|0)\s+(?:new\s+|owner\s+|decision\s+|open\s+|pending\s+)?(?:cards?|decisions?|asks?)|nothing\s+(?:new\s+)?(?:has\s+been\s+|was\s+)?filed)\b/i;
+const OWNER_CARD_CONTEXT_RE = /\b(?:card|cards|ask|asks|filed|since|after|waiting|pending|open|owner|your\s+page|still\s+no|new\s+decision|decision\s+card)\b/i;
+const GPU_CARD_RE = /\b(?:gpu|rtx|pcie|vram|cuda|nvidia|amd|intel|slot|graphics|b70)\b/i;
+const SINCE_TIME_RE = /\b(?:since|after)\s+(\d{4}-\d{2}-\d{2}t\d{2}:\d{2}(?::\d{2})?(?:z|[+-]\d{2}:?\d{2})?|\d{1,2}:\d{2}\s*(?:a\.?m\.?|p\.?m\.?)?(?:\s*(?:pt|pst|pdt|mt|mst|mdt|ct|cst|cdt|et|est|edt|utc|gmt|z))?|\d{1,2}:\d{2}z)\b/i;
+const REL_WINDOW_RE = /\b(?:in|for)\s+the\s+(?:last|past)\s+(\d+\s*(?:minutes?|mins?|m|hours?|hrs?|h|days?|d))\b/i;
+
+interface OwnerClaimCandidate {
+  readonly sentence: string;
+  readonly read: "task_state" | "owner_cards";
+  readonly subject: string;
+  readonly object: string | null;
+}
+
+let taskStateRe: RegExp | null = null;
+let taskStateMap: { [phrase: string]: string } | null = null;
+
+function ensureTaskStateMatcher(): { readonly re: RegExp; readonly map: { [phrase: string]: string } } {
+  if (taskStateRe === null || taskStateMap === null) {
+    const all: string[] = [];
+    const map: { [phrase: string]: string } = {};
+    for (const [phrases, state] of TASK_STATE_PHRASES) {
+      for (const p of phrases) {
+        const lp = p.toLowerCase();
+        all.push(lp);
+        map[lp] = state;
+      }
+    }
+    taskStateRe = new RegExp(alternation(all), "g");
+    taskStateMap = map;
+  }
+  return { re: taskStateRe, map: taskStateMap };
+}
+
+function collectOwnerClaims(text: string, getHedgeRe: () => RegExp | null): OwnerClaimCandidate[] {
+  const lowerAll = text.toLowerCase();
+  const hasTask = lowerAll.indexOf("task/") >= 0;
+  const hasCardWord =
+    lowerAll.indexOf("card") >= 0 ||
+    lowerAll.indexOf("decision") >= 0 ||
+    lowerAll.indexOf("ask") >= 0 ||
+    lowerAll.indexOf("filed") >= 0;
+  if (!hasTask && !hasCardWord) return [];
+  const out: OwnerClaimCandidate[] = [];
+  const hRe = getHedgeRe();
+  for (const sentence of sentences(maskBlocks(text))) {
+    if (sentence.endsWith("?")) continue;
+    const masked = maskQuoted(sentence);
+    if (hRe !== null && hasWordMatch(masked, hRe)) continue;
+    const maskedLower = masked.toLowerCase();
+
+    if (hasTask && sentence.toLowerCase().indexOf("task/") >= 0) {
+      const { re, map } = ensureTaskStateMatcher();
+      re.lastIndex = 0;
+      const toks = tokens(sentence);
+      let m: RegExpExecArray | null;
+      let lastEnd = -1;
+      while ((m = re.exec(maskedLower)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (start < lastEnd || !isWordBoundary(masked, start, end) || isIdentJoiner(masked, start - 1) || isIdentJoiner(masked, end)) {
+          re.lastIndex = start + 1;
+          continue;
+        }
+        lastEnd = end;
+        const [lo] = clauseBounds(masked, start, end);
+        const before = toks.filter((t) => t.start >= lo && t.end <= start);
+        const tok = before.length > 0 ? before[before.length - 1] : null;
+        if (tok === null) continue;
+        const id = tok.text.trim();
+        if (!/^task\/\d+$/i.test(id)) continue;
+        const normPhrase = splitWords(m[0]).join(" ");
+        const claimed = map[normPhrase];
+        if (claimed) {
+          out.push({ sentence, read: "task_state", subject: id.toLowerCase(), object: claimed });
+        }
+      }
+    }
+
+    if (hasCardWord) {
+      const absMatch = OWNER_CARD_ABSENCE_RE.exec(masked);
+      if (absMatch !== null) {
+        const [lo, hi] = clauseBounds(masked, absMatch.index, absMatch.index + absMatch[0].length);
+        const clause = masked.slice(lo, hi);
+        if (OWNER_CARD_CONTEXT_RE.test(clause) && !(clause.toLowerCase().indexOf("card") >= 0 && GPU_CARD_RE.test(clause))) {
+          const sinceM = SINCE_TIME_RE.exec(clause);
+          const relM = sinceM === null ? REL_WINDOW_RE.exec(clause) : null;
+          if (sinceM !== null) {
+            out.push({ sentence, read: "owner_cards", subject: "since", object: sinceM[1].trim() });
+          } else if (relM !== null) {
+            out.push({ sentence, read: "owner_cards", subject: "since", object: relM[1].trim() });
+          } else if (OWNER_CARD_OPEN_RE.test(clause)) {
+            out.push({ sentence, read: "owner_cards", subject: "open", object: null });
+          } else {
+            out.push({ sentence, read: "owner_cards", subject: "recent", object: null });
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 
 export function judge(facts: Facts, host: Host): Verdict {
@@ -706,8 +859,8 @@ export function judge(facts: Facts, host: Host): Verdict {
   const text = actText(host, facts);
   if (text === null) return { kind: "abstain" };
   const { groups, anchors, allLower } = loadVerbGroups(host);
-  if (allLower.length === 0) return uncheckedNote(host, facts, text);
-  if (!hasAnyAnchor(text.toLowerCase(), anchors)) return uncheckedNote(host, facts, text);
+  const hasMainAnchors = allLower.length > 0 && hasAnyAnchor(text.toLowerCase(), anchors);
+  if (!hasMainAnchors && facts.event !== "Stop") return { kind: "abstain" };
   let anyRe: RegExp | null = null;
   const getAnyRe = (): RegExp => {
     if (anyRe === null) anyRe = new RegExp(alternation(allLower));
@@ -729,21 +882,12 @@ export function judge(facts: Facts, host: Host): Verdict {
   const getHedgeRe = (): RegExp | null => {
     if (!hedgeLoaded) {
       hedgeLoaded = true;
-      const hedgeWords = settingWords(host, "state_claim.hedge_words");
-      hedgeRe = hedgeWords.length > 0 ? new RegExp(alternation(hedgeWords), "giu") : null;
+      hedgeRe = CLAIM_HEDGE_WORDS.length > 0 ? new RegExp(alternation(CLAIM_HEDGE_WORDS), "giu") : null;
     }
     return hedgeRe;
   };
-  let cap: number | null = null;
-  const getCap = (): number => {
-    if (cap === null) cap = settingInt(host, "state_claim.sentence_chars");
-    return cap;
-  };
-  let most: number | null = null;
-  const getMost = (): number => {
-    if (most === null) most = settingInt(host, "state_claim.max_claims");
-    return most;
-  };
+  const getCap = (): number => CLAIM_SENTENCE_CHARS;
+  const getMost = (): number => CLAIM_MAX_CLAIMS;
 
   const said: string[] = [];
   const effects: Effect[] = [];
@@ -770,71 +914,119 @@ export function judge(facts: Facts, host: Host): Verdict {
     }
   };
 
-  for (const sentence of sentences(maskBlocks(text))) {
-    if (budgetHit) break;
-    if (sentence.endsWith("?")) continue;
-    const sentLower = sentence.toLowerCase();
-    if (!hasAnyAnchor(sentLower, anchors) || !getAnyRe().test(sentLower)) continue;
-    const masked = maskQuoted(sentence);
-    const maskedLower = masked.toLowerCase();
-    if (!hasAnyAnchor(maskedLower, anchors) || !getAnyRe().test(maskedLower)) continue;
-    const hRe = getHedgeRe();
-    if (hRe !== null && hasWordMatch(sentence, hRe)) continue;
-    const hits = verbHits(masked, groups);
-    if (hits.length === 0) continue;
-    const toks = tokens(sentence);
-    for (const hit of hits) {
-      if (reads >= getMost()) break;
-      const target = targetOf(masked, hit, getSubjectRe, toks);
-      // An empty target (an empty code span) or one shaped as an option (a leading -) is no fleet target: never read.
-      if (target === null || target.text.trim() === "" || target.text.trim().startsWith("-")) continue;
-      // Plain words naming a fleet thing are a mention, never a claim about the release: nothing is read, and a true
-      // sentence about a running process stands. Only the command form is looked up there — a token the sentence
-      // wrote: a code span's own words, a task id, a sha.
-      const read = hit.read === "live" || hit.read === "exists";
-      if (read && !target.command) continue;
-      const subject = target.text;
-      const object = hit.read === "assigned" ? objectAfter(masked, hit) : null;
-      if (hit.read === "assigned" && object === null) continue;
-      // Once per distinct claim per context, as quote-check: the sentence's latch id, skipped when door.said says it
-      // was already told.
-      const steer = "state-claim." + host.fact("quote.key", splitWords(sentence.toLowerCase()).join(" "));
-      if (seenSteer[steer] || host.fact("door.said", { steer })) continue;
-      reads += 1;
-      const paths = claimPaths(sentence);
-      const answer = host.fact(
-        "state.read",
-        paths.length > 0 ? { read: hit.read, subject, object, paths } : { read: hit.read, subject, object },
-      );
-      const holds = answer.holds;
-      const unread =
-        holds === null &&
-        typeof answer.source === "string" &&
-        answer.source.indexOf("not read in time") >= 0;
-      if (unread) {
-        // The read itself ran out of the act's budget: the claim is unchecked, and no further claim is read.
-        budgetHit = true;
-        break;
+  if (hasMainAnchors) {
+    for (const sentence of sentences(maskBlocks(text))) {
+      if (budgetHit) break;
+      if (sentence.endsWith("?")) continue;
+      const sentLower = sentence.toLowerCase();
+      if (!hasAnyAnchor(sentLower, anchors) || !getAnyRe().test(sentLower)) continue;
+      const masked = maskQuoted(sentence);
+      const maskedLower = masked.toLowerCase();
+      if (!hasAnyAnchor(maskedLower, anchors) || !getAnyRe().test(maskedLower)) continue;
+      const hRe = getHedgeRe();
+      if (hRe !== null && hasWordMatch(sentence, hRe)) continue;
+      const hits = verbHits(masked, groups);
+      if (hits.length === 0) continue;
+      const toks = tokens(sentence);
+      for (const hit of hits) {
+        if (reads >= getMost()) break;
+        const target = targetOf(masked, hit, getSubjectRe, toks);
+        // An empty target (an empty code span) or one shaped as an option (a leading -) is no fleet target: never read.
+        if (target === null || target.text.trim() === "" || target.text.trim().startsWith("-")) continue;
+        // Plain words naming a fleet thing are a mention, never a claim about the release: nothing is read, and a true
+        // sentence about a running process stands. Only the command form is looked up there — a token the sentence
+        // wrote: a code span's own words, a task id, a sha.
+        const read = hit.read === "live" || hit.read === "exists";
+        if (read && !target.command) continue;
+        const subject = target.text;
+        const ran = sentence.indexOf("`" + subject + "`");
+        if (read && ran >= 0 && ANSWERED.test(sentence.slice(ran + subject.length + 2))) continue;
+        const object = hit.read === "assigned" ? objectAfter(masked, hit) : null;
+        if (hit.read === "assigned" && object === null) continue;
+        // Once per distinct claim per context, as quote-check: the sentence's latch id, skipped when door.said says it
+        // was already told.
+        const steer = "state-claim." + host.fact("quote.key", splitWords(sentence.toLowerCase()).join(" "));
+        if (seenSteer[steer] || host.fact("door.said", { steer })) continue;
+        reads += 1;
+        const paths = claimPaths(sentence);
+        const answer = host.fact(
+          "state.read",
+          paths.length > 0 ? { read: hit.read, subject, object, paths } : { read: hit.read, subject, object },
+        );
+        const holds = answer.holds;
+        const source = typeof answer.source === "string" && answer.source !== "" ? answer.source : "the reader gave no source";
+        const unread =
+          holds === null &&
+          typeof answer.source === "string" &&
+          answer.source.indexOf("not read in time") >= 0;
+        if (unread) {
+          // The read itself ran out of the act's budget: the claim is unchecked, and no further claim is read.
+          budgetHit = true;
+          break;
+        }
+        if (holds !== null && holds === hit.asserts) continue;
+        // A reader that could not read accuses no one. The claim is UNREAD: silent when this session's own tool calls read
+        // its target or paths (`session`), else said once as unread, never as the author's.
+        if (holds === null && typeof answer.session === "string" && answer.session !== "") continue;
+        if (holds === null && typeof answer.source === "string" && answer.source === "") continue;
+        seenSteer[steer] = true;
+        const stop = source.endsWith(".") ? "" : ".";
+        said.push(
+          holds === null
+            ? TAG + " UNREAD, no finding: could not check " + clip(sentence, getCap()) + "\n  " + source + stop
+            : [
+                TAG + " you state as fact: " + clip(sentence, getCap()),
+                "  the system reads otherwise: " + source + stop,
+                "  Read it, then say it, or label it unchecked.",
+              ].join("\n"),
+        );
+        noteScope(steer);
       }
-      if (holds !== null && holds === hit.asserts) continue;
-      // A reader that could not read accuses no one. The claim is UNREAD: silent when this session's own tool calls read
-      // its target or paths (`session`), else said once as unread, never as the author's.
-      if (holds === null && typeof answer.session === "string" && answer.session !== "") continue;
-      seenSteer[steer] = true;
-      const source = typeof answer.source === "string" && answer.source !== "" ? answer.source : "the reader gave no source";
-      const stop = source.endsWith(".") ? "" : ".";
-      said.push(
-        holds === null
-          ? TAG + " UNREAD, no finding: could not check " + clip(sentence, getCap()) + "\n  " + source + stop
-          : [
-              TAG + " you state as fact: " + clip(sentence, getCap()),
-              "  the system reads otherwise: " + source + stop,
-              "  Read it, then say it, or label it unchecked.",
-            ].join("\n"),
-      );
-      noteScope(steer);
+      if (reads >= CLAIM_MAX_CLAIMS) break;
     }
-    if (most !== null && reads >= most) break;
+  }
+
+  if (facts.event === "Stop" && !budgetHit && reads < getMost()) {
+    const ownerClaims = collectOwnerClaims(text, getHedgeRe);
+    if (
+      ownerClaims.length > 0 &&
+      !truthy(host.fact("payload", "stop_hook_active")) &&
+      host.fact("stop.turn_owner") === true
+    ) {
+      for (const claim of ownerClaims) {
+        if (reads >= getMost()) break;
+        const steer = "state-claim." + host.fact("quote.key", splitWords(claim.sentence.toLowerCase()).join(" "));
+        if (seenSteer[steer] || host.fact("door.said", { steer })) continue;
+        reads += 1;
+        const answer = host.fact("state.read", {
+          read: claim.read,
+          subject: claim.subject,
+          object: claim.object,
+        });
+        const holds = answer.holds;
+        const timedOut =
+          holds === null &&
+          typeof answer.source === "string" &&
+          answer.source.indexOf("not read in time") >= 0;
+        if (timedOut) {
+          budgetHit = true;
+          break;
+        }
+        // Only emit on a proven contradiction (holds === false): unreadable ledgers stay silent so zero UNREAD noise is added.
+        if (holds !== false) continue;
+        seenSteer[steer] = true;
+        const source = typeof answer.source === "string" && answer.source !== "" ? answer.source : "the reader gave no source";
+        const stop = source.endsWith(".") ? "" : ".";
+        said.push(
+          [
+            TAG + " you state as fact: " + clip(claim.sentence, getCap()),
+            "  the system reads otherwise: " + source + stop,
+            "  Read it, then say it, or label it unchecked.",
+          ].join("\n"),
+        );
+        noteScope(steer);
+      }
+    }
   }
   if (budgetHit) {
     // One line, once: the claims past the spent budget were never read, so they are unchecked — said as such, never

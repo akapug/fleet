@@ -40,6 +40,8 @@ type HelloAck struct {
 	// Observational only: missing or ill-typed metadata must not turn a usable hello into a refusal.
 	Release    json.RawMessage `json:"release,omitempty"`
 	InstanceID json.RawMessage `json:"instance_id,omitempty"`
+	// MaxFrameBytes is the largest request body the front reads (fleetd.max_frame_bytes); absent from a front that
+	// holds the protocol's own MaxFrameBytes (cmd/fleet/current_hook_frame_cap.go).
 	MaxFrameBytes json.RawMessage `json:"max_frame_bytes,omitempty"`
 }
 
@@ -233,18 +235,27 @@ func WriteBody(w io.Writer, body []byte) error {
 	return nil
 }
 
-// ReadFrame reads one length-prefixed JSON message into out.
-func ReadFrame(r io.Reader, out any) error {
+// ReadBody reads one body still encoded, the other end of WriteBody.
+func ReadBody(r io.Reader) ([]byte, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return err
+		return nil, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
 	if n == 0 || n > MaxFrameBytes {
-		return fmt.Errorf("bad frame length %d", n)
+		return nil, fmt.Errorf("bad frame length %d", n)
 	}
 	body := make([]byte, n)
 	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+// ReadFrame reads one length-prefixed JSON message into out.
+func ReadFrame(r io.Reader, out any) error {
+	body, err := ReadBody(r)
+	if err != nil {
 		return err
 	}
 	return json.Unmarshal(body, out)

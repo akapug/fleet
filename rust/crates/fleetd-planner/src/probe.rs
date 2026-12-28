@@ -130,17 +130,19 @@ fn native_rows(best: &BTreeMap<String, Value>, now: f64, fresh_s: f64) -> Vec<Va
     one.into_values().map(|(_, row)| row).collect()
 }
 
-/// The proxy source's window, in minutes (`capacity.refusal_window_min`).
-fn refusal_window_min(s: &Settings) -> i64 {
-    s.number("capacity.refusal_window_min").filter(|n| n.is_finite() && *n >= 1.0).unwrap_or(30.0) as i64
+/// The proxy source's window, in minutes.
+fn refusal_window_min(_s: &Settings) -> i64 {
+    const REFUSAL_WINDOW_MIN: i64 = 30;
+    REFUSAL_WINDOW_MIN
 }
 
-/// The ceiling a holding proxy-seats rule writes over `seat`: one `capacity.refusal_step_lanes` under the door's cap
+/// The ceiling a holding proxy-seats rule writes over `seat`: one step under the door's cap
 /// before any ceiling, never under one lane. A width at one lane has nothing to step (the look reads clear); an uncapped
 /// or unread width names no count to step from (UNKNOWN, which writes nothing and lifts the rule's ceiling).
-fn step_down(inputs: &crate::capacity::Inputs, s: &Settings, seat: &str) -> Result<i64, (&'static str, String)> {
+fn step_down(inputs: &crate::capacity::Inputs, _s: &Settings, seat: &str) -> Result<i64, (&'static str, String)> {
     use crate::capacity::Limit;
-    let step = s.number("capacity.refusal_step_lanes").filter(|n| n.is_finite()).unwrap_or(1.0).max(1.0) as u64;
+    const REFUSAL_STEP_LANES: u64 = 1;
+    let step = REFUSAL_STEP_LANES;
     let unread = |what: String| Err(("unknown", format!("its width {what}: no count to step down from")));
     match inputs.cap_before_ceilings(seat) {
         Ok(Limit::Lanes(n)) if n > 1 => Ok(n.saturating_sub(step).max(1) as i64),
@@ -162,7 +164,8 @@ fn source(name: &str, s: &Settings, now: f64, history: &mut NativeHistory, root:
         }
         "native" => {
             let path = crate::meters::expand(&s.text("capacity.native_history"));
-            Ok(history.rows(&path, now, s.number("capacity.native_fresh_s").unwrap_or(4200.0)))
+            const NATIVE_FRESH_S: f64 = 4200.0;
+            Ok(history.rows(&path, now, NATIVE_FRESH_S))
         }
         "codex-pool" => Err("the codex pool budget is not judged in fleet 0.1 yet: its rows require rechecking against the native Codex pool \
                              policy, which is not read here yet".into()),
@@ -253,7 +256,8 @@ fn window_reset(rule: &Value, rows: &[Value], now: f64) -> Option<f64> {
 }
 
 fn until_day(verb: &Verb, s: &Settings) -> String {
-    let days = s.number("capacity.rule_word_days").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("capacity.rule_word_days")).max(0.0) as i64;
+    const RULE_WORD_DAYS: i64 = 1;
+    let days = RULE_WORD_DAYS;
     let zone = (Path::new(&s.text("clock.zoneinfo_dir")).to_path_buf(), s.text("clock.zone"));
     let today = crate::clock::Clock::new(verb.now, &zone.0, &zone.1);
     if days == 0 {

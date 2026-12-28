@@ -1,32 +1,11 @@
 
 use crate::ledger::Bounds;
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const NEEDS_COMMAND_WORDS: [&str; 20] = [
-    "git",
-    "fleet",
-    "systemctl",
-    "ssh",
-    "rm",
-    "fab",
-    "python",
-    "python3",
-    "sudo",
-    "docker",
-    "curl",
-    "kill",
-    "cd",
-    "bash",
-    "sh",
-    "cp",
-    "mv",
-    "ln",
-    "chmod",
-    "chown",
-];
-const NEEDS_COMMAND_VERBS: [&str; 29] = [
+/// Command verbs that mark an ask's `--needs` as a shell command for the owner.
+pub(crate) const NEEDS_COMMAND_VERBS: [&str; 29] = [
     "abort",
     "add",
     "apply",
@@ -78,6 +57,8 @@ pub struct Retire {
     pub rescue_namespace: String,
     /// `work.spare_rooms`: how many landed lanes' clean files are kept for the next claims.
     pub spare_rooms: usize,
+    /// `work.gone_room_h`: how long the folder of a lane room that was taken away stays, marked (crate::gone).
+    pub gone_room_h: u64,
     /// `work.gc_intent_dir`: the intent journal's directory beneath the state root.
     pub intent_dir: String,
     /// `work.peek_hold_ttl_s`: how long an unreadable hold keeps its peek room from its file's mtime.
@@ -92,7 +73,8 @@ pub struct Board {
     pub stale_behind: u64,
     pub stale_idle_days: f64,
     /// `work.git_watch_max`, `work.git_kept_s`, `work.git_kept_bytes`: the kept git answers' bounds (crate::kept),
-    /// and `bones.inotify_buffer_bytes`, one read of the kernel's queue (the resident's shared key).
+    /// and the kernel's inotify queue bound (fleetd_bones::settings::INOTIFY_BUFFER_BYTES, the resident's shared
+    /// bound), one read of the queue.
     pub watch_max: usize,
     pub kept_for: Duration,
     pub kept_bytes: usize,
@@ -102,14 +84,10 @@ pub struct Board {
     pub git_file_bytes: usize,
     /// `work.legacy_lock_skew_s`: how far an older runtime's granting move may sit from the room's lock file.
     pub legacy_lock_skew_s: f64,
-    pub sequence_cap: usize,
-    pub twin_window: usize,
-    pub cherry_cap: usize,
     /// `work.trunk_index_timeout_s`: the trunk's land-message walk.
     pub walk_timeout: Duration,
     /// `seats.home_branch_template`: a seat home's branch, which a room at a lane's path that carries it is not a lane.
     pub home_branch_template: String,
-    pub warm_wait: Duration,
     /// `work.board_reply_margin_ms`: how long before work.list's deadline a read stops waiting for its own walk and
     /// answers from what the resident holds (crate::boardgate).
     pub reply_margin: Duration,
@@ -120,6 +98,7 @@ pub struct Board {
     /// was answered is still served, marked STALE; past it the board is never served, and a read whose question it
     /// answered waits for its own walk inside its budget before answering the warming line.
     pub stale_for: Duration,
+    pub answer_max: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -128,27 +107,13 @@ pub struct Lanes {
     pub git_timeout: Duration,
     /// `lanes.recent_days`: how recent a tip the default view keeps beside every open task's lanes.
     pub recent_days: u64,
-    /// `lanes.order_ledger`: the lane-order ledger's name beneath the state root.
-    pub order_ledger: String,
-    /// `lanes.order_lock_timeout_s`: how long `fleet lanes set` waits on the order ledger's writer lock.
+    /// How long `fleet lanes set` waits on the order ledger's writer lock.
     pub order_lock_timeout: Duration,
     /// `lanes.order_writers`: the seats that may order any seat's lanes.
     pub order_writers: Vec<String>,
-    /// `vcs.borrow_read_bytes`: the most of one objects/info/alternates file the retirement read takes.
-    pub borrow_read_bytes: usize,
     pub share_min: u64,
     pub share_max: u64,
     pub team_roles: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Rank {
-    /// `tasks.labels`: the declared labels, highest first; a row carrying one ranks ahead of every priority.
-    pub labels: Vec<String>,
-    /// `tasks.unranked_labels`: the labels that are a state, never a rank.
-    pub unranked_labels: Vec<String>,
-    /// `tasks.p0_unstated_rank`: the rank a top-priority row filed on the filer's word alone orders as.
-    pub p0_unstated_rank: String,
 }
 
 #[derive(Clone, Debug)]
@@ -156,17 +121,49 @@ pub struct Goalloop {
     /// `goalloop.run_argv`: the argv one round runs. `{repo}` is the check's --repo, `{cmd}` its command, and a whole
     /// `{input}` element becomes `--input <stage dir>` when the check names inputs, else nothing.
     pub run_argv: Vec<String>,
-    /// `goalloop.check_timeout_s`: one round's bound, fab client included; past it the round is RED with rc 124.
+    /// One round's bound in seconds, fab client included; past it the round is RED with rc 124.
     pub check_timeout_s: u64,
-    /// `goalloop.raise_ratio`: how far a green round's proposed next bar tightens past the measured value.
+    /// How far a green round's proposed next bar tightens past the measured value.
     pub raise_ratio: f64,
-    /// `goalloop.input_head_bytes`: the most of each input staged for one round, its head cut on a line boundary.
+    /// The most of each input staged for one round, its head cut on a line boundary.
     pub input_head_bytes: u64,
     /// `goalloop.stage_dir`: the stage beneath `<root>/.state`, one directory per goal, emptied after each round.
     pub stage_dir: String,
-    /// `goalloop.metric_marker`: the prefix of the line a check prints its number on; the last such line is the metric.
+    /// The prefix of the line a check prints its number on; the last such line is the metric.
     pub metric_marker: String,
 }
+
+pub const DUE_MAX_H_WORDS: [&str; 3] = ["P0=2", "P1=6", "P2=16"];
+/// Per-look child timeout in seconds for liveseen verification passes (formerly `tasks.liveseen.look_timeout_s`).
+pub const LIVESEEN_LOOK_TIMEOUT_S: u64 = 60;
+/// Maximum verification looks run per liveseen pass (formerly `tasks.liveseen.look_max_rows`).
+pub const LIVESEEN_LOOK_MAX_ROWS: usize = 8;
+/// Seconds `fleet lanes set` waits on the order ledger's writer lock.
+pub const LANES_ORDER_LOCK_TIMEOUT_S: u64 = 10;
+/// How far a green goal round's proposed next bar tightens past the measured value.
+pub const GOALLOOP_RAISE_RATIO: f64 = 0.9;
+/// Most bytes of each goal input staged for one round.
+pub const GOALLOOP_INPUT_HEAD_BYTES: u64 = 16 << 20;
+/// Prefix of the stdout line a goal check prints its metric on.
+pub const GOALLOOP_METRIC_MARKER: &str = "GOAL_METRIC=";
+/// Comments `fab task show` prints, newest last.
+pub const SHOW_COMMENT_COUNT: usize = 5;
+/// Seconds a goal round that did not record waits before the clock tries it again.
+pub const PAGE_RETRY_S: f64 = 600.0;
+/// Hours a pushed lane whose lease ended stands untouched before its last holder is told of it.
+pub const STALLED_IDLE_H: u64 = 6;
+/// Longest owner notice, in characters, a reader trusts.
+pub const NOTICE_MAX: usize = 240;
+/// Goal and task lines the morning report prints before naming how many more.
+pub const REPORT_ITEMS: usize = 12;
+/// Most bytes scanned per transcript window in the away quiet census.
+pub const CENSUS_MAX_SCAN_BYTES: u64 = 1 << 32;
+/// Latest door refusals `fleet q places` keeps and prints.
+pub const PLACES_BOOK_REFUSALS: usize = 40;
+/// Default hours from now that `fleet pause add` sets when `--due` is omitted.
+pub const PAUSE_DEFAULT_DUE_H: u64 = 24;
+/// Most bytes the pause reader acquires from one registry or darkness file.
+pub const HEALTH_READ_MAX_BYTES: u64 = 1_048_576;
 
 #[derive(Clone, Debug)]
 pub struct Liveseen {
@@ -195,6 +192,17 @@ pub struct AutoMeld {
     pub cv_exe: String,
 }
 
+pub const RECORD_HISTORY_MAX_ROWS: usize = 131_072;
+pub const RECORD_HISTORY_MAX_BYTES: usize = 64 << 20;
+pub const FIELD_MAX: usize = 600;
+/// The label a close that owes a seen-working record holds the row with.
+pub const QA_LABEL: &str = "awaiting-qa";
+/// Open rows with this label are left out of `fab task list`'s second count: plans, not work owed.
+pub const ROADMAP_LABEL: &str = "roadmap";
+/// The longest a read waits for the board another read holds before it answers the warming line: half of the 2 s a client
+/// gives one read, so the answer is always inside it.
+pub const BOARD_WARM_WAIT: Duration = Duration::from_millis(1000);
+
 /// The key and named default of [`Settings::close_hold_h`].
 pub const CLOSE_HOLD_H: &str = "tasks.close_hold_h";
 pub const CLOSE_HOLD_H_DEFAULT: f64 = 24.0;
@@ -209,10 +217,13 @@ pub struct Settings {
     pub ledger_file: String,
     /// `follow.ledger_seat_projects`: the projects whose rows are fleet's own, so a row filed from one is tagged `fleet`.
     pub ledger_seat_projects: Vec<String>,
-    /// `follow.show_comment_count`: comments `fab task show` prints, newest last.
+    /// Comments `fab task show` prints, newest last.
     pub show_comment_count: usize,
-    pub archive_trigger_pct: u64,
-    /// `tasks.record_history_max_rows` and `tasks.record_history_max_bytes`: the task record fold's history index bound — the most HistorySlot entries it retains across every id, and the most estimated heap bytes (slots, per-id keys, map and front-index slots).
+    /// [`RECORD_HISTORY_MAX_ROWS`] and [`RECORD_HISTORY_MAX_BYTES`] outside tests: the task record fold's history index bound — the most HistorySlot
+    /// entries it retains across every id, and the most estimated heap bytes (slots, per-id keys, map and front-index
+    /// slots). Past either the fold evicts the oldest-offset slots first; an id that lost any slot has its history
+    /// refused by name (`Record::history`, `history_between`), never answered short — the ledger retains every row.
+    /// The `records` map (latest row per id) is NOT bounded: it is required for correctness.
     pub record_history_max_rows: usize,
     pub record_history_max_bytes: usize,
     /// `task_mirror.homes`: the config homes whose harness task lists `fab task mirror` settles, as glob patterns
@@ -220,13 +231,10 @@ pub struct Settings {
     pub task_mirror_homes: Vec<String>,
     /// `task_mirror.write_cap`: the most closes one mirror pass writes.
     pub task_mirror_write_cap: u64,
-    pub field_max: usize,
     /// `follow.recheck_min_s`: the shortest `--recheck` a record takes.
     pub recheck_min_s: u64,
-    /// `follow.page_retry_s`: how long a goal round that did not record waits before the clock tries it again.
+    /// How long a goal round that did not record waits before the clock tries it again.
     pub page_retry_s: f64,
-    /// `tasks.priorities`: the ranks a row may carry, highest first.
-    pub priorities: Vec<String>,
     pub work_default: String,
     /// `tasks.work_uses_threshold`: how many distinct successful uses of a work artifact make a VERDICT
     /// due (the POS cycle's "five uses or three days"), read from settings, not a code constant.
@@ -235,14 +243,10 @@ pub struct Settings {
     /// same reading as `work_uses_threshold` (distinct UTC days, `fleetd_infra::ledger_resume::utc_day`),
     /// the same event set.
     pub work_days_threshold: u64,
-    /// The task rank's vocabulary beside `priorities`.
-    pub rank: Rank,
+    /// `tasks.labels`: the declared labels, highest first; a row carrying one ranks ahead of every priority.
+    pub labels: Vec<String>,
     /// `fleet lanes`.
     pub lanes: Lanes,
-    /// `tasks.qa_label`: the label a close that owes a seen-working record holds the row with; empty turns the hold off.
-    pub qa_label: String,
-    /// `tasks.roadmap_label`: open rows with this label are excluded from the second list count; empty excludes none.
-    pub roadmap_label: String,
     /// Require project custody and row-specific evidence on terminal task writes.
     pub strict_close: bool,
     pub stale_days: f64,
@@ -252,6 +256,8 @@ pub struct Settings {
     /// `fab task update`. A priority left out has no furthest date; empty names none at all (the rollback).
     pub due_max_h: std::collections::BTreeMap<String, f64>,
     pub integrator_seat: String,
+    /// `mood.lead_seat`: the mood keeper, admitted to append `mood:` refs on open rows of its project.
+    pub mood_lead_seat: String,
     /// `seats.rest_rows_to` (fleetd-seats ROWS_TO_KEY): `lead` hands a seat's open rows to its project lead while a rest a
     /// person ordered stands (`handoff::dead_seat_sweep`), as its addressed chat rows are routed; `hold` leaves them. When the
     /// rest ends the sweep hands back every row its lead still holds from it (`handoff::return_rested_rows`), either way.
@@ -272,7 +278,7 @@ pub struct Settings {
     pub trash_release_max_s: f64,
     /// `fabd_node.root`: the directory fabd runs from; the job outputs it holds are in its `state/artifacts`.
     pub fabd_root: String,
-    /// `stalled_lanes.idle_hours`: hours a pushed lane whose lease ended stands untouched before its last holder is told of it.
+    /// Hours a pushed lane whose lease ended stands untouched before its last holder is told of it.
     pub stalled_idle_h: u64,
     pub gc_per_pass: usize,
     /// `work.gc_trash_keep`: report collected entries above this threshold per trash (0 disables
@@ -283,6 +289,10 @@ pub struct Settings {
     pub land_record_first: String,
     /// `work.gc_names_since`: from when a landed lane's branch goes with its room (an ISO time; empty keeps every name).
     pub gc_names_since: String,
+    /// `work.gc_names_any_age`: a `lane/*` name the trunk holds whole goes whatever its age (default). The floor above
+    /// then decides only what the pass pushes and what a name made before it stays while its room still stands; with it
+    /// off, a name with no room also waits for the floor and `work.gc_landed_idle_s`.
+    pub gc_names_any_age: bool,
     /// `work.gc_pins_since`: from when a pin whose commit the trunk or another pin holds goes (an ISO time; empty only says).
     pub gc_pins_since: String,
     /// `work.gc_names_remotes`: the remote URLs whose lane names the pass keeps (an idle lane's commits pushed, a landed
@@ -314,15 +324,12 @@ pub struct Settings {
     pub asks_file: String,
     pub decisions_file: String,
     pub owner_names: Vec<String>,
-    pub needs_command_words: Vec<String>,
-    pub needs_command_verbs: Vec<String>,
     /// `asks.refuse_pasted_command`: whether an ask whose text, --do or --where hands the owner a command to paste is
     /// refused.
     pub refuse_pasted_command: bool,
     pub citations: bool,
     pub citation_due_h: u64,
     pub max_options: usize,
-    pub decide_room: String,
     pub push_retry_s: u64,
     pub claims_file: String,
     pub custody_store_file: String,
@@ -351,6 +358,7 @@ pub struct Settings {
     pub retire: Retire,
     pub chat_dir: String,
     pub notice_file: String,
+    /// The longest notice, in characters, a reader trusts.
     pub notice_max: usize,
     pub notice_read_bytes: usize,
     pub prompt_door_prefix: String,
@@ -371,7 +379,7 @@ pub struct Settings {
     pub places_briefs: Vec<String>,
     pub strong_families: Vec<String>,
     pub places_ledger_file: String,
-    /// `places.book_refusals`: how many of the door's latest refusals `fleet q places` keeps.
+    /// How many of the door's latest refusals `fleet q places` keeps.
     pub places_book_refusals: usize,
     pub task_refusal_ledger_file: String,
     pub lanecap_claim_tip_after_s: u64,
@@ -391,8 +399,6 @@ pub struct Settings {
     pub landed_projects: Vec<String>,
     pub union_ledger: String,
     pub union_routes: String,
-    pub union_checkpoint_s: u64,
-    pub union_checkpoint_tail_bytes: u64,
     pub stale_sweep: bool,
     pub stale_untouched_after_s: u64,
     pub stale_repropose_s: u64,
@@ -429,13 +435,14 @@ const HOOK_HOMES: [&str; 4] = [
 pub const WORK_GC_FAB_KEYS: [&str; 18] = [
     "work.gc_names_remotes",
     "work.gc_names_since",
+    "work.gc_names_any_age",
     "work.gc_pins_since",
     "work.gc_idle_s",
     "work.gc_landed_idle_s",
+    "work.gone_room_h",
     "work.reap.touch_idle_s",
     "work.gc_trash_dir",
     "work.gc_per_pass",
-    "work.lease_git_timeout_s",
     "work.reap.enabled",
     "work.reap.kinds",
     "work.reap.min_idle_h",
@@ -443,13 +450,57 @@ pub const WORK_GC_FAB_KEYS: [&str; 18] = [
     "work.reap.abandon_days",
     "work.reap.alarm_rooms",
     "work.reflog_only_cap",
-    "work.trash_release_retry_h",
     "work.trash_release_max_s",
 ];
+
+/// Default lease TTL in seconds for `fab work claim` when `--ttl` is omitted.
+const WORK_LEASE_TTL_S: u64 = 14_400;
+/// Maximum allowed `--ttl` in seconds for a work claim lease.
+const WORK_CLAIM_TTL_MAX_S: u64 = 86_400;
+/// Timeout in seconds for one git call in a work lease verb.
+const WORK_LEASE_GIT_TIMEOUT_S: u64 = 60;
+/// Timeout in seconds for one local git read during retirement proposals.
+const WORK_PROPOSAL_GIT_TIMEOUT_S: u64 = 5;
+/// Maximum index entries read during retirement inventory.
+const WORK_PROPOSAL_INDEX_ENTRY_CAP: u64 = 1 << 20;
+/// Ignored file suffixes treated as regenerable caches during room removal.
+const WORK_REGENERABLE_SUFFIXES: [&str; 1] = [".pyc"];
+/// Seconds an unreadable peek hold keeps its room from its file mtime.
+const WORK_PEEK_HOLD_TTL_S: u64 = 21_600;
+/// Timeout in seconds for one project's git reading in `fleet lanes`.
+const LANES_GIT_TIMEOUT_S: u64 = 5;
+/// Days of recent tips kept by default in `fleet lanes`.
+const LANES_RECENT_DAYS: u64 = 7;
+/// Task priorities excluded from the goal ledger gate unless justified with `--because`.
+const GOAL_LEDGER_EXCEPTION_PRIORITIES: [&str; 1] = ["P3"];
+/// Hours a finished unhanded lane waits before notifying its owner.
+const WORK_UNHANDED_H: f64 = 2.0;
+/// Filename of the placement refusal/outcome ledger beneath the state root.
+const PLACES_LEDGER_FILE: &str = "places.jsonl";
+/// Days of trunk git history scanned by the stale-row sweep.
+const STALE_LOOK_DAYS: u64 = 7;
 
 impl Settings {
     pub fn load(root: &Path) -> Result<Settings, String> {
         Settings::shared_book_holds(root, Settings::read(root)?)
+    }
+
+    /// native-only: every file a clock watches for a row moving — the native record among them, and beneath the fab
+    /// home the routed union's ledger and route index ([`Paths::of`]). A clock over these and nothing else wakes on a
+    /// row's write and on no seat's turn ending; settings that do not read leave nothing watched, so such a clock wakes
+    /// only on its own deadline.
+    pub fn union_inputs(global: &Path) -> Vec<PathBuf> {
+        use crate::union::Paths;
+        let values = crate::resident::values(global);
+        let Ok(st) = Settings::from_values(&values) else {
+            return Vec::new();
+        };
+        let record = global.join(&st.ledger_file);
+        let mut paths = vec![record];
+        if let Ok(union) = Paths::of(&st) {
+            paths.extend([union.ledger, union.routes]);
+        }
+        paths
     }
 
     fn shared_book_holds(root: &Path, settings: Settings) -> Result<Settings, String> {
@@ -465,6 +516,7 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
+        by_word(&mut values);
         let fab = Product::fab(fab_home, Some(root), Catalog::shipped_fab());
         for key in WORK_GC_FAB_KEYS {
             let Some((v, _)) = fab.lookup(key, None) else {
@@ -552,6 +604,7 @@ impl Settings {
         Ok(parsed)
     }
 
+    /// native-only: the file's name
     pub fn from_values(v: &Map<String, Value>) -> Result<Settings, String> {
         let ledger_file = text(v, "follow.ledger_file", "follow.jsonl")?;
         if ledger_file.is_empty() || ledger_file.contains('/') || ledger_file.starts_with('.') {
@@ -561,7 +614,7 @@ impl Settings {
         Ok(Settings {
             ledger_file,
             claims_file,
-            stalled_idle_h: count(v, "stalled_lanes.idle_hours", 6, 0, 720)?,
+            stalled_idle_h: STALLED_IDLE_H,
             custody_store_file: file_name(v, "custody.store_file", "custody.json")?,
             custody_trust: text(v, "custody.trust", "propose")?,
             actuators_enabled: switch(v, "actuators.enabled", true)?,
@@ -585,23 +638,24 @@ impl Settings {
                     .collect(),
                 _ => crate::override_door::DEFAULT.iter().map(|d| d.to_string()).collect(),
             },
-            lease_ttl_s: count(v, "work.lease_ttl_s", 14_400, 60, 604_800)?,
-            claim_ttl_max_s: count(v, "work.claim_ttl_max_s", 86_400, 60, 604_800)?,
-            git_timeout: Duration::from_secs(count(v, "work.lease_git_timeout_s", 60, 1, 600)?),
+            lease_ttl_s: WORK_LEASE_TTL_S,
+            claim_ttl_max_s: WORK_CLAIM_TTL_MAX_S,
+            git_timeout: Duration::from_secs(WORK_LEASE_GIT_TIMEOUT_S),
             config_lock_wait: Duration::from_secs(count(v, "work.config_lock_wait_s", 30, 0, 600)?),
-            index_read_wait: Duration::from_secs(count(v, "work.index_read_wait_s", 5, 0, 600)?),
+            index_read_wait: Duration::from_secs(5),
             retire: Retire {
-                git_timeout: Duration::from_secs(count(v, "work.proposal_git_timeout_s", 5, 1, 60)?),
+                git_timeout: Duration::from_secs(WORK_PROPOSAL_GIT_TIMEOUT_S),
                 record_cap: count(v, "work.proposal_record_cap", 4096, 1, 65_536)?,
                 output_bytes: count(v, "work.proposal_output_bytes", 1 << 20, 1, 16 << 20)?,
-                index_entry_cap: count(v, "work.proposal_index_entry_cap", 1 << 20, 1, 16 << 20)?,
+                index_entry_cap: WORK_PROPOSAL_INDEX_ENTRY_CAP,
                 reflog_cap: count(v, "work.reflog_only_cap", 4096, 1, 200_000)?,
-                regenerable: list(v, "work.regenerable_ignored", &["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target", "node_modules", ".venv", ".fab-artifacts", ".land-likeliest-reds.jsonl", ".land-likeliest-reds.tsv"])?,
-                regenerable_suffixes: list(v, "work.regenerable_suffixes", &[".pyc"])?,
-                rescue_namespace: text(v, "work.gc_rescue_namespace", "refs/rescue/worktree")?,
+                regenerable: list(v, "work.regenerable_ignored", &["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target", "node_modules", ".venv", ".fab-artifacts", ".land-likeliest-reds.jsonl", ".land-likeliest-reds.tsv", ".lint-ll.log"])?,
+                regenerable_suffixes: WORK_REGENERABLE_SUFFIXES.iter().map(|s| (*s).to_owned()).collect(),
+                rescue_namespace: "refs/rescue/worktree".to_owned(),
                 spare_rooms: count(v, "work.spare_rooms", 12, 0, 200)? as usize,
+                gone_room_h: count(v, "work.gone_room_h", 24, 0, 720)?,
                 intent_dir: file_name(v, "work.gc_intent_dir", "worktree-retirement")?,
-                hold_ttl_s: count(v, "work.peek_hold_ttl_s", 21_600, 300, 604_800)?,
+                hold_ttl_s: WORK_PEEK_HOLD_TTL_S,
                 reason_max: count(v, "work.superseded_reason_max", 256, 1, 4096)? as usize,
             },
             board: Board {
@@ -610,69 +664,55 @@ impl Settings {
                 watch_max: count(v, "work.git_watch_max", 262_144, 0, 1 << 24)? as usize,
                 kept_for: Duration::from_secs(count(v, "work.git_kept_s", 900, 0, 86_400)?),
                 kept_bytes: count(v, "work.git_kept_bytes", 64 << 20, 0, 1 << 34)? as usize,
-                inotify_buffer: count(v, "bones.inotify_buffer_bytes", 64 << 10, 4096, 16 << 20)? as usize,
+                inotify_buffer: fleetd_bones::settings::INOTIFY_BUFFER_BYTES,
                 git_file_bytes: count(v, "work.git_file_bytes", 64 << 20, 0, 1 << 34)? as usize,
                 legacy_lock_skew_s: number(v, "work.legacy_lock_skew_s", 2.0, 0.0, 3600.0)?,
-                sequence_cap: count(v, "vcs.patch_sequence_cap", 500, 1, 1 << 20)? as usize,
-                twin_window: count(v, "vcs.patch_twin_window", 10_000, 1, 1 << 24)? as usize,
-                cherry_cap: count(v, "vcs.cherry_range_cap", 500, 1, 1 << 20)? as usize,
                 walk_timeout: Duration::from_secs(count(v, "work.trunk_index_timeout_s", 120, 1, 3600)?),
-                home_branch_template: text(v, "seats.home_branch_template", "seat/{seat}")?,
-                warm_wait: Duration::from_millis(
-                    count(v, "tasks.fold_warm_wait_ms", 1000, 0, 600_000)?.min(count(v, "tasks.fold_read_budget_ms", 2000, 100, 600_000)? / 2),
-                ),
+                // Seat home branch template (prior default of seats.home_branch_template).
+                home_branch_template: "seat/{seat}".to_owned(),
                 reply_margin: Duration::from_millis(count(v, "work.board_reply_margin_ms", 100, 0, 600_000)?),
                 fresh_for: Duration::from_secs(count(v, "work.board_kept_s", 900, 0, 86_400)?),
                 stale_for: Duration::from_secs(count(v, "work.board_kept_s", 900, 0, 86_400)? + count(v, "work.board_stale_max_s", 600, 0, 86_400)?),
+                answer_max: Duration::from_secs(count(v, "work.board_answer_max_s", 600, 0, 86_400)?),
             },
-            show_comment_count: count(v, "follow.show_comment_count", 5, 0, 100)? as usize,
+            show_comment_count: SHOW_COMMENT_COUNT,
             ledger_seat_projects: list(v, "follow.ledger_seat_projects", &["fleet", "arc", "fabric"])?,
-            archive_trigger_pct: count(v, "tasks.archive_trigger_pct", 85, 10, 99)?,
-            record_history_max_rows: count(v, "tasks.record_history_max_rows", 131_072, 1, 1 << 30)? as usize,
-            record_history_max_bytes: count(v, "tasks.record_history_max_bytes", 64 << 20, 1, 1 << 40)? as usize,
+            record_history_max_rows: RECORD_HISTORY_MAX_ROWS,
+            record_history_max_bytes: RECORD_HISTORY_MAX_BYTES,
             task_mirror_homes: list(
                 v,
                 "task_mirror.homes",
                 &["{fleet_home}/_global/seats/*/claude", "{fleet_home}/_global/seats/*/instances/*/claude", "~/.claude"],
             )?,
             task_mirror_write_cap: count(v, "task_mirror.write_cap", 200, 1, 5000)?,
-            field_max: count(v, "tasks.field_max", 600, 1, 16_000)? as usize,
             recheck_min_s: count(v, "follow.recheck_min_s", 300, 1, 86_400)?,
-            page_retry_s: count(v, "follow.page_retry_s", 600, 10, 86_400)? as f64,
-            priorities: words(v, "tasks.priorities", &["P0", "P1", "P2", "P3"])?,
+            page_retry_s: PAGE_RETRY_S,
             work_default: choice(v, "tasks.work_default", "probe", &INTENT_WORDS)?,
             work_uses_threshold: count(v, "tasks.work_uses_threshold", 5, 1, 1_000_000)?,
             work_days_threshold: count(v, "tasks.work_days_threshold", 3, 1, 1_000_000)?,
-            rank: Rank {
-                labels: list(v, "tasks.labels", &["live-agents", "awaiting-qa", "roadmap"])?,
-                unranked_labels: list(v, "tasks.unranked_labels", &["awaiting-qa", "roadmap", "small"])?,
-                p0_unstated_rank: text(v, "tasks.p0_unstated_rank", "P1")?,
-            },
+            labels: list(v, "tasks.labels", &["live-agents", QA_LABEL, ROADMAP_LABEL])?,
             lanes: Lanes {
-                git_timeout: Duration::from_secs(count(v, "lanes.git_timeout_s", 5, 1, 120)?),
-                recent_days: count(v, "lanes.recent_days", 7, 0, 3650)?,
-                order_ledger: text(v, "lanes.order_ledger", "lanes-order.jsonl")?,
-                order_lock_timeout: Duration::from_secs(count(v, "lanes.order_lock_timeout_s", 10, 0, 120)?),
+                git_timeout: Duration::from_secs(LANES_GIT_TIMEOUT_S),
+                recent_days: LANES_RECENT_DAYS,
+                order_lock_timeout: Duration::from_secs(LANES_ORDER_LOCK_TIMEOUT_S),
                 order_writers: list(v, "lanes.order_writers", &[])?,
-                borrow_read_bytes: count(v, "vcs.borrow_read_bytes", 65_536, 1024, 16 << 20)? as usize,
                 share_min: count(v, "project_state.share_min", 0, 0, 100)?,
                 share_max: count(v, "project_state.share_max", 100, 0, 100)?,
                 team_roles: words(v, "project_state.team_roles", &["lead", "builder", "reviewer", "checker"])?,
             },
-            qa_label: text(v, "tasks.qa_label", "awaiting-qa")?,
-            roadmap_label: text(v, "tasks.roadmap_label", "roadmap")?,
             strict_close: switch(v, "tasks.strict_close", true)?,
             stale_days: number(v, "tasks.stale_days", 14.0, 0.0, 365.0)?,
             due_move_max_h: number(v, "task.due_move_max_h", 24.0, 0.0, 8760.0)?,
-            due_max_h: crate::resident::rowclock::parse_hours(&words(v, "tasks.due_max_h", &["P0=2", "P1=6", "P2=16"])?),
+            due_max_h: crate::resident::rowclock::parse_hours(&DUE_MAX_H_WORDS.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()),
             integrator_seat: text(v, "seats.integrator_seat", "")?,
+            mood_lead_seat: text(v, "mood.lead_seat", "")?,
             rest_rows_to: text(v, fleetd_seats::duty::ROWS_TO_KEY, fleetd_seats::duty::ROWS_TO_DEFAULT)?,
             stopped_seat_rows_h: number(v, STOPPED_SEAT_ROWS_H, STOPPED_SEAT_ROWS_H_DEFAULT, 0.0, 8760.0)?,
             seat_closes_own: switch(v, "tasks.seat_closes_own", true)?,
             close_hold_h: number(v, CLOSE_HOLD_H, CLOSE_HOLD_H_DEFAULT, 0.0, 720.0)?,
-            exception_priorities: list(v, "bones.goal.ledger_exception_priorities", &["P3"])?,
-            gc_trash_dir: text(v, "work.gc_trash_dir", "~/.fleet/_global/.state/work-trash")?,
-            trash_release_retry_h: number(v, "work.trash_release_retry_h", 24.0, 0.0, 8760.0)?,
+            exception_priorities: GOAL_LEDGER_EXCEPTION_PRIORITIES.iter().map(|s| (*s).to_owned()).collect(),
+            gc_trash_dir: text(v, "work.gc_trash_dir", &fleetd_infra::settings_read::fab_default_text("work.gc_trash_dir"))?,
+            trash_release_retry_h: 24.0,
             trash_release_max_s: number(v, "work.trash_release_max_s", 180.0, 0.0, 3600.0)?,
             fabd_root: text(v, "fabd_node.root", "{global}/fabd")?,
             gc_per_pass: count(v, "work.gc_per_pass", 32, 0, 10_000)? as usize,
@@ -680,6 +720,7 @@ impl Settings {
             gc_land_record: text(v, "work.gc_land_record", "~/.fleet/_global/land")?,
             land_record_first: choice(v, "tasks.land_record_first", "shadow", &["shadow", "on"])?,
             gc_names_since: text(v, "work.gc_names_since", "")?,
+            gc_names_any_age: switch(v, "work.gc_names_any_age", true)?,
             gc_pins_since: text(v, "work.gc_pins_since", "")?,
             gc_names_remotes: list(v, "work.gc_names_remotes", &[])?,
             gc_landed_idle_s: count(v, "work.gc_landed_idle_s", 3_600, 0, 30 * 86_400)? as i64,
@@ -690,7 +731,7 @@ impl Settings {
             reap_alarm_rooms: count(v, "work.reap.alarm_rooms", 900, 0, 1_000_000)? as usize,
             claim_leave_out: list(v, "work.claim_leave_out", &[])?,
             old_lane_h: number(v, "work.old_lane_h", 2.0, 0.0, 720.0)?,
-            unhanded_h: number(v, "work.unhanded_h", 2.0, 0.0, 48.0)?,
+            unhanded_h: WORK_UNHANDED_H,
             reap_kinds: list(v, "work.reap.kinds", &["lane/*", "detached", "pool/*", "xc/*", "review/*", "land/*",
                 "inkling-step*/*", "inkling-single/*", "pi-autofold/*", "worktree-agent-*"])?,
             reap_min_idle_h: count(v, "work.reap.min_idle_h", 6, 1, 2160)?,
@@ -708,54 +749,45 @@ impl Settings {
             asks_file: file_name(v, "owner.asks_file", "owner-asks.jsonl")?,
             decisions_file: file_name(v, "owner.decisions_file", "owner-decisions.jsonl")?,
             owner_names: list(v, "chat.owner_names", &[])?,
-            needs_command_words: list(v, "asks.needs_command_words", &NEEDS_COMMAND_WORDS)?,
-            needs_command_verbs: list(v, "asks.needs_command_verbs", &NEEDS_COMMAND_VERBS)?,
             refuse_pasted_command: switch(v, "asks.refuse_pasted_command", true)?,
             citations: switch(v, "owner_asks.enabled", true)?,
             citation_due_h: count(v, "owner_asks.update_due_h", 24, 1, 8760)?,
             max_options: count(v, "decide.max_options", 9, 2, 50)? as usize,
-            decide_room: text(v, "decide.room", "fleet")?,
             push_retry_s: count(v, "decide.push_retry_s", 300, 1, 86_400)?,
             chat_dir,
             notice_file: file_name(v, "away.notice_file", "owner-notice")?,
-            notice_max: count(v, "away.notice_max", 240, 1, 65_536)? as usize,
+            notice_max: NOTICE_MAX,
             notice_read_bytes: count(v, "away.notice_read_bytes", 8192, 1024, 1 << 20)? as usize,
             prompt_door_prefix: text(v, "away.prompt_door_prefix", "owner-prompt:")?,
             whoami_dir: file_name(v, "owner.whoami_dir", "know-your-user")?,
-            report_items: count(v, "follow.report_items", 12, 1, 200)? as usize,
+            report_items: REPORT_ITEMS,
             quiet_roots: list(v, "follow.quiet_roots", &[])?,
             hook_homes: list(v, "door.hook_homes", &HOOK_HOMES)?,
-            turn_marker: text(v, "away.turn_marker", ".")?,
+            turn_marker: ".".to_owned(),
             ending_max_chars: count(v, "away.ending_max_chars", 170, 1, 1 << 20)? as usize,
-            census_max_scan_bytes: count(
-                v,
-                "away.census_max_scan_bytes",
-                1 << 32,
-                1 << 20,
-                1 << 40,
-            )?,
+            census_max_scan_bytes: CENSUS_MAX_SCAN_BYTES,
             quiet_probe_bytes: count(v, "follow.quiet_probe_bytes", 1 << 20, 4096, 1 << 30)?,
             quiet_probe_lines: count(v, "follow.quiet_probe_lines", 64, 1, 4096)? as usize,
             report_since_s: count(v, "follow.report_since_s", 86_400, 60, 31_536_000)?,
             check_inputs_max: count(v, "follow.check_inputs_max", 8, 0, 64)? as usize,
             goalloop: Goalloop {
                 run_argv: words(v, "goalloop.run_argv", &["fab", "run", "--repo", "{repo}", "{input}", "--", "sh", "-c", "{cmd}"])?,
-                check_timeout_s: count(v, "goalloop.check_timeout_s", 1800, 10, 86_400)?,
-                raise_ratio: number(v, "goalloop.raise_ratio", 0.9, 0.1, 1.0)?,
-                input_head_bytes: count(v, "goalloop.input_head_bytes", 16 << 20, 4096, 256 << 20)?,
-                stage_dir: under_root(v, "goalloop.stage_dir", "goalloop-stage")?,
-                metric_marker: text(v, "goalloop.metric_marker", "GOAL_METRIC=")?,
+                check_timeout_s: 1800,
+                raise_ratio: GOALLOOP_RAISE_RATIO,
+                input_head_bytes: GOALLOOP_INPUT_HEAD_BYTES,
+                stage_dir: "goalloop-stage".to_owned(),
+                metric_marker: GOALLOOP_METRIC_MARKER.to_owned(),
             },
             liveseen: Liveseen {
-                look_timeout_s: count(v, "tasks.liveseen.look_timeout_s", 60, 5, 3600)?,
-                look_max_rows: count(v, "tasks.liveseen.look_max_rows", 8, 1, 64)? as usize,
+                look_timeout_s: LIVESEEN_LOOK_TIMEOUT_S,
+                look_max_rows: LIVESEEN_LOOK_MAX_ROWS,
             },
             places_projects: list(v, "places.projects", &[])?,
             places_briefs: list(v, "places.briefs", &[])?,
             strong_families: list(v, "places.strong_families", &["claude", "codex"])?,
-            places_ledger_file: file_name(v, "places.ledger_file", "places.jsonl")?,
-            places_book_refusals: count(v, "places.book_refusals", 40, 1, 1000)? as usize,
-            task_refusal_ledger_file: file_name(v, "tasks.refusal_ledger_file", "task-refusals.jsonl")?,
+            places_ledger_file: PLACES_LEDGER_FILE.to_owned(),
+            places_book_refusals: PLACES_BOOK_REFUSALS,
+            task_refusal_ledger_file: "task-refusals.jsonl".to_owned(),
             lanecap_claim_tip_after_s: count(
                 v,
                 "bones.lanecap.claim_tip_after_s",
@@ -763,7 +795,8 @@ impl Settings {
                 600,
                 86_400,
             )?,
-            lanecap_alert_repeat_s: count(v, "bones.lanecap.alert_repeat_s", 3600, 60, 86_400)?,
+            // Seconds between repeated lane-capacity idle alerts.
+            lanecap_alert_repeat_s: 3600,
             note_file: file_name(v, "note.file", "fleet-notes.json")?,
             note_max_keys: count(v, "note.max_keys", 64, 1, 4096)? as usize,
             note_max_text: count(v, "note.max_text", 2000, 1, 1 << 20)? as usize,
@@ -778,14 +811,12 @@ impl Settings {
             landed_projects: landed_projects(v)?,
             union_ledger: beneath(v, "tasks.union_ledger", "_global/tasks.jsonl")?,
             union_routes: beneath(v, "tasks.union_routes", "_global/ledger-routes.json")?,
-            union_checkpoint_s: count(v, "tasks.fold_checkpoint_s", 300, 1, 86_400)?,
-            union_checkpoint_tail_bytes: count(v, "tasks.fold_checkpoint_tail_bytes", 32 << 20, 0, 16 << 30)?,
             stale_sweep: switch(v, "stale.sweep", true)?,
             stale_untouched_after_s: count(v, "stale.untouched_after_s", 259_200, 3600, 2_592_000)?,
             stale_repropose_s: count(v, "stale.repropose_s", 86_400, 3600, 2_592_000)?,
-            stale_file: text(v, "stale.file", "{global}/.state/stale/sweep.json")?,
+            stale_file: "{global}/.state/stale/sweep.json".to_owned(),
             stale_due_after_s: count(v, "stale.due_after_s", 604_800, 3600, 2_592_000)?,
-            stale_look_days: count(v, "stale.look_days", 7, 1, 365)?,
+            stale_look_days: STALE_LOOK_DAYS,
             measured_repo: ["land.meter.repo", "keeper_lag.repo"]
                 .iter()
                 .filter_map(|k| v.get(*k))
@@ -793,12 +824,12 @@ impl Settings {
                 .unwrap_or_default(),
             alerts_room: text(v, "chat.alerts_room", "alerts")?,
             pause_registry_file: file_name(v, "pause.registry_file", "pauses.jsonl")?,
-            pause_default_due_h: count(v, "pause.default_due_h", 24, 1, 720)?,
-            pause_max_due_h: count(v, "pause.max_due_h", 336, 1, 8760)?,
-            health_read_max_bytes: count(v, "health.read_max_bytes", 1_048_576, 1, 16_777_216)?,
+            pause_default_due_h: PAUSE_DEFAULT_DUE_H,
+            pause_max_due_h: 336,
+            health_read_max_bytes: HEALTH_READ_MAX_BYTES,
             commit_proof_lane_repos: list(v, "tasks.commit_proof.lane_repos", &[])?,
             identity_scope_hold_budget_ms: count(v, "fleetd.identity_scope_hold_budget_ms", 1000, 100, 30_000)?,
-            owner_first: switch(v, "runnext.owner_first", true)?,
+            owner_first: true,
             follow_fold_checkpoint_tail_bytes: count(
                 v,
                 "follow.fold_checkpoint_tail_bytes",
@@ -854,14 +885,6 @@ fn file_name(v: &Map<String, Value>, key: &str, default: &str) -> Result<String,
         return Err(format!("{key} names a file beneath the state root"));
     }
     Ok(name)
-}
-
-fn under_root(v: &Map<String, Value>, key: &str, default: &str) -> Result<String, String> {
-    let dir = text(v, key, default)?;
-    if dir.is_empty() || dir.starts_with('/') || dir.split('/').any(|p| p == "..") {
-        return Ok(default.to_owned());
-    }
-    Ok(dir)
 }
 
 /// An absolute path, a path beneath the home (`~/...`), or empty for the default.
@@ -1038,7 +1061,9 @@ mod tests {
         // A list kept as a difference reads merged through the passes' raw map too; an empty tier list stays off.
         let root = root_with("delta", r#"{"door.hook_homes": {"add":["~/x"],"drop":[]}, "tasks.tier_briefs": []}"#, false);
         let values = crate::resident::values_arc(&root);
-        assert_eq!(Settings::from_values(&values).unwrap().hook_homes, [&HOOK_HOMES[..], &["~/x"]].concat());
+        for got in [Settings::from_values(&values), Settings::load_work_gc(&root, &root.join("fab"))] {
+            assert_eq!(got.unwrap().hook_homes, [&HOOK_HOMES[..], &["~/x"]].concat());
+        }
         assert!(crate::brief::tier_brief_words(&values).is_empty());
     }
 
@@ -1056,5 +1081,11 @@ mod tests {
         let err = Settings::load(&dir).expect_err("symlinked settings.json must fail closed");
         assert!(err.contains("settings.json"), "expected path in error: {err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_trash_dir_defaults_to_shipped_fab_trash() {
+        let got = Settings::from_values(&serde_json::Map::new()).expect("default settings");
+        assert_eq!(got.gc_trash_dir, "~/.trash");
     }
 }

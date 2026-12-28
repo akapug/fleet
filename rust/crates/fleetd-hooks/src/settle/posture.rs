@@ -95,12 +95,11 @@ pub(crate) fn prompt_verbs(settings: &Settings) -> Vec<String> {
     }
 }
 
-/// `ownernotice.notice_max`: the `away.notice_max` setting, shipped default 240; NO clamp —
-/// Python compares raw, so a string setting would raise there and a numeric one is the int.
-pub(crate) fn notice_max(settings: &Settings) -> i64 {
-    setting(settings, "away.notice_max")
-        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
-        .unwrap_or(240)
+const NOTICE_MAX: i64 = 240;
+
+/// `ownernotice.notice_max`: maximum owner notice length in characters.
+pub(crate) fn notice_max(_settings: &Settings) -> i64 {
+    NOTICE_MAX
 }
 
 // ---------------------------------------------------------------- owner -----

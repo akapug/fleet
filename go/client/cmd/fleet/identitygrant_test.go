@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -90,7 +91,7 @@ func TestIdentityGrantPublicRouteUsesShippedNativeWriter(t *testing.T) {
 	// plantPair normally derives a fixture projection from that table. Consume
 	// the checked-in dispatch bytes instead: the source route alone previously
 	// passed this test while the projection real callers read was stale.
-	projection, err := os.ReadFile(filepath.Join("..", "..", "..", routesProjection))
+	projection, err := os.ReadFile(filepath.Join(testdir.Dir(t), routesProjection))
 	if err != nil {
 		t.Fatal(err)
 	}

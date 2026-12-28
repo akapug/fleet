@@ -14,9 +14,6 @@ pub const ST_OFF: &str = "off-target";
 pub const ST_UNKNOWN: &str = "unknown";
 
 pub const METRICS_KEY: &str = "scoreboard.metrics";
-pub const STATE_KEY: &str = "scoreboard.state_file";
-pub const KEEP_KEY: &str = "scoreboard.history_per_metric";
-pub const AGE_KEY: &str = "scoreboard.history_max_age_s";
 
 pub const NO_READING_RC: i32 = 3;
 
@@ -25,9 +22,11 @@ pub const TICK_USAGE: &str = "The score board's clock: one `fab score refresh` p
 pub const USAGE: &str = "usage: fab score [refresh] [--json]\n  refresh samples each declared metric's sources once and publishes the snapshot; the bare verb reads it and\n  samples nothing. Every metric is declared in `scoreboard.metrics` (key -> PROBLEM row, target, better).\n  Under the board: what a landed change costs, each number with its parts and its limit (`scoreboard.cost.*`),\n  read once an hour by the timer.";
 
 const DEFAULT_METRICS: &str = r#"{"main_reds": {"row": "fleet/440", "target": 0, "better": "down"}, "land_to_verdict_minutes": {"row": "fleet/443", "target": 30, "better": "down"}, "open_fleet_rows": {"row": "fleet/446", "target": 60, "better": "down"}, "new_non_owner_rows_24h": {"row": "fleet/446", "target": 2, "better": "down"}, "task_list_seconds": {"row": "fleet/436", "target": 2, "better": "down"}, "lanes_running": {"row": "fleet/449", "target": "live", "better": "up"}, "lands_24h": {"row": "fleet/443", "target": 960, "better": "up"}, "landed_rows_still_open": {"row": "fleet/443", "target": 0, "better": "down"}, "owner_repeats_today": {"row": "fleet/446", "target": 0, "better": "down"}}"#;
-const DEFAULT_STATE: &str = "{state}/score-readings.json";
-const DEFAULT_KEEP: i64 = 60;
-const DEFAULT_AGE: f64 = 7.0 * DAY;
+/// The published snapshot, under the state root.
+const STATE_FILE: &str = "score-readings.json";
+/// The readings kept of one metric, and the oldest of them: a week, by count so that a fast clock cannot grow the file.
+const HISTORY_KEPT: usize = 60;
+const HISTORY_AGE_S: f64 = 7.0 * DAY;
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum stdout bytes accepted from a single `git` read in `src_trunk_git`.
@@ -597,28 +596,15 @@ fn status_of(decl: &Decl, value: Option<f64>, target: &Value) -> &'static str {
     if gap > 0.0 { ST_OFF } else { ST_ON }
 }
 
-fn number(setting: Setting, key: &str) -> Option<f64> {
-    setting(key)
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-        .filter(|n| n.is_finite())
-}
-
-fn trim(history: Vec<Value>, setting: Setting, now: f64) -> Vec<Value> {
-    let keep = number(setting, KEEP_KEY).map(|n| n as i64).unwrap_or(DEFAULT_KEEP).max(0) as usize;
-    let age = number(setting, AGE_KEY).unwrap_or(DEFAULT_AGE);
-    let tail: Vec<Value> = history.into_iter().filter(|h| h.get("at").and_then(Value::as_f64).is_some_and(|at| now - at <= age)).collect();
-    let from = tail.len().saturating_sub(keep);
+fn trim(history: Vec<Value>, now: f64) -> Vec<Value> {
+    let tail: Vec<Value> = history.into_iter().filter(|h| h.get("at").and_then(Value::as_f64).is_some_and(|at| now - at <= HISTORY_AGE_S)).collect();
+    let from = tail.len().saturating_sub(HISTORY_KEPT);
     tail[from..].to_vec()
 }
 
-pub fn state_path(state_root: &Path, setting: Setting) -> PathBuf {
-    let raw = setting(STATE_KEY).filter(truthy).map(|v| py_text(Some(&v))).unwrap_or_else(|| DEFAULT_STATE.into());
-    let raw = raw.replace("{state}", &state_root.to_string_lossy());
-    let raw = match (raw.strip_prefix('~'), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home.to_string_lossy()),
-        _ => raw,
-    };
-    let path = PathBuf::from(raw);
+/// The published snapshot's path.
+pub fn state_path(state_root: &Path) -> PathBuf {
+    let path = state_root.join(STATE_FILE);
     std::path::absolute(&path).unwrap_or(path)
 }
 
@@ -658,7 +644,7 @@ pub fn refresh(binds: &Binds, setting: Setting, now: f64) -> Result<(Value, Vec<
             read_source(name, binds, &decls, now, &mut sources, &mut order);
         }
     }
-    let path = state_path(&binds.state_root, setting);
+    let path = state_path(&binds.state_root);
     let prev = load_state(&path).ok();
     let prev_metrics = prev.as_ref().and_then(|p| p.get("metrics")).and_then(Value::as_object).cloned().unwrap_or_default();
     let (mut metrics, mut transitions) = (Map::new(), Vec::new());
@@ -675,7 +661,7 @@ pub fn refresh(binds: &Binds, setting: Setting, now: f64) -> Result<(Value, Vec<
         let old = prev_metrics.get(&decl.key).filter(|o| o.get("identity") == Some(&ident));
         let mut history: Vec<Value> = old.and_then(|o| o.get("history")).and_then(Value::as_array).cloned().unwrap_or_default();
         history.push(json!({"at": now, "value": value, "status": status, "target": target}));
-        let history = trim(history, setting, now);
+        let history = trim(history, now);
         let detail = head(&got.detail.split_whitespace().collect::<Vec<_>>().join(" "), 200);
         let reading = json!({
             "value": value, "observed_at": now, "target": target, "status": status,
@@ -712,7 +698,7 @@ fn costs(sources: &crate::work_cost::Sources, global_dir: &Path, old: &Value, se
 pub fn publish_costs(binds: &Binds, mut doc: Value, setting: Setting, now: f64) -> Result<Value, String> {
     if let Some(read) = binds.cost.as_ref().and_then(|sources| costs(sources, &binds.global_dir, &doc["costs"], setting, now)) {
         doc["costs"] = read;
-        write_state(&state_path(&binds.state_root, setting), &doc)?;
+        write_state(&state_path(&binds.state_root), &doc)?;
     }
     Ok(doc)
 }
@@ -835,7 +821,7 @@ pub fn serve(binds: &Binds, args: &[&str], setting: Setting, now: f64) -> fleetd
             Err(why) => CliAnswer::refuse(1, format!("fab score: {why}")),
         };
     }
-    let path = state_path(&binds.state_root, setting);
+    let path = state_path(&binds.state_root);
     let doc = match load_state(&path) {
         Ok(doc) => doc,
         Err(why) => return CliAnswer::refuse(1, format!("fab score: {why}")),
@@ -1209,19 +1195,6 @@ mod tests {
     }
 
     #[test]
-    fn trim_ignores_non_finite_history_settings() {
-        let now = 1_700_000_000.0;
-        let history = vec![json!({"at": now - 60.0, "value": 1.0, "status": ST_ON, "target": 0})];
-        let bad = |key: &str| match key {
-            AGE_KEY => Some(json!("NaN")),
-            KEEP_KEY => Some(json!("inf")),
-            _ => None,
-        };
-        let kept = trim(history, &bad, now);
-        assert_eq!(kept.len(), 1, "NaN/Inf settings must fall back to defaults instead of wiping history");
-    }
-
-    #[test]
     fn owner_repeats_today_sums_only_the_current_utc_day_buckets() {
         let now = 1_777_000_000.0;
         let binds = binds_at(&scratch("owner-repeats"));
@@ -1407,6 +1380,119 @@ mod tests {
         // No checkout bound: no project, no lanes, never a fixed word.
         binds.own_root = None;
         assert_eq!(measure(&decl(None), &sources, &binds, now).value, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// goal/12: `trunk_git` is ONE source per refresh pass however many metrics declare it — `read_source`
+    /// answers every declaring decl from the one `Src`, so the pass spends the two git reads (`rev-parse` +
+    /// `log -g`) once, never 2 per decl. The shimmed-PATH child (the `elder` git-shim seam) counts the
+    /// spawns: two declaring metrics on one repo log exactly those two reads.
+    #[test]
+    fn refresh_reads_trunk_git_once_however_many_metrics_declare_it() {
+        const SHIM_LOG: &str = "SCORE_TRUNK_GIT_SHIM_LOG";
+        if std::env::var_os(SHIM_LOG).is_none() {
+            let base = scratch("trunk-git-shim");
+            let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|p| p.join("git"))
+                .find_map(|p| p.canonicalize().ok().filter(|p| p.is_file()))
+                .unwrap();
+            let log_path = base.join("git-argv.log");
+            let shim = base.join("git");
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                log_path.display(),
+                real_git.display()
+            );
+            fleetd_infra::fs::replace_unsynced(
+                &shim,
+                script.as_bytes(),
+                fleetd_infra::fs::ReplaceOptions { mode: 0o700 },
+            )
+            .unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "score::tests::refresh_reads_trunk_git_once_however_many_metrics_declare_it",
+                ])
+                .env(SHIM_LOG, &log_path)
+                .env("PATH", &base)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&base);
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+        let log_path = PathBuf::from(std::env::var_os(SHIM_LOG).unwrap());
+        let dir = scratch("trunk-git-shared");
+        let repo = dir.join("fleet");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| -> String {
+            let ran = std::process::Command::new("git")
+                .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                ran.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            String::from_utf8_lossy(&ran.stdout).trim().to_string()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let one = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["update-ref", "--create-reflog", "-m", "fetch", "refs/remotes/origin/main", &one]);
+        run_git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        let two = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["update-ref", "--create-reflog", "-m", "fetch", "refs/remotes/origin/main", &two]);
+
+        let mut binds = binds_at(&dir);
+        binds.own_root = Some(repo);
+        let no_settings = |_: &str| None;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        // The fixture's own git ran through the shim too: count only the refresh's spawns.
+        std::fs::write(&log_path, "").unwrap();
+        let (doc, errors) = refresh(&binds, &no_settings, now).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        // `lands_24h` and `land_to_verdict_minutes` both declare `trunk_git`; the snapshot names the
+        // source once and the one `Src` answers both decls.
+        let read: Vec<&str> = doc["sources_read"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(read.iter().filter(|s| **s == "trunk_git").count(), 1, "{doc}");
+        assert_eq!(doc["metrics"]["lands_24h"]["latest"]["value"].as_f64(), Some(2.0), "{doc}");
+        assert_eq!(
+            doc["metrics"]["lands_24h"]["latest"]["detail"],
+            json!(format!("tip={}", &two[..12])),
+            "{doc}"
+        );
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "two trunk_git decls share one resolution per pass: {logged}");
+        assert!(lines.iter().any(|l| l.contains("rev-parse") && l.contains("origin/main")), "{logged}");
+        assert!(
+            lines.iter().any(|l| l.contains("log") && l.contains("-g") && l.contains("refs/remotes/origin/main")),
+            "{logged}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

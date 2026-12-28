@@ -487,40 +487,45 @@ fn saved_and_settings(
             (Fact::Unknown, settings.1),
         );
     }
-    // A packed transcript is a saved one: the start puts the plain file back.
-    let holds = |project: &str| ["jsonl", "jsonl.zst"].iter().any(|ext| folder.join(project).join(format!("{session}.{ext}")).exists());
+    let mut unread = None;
+    let mut holds = |project: &Path| {
+        ["jsonl", "jsonl.zst"].iter().any(|ext| {
+            let file = project.join(format!("{session}.{ext}"));
+            match file.try_exists() {
+                Ok(found) => found,
+                Err(e) => {
+                    unread = Some(format!("transcript lookup failed ({e})"));
+                    false
+                }
+            }
+        })
+    };
     if let Some(worktree) = record.and_then(|r| r.worktree.as_deref()) {
-        if holds(&munge(worktree)) {
+        if holds(&folder.join(munge(worktree))) {
             return (saved_true(), settings);
         }
     }
-    match listed(&folder, loadout.bounds.max_project_dirs) {
-        Listing::Missing => {}
-        Listing::Truncated(total) => {
-            skipped.push(format!(
-                "{}: {total} entries, scanned {}; absence of its transcript is unproven",
-                folder.display(),
-                loadout.bounds.max_project_dirs
-            ));
-            return (
-                (
-                    Fact::Unknown,
-                    Some(format!(
-                        "its config home holds {total} project folders and the scan stopped at {}; absence of its transcript is unproven",
-                        loadout.bounds.max_project_dirs
-                    )),
-                ),
-                settings,
-            );
+    let bound = loadout.bounds.max_project_dirs;
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(e) => return ((Fact::Unknown, Some(format!("could not list projects ({e})"))), settings),
+    };
+    for (index, entry) in entries.enumerate() {
+        if index >= bound {
+            let why = format!("project scan stopped at {bound}; absence of its transcript is unproven");
+            skipped.push(format!("{}: {why}", folder.display()));
+            return ((Fact::Unknown, Some(why)), settings);
         }
-        Listing::Names(names) => {
-            if names
-                .iter()
-                .any(|name| holds(name))
-            {
-                return (saved_true(), settings);
-            }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return ((Fact::Unknown, Some(format!("could not read project entry ({e})"))), settings),
+        };
+        if !entry.file_type().is_ok_and(|t| t.is_file()) && holds(&entry.path()) {
+            return (saved_true(), settings);
         }
+    }
+    if let Some(why) = unread {
+        return ((Fact::Unknown, Some(why)), settings);
     }
     let short: String = session.chars().take(8).collect();
     (
@@ -577,34 +582,6 @@ fn saved_true() -> Pair {
         Fact::Bool(true),
         Some("its newest session transcript is on disk".to_owned()),
     )
-}
-
-/// The bounded `projects/` listing.
-enum Listing {
-    Missing,
-    Names(Vec<String>),
-    Truncated(usize),
-}
-
-fn listed(folder: &Path, bound: usize) -> Listing {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Listing::Missing;
-    };
-    let mut names = Vec::new();
-    let mut total = 0;
-    for entry in entries.flatten() {
-        total += 1;
-        if names.len() < bound {
-            if let Some(name) = entry.file_name().to_str() {
-                names.push(name.to_owned());
-            }
-        }
-    }
-    if total > bound {
-        Listing::Truncated(total)
-    } else {
-        Listing::Names(names)
-    }
 }
 
 fn munge(path: &str) -> String {

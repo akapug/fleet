@@ -243,7 +243,7 @@ fn cap_on(node: &NodeRecord, key: &str) -> bool {
 }
 /// Whether autosleep may turn `node` off once it is quiet: the inventory lets fab wake it (`autowake`) and
 /// `node.autosleep_enabled` is on, the two tests `autosleep_round` starts from. Placement keeps such a node free to
-/// drain (placement.pack_sleepable_last).
+/// drain (JobEngine::place_among).
 pub(crate) fn can_autosleep(node: &NodeRecord, policy: &NodeLifecyclePolicy) -> bool {
     policy.autosleep_enabled && cap_on(node, "autowake")
 }
@@ -491,6 +491,9 @@ impl NodePower {
         self.mark_awake(node, binding);
         Ok(())
     }
+
+    /// Whether some executor's `power.nodes` lists `node`: without it every power verb refuses.
+    pub(crate) fn has_switch(&self, node: &str) -> bool { self.bindings.iter().any(|(_, b)| b.nodes.iter().any(|n| n == node)) }
 
     fn binding_for(&self, executor: Option<&str>, node: &str) -> Option<(&str, &PowerBinding)> {
         match executor {

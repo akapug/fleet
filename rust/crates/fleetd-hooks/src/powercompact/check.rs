@@ -63,28 +63,55 @@ pub struct Knobs {
     pub said: BTreeMap<String, Value>,
 }
 
+const CHECK_EVERY_S: f64 = 72_000.0;
+const CHECK_TRANSCRIPT_BYTES: u64 = 268_435_456;
+const CHECK_BEACON_WORDS: [&str; 2] = ["chat wait", "beacon"];
+const CHECK_OPEN_WORDS: [&str; 11] = [
+    "unanswered",
+    "not answered",
+    "not yet answered",
+    "not been answered",
+    "never answered",
+    "not replied",
+    "not yet replied",
+    "to answer",
+    "answer owed",
+    "answer him",
+    "still open",
+];
+const CHECK_ANSWERED_WORDS: [&str; 3] = ["answered", "replied", "closed"];
+const CHECK_FIRST_TURNS: usize = 12;
+const CHECK_BEST_WORDS: [&str; 4] = ["best ever", "last good", "best so far", "best measured"];
+
 impl Knobs {
     /// `setting` answers one key: the host's value, else the shipped default.
     pub fn of(setting: &dyn Fn(&str) -> Value) -> Self {
-        let num = |key: &str, default: f64| setting(key).as_f64().unwrap_or(default);
-        let list = |key: &str| -> Vec<String> { setting(key).as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| !w.is_empty()).map(str::to_owned).collect() };
+        let words = |items: &[&str]| -> Vec<String> { items.iter().map(|w| (*w).to_owned()).collect() };
         // No reply marks: the check wants the words, never another session's transcript.
         let keys = [lineage::DAYS_SETTING, "compaction.profiles", "compaction.profile_of", "seats.native_family", "quote_check.record_file"];
         let mut said: BTreeMap<String, Value> = keys.iter().chain(fleetd_seats::duty::FIRST_TURN_LINES.iter().map(|(key, _)| key)).map(|key| ((*key).to_owned(), setting(key))).filter(|(_, v)| !v.is_null()).collect();
         said.insert(super::replies::MARKS_SETTING.to_owned(), 0.into());
+        /// First carry-check lookback window in seconds.
+        const CHECK_FIRST_WINDOW_S: f64 = 86_400.0;
+        /// Seconds after a prompt before carry-check considers it settled.
+        const CHECK_SETTLE_S: f64 = 30.0;
+        /// Minimum character count for a turn-ending text to count as an answer.
+        const CHECK_REPLY_CHARS: usize = 400;
+        /// Lookback window in seconds when matching replies to owner words.
+        const CHECK_REPLY_WINDOW_S: f64 = 10_800.0;
         Knobs {
             said,
-            every_s: num("carry.check_every_s", 72_000.0),
-            first_window_s: num("carry.check_first_window_s", 86_400.0),
-            transcript_bytes: num("carry.check_transcript_bytes", 268_435_456.0) as u64,
-            settle_s: num("carry.check_settle_s", 30.0),
-            beacon_words: list("carry.check_beacon_words"),
-            reply_chars: num("carry.check_reply_chars", 400.0) as usize,
-            reply_window_s: num("carry.check_reply_window_s", 10_800.0),
-            open_words: list("carry.check_open_words"),
-            answered_words: list("carry.check_answered_words"),
-            first_turns: num("carry.check_first_turns", 12.0) as usize,
-            best_words: list("carry.check_best_words"),
+            every_s: CHECK_EVERY_S,
+            first_window_s: CHECK_FIRST_WINDOW_S,
+            transcript_bytes: CHECK_TRANSCRIPT_BYTES,
+            settle_s: CHECK_SETTLE_S,
+            beacon_words: words(&CHECK_BEACON_WORDS),
+            reply_chars: CHECK_REPLY_CHARS,
+            reply_window_s: CHECK_REPLY_WINDOW_S,
+            open_words: words(&CHECK_OPEN_WORDS),
+            answered_words: words(&CHECK_ANSWERED_WORDS),
+            first_turns: CHECK_FIRST_TURNS,
+            best_words: words(&CHECK_BEST_WORDS),
             best_bytes: best::budget(Some(&setting(best::SETTING))),
             settled_bytes: settled::budget(Some(&setting(settled::SETTING))),
         }
@@ -97,6 +124,7 @@ struct Seen {
     id: String,
     after: String,
     at: f64,
+    at_byte: u64,
     /// What the seat holds after it, white space folded.
     held: String,
     kept: HashSet<String>,
@@ -170,8 +198,6 @@ struct Read {
     bests: Result<Vec<Value>, String>,
     /// The seat's settled items; Err says why its record does not read.
     settled: Result<Vec<Value>, String>,
-    /// Where the last compaction's record starts.
-    next: u64,
     ino: u64,
 }
 
@@ -200,7 +226,7 @@ fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u6
         said.clear();
     }
     let reader = OwnerReader::new(global);
-    let mut read = Read { session: session.to_owned(), folds: Vec::new(), words: BTreeMap::new(), unread: None, bests: Ok(Vec::new()), settled: Ok(Vec::new()), next: start, ino: meta.ino() };
+    let mut read = Read { session: session.to_owned(), folds: Vec::new(), words: BTreeMap::new(), unread: None, bests: Ok(Vec::new()), settled: Ok(Vec::new()), ino: meta.ino() };
     if !reader.readable() {
         read.unread = Some("the record of what fleet typed does not read, so his messages cannot be told apart");
     }
@@ -254,13 +280,13 @@ fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u6
                 after: std::mem::replace(&mut after, id.clone()),
                 id,
                 at: at.unwrap_or(0.0),
+                at_byte,
                 kept: kept.into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
                 running: std::mem::take(&mut running),
                 goal: goal.clone(),
                 said: said.clone(),
                 ..Seen::default()
             });
-            read.next = at_byte;
             continue;
         }
         let kind = str_of(&rec, "type");
@@ -492,12 +518,14 @@ fn named(what: &str, lost: &[String], of: usize) -> String {
 }
 
 fn carry_reply_mark<'a>(held: &'a str, id: &str) -> Option<&'a str> {
-    let needle = format!("- [{id} ");
+    let short = super::render::short_id(id);
+    let needle = format!("- [{short}");
     let mut from = 0;
     let mut last = None;
     while let Some(rel) = held[from..].find(&needle) {
         let after_id = &held[from + rel + needle.len()..];
         from += rel + needle.len();
+        let Some(after_id) = after_id.strip_prefix(&id[short.len()..]).unwrap_or(after_id).strip_prefix(' ') else { continue };
         let Some((ts, rest)) = after_id.split_once("] ") else { continue };
         if ts.is_empty() || ts.contains(char::is_whitespace) {
             continue;
@@ -912,7 +940,7 @@ fn rows_held<'a>(rows: &'a [Value], seat: &str, at: f64) -> Vec<&'a Value> {
     rows.iter().filter(|r| then(r, "created") && then(r, "touched") && openrows::has_p0_p1(std::slice::from_ref(*r), seat)).collect()
 }
 
-/// Run the pass when it is due: the new record, or None when the last one is younger than `carry.check_every_s` (0: off).
+/// Run the pass when it is due: the new record, or None when the last one is younger than `knobs.every_s` (0: off).
 /// `tasks` reads every ledger row, None when the ledger does not read; it is asked only for a pass that runs.
 pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> Option<Vec<Value>>, now: f64) -> Option<Value> {
     let store = store_dir(front_root);
@@ -961,6 +989,18 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
 
     let mut positions: Map<String, Value> = last.get("sessions").and_then(Value::as_object).cloned().unwrap_or_default();
     positions.retain(|_, p| p.get("at").and_then(Value::as_f64).is_some_and(|at| now - at < KEEP_POSITION_S));
+    // A compaction caught while still being written on the pass before must be judged once settled, even if no new
+    // score row arrives after it.
+    for (sid, p) in &positions {
+        if p.get("retry_at").and_then(Value::as_f64).is_some() {
+            let entry = rows.entry(sid.clone()).or_default();
+            for r in p.get("retry_scores").and_then(Value::as_array).into_iter().flatten() {
+                if !entry.contains(r) {
+                    entry.push(r.clone());
+                }
+            }
+        }
+    }
     let (mut good, mut bad, mut unknown, mut partly, mut machine, mut secrets_left_out) = (0usize, 0usize, 0usize, 0usize, 0u64, 0usize);
     let mut answered_marks = 0usize;
     let (mut words, mut helpers) = ((0usize, 0usize), (0usize, 0usize));
@@ -980,6 +1020,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
         let place = positions.get(session).and_then(Value::as_object);
         let from = place.and_then(|p| Some((p.get("ino")?.as_u64()?, p.get("offset")?.as_u64()?)));
         let checked = place.map(|p| str_of(p, "fold").to_owned()).unwrap_or_default();
+        let retry_floor = place.and_then(|p| p.get("retry_at").and_then(Value::as_f64)).map_or(since, |r| since.min(r));
         let said = place.and_then(|p| p.get("said")).and_then(Value::as_object).into_iter().flatten().map(|(id, s)| (id.clone(), Said::of_json(s))).collect();
         let mut was_open: BTreeSet<String> = place.and_then(|p| p.get("open")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         let read = match str_of(&manifest, "transcript_path") {
@@ -989,6 +1030,10 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
         let read = match read {
             Ok(read) => Read { bests: best::list(global, front_root, &seat), settled: settled::list(global, front_root, &seat), ..read },
             Err(why) => {
+                if let Some(p) = positions.get_mut(session).and_then(Value::as_object_mut) {
+                    p.remove("retry_at");
+                    p.remove("retry_scores");
+                }
                 seats.insert(seat.clone());
                 unknown += scored.len().max(1);
                 let at = scored.last().and_then(|r| r.get("scored_at")).and_then(Value::as_f64).unwrap_or(now);
@@ -1001,19 +1046,38 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
             if text("fold_id").is_empty() { !fold.after.is_empty() && text("after_fold") == fold.after } else { text("fold_id") == fold.id }
         };
         let newest = read.folds.last().map(|f| f.id.clone());
+        let mut settled_pos: Option<(&Seen, BTreeSet<String>)> = None;
+        let mut retry_at: Option<f64> = None;
+        let mut retry_scores: Vec<Value> = Vec::new();
         for fold in &read.folds {
             let row = scored.iter().find(|r| scores(r, fold));
-            if fold.id == checked || (row.is_none() && fold.at < since) {
+            if fold.id == checked {
+                if retry_at.is_none() {
+                    settled_pos = Some((fold, was_open.clone()));
+                }
+                continue;
+            }
+            if row.is_none() && fold.at < retry_floor {
                 continue;
             }
             seats.insert(seat.clone());
-            let held = (newest.as_ref() == Some(&fold.id)).then(|| tasks.map(|t| rows_held(t, &seat, fold.at)).ok_or(()));
-            // What he told this seat outside this transcript by then: the same words its carry had to hold.
-            let heard = lineage::across_sessions(global, &knobs.said, Some(&seat), session, Vec::new(), fold.at);
-            let mut said = judge(global, fold, (&read, &heard), row, held, &mut was_open, knobs);
-            if !fold.settled && now - fold.at < knobs.settle_s {
-                said = Judged { unknown: vec!["it was still being written".into()], ..Judged::default() };
-            }
+            let defer = !fold.settled && now - fold.at < knobs.settle_s;
+            let mut said = if defer {
+                retry_at = Some(retry_at.map_or(fold.at, |a| a.min(fold.at)));
+                if let Some(r) = row {
+                    retry_scores.push(r.clone());
+                }
+                Judged { unknown: vec!["it was still being written".into()], ..Judged::default() }
+            } else {
+                let held = (newest.as_ref() == Some(&fold.id)).then(|| tasks.map(|t| rows_held(t, &seat, fold.at)).ok_or(()));
+                // What he told this seat outside this transcript by then: the same words its carry had to hold.
+                let heard = lineage::across_sessions(global, &knobs.said, Some(&seat), session, Vec::new(), fold.at);
+                let judged = judge(global, fold, (&read, &heard), row, held, &mut was_open, knobs);
+                if retry_at.is_none() {
+                    settled_pos = Some((fold, was_open.clone()));
+                }
+                judged
+            };
             words = (words.0 + said.words.0, words.1 + said.words.1);
             secrets_left_out += said.secrets_left_out;
             helpers = (helpers.0 + said.helpers.0, helpers.1 + said.helpers.1);
@@ -1021,7 +1085,9 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
             bests.wrong += said.bests.wrong;
             bests.silent += said.bests.silent;
             bests.early += said.bests.early;
-            machine += row.and_then(|r| r.get("fidelity")).and_then(|f| f.get("owner_words_machine")).and_then(Value::as_u64).unwrap_or(0);
+            if !defer {
+                machine += row.and_then(|r| r.get("fidelity")).and_then(|f| f.get("owner_words_machine")).and_then(Value::as_u64).unwrap_or(0);
+            }
             answered_marks += said.lost.iter().chain(&said.doubt).filter(|(class, _)| *class == "answered-mark").filter_map(|(_, what)| what.split_whitespace().next().and_then(|n| n.parse::<usize>().ok())).sum::<usize>();
             if !said.lost.is_empty() {
                 bad += 1;
@@ -1048,12 +1114,25 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
             let at = scored.last().and_then(|r| r.get("scored_at")).and_then(Value::as_f64).unwrap_or(now);
             findings.push(finding("unknown", "", at, &[format!("{unplaced} scored compactions are not in the part of the transcript read")]));
         }
-        if let Some(fold) = read.folds.last() {
+        let save_pos = |fold: &Seen, open_set: &BTreeSet<String>| {
             // Only what the next compaction can still be judged on.
             let recent = |id: &str| read.words.get(id).is_some_and(|w| fold.at - w.at <= knobs.reply_window_s);
             let said: Map<String, Value> = fold.said.iter().filter(|(id, _)| recent(id)).map(|(id, s)| (id.clone(), s.to_json())).collect();
-            let open: Vec<&String> = was_open.iter().filter(|id| recent(id)).collect();
-            positions.insert(session.clone(), json!({"ino": read.ino, "offset": read.next, "fold": fold.id, "at": fold.at, "said": said, "open": open}));
+            let open: Vec<&String> = open_set.iter().filter(|id| recent(id)).collect();
+            json!({"ino": read.ino, "offset": fold.at_byte, "fold": fold.id, "at": fold.at, "said": said, "open": open})
+        };
+        if let Some(from_at) = retry_at {
+            let mut pos = match settled_pos {
+                Some((fold, ref open_set)) => save_pos(fold, open_set),
+                None => json!({"ino": read.ino, "offset": 0, "fold": "", "at": from_at, "said": {}, "open": []}),
+            };
+            pos["retry_at"] = json!(from_at);
+            if !retry_scores.is_empty() {
+                pos["retry_scores"] = Value::Array(retry_scores);
+            }
+            positions.insert(session.clone(), pos);
+        } else if let Some(fold) = read.folds.last() {
+            positions.insert(session.clone(), save_pos(fold, &was_open));
         }
     }
     let (helper_folds, short) = helper_pass(global, (since - knobs.settle_s, now - knobs.settle_s), knobs, &mut findings);
@@ -1293,6 +1372,85 @@ mod tests {
         let f = &findings[0];
         assert_eq!((f["fold"].as_str(), f["at"].as_f64(), f["session"].as_str()), (Some("a2ac53ff6e21f8a30"), Some(t_short), Some("sess-short")), "{f}");
         assert!(f["what"][0].as_str().unwrap_or("").contains("1 of 2 compactions inside its helpers brought back less than half of their standing orders (1 of 35 lines came back)"), "{f}");
+    }
+
+    // danger: lost-data: a compaction caught inside its settle window is marked checked and skipped on every later pass, hiding any loss it had.
+    #[test]
+    fn unsettled_compaction_is_judged_on_next_pass_not_skipped_as_checked() {
+        let dir = std::env::temp_dir().join(format!("g5-pc-unsettled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let front = dir.join("front");
+        let gstore = store_dir(&dir);
+        let fstore = store_dir(&front);
+        std::fs::create_dir_all(&gstore).unwrap();
+        std::fs::create_dir_all(&fstore).unwrap();
+        // Empty panetyped.jsonl so OwnerReader::readable() is true.
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        std::fs::write(dir.join(".state/panetyped.jsonl"), "").unwrap();
+
+        let ts = |e: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts(e as i64, 0).map(|t| t.to_string()).unwrap_or_default();
+        let now = fleetd_infra::time::now_epoch().floor();
+        let fold_at = now - 5.0; // within settle_s (30s)
+
+        // Session A: fold_0 (settled, kept) + fold_1 (within settle_s, loses owner message, score already written).
+        let t_a = dir.join("sess-a.jsonl");
+        let a_lines = [
+            json!({"type": "attachment", "isSidechain": false, "sessionId": "sess-a", "uuid": "att-w1", "timestamp": ts(now - 200.0),
+                "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": true, "origin": {"kind": "human"}, "delivery_id": "w1", "prompt": "keep the blue ledger intact", "timestamp": ts(now - 200.0)}}),
+            json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "content": "Conversation compacted", "uuid": "fold-a0", "timestamp": ts(now - 100.0)}),
+            json!({"type": "user", "isCompactSummary": true, "isSidechain": false, "uuid": "sum-a0", "timestamp": ts(now - 99.0),
+                "message": {"role": "user", "content": "keep the blue ledger intact"}}),
+            json!({"type": "assistant", "isSidechain": false, "uuid": "a-settle", "timestamp": ts(now - 50.0),
+                "message": {"role": "assistant", "model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Continuing."}]}}),
+            json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "content": "Conversation compacted", "uuid": "fold-a1", "timestamp": ts(fold_at)}),
+            json!({"type": "user", "isCompactSummary": true, "isSidechain": false, "uuid": "sum-a1", "timestamp": ts(fold_at + 1.0),
+                "message": {"role": "user", "content": "- work continues without it"}}),
+        ];
+        std::fs::write(&t_a, a_lines.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+        std::fs::write(gstore.join("sess-a.manifest.json"), json!({"seat": "seat-a", "transcript_path": t_a}).to_string()).unwrap();
+        let meta_a = std::fs::metadata(&t_a).unwrap();
+        owners::capture(&dir, t_a.to_str().unwrap(), Some((meta_a.len(), meta_a.ino(), meta_a.dev())), "sess-a", &OwnerReader::new(&dir));
+
+        // Session B: single fold within settle_s, no score row at all, loses owner message.
+        let t_b = dir.join("sess-b.jsonl");
+        let b_lines = [
+            json!({"type": "attachment", "isSidechain": false, "sessionId": "sess-b", "uuid": "att-w2", "timestamp": ts(now - 120.0),
+                "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": true, "origin": {"kind": "human"}, "delivery_id": "w2", "prompt": "never drop the red ledger", "timestamp": ts(now - 120.0)}}),
+            json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "content": "Conversation compacted", "uuid": "fold-b1", "timestamp": ts(fold_at)}),
+            json!({"type": "user", "isCompactSummary": true, "isSidechain": false, "uuid": "sum-b1", "timestamp": ts(fold_at + 1.0),
+                "message": {"role": "user", "content": "- nothing about it"}}),
+        ];
+        std::fs::write(&t_b, b_lines.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+        std::fs::write(gstore.join("sess-b.manifest.json"), json!({"seat": "seat-b", "transcript_path": t_b}).to_string()).unwrap();
+
+        let scores = [
+            json!({"seat": "seat-a", "session_id": "sess-a", "fold_id": "fold-a0", "after_fold": "", "scored_at": now - 98.0, "status": "ok",
+                "fidelity": {"owner_words_kept": 1, "owner_words_total": 1, "obligations_kept": 1, "obligations_total": 1, "relayed_kept": 0, "relayed_total": 0}}),
+            json!({"seat": "seat-a", "session_id": "sess-a", "fold_id": "fold-a1", "after_fold": "", "scored_at": fold_at + 2.0, "status": "ok",
+                "fidelity": {"owner_words_kept": 1, "owner_words_total": 1, "obligations_kept": 1, "obligations_total": 1, "relayed_kept": 0, "relayed_total": 0}}),
+        ];
+        std::fs::write(fstore.join("scores.jsonl"), scores.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+
+        let knobs = Knobs::of(&|_| Value::Null);
+        let doc1 = run(&front, &dir, &knobs, &|| Some(Vec::new()), now).expect("pass 1 runs");
+        save(&front, &doc1).unwrap();
+        assert_eq!(doc1["compactions"]["good"], 1, "fold-a0 is already settled and good: {doc1}");
+        assert_eq!(doc1["compactions"]["unknown"], 2, "fold-a1 and fold-b1 are still being written: {doc1}");
+        assert_eq!(doc1["compactions"]["bad"], 0, "{doc1}");
+
+        // Next day: both deferred folds are now past settle_s and must be judged (and fold-a0 must not be re-judged).
+        let doc2 = run(&front, &dir, &knobs, &|| Some(Vec::new()), now + knobs.every_s + 60.0).expect("pass 2 runs");
+        save(&front, &doc2).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(doc2["compactions"]["good"], 0, "fold-a0 was already judged on pass 1: {doc2}");
+        assert_eq!(doc2["compactions"]["bad"], 2, "both previously unsettled folds must now be judged bad: {doc2}");
+        let findings = doc2["findings"].as_array().unwrap();
+        let fa = findings.iter().find(|f| f["fold"] == "fold-a1").expect("finding for fold-a1");
+        let fb = findings.iter().find(|f| f["fold"] == "fold-b1").expect("finding for fold-b1");
+        assert!(fa["what"].to_string().contains("1 of 1 owner messages missing (w1)"), "{fa}");
+        assert!(!fa["what"].to_string().contains("no fold score was written"), "fold-a1's score from pass 1 must be retained: {fa}");
+        assert!(fb["what"].to_string().contains("1 of 1 owner messages missing (w2)"), "{fb}");
     }
 
 }

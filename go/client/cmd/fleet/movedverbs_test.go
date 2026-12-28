@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,8 +38,6 @@ var movedSpellings = [][]string{
 	{"projects", "move", "dev", "/home/u/dev2"},
 	{"elder", "0123abc"},
 	{"elder", "0123abc", "--bogus"},
-	{"fixedtext"},
-	{"fixedtext", "--json"},
 	{"store", "backup"},
 	{"accounts", "set", "hf", "--vendor", "huggingface"},
 	{"accounts", "seed", "--apply"},
@@ -77,7 +76,7 @@ var movedSpellings = [][]string{
 // release whose tripwire sibling prints "old ..." and exits 7, with no fleetd. No call may reach the sibling, and each
 // not-yet spelling answers its one line, exit 2 (stdout, exit 0, for a help ask).
 func TestNoVerbExecsOutsideTheRelease(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", routesFile))
+	raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), routesFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +181,7 @@ func TestNoVerbExecsOutsideTheRelease(t *testing.T) {
 
 // Retired spellings are absent, so the front never advertises a phantom port.
 func TestRetiredSpellingsHaveNoPhantomRoute(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", routesFile))
+	raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), routesFile))
 	if err != nil {
 		t.Fatal(err)
 	}

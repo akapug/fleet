@@ -3,6 +3,7 @@ use super::git::{is_oid, py_strip, short};
 use super::shared::realpath;
 use fleetd_infra::crypto::{hex_encode, hmac_sha256_hex, random_bytes, sha256_hex};
 use fleetd_infra::fs::{read_no_follow, read_regular, replace_atomic, ReplaceOptions};
+use fleetd_store::settings::{catalog::Catalog, products::Product};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -159,6 +160,21 @@ pub(crate) fn registered_settings(top: &Path, fleet_home: &Path, fab_home: &Path
         let Some(other_common) = common_dir_scrubbed(Path::new(rec_path)) else { continue };
         if !want.contains(&other_common) {
             continue;
+        }
+        // Resolve every requested catalog key through the same `Product::fab` resolver `fab settings get` uses
+        // (including `{add, drop}` list deltas, keyed merges, and `_settings_until`), failing closed on malformed values.
+        let fab = Product::fab(fab_home, Some(&fleet_home.join("_global")), Catalog::shipped_fab_arc());
+        let mut doc = doc;
+        let to_resolve: Vec<String> = if keys.is_empty() {
+            doc.keys().cloned().collect()
+        } else {
+            keys.iter().filter(|k| doc.contains_key(**k)).map(|k| (*k).to_owned()).collect()
+        };
+        for key in to_resolve {
+            if fab.cat.resolve_key(&key).is_some() {
+                let resolved = fab.lookup_strict(&key, Some(name))?;
+                doc.insert(key, resolved);
+            }
         }
         found.push((name.clone(), doc));
     }
@@ -424,8 +440,8 @@ fn keep_receipt(fab_home: &Path, key: &[u8], bound: &Value, job: &str, seconds: 
     let mac = receipt_mac(key, &doc);
     doc.insert("mac".into(), json!(mac));
     let doc_val = Value::Object(doc);
-    if !crate::gate::fits_event(&doc_val).unwrap_or(false) {
-        return Err(format!("receipt exceeds {}-byte event cap", crate::gate::MAX_EVENT_BYTES));
+    if !fleetd_infra::json::encode(&doc_val).is_ok_and(|row| (row.len() as u64) < RECEIPT_BYTES) {
+        return Err(format!("receipt exceeds {RECEIPT_BYTES}-byte cap"));
     }
     let bytes = fleetd_infra::pyjson::dumps_value(&doc_val, None, true);
     replace_atomic(&path, bytes.as_bytes(), ReplaceOptions { mode: 0o600 })
@@ -524,21 +540,12 @@ pub(crate) fn run_gate_said(
             combined.push(b'\n');
         }
         combined.extend_from_slice(&out.err);
-        let mut cursor = std::io::Cursor::new(combined);
-        let minted = crate::gate::mint_output(
-            &mut cursor,
-            crate::gate::Protocol::Exit,
-            code,
-            OUT_KEPT,
-            false,
-        )
-        .map_err(|e| format!("[fab push-tests] REFUSED: GATE OUTPUT UNREADABLE: {e}"))?;
         // An exit status the gate never gave (a signal ended it) is no verdict on the change: infrastructure, never a red.
-        if let crate::gate::Verdict::Unknown(why) = &minted.verdict {
-            return Err(format!("[fab push-tests] REFUSED: GATE NOT RUN: the trusted gate gave no exit status ({why})").into());
+        if code.is_none() {
+            return Err("[fab push-tests] REFUSED: GATE NOT RUN: the trusted gate gave no exit status".to_owned().into());
         }
-        if !minted.verdict.is_passed() {
-            let out = minted.stderr_tail.unwrap_or_default();
+        if code != Some(0) {
+            let out = String::from_utf8_lossy(&combined[combined.len().saturating_sub(OUT_KEPT)..]).into_owned();
             let tail = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("gate failed");
             return Err(No { line: format!("[fab push-tests] REFUSED: REPO GATE FAILED (exit {code:?}): {tail}"), out });
         }

@@ -5,7 +5,7 @@
 //!
 //! A scheduled pass with `disk.auto_apply` on writes its plan, reads it back by the digest its writer computed and applies
 //! that. An asked apply names a reviewed one: `fleet gc --step disk --apply --manifest PATH --manifest-sha256 HEX`. JSON lines: a
-//! header, one row per entry, the totals. The newest `disk.plan_keep` are kept; what was done is in the moves ledger.
+//! header, one row per entry, the totals. The newest [`PLAN_KEEP`] are kept; what was done is in the moves ledger.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -68,9 +68,8 @@ pub struct Plan {
     entries: BTreeMap<String, Row>,
 }
 
-fn dir(settings: &Settings, global_dir: &Path) -> PathBuf {
-    let raw = settings.text("disk.plan_dir");
-    if raw.trim().is_empty() { global_dir.join(".state").join("disk-plan") } else { crate::gc_retain::expand_user(raw.trim()) }
+fn dir(_settings: &Settings, global_dir: &Path) -> PathBuf {
+    global_dir.join(".state").join("disk-plan")
 }
 
 impl Plan {
@@ -97,7 +96,8 @@ impl Plan {
             Ok((path, out.sha256()))
         };
         let (path, sha256) = write().map_err(|e| format!("the plan cannot be written under {} ({})", dir.display(), crate::py_exc_name(&e)))?;
-        prune(&dir, settings.int("disk.plan_keep").max(1) as usize)
+        const PLAN_KEEP: usize = 200;
+        prune(&dir, PLAN_KEEP)
             .map_err(|e| format!("the old plans under {} cannot be cleared ({})", dir.display(), crate::py_exc_name(&e)))?;
         Self::read(&path, &sha256).map_err(|r| r.said)
     }
@@ -187,7 +187,6 @@ fn parse(bytes: &[u8]) -> Result<(i128, usize, BTreeMap<String, Row>), String> {
 }
 
 /// Keep the newest `keep` plans; a name starts with its pass's UTC stamp, so names sort by age.
-// writes: fleet's own
 fn prune(dir: &Path, keep: usize) -> io::Result<()> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {

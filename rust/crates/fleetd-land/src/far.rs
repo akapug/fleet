@@ -349,6 +349,9 @@ struct Said1 {
     code: Option<i32>,
     ms: u64,
     core_ms: u64,
+    /// What the runner itself spent on the tests, not the whole wall; 0: not said.
+    #[serde(default)]
+    tests_ms: u64,
     said: String,
     /// The cores of the box that were free while this was checked.
     #[serde(default)]
@@ -888,7 +891,7 @@ impl Far {
                 }
             };
             let ended_ms = now.saturating_sub(longest - said.ms).max(asked_ms);
-            proofs.push(Proof { check: ask.check.clone(), place: place.clone(), answer, inputs: None, runner: format!("{}:{}", self.conf.runner, line.on), job, started_ms: asked_ms, ended_ms, core_ms: said.core_ms });
+            proofs.push(Proof { check: ask.check.clone(), place: place.clone(), answer, inputs: None, runner: format!("{}:{}", self.conf.runner, line.on), job, started_ms: asked_ms, ended_ms, core_ms: said.core_ms, tests_ms: said.tests_ms });
         }
         line.has = place.commit.clone();
         self.read_cores(&line.on, free);
@@ -930,7 +933,7 @@ impl Far {
 
     fn no_answer(&self, place: &Place, asks: &[&Ask], why: &str) -> Vec<Proof> {
         let now = self.time.now_ms();
-        asks.iter().map(|ask| Proof { check: ask.check.clone(), place: place.clone(), answer: Answer::NotAnswered(why.into()), inputs: None, runner: self.conf.runner.clone(), job: String::new(), started_ms: now, ended_ms: now, core_ms: 0 }).collect()
+        asks.iter().map(|ask| Proof { check: ask.check.clone(), place: place.clone(), answer: Answer::NotAnswered(why.into()), inputs: None, runner: self.conf.runner.clone(), job: String::new(), started_ms: now, ended_ms: now, core_ms: 0 , tests_ms: 0 }).collect()
     }
 
     /// How long a room may be silent about these checks, which it runs side by side.
@@ -1141,7 +1144,7 @@ impl Far {
                 checks.push(command);
             } else {
                 let now = self.time.now_ms();
-                all.push((*n, Proof { check: ask.check.clone(), place: place.clone(), answer: Answer::NotAnswered(NO_COMMAND.into()), inputs: None, runner: self.conf.runner.clone(), job: String::new(), started_ms: now, ended_ms: now, core_ms: 0 }));
+                all.push((*n, Proof { check: ask.check.clone(), place: place.clone(), answer: Answer::NotAnswered(NO_COMMAND.into()), inputs: None, runner: self.conf.runner.clone(), job: String::new(), started_ms: now, ended_ms: now, core_ms: 0 , tests_ms: 0 }));
             }
         }
         if !known.is_empty() {
@@ -1387,7 +1390,7 @@ mod tests {
             if let Some((asked, ..)) = &*held(&self.2) {
                 asked.send(()).unwrap();
             }
-            asks.iter().map(|a| Proof { check: a.check.clone(), place: a.place.clone(), answer: Answer::Passed, inputs: None, runner: "a job".into(), job: "j".into(), started_ms: now, ended_ms: now, core_ms: 1 }).collect()
+            asks.iter().map(|a| Proof { check: a.check.clone(), place: a.place.clone(), answer: Answer::Passed, inputs: None, runner: "a job".into(), job: "j".into(), started_ms: now, ended_ms: now, core_ms: 1 , tests_ms: 0 }).collect()
         }
         fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, off: &AtomicBool) -> Vec<Proof> {
             held(&self.3).extend(not_on.iter().cloned());
@@ -1741,7 +1744,7 @@ mod tests {
         assert_eq!(toy.far.silent_ms(&[&secrets, &types]), 2 * FREE_MS, "nothing is known yet");
         let log = Rows::default();
         for (ask, runner, ms) in [(&secrets, "rooms", 1000), (&types, "rooms:one", 90_000), (&types, "rooms:two", 100_000), (&types, "rooms", 900_000), (&types, "a job", 5)] {
-            log.append(1, Event::Answered(Proof { check: ask.check.clone(), place: ask.place.clone(), answer: Answer::Passed, inputs: None, runner: runner.into(), job: "j".into(), started_ms: 7, ended_ms: 7 + ms, core_ms: 1 })).unwrap();
+            log.append(1, Event::Answered(Proof { check: ask.check.clone(), place: ask.place.clone(), answer: Answer::Passed, inputs: None, runner: runner.into(), job: "j".into(), started_ms: 7, ended_ms: 7 + ms, core_ms: 1 , tests_ms: 0 })).unwrap();
         }
         *held(&toy.far.usual) = Usual::of(&log, "rooms").unwrap();
         assert_eq!(toy.far.silent_ms(&[&secrets, &types]), 200_000);

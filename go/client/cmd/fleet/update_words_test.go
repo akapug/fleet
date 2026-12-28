@@ -29,6 +29,25 @@ func TestUpdateIsAnsweredWithTheCommandThatDoesIt(t *testing.T) {
 	}
 }
 
+func TestTheOtherProductsCommandNamedIsOneItLists(t *testing.T) {
+	if words := os.Getenv("OTHER_WORDS"); words != "" {
+		f := strings.Fields(words)
+		diagnose(&routeTable{Routes: map[string]string{"fab release": "new", "fab release nightly run": "new", "fab test": "new"}}, t.TempDir(), f[0], f[1:])
+		return
+	}
+	for words, want := range map[string]string{
+		"fleet release status":      "type `fab release --help`",
+		"fleet release nightly run": "type `fab release nightly run`",
+		"fleet test one_name":       "type `fab test one_name`",
+	} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestTheOtherProductsCommandNamedIsOneItLists$")
+		cmd.Env = append(os.Environ(), "OTHER_WORDS="+words)
+		if out, _ := cmd.CombinedOutput(); !strings.Contains(string(out), want) {
+			t.Errorf("%s: want %s in %s", words, want, out)
+		}
+	}
+}
+
 // init-local said "nothing changed" while Fab ran on from the release before the update.
 func TestInitLocalNamesAFabdFromAnotherRelease(t *testing.T) {
 	was := initLocalProcesses

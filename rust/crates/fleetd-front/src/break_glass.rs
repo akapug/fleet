@@ -3,6 +3,7 @@ use fleetd_infra::breakglass::{CallerContext, Proof};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_release::argv::ParsedReleaseCommand;
 use fleetd_release::follow::{BreakGlassLedgerEntry, BreakGlassPhase, BreakGlassRequest};
+use fleetd_release::release_follow_rows as rows;
 use fleetd_release::release_follower::{self as follower, Host, RealHost, ReleaseFollowerSettings};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,9 @@ fn ask(s: &ReleaseFollowerSettings, host: &mut dyn Host, req: BreakGlassRequest,
         if !ahead(&newer(s, host)?.1) { return Err("that commit is live already, was tried and taken back, or is not on main".to_owned()); }
     }
     let name = req.sha[..12].to_owned();
+    if let Some(row) = rows::refuses(&rows::standing(s), host, &s.repo, &req.sha) {
+        return Err(format!("{name} is held: {row}. To send it all the same, end that row by its commit first, then ask again: fleetd tick release follow drop-row COMMIT --actor NAME --reason TEXT"));
+    }
     // An earlier ask that waits for a voice call does not answer one that says now.
     let asked = follower::open_intents(s, now)?.into_iter().find(|i| i.sha == req.sha && (!req.now || i.extra.get("now").is_some_and(|v| v == true)));
     let already = if asked.is_some() { ", asked for before; nothing was added" } else { "" };
@@ -60,6 +64,20 @@ fn ask(s: &ReleaseFollowerSettings, host: &mut dyn Host, req: BreakGlassRequest,
         Ok(()) => Ok((true, format!("{recorded}. Start requested, not confirmed: fleet takes it now, or within {tick} minutes of the end of a release it is already making. It is built, put live and checked for {} minutes, and taken back if the check fails. How it ended will stand on the console's Landed page.", s.canary_s.div_ceil(60)))),
         Err(why) => Ok((false, format!("{recorded}; start failed: {why}. The release follower's timer, every {tick} minutes, may still take it; see that it runs."))),
     }
+}
+
+/// The land door's way to the follower's rows: a reader's `--not-live` writes one, and a finding's cure goes into the one that
+/// waits for it (None: none does).
+pub(crate) fn holds(global: PathBuf) -> Arc<fleetd_gates::land::ports::Holds> {
+    Arc::new(move |ask: &rows::Ask<'_>| {
+        let now = fleetd_release::now_epoch_secs().ok_or("the clock did not read")?;
+        let s = crate::tick::follower_settings(&global, now);
+        let mut host = RealHost { timeout_s: 20, lag_page: &|_, _, _| Err("a row pages nobody".to_owned()) };
+        match (ask.bad, ask.cure) {
+            (Some(bad), Some(cure)) => rows::name_cure(&s, &mut host, bad, cure, ask.actor, now),
+            _ => rows::record(&s, &mut host, ask, now).map(Some),
+        }
+    })
 }
 
 /// Ask systemd to start the follower's own unit, whose journal is the record of what goes live. -> why it did not.
@@ -106,11 +124,11 @@ pub(crate) fn words(global: &Path, cmd: &ParsedReleaseCommand, caller: Option<&P
             let mut host = RealHost { timeout_s: 60, lag_page: &|_, _, _| Err("an ask pages nobody".to_owned()) };
             ask(&s, &mut host, req, now).map_err(|why| format!("nothing recorded: {why}"))
         }
-        ParsedReleaseCommand::FollowStatus => follower::status(&s).map(|doc| {
+        ParsedReleaseCommand::FollowStatus => follower::status(&s, now).map(|doc| {
             let last = [&doc["last"]["said"], &doc["last"]["why"]].into_iter().find_map(Value::as_str).unwrap_or("nothing yet");
             (true, format!("follow status: {}\nlast: {}: {last}", doc["says"].as_str().unwrap_or_default(), doc["last"]["action"].as_str().unwrap_or("none")))
         }),
-        _ => follower::status(&s).map(|doc| (true, serde_json::to_string_pretty(&doc).unwrap_or_default())),
+        _ => follower::status(&s, now).map(|doc| (true, serde_json::to_string_pretty(&doc).unwrap_or_default())),
     };
     match said {
         Ok((started, line)) => CliAnswer::out(i32::from(!started), line.lines().map(str::to_owned).collect()),
@@ -121,10 +139,15 @@ pub(crate) fn words(global: &Path, cmd: &ParsedReleaseCommand, caller: Option<&P
 fn prove(s: &ReleaseFollowerSettings, global: &Path) -> Result<Proof, String> {
     let wait = crate::tick::setting(global, "release.follow.breakglass_front_s").as_u64().unwrap_or(5);
     let mut host = RealHost { timeout_s: wait, lag_page: &|_, _, _| Err("a proof pages nobody".to_owned()) };
-    crate::tick::proved_by_front(s, &mut host).or_else(|front| match crate::tick::proved_offline(&s.front_state_root, crate::tick::key_file().as_deref()) {
+    let offline = |front: &str| match crate::tick::proved_offline(&s.front_state_root, crate::tick::key_file().as_deref()) {
         Ok(caller) => Ok(Proof { caller, by: format!("offline: {front}") }),
         Err(why) => Err(format!("{front}; {why}")),
-    })
+    };
+    match crate::tick::proved_by_front(s, &mut host) {
+        Ok(proof) if proof.caller.public_key_hex.is_none() => offline("the front's whoami carried no caller key").or(Ok(proof)),
+        Ok(proof) => Ok(proof),
+        Err(front) => offline(&front),
+    }
 }
 
 /// The refusal of a break glass nobody is proved for, with the command the owner runs by hand. It leaves the key for him to
@@ -212,10 +235,15 @@ mod tests {
         std::fs::create_dir_all(&drop_in).expect("units");
         std::fs::create_dir_all(&s.estate_root).expect("estate");
         std::fs::write(drop_in.join("30-front.conf"), format!("[Service]\nExecStart=\nExecStart=/x/releases/{LIVE}/bin/fleetd\n")).expect("drop-in");
-        let asked = |code: i32, at: u64| {
-            let req = BreakGlassRequest { sha: CURE.to_owned(), actor: "seat".to_owned(), reason: "a cure".to_owned(), ttl_secs: None, now: false, proof: None };
-            ask(&s, &mut Systemd(code), req, at).expect("recorded")
-        };
+        let req = || BreakGlassRequest { sha: CURE.to_owned(), actor: "seat".to_owned(), reason: "a cure".to_owned(), ttl_secs: None, now: false, proof: None };
+        // A commit that a row holds is answered with the row and the word that ends it, and nothing is recorded.
+        let row = s.estate_root.join(format!("not-without/{CURE}.json"));
+        std::fs::create_dir_all(row.parent().unwrap()).unwrap();
+        std::fs::write(&row, json!({"bad": CURE, "cure": null, "actor": "a-reader", "reason": "it leaks", "at": now, "until": now + 900}).to_string()).unwrap();
+        let held = ask(&s, &mut Systemd(0), req(), now).unwrap_err();
+        assert!(held.contains("is held") && held.contains("a-reader") && held.contains("it leaks") && held.contains("drop-row") && follower::open_intents(&s, now).unwrap().is_empty(), "{held}");
+        std::fs::remove_file(&row).unwrap();
+        let asked = |code: i32, at: u64| ask(&s, &mut Systemd(code), req(), at).expect("recorded");
         let (first, again, taken) = (asked(1, now), asked(1, now + 120), asked(0, now + 180));
         let open = follower::open_intents(&s, now + 599).expect("ledger");
         assert_eq!((open.len(), open[0].expires_at), (1, now + 2 * follower::TICK_S), "one row, its first end");

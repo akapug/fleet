@@ -328,11 +328,7 @@ func viewRelease(t *testing.T) string {
 		t.Fatalf("go build ./cmd/fabc: %v: %s", err, out)
 	}
 	catalog := `{"keys": {
- "fab.store.root": {"type": "text", "default": "{state}/store"},
- "fab.store.lane_prefix": {"type": "text", "default": "refs/heads/lane/"},
- "fab.store.git_timeout_s": {"type": "int", "default": 900, "min": 10, "max": 7200},
- "fab.store.ref_max_age_days": {"type": "int", "default": 7, "min": 0, "max": 3650},
- "fab.store.ship_grace_min": {"type": "int", "default": 60, "min": 0, "max": 10080}}}
+ "fab.store.root": {"type": "text", "default": "{state}/store"}}}
 `
 	if err := os.MkdirAll(filepath.Join(dir, "fleetd"), 0o755); err != nil {
 		t.Fatal(err)

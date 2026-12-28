@@ -7,7 +7,7 @@ use fleetd_infra::friction::token;
 use fleetd_infra::fs::read_regular;
 use serde_json::{json, Map, Value};
 
-use crate::facts::lane_stop::{refusals_by_guard, friction_tail_max_bytes};
+use crate::friction::{refusals_by_guard, FRICTION_TAIL_MAX_BYTES};
 use crate::friction::dial::{read_dial, DIAL_DEFAULT};
 
 /// Guards whose refusals are not the seat's friction: a Stop hold is its own message and a re-stop passes.
@@ -97,7 +97,7 @@ pub(crate) fn owed(
     let (_, authored) = fleetd_store::registry_bindings::registry_paths(front_state, global_dir);
     let dial = read_dial(&authored)["value"].as_i64().unwrap_or(DIAL_DEFAULT);
     let retain = settings.get("friction.retain_days").and_then(Value::as_i64).filter(|d| *d > 0).unwrap_or(29);
-    let max = friction_tail_max_bytes(settings.get("friction.tail_max_bytes"));
+    let max = FRICTION_TAIL_MAX_BYTES;
     let counts = refusals_by_guard(global_dir, seat, prefix, now - DAY_S, now, retain, max).ok()?;
     let mut said = told(global_dir, seat);
     let before = said.len();

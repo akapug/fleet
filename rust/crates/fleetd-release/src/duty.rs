@@ -99,7 +99,6 @@ impl ReleaseDuty {
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
         settings.units = settings.units.with_fleet_settings(&fleet_settings_path, now);
-        settings.door = settings.door.with_fleet_settings(&fleet_settings_path, now);
         settings.door.fleet_settings_path = fleet_settings_path.display().to_string();
         settings.global_root = Some(global.to_path_buf());
         Self::with_settings(settings)

@@ -9,6 +9,11 @@ fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 
 fn helpers(env: &Env) -> PathBuf { env.root.join("cfg/projects/p").join(SID).join("subagents") }
 
+/// A seat's own record as it stands on disk.
+fn seat_record(env: &Env, seat: &str) -> Value {
+    serde_json::from_slice(&fs::read(env.root.join(format!("_global/fleetd-front/seats/{seat}.json"))).unwrap()).unwrap()
+}
+
 fn row(kind: &str, content: Value) -> String { row_at(now(), kind, content) }
 
 /// A record of after the restart: its stamp holds whole seconds, so it is dated two on.
@@ -18,12 +23,14 @@ fn row_at(at: f64, kind: &str, content: Value) -> String {
     tline(json!({"type": kind, "timestamp": crate::record::epoch_ts(at).unwrap(), "cwd": "/work/seat", "message": {"role": kind, "content": content}}))
 }
 
+// writes: fleet's own
 fn add(env: &Env, id: &str, text: &str) {
     use std::io::Write as _;
     let path = helpers(env).join(format!("agent-{id}.jsonl"));
     fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
 }
 
+// writes: fleet's own
 fn meta(env: &Env, id: &str, what: &str, finished: bool) {
     let mut doc = json!({"agentType": "builder", "description": what, "model": "claude-sonnet-5-6", "spawnDepth": 1});
     if finished { doc["finished"] = json!(true); }
@@ -31,6 +38,7 @@ fn meta(env: &Env, id: &str, what: &str, finished: bool) {
 }
 
 /// A busy lead with its three helpers, as Claude Code's own files show them.
+// writes: fleet's own
 fn lead(tag: &str, wait_s: f64, cut_s: f64) -> Env {
     let env = Env::claude(tag, &(quiet_session() + &agent_running()));
     let path = env.root.join("_global/settings.json");
@@ -55,15 +63,40 @@ fn first_turn(env: &Env) -> String {
 }
 
 /// The bound the door runs has passed: its record's own clock is set back, so no test waits.
+// writes: fleet's own
 fn time_is_up(env: &Env) {
     let path = env.root.join("_global/fleetd-front/seats/me.helpers.json");
     let Ok(bytes) = fs::read(&path) else { return };
     let mut doc: Value = serde_json::from_slice(&bytes).unwrap();
-    doc["until"] = json!(1.0);
+    doc["until"] = json!(now() - 1.0);
     fs::write(&path, doc.to_string()).unwrap();
 }
 
 fn typed(env: &Env) -> bool { env.events().iter().any(|e| e == "send \"/exit\" enter=true") }
+
+// danger: lost-data: a helper started after /exit is cut with the old process.
+#[test]
+fn a_quiet_seat_admits_no_helpers_once_exit_was_typed() {
+    let env = Env::claude("exit-pauses", &quiet_session());
+    fs::create_dir_all(helpers(&env)).unwrap();
+    let (rc, text) = env.relaunch(&[]);
+    assert!(rc == 0 && typed(&env), "{text} {:?}", env.events());
+    assert!(new_helper_refused(&env), "exit sent but the door still admits helpers: {:?}", queue_doc(&env));
+}
+
+// danger: lost-data: without a durable queue, typing /exit leaves a seat down.
+#[test]
+fn no_exit_without_a_restart_record() {
+    let env = Env::claude("queue-unwritable", &quiet_session());
+    let queue = env.root.join("_global/fleetd-front/seats/me.relaunch.queued");
+    fs::create_dir_all(&queue).unwrap();
+    let (rc, text) = env.relaunch(&[]);
+    assert!(rc != 0 && text.contains("queued record did not write") && !typed(&env), "{text} {:?}", env.events());
+    fs::remove_dir(&queue).unwrap();
+    env.host.seen.lock().unwrap().refuse_text = Some("/exit".into());
+    let (rc, text) = env.relaunch(&[]);
+    assert!(rc != 0 && !env.queued() && !typed(&env), "{text} {:?}", env.events());
+}
 
 // danger: reached-people: the relaunch log says its turn has not ended when only its helpers hold it
 #[test]
@@ -82,6 +115,87 @@ fn a_queued_relaunch_whose_turn_holds_on_helpers_says_the_helpers_not_its_turn()
     assert!(reason.contains("helper(s) of it run"), "{hold}");
 }
 
+/// The seat's own turn, as its hooks date it: it runs, or it ended a second ago.
+// writes: fleet's own
+fn own_turn(env: &Env, runs: bool) {
+    let dir = env.root.join("_global/.state/reflex-state").join(SID);
+    fs::create_dir_all(&dir).unwrap();
+    let mut doc = json!({"call-edges": 2, "turn-opened-at": now() - 60.0, "call-at": now() - 2.0});
+    if !runs { doc["turn-ended-at"] = json!(now() - 1.0); }
+    fs::write(dir.join("counters.json"), doc.to_string()).unwrap();
+}
+
+fn queue_doc(env: &Env) -> Value { serde_json::from_slice(&fs::read(env.root.join("_global/fleetd-front/seats/me.relaunch.queued")).unwrap()).unwrap() }
+
+fn new_helper_refused(env: &Env) -> bool {
+    let knobs = crate::helperdoor::Knobs { wait_s: 900.0, cut_s: 120.0, back_s: 1800.0 };
+    crate::helperdoor::refusal(&env.root.join("_global/fleetd-front/seats"), "me", "Agent", now(), knobs).is_some()
+}
+
+// danger: lost-data: the restart's exit is typed into a running turn, which cuts it or loses the exit
+#[test]
+fn a_lead_that_is_never_idle_works_on_till_its_end_and_no_exit_goes_into_its_turn() {
+    let env = lead("never-idle", 900.0, 120.0);
+    own_turn(&env, true);
+    let (rc, text) = env.relaunch(&[]);
+    assert!(rc == 0 && text.contains("it restarts by ") && text.contains(" PT at the latest"), "{text}");
+    env.tick();
+    assert!(!new_helper_refused(&env), "it fills its places while it waits");
+    time_is_up(&env);
+    env.tick();
+    assert!(new_helper_refused(&env) && !typed(&env) && queue_doc(&env).get("ends_turn").is_none(), "the last stretch: {:?}", env.events());
+    for _ in 0..2 {
+        time_is_up(&env);
+        env.tick();
+        assert!(!typed(&env), "no exit goes into a running turn: {:?}", env.events());
+    }
+    assert_eq!(queue_doc(&env)["ends_turn"], true, "its hook ends the turn at the next tool call");
+    // As Claude Code leaves it then: the call's answer, no reply after it, and the hook's word.
+    own_turn(&env, false);
+    env.transcript(&(quiet_session() + &later("user", json!([{"type": "tool_result", "tool_use_id": "t9", "content": "ok"}]))
+        + &tline(json!({"type": "attachment", "timestamp": crate::record::epoch_ts(now() + 2.0).unwrap(), "attachment": {"type": "hook_stopped_continuation", "hookEvent": "PostToolUse"}}))));
+    let said = env.tick();
+    assert!(typed(&env), "{said:?} {:?}", env.events());
+    env.screen(EXIT_DIALOG);
+    env.tick();
+    env.exit();
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("queued relaunch fired")), "{said:?}");
+    let line = first_turn(&env);
+    assert!([DONE, EDITS, WAITS].iter().all(|id| line.contains(id)), "each helper is continued: {line}");
+}
+
+// danger: reached-people: a restart that cannot come waits for ever, and the seat keeps its places empty for it
+#[test]
+fn an_asked_restart_that_did_not_come_by_its_end_is_called_off_once() {
+    let mut env = lead("past-its-end", 900.0, 120.0);
+    let told = told(&mut env);
+    let ask = |env: &Env, who: &str| env.words_as(&json!({"name": who, "capabilities": ["seats.manage"]}), &["seat", "relaunch", "me"], None, Duration::from_secs(60));
+    let past = |env: &Env| redo(env, "me.helpers.json", |door| (door["phase"], door["until"]) = (json!("cut"), json!(now() - 121.0)));
+    own_turn(&env, true);
+    assert_eq!(ask(&env, "lead").0, 0);
+    past(&env);
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("called off by fleet")) && !env.queued() && !door_open(&env, "me") && !typed(&env), "{said:?} {:?}", env.events());
+    assert!(!new_helper_refused(&env) && env.old_alive());
+    for _ in 0..2 { assert!(env.tick().is_empty()); }
+    let heard = told.lock().unwrap().clone();
+    assert!(heard.len() == 2 && heard[0].0 == "me" && heard[0].1.contains("go on working") && heard[1].0 == "lead", "{heard:?}");
+
+    // As it stood from 2:34 PM on: the exit typed and lost, the word taken back, the door gone.
+    assert_eq!(ask(&env, "me").0, 0);
+    redo(&env, "me.relaunch.queued", |q| (q["taken_back"], q["typed_at"], q["typed_again"]) = (json!(now() - 3000.0), json!(now() - 3600.0), json!(true)));
+    fs::remove_file(env.root.join("_global/fleetd-front/seats/me.helpers.json")).unwrap();
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("called off by fleet")) && !env.queued() && !typed(&env), "{said:?} {:?}", env.events());
+
+    // The owner's press is taken back by him alone.
+    assert_eq!(ask(&env, "owner").0, 0);
+    past(&env);
+    env.tick();
+    assert!(env.queued() && !typed(&env), "{:?}", env.events());
+}
+
 /// RED ON MAIN: the relaunch of a lead whose helpers never all end waited for ever and typed nothing, and its start named
 /// none of them.
 #[test]
@@ -97,7 +211,7 @@ fn a_busy_lead_restarts_within_its_bounds_and_no_helper_is_lost() {
     env.tick();
     assert!(!typed(&env), "two still run and their time is not up: {:?}", env.events());
 
-    // The wait and then the time to commit pass; the lead's own turn never ended, and Claude Code holds the exit to its end.
+    // The wait and then the time to commit pass; no hook dates a turn of the lead.
     for _ in 0..2 {
         time_is_up(&env);
         env.tick();
@@ -135,6 +249,7 @@ fn a_busy_lead_restarts_within_its_bounds_and_no_helper_is_lost() {
 }
 
 /// Change the JSON file `name` of the seat records.
+// writes: fleet's own
 fn redo(env: &Env, name: &str, change: impl FnOnce(&mut Value)) {
     let path = env.root.join("_global/fleetd-front/seats").join(name);
     let mut doc: Value = fs::read(&path).map_or(json!({}), |b| serde_json::from_slice(&b).unwrap());
@@ -179,6 +294,7 @@ fn a_version_alone_never_cuts_a_helper_and_says_once_a_day_that_it_waits() {
     never_cuts("door-orca", &orca_ask());
 }
 
+// writes: fleet's own
 fn never_cuts(tag: &str, why: &str) {
     let mut env = Env::claude(tag, &quiet_session());
     one_helper(&env);
@@ -210,6 +326,7 @@ fn never_cuts(tag: &str, why: &str) {
     assert!(typed(&env), "{said:?} {:?}", env.events());
 }
 
+// writes: fleet's own
 fn version_days(env: &Env, days: f64) {
     let path = env.root.join("_global/settings.json");
     let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -468,6 +585,7 @@ fn a_time_that_is_up_types_no_exit_into_a_pane_too_narrow_to_read() {
 }
 
 /// `env` with an integrator for its lead, and what is told to seats.
+// writes: fleet's own
 fn told(env: &mut Env) -> Told {
     let path = env.root.join("_global/settings.json");
     let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -479,6 +597,7 @@ fn told(env: &mut Env) -> Told {
     told
 }
 
+// writes: fleet's own
 fn torn(env: &Env, id: &str) -> (PathBuf, Vec<u8>) {
     let path = helpers(env).join(format!("agent-{id}.meta.json"));
     let whole = fs::read(&path).unwrap();
@@ -553,6 +672,36 @@ fn a_now_relaunch_names_every_helper_it_cut() {
     let line = first_turn(&env);
     for id in [DONE, EDITS, WAITS] { assert!(line.contains(id), "{id}: {line}"); }
     assert!(text.contains("3 helper(s) before = 0 finished + 0 continued + 0 restarted, lost 0; 3 not back yet"), "{text}");
+}
+
+// danger: lost-data: a continued helper starts a test again, which cancels the one in flight
+#[test]
+fn a_cut_helper_is_told_the_fab_jobs_of_its_lane() {
+    let mut env = lead("door-jobs", 900.0, 120.0);
+    env.host.closes = true;
+    let built = env.host.clone();
+    env.duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(built.clone()) as Box<dyn PaneHost>)));
+    let (tree, bin) = (env.root.join("tree"), env.root.join("bin"));
+    fs::create_dir_all(tree.join(".git")).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(tree.join(".git/HEAD"), "ref: refs/heads/lane/mine\n").unwrap();
+    add(&env, EDITS, &row("assistant", json!([{"type": "tool_use", "id": "t4", "name": "Read", "input": {"file_path": tree.join("a.rs")}}])));
+    let job = |rid: i64, id: &str, lane: &str, state: &str, ago: Option<f64>| json!({"rid": rid, "id": id, "state": state,
+        "serves": {"lane": lane}, "tree": "abcdef0123456789", "tests_of": "cargo test -p x, by name : --lib",
+        "argv": ["sh", "-c", "RAW-WORDS"], "created_ms": (now() - 60.0) * 1000.0, "finished_ms": ago.map(|s| (now() - s) * 1000.0)});
+    let rows = json!([job(5, "job_running", "lane/mine", "RUNNING", None), job(4, "job_ended", "lane/mine", "SUCCEEDED", Some(30.0)),
+        job(3, "job_other", "lane/theirs", "RUNNING", None), job(2, "job_old", "lane/mine", "FAILED", Some(1200.0))]);
+    fs::write(bin.join("rows"), rows.to_string()).unwrap();
+    fs::write(bin.join("fab"), format!("#!/bin/sh\ncase \"$*\" in *--before*) echo '[]';; *) cat '{}';; esac\n", bin.join("rows").display())).unwrap();
+    fs::set_permissions(bin.join("fab"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    env.duty.program_path = Some(bin.into_os_string());
+    let (rc, text) = env.relaunch(&["--no-drain", "--force"]);
+    assert_eq!(rc, 0, "{text} {:?}", env.events());
+    let line = first_turn(&env);
+    let call = line.lines().find(|l| l.contains("SendMessage") && l.contains(EDITS)).unwrap_or_default();
+    assert!(call.contains("job_running RUNNING tree abcdef012345: cargo test -p x, by name : --lib")
+        && call.contains("job_ended SUCCEEDED") && call.contains("Do not start these again, read them"), "{line}");
+    assert!(!["job_other", "job_old", "RAW-WORDS"].iter().any(|w| line.contains(w)), "{line}");
 }
 
 // danger: stuck: a second exit lands in the first one's dialog, or in the box of the session that comes after it
@@ -783,6 +932,7 @@ fn a_restart_the_stale_version_rule_queued_asks_its_rule_again() {
     asks_its_rule_again("orca-rule", crate::orcaroll::ENABLED_KEY, &orca_ask());
 }
 
+// writes: fleet's own
 fn asks_its_rule_again(name: &str, key: &str, why: &str) {
     let ask = |tag: &str| {
         let env = lead(&format!("{name}-{tag}"), 900.0, 120.0);
@@ -1244,7 +1394,7 @@ fn relaunch_log_and_status_say_waits_for_helpers_when_only_helpers_run_and_turn_
 #[test]
 fn a_restart_without_helpers_goes_at_the_first_turn_end() {
     // 1. Claude Code seat with no running helpers (including one that just finished 2s ago, hot helper-call-at):
-    //    /exit is typed immediately, confirmed at the first turn end's dialog, and restarts once the process ends.
+    //    nothing goes into the running turn; /exit is typed at its end, its dialog confirmed, and it restarts once the process ends.
     let env = Env::claude("no-helpers-claude", &quiet_session());
     fs::create_dir_all(helpers(&env)).unwrap();
     meta(&env, DONE, "just finished", true);
@@ -1257,9 +1407,13 @@ fn a_restart_without_helpers_goes_at_the_first_turn_end() {
         json!({"turn-opened-at": t - 5.0, "call-at": t - 2.0, "turn-ended-at": t - 10.0, "helper-call-at": t - 1.0}).to_string(),
     )
     .unwrap();
-    let (rc, text) = env.relaunch(&[]);
-    assert_eq!(rc, 0, "{text}");
-    assert!(typed(&env), "without helpers, /exit is typed at once for the first turn end: {text} {:?}", env.events());
+    for words in [&[][..], &["--force"]] {
+        let (rc, text) = env.relaunch(words);
+        assert!(rc == 0 && text.contains("queued") && !typed(&env), "an exit cuts the turn it is typed into: {text} {:?}", env.events());
+    }
+    own_turn(&env, false);
+    env.tick();
+    assert!(typed(&env), "without helpers it goes at the first turn end: {:?}", env.events());
     env.screen(EXIT_DIALOG);
     let said = env.tick();
     assert!(said.iter().any(|s| s.contains("confirmed on \"Exit and stop tasks\"")), "{said:?}");
@@ -1341,6 +1495,7 @@ fn promise_counts_from_later_of_quiet_turn_and_helper_door_end() {
     assert!(!q::promised(&records, "me"));
 }
 
+// writes: fleet's own
 fn devin_fixture(tag: &str, initial: i64, settings: Value) -> (Env, rusqlite::Connection, Arc<std::sync::atomic::AtomicI64>) {
     let mut env = Env::new(tag, "", true, false, settings);
     let data = env.root.join("data");
@@ -1430,6 +1585,11 @@ fn a_busy_devin_seat_restarts_through_the_helper_door_and_counts_helpers() {
 // danger: stuck: a busy agy seat's queued restart never opens the helper door or refuses new invoke_subagent spawns
 #[test]
 fn a_busy_agy_seat_opens_the_helper_door_and_refuses_new_helpers() {
+    for fresh in [false, true] { agy_door_arm(fresh); }
+}
+
+// writes: fleet's own
+fn agy_door_arm(fresh: bool) {
     use std::sync::atomic::AtomicI64;
     let mut env = Env::new("agy-door", "", true, true, json!({"seats.restart_helpers_wait_s": 900.0, "seats.restart_helpers_cut_s": 120.0}));
     let agy_home = env.root.join("agy-home/.gemini/antigravity-cli");
@@ -1458,10 +1618,19 @@ fn a_busy_agy_seat_opens_the_helper_door_and_refuses_new_helpers() {
         seat_helpers: Arc::new(move |_, _, _| usize::try_from(count_hc.load(Ordering::SeqCst)).map_err(|_| "unread".to_owned())),
     });
     env.duty.live_subagents = Some(Arc::new(move |_, _, _| u64::try_from(count_live.load(Ordering::SeqCst)).map_err(|_| "unread".to_owned())));
+    // The toy agy record: two children the parent's process left unfinished; their last record is from before any start.
+    let age = Arc::new(AtomicI64::new(5));
+    let aged = Arc::clone(&age);
+    env.duty.helper_lines = Some(Arc::new(move |_, _, _| Ok(["one", "two"].iter().map(|n| json!({
+        "id": format!("agy-child-{n}"), "label": format!("Build {n}"), "age_s": aged.load(Ordering::SeqCst),
+        "brief": format!("/brain/agy-child-{n}/transcript.jsonl"), "folder": "/room",
+    })).collect())));
     let seats = env.root.join("_global/fleetd-front/seats");
     let knobs = crate::helperdoor::Knobs { wait_s: 900.0, cut_s: 120.0, back_s: 1800.0 };
 
-    let (rc, text) = env.relaunch(&["--why", "memory bound: 12000 MB over 10000 MB (seats.memory_ceiling_mb)"]);
+    let mut ask = vec!["--why", "memory bound: 12000 MB over 10000 MB (seats.memory_ceiling_mb)"];
+    if fresh { ask.push("--fresh"); }
+    let (rc, text) = env.relaunch(&ask);
     assert!(rc == 0 && env.queued() && env.old_alive() && door_open(&env, "me"), "{rc} {text}");
     assert!(crate::helperdoor::refusal(&seats, "me", "Agent", now(), knobs).is_some());
 
@@ -1474,6 +1643,28 @@ fn a_busy_agy_seat_opens_the_helper_door_and_refuses_new_helpers() {
     time_is_up(&env);
     let said = env.tick();
     assert!(said.iter().any(|s| s.contains("fired at its turn end")) && !env.queued() && !env.old_alive(), "{said:?}");
+    let line = first_turn(&env);
+    for word in ["[agy-child-one]", "[agy-child-two]", "Build one", "send_message", "invoke_subagent", "/brain/agy-child-two/transcript.jsonl"] {
+        assert!(line.contains(word), "fresh={fresh} {word}: {line}");
+    }
+
+    // The new process holds the conversation; neither child has written since.
+    age.store(10_000, Ordering::SeqCst);
+    let new_proc = env.root.join("proc").join((OLD_PID + 1).to_string());
+    fs::create_dir_all(new_proc.join("fd")).unwrap();
+    std::os::unix::fs::symlink(&lock_file, new_proc.join("fd/3")).unwrap();
+    let mut stat = vec!["S".to_owned(), "1".to_owned()];
+    stat.extend((0..17).map(|_| "0".to_owned()));
+    stat.extend(["60".to_owned(), "0".to_owned(), "0".to_owned()]);
+    fs::write(new_proc.join("stat"), format!("{} (agy) {}", OLD_PID + 1, stat.join(" "))).unwrap();
+    {
+        let mut c = env.census.lock().unwrap();
+        c.rows.clear();
+        c.by_seat.clear();
+        c.by_seat.insert("me".into(), vec![OLD_PID + 1]);
+    }
+    let said = env.tick();
+    assert!(said.iter().any(|s| s.contains("2 cut") && s.contains("0 running after")), "fresh={fresh}: {said:?}");
 }
 
 // danger: lost-data: a version-only ask on a vendor seat cuts helpers, or an unreadable helper count is treated as 0
@@ -1508,4 +1699,139 @@ fn a_vendor_version_only_ask_cuts_no_helper_and_unread_is_never_none() {
         env.tick();
     }
     assert!(!env.queued() && !env.old_alive());
+}
+
+/// The owed rows on a fixture seat, and the rows its chat was asked for.
+/// A row asked of the chat: (to whom, the words, the key).
+type Asked = Vec<(String, String, String)>;
+
+/// The owed rows that stand on a fixture seat.
+fn owed(env: &Env) -> serde_json::Map<String, Value> {
+    super::super::cuts::read(&env.root.join("_global/fleetd-front/seats"))
+}
+
+/// A stop asked of a seat that owes its opener one row: `seats.integrator_seat`, the last name in the paging order,
+/// answers when no record names an opener (`crate::lead::candidates`).
+// writes: fleet's own
+fn paging_order(env: &mut Env) {
+    let settings = env.root.join("_global/settings.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    doc["seats.integrator_seat"] = json!("tester");
+    fs::write(&settings, doc.to_string()).unwrap();
+}
+
+// writes: fleet's own
+fn opener_as(env: &mut Env, asked_by: &str, words: &[&str]) {
+    paging_order(env);
+    // The opener is a seat, so a record of its own stands: the lookup that tells a seat from a kernel name finds one,
+    // and the start that proves the opener reads it. `me` already has one, and writing it again would overwrite the
+    // fixture seat's own record; the record it stands on carries the worktree and the session the relaunch reads, so
+    // one of the opener's does too.
+    if asked_by != "me" {
+        let dir = env.root.join("_global/fleetd-front/seats");
+        fs::create_dir_all(&dir).unwrap();
+        let mine: Value = fs::read(dir.join("me.json")).map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
+        let seat = json!({"seat": asked_by, "harness": "claude", "worktree": mine["worktree"], "session": mine["session"]});
+        fs::write(dir.join(format!("{asked_by}.json")), seat.to_string()).unwrap();
+    }
+    let caller = json!({"name": asked_by, "capabilities": ["seats.manage"]});
+    let (rc, text) = env.words_as(&caller, words, None, Duration::from_secs(60));
+    assert_eq!(rc, 0, "the start that proves its opener: {text}");
+    assert_eq!(seat_record(env, "me").get(crate::record::OPENED_BY), Some(&json!(asked_by)), "the record names the opener its start proved: {}", seat_record(env, "me"));
+}
+
+/// The seat's process goes and the census knows nothing of it: the boot pass's own case, a power outage bringing the
+/// pre-boot live set back.
+// writes: fleet's own
+fn down(env: &mut Env) {
+    if env.host.old_proc.exists() { fs::remove_dir_all(&env.host.old_proc).unwrap(); }
+    *env.census.lock().unwrap() = Census::default();
+}
+
+/// Where a fixture seat's owed rows stand.
+fn owed_dir(env: &Env) -> PathBuf { env.root.join("_global/fleetd-front/seats") }
+
+#[test]
+fn a_stop_with_helpers_owed_its_opener_one_row_once() {
+    let tell = |env: &mut Env, first_fails: bool| {
+        let sent = Arc::new(Mutex::new(Asked::new()));
+        let held = Arc::clone(&sent);
+        env.duty.seat_tell = Some(Arc::new(move |to, body, key| {
+            let mut sent = held.lock().unwrap();
+            sent.push((to.to_owned(), body.to_owned(), key.to_owned()));
+            if first_fails && sent.len() == 1 { Err("chat unavailable".into()) } else { Ok(()) }
+        }));
+        Arc::clone(&sent)
+    };
+    let asked = |sent: &Arc<Mutex<Asked>>| sent.lock().unwrap().clone();
+
+    // A stop over running helpers: one row, once, to whoever opened it. Nothing writes `opened_by` here by hand: the
+    // start that brings the seat up is asked by `clover`, a seat, and its record carries the opener from there.
+    let mut env = lead("cuts-told", 900.0, 120.0);
+    closing(&mut env);
+    opener_as(&mut env, "clover", &["seat", "relaunch", "me", "--no-drain", "--force"]);
+    let sent = tell(&mut env, false);
+    let (rc, text) = env.words_as(&json!({"name": "clover", "capabilities": ["seats.manage"]}), &["seat", "stop", "me", "--force"], None, Duration::from_secs(60));
+    assert!(rc == 0 && !env.old_alive(), "{text:?}");
+    let rows = owed(&env);
+    let sent = asked(&sent);
+    assert_eq!(sent.len(), 1, "one row, once: {sent:?}");
+    let (to, body, key) = &sent[0];
+    // The record carries the opener the start proved, and the row goes to THAT seat, not to `tester` of the paging
+    // order. `opened_by` standing beside the paging order's own name is what makes this specific: a row sent to `tester`
+    // here is the answer before the cure.
+    assert_eq!(seat_record(&env, "me").get(crate::record::OPENED_BY), Some(&json!("clover")), "the record names its opener: {}", seat_record(&env, "me"));
+    assert!(to == "clover" && body.contains("me") && body.contains("Wake it: `fleet seat relaunch me`")
+        && [DONE, EDITS, WAITS].iter().all(|id| body.contains(id)) && key.starts_with("seat-stop-me-"), "{to}: {body} ({key})");
+    assert!(rows.is_empty(), "the row went, so none is owed: {rows:?}");
+    // A seat that opened ITSELF is told nothing about itself: the row falls to the paging order's name, `tester`.
+    let mut self_opened = lead("cuts-self", 900.0, 120.0);
+    closing(&mut self_opened);
+    opener_as(&mut self_opened, "me", &["seat", "relaunch", "me", "--no-drain", "--force"]);
+    let sent = tell(&mut self_opened, false);
+    let (rc, text) = self_opened.words(&["seat", "stop", "me", "--force"]);
+    assert!(rc == 0, "{text:?}");
+    let sent = asked(&sent);
+    assert_eq!(sent.len(), 1, "one row for a seat that opened itself: {sent:?}");
+    assert_eq!(sent[0].0, "tester", "the paging order answers for a seat that opened itself: {sent:?}");
+    // A BOOT RESUME of a STOPPED seat keeps the opener a hand proved. The boot pass runs as `seat-wake`, a name that is
+    // spelled like a seat (valid_name passes it) and has no record of its own, so the lookup is what tells it apart and
+    // the opener stands.
+    let mut boot = lead("cuts-boot", 900.0, 120.0);
+    closing(&mut boot);
+    // A seat that reads down is resumed by a seat, which proves the opener, and then goes: the outage the boot pass
+    // brings back. Its own answer is carried into the message, so a resume that published nothing reads as a failure.
+    down(&mut boot);
+    opener_as(&mut boot, "clover", &["seat", "resume", "me", "--no-first-turn"]);
+    down(&mut boot);
+    let boot_res = boot.duty.boot_resume_as_kernel("me").expect("the boot pass brings the seat back");
+    assert_eq!(seat_record(&boot, "me").get(crate::record::OPENED_BY), Some(&json!("clover")), "a boot resume of a stopped seat keeps the opener: boot={boot_res:?} record={}", seat_record(&boot, "me"));
+    // The same stop again on a quiet seat owes nothing.
+    let mut quiet = lead("cuts-quiet", 900.0, 120.0);
+    closing(&mut quiet);
+    paging_order(&mut quiet);
+    let sent = tell(&mut quiet, false);
+    let dir = quiet.root.join("cfg/projects/p").join(SID).join("subagents");
+    for id in [DONE, EDITS, WAITS] { fs::write(dir.join(format!("agent-{id}.meta.json")), json!({"finished": true}).to_string()).unwrap(); }
+    let (rc, text) = quiet.words(&["seat", "stop", "me", "--force"]);
+    assert!(rc == 0, "{text:?}");
+    let rows = owed(&quiet);
+    let sent = asked(&sent);
+    assert!(sent.is_empty() && rows.is_empty(), "a quiet agent gives none: {sent:?} {rows:?}");
+
+    // A chat that refuses once: the row is kept and sent on the very next pass.
+    let mut env = lead("cuts-retry", 900.0, 120.0);
+    closing(&mut env);
+    paging_order(&mut env);
+    let sent = tell(&mut env, true);
+    let (rc, text) = env.words(&["seat", "stop", "me", "--force"]);
+    assert!(rc == 0, "{text:?}");
+    let rows = owed(&env);
+    assert_eq!(rows.len(), 1, "the refused row is kept: {rows:?}");
+    assert_eq!(asked(&sent).len(), 1);
+    super::super::cuts::deliver(&owed_dir(&env), &owed_dir(&env), env.duty.seat_tell.as_ref()).unwrap();
+    let rows = owed(&env);
+    let sent = asked(&sent);
+    assert!(rows.is_empty() && sent.len() == 2, "sent on the next pass: {rows:?} {sent:?}");
+    assert_eq!(sent[0], sent[1], "the same row, not another");
 }

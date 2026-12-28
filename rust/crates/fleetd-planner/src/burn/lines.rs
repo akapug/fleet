@@ -57,6 +57,36 @@ pub(super) fn resets_doc(state_dir: &Path, cfg: &BurnCfg, now: f64) -> Py {
     py_dict(vec![("families", fams_py)])
 }
 
+/// The owner's colours in force, one line each (Capacity, "Declare a budget": "Agents read your colour for a family beside the measured one, until it ends").
+pub(crate) fn declared_lines(state_root: &Path, settings: &Settings, now: f64) -> Vec<String> {
+    let zone = BurnCfg::load(settings).map_or_else(|_| Zone::utc(), |cfg| cfg.clock_zone);
+    let unread = |why: String| vec![format!("  DECLARED BY THE OWNER: UNKNOWN: burn-declarations.json {why}")];
+    let doc = match read_text(state_root.join(".state/burn-declarations.json")) {
+        Ok(text) => py_loads(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => return unread(format!("did not read: {e}")),
+    };
+    let Ok(doc) = doc else { return unread("is not JSON".to_string()) };
+    let Some(Py::Object(families)) = doc.get("families") else { return unread("holds no families map".to_string()) };
+    let mut out: Vec<String> = families
+        .iter()
+        .filter_map(|(family, rec)| {
+            let until = py_num(rec.get("until")).filter(|end| *end > now)?;
+            let colour = py_str(rec.get("colour"))?;
+            let means = match colour.as_str() {
+                "YELLOW" => "slow down",
+                "ORANGE" => "only what matters",
+                "RED" => "stop",
+                _ => return None,
+            };
+            let why = py_str(rec.get("why")).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+            Some(format!("  DECLARED BY THE OWNER: {family} {colour} ({means}) until {}: {why}", owner_clock(&zone, until, now)))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 pub(super) fn reset_lines(resets: &Py) -> Vec<String> {
     let mut rows: Vec<(f64, String, String)> = Vec::new();
     if let Some(Py::Object(fams)) = resets.get("families") {

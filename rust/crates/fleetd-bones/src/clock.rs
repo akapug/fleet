@@ -743,13 +743,13 @@ impl Shared {
         let book = match peek(&self.book) {
             Ok(book) => book,
             Err(why) => {
-                out.push(Reading::new("bones.book", "clock.rs:Book", "bones.ring_events").skipped(why));
+                out.push(Reading::new("bones.book", "clock.rs:Book", "event ring cap").skipped(why));
                 return out;
             }
         };
         let ring_bytes = book.ring.iter().map(|e| bytes_of(&e.data) + (e.etype.capacity() + e.key.capacity() + e.source.capacity()) as u64).sum::<u64>()
             + (book.ring.capacity() * std::mem::size_of::<Event>()) as u64;
-        out.push(Reading::new("bones.book.ring", "clock.rs:Book::ring", "bones.ring_events").entries(book.ring.len()).bytes(ring_bytes).bound(self.settings.ring_events));
+        out.push(Reading::new("bones.book.ring", "clock.rs:Book::ring", "event ring cap").entries(book.ring.len()).bytes(ring_bytes).bound(self.settings.ring_events));
         out.push(
             Reading::new("bones.book.jobs", "clock.rs:Book::jobs", "mounted jobs")
                 .entries(book.jobs.len() + book.inputs.len())
@@ -786,7 +786,7 @@ pub(crate) fn start(
     held: bool,
 ) -> Result<(Arc<Shared>, std::thread::JoinHandle<()>), String> {
     let waiter =
-        Waiter::new(settings.inotify_buffer_bytes).map_err(|e| format!("bones clock: {e}"))?;
+        Waiter::new(crate::settings::INOTIFY_BUFFER_BYTES).map_err(|e| format!("bones clock: {e}"))?;
     let shared = Arc::new(Shared {
         settings,
         live,
@@ -829,8 +829,12 @@ pub(crate) fn start(
         pending_worker: HashMap::new(),
         waiting: HashMap::new(),
         held: held.then(Vec::new),
+        start_pass_workers: None,
+        deferred_workers: VecDeque::new(),
     };
-    if shared.settings.look_clock {
+    // The look clock is unconditional (was `bones.look_clock`, off as its rollback): its jobs always run on their own
+    // thread, so a slow look never queues behind the one clock's other jobs.
+    {
         clock.looked = hold(&shared.book)
             .jobs
             .iter()
@@ -860,7 +864,7 @@ pub(crate) fn start(
 
 pub(crate) fn compose(settings: Settings, live: crate::settings::Live, book: Book) -> Result<Arc<Shared>, String> {
     let waiter =
-        Waiter::new(settings.inotify_buffer_bytes).map_err(|e| format!("bones clock: {e}"))?;
+        Waiter::new(crate::settings::INOTIFY_BUFFER_BYTES).map_err(|e| format!("bones clock: {e}"))?;
     Ok(Arc::new(Shared {
         settings,
         live,
@@ -911,7 +915,7 @@ struct Clock {
     again: Vec<(String, String)>,
     /// Each job's events not yet handed to a run (`Ctx::events`).
     inbox: HashMap<String, Vec<Event>>,
-    /// The jobs the look clock runs (empty while `bones.look_clock` is off: they run here).
+    /// The jobs the look clock runs.
     looked: HashSet<String>,
     /// The look clock's door and thread.
     look: Option<(mpsc::Sender<Look>, std::thread::JoinHandle<()>)>,
@@ -926,6 +930,13 @@ struct Clock {
     /// Until `Command::Open` (the front serves), the runs that came due: mounts are answered at once and nothing runs, so
     /// no mount waits on a pass's first run. None once open, and for a clock started open.
     held: Option<Vec<(String, String)>>,
+    /// goal/12: `bones.start_pass_workers` armed at `Command::Open` — the most worker threads the start pass's
+    /// catch-up may run at once; `None` is no cap. Dropped once the pass's deferred and in-flight workers have all
+    /// landed (`finish_worker`), so steady-state worker runs are never capped.
+    start_pass_workers: Option<usize>,
+    /// goal/12: start-pass runs whose worker slot the cap refused, retried FIFO — one per `WorkerDone` — through
+    /// `dirty`, where `run_all`'s cap check re-defers them if the freed slot went to another dispatch first.
+    deferred_workers: VecDeque<(String, String)>,
 }
 
 impl Clock {
@@ -984,6 +995,9 @@ impl Clock {
                     }
                     Command::WorkerDone(done) => self.finish_worker(*done, &mut dirty),
                     Command::Open => {
+                        // Only the held clock's first open drains a start pass; a second open (or a clock
+                        // started open) must not re-arm the worker cap over steady-state runs.
+                        let held_pass = self.held.is_some();
                         let held = self.held.take().unwrap_or_default();
                         let opened_at = now_system_time();
                         for job in hold(&self.shared.book).jobs.values_mut() {
@@ -992,6 +1006,12 @@ impl Clock {
                             }
                         }
                         opened = Some((held.len(), Instant::now()));
+                        // goal/12: cap the start pass's worker threads at `bones.start_pass_workers` (0 lifts the
+                        // cap), so the held `"clock": "worker"` jobs' scans trickle out instead of all at once.
+                        if held_pass {
+                            let workers = self.shared.live.now().start_pass_workers;
+                            self.start_pass_workers = (workers > 0).then_some(workers);
+                        }
                         dirty.extend(held);
                         start_pass_fixture_hold();
                     }
@@ -1056,7 +1076,14 @@ impl Clock {
             }
             match &mut self.held {
                 Some(held) => held.append(&mut dirty),
-                None => self.run_all(dirty),
+                None => {
+                    self.run_all(dirty);
+                    // goal/12: the worker cap outlives the open drain while workers it dispatched or deferred
+                    // still run; `finish_worker` drops it once the last one lands.
+                    if opened.is_some() && self.deferred_workers.is_empty() && self.in_flight.is_empty() {
+                        self.start_pass_workers = None;
+                    }
+                }
             }
             if let Some((runs, began)) = opened {
                 eprintln!("fleetd-bones: start pass: {runs} held runs in {:.2} s", began.elapsed().as_secs_f64());
@@ -1390,10 +1417,14 @@ impl Clock {
 
     /// A file or ledger input saw an event: a change only when its stat key moved.
     fn on_path(&mut self, input: &str, dirty: &mut Vec<(String, String)>) {
-        let Some(path) = self.paths.get(input) else {
+        let Some(path) = self.paths.get(input).cloned() else {
             return;
         };
-        let now = stat_key(path).ok().flatten();
+        if let Some(anc) = self.waiting.keys().find(|a| path.starts_with(a)) {
+            let (anc, name) = (anc.clone(), path.file_name().map(|n| n.to_os_string()));
+            self.retry(&anc, name.as_ref(), dirty);
+        }
+        let now = stat_key(&path).ok().flatten();
         if self.keys.get(input) == Some(&now) {
             return;
         }
@@ -1469,6 +1500,17 @@ impl Clock {
                     continue;
                 }
                 if hold(&self.shared.bodies).contains_key(&job) {
+                    // goal/12: the start pass runs at most `bones.start_pass_workers` worker threads at once; a
+                    // held run that finds every slot busy waits in `deferred_workers` for the next `WorkerDone`
+                    // — retried through `dirty`, never spun on and never failed. One already waiting keeps its
+                    // place: its stored trigger covers this wake.
+                    if self.deferred_workers.iter().any(|(j, _)| j == &job) {
+                        continue;
+                    }
+                    if self.start_pass_workers.is_some_and(|cap| self.in_flight.len() >= cap) {
+                        self.deferred_workers.push_back((job, trigger));
+                        continue;
+                    }
                     let heard = self.inbox.remove(&job).unwrap_or_default();
                     self.dispatch_worker(&job, trigger, heard);
                     continue;
@@ -1525,7 +1567,7 @@ impl Clock {
             .map(|(_, p)| p.clone())
             .collect();
         let live = self.shared.live.now();
-        let max = live.ledger_read_max_bytes;
+        let max = crate::settings::LEDGER_READ_MAX_BYTES;
         let mut left = None;
         let tail_read0 = (!ledgers.is_empty()).then(proc::thread_read_bytes).flatten();
         for path in ledgers {
@@ -1541,7 +1583,7 @@ impl Clock {
                     let size = std::fs::metadata(&path).map_or(0, |m| m.len());
                     if size.saturating_sub(start) > max {
                         left = Some(format!(
-                            "ledger {}: {} bytes past bones.ledger_read_max_bytes",
+                            "ledger {}: {} bytes past the ledger read bound",
                             path.display(),
                             size.saturating_sub(tail.at())
                         ));
@@ -1683,6 +1725,15 @@ impl Clock {
         } else if self.inbox.get(&done.job).is_some_and(|e| !e.is_empty()) {
             dirty.push((done.job.clone(), "event".into()));
         }
+        // goal/12: the finished worker frees one start-pass slot, so the oldest deferred held run tries again
+        // through the ordinary dirty path; `run_all`'s cap check re-defers it if the slot went to another
+        // dispatch first, so the cap never over-books. The cap drops once nothing deferred or in flight remains.
+        if let Some((job, trigger)) = self.deferred_workers.pop_front() {
+            dirty.push((job, trigger));
+        }
+        if self.deferred_workers.is_empty() && self.in_flight.is_empty() {
+            self.start_pass_workers = None;
+        }
         if done.revalidate {
             let mut moved = Vec::new();
             for input in self.paths.keys().cloned().collect::<Vec<_>>() {
@@ -1745,6 +1796,7 @@ impl Clock {
     fn unmount(&mut self, job: &str) {
         self.inbox.remove(job);
         self.pending_worker.remove(job);
+        self.deferred_workers.retain(|(j, _)| j != job);
         self.again.retain(|(j, _)| j != job);
         if let Some(held) = self.held.as_mut() {
             held.retain(|(j, _)| j != job);
@@ -2088,6 +2140,7 @@ pub struct JsonlCursor {
     last_key: Option<StatKey>,
 }
 
+/// own-stamp: fold: StatKey is the identity as its own struct
 fn meta_stat_key(m: &std::fs::Metadata) -> StatKey {
     StatKey {
         dev: m.dev(),
@@ -2242,13 +2295,15 @@ impl JsonlCursor {
 }
 
 pub const FILE_WATCH: &str = "timer:pass:file-watch";
+/// How often the file-watch pass re-stats watched files for moves no inotify event reports.
+pub(crate) const WATCH_REVALIDATE: Duration = Duration::from_secs(30);
 
 struct FileWatch;
 
 impl Body for FileWatch {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.revalidate();
-        ctx.wake_in(ctx.settings().secs("fleetd.watch_revalidate_s"));
+        ctx.wake_in(WATCH_REVALIDATE);
         Outcome::Unchanged
     }
 }
@@ -2463,6 +2518,8 @@ mod tests {
             pending_worker: HashMap::new(),
             waiting: HashMap::new(),
             held: None,
+            start_pass_workers: None,
+            deferred_workers: VecDeque::new(),
         };
         let ev = Event {
             seq: 1,
@@ -2572,6 +2629,8 @@ mod tests {
             pending_worker: HashMap::new(),
             waiting: HashMap::new(),
             held: Some(vec![("job:solo".into(), "start".into())]),
+            start_pass_workers: None,
+            deferred_workers: VecDeque::new(),
         };
 
         let solo_file = dir_a.join("solo.txt");
@@ -2711,6 +2770,8 @@ mod hardening_tests {
             pending_worker: HashMap::new(),
             waiting: HashMap::new(),
             held: None,
+            start_pass_workers: None,
+            deferred_workers: VecDeque::new(),
         };
         clock.arm("job:huge", Duration::MAX);
         assert!(clock.due.contains_key("job:huge"));

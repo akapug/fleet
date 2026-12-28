@@ -3,7 +3,7 @@
 //!   `stand`                  the watch over every landing system of this machine, from its log (stand.rs).
 //!   deferred `land`          resolves the measured checkout on the clock's first turn (a git call), never at compose, then
 //!                            mounts what reads it; a checkout that does not resolve is tried again, its why said.
-//!   source `trunk`           the trunk reflog (`<git common dir>/logs/<keeper_lag.trunk_ref>`): each move of main with its
+//!   source `trunk`           the trunk reflog (`<git common dir>/logs/refs/remotes/origin/main`): each move of main with its
 //!                            commits, for the readers of `Land`.
 //!   tick `trunk-fetch`       every `bones.keeper_lag.fetch_every_s`: brings the trunk ref up to date, so the reflog moves.
 //!   pass `landmeter`         every `land.meter.every_s`: what main's new commits close or name on the task rows, the rows of
@@ -12,13 +12,13 @@
 
 pub mod lands;
 mod past;
-pub mod projectlands;
 pub mod stand;
 
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::kernel::secs;
 use fleetd_bones::land_passes::{lands_apply, LandEvent, LandsState};
 use fleetd_bones::{Bones, Mounter};
+use fleetd_infra::refcheck::valid_full_ref;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -57,6 +57,16 @@ pub struct Binds {
     pub release_root: Option<PathBuf>,
 }
 
+/// One `fab` call from a checkout: (checkout, words) -> its stdout when it exited 0, else None. The watch's and the
+/// front's one bounded call into fabd (a job's log, a job list).
+pub fn fab_cli(repo: &Path, words: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("fab");
+    cmd.args(words).current_dir(repo);
+    let bound = std::time::Duration::from_secs(90);
+    let got = fleetd_infra::child::capped(&mut cmd, None, bound, 64 << 20).ok()?;
+    (got.finished() && got.code() == Some(0)).then(|| String::from_utf8_lossy(&got.out).into_owned())
+}
+
 /// The settings these watches read, each with the default its catalog ships.
 #[derive(Clone)]
 pub struct Conf {
@@ -75,7 +85,6 @@ pub struct Conf {
     /// `land.not_tested_after_s`: seconds after the first untested landing before main reads NOT TESTED.
     pub not_tested_after_s: f64,
     pub meter_every_s: f64,
-    pub project_lands_hours: f64,
     pub main_watch_enabled: bool,
     /// (seat, path glob) pairs, from `seat=glob` words.
     pub main_watch_seat_paths: Vec<(String, String)>,
@@ -116,7 +125,6 @@ impl Conf {
     pub fn read(raw: &dyn Fn(&str) -> Option<Value>) -> Conf {
         let num = |k: &str, d: f64, lo: f64, hi: f64| raw(k).and_then(|v| v.as_f64()).filter(|x| (lo..=hi).contains(x)).unwrap_or(d);
         let flag = |k: &str, d: bool| raw(k).and_then(|v| v.as_bool()).unwrap_or(d);
-        let text = |k: &str, d: &str| raw(k).and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty()).unwrap_or_else(|| d.into());
         let named = |k: &str| raw(k).and_then(|v| v.as_str().map(str::trim).map(str::to_owned)).filter(|s| !s.is_empty());
         let words = |k: &str, d: &[&str]| -> Vec<String> {
             match raw(k) {
@@ -125,27 +133,40 @@ impl Conf {
                 _ => d.iter().map(|s| (*s).to_owned()).collect(),
             }
         };
+        /// Days a closed landing obligation stays listed before pruning.
+        const RETAIN_DAYS: f64 = 7.0;
+        /// Bounded read timeout in seconds for landing watch queries.
+        const READ_TIMEOUT_S: u64 = 60;
+        /// Seconds a refused change may sit before someone besides its author is told.
+        const LAND_LEFT_AFTER_S: f64 = 3600.0;
+        const FETCH_EVERY_S: f64 = 600.0;
+        const NOT_TESTED_LANDINGS: usize = 20;
+        const NOT_TESTED_AFTER_S: f64 = 7200.0;
+        const METER_EVERY_S: f64 = 120.0;
+        const BARS_HALF_MIN: f64 = 3.0;
+        const BARS_NINE_MIN: f64 = 8.0;
+        const BARS_NO_RED_PCT: f64 = 90.0;
+        const BARS_SPELLS: u64 = 3;
         Conf {
-            retain_s: num("bones.retain_days", 7.0, 1.0, 90.0) * DAY,
-            read_timeout_s: num("bones.read_timeout_s", 60.0, 5.0, 600.0) as u64,
+            retain_s: RETAIN_DAYS * DAY,
+            read_timeout_s: READ_TIMEOUT_S,
             measured: named("land.meter.repo").or_else(|| named("keeper_lag.repo")),
-            trunk_ref: text("keeper_lag.trunk_ref", "refs/remotes/origin/main"),
+            trunk_ref: "refs/remotes/origin/main".to_owned(),
             git_timeout_s: num("keeper_lag.git_timeout_s", 60.0, 5.0, 600.0) as u64,
             fetches: flag("bones.keeper_lag.enabled", true),
-            fetch_every_s: num("bones.keeper_lag.fetch_every_s", 600.0, 60.0, 86_400.0),
-            left_after_s: num("land.left_after_s", 3600.0, 600.0, 604_800.0),
-            not_tested_landings: num("land.not_tested_landings", 20.0, 1.0, 10_000.0) as usize,
-            not_tested_after_s: num("land.not_tested_after_s", 7200.0, 60.0, 604_800.0),
-            meter_every_s: num("land.meter.every_s", 120.0, 30.0, 3600.0),
-            project_lands_hours: num("land.project_lands.hours", 24.0, 0.04, 8760.0),
+            fetch_every_s: FETCH_EVERY_S,
+            left_after_s: LAND_LEFT_AFTER_S,
+            not_tested_landings: NOT_TESTED_LANDINGS,
+            not_tested_after_s: NOT_TESTED_AFTER_S,
+            meter_every_s: METER_EVERY_S,
             main_watch_enabled: flag("main_watch.enabled", true),
             main_watch_seat_paths: words("main_watch.seat_paths", &[]).iter()
                 .filter_map(|w| w.split_once('=')).filter(|(s, g)| !s.is_empty() && !g.is_empty())
                 .map(|(s, g)| (s.to_owned(), g.to_owned())).collect(),
-            bars_half_min: num("main_watch.bars_half_min", 3.0, 0.0, 1440.0),
-            bars_nine_min: num("main_watch.bars_nine_min", 8.0, 0.0, 1440.0),
-            bars_no_red_pct: num("main_watch.bars_no_red_pct", 90.0, 0.0, 100.0),
-            bars_spells: num("main_watch.bars_spells", 3.0, 0.0, 10_000.0) as u64,
+            bars_half_min: BARS_HALF_MIN,
+            bars_nine_min: BARS_NINE_MIN,
+            bars_no_red_pct: BARS_NO_RED_PCT,
+            bars_spells: BARS_SPELLS,
             live: None,
         }
     }
@@ -340,7 +361,7 @@ pub fn resolve(conf: &Conf, binds: &Binds) -> Result<Where, String> {
     let landfast = crate::land::shared::state_dir_path(&binds.fab_home, &binds.fleet_home, &top);
     let state = landfast.parent().map(Path::to_path_buf).unwrap_or_else(|| landfast.clone());
     if !valid_full_ref(&conf.trunk_ref) {
-        return Err(format!("invalid keeper_lag.trunk_ref: {:?}", conf.trunk_ref));
+        return Err(format!("invalid trunk ref: {:?}", conf.trunk_ref));
     }
     Ok(Where {
         reflog: common.join("logs").join(&conf.trunk_ref),
@@ -456,29 +477,6 @@ pub fn escalation(fab_home: &Path) -> Option<String> {
 
 fn now() -> f64 {
     secs(fleetd_bones::clock::utc_to_system_time(fleetd_bones::clock::now_utc()))
-}
-
-/// Validate a full git ref (`refs/...`) per `git-check-ref-format(1)` without rejecting legal nested branch
-/// components (e.g. `refs/remotes/origin/release/-v1`, `refs/remotes/origin/foo./bar`).
-fn valid_full_ref(reference: &str) -> bool {
-    if !reference.starts_with("refs/")
-        || reference.ends_with('/')
-        || reference.ends_with('.')
-        || reference.contains("..")
-        || reference.contains("@{")
-        || reference.bytes().any(|b| b <= 0x20 || b == 0x7f || b"~^:?*[\\".contains(&b))
-    {
-        return false;
-    }
-    let parts: Vec<&str> = reference.split('/').collect();
-    if parts.len() < 3 || parts[1].starts_with('-') || parts.iter().any(|p| p.is_empty() || p.starts_with('.') || p.ends_with(".lock")) {
-        return false;
-    }
-    match parts[1] {
-        "remotes" => parts.len() >= 4 && !parts[2].starts_with('-') && !parts[3].starts_with('-'),
-        "heads" => !parts[2].starts_with('-'),
-        _ => true,
-    }
 }
 
 fn ref_sha(repo: &Path, common: Option<&Path>, full_ref: &str, timeout: Duration) -> Option<String> {

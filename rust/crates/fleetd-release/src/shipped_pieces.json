@@ -23,7 +23,6 @@
       ],
       "routes": [
         "fleet pieces",
-        "fleet modules",
         "fleet identity grant",
         "fleet identity reconcile",
         "fleet unit enrol",
@@ -84,9 +83,7 @@
         "hooktext",
         "friction",
         "punt",
-        "resumeturn",
         "seat_reading",
-        "saecho",
         "subagents",
         "session",
         "lane_ledger",
@@ -108,7 +105,6 @@
         "fabd.route",
         "fabd.client_root",
         "fabd.box_client_root",
-        "fabd.unregistered_project",
         "fabd.reserved_project_prefix",
         "fabd.module_runner",
         "routewrap",
@@ -131,6 +127,7 @@
         "fab status",
         "fab tail",
         "fab artifacts",
+        "fab input",
         "fab jest",
         "fab js",
         "fab vitest"
@@ -193,11 +190,9 @@
       "settings": [
         "chat",
         "chat_signing",
-        "chatnode",
         "beacon_doorbell",
         "beacons",
         "wake",
-        "subaddress",
         "pull_delivery",
         "needs_act",
         "meld"
@@ -223,9 +218,6 @@
         "quota",
         "accounts",
         "codex",
-        "codexhomes",
-        "burn",
-        "burnflags",
         "providers",
         "capacity_pool",
         "codexpace",
@@ -241,7 +233,6 @@
         "proxywatch",
         "seat_availability",
         "switchrule",
-        "pacefold",
         "paceloop",
         "poolfold",
         "moneyread",
@@ -337,7 +328,6 @@
         "launch.workspace_",
         "seathooks",
         "seatevents",
-        "seatdoctor",
         "review"
       ],
       "members": {
@@ -353,7 +343,6 @@
         "fleet fleet",
         "fleet proc",
         "fleet harness",
-        "fleet fixedtext",
         "fleet claude-changes",
         "fleet doctor"
       ]
@@ -379,7 +368,6 @@
       ],
       "settings": [
         "mood",
-        "feedback",
         "capacity",
         "evenpace",
         "face",
@@ -429,8 +417,7 @@
         "carry",
         "compaction",
         "fold",
-        "unsourced",
-        "workingset"
+        "unsourced"
       ],
       "routes": []
     },
@@ -448,7 +435,7 @@
     },
     "calibration": {
       "kind": "plug-in",
-      "doc": "rule calibration: label each firing by what the seat did next and tune the rule, on the fleet-calibrate timer, which a release installs while calibrate.enabled is on",
+      "doc": "rule calibration: label each firing by what the seat did next and tune the rule, on the fleet-calibrate timer",
       "needs": [
         "guidance"
       ],
@@ -546,8 +533,7 @@
       "settings": [
         "inject",
         "whisper",
-        "learning",
-        "reflex"
+        "learning"
       ],
       "routes": [
         "fleet inject",
@@ -590,12 +576,9 @@
         "hooks"
       ],
       "settings": [
-        "store",
-        "constitution"
+        "store"
       ],
       "routes": [
-        "fleet index",
-        "fleet index cap",
         "fleet store add",
         "fleet store confirm",
         "fleet store counts",
@@ -621,7 +604,6 @@
         "fleet store retract",
         "fleet store retire",
         "fleet store revise",
-        "fleet store share",
         "fleet store supersede",
         "fleet store warrant",
         "fleet store whispers",
@@ -713,7 +695,6 @@
         "work.stale_behind",
         "work.stale_idle_days",
         "work.git_watch_max",
-        "vcs",
         "identity_guard",
         "private_names",
         "retired_word",
@@ -760,13 +741,11 @@
     },
     "contextloop": {
       "kind": "plug-in",
-      "doc": "one seat's context loop (`fleet loop`, the console's Loop page): its requests, compactions, floor and a replay, read from its own transcript",
+      "doc": "one seat's context loop (`fleet loop`): its requests, compactions, floor and a replay, read from its own transcript",
       "needs": [
         "fleetd"
       ],
-      "settings": [
-        "loop"
-      ],
+      "settings": [],
       "routes": [
         "fleet loop"
       ]
@@ -793,7 +772,6 @@
       ],
       "settings": [
         "bones.",
-        "defaultoff.",
         "goal.main.",
         "goal.bar.",
         "precompute.",
@@ -811,7 +789,7 @@
     },
     "landmeter": {
       "kind": "plug-in",
-      "doc": "the land meter (`fleet land meter`, `fleet q lands`, the capacity board's land line, the console Pulse page's Land meter tile): commit-to-main latency, proof minutes, main red minutes, pre-push CPU against land.target.*, rung CPU-seconds per land with its day median and the commit that added each top module, the red cap land.red_minutes_cap_per_day, one [ACT] row per breach episode, one row per late land to the owner of its cause (`land.late.*`), and `fleet landproj` (whether that view is current)",
+      "doc": "the land meter (`fleet land meter`, `fleet q lands`, the capacity board's land line): commit-to-main latency, proof minutes, main red minutes, pre-push CPU against land.target.*, rung CPU-seconds per land with its day median and the commit that added each top module, one [ACT] row per breach episode, one row per late land to the owner of its cause (`land.late.*`), and `fleet landproj` (whether that view is current)",
       "needs": [
         "fleetd",
         "land"
@@ -819,9 +797,7 @@
       "settings": [
         "land.meter.",
         "land.late.",
-        "land.target.",
-        "land.red_minutes_cap_per_day",
-        "landproj."
+        "land.target."
       ],
       "routes": [
         "fleet land meter",
@@ -842,7 +818,7 @@
     },
     "owner": {
       "kind": "plug-in",
-      "doc": "the owner's surfaces: away and back, decision cards, asks, whoami notes, the lane notes the board reads (`fleet note`), the web page and its config writer (`fleet configs edit` and `restore`), phone pushes (`fleet notify push`), goals follow-through, and the clarity die (`fleet clarity check|rules|skill` over the same rule table asks are judged by)",
+      "doc": "the owner's surfaces: away and back, decision cards, asks, whoami notes, the lane notes the board reads (`fleet note`), the web page and its config writer (`fleet configs edit` and `restore`), phone pushes (`fleet notify push`), goals follow-through",
       "needs": [
         "fleetd"
       ],
@@ -850,7 +826,6 @@
         "away",
         "decide",
         "asks",
-        "clarity",
         "owner_web",
         "owner.global_dir",
         "notify",
@@ -866,10 +841,8 @@
         "fleet away",
         "fleet back",
         "fleet whoami",
-        "fleet interview",
         "fleet note",
         "fleet notify",
-        "fleet clarity",
         "fleet step",
         "fab goal"
       ]
@@ -882,8 +855,7 @@
         "hooks"
       ],
       "settings": [
-        "frictionpilot",
-        "telemetry"
+        "frictionpilot"
       ],
       "routes": [
         "fleet friction",
@@ -939,7 +911,6 @@
       ],
       "settings": [
         "pause",
-        "health",
         "timerhealth"
       ],
       "routes": [
@@ -1003,15 +974,13 @@
         "push.fix_",
         "push.plain_tests",
         "push.plain_unchecked_answer",
-        "push.red_answer_s",
-        "push.answer_",
         "push.refusal_widen",
         "push.owner_ask_lint",
         "push.preflight_modules",
         "push.preflight_wall_s",
+        "push.answer_max",
         "push.lease_fence",
         "push.lane_base",
-        "push.gate_priority",
         "land.fast.fab_cancel_wait_s",
         "shared_history.catch_up_timeout_s",
         "pushhook.freeze_hooks_dir",
@@ -1025,7 +994,6 @@
         "land.bnw_lease",
         "tasks.trunk_keeper.escalation_seat",
         "gate.",
-        "land.project_lands.",
         "push.removal_manifests"
       ],
       "routes": [
@@ -1041,7 +1009,6 @@
         "fab ci",
         "fab compose",
         "fab derive",
-        "fab modules",
         "fab testset"
       ]
     },
@@ -1223,9 +1190,7 @@
       "needs": [
         "hooks"
       ],
-      "settings": [
-        "pane.custody_"
-      ],
+      "settings": [],
       "routes": [],
       "members": {
         "judge.rungs": [
@@ -1443,22 +1408,6 @@
         ]
       }
     },
-    "plan-pace": {
-      "kind": "plug-in",
-      "doc": "Legacy opt-in; inactive by default. The plan-pace rung; docs/hook-rungs.md records its scope",
-      "needs": [
-        "hooks"
-      ],
-      "settings": [
-        "planpace."
-      ],
-      "routes": [],
-      "members": {
-        "judge.rungs": [
-          "plan-pace"
-        ]
-      }
-    },
     "door-notes": {
       "kind": "plug-in",
       "doc": "Legacy opt-in; inactive by default. The door-notes rung; docs/hook-rungs.md records its scope",
@@ -1668,19 +1617,6 @@
         ]
       }
     },
-    "superfan": {
-      "kind": "plug-in",
-      "doc": "the anomaly watchers fleetd runs over its own store (`fleet superfan`): the pass, its outcomes and overlay files, the local model router a judge call reaches, and the door's fleet-superfan timer",
-      "needs": [
-        "seats"
-      ],
-      "settings": [
-        "superfan"
-      ],
-      "routes": [
-        "fleet superfan"
-      ]
-    },
     "utilization": {
       "kind": "plug-in",
       "doc": "the node utilization pass: one pass reads `fab capacity --json` and `fab status --json`, records every node's cores granted against its claim ceiling, free cores and slots, load, memory, CPU pressure and GPUs in a bounded ring, and pages the routing rule when work ran on a secondary node while a build-primary node had room; the door's fab-utilization timer",
@@ -1758,14 +1694,12 @@
     },
     "fire": {
       "kind": "plug-in",
-      "doc": "supervised trajectories (fire/: `fleet fire`, the driver, the SDK bridge, competencies; records under <fleet home>/_global/fire), and the cure-a-red trigger",
+      "doc": "the cure-a-red trigger: a red test's cure by the local model, its records under <fleet home>/_global/fire",
       "needs": [],
       "settings": [
         "fire"
       ],
-      "routes": [
-        "fleet fire"
-      ]
+      "routes": []
     },
     "memory-stamp": {
       "kind": "plug-in",

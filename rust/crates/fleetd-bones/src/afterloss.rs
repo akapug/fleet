@@ -3,7 +3,7 @@
 
 use crate::holder::{Asked, Duties, Holders};
 use crate::clock::{Body, Ctx, Mount, Outcome};
-use crate::settings::{file_values, value};
+use crate::settings::file_values;
 use crate::Bones;
 use fleetd_infra::fs::{read_no_follow, replace_atomic, ReplaceOptions};
 use fleetd_infra::pyjson::dumps_value;
@@ -85,6 +85,13 @@ pub struct AfterLossSettings {
     pub why: Option<String>,
 }
 
+/// Whether the after-only hook-loss alarm tick runs.
+const AFTERONLY_ENABLED: bool = true;
+/// Seconds between after-only hook-loss samples.
+const AFTERONLY_SAMPLE_S: f64 = 60.0;
+/// Seconds of zero new losses before an after-only episode clears.
+const AFTERONLY_CLEAR_AFTER_S: f64 = 1800.0;
+
 impl AfterLossSettings {
     pub fn read(values: &Map<String, Value>) -> Result<AfterLossSettings, String> {
         AfterLossSettings::read_at(values, &Duties::new(Path::new(""), Arc::new(|_| None), Arc::new(|_| None)))
@@ -92,14 +99,13 @@ impl AfterLossSettings {
 
     fn read_at(values: &Map<String, Value>, duties: &Duties) -> Result<AfterLossSettings, String> {
         let now = crate::settings::now_secs();
-        let get = |key: &str| value(values, key);
         let lead = crate::settings::timed_value(values, "incidents.lead_seat", now)?;
         let asked = duties.ask_by(&Holders::read(values, now), "afteronly", None, || lead.as_str().map(str::to_owned));
         let (seat, why) = asked.map_or((None, None), |a| (Some(a.seat), a.why));
         Ok(AfterLossSettings {
-            enabled: get("bones.afteronly.enabled")?.as_bool().unwrap_or_default(),
-            sample_s: get("bones.afteronly.sample_s")?.as_f64().unwrap_or_default(),
-            clear_after_s: get("bones.afteronly.clear_after_s")?.as_f64().unwrap_or_default(),
+            enabled: AFTERONLY_ENABLED,
+            sample_s: AFTERONLY_SAMPLE_S,
+            clear_after_s: AFTERONLY_CLEAR_AFTER_S,
             seat,
             why,
         })

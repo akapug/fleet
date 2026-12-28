@@ -202,7 +202,7 @@ pub fn tick(
             }
         }
     }
-    let timeout_s = s.number("vendorread.timeout_s").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(20.0);
+    let timeout_s = 20.0_f64;
     let doc = match fetch(opener, timeout_s) {
         Ok(d) => d,
         Err(why) => return (held, Vec::new(), Some(why)),

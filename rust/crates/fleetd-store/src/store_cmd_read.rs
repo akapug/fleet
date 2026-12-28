@@ -201,6 +201,9 @@ pub(crate) fn cmd_get(
     now: f64,
 ) -> (String, String, u8) {
     let eid = ns.pos.join(" ").trim().to_string();
+    if eid.is_empty() {
+        return (String::new(), "usage: fleet store get [TYPE:]ID\n".to_string(), 2);
+    }
     if let Some(said) = hooktext_from_store_id(&eid) {
         return (format!("{said}\n"), String::new(), 0);
     }
@@ -211,6 +214,15 @@ pub(crate) fn cmd_get(
         if eid.starts_with("meld:") || room.starts_with("meld-") {
             let room = if room.starts_with("meld-") { room } else { "meld-..." };
             let _ = writeln!(out, "  it names a meld, not a store entry: read its room with fleet chat read --room {room}");
+        }
+        if let Some(n) = eid.strip_prefix("task:").or_else(|| eid.strip_prefix("task/")) {
+            let _ = writeln!(out, "  it names a task, not a store entry: read it with fab task show task/{n}");
+        }
+        if let Some(id) = eid.strip_prefix("chat:") {
+            let _ = writeln!(out, "  it names a chat row, not a store entry: read it with fleet chat read --id {id}");
+        }
+        if eid.len() == 12 && eid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let _ = writeln!(out, "  that looks like a chat message: fleet chat read --id {eid} --full");
         }
         let rows = load_all_rows(state_root, project, now);
         let grouped = statement_id_matches(&eid, &rows, None);
@@ -477,6 +489,16 @@ pub(crate) fn cmd_list(
         return (out, String::new(), 0);
     }
 
+    // A type nothing has is a mistyped word, not an empty store.
+    if let Some(t) = type_filter {
+        let mut types: std::collections::BTreeSet<&str> = ["prior", "premise", "lexicon", "heuristic", "reference"].into();
+        types.extend(rows.iter().map(|e| e.entry_type.as_str()));
+        if !types.contains(t) {
+            let there = types.into_iter().collect::<Vec<_>>().join("|");
+            return (String::new(), format!("fleet store list: unknown type '{t}' ({there})\n"), 1);
+        }
+    }
+
     let include_all = ns.has("--all");
     let superseded = if include_all {
         std::collections::HashSet::new()
@@ -510,6 +532,9 @@ pub(crate) fn cmd_list(
         })
         .map(|(_, e)| e)
         .collect();
+    if let (true, Some(t)) = (es.is_empty(), type_filter) {
+        return (format!("fleet store: no {t} row is in force here (--all shows the others)\n"), String::new(), 0);
+    }
     if es.is_empty() {
         return (
             "fleet store: empty. Add one: fleet store add prior <id> | <statement>\n".to_string(),

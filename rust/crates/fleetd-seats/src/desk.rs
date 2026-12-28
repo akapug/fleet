@@ -34,14 +34,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// "PROJECT=N" words over [seattree::LIMIT_KEY]; "PROJECT=0" leaves that project's homes alone.
 const PROJECT_LIMITS_KEY: &str = "seats.desk_refresh_projects";
-/// How long the fetch, the save and the push may take before the home is left as it was.
-pub(crate) const BUDGET_KEY: &str = "seats.desk_refresh_budget_s";
+/// Seconds the fetch, save and push of one home's refresh may take together before leaving it as it was.
 const BUDGET_DEFAULT: f64 = 120.0;
-/// The most changed bytes a home may hold for its snapshot.
-const MAX_MB_KEY: &str = "seats.desk_snapshot_max_mb";
+/// Maximum megabytes of changed files one home's snapshot may hold before refusing.
 const MAX_MB_DEFAULT: f64 = 256.0;
-/// The snapshot branch's name.
-const BRANCH_KEY: &str = "seats.desk_snapshot_branch";
+/// Branch name template for a home snapshot (`{seat}` and `{stamp}` expanded).
 const BRANCH_DEFAULT: &str = "desk/{seat}/{stamp}";
 /// The move itself is never cut short to answer sooner: a checkout killed half way leaves a mixed tree.
 const MOVE_LIMIT: Duration = Duration::from_secs(600);
@@ -164,7 +161,7 @@ impl Git {
         DESK_GIT_EXECS.with(|c| c.set(c.get() + 1));
         let word = args.iter().find(|a| !a.as_bytes().starts_with(b"-") && !a.as_bytes().contains(&b'=')).map_or_else(String::new, |a| a.to_string_lossy().into_owned());
         let left = how.limit.unwrap_or_else(|| self.until.saturating_duration_since(Instant::now()));
-        if left.is_zero() { return Err(format!("the time {BUDGET_KEY} allows ran out before git {word}")); }
+        if left.is_zero() { return Err(format!("the time budget ({BUDGET_DEFAULT:.0}s) ran out before git {word}")); }
         let mut cmd = Command::new("git");
         cmd.args(["-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"]);
         if !how.door { cmd.args(["-c", "core.hooksPath=/dev/null"]); }
@@ -242,12 +239,8 @@ fn limit(settings: &Map<String, Value>, record: &Map<String, Value>) -> i64 {
         .find_map(|(_, n)| n.trim().parse::<i64>().ok()).unwrap_or_else(|| seattree::limit_of(settings)).max(0)
 }
 
-fn number(settings: &Map<String, Value>, key: &str, default: f64) -> f64 {
-    settings.get(key).and_then(Value::as_f64).filter(|n| *n > 0.0).unwrap_or(default)
-}
-
-pub(crate) fn budget(settings: &Map<String, Value>) -> Duration {
-    fleetd_infra::time::safe_duration_secs(number(settings, BUDGET_KEY, BUDGET_DEFAULT))
+pub(crate) fn budget(_settings: &Map<String, Value>) -> Duration {
+    fleetd_infra::time::safe_duration_secs(BUDGET_DEFAULT)
 }
 
 /// Everything that differs from HEAD in a home, from one status read.
@@ -346,10 +339,11 @@ impl Proc {
         if let Some(first) = words.first_mut() { *first = first.rsplit('/').next().unwrap_or_default(); }
         words
     }
-    /// The seat's inbox wait, which every seat holds all its life, and the "fleet seat" command that asked for this. Neither
-    /// reads or writes a file of the home.
+    /// The seat's inbox wait, which every seat holds all its life, the "fleet seat" command that asked for this, and a kept
+    /// ssh connection ("ssh: SOCKET [mux]"), which stands wherever it was first opened. None reads or writes a file of the home.
     fn client(&self) -> bool {
         let words = self.words();
+        if words.first() == Some(&"ssh:") && words.last() == Some(&"[mux]") { return true; }
         words.first() == Some(&"fleet") && (words.get(1) == Some(&"seat") || words.get(1..3) == Some(&["chat", "wait"]))
     }
     /// A wait and nothing else, whatever file it reads for that.
@@ -588,9 +582,9 @@ struct Snapshot { index: Vec<u8>, saved: Saved }
 /// Everything the home holds on a branch of its own, by ordinary commits in a scratch worktree. The home is only read.
 fn save(git: &Git, a: &Ask<'_>, was: &Was, found: &Changes) -> Result<Snapshot, String> {
     let top = was.top.as_path();
-    let max = number(a.settings, MAX_MB_KEY, MAX_MB_DEFAULT) * 1_048_576.0;
+    let max = MAX_MB_DEFAULT * 1_048_576.0;
     let size: u64 = found.paths.iter().filter_map(|p| fs::symlink_metadata(top.join(os(p))).ok()).filter(|m| !m.is_dir()).map(|m| m.len()).sum();
-    if size as f64 > max { return Err(format!("its changes are {} MB, past {MAX_MB_KEY}", size / 1_048_576)); }
+    if size as f64 > max { return Err(format!("its changes are {} MB, past {MAX_MB_DEFAULT:.0} MB", size / 1_048_576)); }
     let scratch = Scratch::new(a.global_dir, a.seat)?;
     let index = scratch.0.join("index");
     fs::write(&index, &was.index).map_err(|e| format!("its index could not be copied ({e})"))?;
@@ -606,8 +600,7 @@ fn save(git: &Git, a: &Ask<'_>, was: &Was, found: &Changes) -> Result<Snapshot, 
     let mut steps: Vec<(&str, &str)> = Vec::new();
     if staged != base { steps.push((&staged, "staged")); }
     if whole != staged { steps.push((&whole, "working tree")); }
-    let template = a.settings.get(BRANCH_KEY).and_then(Value::as_str).filter(|t| t.contains("{seat}")).unwrap_or(BRANCH_DEFAULT);
-    let named = template.replace("{seat}", a.seat);
+    let named = BRANCH_DEFAULT.replace("{seat}", a.seat);
     let sha = match earlier(git, was, &named, &steps, &base)? {
         Some((branch, sha)) => Saved { branch, sha, pushed: false, push_refused: None, files: found.paths.len() },
         None => {

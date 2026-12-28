@@ -21,7 +21,7 @@ use super::val::{self, Value};
 pub const STALE_DAYS: &str = "settings.stale_days";
 /// The phrases that mark a reason as ending on a condition rather than a time (the write side asks the same
 /// words for an end at the door: products_write.rs `unnamed_end_refusal`).
-pub use super::products_write::CONDITION_WORDS;
+pub use super::products_write::{condition_word_values, CONDITION_WORDS};
 
 struct Wrote {
     at: f64,
@@ -50,7 +50,7 @@ impl Product {
         }
         if let Some(canon) = self.cat.resolve_key(k) {
             return timed::view(doc, canon, now).value.is_none()
-                .then(|| format!("the old name of {canon}, which reads it here; `settings revert {k}` puts {canon} back to its default"));
+                .then(|| format!("the old name of {canon}, which reads it here; `settings revert {k} --default` puts {canon} back to its default"));
         }
         if self.name == "fleet" && REPLACED.contains(&k) {
             return Some(format!("read through as rows of {ROLE_TRAITS}: write those rows there before you revert it"));
@@ -127,7 +127,7 @@ impl Product {
         latest_owned: &HashMap<String, Wrote>,
         cached: Option<&changes_cache::CachedChanges>,
     ) -> Vec<String> {
-        let condition = product.phrases(CONDITION_WORDS);
+        let condition = condition_word_values();
         let temporary = product.phrases(TEMPORARY_WORDS);
         let mut keys: Vec<(&str, &Value)> = pairs.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.as_str(), v)).collect();
         keys.sort_unstable_by_key(|(k, _)| *k);
@@ -163,7 +163,7 @@ impl Product {
                     .map(|(resolved, _)| resolved);
                 let cmp = effective.as_ref().unwrap_or(v);
                 if val::py_eq(cmp, default) {
-                    equal.push(format!("{k} = {shown} | equals its shipped default: the override changes nothing; `settings revert {k}` ends it"));
+                    equal.push(format!("{k} = {shown} | equals its shipped default: the override changes nothing; `settings revert {k} --default` ends it"));
                     continue;
                 }
             }
@@ -191,7 +191,7 @@ impl Product {
         if absent.len() + equal.len() > 0 {
             out.push(format!(
                 "{head}: {} overrides of {} change nothing: {} stand in no catalog entry of this release and {} equal \
-                 their shipped default; `settings revert KEY --because TEXT` ends each, nothing here reverts it. Read \
+                 their shipped default; `settings revert KEY --default --because TEXT` ends each, nothing here reverts it. Read \
                  `settings history KEY` first: the reason may hold a person's order that something else has to carry",
                 absent.len() + equal.len(),
                 keys.len(),

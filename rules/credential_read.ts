@@ -62,7 +62,7 @@ const PY_RUNS = new RegExp(PY_S + "+");
 const PY_ONE = new RegExp("^" + PY_S + "$", "u");
 
 /** `(['"])([^'"\r\n]+)\1`: no class here diverges, so the body is Python's own. */
-const QUOTED = /(['"])([^'"\r\n]+)\1/g;
+const QUOTED = /(['"])([^'"\r\n]*)\1/g;
 
 /**
  * `_SCRIPT_READ_CALL`. Python's `\b` is one side of a Unicode word character; `\s` is PY_S. Every `\b` is written as
@@ -1266,30 +1266,38 @@ function lexScript(text: string, program: string): ScriptLex {
     }
   };
 
-  const lexPythonFExprs = (body: string, bodyOff: number): void => {
+  // `inSpec`: this is a format spec, where Python reads two opening braces as a field, not as one written brace.
+  const lexPythonFExprs = (body: string, bodyOff: number, inSpec = false): void => {
     let k = 0;
     while (k < body.length) {
       if (body[k] === "{") {
-        if (k + 1 < body.length && body[k + 1] === "{") { k += 2; continue; }
+        if (!inSpec && k + 1 < body.length && body[k + 1] === "{") { k += 2; continue; }
         let depth = 1, m = k + 1, specAt = -1;
         let inQ = "";
         while (m < body.length && depth > 0) {
           const c = body[m];
           if (inQ) {
             if (c === "\\") { m += 2; continue; }
-            if (c === inQ) inQ = "";
+            if (inQ.length === 3 ? body.startsWith(inQ, m) : c === inQ) { m += inQ.length; inQ = ""; continue; }
           } else {
-            if (c === "'" || c === '"') inQ = c;
-            else if (c === "{" || c === "(" || c === "[") depth += 1;
+            if ((specAt < 0 || depth > 1) && (c === "'" || c === '"')) {
+              inQ = body[m + 1] === c && body[m + 2] === c ? c + c + c : c;
+              m += inQ.length;
+              continue;
+            }
+            if (c === "{" || c === "(" || c === "[") depth += 1;
             else if (c === "}" || c === ")" || c === "]") depth -= 1;
-            else if (depth === 1 && c === ":" && body[m + 1] !== "=" && specAt < 0) specAt = m;
+            else if (depth === 1 && c === ":" && specAt < 0) specAt = m; // also `:=`: a walrus needs parentheses here
           }
           m += 1;
         }
-        const exprEnd = specAt >= 0 ? specAt : (depth === 0 ? m - 1 : m);
+        if (depth !== 0) hasOpaque = true;
+        const closeEnd = depth === 0 ? m - 1 : m;
+        const exprEnd = specAt >= 0 ? specAt : closeEnd;
         tokens.push({ kind: "punct", text: "{", start: bodyOff + k, end: bodyOff + k + 1 });
         lexRange(body.slice(k + 1, exprEnd), bodyOff + k + 1);
         tokens.push({ kind: "punct", text: "}", start: bodyOff + exprEnd, end: bodyOff + exprEnd + 1 });
+        if (specAt >= 0) lexPythonFExprs(body.slice(specAt + 1, closeEnd), bodyOff + specAt + 1, true);
         k = m;
         continue;
       }
@@ -1836,6 +1844,32 @@ function lineOfOffset(text: string, offset: number): number {
   return line;
 }
 
+/** Top-level arguments of the call opened at `openParen`, each a list of token indices, newlines left out. */
+function callArgs(lex: ScriptLex, openParen: number): number[][] {
+  const { tokens, match } = lex;
+  const args: number[][] = [];
+  let cur: number[] = [];
+  let depth = 0;
+  for (let k = openParen + 1; k < match[openParen]; k++) {
+    const t = tokens[k];
+    if (t.kind === "nl") continue;
+    if (t.kind === "punct" && (t.text === "(" || t.text === "[" || t.text === "{")) {
+      depth += 1;
+      cur.push(k);
+    } else if (t.kind === "punct" && (t.text === ")" || t.text === "]" || t.text === "}")) {
+      depth -= 1;
+      cur.push(k);
+    } else if (depth === 0 && t.kind === "punct" && t.text === ",") {
+      if (cur.length > 0) args.push(cur);
+      cur = [];
+    } else {
+      cur.push(k);
+    }
+  }
+  if (cur.length > 0) args.push(cur);
+  return args;
+}
+
 /** Fail-closed check: true ONLY when `tokens[openIdentIdx]` (`open`) is called with balanced parens and an explicit
  *  write-only mode literal (`'w'`, `'wb'`, `'wt'`, `'a'`, `'x'`, etc., never `'r'`, `'+'`, default, or dynamic). */
 function isWriteOnlyOpenCall(program: string, lex: ScriptLex, openIdentIdx: number): boolean {
@@ -1868,28 +1902,7 @@ function isWriteOnlyOpenCall(program: string, lex: ScriptLex, openIdentIdx: numb
     }
   }
 
-  // Split top-level arguments inside `(...)` (ignoring newlines), rejecting `*`/`**` unpacking.
-  const args: number[][] = [];
-  let cur: number[] = [];
-  let depth = 0;
-  for (let k = openParen + 1; k < closeParen; k++) {
-    const t = tokens[k];
-    if (t.kind === "nl") continue;
-    if (t.kind === "punct" && (t.text === "(" || t.text === "[" || t.text === "{")) {
-      depth += 1;
-      cur.push(k);
-    } else if (t.kind === "punct" && (t.text === ")" || t.text === "]" || t.text === "}")) {
-      depth -= 1;
-      cur.push(k);
-    } else if (depth === 0 && t.kind === "punct" && t.text === ",") {
-      if (cur.length > 0) args.push(cur);
-      cur = [];
-    } else {
-      cur.push(k);
-    }
-  }
-  if (cur.length > 0) args.push(cur);
-
+  const args = callArgs(lex, openParen);
   let modeExpr: number[] | null = null;
   let posIndex = 0;
   for (const arg of args) {
@@ -2045,27 +2058,7 @@ function literalFirstPathArg(
   if (openParen >= tokens.length || tokens[openParen].kind !== "punct" || tokens[openParen].text !== "(") return null;
   const closeParen = match[openParen];
   if (closeParen < 0) return null;
-  const args: number[][] = [];
-  let cur: number[] = [];
-  let depth = 0;
-  for (let k = openParen + 1; k < closeParen; k++) {
-    const t = tokens[k];
-    if (t.kind === "nl") continue;
-    if (t.kind === "punct" && (t.text === "(" || t.text === "[" || t.text === "{")) {
-      depth += 1;
-      cur.push(k);
-    } else if (t.kind === "punct" && (t.text === ")" || t.text === "]" || t.text === "}")) {
-      depth -= 1;
-      cur.push(k);
-    } else if (depth === 0 && t.kind === "punct" && t.text === ",") {
-      if (cur.length === 0) return null;
-      args.push(cur);
-      cur = [];
-    } else {
-      cur.push(k);
-    }
-  }
-  if (cur.length > 0) args.push(cur);
+  const args = callArgs(lex, openParen);
   if (args.length === 0) return null;
   let pathExpr: number[] | null = null;
   for (const arg of args) {
@@ -2104,6 +2097,72 @@ function literalFirstPathArg(
   return null;
 }
 
+/** The import lines, the parts of allowed stdlib modules, and the words a plain Python script is held to: the first two
+ *  are all it may use, the last none of. `replace` with fewer than two arguments is a path's own, which moves a file. */
+const PLAIN_IMPORT = /^(?:import (?:json|re|sys|pathlib|os(?: \. path)?)(?: , (?:json|re|sys|pathlib|os(?: \. path)?))*|from pathlib import Path)$/u;
+const PLAIN_PARTS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["os", ["environ", "path"]],
+  ["sys", ["argv", "exit", "stdin", "stdout", "stderr"]],
+  ["pathlib", ["Path"]],
+  ["json", ["loads", "dumps", "load", "dump", "JSONDecodeError"]],
+  ["re", [
+    "compile", "search", "match", "fullmatch", "split", "findall", "finditer", "sub", "subn", "escape", "error",
+    "A", "ASCII", "I", "IGNORECASE", "L", "LOCALE", "M", "MULTILINE", "S", "DOTALL", "U", "UNICODE", "X", "VERBOSE", "NOFLAG",
+  ]],
+]);
+const NOT_PLAIN: ReadonlySet<string> = new Set([
+  "class", "type", "lambda", "@", "*", "**", "symlink_to", "hardlink_to", "link_to", "rename", "copy", "copy_into", "move", "move_into", "bltns",
+]);
+
+/** A Python script in which a name, a function and a file stay what the text says: nothing calls a function unseen, binds a
+ *  name from outside or puts another file in a tracked one's place. Only such a script gets the wider reading below. */
+function isPlainPython(program: string, lex: ScriptLex): boolean {
+  const { tokens } = lex;
+  const ends = (k: number): boolean => k < 0 || k >= tokens.length || ["\n", ";", ":"].includes(tokens[k].text);
+  const importsPlainly = (i: number): boolean => {
+    let from = i, to = i;
+    while (!ends(from - 1)) from--;
+    while (!ends(to + 1)) to++;
+    return PLAIN_IMPORT.test(tokens.slice(from, to + 1).map((t) => t.text).join(" "));
+  };
+  return program.startsWith("python") && tokens.every((t, i) => {
+    if (t.kind === "str" || t.kind === "tstr" || t.kind === "fstr") return true;
+    if (NOT_PLAIN.has(t.text) || (OPAQUE_SCRIPT_IDENTS.has(t.text) && t.text !== "compile") ||
+        (t.kind === "ident" && /\W/.test(t.text)) || (t.text.startsWith("__") && t.text !== "__name__" && t.text !== "__file__")) return false;
+    if (t.text === "import") return importsPlainly(i);
+    if (t.text === "replace") return callArgs(lex, nextNonNl(tokens, i)).length >= 2;
+    const parts = PLAIN_PARTS.get(t.text), next = nextNonNl(tokens, i);
+    if (t.text === "Path") return importsPlainly(i) || tokens[next]?.text === "(";
+    return parts === undefined || importsPlainly(i) || (tokens[next]?.text === "." && parts.includes(tokens[nextNonNl(tokens, next)]?.text));
+  });
+}
+
+/** Each literal `open(NAME` can open when NAME is a parameter of a Python function: one plain `def` whose every mention is
+ *  a direct call with a plain string in that place, and a NAME that `onlyRead` says nothing binds again. Null when any of
+ *  it is not so (a default, a keyword call, the function handed on). */
+function literalsOfParameter(lex: ScriptLex, callIdentIdx: number, onlyRead: (at: number) => boolean): string[] | null {
+  const { tokens } = lex;
+  const arg = callArgs(lex, nextNonNl(tokens, callIdentIdx))[0] ?? [];
+  const name = arg.length === 1 && tokens[arg[0]].kind === "ident" ? tokens[arg[0]].text : null;
+  if (name === null) return null;
+  const isName = (p: readonly number[]): boolean => p.length === 1 && tokens[p[0]].kind === "ident" && tokens[p[0]].text === name;
+  const def = tokens.findIndex((t, i) => t.kind === "ident" && t.text === "def" && tokens[i + 2]?.text === "(" &&
+    callArgs(lex, i + 2).some(isName));
+  if (def < 0) return null;
+  const params = callArgs(lex, def + 2), place = params.findIndex(isName);
+  if (!params.every((p) => p.length === 1 && tokens[p[0]].kind === "ident")) return null;
+  if (!tokens.every((_, i) => !isName([i]) || i === params[place][0] || onlyRead(i))) return null;
+  const given: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (i === def + 1 || tokens[i].kind !== "ident" || tokens[i].text !== tokens[def + 1].text) continue;
+    if (tokens[i + 1]?.text !== "(" || [".", "def", "class"].includes(tokens[prevNonNl(tokens, i)]?.text)) return null;
+    const said = callArgs(lex, i + 1)[place];
+    if (said === undefined || said.length !== 1 || tokens[said[0]].kind !== "str") return null;
+    given.push(tokens[said[0]].text);
+  }
+  return given.length > 0 ? given : null;
+}
+
 /** True ONLY when every read call in the script opens a literal, non-credential, regular file tracked by git in `cwd`'s
  *  checkout (`git.tracked`). Any dynamic read, glob/walk, path-join, home/untracked file, or escaping symlink returns false. */
 function scriptReadsOnlyTrackedFiles(
@@ -2112,6 +2171,7 @@ function scriptReadsOnlyTrackedFiles(
   text: string,
   lex: ScriptLex,
   cwd: string | null,
+  began: string | null,
   cat: CredentialCatalog,
 ): boolean {
   if (!cwd || !cwd.startsWith("/") || !lex.balanced || lex.hasOpaque || lex.hasExec) return false;
@@ -2120,6 +2180,13 @@ function scriptReadsOnlyTrackedFiles(
   const litVars: Map<string, string | null> = new Map();
   const litPathVars: Map<string, string | null> = new Map();
   const boundAt: Map<string, number> = new Map();
+  const plain = isPlainPython(program, lex);
+  // A statement ends at `;`, at the text's end, or, in plain Python, at a line's end that no operator or bracket carries on.
+  const endsStmt = (last: number): boolean => {
+    const next = tokens[last + 1];
+    return next === undefined || (next.kind === "punct" && next.text === ";") ||
+      (next.kind === "nl" && (plain ? tokens[nextNonNl(tokens, last)]?.kind !== "punct" : nextNonNl(tokens, last) >= tokens.length));
+  };
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (t.kind !== "ident") continue;
@@ -2138,19 +2205,13 @@ function scriptReadsOnlyTrackedFiles(
     if (eq < tokens.length && tokens[eq].kind === "punct" && tokens[eq].text === "=" && isStmtAssignmentLhs(lex, i)) {
       if (!boundAt.has(t.text)) boundAt.set(t.text, i);
       const rhs = nextNonNl(tokens, eq);
-      const afterRhs = nextNonNl(tokens, rhs);
-      const endsStmt = afterRhs >= tokens.length || tokens[afterRhs].kind === "nl" ||
-        (tokens[afterRhs].kind === "punct" && tokens[afterRhs].text === ";");
-      if (rhs < tokens.length && tokens[rhs].kind === "str" && endsStmt) {
+      if (rhs < tokens.length && tokens[rhs].kind === "str" && endsStmt(rhs)) {
         litVars.set(t.text, litVars.has(t.text) ? null : tokens[rhs].text);
       } else if (rhs < tokens.length && tokens[rhs].kind === "ident" &&
           (tokens[rhs].text === "Path" || tokens[rhs].text === "PurePath" || tokens[rhs].text === "PosixPath")) {
         const lp = nextNonNl(tokens, rhs);
         const rp = lp < tokens.length && tokens[lp].text === "(" ? match[lp] : -1;
-        const afterCall = rp >= 0 ? nextNonNl(tokens, rp) : -1;
-        const callEnds = afterCall >= 0 && (afterCall >= tokens.length || tokens[afterCall].kind === "nl" ||
-          (tokens[afterCall].kind === "punct" && tokens[afterCall].text === ";"));
-        const p = callEnds ? literalFirstPathArg(lex, rhs, litVars, litPathVars, false) : null;
+        const p = rp >= 0 && endsStmt(rp) ? literalFirstPathArg(lex, rhs, litVars, litPathVars, false) : null;
         litPathVars.set(t.text, p !== null && !litPathVars.has(t.text) ? p : null);
       } else {
         litVars.set(t.text, null);
@@ -2161,14 +2222,22 @@ function scriptReadsOnlyTrackedFiles(
   // A name stands for its literal only while nothing else can bind it (`for p in`, `as p`, `def f(p)`, `p +=`, `:=`, a tuple):
   // every other mention is `p.attr`, another object's `.p` that is not assigned, or one plain argument of a reader.
   const textAt = (k: number): string => k >= 0 && k < tokens.length && tokens[k].kind !== "str" ? tokens[k].text : "";
+  const isAssignOp = (s: string): boolean => s === "=" || s === "+=" || s === "-=" || s === "*=" || s === "/=";
+  const onlyRead = (i: number): boolean => {
+    const before = textAt(prevNonNl(tokens, i)), after = textAt(nextNonNl(tokens, i));
+    if (before === ".") return !isAssignOp(after);
+    if (after === ".") {
+      const attr = nextNonNl(tokens, nextNonNl(tokens, i));
+      const attrName = textAt(attr);
+      return attrName !== "" && !attrName.startsWith("_") && !isAssignOp(textAt(nextNonNl(tokens, attr)));
+    }
+    const open = enclosingOpens(tokens, match, i)[0] ?? -1, callee = open < 0 ? -1 : prevNonNl(tokens, open);
+    return ["(", ",", "="].includes(before) && [")", ","].includes(after) && PLAIN_READERS.has(textAt(callee)) &&
+      !["def", "class", "case"].includes(textAt(prevNonNl(tokens, callee)));
+  };
   for (let i = 0; i < tokens.length; i++) {
     const name = tokens[i].text, first = tokens[i].kind === "ident" ? boundAt.get(name) : undefined;
-    if (first === undefined || first === i) continue;
-    const before = textAt(prevNonNl(tokens, i)), after = textAt(nextNonNl(tokens, i));
-    if (before === "." ? after !== "=" : after === ".") continue;
-    const open = enclosingOpens(tokens, match, i)[0] ?? -1, callee = open < 0 ? -1 : prevNonNl(tokens, open);
-    if (["(", ",", "="].includes(before) && [")", ","].includes(after) && PLAIN_READERS.has(textAt(callee)) &&
-        !["def", "class", "case"].includes(textAt(prevNonNl(tokens, callee)))) continue;
+    if (first === undefined || first === i || onlyRead(i)) continue;
     litVars.set(name, null);
     litPathVars.set(name, null);
   }
@@ -2195,7 +2264,9 @@ function scriptReadsOnlyTrackedFiles(
       const idx = identAt.get(mStart);
       if (idx === undefined) return false;
       if (isWriteOnlyOpenCall(program, lex, idx)) continue;
-      if (!addPath(literalFirstPathArg(lex, idx, litVars, litPathVars, true))) return false;
+      const literal = literalFirstPathArg(lex, idx, litVars, litPathVars, true);
+      const handed = literal === null && plain ? literalsOfParameter(lex, idx, onlyRead) : null;
+      if (handed !== null ? !handed.every(addPath) : !addPath(literal)) return false;
       continue;
     }
     if (raw === "io.open" || raw === "codecs.open" || raw === "File.open" || raw === "IO.open") {
@@ -2245,7 +2316,11 @@ function scriptReadsOnlyTrackedFiles(
     return false;
   }
   if (opened.length === 0) return false;
-  return host.fact("git.tracked", { dir: cwd, paths: opened }) === true;
+  // A relative name is the folder's the script runs in; an absolute one may also lie in the checkout the call began in.
+  const tracked = (dir: string | null, paths: string[]): boolean =>
+    paths.length === 0 || (dir !== null && host.fact("git.tracked", { dir, paths }) === true);
+  const full = opened.filter(isabs), relative = opened.filter((p) => !isabs(p));
+  return (relative.length === 0 || ((plain || cwd === began) && tracked(cwd, relative))) && (tracked(cwd, full) || tracked(began, full));
 }
 
 /** `_script_reads_one(text, rows, environ, cwd)`: a script body that opens a credentials path. A script that only
@@ -2261,6 +2336,7 @@ function scriptReadsOne(
   cat: CredentialCatalog,
   env: Env,
   cwd: string | null,
+  runsIn: readonly string[],
 ): ScriptHit | null {
   SCRIPT_READ_CALL.lastIndex = 0;
   if (!SCRIPT_READ_CALL.test(text)) return null;
@@ -2269,14 +2345,26 @@ function scriptReadsOne(
   const ghDir = env("GH_CONFIG_DIR");
   const tails = cat.scriptTails;
   const matches: ScriptMatch[] = [];
+  const seenSpan: Set<string> = new Set();
+  const pushMatch = (textVal: string, start: number, end: number): void => {
+    if (textVal.length === 0) return;
+    const key = start + ":" + end;
+    if (seenSpan.has(key)) return;
+    seenSpan.add(key);
+    matches.push({ text: textVal, start, end });
+  };
   QUOTED.lastIndex = 0;
   for (let m = QUOTED.exec(text); m !== null; m = QUOTED.exec(text)) {
-    matches.push({ text: m[2], start: m.index, end: m.index + m[0].length });
+    pushMatch(m[2], m.index, m.index + m[0].length);
+  }
+  const lexInit = lexScript(text, program);
+  for (const tok of lexInit.tokens) {
+    if (tok.kind === "str") pushMatch(tok.text, tok.start, tok.end);
   }
   if (matches.length === 0) return null;
 
-  // Lex lazily only when a candidate actually matches a credential path, tail, or multi-part row.
-  let lexCache: ScriptLex | null = null;
+  // Reuse the lexed tokens when a candidate actually matches a credential path, tail, or multi-part row.
+  let lexCache: ScriptLex | null = lexInit;
   let hasReadCache: boolean | null = null;
   let onlyTrackedCache: boolean | null = null;
   let spanToTok: Map<string, number> | null = null;
@@ -2284,24 +2372,25 @@ function scriptReadsOne(
   const listVerdict: Map<number, boolean> = new Map();
   const tstrVerdict: Map<number, boolean> = new Map();
   const ensureLex = (): ScriptLex => {
-    if (lexCache === null) {
-      lexCache = lexScript(text, program);
+    if (spanToTok === null) {
       spanToTok = new Map();
       tstrIndices = [];
-      for (let i = 0; i < lexCache.tokens.length; i++) {
-        const tok = lexCache.tokens[i];
+      for (let i = 0; i < lexCache!.tokens.length; i++) {
+        const tok = lexCache!.tokens[i];
         if (tok.kind === "str") spanToTok.set(tok.start + ":" + tok.end, i);
         else if (tok.kind === "tstr") tstrIndices.push(i);
       }
     }
-    return lexCache;
+    return lexCache!;
   };
   const hasRealRead = (): boolean => {
     if (hasReadCache === null) hasReadCache = scriptHasReadCall(program, text, ensureLex());
     return hasReadCache;
   };
   const onlyReadsTracked = (): boolean => {
-    if (onlyTrackedCache === null) onlyTrackedCache = scriptReadsOnlyTrackedFiles(host, program, text, ensureLex(), cwd, cat);
+    if (onlyTrackedCache === null) {
+      onlyTrackedCache = runsIn.length > 0 && runsIn.every((dir) => scriptReadsOnlyTrackedFiles(host, program, text, ensureLex(), dir, cwd, cat));
+    }
     return onlyTrackedCache;
   };
   const isSafeWordListMatch = (start: number, end: number): boolean => {
@@ -2787,7 +2876,10 @@ export function judge(facts: Facts, host: Host): Verdict {
     }
   }
   for (const [program, text] of parse().scripts) {
-    const matched = scriptReadsOne(host, program, text, cat, env, facts.cwd);
+    // A relative name opens in the folder the script runs in, after the line's own cd; one unknown folder means none is known.
+    const runs = commands.filter((c) => c.program === program && (c.stdin_body?.[0] === text || c.args.some((w) => w.text === text)));
+    const runsIn = runs.every((c) => c.cwds.length > 0) ? runs.flatMap((c) => c.cwds) : [];
+    const matched = scriptReadsOne(host, program, text, cat, env, facts.cwd, runsIn);
     if (matched) return { kind: "refuse", reason: credentialSays(matched.path, matched.words, true, matched.lines, matched.rule) };
   }
   if (unsure) {

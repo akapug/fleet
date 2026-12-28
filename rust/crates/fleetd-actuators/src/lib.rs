@@ -10,7 +10,11 @@ mod oldgit;
 pub const DUTY: &str = "fire, team tools, actuators";
 
 /// The CLI ledger's duty-14 verbs no composed duty-14 duty claims yet, each with why: the front answers them `not_implemented` naming duty 14.
-pub const UNSERVED: [(&str, &str); 1] = [
+pub const UNSERVED: [(&str, &str); 5] = [
+    ("clarity", "cut: the word and its verb are gone; the ledger row stays until land-regen retires it"),
+    ("interview", "cut: the word and its verb are gone; the ledger row stays until land-regen retires it"),
+    ("fire", "retired: the setting fire.cure_red stops the cures of red tests, the console's Fire page shows them"),
+    ("superfan", "cut: watchers and the served verb are gone; the ledger row stays until land-regen retires it"),
     ("telegram", "retired phone bridge; never used or tested, not served"),
 ];
 
@@ -20,13 +24,9 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     fire::census()
 }
 
-mod clarity_verb;
-pub use clarity_verb::Clarity;
 pub mod digest;
 pub use digest::Digest;
 mod duty14;
-pub mod interview;
-pub use interview::Interview;
 pub mod resident;
 pub use duty14::{reads_caller_env, SecretsNotify, CALLER_ENV};
 mod elder;
@@ -36,13 +36,8 @@ mod cure_beside;
 mod cure_edits;
 mod cure_land;
 pub mod cure_rules;
+pub mod cure_up;
 pub mod fire_cure;
-mod fire_chain;
-pub mod fire_stop_verb;
-pub mod fire_stops;
-pub mod fire_store;
-mod fire_list;
-pub use fire_list::FireList;
 pub mod notify_cli;
 pub mod obligation_digest;
 mod reflex;
@@ -56,7 +51,6 @@ pub mod tuning;
 pub mod secrets_notify;
 pub mod slice;
 pub mod superfan;
-pub use superfan::Superfan;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -198,9 +192,6 @@ impl Duty14Context {
         self
     }
 
-    pub fn now(&self) -> u64 {
-        self.now_override.unwrap_or_else(now_secs)
-    }
 
     pub fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
         self.env.insert(k.into(), v.into());

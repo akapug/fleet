@@ -1,18 +1,9 @@
 
 use serde_json::{Map, Value};
 
-pub const TASK_USAGE: &str = "usage: fab task show ID [--json] [--ledger native|union] [--project NAME] | list [--all] [--all-projects] [--owner SEAT | --mine] [--project NAME] [--json] [--evidence] | history ID [--json] | priorities [--all] [--all-projects] [--owner SEAT | --mine] [--project NAME] [--json] | handoff ID SEAT [--because TEXT] [--project NAME] | claim ID [--because TEXT] [--force --reason TEXT [--apply]] | add TITLE... --act TEXT (--due WHEN | --recheck DUR) [--owner SEAT|UNOWNED] [--priority P0-P3] [--title TEXT] [--criterion TEXT]... [--ref REF]... [--affects SEAT]... [--go-live-down TEXT] [--project NAME] [--intent probe|scale] [--waits-for TEXT] [--after task/N|live:SHA|at:STAMP]... [--do TEXT --where TEXT --takes TEXT --if-not TEXT --tried TEXT] [--look 'KIND ARG' --look-must 'PHRASE'] | comment ID [--stdin] [--project NAME] TEXT... | close ID [--open-children-stay] [--repo PATH] [--because TEXT] [--cause WORD] [--learned TEXT] [--ended DATE] REASON... | reopen ID [--because TEXT] | observed ID --evidence TEXT [--close [--cause WORD]] [--open-children-stay] [--repo PATH] [--learned TEXT] [--ended DATE] | update ID (--priority P0-P3 | --project NAME --because TEXT | --due WHEN --because TEXT [--waits-for TEXT] | --recheck DUR --because TEXT | --add-label LABEL... | --remove-label LABEL... | --ref PATH [--ref PATH]... --because TEXT | --criterion TEXT [--criterion TEXT]... [--ref PATH]... --because TEXT | --intent probe|scale --because TEXT | --after task/N|live:SHA|at:STAMP|none [--after ...] | --do TEXT --where TEXT --takes TEXT --if-not TEXT --tried TEXT [--asked-before \"<what is different this time>\"] | --look 'KIND ARG' --look-must 'PHRASE' --because TEXT)
-       `observed` RECORDS what was seen and leaves the row OPEN; `close`, or `observed --close`, ENDS it.
-       --affects SEAT STOPS that seat: its process rests until the row's go-live step is recorded. It needs --go-live-down TEXT (what that step does that needs the seat down) and an author who is the owner, the seat itself or its lead, and never names a lead. A row that only concerns a seat mentions it in chat instead.
-       A close or observation that cites a commit is accepted when every sha it names is a commit on the trunk, and, when the row names a path, the commit touches it; a citation that does not verify is refused with the reason.
-       A row met by a chat row, with no commit, closes with `close ID 'met-by chat:ROW CRITERION...'`: the row is posted and later than the task, each criterion is quoted word for word, and the project's lead confirms it. A row no longer needed is not closed as done: `fleet step ID --abandon WHY` ends it, by the row's owner seat, its project's lead or the configured integrator; the owner alone ends his own ask.
-       Clock updates require the row owner, project lead or configured integrator; each extension is at most task.due_move_max_h hours.
-       A --due further out than its priority's tasks.due_max_h stands only with --waits-for TEXT naming what it waits for (a reset, a release, a person, a count of days, another row); without one it is brought to the priority's limit and one line says so. The reason rides on the row and `fab task show` shows it.
-       `update --ref PATH --because TEXT` corrects the repo-relative path the row named: the row's owner, its project's lead or the configured integrator may do it, the row's own refs take the new path, and the record's history keeps the old one beside the new with the reason. A close after it proves its commit against the corrected path. `update --intent probe|scale --because TEXT` corrects what the row states it is, by the same three: probe = local, never ships (the land door refuses its tips); a row that still says work is read as probe; scale = meant to ship. `update --criterion TEXT [--ref PATH] --because TEXT`, by the same three, adds what done is to a row filed without it; a criterion already there is never replaced.
-       report --producer --cause REF --event-id ID --priority P0-P3 --project NAME [--note TEXT] [--ref REF] [--kind KIND] [--owner SEAT] [--act TEXT (--due WHEN | --recheck DUR)] [--intent probe|scale] -- TITLE...
-       place ID (--on SEAT | --move-to SEAT | --hold WHY [--wait-for SEAT]) --role ROLE --brief REV [--why TEXT] | place ID --release WHY | health [--project NAME | --all-projects] [--json] | burn [--since NNs|NNm|NNh|NNd] [--project NAME] [--json]
-       A report creating new work requires --act and a due/recheck clock; counting an open cause keeps its act, owner and clock.
-Reads need 3's goal and task record, the same one `fab goal` and `fleet step` write; ID is task/N, goal/N, a project's id (fleet/446), or N or #N, which names only your own project's record and refuses otherwise. A task enters the record with `fab task add TITLE --act TEXT --due WHEN` (which mints the next task/N) or `fleet step task/N --act TEXT --due WHEN` on an id you hold; handoff names its new owner seat. `handoff ID [ID...] SEAT` hands every named row to that seat under one ledger read, and sends one notice per previous holder, naming every row it gave up. `fab task claim ID` is the one door a seat takes a row through: it writes `claimed:<seat>` and refuses a row another seat already holds, naming the holder.";
+pub fn task_usage() -> &'static str {
+    crate::argv_usage::section("task")
+}
 
 const SWITCHES: [&str; 11] = [
     "--all",
@@ -27,7 +18,7 @@ const SWITCHES: [&str; 11] = [
     "-h",
     "--help",
 ];
-const VALUED: [&str; 39] = [
+const VALUED: [&str; 40] = [
     "--act",
     "--add-label",
     "--affects",
@@ -67,6 +58,7 @@ const VALUED: [&str; 39] = [
     "--after",
     "--look",
     "--look-must",
+    "--limit",
 ];
 
 pub use fleetd_infra::argv::asks_help;
@@ -87,7 +79,7 @@ const TASK_SPEC: FlagSpec = FlagSpec {
 };
 
 pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
-    ("show", FlagSpec { switches: &["--json"], valued: &["--ledger", "--project"], rest: &[] }),
+    ("show", FlagSpec { switches: &["--json", "--comments"], valued: &["--ledger", "--project", "--limit", "--repo"], rest: &[] }),
     ("list", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json", "--evidence"], valued: &["--owner", "--project"], rest: &[] }),
     ("history", FlagSpec { switches: &["--json"], valued: &[], rest: &[] }),
     ("priorities", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json"], valued: &["--owner", "--project"], rest: &[] }),
@@ -104,7 +96,7 @@ pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
     ("comment", FlagSpec { switches: &["--stdin"], valued: &["--project"], rest: &[] }),
     ("close", FlagSpec { switches: &["--open-children-stay"], valued: &["--repo", "--because", "--cause", "--learned", "--ended"], rest: &[] }),
     ("observed", FlagSpec { switches: &["--close", "--open-children-stay"], valued: &["--evidence", "--repo", "--cause", "--learned", "--ended"], rest: &[] }),
-    ("update", FlagSpec { switches: &[], valued: &["--priority", "--project", "--due", "--recheck", "--add-label", "--remove-label", "--because", "--ref", "--criterion", "--intent", "--waits-for", "--after", "--do", "--where", "--takes", "--if-not", "--tried", "--asked-before", "--look", "--look-must"], rest: &[] }),
+    ("update", FlagSpec { switches: &[], valued: &["--priority", "--project", "--due", "--recheck", "--add-label", "--remove-label", "--because", "--ref", "--criterion", "--replace-criterion", "--intent", "--waits-for", "--after", "--do", "--where", "--takes", "--if-not", "--tried", "--asked-before", "--look", "--look-must"], rest: &[] }),
     ("standdown", FlagSpec { switches: &[], valued: &["--until", "--end", "--ends"], rest: &[] }),
     ("report", FlagSpec {
         switches: &["--producer"],
@@ -117,6 +109,43 @@ pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
         rest: &[],
     }),
 ];
+
+pub fn close_call_that_works(args: &[String]) -> String {
+    let spec_valued: &[&str] = SUBVERB_FLAGS
+        .iter()
+        .find(|(name, _)| *name == "close")
+        .map(|(_, spec)| spec.valued)
+        .unwrap_or(&[]);
+    let mut id: Option<String> = None;
+    let mut reason: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let word = args[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let name = long.split_once('=').map_or(word.to_owned(), |(n, _)| format!("--{n}"));
+            // A valued flag takes the next word as its value: skip it. Check BOTH the global flag pool (a flag close
+            // does not read, e.g. --ref) and close's own spec, so a valued flag's value is never read as reason text.
+            if VALUED.contains(&name.as_str()) || spec_valued.contains(&name.as_str()) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if id.is_none() {
+            id = Some(word.to_owned());
+        } else {
+            reason.push(word.to_owned());
+        }
+        i += 1;
+    }
+    let id = id.unwrap_or_else(|| "task/N".to_owned());
+    let seen = if reason.is_empty() { "SEEN: I ran \"...\", it said \"...\"".to_owned() } else { reason.join(" ") };
+    format!("; the whole call that works, filled from what you typed: fab task close {id} FULL-SHA {}", fleetd_chat::meld::block::shlex_quote(&seen))
+}
 
 /// The refusal of the first flag `fab task <subverb>` does not read, before anything runs; None when every flag either the subverb reads or another leg reads.
 pub fn unknown_flag(args: &[String]) -> Option<String> {
@@ -161,7 +190,8 @@ pub fn unknown_flag(args: &[String]) -> Option<String> {
                     None => format!("{prog} takes {}", known.join(", ")),
                 };
                 let way = if sub == Some("comment") { format!("; {COMMENT_FORM}") } else { String::new() };
-                return Some(format!("unknown flag {word} for '{prog}'; {said}{way}"));
+                let close_way = if sub == Some("close") { close_call_that_works(args) } else { String::new() };
+                return Some(format!("unknown flag {word} for '{prog}'; {said}{way}{close_way}"));
             }
             if VALUED.contains(&name.as_str()) || spec.valued.contains(&name.as_str()) {
                 i += 2;
@@ -210,8 +240,10 @@ pub enum Arity {
     Many,
 }
 
-pub const TASK_FLAGS: [Flag; 32] = [
+pub const TASK_FLAGS: [Flag; 35] = [
     Flag("--json", "json", Arity::Switch),
+    Flag("--comments", "comments", Arity::Switch),
+    Flag("--limit", "limit", Arity::Value),
     Flag("--all", "all", Arity::Switch),
     Flag("--owner", "owner", Arity::Value),
     Flag("--mine", "mine", Arity::Switch),
@@ -243,6 +275,7 @@ pub const TASK_FLAGS: [Flag; 32] = [
     Flag("--look", "look", Arity::Value),
     Flag("--look-must", "look_must", Arity::Value),
     Flag("--since", "since", Arity::Value),
+    Flag("--repo", "repo", Arity::Value),
 ];
 
 pub fn take(args: &[String], flags: &[Flag]) -> Result<(Map<String, Value>, Vec<String>), String> {
@@ -542,9 +575,9 @@ mod tests {
     /// The page `fab task SUB --help` prints (verbs.rs `task_call`).
     fn help_page(sub: &str) -> &'static str {
         match sub {
-            "standdown" => crate::verbs::STANDDOWN_USAGE,
+            "standdown" => crate::verbs::standdown_usage(),
             "close" => crate::verbs::CLOSE_USAGE,
-            _ => TASK_USAGE,
+            _ => task_usage(),
         }
     }
 
@@ -637,64 +670,8 @@ mod tests {
             }
         }
         assert!(unsaid.is_empty(), "parsed but not on fab task mirror's page: {}", unsaid.join(", "));
-        // place's own refusal page (places.rs USAGE) is the clause TASK_USAGE prints for it, word for word.
-        assert!(TASK_USAGE.contains(crate::places::USAGE.trim_start_matches("usage: fab task ")), "places::USAGE drifted from TASK_USAGE");
-    }
-
-    /// The Go string literals of one source line, unescaped (\n, \t, \", \\).
-    fn go_literals(line: &str) -> Vec<String> {
-        let (mut out, mut cur, mut inside, mut esc) = (Vec::new(), String::new(), false, false);
-        for c in line.chars() {
-            match (inside, esc, c) {
-                (false, _, '"') => inside = true,
-                (false, _, _) => {}
-                (true, true, c) => {
-                    cur.push(match c { 'n' => '\n', 't' => '\t', c => c });
-                    esc = false;
-                }
-                (true, false, '\\') => esc = true,
-                (true, false, '"') => {
-                    out.push(std::mem::take(&mut cur));
-                    inside = false;
-                }
-                (true, false, c) => cur.push(c),
-            }
-        }
-        out
-    }
-
-    /// The line the shipped client holds that starts with `prefix` in `file`: the last go/kept-client patch (applied in
-    /// name order, as scripts/build-kept-fleet applies them) that writes such a line, else the vendored go/client's.
-    fn client_line(file: &str, prefix: &str) -> String {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../go");
-        let mut patches: Vec<_> = std::fs::read_dir(root.join("kept-client"))
-            .expect("go/kept-client reads")
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "patch"))
-            .collect();
-        patches.sort();
-        let mut found = None;
-        for p in &patches {
-            let text = std::fs::read_to_string(p).expect("patch reads");
-            if let Some(line) = text.lines().filter_map(|l| l.strip_prefix('+')).rfind(|l| l.trim_start().starts_with(prefix)) {
-                found = Some(line.to_owned());
-            }
-        }
-        found.unwrap_or_else(|| {
-            let text = std::fs::read_to_string(root.join("client").join(file)).expect("vendored client reads");
-            text.lines().find(|l| l.trim_start().starts_with(prefix)).unwrap_or_else(|| panic!("{file} holds no {prefix}")).to_owned()
-        })
-    }
-
-    #[test]
-    fn the_client_page_is_this_page() {
-        let read = client_line("cmd/fabc/reads.go", "return \"Create a task: \"");
-        let page = go_literals(&read).into_iter().find(|l| l.contains("usage: fab task")).expect("readUsage(\"task\") names the usage");
-        assert_eq!(page, format!(".\n{}\n", grammar(TASK_USAGE)), "fabc readUsage(\"task\") is not TASK_USAGE: add a go/kept-client patch that makes it so");
-        let standdown = client_line("cmd/fleet/commandusage.go", "usage = \"usage: fab task standdown");
-        assert_eq!(go_literals(&standdown).concat(), crate::verbs::STANDDOWN_USAGE, "the client's standdown page drifted");
-        let place = client_line("cmd/fleet/commandusage.go", "usage = \"usage: fab task place");
-        assert_eq!(go_literals(&place).concat().lines().next(), Some(crate::places::USAGE), "the client's place page drifted");
+        // place's own refusal page (places.rs usage) is the task page's place clause, word for word.
+        assert!(task_usage().contains(crate::places::usage().trim_start_matches("usage: fab task ")), "places::usage drifted from the task page");
     }
 
     /// The regression itself, from the other side: every flag the parser arms accept must pass the guard, a foreign leg

@@ -7,7 +7,6 @@ use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
 use fleetd_bones::Bones;
 use serde_json::{Map, Value};
 
-use super::laneend::LaneRead;
 use super::{secs, values_arc};
 use crate::lane_spawn::{self, Knobs};
 
@@ -16,7 +15,6 @@ pub const TICK: &str = "timer:kernel:tick:lane-spawn";
 pub const FILE: &str = "native-lane-spawn.json";
 
 pub type SeatProjects = std::collections::BTreeMap<String, String>;
-pub type Projects = Arc<dyn Fn() -> Result<SeatProjects, String> + Send + Sync>;
 
 /// Per-seat light lane rows for one pass (`seat -> Ok(rows) | Err(why)`).
 pub type SeatRows = std::collections::BTreeMap<String, Result<Vec<Value>, String>>;
@@ -112,15 +110,4 @@ pub fn mount_snapshot(bones: &Bones, snapshot: LaneSnapshot, global: &Path) -> R
             body: Box::new(tick),
         },
     )
-}
-
-/// Mount the lane-spawn publisher: at start and every `stack.look_s`, the lane census's per-seat rows become
-/// `native-lane-spawn.json` under `<global>/.state/`.
-pub fn mount(bones: &Bones, read: LaneRead, project: Projects, global: &Path) -> Result<(), String> {
-    let snapshot: LaneSnapshot = Arc::new(move || {
-        let seats = read().map_err(|why| format!("the lane census did not read ({why})"))?;
-        let projects = project().map_err(|why| format!("the seat register did not read ({why})"))?;
-        Ok((seats, projects))
-    });
-    mount_snapshot(bones, snapshot, global)
 }

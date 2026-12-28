@@ -3,6 +3,7 @@ use crate::fence::{self, Doc, Fence, Point};
 pub use crate::ledger::Row;
 use crate::ledger::{Fault, Ledger, Stand};
 use crate::settings::Settings;
+use fleetd_infra::intent::PRIORITIES;
 use fleetd_infra::crypto::Sha256Running;
 use fleetd_infra::fs::open_no_follow;
 use fleetd_infra::owner_wait::{self, Written};
@@ -85,8 +86,8 @@ const HISTORY_FRONT_BYTES: usize = 64;
 /// the evicted id string's own heap is counted beside it.
 const HISTORY_EVICTED_BYTES: usize = std::mem::size_of::<String>() + 1;
 
-/// What bounds the fold's history index in its census reading: the two settings `bound_history` enforces.
-pub(crate) const HISTORY_CENSUS_BOUND: &str = "tasks.record_history_max_rows/tasks.record_history_max_bytes";
+/// What bounds the fold's history index in its census reading: the two constants `bound_history` enforces.
+pub(crate) const HISTORY_CENSUS_BOUND: &str = "RECORD_HISTORY_MAX_ROWS/RECORD_HISTORY_MAX_BYTES";
 
 /// Fields kept hot in RAM for a closed (`done` / `abandoned`) native record row: everything bulk scans
 /// (`Record::records`, `Record::items`, `duetruth::offer`, `legacy::pick`, `union::current_with_native`,
@@ -175,7 +176,7 @@ struct Fold {
     #[serde(default)]
     cold_next: HashMap<String, String>,
     /// Latest-first is never evicted; history slots are (oldest first per id), bounded by
-    /// `tasks.record_history_max_rows`/`_max_bytes` — `bound_history` evicts oldest-offset first.
+    /// `RECORD_HISTORY_MAX_ROWS`/`_max_bytes` — `bound_history` evicts oldest-offset first.
     history: HashMap<String, VecDeque<HistorySlot>>,
     /// The ids any row of which carried the door's claim record (`placed`): the rows the placement book follows.
     #[serde(serialize_with = "in_order")]
@@ -209,7 +210,7 @@ fn in_order<S: serde::Serializer>(ids: &HashSet<String>, to: S) -> Result<S::Ok,
     ids.iter().collect::<std::collections::BTreeSet<_>>().serialize(to)
 }
 
-/// `tasks.record_history_max_rows` and `tasks.record_history_max_bytes`.
+/// `RECORD_HISTORY_MAX_ROWS` and `RECORD_HISTORY_MAX_BYTES`.
 type Limits = (usize, usize);
 
 impl Fold {
@@ -232,7 +233,7 @@ impl Fold {
             let (Some(key), Some(request)) = (key, request) else { self.unread += 1; return };
             self.reports.insert(key.to_owned(), (id.clone(), request.to_owned()));
         }
-        // The history index is bounded (tasks.record_history_max_rows/_bytes): once an id has been
+        // The history index is bounded (RECORD_HISTORY_MAX_ROWS/_BYTES): once an id has been
         // evicted, `history()`/`history_between()` permanently refuse it, so subsequent rows on it skip
         // the history index completely rather than accumulating dead slots that starve healthy ids. The
         // `records` map below is untouched (latest row per id is required, never evicted).
@@ -299,7 +300,7 @@ impl Fold {
     }
 
     /// Evict the oldest-offset history ids until the index is back under both bounds
-    /// (`tasks.record_history_max_rows` slots, `tasks.record_history_max_bytes` estimated heap bytes).
+    /// (`RECORD_HISTORY_MAX_ROWS` slots, `RECORD_HISTORY_MAX_BYTES` estimated heap bytes).
     /// `history_fronts` holds each id's oldest retained slot, so the global oldest is one `pop_first`;
     /// once an id is chosen for eviction, its history can never be answered whole again, so its entire
     /// `VecDeque` is dropped from `history` immediately (releasing all of its dead slots and key/entry
@@ -403,6 +404,8 @@ pub struct Record {
     pub(crate) stood: Result<f64, String>,
     /// How long that took.
     pub(crate) opened_s: f64,
+    /// What the writes since the last drain lifted ([`crate::resident::after::lifted_by`]), for `Folds` to post.
+    pub(crate) lifted: std::collections::BTreeSet<String>,
     /// True once the folded tail past `checkpoint_offset` reaches `follow.fold_checkpoint_tail_bytes`.
     #[allow(dead_code)]
     checkpoint_due: bool,
@@ -418,6 +421,7 @@ impl Record {
         Ok(record)
     }
 
+    /// native-only: the record itself
     fn opened(root: &Path, settings: Settings) -> Result<Record, String> {
         let path = root.join(&settings.ledger_file);
         let why = match Self::standing(root, &path, &settings) {
@@ -434,7 +438,7 @@ impl Record {
             root: root.to_path_buf(), fence: Fence::of(path)?, proved_id: None, fold, generation: 0,
             checkpoint_offset: if kept { ledger.offset() } else { 0 },
             checkpoint_whole: ledger.whole().filter(|_| kept).map(|w| w.at),
-            checkpoint_due: false, stood, opened_s: 0.0, ledger, settings,
+            checkpoint_due: false, stood, opened_s: 0.0, lifted: Default::default(), ledger, settings,
         };
         record.refresh()?;
         Ok(record)
@@ -588,7 +592,7 @@ impl Record {
     /// The refusal an evicted id's history readers answer with: names the bound setting and says the
     /// ledger still retains every row, so the caller knows the history exists, just not through this index.
     fn history_evicted_err(&self, id: &str) -> String {
-        format!("{id} history index evicted past tasks.record_history_max_rows or tasks.record_history_max_bytes; the ledger retains every row")
+        format!("{id} history index evicted past its bound of rows or bytes; the ledger retains every row")
     }
 
     pub fn get(&self, id: &str) -> Option<&Row> { self.fold.records.get(id) }
@@ -731,6 +735,7 @@ impl Record {
         // Some writers (producer reports, placement, stamps, goals and the helper pool) only take the ledger
         // lock. Never acquire custody in reverse order here. An atomic read suffices: installing a prepared
         // receipt requires this ledger lock, held from the pre-row read through the custody replacement.
+        let lifted = current.as_ref().and_then(|prev| crate::resident::after::lifted_by(prev, &row));
         let mut fitted = false;
         if let Some(prev) = current.as_ref() {
             let doc = crate::custody::Store::open(self.root(), &self.settings).doc_summary()?;
@@ -755,6 +760,7 @@ impl Record {
         } else {
             self.fenced(&line)?;
         }
+        self.lifted.extend(lifted);
         self.refresh()?;
         Ok(row)
     }
@@ -854,23 +860,24 @@ pub const OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
 
 pub const P0_UNSTATED: &str = "UNSTATED: the filer's own claim (no --owner-asked, no --p0-because)";
 
+/// The labels that are a state of a row and never its rank, though `tasks.labels` may name them.
+const UNRANKED_LABELS: [&str; 3] = [crate::settings::QA_LABEL, crate::settings::ROADMAP_LABEL, "small"];
+
 pub type RankKey = (i64, (u8, String, u64, String));
 
-pub fn rank_key(row: &Row, priorities: &[String], rank: &crate::settings::Rank) -> RankKey {
+pub fn rank_key(row: &Row, labels: &[String]) -> RankKey {
     let slot = row.get("labels").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
-        .filter(|l| !rank.unranked_labels.iter().any(|u| u == l))
-        .filter_map(|l| rank.labels.iter().position(|d| d == l)).min();
+        .filter(|l| !UNRANKED_LABELS.contains(l))
+        .filter_map(|l| labels.iter().position(|d| d == l)).min();
     let first = match slot {
         Some(slot) => -1 - slot as i64,
         None => {
             let mut got = row.get("priority").and_then(Value::as_str);
-            let top = priorities.first().map(String::as_str).unwrap_or("P0");
-            if s(row, "p0_because") == P0_UNSTATED && got == Some(top) {
-                got = [rank.p0_unstated_rank.as_str(), "P1"].into_iter()
-                    .find(|r| priorities.iter().any(|p| p == r))
-                    .or(priorities.last().map(String::as_str));
+            if s(row, "p0_because") == P0_UNSTATED && got == Some(PRIORITIES[0]) {
+                // A top-priority row filed on the filer's word alone orders one rank lower.
+                got = Some(PRIORITIES[1]);
             }
-            got.and_then(|g| priorities.iter().position(|p| p == g)).unwrap_or(priorities.len()) as i64
+            got.and_then(|g| PRIORITIES.iter().position(|p| *p == g)).unwrap_or(PRIORITIES.len()) as i64
         }
     };
     (first, sort_key(s(row, "id")))
@@ -913,7 +920,7 @@ fn said(path: &Path, fault: Fault) -> String {
         Fault::Busy => format!("follow-through ledger unwritable ({})", path.display()),
         Fault::NotPrivate => "native task ledger is not a private regular file".into(),
         Fault::Read(why) => why,
-        Fault::TooBig(cap) => format!("native task event exceeds the ledger cap ({cap} bytes; tasks.archive_trigger_pct)"),
+        Fault::TooBig(cap) => format!("native task event exceeds the ledger cap ({cap} bytes)"),
         Fault::Open(e) => format!("follow-through ledger unwritable ({}): {e}", path.display()),
         Fault::Torn => "the task record ends in a torn row; recovery must complete it before an append".into(),
         Fault::Write(e) => format!("native task record refused the event: {e}"),
@@ -928,7 +935,7 @@ impl Record {
     /// index are measured apart:
     /// - `records_owner`: `records`, `cold`, `cold_next`, `placed`, `claimed_at`, `card_at`, `reports`, `rest_handoffs` under `union::CENSUS_BOUND`.
     /// - `history_owner`: `history`, `history_fronts`, `history_evicted` under
-    ///   `tasks.record_history_max_rows`/`tasks.record_history_max_bytes`.
+    ///   `RECORD_HISTORY_MAX_ROWS`/`RECORD_HISTORY_MAX_BYTES`.
     pub fn census(
         &self,
         records_owner: &str,
@@ -1029,9 +1036,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The history index is bounded by `tasks.record_history_max_rows`/`_max_bytes`. Past a cap the fold evicts
-    /// oldest-offset slots first; an id that lost any refuses its history BY NAME — never a short one — while the
-    /// record itself (latest row per id, `records`) still answers whole. Under the caps nothing evicts.
+    /// The settings of `dir` with a history index small enough for a test to fill.
+    fn bounded(dir: &Path, rows: usize, bytes: usize) -> Settings {
+        let mut st = Settings::load(dir).unwrap();
+        (st.record_history_max_rows, st.record_history_max_bytes) = (rows, bytes);
+        st
+    }
+
+    /// The history index is bounded by `RECORD_HISTORY_MAX_ROWS`/`_max_bytes`. Past a cap the fold evicts oldest-offset
+    /// slots first; an id that lost any refuses its history BY NAME — never a short one — while the record itself
+    /// (latest row per id, `records`) still answers whole. Under the caps nothing evicts.
     #[test]
     fn the_history_index_evicts_past_its_bounds_and_refuses_by_name_never_short() {
         let ledger_rows = |ids: &[(&str, usize)]| {
@@ -1050,28 +1064,27 @@ mod tests {
             }
             lines
         };
-        let open = |tag: &str, settings: &str| {
+        let open = |tag: &str, (rows, bytes): (usize, usize)| {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let dir = std::env::temp_dir().join(format!("fleetd-record-history-bound-{tag}-{}-{nanos}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("follow.jsonl"), ledger_rows(&[("task/1", 8), ("task/2", 8)])).unwrap();
-            std::fs::write(dir.join("settings.json"), settings).unwrap();
-            let rec = Record::open(&dir, Settings::load(&dir).unwrap()).unwrap();
+            let rec = Record::open(&dir, bounded(&dir, rows, bytes)).unwrap();
             (dir, rec)
         };
 
         // Over the row cap: 16 slots folded against a cap of 10 evicts task/1 wholesale (all 8 of its
         // now-unreadable slots dropped immediately), leaving task/2's 8 complete readable slots.
-        let (dir, rec) = open("rows", r#"{"tasks.record_history_max_rows": 10, "tasks.record_history_max_bytes": 1048576}"#);
+        let (dir, rec) = open("rows", (10, 1 << 20));
         assert_eq!(rec.fold.history_slots, 8, "evicting task/1 must drop all its dead slots, leaving only task/2's 8");
         assert!(rec.fold.history_evicted.contains("task/1"), "task/1 lost its oldest slots without being marked evicted");
         assert!(!rec.fold.history.contains_key("task/1"), "evicted task/1 must not retain dead slots in history");
         assert!(!rec.fold.history_evicted.contains("task/2"), "task/2's slots are all newer than the cap reach");
         let err = rec.history("task/1").expect_err("an evicted history answered short");
-        assert!(err.contains("tasks.record_history_max_rows") && err.contains("the ledger retains every row"), "{err}");
+        assert!(err.contains("evicted past its bound") && err.contains("the ledger retains every row"), "{err}");
         let err = rec.history_between("task/1", 0.0, f64::MAX).expect_err("the windowed read must refuse too");
-        assert!(err.contains("tasks.record_history_max_rows"), "{err}");
+        assert!(err.contains("evicted past its bound"), "{err}");
         // task/2 retained whole answers as today; the records map never evicts.
         assert_eq!(rec.history("task/2").unwrap().len(), 8);
         assert_eq!(s(rec.get("task/1").unwrap(), "state"), "open");
@@ -1081,15 +1094,15 @@ mod tests {
 
         // Over the byte cap alone (rows cap high): 100 bytes is under one id's fixed index cost, so
         // every slot evicts as it lands and both histories refuse — the record still answers.
-        let (dir, rec) = open("bytes", r#"{"tasks.record_history_max_rows": 100000, "tasks.record_history_max_bytes": 100}"#);
+        let (dir, rec) = open("bytes", (100_000, 100));
         assert_eq!(rec.fold.history_slots, 0);
         assert!(rec.fold.history_evicted.contains("task/1") && rec.fold.history_evicted.contains("task/2"));
-        assert!(rec.history("task/2").expect_err("byte-cap eviction answered a history").contains("tasks.record_history_max_bytes"));
+        assert!(rec.history("task/2").expect_err("byte-cap eviction answered a history").contains("evicted past its bound"));
         assert!(rec.get("task/1").is_some() && rec.items(true).len() == 2);
         let _ = std::fs::remove_dir_all(&dir);
 
         // Under both caps nothing evicts and history answers whole (the defaults' shape at small scale).
-        let (dir, rec) = open("under", "{}");
+        let (dir, rec) = open("under", (crate::settings::RECORD_HISTORY_MAX_ROWS, crate::settings::RECORD_HISTORY_MAX_BYTES));
         assert_eq!(rec.fold.history_slots, 16);
         assert!(rec.fold.history_evicted.is_empty());
         assert_eq!(rec.history("task/1").unwrap().len(), 8);
@@ -1126,11 +1139,7 @@ mod tests {
         for i in 0..10 { push("task/1", &format!("later-{i}")); }
 
         std::fs::write(dir.join("follow.jsonl"), lines).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"tasks.record_history_max_rows": 6, "tasks.record_history_max_bytes": 1048576}"#,
-        ).unwrap();
-        let rec = Record::open(&dir, Settings::load(&dir).unwrap()).unwrap();
+        let rec = Record::open(&dir, bounded(&dir, 6, 1048576)).unwrap();
 
         assert!(rec.fold.history_evicted.contains("task/1"), "task/1 should be evicted");
         assert!(!rec.fold.history.contains_key("task/1"), "evicted task/1 must not retain or re-accumulate dead slots");
@@ -1143,7 +1152,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Lowering `tasks.record_history_max_rows` or `tasks.record_history_max_bytes` via `Record::reread()`
+    /// Lowering `RECORD_HISTORY_MAX_ROWS` or `RECORD_HISTORY_MAX_BYTES` via `Record::reread()`
     /// must trim the history index immediately without waiting for another ledger row.
     #[test]
     fn reread_with_lowered_history_bounds_immediately_trims_index() {
@@ -1174,11 +1183,7 @@ mod tests {
         assert!(rec.fold.history_evicted.is_empty());
 
         // Lower max_rows without appending any ledger row: task/1 must be trimmed immediately.
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"tasks.record_history_max_rows": 10, "tasks.record_history_max_bytes": 1048576}"#,
-        ).unwrap();
-        rec.reread(Settings::load(&dir).unwrap());
+        rec.reread(bounded(&dir, 10, 1048576));
         assert_eq!(rec.fold.history_slots, 8, "reread must trim history_slots under lowered max_rows immediately");
         assert!(rec.fold.history_evicted.contains("task/1"));
         assert!(!rec.fold.history.contains_key("task/1"));
@@ -1186,11 +1191,7 @@ mod tests {
         assert_eq!(rec.history("task/2").unwrap().len(), 8);
 
         // Lower max_bytes without appending any ledger row: task/2 must also be trimmed immediately.
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"tasks.record_history_max_rows": 100000, "tasks.record_history_max_bytes": 100}"#,
-        ).unwrap();
-        rec.reread(Settings::load(&dir).unwrap());
+        rec.reread(bounded(&dir, 100000, 100));
         assert_eq!(rec.fold.history_slots, 0, "reread must trim history_slots under lowered max_bytes immediately");
         assert!(rec.fold.history.is_empty());
         assert!(rec.fold.history_fronts.is_empty());
@@ -1226,11 +1227,6 @@ mod tests {
             lines.push('\n');
         }
         std::fs::write(dir.join("follow.jsonl"), lines).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"tasks.record_history_max_rows": 512, "tasks.record_history_max_bytes": 262144}"#,
-        ).unwrap();
-
         let tasks = crate::Tasks::open(&dir);
         tasks.with_record(|_| Ok(())).unwrap();
         let readings = fleetd_infra::duty::Duty::census(&tasks);
@@ -1243,8 +1239,8 @@ mod tests {
         assert!(rec.bytes.unwrap_or(0) >= 24_000, "tasks.record must measure the 24 KiB latest row: {rec:?}");
 
         assert_eq!(hist.bound_kind, HISTORY_CENSUS_BOUND, "{hist:?}");
-        assert_eq!(hist.bound, Some(512), "{hist:?}");
-        assert_eq!(hist.bound_bytes, Some(262_144), "{hist:?}");
+        assert_eq!(hist.bound, Some(crate::settings::RECORD_HISTORY_MAX_ROWS), "{hist:?}");
+        assert_eq!(hist.bound_bytes, Some(crate::settings::RECORD_HISTORY_MAX_BYTES as u64), "{hist:?}");
         assert_eq!(hist.entries, 4, "{hist:?}");
         assert!(
             hist.bytes.unwrap_or(u64::MAX) < 5_000,
@@ -1401,6 +1397,138 @@ mod tests {
         let err = tasks.with_record(|_| Ok(())).expect_err("contended lock must return UNKNOWN");
         drop(held);
         assert!(err.contains("UNKNOWN") && err.contains("follow.read_lock_wait_ms"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_lands_behind_a_held_record_lock_and_a_read_names_the_holder() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-lock-holder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = serde_json::json!({
+            "id": "task/1", "kind": "task", "state": "open",
+            "at": 1_700_000_000.0, "created": 1_700_000_000.0, "ev": "add", "by": "tester", "title": "hello"
+        });
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        // The read owes 200 ms and the write owes 5000 ms. The hold is released by a signal, not by a clock, so the
+        // test proves the WAIT each owes without waiting on wall time of its own.
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"follow.read_lock_wait_ms": 200}"#,
+        )
+        .unwrap();
+
+        let tasks = std::sync::Arc::new(crate::Tasks::open(&dir));
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let tasks = std::sync::Arc::clone(&tasks);
+            std::thread::spawn(move || {
+                tasks.with_record_write("tester", move |record| {
+                    record.refresh()?;
+                    // Said from inside the lock: the hold is taken and NAMED by the time this arrives.
+                    let _ = held_tx.send(());
+                    // Held until the caller says so, so the hold outlasts the read's whole wait.
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+            })
+        };
+        held_rx.recv().expect("the holder took the record's lock");
+
+        let err = tasks.with_record(|_| Ok(())).expect_err("a read behind the hold answers UNKNOWN");
+        assert!(err.contains("UNKNOWN") && err.contains("follow.read_lock_wait_ms"), "{err}");
+        assert!(err.contains("tester"), "the refusal must name the holder: {err}");
+        assert!(err.contains("has held it since"), "the refusal must say since when: {err}");
+
+        // The write is issued WHILE the hold is still on, then the hold is released: it must wait past the read's
+        // whole 200 ms and land once, never twice and never as an UNKNOWN.
+        let landed = {
+            let tasks = std::sync::Arc::clone(&tasks);
+            std::thread::spawn(move || {
+                let mut landed = 0;
+                tasks
+                    .with_record_write("writer", |record| {
+                        record.refresh()?;
+                        landed += 1;
+                        Ok(())
+                    })
+                    .expect("a write behind the hold lands");
+                landed
+            })
+        };
+        release_tx.send(()).expect("the holder is told to let go");
+        assert_eq!(landed.join().expect("the write answered"), 1, "the write landed once, never twice");
+        holder.join().expect("the holder's write answered").expect("the holder's write landed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The hold is long enough because of the code under test, not because of a clock: each read spends its whole
+    /// `follow.read_lock_wait_ms` waiting, and the holder is let go only once two of them have given up. The write's
+    /// own bound is what decides: on the read's key it gives up before the hold ends, on the write's key it lands.
+    #[test]
+    fn a_resident_comment_written_behind_a_held_record_lock_lands_once() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-lock-resident-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = serde_json::json!({
+            "id": "task/1", "kind": "task", "state": "open", "rev": 4,
+            "at": 1_700_000_000.0, "created": 1_700_000_000.0, "ev": "add", "by": "tester", "title": "hello"
+        });
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        // Each read owes 200 ms, so two of them hold for about 400 ms: longer than a write bounded by the read's key,
+        // far shorter than one bounded by the write's.
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"follow.read_lock_wait_ms": 200}"#,
+        )
+        .unwrap();
+
+        let tasks = std::sync::Arc::new(crate::Tasks::open(&dir));
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let tasks = std::sync::Arc::clone(&tasks);
+            std::thread::spawn(move || {
+                tasks.with_record_write("tester", move |record| {
+                    record.refresh()?;
+                    // Said from inside the lock: the hold is taken and NAMED by the time this arrives.
+                    let _ = held_tx.send(());
+                    // Held until the test says the reads have given up, so the hold outlasts each of their waits.
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+            })
+        };
+        held_rx.recv().expect("the holder took the record's lock");
+
+        // The write is issued first, so it is waiting while the reads wait beside it.
+        let written = {
+            let tasks = std::sync::Arc::clone(&tasks);
+            std::thread::spawn(move || tasks.end_block("task/1", 4, "UNBLOCKED: what it waits for has ended", 6.0))
+        };
+
+        // Each read answers UNKNOWN and NAMES the hold it waited past: the criterion's "each of the other calls
+        // either writes or names the call that works".
+        for _ in 0..2 {
+            let read = tasks
+                .with_record(|_| Ok(()))
+                .expect_err("a read behind the hold answers UNKNOWN");
+            assert!(read.contains("UNKNOWN") && read.contains("tester"), "the read names the holder: {read}");
+            assert!(read.contains("follow.read_lock_wait_ms"), "a read names the read's key: {read}");
+            assert!(read.contains("has held it since"), "the read says since when: {read}");
+        }
+        release_tx.send(()).expect("the holder is told to let go");
+        holder.join().expect("the holder's write answered").expect("the holder's write landed");
+
+        // The resident's comment lands, once and never twice.
+        assert!(
+            written.join().expect("end_block answered")
+                .expect("the resident's comment lands behind a held record lock")
+        );
+        let row = tasks.row("task/1").expect("the row reads").expect("the row is there");
+        let comments = row.get("comments").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+        assert_eq!(comments.len(), 1, "the comment landed once and never twice: {comments:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1586,13 +1714,8 @@ mod tests {
         }
         std::fs::write(dir.join("follow.jsonl"), &lines).unwrap();
         // Force task/1's history index to evict (cap 4 rows -> task/1's 3 slots evicted while task/2 keeps its 4).
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"tasks.record_history_max_rows": 4, "tasks.record_history_max_bytes": 1048576}"#,
-        )
-        .unwrap();
 
-        let mut rec = Record::open(&dir, Settings::load(&dir).unwrap()).unwrap();
+        let mut rec = Record::open(&dir, bounded(&dir, 4, 1048576)).unwrap();
         assert!(rec.history("task/1").is_err(), "task/1 history must be evicted under cap 4");
         let got: BTreeMap<String, (String, String)> = rec
             .rest_handoffs()

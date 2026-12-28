@@ -21,48 +21,7 @@ pub fn recut_path(global: &Path, seat: &str) -> PathBuf {
 }
 
 const MAX_RECORD_BYTES: u64 = 1 << 20;
-const RECUT_CACHE_CAP: usize = 128;
 const RECUT_RACY_NS: i64 = 2_000_000_000;
-
-type RecutStamp = (u64, u64, u64, i64, i64);
-type RecutCacheMap = std::collections::HashMap<PathBuf, (RecutStamp, Option<Map<String, Value>>)>;
-
-static RECUT_READ_CACHE: std::sync::OnceLock<std::sync::Mutex<RecutCacheMap>> =
-    std::sync::OnceLock::new();
-
-fn settled_recut_stamp(meta: &std::fs::Metadata) -> Option<RecutStamp> {
-    use std::os::unix::fs::MetadataExt as _;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let mtime_ns = meta.mtime().checked_mul(1_000_000_000)?.checked_add(meta.mtime_nsec())?;
-    let ctime_ns = meta.ctime().checked_mul(1_000_000_000)?.checked_add(meta.ctime_nsec())?;
-    let now = i64::try_from(fleetd_infra::time::unix_now_ns()?).ok()?;
-    (i128::from(now) - i128::from(mtime_ns.max(ctime_ns)) > i128::from(RECUT_RACY_NS))
-        .then_some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
-}
-
-/// Process-wide heap census reading for the settled stat-keyed recut read cache.
-pub fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{bytes_of, shallow_hash, Reading};
-    let Some(cache) = RECUT_READ_CACHE.get() else {
-        return Vec::new();
-    };
-    vec![Reading::new(
-        "seats.foldswitch.recut_cache",
-        "foldswitch.rs:RECUT_READ_CACHE",
-        "RECUT_CACHE_CAP",
-    )
-    .bound(RECUT_CACHE_CAP)
-    .read(cache, |r, held| {
-        let bytes: usize = shallow_hash(held)
-            + held
-                .keys()
-                .map(|p| bytes_of(p) as usize + 512)
-                .sum::<usize>();
-        r.entries(held.len()).bytes(bytes as u64).estimate()
-    })]
-}
 
 pub fn read(global: &Path, seat: &str) -> Option<Map<String, Value>> {
     // A seat name is a path component here: one that is not a valid seat name (`../x`, a slash) names no record.
@@ -75,46 +34,6 @@ pub fn read(global: &Path, seat: &str) -> Option<Map<String, Value>> {
     }
     let doc: Value = serde_json::from_slice(&bytes).ok()?;
     doc.as_object().filter(|d| d.get("seat").and_then(Value::as_str) == Some(seat)).cloned()
-}
-
-/// Stat-cached read of a seat's switch record for hot read-only rename/listing callers
-/// (`as_keeper`, `keeper_of`, `recut_led_names`). Enforces a 2 s racy-clean window so any recent
-/// write reads fresh, and never caches missing or unreadable files.
-pub fn read_cached(global: &Path, seat: &str) -> Option<Map<String, Value>> {
-    if !crate::record::valid_name(seat) {
-        return None;
-    }
-    let path = recut_path(global, seat);
-    let pre_stamp = match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_file() => settled_recut_stamp(&m),
-        _ => return None,
-    };
-    if let Some(stamp) = pre_stamp {
-        if let Ok(guard) = RECUT_READ_CACHE.get_or_init(Default::default).lock() {
-            if let Some((held_stamp, cached)) = guard.get(&path) {
-                if *held_stamp == stamp {
-                    return cached.clone();
-                }
-            }
-        }
-    }
-    let (bytes, cut, meta) = fleetd_infra::fs::read_no_follow_meta(&path, MAX_RECORD_BYTES, false).ok()?; // fail-open-allow: recut.read answers None for a record that does not read
-    let parsed = if cut {
-        None
-    } else {
-        serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|v| v.as_object().filter(|d| d.get("seat").and_then(Value::as_str) == Some(seat)).cloned())
-    };
-    if let Some(stamp) = settled_recut_stamp(&meta) {
-        if let Ok(mut guard) = RECUT_READ_CACHE.get_or_init(Default::default).lock() {
-            if guard.len() >= RECUT_CACHE_CAP && !guard.contains_key(&path) {
-                guard.clear();
-            }
-            guard.insert(path, (stamp, parsed.clone()));
-        }
-    }
-    parsed
 }
 
 pub fn active(doc: Option<&Map<String, Value>>) -> bool {
@@ -152,7 +71,7 @@ pub fn keeper_of(global: &Path, seat: &str, session: &str) -> Option<Map<String,
     if session.is_empty() {
         return None;
     }
-    read_cached(global, seat).filter(|d| active(Some(d)) && d.get("keeper_session").and_then(Value::as_str) == Some(session))
+    read(global, seat).filter(|d| active(Some(d)) && d.get("keeper_session").and_then(Value::as_str) == Some(session))
 }
 
 pub fn as_keeper(global: &Path, seat: &str, session: &str) -> String {

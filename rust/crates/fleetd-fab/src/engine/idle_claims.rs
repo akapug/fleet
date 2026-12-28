@@ -11,9 +11,8 @@ use super::{grant_release, now_ms, GrantReleasePolicy, JobEngine};
 use crate::store::{JobRecord, JobState, StoreSnapshot};
 use serde_json::Value;
 
-/// placement.idle_floor_after_s: how long a job runs before its floor may count by its use. 0: never, as before.
-pub(crate) const AFTER_S: &str = "placement.idle_floor_after_s";
-const DEFAULT_AFTER_S: u64 = 300;
+/// How many seconds a job runs before its floor may count by its use: a busy window, so its readings cover its start.
+const AFTER_S: u64 = 300;
 /// node.pin_backfill_s: how long after node.pin_patience_s jobs that end in time still pass a waiting strict pin. 0: none do.
 pub(crate) const PIN_BACKFILL_S: &str = "node.pin_backfill_s";
 const DEFAULT_PIN_BACKFILL_S: u64 = 240;
@@ -30,19 +29,17 @@ impl JobEngine {
     /// window plus placement.learned_claim_margin_cores, at least one core. All of it for p0 and land work, a gate, a timed or
     /// exact ask, a size somebody set, and a job whose use is not read whole.
     pub(super) fn floor_in_use(&self, snap: &StoreSnapshot, job: &JobRecord, held: u32, policy: &GrantReleasePolicy) -> u32 {
-        let count = |key: &str, default: u64| self.live_setting(snap, key).and_then(Value::as_u64).unwrap_or(default);
-        let after = count(AFTER_S, DEFAULT_AFTER_S);
-        if after == 0 || held <= 1 || job.state != JobState::Running || job.priority == "p0" || job.land_priority || Self::declared_gate(policy, &job.extra) { return held; }
+        if held <= 1 || job.state != JobState::Running || job.priority == "p0" || job.land_priority || Self::declared_gate(policy, &job.extra) { return held; }
         if self.elastic_least(self.kind_needs(snap, job), job, policy).is_none() { return held; }
         let (Ok(states), Ok(samples)) = (self.grant_states.lock(), self.cpu_samples.lock()) else { return held };
         let (Some(state), Some(read)) = (states.get(&job.job_id), samples.get(&job.job_id)) else { return held };
         let (Some(since), Some(last)) = (state.running_since_s, read.last()) else { return held };
         let now = now_ms() as f64 / 1000.0;
-        if state.grant_by.is_some() || !grant_release::metered(state) || now - since < after as f64 || !(0.0..=policy.learned_claim_fresh_s).contains(&(now - last.when_s)) { return held; }
+        if state.grant_by.is_some() || !grant_release::metered(state) || now - since < AFTER_S as f64 || !(0.0..=policy.learned_claim_fresh_s).contains(&(now - last.when_s)) { return held; }
         // The readings kept reach back one busy window; a hole in them, or a window not full yet, says nothing.
         let read = grant_release::node_readings(read);
-        if read.first().is_none_or(|first| last.when_s - first.when_s < after.min(policy.busy_window_s) as f64) { return held; }
-        let margin = count(super::LEARNED_CLAIM_MARGIN_CORES, super::DEFAULT_LEARNED_CLAIM_MARGIN_CORES) as f64;
+        if read.first().is_none_or(|first| last.when_s - first.when_s < AFTER_S.min(policy.busy_window_s) as f64) { return held; }
+        let margin = self.live_setting(snap, super::LEARNED_CLAIM_MARGIN_CORES).and_then(Value::as_u64).unwrap_or(super::DEFAULT_LEARNED_CLAIM_MARGIN_CORES) as f64;
         grant_release::peak_rate(read).map_or(held, |peak| held.min((peak + margin).ceil().max(1.0) as u32))
     }
 }

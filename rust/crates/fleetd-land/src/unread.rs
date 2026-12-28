@@ -162,6 +162,53 @@ fn finding(word: &str) -> bool {
 /// So near before or after its bare line a row of the same seat still says what the reading found.
 const BESIDE_MS: u64 = 600_000;
 
+impl Said {
+    /// Whether this row of the same seat stands near its bare `line` and names the commit too.
+    fn beside(&self, line: &Said) -> bool {
+        self.room == line.room && self.at_ms.abs_diff(line.at_ms) <= BESIDE_MS && line.tips.first().is_some_and(|tip| self.tips.iter().any(|t| tip.starts_with(t.as_str())))
+    }
+}
+
+/// Takes out the rows that can change no answer any more: a chat row that stands beside no `fleet land read` line
+/// and is too old for one to come ([bare_reads] asks for nothing else), and each mark of a file but its last.
+pub(crate) fn drop_spent(rows: &mut Vec<Row>) {
+    let mut newest = 0;
+    let mut lines: HashMap<&str, Vec<&Said>> = HashMap::new();
+    for s in rows.iter().filter_map(|r| if let Row::Said(s) = r { Some(s) } else { None }) {
+        newest = newest.max(s.at_ms);
+        if s.line {
+            lines.entry(&s.by).or_default().push(s);
+        }
+    }
+    let mut marked: HashSet<&PathBuf> = HashSet::new();
+    let mut stays: Vec<bool> = rows
+        .iter()
+        .rev()
+        .map(|r| match r {
+            Row::Said(s) => s.line || s.at_ms.saturating_add(6 * BESIDE_MS) >= newest || lines.get(s.by.as_str()).is_some_and(|all| all.iter().any(|line| s.beside(line))),
+            Row::ReadTo { file, .. } => marked.insert(file),
+            Row::Commit(_) | Row::Verdict(_) | Row::Counted { .. } => true,
+        })
+        .collect();
+    rows.retain(|_| stays.pop().unwrap_or(true));
+    rows.shrink_to(rows.len() + rows.len() / 8);
+}
+
+impl Row {
+    /// What it holds beside its own place in a list, for the census of memory.
+    pub(crate) fn text_bytes(&self) -> u64 {
+        let words = |all: &[String]| all.iter().map(|w| size_of::<String>() + w.capacity()).sum::<usize>();
+        let held = match self {
+            Self::Commit(c) => c.parents.capacity() * size_of::<Oid>() + c.seat.capacity() + c.subject.capacity() + c.files.iter().map(|(path, _)| size_of::<(String, u64)>() + path.capacity()).sum::<usize>() + words(&c.names),
+            Self::Verdict(v) => v.by.capacity() + v.tip.capacity() + v.word.capacity() + v.saw.iter().map(|(_, _, subject)| size_of::<(Oid, u64, String)>() + subject.capacity()).sum::<usize>(),
+            Self::ReadTo { file, .. } => file.as_os_str().len(),
+            Self::Said(s) => s.room.capacity() + s.by.capacity() + words(&s.tips),
+            Self::Counted { .. } => 0,
+        };
+        held as u64
+    }
+}
+
 /// The readings by `fleet land read` that are bare, as (seat, commit): none of the seat's lines on the commit names a
 /// file, and no row of the seat in the same room, near one of them, names the commit and a file.
 pub fn bare_reads(rows: &[Row]) -> HashSet<(&str, &str)> {
@@ -177,9 +224,8 @@ pub fn bare_reads(rows: &[Row]) -> HashSet<(&str, &str)> {
     let (mut bare, mut opened) = (HashSet::new(), HashSet::new());
     for line in lines {
         let Some(tip) = line.tips.first() else { continue };
-        let beside = |s: &&Said| s.room == line.room && s.at_ms.abs_diff(line.at_ms) <= BESIDE_MS && s.tips.iter().any(|t| tip.starts_with(t.as_str()));
         let key = (line.by.as_str(), tip.as_str());
-        if line.file || found.get(line.by.as_str()).is_some_and(|all| all.iter().any(beside)) {
+        if line.file || found.get(line.by.as_str()).is_some_and(|all| all.iter().any(|s| s.beside(line))) {
             opened.insert(key);
         } else {
             bare.insert(key);
@@ -266,6 +312,14 @@ fn holds(c: &Commit) -> bool {
 pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     let commits: Vec<&Commit> = rows.iter().filter_map(|r| if let Row::Commit(c) = r { Some(c) } else { None }).collect();
     let at: HashMap<&Oid, usize> = commits.iter().enumerate().map(|(i, c)| (&c.id, i)).collect();
+    let by: HashMap<&str, &str> = log
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::Landed(l) if l.undoes.is_none() => Some((l.place.commit.as_str(), l.author.as_str())),
+            _ => None,
+        })
+        .collect();
+    let seats: Vec<&str> = commits.iter().map(|c| if c.seat.is_empty() { by.get(c.id.as_str()).copied().unwrap_or_default() } else { c.seat.as_str() }).collect();
     let mut own: BTreeMap<&str, usize> = BTreeMap::new();
     let mut rebased: HashMap<(u64, &str), usize> = HashMap::new();
     for (i, c) in commits.iter().enumerate() {
@@ -282,7 +336,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
             group.push(None);
             continue;
         }
-        let same = |p: usize| commits[p].seat == c.seat && commits[p].came_ms == c.came_ms;
+        let same = |p: usize| seats[p] == seats[i] && commits[p].came_ms == c.came_ms;
         let mut under = c.parents.first().and_then(|p| at.get(p)).copied().filter(|p| same(*p));
         while let Some(p) = under.filter(|p| !holds(commits[*p])) {
             under = commits[p].parents.first().and_then(|p| at.get(p)).copied().filter(|p| same(*p));
@@ -304,7 +358,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     let mut found: Vec<Option<u64>> = vec![None; commits.len()];
     let bare = bare_reads(rows);
     let mut says = |i: usize, family: Option<&str>, when: u64, typed: bool, who: &str, finding: bool| {
-        if family.is_some_and(|f| s.family(&commits[i].seat) != Some(f)) {
+        if family.is_some_and(|f| s.family(seats[i]) != Some(f)) {
             read[i] = Some(read[i].map_or(when, |r| r.min(when)));
             if !typed {
                 opened[i] = Some(opened[i].map_or(when, |r| r.min(when)));
@@ -317,6 +371,45 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     };
     let mut held: HashMap<&Oid, (&str, u64)> = HashMap::new();
     let mut no_findings: Vec<(usize, u64)> = Vec::new();
+    // A tip main does not hold can be the one a change was asked with: a squash puts a new commit on main
+    // for it, and a read naming the asked tip is of that commit. Each ask joins the next landing of its
+    // change, so a tip of an earlier landing never counts for a later one.
+    let mut open: HashMap<&ChangeId, &Oid> = HashMap::new();
+    let mut asked_tip: HashMap<&Oid, Vec<(u64, usize)>> = HashMap::new();
+    for e in log {
+        match &e.event {
+            Event::Asked(c) if c.through.is_none() => drop(open.insert(&c.id, &c.tip)),
+            Event::Landed(l) => {
+                if let (Some(tip), Some(&i)) = (open.remove(&l.change), at.get(&l.place.commit)) {
+                    asked_tip.entry(tip).or_default().push((e.seq, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    // A tip main holds names its own work at any time. Only after landing can it also name
+    // the merge's own work (tasks/15940, 15986). An absent tip still names its squash even
+    // when read before landing. Use log order for both reads and findings, not seat clocks.
+    let groups_of = |tip: &Oid, seq: u64| {
+        let mut gs: Vec<usize> = Vec::new();
+        let direct = at.get(tip).copied();
+        let named = asked_tip.get(tip).into_iter().flatten()
+            .filter(|(landed, _)| direct.is_none() || *landed < seq)
+            .map(|&(_, i)| i)
+            .filter(|&i| Some(i) != direct)
+            .chain(direct);
+        for i in named {
+            if let Some(g) = group[i] {
+                gs.push(g);
+            }
+            if let Some(p2) = commits[i].parents.get(1).and_then(|p| at.get(p)).and_then(|pi| group[*pi]) {
+                if !gs.contains(&p2) {
+                    gs.push(p2);
+                }
+            }
+        }
+        gs
+    };
     for e in log {
         match &e.event {
             Event::Reading { change, by, until_ms, .. } => drop(held.insert(change, (by, *until_ms))),
@@ -329,36 +422,14 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
             // One table of families for builder and reader: a seat record names some models by their seat.
             // Accept either a commit of the lane (groups) OR the merge commit on main (via its second parent).
             Event::Read { tip, by, .. } => {
-                let mut gs: Vec<usize> = Vec::new();
-                if let Some(&i) = at.get(tip) {
-                    if let Some(g) = group[i] {
-                        gs.push(g);
-                    }
-                    if let Some(p2) = commits[i].parents.get(1).and_then(|p| at.get(p)).and_then(|pi| group[*pi]) {
-                        if !gs.contains(&p2) {
-                            gs.push(p2);
-                        }
-                    }
-                }
                 let typed = bare.contains(&(by.split(' ').next().unwrap_or(by), tip.as_str()));
-                gs.into_iter().flat_map(|g| &groups[g]).for_each(|i| says(*i, s.family(by), e.at_ms, typed, by, false));
+                groups_of(tip, e.seq).into_iter().flat_map(|g| &groups[g]).for_each(|i| says(*i, s.family(by), e.at_ms, typed, by, false));
             }
             Event::Beat { did, .. } => {
                 if let Some(no) = crate::words::no(did) {
-                    let mut gs: Vec<usize> = Vec::new();
-                    if let Some(&i) = at.get(&no.tip) {
-                        if let Some(g) = group[i] {
-                            gs.push(g);
-                        }
-                        if let Some(p2) = commits[i].parents.get(1).and_then(|p| at.get(p)).and_then(|pi| group[*pi]) {
-                            if !gs.contains(&p2) {
-                                gs.push(p2);
-                            }
-                        }
-                    }
                     let fam = s.family(seat_of(&no.by));
-                    for i in gs.into_iter().flat_map(|g| &groups[g]) {
-                        if fam.is_some_and(|f| s.family(&commits[*i].seat) != Some(f)) {
+                    for i in groups_of(&no.tip, e.seq).into_iter().flat_map(|g| &groups[g]) {
+                        if fam.is_some_and(|f| s.family(seats[*i]) != Some(f)) {
                             no_findings.push((*i, e.at_ms));
                         }
                     }
@@ -385,7 +456,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     }
     let mut gone = vec![false; commits.len()];
     for (i, c) in commits.iter().enumerate() {
-        c.names.iter().filter_map(|n| starting(n)).for_each(|named| says(named, s.family(&c.seat), c.came_ms, false, &c.seat, false));
+        c.names.iter().filter_map(|n| starting(n)).for_each(|named| says(named, s.family(seats[i]), c.came_ms, false, seats[i], false));
         if let Some(out) = c.reverts.as_ref().and_then(|r| at.get(r)) {
             (gone[i], gone[*out]) = (true, true);
         }
@@ -427,10 +498,18 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         }
     }
     let mut out = Count { all: groups.len(), ..Count::default() };
+    // The merge that carried each landing in, by the group's tip: a reader may name a change by its merge sha.
+    let mut merge_of: HashMap<&Oid, Oid> = HashMap::new();
     for e in log {
         let Event::Landed(l) = &e.event else { continue };
         under(&l.place.parent, &mut done);
         let brought: Vec<usize> = under(&l.place.commit, &mut done).into_iter().filter(|i| group[*i].is_some() && !gone[*i]).collect();
+        for &i in &brought {
+            if let Some(g) = group[i] {
+                // The last landing's merge is the one that stands: a re-do supersedes the one before it.
+                merge_of.insert(&commits[groups[g][groups[g].len() - 1]].id, l.place.commit.clone());
+            }
+        }
         if out_commits.contains(&l.place.commit) {
             for &i in &brought {
                 gone[i] = true;
@@ -489,14 +568,21 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         // The whole change, read or not: a day's sample is drawn from these, so its rank is of all of it.
         let every: Vec<&(String, u64)> = alive.iter().flat_map(|i| &commits[*i].files).filter(|(path, _)| !marks[path.as_str()].0).collect();
         let (dangers, rank) = dangers_of(&every);
+        // The merge that carried it in is named with it, so a reader may name the change by its merge sha.
+        let mut named_commits: Vec<Oid> = alive.iter().map(|i| commits[*i].id.clone()).collect();
+        if let Some(merge) = merge_of.get(&last.id) {
+            if !named_commits.contains(merge) {
+                named_commits.push(merge.clone());
+            }
+        }
         out.landings.push(Landing {
             id: last.id.clone(),
             came_ms: last.came_ms,
-            seat: last.seat.clone(),
+            seat: seats[tip].to_owned(),
             subject: last.subject.clone(),
             dangers,
             rank,
-            commits: alive.iter().map(|i| commits[*i].id.clone()).collect(),
+            commits: named_commits,
             read_by: alive.iter().flat_map(|i| read_by[*i].iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect(),
             found_ms: alive.iter().filter_map(|i| found[*i]).min(),
             read: alive.iter().all(|i| read[*i].is_some()),
@@ -516,7 +602,7 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
         out.unread.push(Change {
             id: last.id.clone(),
             came_ms: last.came_ms,
-            seat: last.seat.clone(),
+            seat: seats[tip].to_owned(),
             subject: last.subject.clone(),
             commits: left.iter().map(|c| c.id.clone()).collect(),
             lines: files.iter().map(|(_, n)| n).sum(),

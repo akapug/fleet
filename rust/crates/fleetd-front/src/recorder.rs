@@ -1,3 +1,12 @@
+//! WHO PASSES AND WHO IS REFUSED: beside the hour files the writer keeps one small table (fleetd-release release_follow_callers.rs),
+//! a row for each form of call and unit of caller with how often it passed and was refused under which version. The release
+//! follower reads it while a version is on trial; it never reads an hour file. A line says `refused` where the answer turns its caller away, and
+//! `rc` where a command ended with another code than 0.
+//!
+//! NEVER IN THE WAY: `offer` runs after the answer left (one lock, two bounds, a push); hashing, redaction and the disk are the
+//! writer thread's. Every SETTINGS_S the writer reads its settings again. The cap is
+//! `fleetd.front_record_day_bytes`; past it the oldest hour goes first, and an hour that alone passes it stops being written
+//! until the next. A cap of 0 records nothing (the rollback).
 
 use crate::settings::{until_view, SETTINGS_FILE};
 use fleetd_infra::crypto::sha256_hex;
@@ -5,6 +14,7 @@ use fleetd_infra::fs::{open_no_follow, read_no_follow, read_regular, replace_uns
 use fleetd_infra::pyjson::{dumps, dumps_spaced, PyJson};
 use fleetd_infra::regex::{python, Regex};
 use fleetd_infra::time::{civil_from_days, now_epoch as now};
+use fleetd_release::release_follow_callers::Callers;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -17,27 +27,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const DAY_BYTES_KEY: &str = "fleetd.front_record_day_bytes";
-pub const CANARY_BYTES_KEY: &str = "fleetd.front_record_canary_bytes";
-pub const FULL_DAY_KEY: &str = "fleetd.front_record_full_day";
-pub const CANARY_CALLS_KEY: &str = "fleetd.front_record_canary_min_calls";
 pub const ALLOW_KEY: &str = "fleetd.front_record_allow";
-pub const CANARY_RECEIPT: &str = "artifacts/fleet/runtime-record/canary.json";
-pub const CANARY_S: f64 = 24.0 * 3600.0;
-const CANARY_CALLS: u64 = 10000;
-/// The receipt's shape; one of another version is not read as evidence.
-pub const CANARY_VERSION: u64 = 2;
 /// The record shape a replay reads.
 pub const VERSION: u64 = 1;
 /// Calls held for the writer before a new one is dropped and counted, and the bytes they may hold.
 pub const QUEUE_MAX: usize = 4096;
 pub const QUEUE_BYTES: usize = 64 << 20;
-/// How often the writer reads its settings again and, while on, rewrites the receipt.
+/// How often the writer reads its settings again.
 pub const SETTINGS_S: Duration = Duration::from_secs(5);
 /// The journal's folder under the fleet global dir.
 pub const FOLDER: &str = ".state/frontrecord";
-/// The mark in the record folder naming the canary window this recorder began (`canary`), and who wrote it.
-const PRODUCER_MARK: &str = "canary-producer.json";
-const PRODUCER: &str = "current fleetd-front";
 /// What a record says of the files its call wrote (the declared divergence above).
 const TOUCHED_WHY: &str = "fleet duties do not report per-call file writes: the files this call wrote are unmeasured";
 const PACK_NONE: &str = "fleetd-front does not ship a state packer in fleet 0.1";
@@ -62,6 +61,13 @@ const VERB_WORDS: usize = 3;
 const KEY_MEMBERS: [&str; 2] = ["key", "keys"];
 /// Flag names, and other words' kinds, a record keeps of one command call.
 const SHAPE_MAX: usize = 24;
+/// The table of callers is written at most once in this many settings periods.
+const CALLERS_EVERY: u32 = 6;
+/// Refusals that judge no request: the front had no time, no room or no sure identity for it, and the same call passes later.
+const NOT_JUDGED: [&str; 11] = [
+    "handler_deadline", "hook_deadline", "hook_unavailable", "work_saturated", "too_many_waits", "page_expired", "authority_lost",
+    "authority_unconfirmed", "identity_snapshot_stale", "identity_snapshot_unconfirmed", "STORE_CLOSED",
+];
 
 struct Patterns {
     op: Regex,
@@ -115,6 +121,13 @@ fn auth_hit(name: &str) -> bool {
 
 fn secret_name(name: &str) -> bool {
     patterns().name.is_match(name) || auth_hit(name)
+}
+
+/// Whether a word's text is shaped like a credential (a private key, an API token, a JWT): the same
+/// value pattern the recorder redacts by. A caller that must not send a typed secret on (the refusal
+/// notice naming a refused command) asks this instead of keeping its own list.
+pub fn looks_like_secret(text: &str) -> bool {
+    !text.is_empty() && patterns().value.is_match(text)
 }
 
 fn members<'a>(value: &'a Value, depth: usize, out: &mut Vec<(&'a str, Option<&'a str>)>) -> bool {
@@ -226,20 +239,32 @@ fn word_kind(word: &str) -> &'static str {
     }
 }
 
-/// A command call's form: its flag names (cut at `=`, sorted, once each) and the kind of every other word, in order.
+/// A command call's form: its flag names (before `--`, cut at `=`, sorted, once each) and the kind of every other word, in order.
 fn command_shape(words: &[String]) -> PyJson {
     let mut flags = BTreeSet::new();
     let mut kinds = Vec::new();
+    let mut positional = false;
     for word in words {
-        let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
-        if patterns().flag.is_match(name) {
-            flags.insert(name);
-        } else if kinds.len() < SHAPE_MAX {
+        if !positional && word == "--" {
+            positional = true;
+        } else if !positional {
+            let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+            if patterns().flag.is_match(name) && !looks_like_secret(name) {
+                flags.insert(name);
+                continue;
+            }
+        }
+        if kinds.len() < SHAPE_MAX {
             kinds.push(PyJson::str(word_kind(word)));
         }
     }
     let flags = flags.into_iter().take(SHAPE_MAX).map(PyJson::str).collect();
     PyJson::Object(vec![("flags".to_owned(), PyJson::Array(flags)), ("kinds".to_owned(), PyJson::Array(kinds))])
+}
+
+/// Whether a hook event or tool name (including any `__`-delimited MCP segment) is shaped like a credential.
+fn hook_looks_like_secret(name: &str) -> bool {
+    looks_like_secret(name) || name.split("__").any(looks_like_secret)
 }
 
 /// A hook call's event and tool names, each only when it looks like one; nothing else of its payload is read.
@@ -248,10 +273,13 @@ fn hook_form(fields: &Map<String, Value>) -> Option<PyJson> {
     let payload = fields.get("payload");
     let member = |name: &str| payload.and_then(|doc| doc.get(name)).and_then(Value::as_str);
     let event = fields.get("event").and_then(Value::as_str).or_else(|| member("hook_event_name"));
-    let form: Vec<(String, PyJson)> = [("event", event.filter(|e| p.event.is_match(e))), ("tool", member("tool_name").filter(|t| p.tool.is_match(t)))]
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|v| (k.to_owned(), PyJson::str(v))))
-        .collect();
+    let form: Vec<(String, PyJson)> = [
+        ("event", event.filter(|e| p.event.is_match(e) && !hook_looks_like_secret(e))),
+        ("tool", member("tool_name").filter(|t| p.tool.is_match(t) && !hook_looks_like_secret(t))),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|v| (k.to_owned(), PyJson::str(v))))
+    .collect();
     (!form.is_empty()).then_some(PyJson::Object(form))
 }
 
@@ -357,6 +385,58 @@ fn canonical_len(value: &Value) -> usize {
 struct AnswerOk {
     #[serde(default)]
     ok: Option<Value>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+/// What a command answers inside an ok answer: its exit code and what it wrote to stderr.
+#[derive(serde::Deserialize)]
+struct Command {
+    data: CommandEnd,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct CommandEnd {
+    rc: i64,
+    notes: Vec<String>,
+    err: Vec<String>,
+}
+
+impl CommandEnd {
+    /// A hook's verdict is an answer, never a refusal of the hook.
+    fn of(op: &str, body: &[u8]) -> CommandEnd {
+        let read = (!matches!(op, "hook" | "hook.policy")).then(|| serde_json::from_slice::<Command>(body).ok()).flatten();
+        read.map(|c| c.data).unwrap_or_default()
+    }
+
+    /// It turned its caller away: with the exit code of a call it does not take (2), or for a right it names as missing. Any
+    /// other end but 0 is what the command found.
+    fn refused(&self) -> bool {
+        self.rc == 2 || self.rc != 0 && self.notes.iter().chain(&self.err).any(|line| crate::refusal_notice::looks_like_missing_right(line))
+    }
+}
+
+/// The form of a recorded call in words, from its record alone, so it says no more than the record does. A name no program of
+/// ours would send is `?`.
+fn form_of(doc: &[(&'static str, PyJson)]) -> String {
+    let at = |key: &str| doc.iter().find(|(name, _)| *name == key).map(|(_, value)| value);
+    let plain = |word: &str| {
+        let fits = word.len() <= 64 && word.bytes().all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'.' | b'-'));
+        if fits && !looks_like_secret(word) { word.to_owned() } else { "?".to_owned() }
+    };
+    let mut words: Vec<String> = ["op", "verb"].into_iter().filter_map(|key| at(key)?.as_str().map(plain)).collect();
+    if let Some(PyJson::Object(hook)) = at("hook") {
+        words.extend(hook.iter().filter_map(|(_, name)| name.as_str().filter(|n| !hook_looks_like_secret(n)).map(str::to_owned)));
+    }
+    if let Some(PyJson::Object(fields)) = at("fields") {
+        let names: BTreeSet<String> = fields.iter().map(|(name, _)| plain(name)).take(SHAPE_MAX).collect();
+        words.push(format!("[{}]", names.into_iter().collect::<Vec<_>>().join(" ")));
+    }
+    if let Some(PyJson::Array(flags)) = at("shape").and_then(|shape| shape.get("flags")) {
+        words.extend(flags.iter().filter_map(|flag| flag.as_str().filter(|f| !looks_like_secret(f)).map(str::to_owned)));
+    }
+    words.join(" ")
 }
 
 pub fn hour_of(epoch: f64) -> String {
@@ -414,13 +494,12 @@ fn setting(stored: &Map<String, Value>, key: &str) -> Option<Value> {
 struct Knobs {
     cap: u64,
     allow: HashSet<String>,
-    min_calls: u64,
 }
 
 impl Knobs {
     /// The recorder's settings, failing CLOSED: an override file that exists and does not read as a JSON object, or a recorder key whose override the catalog's law refuses, is a cap of 0, so nothing is recorded until they read again.
     fn read(file: &Path) -> Knobs {
-        let off = Knobs { cap: 0, allow: HashSet::new(), min_calls: CANARY_CALLS };
+        let off = Knobs { cap: 0, allow: HashSet::new() };
         let stored = match read_regular(file) {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(map)) => until_view(&map, now()),
@@ -430,12 +509,9 @@ impl Knobs {
             Err(_) => return off,
         };
         let read = || -> Option<Knobs> {
-            let day = setting(&stored, DAY_BYTES_KEY)?.as_u64()?;
-            let canary = setting(&stored, CANARY_BYTES_KEY)?.as_u64()?;
-            let full_day = setting(&stored, FULL_DAY_KEY)?.as_bool()?;
+            let cap = setting(&stored, DAY_BYTES_KEY)?.as_u64()?;
             let allow = setting(&stored, ALLOW_KEY)?.as_array()?.iter().map(|s| s.as_str().map(str::to_owned)).collect::<Option<_>>()?;
-            let min_calls = setting(&stored, CANARY_CALLS_KEY)?.as_u64()?.max(1);
-            Some(Knobs { cap: if full_day { day } else { day.min(canary) }, allow, min_calls })
+            Some(Knobs { cap, allow })
         };
         read().unwrap_or(off)
     }
@@ -444,7 +520,6 @@ impl Knobs {
 /// Where a recorder writes and what it reads.
 pub struct Paths {
     pub folder: PathBuf,
-    pub receipt: Option<PathBuf>,
     pub settings: PathBuf,
     pub home: String,
     pub state_root: String,
@@ -458,7 +533,6 @@ impl Paths {
         };
         Paths {
             folder: fleet_global.join(FOLDER),
-            receipt: Some(fleet_global.join(CANARY_RECEIPT)),
             settings: global.join(SETTINGS_FILE),
             home: home.to_string_lossy().into_owned(),
             state_root: state_root.to_string_lossy().into_owned(),
@@ -574,7 +648,6 @@ struct Shared {
     on: AtomicBool,
     queue: Mutex<Queue>,
     ready: Condvar,
-    offer_errors: AtomicU64,
     counts: Mutex<BTreeMap<String, u64>>,
     hour_files: AtomicUsize,
     allow_len: AtomicUsize,
@@ -586,6 +659,7 @@ impl Shared {
         *self.counts.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_owned()).or_default() += by;
     }
 
+    #[cfg(test)]
     fn count(&self, name: &str) -> u64 {
         self.counts.lock().unwrap_or_else(|e| e.into_inner()).get(name).copied().unwrap_or(0)
     }
@@ -608,7 +682,6 @@ impl Recorder {
             on: AtomicBool::new(knobs.cap > 0),
             queue: Mutex::new(Queue::default()),
             ready: Condvar::new(),
-            offer_errors: AtomicU64::new(0),
             counts: Mutex::new(BTreeMap::new()),
             hour_files: AtomicUsize::new(0),
             allow_len: AtomicUsize::new(knobs.allow.len()),
@@ -653,7 +726,6 @@ impl Recorder {
         }
         let size = offer.body.len().saturating_add(offer.request_bytes);
         let Ok(mut q) = self.shared.queue.lock() else {
-            self.shared.offer_errors.fetch_add(1, Ordering::Relaxed);
             return false;
         };
         if q.closed {
@@ -701,9 +773,7 @@ impl Recorder {
     /// The recorder's counters (written, dropped_queue, dropped_cap, hours_deleted, redacted, ...).
     #[cfg(test)]
     fn counts(&self) -> BTreeMap<String, u64> {
-        let mut out = self.shared.counts.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        out.insert("offer_errors".into(), self.shared.offer_errors.load(Ordering::Relaxed));
-        out
+        self.shared.counts.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Live `(queue_items, queue_bytes, counts_len, writer_sizes_len, allow_len, cap_bytes)` for the heap census.
@@ -729,7 +799,7 @@ impl Recorder {
     }
 }
 
-/// The writer thread's state: the open hour, the folder's sizes, the seq, and the canary's last reads.
+/// The writer thread's state: the open hour, the folder's sizes and the seq.
 struct Writer {
     shared: Arc<Shared>,
     knobs: Knobs,
@@ -739,9 +809,10 @@ struct Writer {
     sizes: BTreeMap<String, u64>,
     stopped_hour: Option<String>,
     seq: u64,
-    canary_last: Option<f64>,
-    canary_written: u64,
-    canary_errors: u64,
+    callers: Callers,
+    /// The table of callers is to be written: a call was refused, an hour began, or this process has not written it yet.
+    callers_due: bool,
+    callers_at: Instant,
 }
 
 impl Writer {
@@ -756,9 +827,9 @@ impl Writer {
             sizes: BTreeMap::new(),
             stopped_hour: None,
             seq: 0,
-            canary_last: None,
-            canary_written: 0,
-            canary_errors: 0,
+            callers: Callers::new(fleetd_infra::proc::own_release().unwrap_or_else(|| "unknown".to_owned()), now() as u64),
+            callers_due: true,
+            callers_at: Instant::now(),
         }
     }
 
@@ -776,7 +847,8 @@ impl Writer {
                     q = self.shared.ready.wait_timeout(q, remaining).unwrap_or_else(|e| e.into_inner()).0;
                 }
                 if q.closed && q.items.is_empty() {
-                    return;
+                    drop(q);
+                    return self.keep_callers();
                 }
                 let batch: Vec<(f64, Offer)> = q.items.drain(..).collect();
                 q.held = 0;
@@ -790,14 +862,16 @@ impl Writer {
             fleetd_infra::dutyio::fold("front-record", || self.step(batch, gap, tick_due));
             if tick_due {
                 read_at = Instant::now();
+                if self.callers_due && self.callers_at.elapsed() >= period * CALLERS_EVERY {
+                    self.keep_callers();
+                }
             }
             self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
         }
     }
 
     /// Execute one writer pass: when a tick is due, refresh settings before writing so a live
-    /// rollback (`cap = 0`) takes effect before the batch lands, write the drained gap/batch, then
-    /// rewrite the canary receipt so the receipt reflects the calls just written in this pass.
+    /// rollback (`cap = 0`) takes effect before the batch lands, then write the drained gap/batch.
     fn step(&mut self, batch: Vec<(f64, Offer)>, gap: u64, tick_due: bool) {
         if tick_due {
             self.refresh_knobs();
@@ -809,10 +883,32 @@ impl Writer {
         let units: Vec<String> = batch.iter().map(|(_, offer)| offer.from.as_ref().map_or("unknown", |from| from.unit()).to_owned()).collect();
         for ((at, offer), unit) in batch.into_iter().zip(units) {
             let doc = self.record(offer, unit);
+            self.count_caller(at, &doc);
             self.write(at, doc);
         }
-        if tick_due {
-            self.tick_canary(now());
+    }
+
+    /// Count a recorded call as passed or refused; one the front did not judge, a command that ended otherwise, and a record cut to
+    /// its op are neither.
+    fn count_caller(&mut self, at: f64, doc: &[(&'static str, PyJson)]) {
+        let holds = |key: &str| doc.iter().any(|(name, value)| *name == key && *value == PyJson::Bool(true));
+        let refused = holds("refused");
+        let Some(PyJson::Str(by)) = doc.iter().find(|(name, _)| *name == "unit").map(|(_, by)| by) else { return };
+        if self.knobs.cap > 0 && (refused || holds("answer_ok") && !doc.iter().any(|(name, _)| *name == "rc")) {
+            self.callers.count(by, &form_of(doc), refused, at as u64);
+            self.callers_due |= refused;
+        }
+    }
+
+    /// Add what was counted to the table on disk; what could not be written is kept for the next time.
+    fn keep_callers(&mut self) {
+        if self.knobs.cap == 0 || self.callers.rows.is_empty() {
+            return;
+        }
+        self.callers_at = Instant::now();
+        match self.callers.save(&self.shared.paths.folder, now() as u64) {
+            Ok(()) => self.callers_due = false,
+            Err(_) => self.shared.bump("writer_errors", 1),
         }
     }
 
@@ -821,21 +917,6 @@ impl Writer {
         self.shared.on.store(self.knobs.cap > 0, Ordering::Relaxed);
         self.shared.allow_len.store(self.knobs.allow.len(), Ordering::Relaxed);
         self.shared.cap_bytes.store(self.knobs.cap, Ordering::Relaxed);
-    }
-
-    fn tick_canary(&mut self, now: f64) {
-        if self.knobs.cap > 0 {
-            self.canary(now);
-        } else {
-            self.canary_last = None;
-        }
-    }
-
-    /// Every SETTINGS_S: read the settings again and, while on, rewrite the receipt.
-    #[cfg(test)]
-    fn tick(&mut self, now: f64) {
-        self.refresh_knobs();
-        self.tick_canary(now);
     }
 
     /// Whether anything of this op's values is written: only then are they scanned and digested.
@@ -862,6 +943,10 @@ impl Writer {
             return vec![("op", PyJson::opt(op)), ("redacted", PyJson::Str(why))];
         }
         let op = op.unwrap_or_default();
+        let end = CommandEnd::of(op, &offer.body);
+        let refused = end.refused() || answer_ok.as_ref().is_some_and(|a| {
+            a.ok == Some(Value::Bool(false)) && !a.error.as_ref().and_then(Value::as_str).is_some_and(|why| NOT_JUDGED.contains(&why))
+        });
         let mut doc = vec![("op", PyJson::str(op))];
         if let Some(verb) = offer.verb.as_deref().filter(|v| !v.is_empty()) {
             doc.push(("verb", PyJson::str(verb)));
@@ -913,6 +998,12 @@ impl Writer {
             doc.push(("answer_norm", PyJson::Str(sha256_hex(&canonical(&normalize(answer, &self.anchor))))));
         }
         doc.push(("answer_ok", answer_ok.and_then(|a| a.ok).as_ref().map_or(PyJson::Null, PyJson::from)));
+        if end.rc != 0 {
+            doc.push(("rc", PyJson::int(end.rc)));
+        }
+        if refused {
+            doc.push(("refused", PyJson::Bool(true)));
+        }
         if let Some(answer) = answer.as_ref().filter(|_| self.allowed(op, "answer")) {
             doc.push(("answer", PyJson::from(answer)));
         }
@@ -930,7 +1021,6 @@ impl Writer {
         if self.hour.as_deref() == Some(hour.as_str()) && self.file.is_none() {
             return self.shared.bump("writer_errors", 1);
         }
-        let call = doc.first().is_some_and(|(k, _)| *k == "op");
         let seq = self.seq + 1;
         let mut pairs = vec![("seq".to_owned(), PyJson::int(seq as i64)), ("at".to_owned(), PyJson::Float(round_to(at, 6)))];
         pairs.extend(doc.into_iter().map(|(k, v)| (k.to_owned(), v)));
@@ -967,9 +1057,6 @@ impl Writer {
         *self.sizes.entry(name).or_default() += row_bytes;
         self.shared.hour_files.store(self.sizes.len(), Ordering::Relaxed);
         self.shared.bump("written", 1);
-        if call {
-            self.shared.bump("written_calls", 1);
-        }
     }
 
     fn total(&self) -> u64 {
@@ -1052,6 +1139,7 @@ impl Writer {
     /// Open the hour and account for its actual file sizes, including a partial header or a replaced index.
     fn rotate(&mut self, hour: &str, header: &str, index: &str) {
         self.hour = Some(hour.to_owned());
+        self.callers_due = true;
         let name = format!("{hour}.jsonl");
         let folder = &self.shared.paths.folder;
         let _ = fs::DirBuilder::new().mode(0o700).recursive(true).create(folder);
@@ -1091,76 +1179,6 @@ impl Writer {
         }
         self.seq = names.iter().rev().find_map(|name| last_seq(&self.shared.paths.folder.join(name))).unwrap_or(0);
     }
-
-    fn canary(&mut self, now: f64) {
-        let Some(receipt) = self.shared.paths.receipt.clone() else {
-            return;
-        };
-        let mark_path = self.shared.paths.folder.join(PRODUCER_MARK);
-        let began: Option<Value> = read_regular(&mark_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(|m| m.get("producer").and_then(Value::as_str) == Some(PRODUCER))
-            .and_then(|m| m.get("window_start").cloned());
-        let held = read_regular(&receipt)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(|v| fleetd_infra::json::py_eq_int(v.get("v"), CANARY_VERSION as i64))
-            .filter(|v| began.is_some() && v.get("window_start") == began.as_ref())
-            .unwrap_or(Value::Null);
-        let mut enabled_s = held.get("enabled_s").and_then(Value::as_f64).unwrap_or(0.0);
-        let mut calls = held.get("calls").and_then(Value::as_f64).unwrap_or(0.0) as u64;
-        let mut errors_total = held.get("errors_total").and_then(Value::as_f64).unwrap_or(0.0) as u64;
-        let mut window_start = held.get("window_start").filter(|w| w.is_number()).map_or(PyJson::Float(now), PyJson::from);
-        if let Some(last) = self.canary_last {
-            enabled_s += (now - last).clamp(0.0, 2.0 * self.shared.period.as_secs_f64());
-        }
-        self.canary_last = Some(now);
-        let written = self.shared.count("written_calls");
-        calls += written.saturating_sub(self.canary_written);
-        self.canary_written = written;
-        let errors = self.shared.offer_errors.load(Ordering::Relaxed)
-            + ["readback_errors", "dropped_queue", "writer_errors"].iter().map(|k| self.shared.count(k)).sum::<u64>();
-        let new_errors = errors.saturating_sub(self.canary_errors);
-        self.canary_errors = errors;
-        if new_errors > 0 {
-            errors_total += new_errors;
-            (enabled_s, calls, window_start) = (0.0, 0, PyJson::Float(now));
-        }
-        let floor = self.knobs.min_calls.max(1);
-        let verdict = if enabled_s >= CANARY_S && calls >= floor {
-            format!("pass: {:.1} h enabled, {calls} calls observed, 0 recorder errors on the call's path", enabled_s / 3600.0)
-        } else {
-            format!(
-                "pending: {:.2} h of {} h enabled, {calls} of {floor} calls observed, 0 errors since the window began",
-                enabled_s / 3600.0,
-                (CANARY_S / 3600.0) as u64
-            )
-        };
-        // json.dumps(doc, sort_keys=True): the members in sorted order, Python's default separators.
-        let doc = PyJson::obj([
-            ("at", PyJson::Float(now)),
-            ("calls", PyJson::int(calls as i64)),
-            ("enabled_s", PyJson::Float(round_to(enabled_s, 3))),
-            ("errors_total", PyJson::int(errors_total as i64)),
-            ("key", PyJson::str(FULL_DAY_KEY)),
-            ("min_calls", PyJson::int(floor as i64)),
-            ("v", PyJson::int(CANARY_VERSION as i64)),
-            ("verdict", PyJson::Str(verdict)),
-            ("window_start", window_start.clone()),
-        ]);
-        let mark = serde_json::json!({"producer": PRODUCER, "window_start": serde_json::from_str::<Value>(&dumps(&window_start)).unwrap_or(Value::Null)});
-        // Periodic telemetry receipt and its producer mark: atomic rename prevents torn reads
-        // without stalling the writer thread on two fsyncs per tick under host I/O pressure.
-        if began.as_ref() != mark.get("window_start") {
-            let _ = fs::DirBuilder::new().mode(0o700).recursive(true).create(&self.shared.paths.folder);
-            let _ = replace_unsynced(&mark_path, mark.to_string().as_bytes(), ReplaceOptions { mode: 0o600 });
-        }
-        if let Some(parent) = receipt.parent() {
-            let _ = fs::DirBuilder::new().mode(0o700).recursive(true).create(parent);
-        }
-        let _ = replace_unsynced(&receipt, dumps_spaced(&doc).as_bytes(), ReplaceOptions { mode: 0o600 });
-    }
 }
 
 fn last_seq(path: &Path) -> Option<u64> {
@@ -1198,7 +1216,6 @@ mod tests {
         fn paths(&self) -> Paths {
             Paths {
                 folder: self.dir.join("rec"),
-                receipt: Some(self.dir.join("_global").join(CANARY_RECEIPT)),
                 settings: self.dir.join(SETTINGS_FILE),
                 home: self.dir.to_string_lossy().into_owned(),
                 state_root: self.dir.to_string_lossy().into_owned(),
@@ -1220,10 +1237,6 @@ mod tests {
                 .flat_map(|n| String::from_utf8(read_regular(n).unwrap()).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect::<Vec<Value>>())
                 .collect()
         }
-
-        fn receipt(&self) -> Value {
-            serde_json::from_slice(&read_regular(&self.dir.join("_global").join(CANARY_RECEIPT)).unwrap()).unwrap()
-        }
     }
 
     fn ping(n: usize) -> Offer {
@@ -1233,10 +1246,9 @@ mod tests {
         Offer { op: Some("ping".into()), fields, caller: None, from: None, body: br#"{"ok":true}"#.to_vec(), request_bytes: 0, write: false, waits: false, deferred: false, joined: false, no_key: false, verb: None, io: None }
     }
 
-    fn full_day() -> Value {
-        serde_json::json!({DAY_BYTES_KEY: 1 << 20, FULL_DAY_KEY: true})
+    fn day_cap() -> Value {
+        serde_json::json!({DAY_BYTES_KEY: 1 << 20})
     }
-
 
     fn absent(p: &Path) -> bool {
         !p.exists()
@@ -1254,61 +1266,26 @@ mod tests {
             assert!(!rec.on() && !rec.offer(ping(1)), "{tag}: still off after the writer read its settings again");
             rec.close();
             let paths = rig.paths();
-            assert!(absent(&paths.folder) && absent(paths.receipt.as_ref().unwrap()), "{tag}: no recorder output");
+            assert!(absent(&paths.folder), "{tag}: no recorder output");
         }
     }
 
     #[test]
     fn a_recorder_switched_off_creates_no_output() {
-        let rig = rig("offquiet", serde_json::json!({DAY_BYTES_KEY: 0, FULL_DAY_KEY: true}));
+        let rig = rig("offquiet", serde_json::json!({DAY_BYTES_KEY: 0}));
         let rec = rig.recorder(Duration::from_millis(30));
         rec.start().unwrap();
         std::thread::sleep(Duration::from_millis(80));
         rec.close();
         let paths = rig.paths();
-        assert!(absent(&paths.folder) && absent(paths.receipt.as_ref().unwrap()), "no folder, no hour file, no receipt");
-    }
-
-    #[test]
-    fn the_canary_counts_only_call_records_and_a_dropped_call_or_a_writer_failure_is_an_error() {
-        let rig = rig("canaryerr", full_day());
-        let now = 1_800_000_000.0;
-        let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
-        w.canary(now);
-        w.write(now, vec![("op", PyJson::str("ping")), ("write", PyJson::Bool(false))]);
-        w.write(now, vec![("gap", PyJson::int(3)), ("why", PyJson::str("the queue was full"))]);
-        w.canary(now + 5.0);
-        let doc = rig.receipt();
-        assert_eq!(doc["calls"], 1, "a gap line is no call: {doc}");
-        w.shared.bump("dropped_queue", 3);
-        w.canary(now + 10.0);
-        let doc = rig.receipt();
-        assert_eq!((doc["errors_total"].as_u64(), doc["calls"].as_u64()), (Some(3), Some(0)), "each dropped call is an error, and restarts the window: {doc}");
-        w.shared.bump("writer_errors", 1);
-        w.canary(now + 15.0);
-        assert_eq!(rig.receipt()["errors_total"], 4, "a writer failure is an error");
-    }
-
-    /// frontrecord.py _canary: `held.get("v") != CANARY_VERSION`, Python's equality, so 2.0 is the version.
-    #[test]
-    fn a_receipt_whose_version_is_a_float_two_is_continued() {
-        let rig = rig("canaryfloat", full_day());
-        let now = 1_800_000_000.0;
-        let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
-        w.canary(now);
-        let mut held = rig.receipt();
-        held["v"] = serde_json::json!(2.0);
-        held["calls"] = Value::from(40);
-        fs::write(rig.dir.join("_global").join(CANARY_RECEIPT), held.to_string()).unwrap();
-        w.canary(now + 1.0);
-        assert_eq!(rig.receipt()["calls"].as_u64(), Some(40), "{}", rig.receipt());
+        assert!(absent(&paths.folder), "no folder, no hour file");
     }
 
     // danger: secret: with nothing allowed the recorder keeps no word anyone wrote; it keeps the listed members alone
     #[test]
     fn only_the_listed_members_keep_their_words() {
         let kept = |allow: Value| {
-            let mut settings = full_day();
+            let mut settings = day_cap();
             settings[ALLOW_KEY] = allow;
             let rig = rig("allow", settings);
             let w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
@@ -1328,7 +1305,7 @@ mod tests {
     #[test]
     fn the_form_of_a_call_never_holds_a_planted_secret() {
         const PLANT: &str = "Zq7planted0value";
-        let rig = rig("form", full_day());
+        let rig = rig("form", day_cap());
         let w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
         let line = |op: &str, fields: Value| {
             let mut call = ping(0);
@@ -1344,38 +1321,105 @@ mod tests {
         assert!(!hook.contains(PLANT) && hook.contains(r#""tool":"Bash""#), "{hook}");
         let named = line("hook", serde_json::json!({"event": "devin:PreToolUse", "payload": {"tool_name": "exec"}}));
         assert!(named.contains(r#""event":"devin:PreToolUse","tool":"exec""#), "{named}");
+        // Nor does the table of callers, which outlives the lines by days.
+        let mut w = w;
+        let mut call = ping(0);
+        (call.op, call.fields) = (Some("cli.run".into()), Map::from_iter([("words".to_owned(), words), (PLANT.to_owned(), Value::Null)]));
+        call.body = br#"{"ok":true,"data":{"lines":[],"notes":["Zq7planted0value: no such flag"],"rc":2}}"#.to_vec();
+        w.step(vec![(now(), call)], 0, false);
+        w.keep_callers();
+        let table = fs::read_to_string(rig.paths().folder.join(fleetd_release::release_follow_callers::TABLE)).unwrap();
+        assert!(!table.contains(PLANT) && table.contains(r#" calls cli.run [? words] --as --token":{"before":[0,0]"#) && table.contains(r#""now":[0,1]"#), "{table}");
     }
 
+    // danger: secret: words after bare `--`, secret-shaped flags, and secret-shaped hook names never enter shape, hook, or form_of
     #[test]
-    fn a_receipt_another_producer_wrote_is_not_continued() {
-        let rig = rig("producer", full_day());
-        let receipt = rig.dir.join("_global").join(CANARY_RECEIPT);
-        fs::create_dir_all(receipt.parent().unwrap()).unwrap();
-        let theirs = serde_json::json!({"v": 2, "enabled_s": CANARY_S, "calls": 50000, "errors_total": 0, "window_start": 1.0, "at": 2.0});
-        fs::write(&receipt, theirs.to_string()).unwrap();
-        let now = 1_800_000_000.0;
+    fn bare_double_dash_stops_flag_scanning_and_secret_shaped_flags_and_hooks_are_excluded() {
+        let rig = rig("formcure", day_cap());
         let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
-        w.canary(now);
-        let doc = rig.receipt();
-        assert_eq!((doc["calls"].as_u64(), doc["enabled_s"].as_f64(), doc["window_start"].as_f64()), (Some(0), Some(0.0), Some(now)), "{doc}");
-        assert!(doc["verdict"].as_str().unwrap().starts_with("pending"), "{doc}");
-        // Its own window it carries on, across a restart.
-        w.write(now, vec![("op", PyJson::str("ping")), ("write", PyJson::Bool(false))]);
-        let mut again = Writer::new(Arc::clone(&w.shared), Knobs::read(&rig.paths().settings));
-        again.canary(now + 5.0);
-        assert_eq!(rig.receipt()["window_start"].as_f64(), Some(now));
-    }
+        let sk_flag = format!("--{}{}", "sk-", "a".repeat(24));
+        let ghp_flag = format!("--{}{}", "ghp_", "b".repeat(30));
+        let mcp_sk = format!("mcp__{}{}", "sk-", "c".repeat(24));
+        let mcp_ghp = format!("mcp__srv__{}{}", "ghp_", "d".repeat(30));
 
+        // (a) bare `--` stops flag scanning in both shape.flags and form_of / callers.json.
+        let after_sep = serde_json::json!(["fleet", "chat", "post", "--room", "ops", "--", "--private-note", "--other=1"]);
+        let mut call_sep = ping(0);
+        call_sep.op = Some("cli.run".into());
+        call_sep.fields = Map::from_iter([("words".to_owned(), after_sep)]);
+        let doc_sep = w.record(call_sep, "svc.service".to_owned());
+        let line_sep = dumps(&PyJson::Object(doc_sep.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect()));
+        assert!(!line_sep.contains("--private-note") && !line_sep.contains("--other"), "{line_sep}");
+        assert!(line_sep.contains(r#""flags":["--room"]"#), "{line_sep}");
+        let form_sep = form_of(&doc_sep);
+        assert!(!form_sep.contains("--private-note") && !form_sep.contains("--other") && form_sep.contains("--room"), "{form_sep}");
+
+        // (b) a secret-shaped flag is excluded from shape.flags and form_of (including synthetic shape.flags in form_of).
+        let secret_words = serde_json::json!(["fleet", "chat", "post", "--room", "ops", &sk_flag]);
+        let mut call_secret = ping(0);
+        call_secret.op = Some("cli.run".into());
+        call_secret.fields = Map::from_iter([("words".to_owned(), secret_words)]);
+        let doc_secret = w.record(call_secret, "svc.service".to_owned());
+        let line_secret = dumps(&PyJson::Object(doc_secret.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect()));
+        assert!(!line_secret.contains(&sk_flag) && line_secret.contains(r#""flags":["--room"]"#), "{line_secret}");
+        let form_secret = form_of(&doc_secret);
+        assert!(!form_secret.contains(&sk_flag) && form_secret.contains("--room"), "{form_secret}");
+        let synthetic_flags = vec![
+            ("op", PyJson::str("cli.run")),
+            ("shape", PyJson::Object(vec![("flags".to_owned(), PyJson::Array(vec![PyJson::str("--ok"), PyJson::str(&sk_flag), PyJson::str(&ghp_flag)]))])),
+        ];
+        let synthetic_form = form_of(&synthetic_flags);
+        assert!(!synthetic_form.contains(&sk_flag) && !synthetic_form.contains(&ghp_flag) && synthetic_form.contains("--ok"), "{synthetic_form}");
+
+        // (c) a secret-shaped hook tool_name is excluded from hook_form and form_of, while normal mcp__server__tool stays kept.
+        let hook_fields = |tool: &str| {
+            Map::from_iter([
+                ("event".to_owned(), Value::from("PreToolUse")),
+                ("payload".to_owned(), serde_json::json!({"tool_name": tool})),
+            ])
+        };
+        for bad_tool in [&mcp_sk, &mcp_ghp] {
+            let rendered = dumps(&hook_form(&hook_fields(bad_tool)).expect("event kept"));
+            assert!(!rendered.contains(bad_tool.as_str()) && rendered.contains(r#""event":"PreToolUse""#), "{rendered}");
+        }
+        let good_mcp_json = dumps(&hook_form(&hook_fields("mcp__server__tool")).expect("event and tool kept"));
+        assert!(good_mcp_json.contains(r#""tool":"mcp__server__tool""#), "{good_mcp_json}");
+
+        let synthetic_hook = vec![
+            ("op", PyJson::str("hook")),
+            ("hook", PyJson::Object(vec![("event".to_owned(), PyJson::str("PreToolUse")), ("tool".to_owned(), PyJson::str(&mcp_sk))])),
+        ];
+        let synthetic_hook_form = form_of(&synthetic_hook);
+        assert!(!synthetic_hook_form.contains(&mcp_sk) && synthetic_hook_form.contains("PreToolUse"), "{synthetic_hook_form}");
+
+        // End-to-end through Writer::step and callers.json: none of the excluded tokens appear, normal mcp__server__tool does.
+        let mut c1 = ping(0);
+        c1.op = Some("cli.run".into());
+        c1.fields = Map::from_iter([("words".to_owned(), serde_json::json!(["fleet", "chat", "post", "--", "--private-note"]))]);
+        let mut c2 = ping(0);
+        c2.op = Some("cli.run".into());
+        c2.fields = Map::from_iter([("words".to_owned(), serde_json::json!(["fleet", "chat", "post", &sk_flag]))]);
+        let mut c3 = ping(0);
+        c3.op = Some("hook".into());
+        c3.fields = hook_fields(&mcp_sk);
+        let mut c4 = ping(0);
+        c4.op = Some("hook".into());
+        c4.fields = hook_fields("mcp__server__tool");
+        w.step(vec![(now(), c1), (now(), c2), (now(), c3), (now(), c4)], 0, false);
+        w.keep_callers();
+        let table = fs::read_to_string(rig.paths().folder.join(fleetd_release::release_follow_callers::TABLE)).unwrap();
+        assert!(!table.contains("--private-note") && !table.contains(&sk_flag) && !table.contains(&mcp_sk), "{table}");
+        assert!(table.contains("hook PreToolUse mcp__server__tool"), "{table}");
+    }
 
     fn on_disk(dir: &Path) -> u64 {
-        fs::read_dir(dir).map(|d| d.filter_map(|e| e.ok()).filter(|e| e.file_name() != PRODUCER_MARK).map(|e| e.metadata().unwrap().len()).sum()).unwrap_or(0)
+        fs::read_dir(dir).map(|d| d.filter_map(|e| e.ok()).map(|e| e.metadata().unwrap().len()).sum()).unwrap_or(0)
     }
 
     #[test]
-    // The cap budgets the hour journals and their pack sidecars; the producer mark beside them is outside it
-    // (divergence frontrecord-cap-holds-hour-files-and-sidecars), so on_disk leaves it out.
+    // The cap budgets the hour journals and their pack sidecars (divergence frontrecord-cap-holds-hour-files-and-sidecars).
     fn every_hour_file_and_pack_sidecar_is_held_under_the_cap() {
-        let rig = rig("capdisk", serde_json::json!({DAY_BYTES_KEY: 3000, FULL_DAY_KEY: true}));
+        let rig = rig("capdisk", serde_json::json!({DAY_BYTES_KEY: 3000}));
         let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
         let at = 1_800_000_000.0;
         for n in 0..100 {
@@ -1392,7 +1436,7 @@ mod tests {
 
     #[test]
     fn an_impossible_opening_keeps_the_existing_history() {
-        let rig = rig("caphistory", full_day());
+        let rig = rig("caphistory", day_cap());
         let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
         let at = 1_800_000_000.0;
         w.write(at, vec![("op", PyJson::str("ping"))]);
@@ -1409,7 +1453,7 @@ mod tests {
 
     #[test]
     fn opening_and_appending_charge_only_the_bytes_on_disk() {
-        let rig = rig("capledger", full_day());
+        let rig = rig("capledger", day_cap());
         let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
         let at = 1_800_000_000.0;
         let folder = rig.paths().folder;
@@ -1423,7 +1467,7 @@ mod tests {
 
     #[test]
     fn trim_charges_a_surviving_sidecar_and_does_not_keep_the_removed_hour_open() {
-        let rig = rig("capunlink", full_day());
+        let rig = rig("capunlink", day_cap());
         let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
         let at = 1_800_000_000.0;
         w.write(at, vec![("op", PyJson::str("ping"))]);
@@ -1468,7 +1512,7 @@ mod tests {
             assert!(output.status.success() && stdout.contains("1 passed"), "{}\n{stdout}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
             return;
         }
-        let rig = rig("partialrow", full_day());
+        let rig = rig("partialrow", day_cap());
         let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
         let at = 1_800_000_000.0;
         w.write(at, vec![("op", PyJson::str("ping"))]);
@@ -1486,7 +1530,7 @@ mod tests {
 
     #[test]
     fn an_hour_whose_first_line_cannot_fit_creates_no_file() {
-        let rig = rig("capnone", serde_json::json!({DAY_BYTES_KEY: 50, FULL_DAY_KEY: true}));
+        let rig = rig("capnone", serde_json::json!({DAY_BYTES_KEY: 50}));
         let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
         w.write(1_800_000_000.0, vec![("op", PyJson::str("ping"))]);
         assert_eq!(w.shared.count("dropped_cap"), 1);
@@ -1494,24 +1538,8 @@ mod tests {
     }
 
     #[test]
-    fn time_the_recorder_was_off_never_counts_as_enabled() {
-        let rig = rig("offtime", full_day());
-        let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
-        let now = 1_800_000_000.0;
-        w.tick(now);
-        fs::write(rig.dir.join(SETTINGS_FILE), serde_json::json!({DAY_BYTES_KEY: 0, FULL_DAY_KEY: true}).to_string()).unwrap();
-        w.tick(now + 5.0);
-        fs::write(rig.dir.join(SETTINGS_FILE), full_day().to_string()).unwrap();
-        w.tick(now + 8.0);
-        let doc = rig.receipt();
-        assert_eq!(doc["enabled_s"].as_f64(), Some(0.0), "the 8 s since the last on-tick were off: {doc}");
-        w.tick(now + 13.0);
-        assert_eq!(rig.receipt()["enabled_s"].as_f64(), Some(5.0), "on again, its own ticks count");
-    }
-
-    #[test]
     fn a_dropped_call_is_a_gap_line_and_a_count() {
-        let rig = rig("gap", serde_json::json!({DAY_BYTES_KEY: 64 << 20, FULL_DAY_KEY: true}));
+        let rig = rig("gap", serde_json::json!({DAY_BYTES_KEY: 64 << 20}));
         let rec = rig.recorder(Duration::from_secs(5));
         // The writer not yet running: the queue fills at QUEUE_MAX, and each call past it is dropped and counted.
         for n in 0..QUEUE_MAX {
@@ -1534,18 +1562,18 @@ mod tests {
 
     #[test]
     fn a_cap_of_zero_records_nothing_and_is_read_live() {
-        let rig = rig("cap0", serde_json::json!({DAY_BYTES_KEY: 0, FULL_DAY_KEY: true}));
+        let rig = rig("cap0", serde_json::json!({DAY_BYTES_KEY: 0}));
         let rec = rig.recorder(Duration::from_millis(50));
         assert!(!rec.on() && !rec.offer(ping(0)));
         rec.start().unwrap();
-        fs::write(rig.dir.join(SETTINGS_FILE), full_day().to_string()).unwrap();
+        fs::write(rig.dir.join(SETTINGS_FILE), day_cap().to_string()).unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         while !rec.on() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(rec.offer(ping(1)));
         assert!(rec.flush(Duration::from_secs(5)));
-        fs::write(rig.dir.join(SETTINGS_FILE), serde_json::json!({DAY_BYTES_KEY: 0, FULL_DAY_KEY: true}).to_string()).unwrap();
+        fs::write(rig.dir.join(SETTINGS_FILE), serde_json::json!({DAY_BYTES_KEY: 0}).to_string()).unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         while rec.on() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
@@ -1557,59 +1585,8 @@ mod tests {
     }
 
     #[test]
-    fn the_canary_cap_holds_until_the_full_day_is_on() {
-        let rig = rig("capday", serde_json::json!({DAY_BYTES_KEY: 1 << 20, CANARY_BYTES_KEY: 4096, FULL_DAY_KEY: false}));
-        assert_eq!(Knobs::read(&rig.paths().settings).cap, 4096);
-        fs::write(rig.dir.join(SETTINGS_FILE), full_day().to_string()).unwrap();
-        assert_eq!(Knobs::read(&rig.paths().settings).cap, 1 << 20);
-        // No override at all: the shipped defaults decide, and fleetd.front_record_full_day now ships ON,
-        // so the cap is the full day's own bytes rather than the canary's 8 MiB.
-        fs::write(rig.dir.join(SETTINGS_FILE), "{}").unwrap();
-        assert_eq!(Knobs::read(&rig.paths().settings).cap, 268435456);
-    }
-
-    #[test]
-    fn the_canary_passes_only_on_enabled_hours_and_observed_calls_and_restarts_at_an_error() {
-        let rig = rig("canary", serde_json::json!({CANARY_CALLS_KEY: 50}));
-        let now = 1_800_000_000.0;
-        let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
-        w.canary(now);
-        let doc = rig.receipt();
-        assert_eq!((doc["calls"].as_u64(), doc["enabled_s"].as_f64(), doc["window_start"].as_f64()), (Some(0), Some(0.0), Some(now)));
-        // Enabled hours from earlier runs, carried by the receipt; this run adds its own ticks and calls.
-        let mut held = doc.clone();
-        held["enabled_s"] = Value::from(CANARY_S - 5.0);
-        held["calls"] = Value::from(40);
-        fs::write(rig.dir.join("_global").join(CANARY_RECEIPT), held.to_string()).unwrap();
-        let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
-        w.canary(now + 1.0);
-        w.shared.bump("written_calls", 9);
-        w.canary(now + 6.0);
-        assert!(rig.receipt()["verdict"].as_str().unwrap().starts_with("pending"), "49 of 50 calls");
-        w.shared.bump("written_calls", 1);
-        w.canary(now + 7.0);
-        let doc = rig.receipt();
-        assert!(doc["verdict"].as_str().unwrap().starts_with("pass"), "{doc}");
-        w.shared.offer_errors.fetch_add(1, Ordering::Relaxed);
-        w.canary(now + 8.0);
-        let doc = rig.receipt();
-        assert!(doc["verdict"].as_str().unwrap().starts_with("pending"), "{doc}");
-        assert_eq!((doc["errors_total"].as_u64(), doc["calls"].as_u64(), doc["enabled_s"].as_f64()), (Some(1), Some(0), Some(0.0)));
-        // An older receipt's shape is not read as evidence.
-        fs::write(rig.dir.join("_global").join(CANARY_RECEIPT), r#"{"verdict": "pass: old", "since": 0}"#).unwrap();
-        Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings)).canary(now + 9.0);
-        assert!(rig.receipt()["verdict"].as_str().unwrap().starts_with("pending"));
-        // A stopped recorder restarted a day later with no calls adds at most two ticks, never the wall time between.
-        let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
-        w.canary(now + 9.0 + CANARY_S + 3600.0);
-        w.canary(now + 9.0 + CANARY_S + 3605.0);
-        let doc = rig.receipt();
-        assert!(doc["enabled_s"].as_f64().unwrap() < 60.0 && doc["calls"] == 0, "{doc}");
-    }
-
-    #[test]
     fn past_the_cap_the_oldest_hour_goes_first() {
-        let rig = rig("trim", serde_json::json!({DAY_BYTES_KEY: 1000000, FULL_DAY_KEY: true}));
+        let rig = rig("trim", serde_json::json!({DAY_BYTES_KEY: 1000000}));
         fs::DirBuilder::new().mode(0o700).create(rig.dir.join("rec")).unwrap();
         let old: Vec<String> = [0.0, 3600.0].iter().map(|t| hour_of(*t) + ".jsonl").collect();
         for name in &old {
@@ -1700,38 +1677,26 @@ mod tests {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
-        let rig = rig("nofsync", full_day());
+        let rig = rig("nofsync", day_cap());
         let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
         let at = 1_800_000_000.0;
         let before = fleetd_infra::fs::synced_replaces();
         w.write(at, vec![("op", PyJson::str("ping"))]);
-        w.tick(at);
-        w.tick(at + 5.0);
         let delta = fleetd_infra::fs::synced_replaces() - before;
-        assert_eq!(delta, 0, "recorder metadata writes (pack.json, producer mark, canary receipt) must not fsync, saw {delta} synced_replaces");
+        assert_eq!(delta, 0, "recorder metadata writes (pack.json) must not fsync, saw {delta} synced_replaces");
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&rig.paths().folder.join(format!("{}.pack.json", hour_of(at)))), 0o600);
-        assert_eq!(mode(&rig.paths().folder.join(PRODUCER_MARK)), 0o600);
-        assert_eq!(mode(rig.paths().receipt.as_ref().unwrap()), 0o600);
-        assert_eq!(rig.receipt()["calls"].as_u64(), Some(1));
     }
 
     #[test]
-    fn a_due_tick_reports_the_batch_drained_in_the_same_pass() {
-        let rig = rig("tickbatch", full_day());
+    fn a_due_tick_reads_a_rollback_before_the_batch_is_written() {
+        let rig = rig("tickbatch", day_cap());
         let mut w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
-        let at = 1_800_000_000.0;
-        let batch: Vec<(f64, Offer)> = (0..10).map(|n| (at + n as f64 * 0.001, ping(n))).collect();
-        w.step(batch, 0, true);
-        assert_eq!(rig.receipt()["calls"].as_u64(), Some(10), "canary receipt must reflect the batch drained in the same due-tick pass");
-        // Live rollback (cap = 0) still takes effect BEFORE writing the batch when a tick is due.
-        fs::write(rig.dir.join(SETTINGS_FILE), serde_json::json!({DAY_BYTES_KEY: 0, FULL_DAY_KEY: true}).to_string()).unwrap();
-        let rolled_back = vec![(at + 1.0, ping(10))];
-        w.step(rolled_back, 0, true);
+        fs::write(rig.dir.join(SETTINGS_FILE), serde_json::json!({DAY_BYTES_KEY: 0}).to_string()).unwrap();
+        w.step(vec![(1_800_000_000.0, ping(0))], 0, true);
         assert!(!w.shared.on.load(Ordering::Relaxed));
-        assert_eq!(w.shared.count("written_calls"), 10);
+        assert_eq!(w.shared.count("written"), 0);
         assert_eq!(w.shared.count("dropped_cap"), 1);
-        assert!(w.canary_last.is_none());
     }
 }
 
@@ -1766,12 +1731,11 @@ mod hardening_tests {
         fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir).unwrap();
         fs::write(
             dir.join(SETTINGS_FILE),
-            serde_json::json!({DAY_BYTES_KEY: 1 << 20, FULL_DAY_KEY: true}).to_string(),
+            serde_json::json!({DAY_BYTES_KEY: 1 << 20}).to_string(),
         )
         .unwrap();
         let paths = Paths {
             folder: dir.join("rec"),
-            receipt: None,
             settings: dir.join(SETTINGS_FILE),
             home: dir.to_string_lossy().into_owned(),
             state_root: dir.to_string_lossy().into_owned(),
@@ -1804,12 +1768,11 @@ mod hardening_tests {
         fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir).unwrap();
         fs::write(
             dir.join(SETTINGS_FILE),
-            serde_json::json!({DAY_BYTES_KEY: 1 << 20, FULL_DAY_KEY: true}).to_string(),
+            serde_json::json!({DAY_BYTES_KEY: 1 << 20}).to_string(),
         )
         .unwrap();
         let paths = Paths {
             folder: dir.join("rec"),
-            receipt: None,
             settings: dir.join(SETTINGS_FILE),
             home: dir.to_string_lossy().into_owned(),
             state_root: dir.to_string_lossy().into_owned(),

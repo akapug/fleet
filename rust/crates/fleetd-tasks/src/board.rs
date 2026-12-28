@@ -6,11 +6,11 @@ use crate::git::{Git, How, Ran};
 use crate::kept::{self, Bounds, Kept};
 use crate::settings::Settings;
 use crate::text::{ascii, clip, repr, scrub};
-use crate::vcs::{self, shlex_join, Caps, Repo, Verdict, LANE_LANDED};
+use crate::vcs::{self, shlex_join, Repo, Verdict, LANE_LANDED};
 use crate::verbs::Say;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 const PROG: &str = "fab work list";
@@ -120,11 +120,6 @@ impl Resident {
         self.kept.set_bounds(bounds(st));
         &mut self.kept
     }
-
-    /// The git processes this resident has started for boards.
-    pub fn started(&self) -> u64 {
-        self.kept.started
-    }
 }
 
 fn bounds(st: &Settings) -> Bounds {
@@ -189,11 +184,7 @@ impl Ctx<'_> {
 
     /// Briefly acquire the shared resident lock for one bounded repository step, then release it back between worktrees.
     fn with_repo<T>(&self, root: &Path, common: &Path, f: impl FnOnce(&mut Repo) -> T) -> T {
-        let caps = Caps {
-            sequence: self.st.board.sequence_cap,
-            twin_window: self.st.board.twin_window,
-            cherry: self.st.board.cherry_cap,
-        };
+        let caps = crate::vcs::CAPS;
         let (git, walk) = (Git { timeout: self.git.timeout }, Git { timeout: self.walk.timeout });
         self.gate.with_resident(self.what, self.st, |resident| {
             let mut repo = Repo::new(
@@ -232,7 +223,7 @@ pub(crate) fn question(args: &[String], cwd: &str) -> Result<(String, bool, bool
     }
     match crate::work::checkout_root(&Path::new(cwd).join(flag(args, "--repo").unwrap_or(cwd))) {
         Some(root) => Ok((root.display().to_string(), false, json)),
-        None => Err(Say::default().fail(2, NO_ROOT)),
+        None => Err(Say::default().fail(2, &flag(args, "--repo").map_or_else(|| NO_ROOT.to_owned(), |named| format!("fab work: --repo {named} is not inside a git repo")))),
     }
 }
 
@@ -413,6 +404,7 @@ struct Status {
     conflicts: usize,
     operation: Option<String>,
     dangling: bool,
+    kept_age: Option<u64>,
 }
 
 impl Status {
@@ -525,17 +517,12 @@ fn render(ctx: &mut Ctx, root: &Path, unread: Option<&str>) -> Room {
             .collect();
         let hw = holds.iter().map(|h| h.chars().count()).chain([6]).max().unwrap_or(6);
         for r in &rows {
-            put(guarded_line(&r.lane, &r.path, r.status.word(), (&r.ahead, &r.behind), r.locked, (w, hw)));
+            put(guarded_line(&r.lane, &r.path, r.status.word(), (&r.ahead, &r.behind), r.locked, (w, hw), r.status.kept_age));
             if r.status.dangling {
                 put(DANGLING_NOTE.replace("{n}", &r.status.conflicts.to_string()).replace("{path}", &ascii(&r.path)));
             }
             if let Some(v) = r.landed.as_ref().filter(|v| v.state == LANE_LANDED) {
-                put(format!(
-                    "      LANDED — {}; the lease is still held{}: {}",
-                    v.proof,
-                    if r.status.dirty { " and the room is DIRTY (commit or --park first)" } else { "" },
-                    release_command(r)
-                ));
+                put(format!("      LANDED — {}; {}", v.proof, landed_clause(r)));
             }
         }
         let (behind_n, days) = (ctx.st.board.stale_behind, ctx.st.board.stale_idle_days);
@@ -563,13 +550,30 @@ fn render(ctx: &mut Ctx, root: &Path, unread: Option<&str>) -> Room {
             let mut custody = Custody::new(root, &common);
             let (gate, what, st) = (ctx.gate, ctx.what, ctx.st);
             let (git, walk) = (Git { timeout: ctx.git.timeout }, Git { timeout: ctx.walk.timeout });
-            let caps = Caps { sequence: st.board.sequence_cap, twin_window: st.board.twin_window, cherry: st.board.cherry_cap };
+            let caps = crate::vcs::CAPS;
             for r in holderless {
                 let words = gate.with_resident(what, st, |resident| {
                     let mut repo = Repo::new(resident.kept(st), &git, &walk, root.to_path_buf(), common.clone(), caps, st.board.watch_max);
-                    resume_words(ctx, &mut repo, &mut custody, root, r, &registered)
+                    let tip = registered.iter().find(|w| w.path == r.path).and_then(|w| w.head.as_deref());
+                    let settled = tip.and_then(|tip| {
+                        custody.record(&mut repo, &r.lane).ok()
+                            .and_then(|rec| rec.holder)
+                            .map(|seat| {
+                                let mut rows = BTreeMap::new();
+                                rows.insert((r.branch.as_str(), tip), 0i64);
+                                crate::retire::superseded_tips(ctx.env.root(), &common, &seat, &rows, ctx.grants.now)
+                                    .iter()
+                                    .any(|(l, h, _)| l == &r.branch && h == tip)
+                            })
+                    }).unwrap_or(false);
+                    if settled {
+                        return None;
+                    }
+                    Some(resume_words(ctx, &mut repo, &mut custody, root, r, &registered))
                 });
-                put(format!("  {:<w$}  +{}/-{}  {words}", r.lane, r.ahead, r.behind));
+                if let Some(words) = words {
+                    put(format!("  {:<w$}  +{}/-{}  {words}", r.lane, r.ahead, r.behind));
+                }
             }
         }
         let overlaps = overlaps(ctx, root, &common, &registered);
@@ -621,7 +625,7 @@ fn render(ctx: &mut Ctx, root: &Path, unread: Option<&str>) -> Room {
 fn payload(root: Option<String>, rows: &[Row], peeks: &[&Worktree], loose: &[Loose], errors: Vec<String>) -> Payload {
     let mut doc = Payload { root, errors, ..Payload::default() };
     for r in rows {
-        doc.lanes.push(PyJson::Object(vec![
+        let mut lane = vec![
             ("lane".into(), PyJson::Str(r.lane.clone())),
             ("branch".into(), PyJson::Str(r.branch.clone())),
             ("holder".into(), PyJson::opt(r.holder.as_deref())),
@@ -630,7 +634,11 @@ fn payload(root: Option<String>, rows: &[Row], peeks: &[&Worktree], loose: &[Loo
             ("clean".into(), PyJson::Bool(r.status.word() == "clean")),
             ("section".into(), PyJson::str("GUARDED")),
             ("path".into(), PyJson::Str(r.path.clone())),
-        ]));
+        ];
+        if let Some(age) = r.status.kept_age {
+            lane.push(("status_age_s".into(), int(age)));
+        }
+        doc.lanes.push(PyJson::Object(lane));
     }
     for w in peeks {
         doc.peeks.push(PyJson::Object(vec![
@@ -659,6 +667,15 @@ fn short_branch(branch: Option<&str>) -> Option<&str> {
 fn release_command(r: &Row) -> String {
     let asked = format!("<{}'s lease, on its `fab work list`>", r.holder.as_deref().unwrap_or("its holder"));
     format!("fab work release {} --lease {}", r.lane, mark(WANTS, &r.path, asked))
+}
+
+/// The LANDED line's tail.
+fn landed_clause(r: &Row) -> String {
+    let dirty = if r.status.dirty { " and the room is DIRTY (commit or --park first)" } else { "" };
+    match &r.holder {
+        Some(_) => format!("the lease is still held{dirty}: {}", release_command(r)),
+        None => format!("landed, no lease{dirty}; fab work gc takes the folder"),
+    }
 }
 
 fn seat_home(template: &str, root: &str, w: &Worktree) -> bool {
@@ -771,10 +788,10 @@ fn guarded_head(root: &str) -> String {
     format!("GUARDED lane rooms — claims and leases apply (read from {root}):")
 }
 
-/// One room's line, with the places its reader fills. `widths` are the lane's and the holder's.
-fn guarded_line(lane: &str, path: &str, state: &str, moved: (&str, &str), locked: bool, widths: (usize, usize)) -> String {
+/// One room's line, with the places its reader fills.
+fn guarded_line(lane: &str, path: &str, state: &str, moved: (&str, &str), locked: bool, widths: (usize, usize), kept_age: Option<u64>) -> String {
     format!(
-        "  GUARDED {:<w$}  {}  {:<9}  +{}/-{}{}  path={}{}",
+        "  GUARDED {:<w$}  {}  {:<9}  +{}/-{}{}  path={}{}{}",
         lane,
         mark(HOLD, path, widths.1),
         state,
@@ -782,14 +799,15 @@ fn guarded_line(lane: &str, path: &str, state: &str, moved: (&str, &str), locked
         moved.1,
         if locked { "  locked" } else { "" },
         ascii(path),
+        kept_age.map_or(String::new(), |s| format!("  (status kept {s}s)")),
         mark(LEASE, path, ""),
         w = widths.0,
     )
 }
 
 /// A text board with the room a claim opened since its walk; None when it has that room, or no place for it.
-pub(crate) fn text_with_room(stdout: &str, root: &str, lane: &str, path: &str) -> Option<String> {
-    let line = guarded_line(lane, path, "clean", ("0", "0"), true, (0, 6));
+pub(crate) fn text_with_room(stdout: &str, root: &str, lane: &str, path: &str, moved: (&str, &str)) -> Option<String> {
+    let line = guarded_line(lane, path, "clean", moved, true, (0, 6), None);
     let head = guarded_head(root);
     if stdout.contains(&format!("{MARK}{HOLD}{PART}{}{PART}", room_resource(path)?)) {
         return None;
@@ -881,6 +899,7 @@ const STATUS_ARGS: [&str; 5] = ["status", "--porcelain=v2", "-z", "--untracked-f
 const STATUS_HOW: How = How { stdin: None, raw: true, read: true, unset: &[], env: &[] };
 /// The kept fact of a room nobody holds: the marks it was read under, when (epoch seconds), then git's words, NUL between.
 const ROOM_STATUS: &str = "room-status";
+const ROOM_HEAD: &str = "room-head";
 
 /// The status of a room nobody holds, kept on its marks (`kept::RoomMarks`) and across a restart. None when it has none.
 fn quiet_status(ctx: &Ctx, common: &Path, gitdir: &Path, room: &Path) -> Option<Ran> {
@@ -911,6 +930,60 @@ fn quiet_status(ctx: &Ctx, common: &Path, gitdir: &Path, room: &Path) -> Option<
     Some(ran)
 }
 
+fn marked_run(
+    ctx: &Ctx,
+    common: &Path,
+    gitdir: Option<&Path>,
+    room: &Path,
+    deps: &dyn Fn() -> Vec<kept::Dep>,
+) -> (Ran, Option<u64>) {
+    let run = |pending: kept::PendingRun| {
+        ctx.gate.kept_run_miss(ctx.what, ctx.st, &ctx.git, pending, room, &STATUS_ARGS, STATUS_HOW)
+    };
+    let (Some(gitdir), Some(name)) = (gitdir, room.to_str()) else {
+        return (ctx.gate.kept_run(ctx.what, ctx.st, &ctx.git, room, &STATUS_ARGS, deps, STATUS_HOW), None);
+    };
+    let pending = match ctx.gate.kept_begin(ctx.what, ctx.st, room, &STATUS_ARGS, deps, STATUS_HOW) {
+        kept::Begin::Hit(ran) => return (ran, None),
+        kept::Begin::Miss(pending) => pending,
+    };
+    // A miss the watch holds is the watch's own kept read: its freshness gates the answer, never the stats.
+    if pending.watched() {
+        return (run(pending), None);
+    }
+    // The watch cannot hold the room: the three stats are the only keep it has. Nothing was claimed for the miss,
+    // so a kept answer drops it unarmed.
+    let Some(marks) = kept::HeadMarks::of(gitdir) else {
+        return (run(pending), None);
+    };
+    let (generation, held) = ctx.gate.with_resident(ctx.what, ctx.st, |r| r.kept(ctx.st).facts(common, ROOM_HEAD, &[name]));
+    let Some(generation) = generation else {
+        return (run(pending), None);
+    };
+    let read_at = crate::clock::now();
+    if let Some((under, rest)) = held.first().and_then(Option::as_ref).and_then(|f| f.split_once('\0')) {
+        if under == marks.name {
+            if let Some((at, out)) = rest.split_once('\0') {
+                let age = at.parse::<f64>().map_or(f64::INFINITY, |at| read_at - at);
+                if (0.0..ctx.st.board.answer_max.as_secs_f64()).contains(&age) {
+                    return (Ran { code: 0, out: out.to_owned(), err: String::new() }, Some(age as u64));
+                }
+            }
+        }
+    }
+    let ran = run(pending);
+    // A room that moved while it was read is asked again — its marks are taken again, not the stale ones.
+    let still = kept::HeadMarks::of(gitdir).is_some_and(|m| m.name == marks.name);
+    ctx.gate.with_resident(ctx.what, ctx.st, |r| {
+        let kept = r.kept(ctx.st);
+        if ran.ok() && still {
+            kept.learn_room(common, ROOM_HEAD, Some(generation), name, format!("{}\0{read_at}\0{}", marks.name, ran.out));
+        }
+    });
+    ctx.save_now_and_then();
+    (ran, None)
+}
+
 fn room_status(ctx: &Ctx, common: &Path, room: &Path, now: f64, held: bool) -> Status {
     let gitdir = vcs::gitdir_of(room);
     let limit = ctx.st.board.watch_max;
@@ -920,13 +993,16 @@ fn room_status(ctx: &Ctx, common: &Path, room: &Path, now: f64, held: bool) -> S
         // The watch it had while somebody worked in it ends with the work, not `work.git_kept_s` later.
         ctx.gate.with_resident(ctx.what, ctx.st, |r| r.kept(ctx.st).let_go(room, &STATUS_ARGS, STATUS_HOW));
     }
-    let ran = quiet.unwrap_or_else(|| ctx.gate.kept_run(ctx.what, ctx.st, &ctx.git, room, &STATUS_ARGS, deps, STATUS_HOW));
+    let (ran, kept_age) = match quiet {
+        Some(ran) => (ran, None),
+        None => marked_run(ctx, common, gitdir.as_deref(), room, &deps),
+    };
     if !ran.ok() {
         let why = if ran.err.is_empty() { "unknown error".into() } else { ran.err.clone() };
         return Status::unsafe_room(&format!("git status failed: {why}"));
     }
     if ran.out.is_empty() {
-        return Status::default();
+        return Status { kept_age, ..Status::default() };
     }
     let entries = match status_entries(&ran.out) {
         Ok(e) => e,
@@ -958,6 +1034,7 @@ fn room_status(ctx: &Ctx, common: &Path, room: &Path, now: f64, held: bool) -> S
         conflicts,
         dangling: conflicts > 0 && operation.as_deref() == Some(""),
         operation,
+        kept_age,
     }
 }
 
@@ -1670,6 +1747,7 @@ fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize, files: bool) -> 
         return Census::unknown(paths);
     };
     let me = std::process::id().to_string();
+    let own = own_tree(&me, proc_root);
     let (mut read, mut attempted) = (0, 0);
     for entry in names.flatten() {
         let pid = entry.file_name().to_string_lossy().into_owned();
@@ -1719,6 +1797,8 @@ fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize, files: bool) -> 
     for pids in out.cwd.values_mut().chain(out.files.values_mut()) {
         pids.retain(|p| pid_still_there(p, proc_root));
         pids.retain(|p| !git_housekeeping(p));
+        pids.retain(|p| !git_read(p, proc_root));
+        pids.retain(|p| !in_own_tree(p, &own));
         pids.sort_by_key(|p| p.parse::<i64>().unwrap_or(-1));
         pids.dedup();
     }
@@ -1727,9 +1807,22 @@ fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize, files: bool) -> 
 
 fn pid_still_there(pid: &str, proc_root: &Path) -> bool {
     match std::fs::metadata(proc_root.join(pid)) {
-        Ok(_) => true,
+        Ok(_) => !pid_zombie(pid, proc_root),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
+}
+
+/// Whether `pid`'s state is Z (zombie), from the state letter of its `<proc>/<pid>/stat`. A read that fails for any
+/// reason keeps the pid (err towards held).
+fn pid_zombie(pid: &str, proc_root: &Path) -> bool {
+    // fail-open-allow: a stat that does not read keeps the pid; only a plainly zombie pid is dropped.
+    let stat = match fleetd_infra::fs::read_regular(&proc_root.join(pid).join("stat")) {
+        Ok(stat) => stat,
+        Err(_) => return false,
+    };
+    let Some(after_name) = stat.iter().rposition(|b| *b == b')') else { return false };
+    // state is field 3, the first field after the comm's closing paren.
+    String::from_utf8_lossy(&stat[after_name + 1..]).split_whitespace().next().is_some_and(|s| s == "Z")
 }
 
 /// The systemd units `pids` run in, each once, from the kernel's own record (`<proc>/<pid>/cgroup`): a unit made with
@@ -1743,6 +1836,63 @@ pub(crate) fn units_of(pids: &[String], proc_root: &Path) -> BTreeSet<String> {
             group.rsplit('/').find(|part| part.ends_with(".service") || part.ends_with(".scope")).map(str::to_owned)
         })
         .collect()
+}
+
+/// The kernel's own word for who started `pid` (`<proc>/<pid>/stat`, field 4), from the same proc root the census read.
+fn parent_of(pid: &str, proc_root: &Path) -> Option<String> {
+    let stat = fleetd_infra::fs::read_regular(&proc_root.join(pid).join("stat")).ok()?;
+    let after_name = stat.iter().rposition(|b| *b == b')')?;
+    String::from_utf8_lossy(&stat[after_name + 1..]).split_whitespace().nth(1).map(str::to_owned)
+}
+
+/// How far the caller's own chain is read above it: this program, the shell that ran it and the seat that spawned that
+/// shell. Further up stands the fork the box shares — a seat's supervisor spawns the sibling agents of every seat, and
+/// above them the box's own roots — so a chain read past this point would call every process of the box the caller's own.
+const OWN_CHAIN_HOPS: usize = 2;
+
+fn own_tree(me: &str, proc_root: &Path) -> BTreeSet<String> {
+    let (mut own, mut hop) = (BTreeSet::from([me.to_owned()]), me.to_owned());
+    for _ in 0..OWN_CHAIN_HOPS {
+        match parent_of(&hop, proc_root).filter(|p| p != "1" && p != "0" && own.insert(p.clone())) {
+            Some(parent) => hop = parent,
+            None => break,
+        }
+    }
+    own
+}
+
+fn in_own_tree(pid: &str, own: &BTreeSet<String>) -> bool {
+    own.contains(pid)
+}
+
+/// Whether `pid` is git answering a READ (status, log, rev-list, diff,...), the question fleet itself asks of a room: a reader's own child, still alive when the census walks /proc.
+fn git_read(pid: &str, proc_root: &Path) -> bool {
+    const READS: [&str; 9] = ["status", "log", "rev-list", "rev-parse", "diff", "show", "ls-files", "ls-tree", "cat-file"];
+    /// Options that take the next word as their value: it is not the subcommand (`git -C <dir> status`).
+    const VALUED: [&str; 8] = ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source", "--super-prefix"];
+    let read = fleetd_infra::fs::read_regular(&proc_root.join(pid).join("cmdline"));
+    let argv: Vec<String> = read
+        .as_ref()
+        .map(|b| b.split(|c| *c == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+        .unwrap_or_default();
+    if argv.first().map(|a| base(a)) != Some("git") {
+        if argv.is_empty() && read.as_ref().ok().is_some_and(|b| b.is_empty()) {
+            return true;
+        }
+        return false;
+    }
+    let mut words = argv.iter().skip(1);
+    while let Some(word) = words.next() {
+        if VALUED.contains(&word.as_str()) {
+            words.next();
+            continue;
+        }
+        if word.starts_with('-') || word.contains('=') {
+            continue;
+        }
+        return READS.contains(&word.as_str());
+    }
+    false
 }
 
 fn git_housekeeping(pid: &str) -> bool {
@@ -1869,6 +2019,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_landed_lane_with_no_holder_names_gc_not_a_release_command() {
+        let row = |holder: Option<&str>, dirty: bool| Row { lane: "lane/x".into(), branch: "lane/x".into(), path: "/repo-wt/lane/x".into(), holder: holder.map(str::to_owned), remaining: None, landed: Some(Verdict { state: LANE_LANDED, proof: "the landing record holds this tip".into() }), status: Status { dirty, ..Default::default() }, locked: false, reason: String::new(), ahead: "0".into(), behind: "0".into() };
+        // No holder: no lease to give, so gc takes the folder, dirty or not, and no release command is named.
+        for dirty in [false, true] {
+            let s = landed_clause(&row(None, dirty));
+            assert!(s.starts_with("landed, no lease") && s.contains("fab work gc takes the folder") && !s.contains("fab work release"), "a holderless landed lane names gc, not a release: {s}");
+            assert_eq!(s.contains("DIRTY"), dirty, "the room's own dirt is still said: {s}");
+        }
+        // With a holder, the release command stands exactly as before, and gc is not named.
+        let held = landed_clause(&row(Some("seat-a"), false));
+        assert!(held.contains("the lease is still held") && held.contains("fab work release") && !held.contains("fab work gc"), "a held lane keeps its release line: {held}");
+    }
+
+    #[test]
     fn unreadable_cwds_consume_the_process_budget() {
         let dir = std::env::temp_dir().join(format!("board-census-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -1948,6 +2112,68 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         // pid 1's folder is still there at the second look, so the room stays; the dead pid is not named.
         assert_eq!(census.why(paths[0]), Some("occupied: cwd of pid 1".into()));
+    }
+
+    #[test]
+    fn a_callers_own_shells_are_not_occupants_of_the_room_it_works_in() {
+        let dir = std::env::temp_dir().join(format!("board-census-own-{}", std::process::id()));
+        let room = dir.join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        let me = std::process::id().to_string();
+        // pid state ppid ...: the census reads field 4, the kernel's own word for who started a pid.
+        // The caller's own chain stops at 501 (OWN_CHAIN_HOPS); 650 is another agent's process hanging under pid 1, the
+        // root the whole box shares, and 700 hangs under a chain of its own. Both must still hold the room.
+        let pids: Vec<(String, &str)> = vec![(me.clone(), "500"), ("500".into(), "501"), ("900".into(), &me), ("700".into(), "600"), ("600".into(), "999999"), ("650".into(), "1")];
+        for (pid, parent) in &pids {
+            let at = dir.join(pid);
+            std::fs::create_dir(&at).unwrap();
+            std::fs::write(at.join("stat"), format!("{pid} (bash) S {parent} {pid} {pid} 0 -1\n")).unwrap();
+            // 600 is only an ancestry node of the foreign chain: it stands outside the room.
+            let stands_in = if pid == "600" { dir.join("elsewhere") } else { room.clone() };
+            std::os::unix::fs::symlink(&stands_in, at.join("cwd")).unwrap();
+        }
+        let paths = [room.to_str().unwrap()];
+        let census = occupants_in(&paths, &dir, usize::MAX, false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(census.cwd[paths[0]], vec!["650".to_owned(), "700".to_owned(), "900".to_owned()], "the caller's own chain is dropped; everything below or beside it holds the room");
+    }
+
+    /// pid 800 is git answering a read from the room, pid 900 is a program working in it: only 900 holds the room.
+    #[test]
+    fn a_rooms_git_read_is_not_an_occupant_but_a_worker_in_it_is() {
+        let dir = std::env::temp_dir().join(format!("board-census-gitread-{}", std::process::id()));
+        let room = dir.join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        let me = std::process::id().to_string();
+        let pids: Vec<(String, String, String)> = vec![
+            (me.clone(), "501".into(), "git -C room --no-optional-locks status --porcelain".into()),
+            ("800".into(), me.clone(), "git -C room log --oneline".into()),
+            ("900".into(), "600".into(), "claude --brief task/24902".into()),
+        ];
+        for (pid, parent, argv) in &pids {
+            let at = dir.join(pid);
+            std::fs::create_dir(&at).unwrap();
+            std::fs::write(at.join("stat"), format!("{pid} (git) S {parent} {pid} {pid} 0 -1\n")).unwrap();
+            std::fs::write(at.join("cmdline"), argv.split_whitespace().map(|a| format!("{a}\0")).collect::<String>()).unwrap();
+            std::os::unix::fs::symlink(&room, at.join("cwd")).unwrap();
+        }
+        // git's own auto-maintenance is out of the census by another filter, which reads the real /proc, so a toy pid
+        // is no candidate for it. Every pid here must read as itself, or the census would drop a real holder with the
+        // read.
+        for pid in ["1", "500", "600", "999999"] {
+            let at = dir.join(pid);
+            if !at.exists() {
+                std::fs::create_dir(&at).unwrap();
+                std::fs::write(at.join("stat"), format!("{pid} (bash) S 600 {pid} {pid} 0 -1\n")).unwrap();
+                std::fs::write(at.join("cmdline"), "bash\0-c\0true\0").unwrap();
+                std::os::unix::fs::symlink(&room, at.join("cwd")).unwrap();
+            }
+        }
+        let paths = [room.to_str().unwrap()];
+        let census = occupants_in(&paths, &dir, usize::MAX, false);
+        let held = census.cwd[paths[0]].clone();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(held, vec!["1".to_owned(), "500".to_owned(), "600".to_owned(), "900".to_owned(), "999999".to_owned()], "a read fleet itself asks is not an occupant, git's own maintenance is not either, and a program working in the room is");
     }
 
     /// The second look (item 59) asks the proc root it was given, not the real box: a folder plainly gone is dead and

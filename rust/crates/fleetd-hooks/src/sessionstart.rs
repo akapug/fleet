@@ -384,6 +384,10 @@ pub fn answer(a: &Answering<'_>) -> Value {
         line.push('\n');
         line.push_str(&what);
     }
+    if let Some(wish) = fleetd_seats::duty::wish_of_seat(a.global_dir, &seat).filter(|_| matches!(source, "compact" | "clear")) {
+        line.push('\n');
+        line.push_str(&wish);
+    }
     let fresh = keeps("rules") && !matches!(source, "resume" | "compact") && !page_said(a.global_dir, session, source);
     if let Some(page) = fresh.then(|| page_one(a.caller.program, a.global_dir, a.settings)).flatten() {
         say_page(a.global_dir, session, source);
@@ -516,11 +520,11 @@ fn join_banner(
         );
     }
     // The one arm every beacon text teaches (fleetd_seats::wake::waiters::beacon_arm): the seat's `beacons.arm_recipes`
-    // recipe, WARM (a Monitor --follow, re-armed at its timeout or when a line asks) where the recipe follows, else the one-shot.
+    // recipe, where it follows the background wait first and a Monitor --follow for expected rows, else the one-shot.
     let names = seam.0.arm_names(seat);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let arm = fleetd_seats::wake::waiters::beacon_arm(&names, seat, &|k| settings.get(k).cloned());
-    let (monitor, expiry) = (&arm.call, arm.expiry);
+    let (monitor, expiry) = (&arm.first(), arm.expiry);
     if let Some(covered) = covered {
         return format!(
             "[fleet chat] seat '{seat}' in room {room}. Your fleet chat waiter is already armed for this session ({covered}); catch up with `fleet chat read`. {PROJECT_BEACON} If the waiter dies, or you are addressed and do not wake, re-arm it — {monitor}; {expiry} ({SEATS_ONLY}){}{}\n{CV_LINE}",
@@ -551,17 +555,14 @@ fn droppable(path: &Path) -> bool {
 pub(crate) fn precompact_boundary_effect(
     call: &crate::Call,
     default_env: &BTreeMap<String, String>,
-    settings: &BTreeMap<String, Value>,
+    _settings: &BTreeMap<String, Value>,
 ) -> Option<crate::effects::ValidatedEffect> {
     if call.payload().get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.is_empty()) { return None; }
     let sid = call.payload().get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
     let harness = call.harness_words().get("FLEET_AGENT_HARNESS")
         .or_else(|| call.peer_environ().unwrap_or(default_env).get("FLEET_AGENT_HARNESS"))
         .map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())?;
-    let admitted = match settings.get("inject.precompact_boundary_harnesses") {
-        Some(_) => words(settings, "inject.precompact_boundary_harnesses").iter().any(|h| h.eq_ignore_ascii_case(&harness)),
-        None => harness == "devin",
-    };
+    let admitted = harness == "devin";
     admitted.then(|| crate::effects::ValidatedEffect::from_host_effect(&crate::host::Effect {
         op: "sessionstart_boundary".into(),
         args: json!({"session": sid, "source": "compact", "pane": Value::Null, "epoch": {"source": "compact", "vouch": "precompact"}, "resume": Value::Null}),
@@ -763,20 +764,6 @@ fn sweep_epochs(seen_dir: &Path) {
         let old = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok());
         if old.is_some_and(|age| age.as_secs() > SEEN_TTL_S) { let _ = fs::remove_file(&path); }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BoundaryPlan {
-    pub boundary_short: bool,
-    pub trim_slow: Option<PathBuf>,
-}
-
-pub fn plan_boundary_work(payload: &Map<String, Value>, settings: &BTreeMap<String, Value>) -> BoundaryPlan {
-    let drop_stale = settings.get("skills.restore_drop_stale").and_then(Value::as_bool).unwrap_or(true);
-    let transcript = drop_stale.then(|| {
-        payload.get("transcript_path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from)
-    }).flatten();
-    BoundaryPlan { boundary_short: true, trim_slow: transcript }
 }
 
 fn forget_steers(chat_dir: &Path, session: &str) {

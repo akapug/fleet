@@ -6,17 +6,15 @@
 //!   background waiter thread (`ownerwords-wait`, bounded to `RECORD_WAITS_MAX` entries and `RECORD_WAIT` deadline)
 //!   that re-reads only when the transcript grows.
 
-use fleetd_infra::filecache::FileStamp;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_regular, LockGuard};
-use fleetd_infra::heap::Reading;
+use fleetd_infra::fs::{create_private_dirs, open_no_follow, LockGuard};
 use serde_json::{json, Map, Value};
 
 use super::owner_provenance::Ledgers;
@@ -80,6 +78,7 @@ struct PromptFields<'a> {
     prompt_id: Option<&'a str>,
     prompt_text: &'a str,
     transcript_path: &'a str,
+    cwd: Option<&'a str>,
 }
 
 fn extract_fields(payload: &Map<String, Value>) -> Option<PromptFields<'_>> {
@@ -105,7 +104,8 @@ fn extract_fields(payload: &Map<String, Value>) -> Option<PromptFields<'_>> {
     if Path::new(transcript_path).file_name().and_then(|s| s.to_str()) != Some(want_base.as_str()) {
         return None;
     }
-    Some(PromptFields { session_id, prompt_id, prompt_text, transcript_path })
+    let cwd = field("cwd");
+    Some(PromptFields { session_id, prompt_id, prompt_text, transcript_path, cwd })
 }
 
 type FoundPrompt = (Map<String, Value>, u64);
@@ -388,272 +388,10 @@ fn find_prompt_in_tail(
     scan_prompt_in_tail(settings, transcript_path, session_id, Some(prompt_id), "", 0.0).and_then(|s| s.found)
 }
 
-/// Bounded LRU incremental cache of recorded row IDs in `owner-words.jsonl`.
-const OWNER_IDS_CACHE_CAP: usize = 32;
-const OWNER_IDS_PROBE_BYTES: usize = 64;
-
-
-struct OwnerIdsEntry {
-    stamp: FileStamp,
-    parsed_end: u64,
-    tail_probe: Vec<u8>,
-    ids: HashSet<String>,
-    trailing_id: Option<String>,
-    approx_bytes: u64,
-}
-
-impl OwnerIdsEntry {
-    fn contains(&self, row_id: &str) -> bool {
-        self.ids.contains(row_id) || self.trailing_id.as_deref() == Some(row_id)
-    }
-}
-
-static OWNER_IDS_CACHE: OnceLock<Mutex<Vec<(PathBuf, OwnerIdsEntry)>>> = OnceLock::new();
-
-fn owner_ids_cache() -> &'static Mutex<Vec<(PathBuf, OwnerIdsEntry)>> {
-    OWNER_IDS_CACHE.get_or_init(Default::default)
-}
-
-pub(crate) fn census() -> Vec<Reading> {
-    let base = Reading::new(
-        "hooks.ownerwords.recorded_ids",
-        "settle/ownerwords.rs:OWNER_IDS_CACHE",
-        "OWNER_IDS_CACHE_CAP (32) incremental owner-words id sets",
-    )
-    .bound(OWNER_IDS_CACHE_CAP);
-    match OWNER_IDS_CACHE.get() {
-        Some(m) => vec![base.read(m, |r, held| {
-            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
-            r.entries(held.len()).bytes(bytes)
-        })],
-        None => vec![base.entries(0).bytes(0)],
-    }
-}
-
-fn approx_ids_bytes(path: &Path, ids: &HashSet<String>, trailing: Option<&String>) -> u64 {
-    let base = path.as_os_str().len() as u64 + 192;
-    let set_b = (ids.capacity() * std::mem::size_of::<String>()) as u64
-        + ids.iter().map(|s| s.capacity() as u64).sum::<u64>();
-    let tail_b = trailing.map_or(0, |s| s.capacity() as u64);
-    base.saturating_add(set_b).saturating_add(tail_b)
-}
-
-fn lru_put_ids(vec: &mut Vec<(PathBuf, OwnerIdsEntry)>, path: PathBuf, entry: OwnerIdsEntry) {
-    vec.retain(|(p, _)| p != &path);
-    while vec.len() >= OWNER_IDS_CACHE_CAP {
-        vec.remove(0);
-    }
-    vec.push((path, entry));
-}
-
-fn parse_line_id(line: &str) -> Option<String> {
-    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(line) else {
-        return None;
-    };
-    doc.get("id").and_then(Value::as_str).map(str::to_owned)
-}
-
-fn parse_owner_ids_chunk(raw: &str, ids: &mut HashSet<String>) {
-    for line in raw.lines() {
-        if let Some(id) = parse_line_id(line) {
-            ids.insert(id);
-        }
-    }
-}
-
-fn evict_owner_ids(path: &Path) {
-    if let Some(c) = OWNER_IDS_CACHE.get() {
-        c.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
-    }
-}
-
-enum IdsAppend {
-    Updated(bool),
-    Fallback,
-}
-
-fn try_append_owner_ids(
-    path: &Path,
-    prev_stamp: FileStamp,
-    prev_parsed_end: u64,
-    prev_probe: &[u8],
-    prev_ids: &HashSet<String>,
-    row_id: &str,
-) -> Result<IdsAppend, ()> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    let mut fh = match open_no_follow(path, &mut opts, true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(IdsAppend::Fallback),
-        Err(_) => return Err(()),
-    };
-    let Ok(fmeta) = fh.metadata() else { return Err(()) };
-    if !fmeta.is_file() {
-        return Err(());
-    }
-    if fmeta.dev() != prev_stamp.dev || fmeta.ino() != prev_stamp.ino || fmeta.len() <= prev_stamp.len || fmeta.len() < prev_parsed_end {
-        return Ok(IdsAppend::Fallback);
-    }
-    let probe_len = prev_probe.len();
-    let Some(read_start) = prev_parsed_end.checked_sub(probe_len as u64) else {
-        return Ok(IdsAppend::Fallback);
-    };
-    let delta_total = fmeta.len().saturating_sub(read_start);
-    let Ok(need) = usize::try_from(delta_total) else {
-        return Ok(IdsAppend::Fallback);
-    };
-    if fh.seek(SeekFrom::Start(read_start)).is_err() {
-        return Ok(IdsAppend::Fallback);
-    }
-    let mut buf = Vec::with_capacity(need);
-    if (&mut fh).take(delta_total).read_to_end(&mut buf).is_err() || buf.len() != need {
-        return Ok(IdsAppend::Fallback);
-    }
-    if &buf[..probe_len] != prev_probe {
-        return Ok(IdsAppend::Fallback);
-    }
-    let appended = &buf[probe_len..];
-    let Ok(appended_str) = std::str::from_utf8(appended) else {
-        return Err(());
-    };
-    let delta_end = appended.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
-    let mut ids = prev_ids.clone();
-    if delta_end > 0 {
-        parse_owner_ids_chunk(&appended_str[..delta_end], &mut ids);
-    }
-    let trailing_id = if delta_end < appended.len() {
-        parse_line_id(&appended_str[delta_end..])
-    } else {
-        None
-    };
-    let (new_parsed_end, new_probe) = if delta_end > 0 {
-        let consumed = probe_len + delta_end;
-        let keep = OWNER_IDS_PROBE_BYTES.min(consumed);
-        (prev_parsed_end + delta_end as u64, buf[consumed - keep..consumed].to_vec())
-    } else {
-        (prev_parsed_end, prev_probe.to_vec())
-    };
-    let found = ids.contains(row_id) || trailing_id.as_deref() == Some(row_id);
-    let after_stamp = FileStamp::from_meta(&fmeta);
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && FileStamp::from_meta(&m) == after_stamp) {
-        let approx = approx_ids_bytes(path, &ids, trailing_id.as_ref());
-        let mut held = owner_ids_cache().lock().unwrap_or_else(|e| e.into_inner());
-        lru_put_ids(
-            &mut held,
-            path.to_path_buf(),
-            OwnerIdsEntry {
-                stamp: after_stamp,
-                parsed_end: new_parsed_end,
-                tail_probe: new_probe,
-                ids,
-                trailing_id,
-                approx_bytes: approx,
-            },
-        );
-    }
-    Ok(IdsAppend::Updated(found))
-}
-
-fn id_already_recorded(path: &Path, row_id: &str) -> Result<bool, ()> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            evict_owner_ids(path);
-            return Ok(false);
-        }
-        _ => {
-            evict_owner_ids(path);
-            return Err(());
-        }
-    };
-    let stamp = FileStamp::from_meta(&meta);
-    let append_candidate = {
-        let mut held = owner_ids_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, _)| p == path) {
-            if held[pos].1.stamp == stamp {
-                let hit_found = held[pos].1.contains(row_id);
-                if pos + 1 < held.len() {
-                    let item = held.remove(pos);
-                    held.push(item);
-                }
-                return Ok(hit_found);
-            }
-            let e = &held[pos].1;
-            if e.stamp.dev == stamp.dev && e.stamp.ino == stamp.ino && stamp.len > e.stamp.len && e.parsed_end <= stamp.len {
-                Some((e.stamp, e.parsed_end, e.tail_probe.clone(), e.ids.clone()))
-            } else {
-                held.remove(pos);
-                None
-            }
-        } else {
-            None
-        }
-    };
-    if let Some((prev_stamp, prev_end, prev_probe, prev_ids)) = append_candidate {
-        match try_append_owner_ids(path, prev_stamp, prev_end, &prev_probe, &prev_ids, row_id) {
-            Ok(IdsAppend::Updated(found)) => return Ok(found),
-            Ok(IdsAppend::Fallback) => {
-                let mut held = owner_ids_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.retain(|(p, e)| p != path || e.stamp != prev_stamp);
-            }
-            Err(()) => {
-                evict_owner_ids(path);
-                return Err(());
-            }
-        }
-    }
-    let bytes = match read_regular(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            evict_owner_ids(path);
-            return Ok(false);
-        }
-        Err(_) => {
-            evict_owner_ids(path);
-            return Err(());
-        }
-    };
-    let Ok(raw) = std::str::from_utf8(&bytes) else {
-        evict_owner_ids(path);
-        return Err(());
-    };
-    let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
-    let mut ids = HashSet::new();
-    if end > 0 {
-        parse_owner_ids_chunk(&raw[..end], &mut ids);
-    }
-    let trailing_id = if end < bytes.len() {
-        parse_line_id(&raw[end..])
-    } else {
-        None
-    };
-    let found = ids.contains(row_id) || trailing_id.as_deref() == Some(row_id);
-    if let Ok(post) = fs::symlink_metadata(path) {
-        if post.file_type().is_file() && FileStamp::from_meta(&post) == stamp {
-            let keep = OWNER_IDS_PROBE_BYTES.min(end);
-            let tail_probe = bytes[end - keep..end].to_vec();
-            let approx = approx_ids_bytes(path, &ids, trailing_id.as_ref());
-            let mut held = owner_ids_cache().lock().unwrap_or_else(|e| e.into_inner());
-            lru_put_ids(
-                &mut held,
-                path.to_path_buf(),
-                OwnerIdsEntry {
-                    stamp,
-                    parsed_end: end as u64,
-                    tail_probe,
-                    ids,
-                    trailing_id,
-                    approx_bytes: approx,
-                },
-            );
-        }
-    }
-    Ok(found)
-}
-
 fn write_if_owner(
     env: &Env<'_>,
     transcript_path: &str,
+    extra_cwd: Option<&str>,
     seat: Option<&str>,
     prompt_text: &str,
     record: Map<String, Value>,
@@ -665,7 +403,12 @@ fn write_if_owner(
         .unwrap_or("")
         .to_string();
     let reader = Ledgers::new(env.global_dir, env.settings);
-    let Ok(Some(mut row)) = reader.backfill_row(&Value::Object(record)) else {
+    let tp = Path::new(transcript_path);
+    if let Some(reason) = reader.scratch_skip_reason(Some(&record), extra_cwd, Some(tp)) {
+        reader.record_skip(reason);
+        return;
+    }
+    let Ok(Some(mut row)) = reader.backfill_row_at(&Value::Object(record), Some(tp)) else {
         return;
     };
     if row.get("text").and_then(Value::as_str) != Some(prompt_text) {
@@ -694,15 +437,27 @@ fn write_if_owner(
     if create_private_dirs(parent).is_err() {
         return;
     }
-    let Ok(_guard) = LockGuard::dir_until(parent, Instant::now() + LOCK_WAIT, LOCK_STEP) else {
+    let Ok(guard) = LockGuard::dir_until(parent, Instant::now() + LOCK_WAIT, LOCK_STEP) else {
         return;
     };
-    match id_already_recorded(&path, &row_id) {
+    match crate::facts::ownerwords::recorded(&path, env.settings, &row_id) {
         Ok(false) => {}
         Ok(true) | Err(()) => return,
     }
-    if let Err(e) = fleetd_infra::ownerwords::append_rows(&path, &[Value::Object(row)]) {
+    if let Err(e) = fleetd_infra::ownerwords::append_rows(&path, &[Value::Object(row.clone())]) {
         eprintln!("owner words: a prompt was not recorded: {e}");
+        return;
+    }
+    drop(guard);
+    tell_lead(env.global_dir, &row);
+}
+
+/// A row this pass or the prompt-time writer put into the record: its project's lead hears that he wrote (fleetd-chat
+/// `ownerrelay::tell_lead`), through the store the front keeps.
+pub(crate) fn tell_lead(global: &Path, row: &serde_json::Map<String, Value>) {
+    let store = fleetd_chat::store::resolve_chat_store(global, None);
+    if let Err(why) = fleetd_chat::ownerrelay::tell_lead(&store, row, fleetd_infra::time::now_epoch()) {
+        eprintln!("owner words: the lead was not told he wrote to an agent: {why}");
     }
 }
 
@@ -714,6 +469,13 @@ pub(crate) fn record(env: &Env<'_>, s: &Settlement) {
     let Some(fields) = extract_fields(&s.payload) else {
         return;
     };
+    let tp = Path::new(fields.transcript_path);
+    if let Some(reason) = Ledgers::new(env.global_dir, env.settings)
+        .scratch_skip_reason(Some(&s.payload), fields.cwd, Some(tp))
+    {
+        super::owner_provenance::note_scratch_skip(reason);
+        return;
+    }
     let initial = scan_prompt_in_tail(
         env.settings,
         fields.transcript_path,
@@ -723,10 +485,9 @@ pub(crate) fn record(env: &Env<'_>, s: &Settlement) {
         s.at,
     );
     if let Some(TailScan { found: Some((rec, offset)), .. }) = initial {
-        write_if_owner(env, fields.transcript_path, s.chat_name.as_deref(), fields.prompt_text, rec, offset);
+        write_if_owner(env, fields.transcript_path, fields.cwd, s.chat_name.as_deref(), fields.prompt_text, rec, offset);
         return;
     }
-    let tp = Path::new(fields.transcript_path);
     if !tp.exists() && !tp.parent().is_some_and(Path::is_dir) {
         return;
     }
@@ -746,6 +507,7 @@ pub(crate) fn record(env: &Env<'_>, s: &Settlement) {
         prompt_id: fields.prompt_id.map(str::to_owned),
         prompt_text: fields.prompt_text.to_owned(),
         transcript_path: fields.transcript_path.to_owned(),
+        cwd: fields.cwd.map(str::to_owned),
         seat: s.chat_name.clone(),
         hook_at: s.at,
         started: now,
@@ -766,6 +528,7 @@ struct Deferred {
     prompt_id: Option<String>,
     prompt_text: String,
     transcript_path: String,
+    cwd: Option<String>,
     seat: Option<String>,
     hook_at: f64,
     started: Instant,
@@ -872,7 +635,7 @@ impl Deferred {
             settings: &self.settings,
             home: self.home.as_deref(),
         };
-        write_if_owner(&env, &self.transcript_path, self.seat.as_deref(), &self.prompt_text, rec, offset);
+        write_if_owner(&env, &self.transcript_path, self.cwd.as_deref(), self.seat.as_deref(), &self.prompt_text, rec, offset);
     }
 }
 
@@ -1006,6 +769,7 @@ mod hardening_w4_tests {
             prompt_id: Some("prompt-target".into()),
             prompt_text: "hello owner".into(),
             transcript_path: tp_s.clone(),
+            cwd: None,
             seat: Some("seat-p3".into()),
             hook_at: 0.0,
             started: now,
@@ -1057,8 +821,10 @@ mod hardening_w4_tests {
     }
 
     #[test]
-    fn g2_id_already_recorded_caches_at_rest_and_reads_append_delta() {
+    fn g2_recorded_caches_at_rest_and_reads_append_delta() {
+        use crate::facts::ownerwords::recorded;
         use std::io::Write as _;
+        let none = BTreeMap::new();
         let root = std::env::temp_dir().join(format!("g5-g2-ow-ids-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -1073,17 +839,17 @@ mod hardening_w4_tests {
         let file_len = fs::metadata(&path).unwrap().len();
         assert!(file_len > 900_000, "fixture should be ~1 MiB, got {file_len}");
 
-        assert_eq!(id_already_recorded(&path, "id-0001"), Ok(true));
-        assert_eq!(id_already_recorded(&path, "id-missing"), Ok(false));
+        assert_eq!(recorded(&path, &none, "id-0001"), Ok(true));
+        assert_eq!(recorded(&path, &none, "id-missing"), Ok(false));
 
         // At rest: 5 repeat lookups must read 0 bytes.
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for _ in 0..5 {
-            assert_eq!(id_already_recorded(&path, "id-1999"), Ok(true));
-            assert_eq!(id_already_recorded(&path, "id-nope"), Ok(false));
+            assert_eq!(recorded(&path, &none, "id-1999"), Ok(true));
+            assert_eq!(recorded(&path, &none, "id-nope"), Ok(false));
         }
         let rest_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        assert!(rest_rchar < 1024, "at-rest id_already_recorded must read 0 file bytes, got {rest_rchar}");
+        assert!(rest_rchar < 1024, "at-rest recorded must read 0 file bytes, got {rest_rchar}");
 
         // Append 1 new row: must read only O(delta), never the whole ~1 MiB file.
         {
@@ -1091,8 +857,8 @@ mod hardening_w4_tests {
             writeln!(f, "{}", json!({"id": "id-appended-1", "text": "fresh owner line"})).unwrap();
         }
         let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        assert_eq!(id_already_recorded(&path, "id-appended-1"), Ok(true));
-        assert_eq!(id_already_recorded(&path, "id-0001"), Ok(true));
+        assert_eq!(recorded(&path, &none, "id-appended-1"), Ok(true));
+        assert_eq!(recorded(&path, &none, "id-0001"), Ok(true));
         let append_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
         assert!(
             append_rchar < 16 << 10,
@@ -1103,13 +869,13 @@ mod hardening_w4_tests {
         let replacement = root.join("owner-words.tmp");
         fs::write(&replacement, format!("{}\n", json!({"id": "id-replaced", "text": "fresh"}))).unwrap();
         fs::rename(&replacement, &path).unwrap();
-        assert_eq!(id_already_recorded(&path, "id-0001"), Ok(false));
-        assert_eq!(id_already_recorded(&path, "id-replaced"), Ok(true));
+        assert_eq!(recorded(&path, &none, "id-0001"), Ok(false));
+        assert_eq!(recorded(&path, &none, "id-replaced"), Ok(true));
 
         // Symlink must fail closed (Err(())).
         let link = root.join("owner-words-link.jsonl");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert_eq!(id_already_recorded(&link, "id-replaced"), Err(()));
+        assert_eq!(recorded(&link, &none, "id-replaced"), Err(()));
 
         let _ = fs::remove_dir_all(&root);
     }

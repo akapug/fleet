@@ -159,8 +159,6 @@ pub(crate) fn ident_of(v: &Value) -> Option<Ident> {
     let a = v.as_array().filter(|a| a.len() == 5)?;
     Some((a[0].as_u64()?, a[1].as_u64()?, u32::try_from(a[2].as_u64()?).ok()?, a[3].as_u64()?, a[4].as_i64()? as i128))
 }
-/// Allocated bytes of one node; st_size when the filesystem reports no blocks.
-pub fn blocks(md: &fs::Metadata) -> u64 { let a = md.blocks() * 512; if a == 0 { md.size() } else { a } }
 fn mtime_f(md: &fs::Metadata) -> f64 { md.mtime() as f64 + md.mtime_nsec() as f64 / 1e9 }
 /// When a directory last entered the place it sits, at the latest: a rename into the trash keeps the directory's own mtime
 /// and sets only its ctime, and no utime call can set a ctime back, so the later of the two never predates the move.
@@ -1293,7 +1291,10 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
     rep.mode = Some(mode.into());
     let bound = if alarm { floor } else { retention.max(floor) };
     // Old scratch waits longer than the rest, on the alarm path too: it was somebody's, and nobody has read it.
-    let scratch = settings.number("disk.class.fleet_estate.trash_days") * DAY;
+    /// Days fleet-estate scratch trash stays before reaping.
+    const FLEET_ESTATE_TRASH_DAYS: f64 = 14.0;
+    let scratch = FLEET_ESTATE_TRASH_DAYS * DAY;
+    let outputs = settings.number("trash.job_outputs_days") * DAY;
     if alarm && free_pct.is_none() {
         rep.errors += 1;
         rep.lines.push(format!("trash-reap: the alarm pass needs a free-space reading for {root} and has none; nothing deleted, never reaped blind to the floor"));
@@ -1348,7 +1349,19 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
                 continue;
             }
         }
-        let bound = if u.rel.split('/').next() == Some(crate::gc_disk::ESTATE_SUBDIR) { bound.max(scratch) } else { bound };
+        let own = if u.rel.split('/').next() != Some(crate::gc_disk::ESTATE_SUBDIR) { 0.0 } else if u.kind != "directory" { scratch } else {
+            // The job outputs a released room alone held (fleetd-tasks trash_release). A folder that cannot tell keeps, at any age.
+            match fs::symlink_metadata(u.path.join(fleetd_tasks::trash_release::OUTPUTS_RECORD)) {
+                Ok(_) => outputs,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => scratch,
+                Err(e) => {
+                    let keep = Keep { rel: u.rel.clone(), reason: format!("whether it holds job outputs cannot be read ({})", err_name(&e)) };
+                    if listed.is_some() { skipped.push(keep) } else { keeps.push(keep) }
+                    continue;
+                }
+            }
+        };
+        let bound = bound.max(own);
         let (age, basis) = unit_age(&u, now);
         u.age = age;
         u.basis = basis.clone();

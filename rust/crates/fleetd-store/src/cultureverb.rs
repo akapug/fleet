@@ -1,11 +1,14 @@
 
 use crate::settings::{catalog, products};
+use fleetd_infra::teamstyle;
 use fleetd_infra::pyjson::PyJson;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: fleet culture [list] | show [NAME] | check [NAME] [--json] | use NAME | install PATH|NAME | export --plugin DIR [--name NAME]";
+const USAGE: &str = "usage: fleet culture [list] | show [NAME] | check [NAME] [--json] | use NAME | install PATH|NAME | export --plugin DIR [--name NAME] | style list | style show NAME | style copy NAME NEW | style use NAME";
+
+const STYLE_USAGE: &str = "usage: fleet culture style list | style show NAME | style copy NAME NEW | style use NAME";
 
 const HELP: &str = "usage: fleet culture [list] | show [NAME] | check [NAME] [--json] | use NAME | install PATH|NAME | export --plugin DIR [--name NAME]\n\
 A culture is the named, installable data a crew behaves by: rules, skills, roles, seat guides, store entries, plugin hooks and templates, named in its culture.json. Plain is the core default; persona packs are opt-in contrib data.\n\
@@ -14,26 +17,15 @@ A culture is the named, installable data a crew behaves by: rules, skills, roles
   check [NAME] [--json] prove culture is data: no code file, every data file parses, the manifest names only parts it holds; exit 1 when any fault. Bare: every culture in this release and every installed one. A NOTE names each door rule id whose text the culture's own store does not carry\n\
   use NAME             select a culture: checks it, then sets `fleet.culture` through `fleet settings set`\n\
   install PATH|NAME    copy a culture directory into this fleet home after its check passes (a shipped NAME is checked only); a replaced install moves to the install dir's .trash\n\
-  export --plugin DIR  write the selected (or --name) culture as an installable harness plugin: Claude Code and Codex manifests, skills, agents, a SessionStart hook that reads `fleet reflex` when fleet is present and the culture's rules when not, and AGENTS.md for any harness that reads one";
+  export --plugin DIR  write the selected (or --name) culture as an installable harness plugin: Claude Code and Codex manifests, skills, agents, a SessionStart hook that reads `fleet reflex` when fleet is present and the culture's rules when not, and AGENTS.md for any harness that reads one\n\
+  style list           the team styles that carry a style.json (own ones first); * marks the one `fleet.team_style` selects\n\
+  style show NAME      one style's words: the posts it names for places and areas\n\
+  style copy NAME NEW  copy a style into this fleet home to start your own from (own ones win over shipped ones of one name)\n\
+  style use NAME       pick the team style: answers the `fleet settings set fleet.team_style NAME` exec the caller runs";
 
 const DATA_EXTENSIONS: [&str; 7] = [".md", ".json", ".yaml", ".yml", ".toml", ".txt", ".csv"];
 
 const KINDS: [&str; 8] = ["rules", "skills", "roles", "seat_guides", "store", "hooks", "templates", "settings"];
-
-#[allow(dead_code)] // the manifest-less path rule for kinds products.rs does not read yet
-fn layout(kind: &str) -> &'static str {
-    match kind {
-        "rules" => "rules.md",
-        "skills" => "skills",
-        "roles" => "agents.json",
-        "seat_guides" => "seat-guides",
-        "store" => "store",
-        "hooks" => "hooks.json",
-        "templates" => "templates",
-        "settings" => "settings.json",
-        _ => "",
-    }
-}
 
 const MANIFEST: &str = "culture.json";
 
@@ -811,22 +803,104 @@ pub fn serve(
         };
     }
 
+    if verb == "style" {
+        return style_serve(global, release_root, &rest);
+    }
+
     answer(Vec::new(), vec![USAGE.into()], 2, None)
 }
 
-/// Read `culture.plugin_hook_bytes` from `<global>/settings.json` (default 4000, `[200, 100000]`).
-fn plugin_hook_bytes(global: &Path) -> usize {
-    let default = 4_000usize;
-    let Ok(raw) = fleetd_infra::fs::read_regular(&global.join("settings.json")) else {
-        return default;
+fn style_serve(global: &Path, release_root: Option<&Path>, rest: &[String]) -> Value {
+    let (sub, args): (&str, &[String]) = match rest.split_first() {
+        Some((v, r)) => (v.as_str(), r),
+        None => return answer(Vec::new(), vec![STYLE_USAGE.into()], 2, None),
     };
-    let Ok(doc) = fleetd_infra::json::decode::<serde_json::Map<String, Value>>(&raw) else {
-        return default;
-    };
-    doc.get("culture.plugin_hook_bytes")
-        .and_then(Value::as_i64)
-        .map(|v| v.clamp(200, 100_000) as usize)
-        .unwrap_or(default)
+    // The front names no release: the one this binary runs from, as every other culture read takes it.
+    let rel = release_root.map(Path::to_path_buf).or_else(products::running_release_root);
+    let release_root = rel.as_deref();
+    match sub {
+        "list" => {
+            let chosen = teamstyle::chosen(global);
+            let mut lines: Vec<String> = Vec::new();
+            for (name, dir) in teamstyle::listed(global, release_root) {
+                let star = if name == chosen { "*" } else { " " };
+                let words = teamstyle::words(&dir);
+                let n = words.places.len() + words.areas.len();
+                lines.push(format!("{star} {name}  ({n} words)"));
+            }
+            if lines.is_empty() {
+                lines.push("no style carries a style.json yet (see the README for making one)".into());
+            }
+            answer(lines, Vec::new(), 0, None)
+        }
+        "show" if args.len() == 1 => {
+            let Some(name) = resolve_culture_name(&args[0]) else {
+                return answer(Vec::new(), vec![format!("fleet culture style show: '{}' is not a style name", args[0])], 2, None);
+            };
+            let Some(dir) = teamstyle::style_dir(global, &name, release_root).filter(|d| d.join(teamstyle::FILE).is_file()) else {
+                return answer(Vec::new(), vec![format!("fleet culture style show: no style '{name}' (fleet culture style list names them)")], 2, None);
+            };
+            let words = teamstyle::words(&dir);
+            let mut lines = vec![format!("{name} ({})", dir.display())];
+            let mut section = |head: &str, pairs: &[(String, String)]| {
+                if pairs.is_empty() {
+                    return;
+                }
+                lines.push(head.to_owned());
+                for (k, v) in pairs {
+                    lines.push(format!("  {k}: {v}"));
+                }
+            };
+            section("places", &words.places);
+            section("areas", &words.areas);
+            answer(lines, Vec::new(), 0, None)
+        }
+        "copy" if args.len() == 2 => {
+            let (from, to) = (&args[0], &args[1]);
+            match teamstyle::copy(global, from, to, release_root) {
+                Ok(path) => answer(
+                    vec![format!("copied to {}", path.display()), format!("`fleet culture style use {to}` switches to it", to = to)],
+                    Vec::new(),
+                    0,
+                    None,
+                ),
+                Err(why) => answer(Vec::new(), vec![why], 2, None),
+            }
+        }
+        "use" if args.len() == 1 => {
+            let Some(name) = resolve_culture_name(&args[0]) else {
+                return answer(Vec::new(), vec![format!("fleet culture style use: '{}' is not a style name", args[0])], 2, None);
+            };
+            let known = name == teamstyle::PLAIN
+                || teamstyle::style_dir(global, &name, release_root).is_some_and(|d| d.join(teamstyle::FILE).is_file());
+            if !known {
+                return answer(Vec::new(), vec![format!("fleet culture style use: no style '{name}' (fleet culture style list names them)")], 2, None);
+            }
+            let because = format!("fleet culture style use {name}");
+            answer(
+                Vec::new(),
+                Vec::new(),
+                0,
+                Some(vec![
+                    "fleet".into(),
+                    "settings".into(),
+                    "set".into(),
+                    teamstyle::SETTING.into(),
+                    name,
+                    "--because".into(),
+                    because,
+                ]),
+            )
+        }
+        _ => answer(Vec::new(), vec![STYLE_USAGE.into()], 2, None),
+    }
+}
+
+/// Byte cap on SessionStart hook `fleet reflex` output in exported culture plugins.
+const PLUGIN_HOOK_BYTES: usize = 4_000;
+
+fn plugin_hook_bytes(_global: &Path) -> usize {
+    PLUGIN_HOOK_BYTES
 }
 
 /// Export the selected (or named) culture as a multi-harness plugin folder (`fleet culture export --plugin DIR`),
@@ -980,13 +1054,12 @@ mod tests {
     }
 
     #[test]
-    fn export_plugin_writes_hook_bounded_by_culture_plugin_hook_bytes() {
+    fn export_plugin_writes_hook_bounded_by_plugin_hook_bytes() {
         let dir = std::env::temp_dir().join(format!("fleetd-culture-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let global = dir.join("_global");
         let out = dir.join("plugin-out");
         std::fs::create_dir_all(&global).unwrap();
-        std::fs::write(global.join("settings.json"), r#"{"culture.plugin_hook_bytes": 1234}"#).unwrap();
         let ans = serve(
             &global,
             None,
@@ -995,7 +1068,7 @@ mod tests {
         );
         assert_eq!(ans["rc"], json!(0), "{ans}");
         let hooks = std::fs::read_to_string(out.join("hooks/hooks.json")).unwrap();
-        assert!(hooks.contains("head -c 1234"), "hook must cap at culture.plugin_hook_bytes=1234: {hooks}");
+        assert!(hooks.contains("head -c 4000"), "hook must cap at PLUGIN_HOOK_BYTES=4000: {hooks}");
         assert!(out.join(".claude-plugin/plugin.json").is_file());
         assert!(out.join(".codex-plugin/plugin.json").is_file());
         assert!(out.join("AGENTS.md").is_file());

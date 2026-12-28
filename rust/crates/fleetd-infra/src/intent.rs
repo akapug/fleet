@@ -17,6 +17,9 @@ use serde_json::{Map, Value};
 /// through [`read`], so a word a row may state is a word every reader knows.
 pub const INTENTS: [&str; 2] = ["probe", "scale"];
 
+/// The ranks a task row may carry, highest first. Every row, door and list was written against these four.
+pub const PRIORITIES: [&str; 4] = ["P0", "P1", "P2", "P3"];
+
 /// The old spelling of [`INTENTS`][0], read as the stage it became. ONE LIST, HERE, in the one copy: a row, a flag
 /// or a declared stage that says `work` says `probe`, and nothing else on disk is rewritten to say so.
 const READS_AS: [(&str, &str); 1] = [("work", "probe")];

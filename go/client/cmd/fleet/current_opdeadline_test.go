@@ -75,11 +75,6 @@ func TestChatTransportCallTimeout(t *testing.T) {
 	if got := plain.callTimeout(sockPath, "chat.read"); got != 2*time.Second {
 		t.Errorf("chat.read untimed = %v, want 2s", got)
 	}
-	// A verb's own floor rides above the catalog (the break-glass ack's 150 s).
-	wide := chatTransport{sock: sockPath, timeoutMs: breakGlassAckMs}
-	if got := wide.callTimeout(sockPath, "chat.ack"); got != 150*time.Second {
-		t.Errorf("chat.ack untimed with the ack floor = %v, want 150s", got)
-	}
 	// An explicit --timeout always wins, floor or not.
 	timed := chatTransport{sock: sockPath, timeoutMs: 500, timed: true}
 	if got := timed.callTimeout(sockPath, "chat.post"); got != 500*time.Millisecond {

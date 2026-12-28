@@ -1,14 +1,14 @@
 
 use super::alarm::{clear_text, overload_text, owner_text, page_text, sustained_text, Pass};
-use super::proxylog::{self, local_stamp, Done, Run};
+use super::proxylog::{local_stamp, Done, Run};
 use super::transcript::tests::{file_minutes, seat_minutes};
 use super::transcript::{
-    self, parse_answer, script_words, Answer, Ending, Nodes, Read, Request, SeatAnswer,
+    self, parse_answer, script_words, Answer, Ending, Nodes, Request, SeatAnswer,
 };
 use super::walls::{self, refusal_wall, state_walls, stated_reset, QUOTA_WALL};
 use super::{
-    cred, held_endings, journal_minutes, key_line, line, lines, pi_minutes, proxy_minutes, rates,
-    read_memo, replay, sources, Found, Held, Journal, JournalFollower, JournalOnce,
+    cred, held_endings, key_line, line, lines, rates,
+    read_memo, sources, Found, Held, Journal, JournalFollower,
     Reader, Row, Rows, SeatEnding, BELOW_COUNT, BREACH, FEW, OVERLOAD, UNDER,
 };
 use crate::settings::Settings;
@@ -274,7 +274,6 @@ fn make_settings(entries: &[(&str, Value)]) -> Settings {
 fn zai_zones() -> Settings {
     make_settings(&[
         ("seats.vendor_reset_zone", json!(["zai=Asia/Shanghai"])),
-        ("evenpace.reset_tolerance_s", json!(120)),
         ("usagestated.wall_ttl_h", json!(12)),
     ])
 }
@@ -463,34 +462,6 @@ fn a_vendor_cli_seat_is_named_unseen_never_a_quiet_key() {
     let f = Fleet::new("vendorcli");
     f.record("agy", json!({"harness": "vendor-cli", "project": "p"}));
     assert_eq!(f.found().unseen.into_iter().map(|u| u.seat).collect::<Vec<_>>(), vec!["agy"]);
-}
-
-#[test]
-fn the_proxy_journal_is_read_when_the_proxy_no_longer_writes_its_file() {
-    let f = Fleet::new("journal");
-    let d = f.proxy("codex-1", "p", &[final_line(NOW - 86_400.0 * 12.0, 200, false)], KEY, "morph", NOW - 86_400.0 * 12.0);
-    let msgs = burst(10, 50, 3, 2, NOW);
-    let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
-    let seen_c = Arc::clone(&seen);
-    let unit = format!("{}@{}", "morph-proxy", "codex-1.service");
-    let unit_c = unit.clone();
-    let cfg_path = d.join("config.yaml").to_string_lossy().into_owned();
-    let run: Run = Arc::new(move |argv: &[String], _| {
-        seen_c.lock().unwrap().push(argv.to_vec());
-        let out = if argv[0] == "systemctl" {
-            format!("Id={unit_c}\nExecStart={{ path=/bin/p ; argv[]=/bin/p -config {cfg_path} ; x }}\n\nId=fleet-proxy-codex-1.service\n")
-        } else {
-            msgs.iter()
-                .map(|m| format!("{}\n", json!({"MESSAGE": m.trim_end_matches('\n'), "_SYSTEMD_USER_UNIT": unit_c})))
-                .collect()
-        };
-        Ok(Done { code: 0, stdout: out })
-    });
-    let mut j = JournalOnce { run, templates: vec!["morph-proxy@%s.service".into()] };
-    let got = rates(&f.found(), NOW, 10, 8 << 20, Some(&mut j), None, None);
-    assert_eq!((got.rows[0].attempts, got.rows[0].n429), (Some(515), Some(15)));
-    let jargs: Vec<String> = seen.lock().unwrap().iter().filter(|a| a[0] == "journalctl").flatten().cloned().collect();
-    assert!(jargs.contains(&unit), "{jargs:?}");
 }
 
 #[test]
@@ -960,22 +931,6 @@ fn f3_a_stated_dedup_pass_writes_one_row() {
 // -- PassCost ---------------------------------------------------------------------------------------------------------
 
 #[test]
-fn a_long_log_is_read_from_its_window_and_counts_the_same() {
-    let f = Fleet::new("longlog");
-    let mut lines: Vec<String> = (0..12_000).map(|i| final_line(NOW - 7200.0 + i as f64 * 0.5, 200, false)).collect();
-    lines.extend(burst(10, 50, 3, 2, NOW));
-    let d = f.proxy("ds41f", "p", &lines, KEY, "morph", NOW);
-    let path = d.join("proxy.log");
-    let got = proxy_minutes(&path, NOW - 600.0, NOW, Some(8 << 20)).unwrap();
-    assert_eq!((got.values().map(|c| c.attempts).sum::<u64>(), got.values().map(|c| c.n429).sum::<u64>()), (515, 15));
-    let size = std::fs::metadata(&path).unwrap().len();
-    let mut fh = proxylog::open_buffered(&path).unwrap();
-    let at = proxylog::window_offset(&mut fh, 0, size, ((NOW - 600.0) / 60.0).floor() as i64, 4096);
-    assert!(at > size / 2, "at={at} size={size}");
-    assert!(proxy_minutes(&path, NOW - 600.0, NOW, Some(4096)).is_err());
-}
-
-#[test]
 fn the_journal_follower_reads_only_what_was_written_since_its_cursor() {
     let unit = "fleet-proxy-ds41f.service";
     let folder = PathBuf::from("/seats/ds41f");
@@ -1022,8 +977,6 @@ fn the_journal_follower_reads_only_what_was_written_since_its_cursor() {
         assert_eq!(last[pos + 1], "c4");
     }
     assert_eq!((got[&folder].values().map(|c| c.attempts).sum::<u64>(), got[&folder].values().map(|c| c.n429).sum::<u64>()), (7, 1));
-    let stateless = journal_minutes(&run, &[], std::slice::from_ref(&folder), NOW - 540.0, NOW + 60.0).unwrap();
-    assert_eq!(got[&folder], stateless[&folder]);
 
     // A refused cursor (a vacuumed journal) reads the window whole again, never an empty answer.
     let calls_before = asked.lock().unwrap().len();
@@ -1062,7 +1015,7 @@ fn a_node_is_asked_once_per_span_and_its_held_minutes_are_cut_to_the_window() {
     assert_eq!(r1.rows[0].attempts, Some(1));
 }
 
-// -- Line & Replay ----------------------------------------------------------------------------------------------------
+// -- Line --------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 #[test]
 fn each_family_reads_its_provider() {
@@ -1085,16 +1038,6 @@ fn each_family_reads_its_provider() {
     let custom = make_settings(&[("bones.key429.share", json!(0.02))]);
     let row = Row { families: vec!["zai".into()], ..Row::default() };
     assert_eq!(line(&row, &custom.effective_at(NOW), 0.01), (0.02, None));
-}
-
-#[test]
-fn the_replay_judges_every_minute_as_the_resident_would() {
-    let f = Fleet::new("replay");
-    f.proxy("ds41f", "p", &burst(30, 50, 3, 2, NOW), KEY, "morph", NOW);
-    let got = &replay(&f.found(), NOW - 20.0 * 60.0, NOW, 10, 0.01, 100, None, 10)[&cred(KEY)];
-    assert_eq!(got.minutes, 20);
-    assert_eq!(got.alarm_minutes, 20);
-    assert_eq!(got.episodes.len(), 1);
 }
 
 // -- Alarm & OverloadAlarm --------------------------------------------------------------------------------------------
@@ -1515,21 +1458,6 @@ fn oracle_key429_texts_and_lifecycle() {
         owner_text(&row, 1000.0, Some("lead-a"), 2800.0),
         "Vendor key cred:k1 (claude) has run over the upstream 429 line for 30 min: 15 429s of 200 attempts (7.5%) in the last window. @lead-a was paged at the start. Morph disabled a key for this pattern on 11-23."
     );
-}
-
-#[test]
-fn pi_minutes_reads_tail_and_errors_when_too_short() {
-    let f = Fleet::new("pitail");
-    let p = f.root.join("ledger.jsonl");
-    let mut body = String::new();
-    for i in 0..10 {
-        body.push_str(&format!("{}\n", json!({"t": NOW - 500.0 + i as f64 * 10.0, "ev": "response", "error": if i % 2 == 0 { json!("429 rate") } else { Value::Null }})));
-    }
-    std::fs::write(&p, &body).unwrap();
-    set_mtime(&p, NOW);
-    let got = pi_minutes(&p, NOW - 600.0, NOW, Some(8 << 20)).unwrap();
-    assert_eq!((got.values().map(|c| c.attempts).sum::<u64>(), got.values().map(|c| c.n429).sum::<u64>()), (10, 5));
-    let _ = Read::default();
 }
 
 /// A record that names no folder of its own reads at `<seats_root>/<seat>`; a record whose seat is `..` names no folder there, so the seats root's parent (here holding a keyed config.yaml) is never read as its sidecar.

@@ -206,6 +206,8 @@ pub struct Account {
     pub key: String,
     pub label: String,
     pub series: Vec<Point>,
+    /// Bracketed paste corrections excluded from pace only, never from reset accounting or the trail.
+    pub corrected_pastes: Vec<f64>,
     pub source: Value,
     pub takeable: Value,
     pub why: Value,
@@ -223,6 +225,15 @@ pub struct Account {
     pub reset_rule: Value,
     /// End timestamps of matching `capacity.usage_multipliers` words: steps straddling one are artificial xN jumps.
     pub multiplier_ends: Vec<f64>,
+}
+
+impl Account {
+    fn pace_points(&self, mut pts: Vec<Point>) -> Vec<Point> {
+        if !self.corrected_pastes.is_empty() {
+            pts.retain(|p| self.corrected_pastes.binary_search_by(|at| at.total_cmp(&p.0)).is_err());
+        }
+        pts
+    }
 }
 
 fn drawn_word(base: bool, drawn: &Value) -> &'static str {
@@ -269,6 +280,7 @@ pub(super) fn account(a: &Account, now: f64, cfg: &FoldCfg, base_key: Option<&st
         // The newest reading is a STATED one (crate::stated): labelled wherever the row shows.
         row["stated"] = json!({"source": said["source"], "by": said["by"]});
     }
+    let pts = a.pace_points(pts);
     let paces: Vec<Value> = cfg.windows.iter()
         .map(|(w, s)| window_pace(&pts, now, w, *s, cfg.tol_s, cfg.drop_pct, &a.multiplier_ends))
         .collect();
@@ -318,6 +330,69 @@ fn size(r: &Value) -> f64 {
 /// Whether a row's room counts in its pool's sum and walk.
 pub(crate) fn drawable(r: &Value) -> bool {
     r["state"] != "unread" && !super::truthy(&r["excluded"]) && r["unsized"] != true && (r["takeable"] != false || r["state"] == "walled")
+}
+
+/// A weekly renewal can arrive before the old deadline. Require the new week's
+/// start in the drop interval, then a stable meter spanning two recent windows.
+/// Neither an isolated tick nor the drop itself measures demand.
+fn renewed_rate(a: &Account, now: f64, cfg: &FoldCfg, span: f64, recent: f64) -> Option<(f64, f64)> {
+    let pts = a.pace_points(sorted(&a.series));
+    let &(at, used, deadline) = pts.last()?;
+    let start = deadline? - cfg.week_s;
+    if at > now || pts.first()?.0 > now - span || start <= now - span || straddles_break(now - span, now, &a.multiplier_ends) {
+        return None;
+    }
+    let i = pts.windows(2).rposition(|w| w[1].1 < w[0].1 - cfg.drop_pct)?;
+    let (old, first) = (pts[i], pts[i + 1]);
+    if old.0 >= first.0 || old.2? <= old.0 || old.2? + cfg.tol_s >= deadline?
+        || start < old.0 - cfg.tol_s || start > first.0 + cfg.tol_s || at - first.0 < 2.0 * recent {
+        return None;
+    }
+    // Prefer the observed deadline for scheduled resets. Count any spend before
+    // the first sample too, but never dilute the measured slope with a gap.
+    let reset = if old.2? <= first.0 { old.2? } else { start };
+    let measured = (used - first.1) / (at - first.0);
+    let run = &pts[i + 1..];
+    if run.iter().any(|p| !same(p.2, deadline, cfg.tol_s))
+        || run.windows(2).any(|w| w[0].0 >= w[1].0 || w[0].1 > w[1].1) {
+        return None;
+    }
+    let mut rises = run.windows(2).filter(|w| w[1].1 > w[0].1);
+    let first_rise = rises.next()?[1].0;
+    let last_rise = rises.next_back()?[1].0;
+    let observed_h = (at - first.0) / HOUR;
+    (last_rise - first_rise >= recent).then_some((measured.max(used / (at - reset)) * HOUR, observed_h))
+}
+
+/// Replace only inflated long-window contributions. Keep every other member's
+/// weighted spend (even temporarily blocked work), and the historical floor.
+fn renewal_basis(accounts: &[Account], rows: &[Value], pace: &[Value], now: f64, cfg: &FoldCfg) -> Option<Value> {
+    let (word, recent) = cfg.recent.as_ref()?;
+    let long = pace.iter().find(|p| p["window"] == cfg.dry_window)?;
+    let span = n(&long["seconds"])?;
+    if cfg.week_s != super::WINDOW_H * HOUR || span >= cfg.week_s { return None; }
+    let hours = span / HOUR;
+    let mut rate = n(&long["spent"])? / hours;
+    let mut renewed = Vec::new();
+    for (a, row) in accounts.iter().zip(rows) {
+        if row["state"] != "fresh" || !drawable(row) { continue; }
+        let Some((post, observed_h)) = renewed_rate(a, now, cfg, span, *recent as f64) else { continue };
+        let history = row["pace"].as_array()?.iter().find(|p| p["window"] == cfg.dry_window)?;
+        let prior = n(&history["spent"])? / hours;
+        // Allow for meter quantization over the observed run. A single new tick
+        // must not put the whole previous week's spend back into the forecast.
+        if prior > post + cfg.drop_pct / observed_h {
+            rate -= size(row) * (prior - post);
+            renewed.push(text(&row["label"]));
+        }
+    }
+    if renewed.is_empty() || round(rate, 3) <= 0.0 { return None; }
+    let short = pace.iter().find(|p| p["window"] == word.as_str())?;
+    if short["floor"] != true && n(&short["pct_per_h"]).is_some_and(|r| r > rate * cfg.recent_ratio.max(1.0)) {
+        return Some(short.clone());
+    }
+    Some(json!({"window": "refill-adjusted", "pct_per_h": round(rate, 3), "floor": long["floor"],
+        "basis_note": format!("since weekly refill for {}; {} for others", renewed.join(", "), cfg.dry_window)}))
 }
 
 pub fn fold(accounts: &[Account], now: f64, cfg: &FoldCfg, base: Option<Value>, prior_base: &Value, held: &[Value], ledger: Value) -> Value {
@@ -411,7 +486,11 @@ pub fn fold(accounts: &[Account], now: f64, cfg: &FoldCfg, base: Option<Value>, 
         reserve["basis"] = if reserve["basis"].is_null() || reserve["basis"] == h["basis"] { h["basis"].clone() } else { json!("mixed") };
         reserve["valid_until"] = match (n(&reserve["valid_until"]), until) { (None, u) | (u, None) => json!(u), (Some(a), Some(b)) => json!(a.min(b)) };
     }
-    let (rate, note) = pace_basis(&pace, cfg);
+    let renewal = renewal_basis(accounts, &rows, &pace, now, cfg);
+    let (rate, note) = match &renewal {
+        Some(r) => (Some(r), r["basis_note"].as_str().map(str::to_owned)),
+        None => pace_basis(&pace, cfg),
+    };
     let mut dry = dry(&draw, rate, now, cfg, &reserve, !room["unread"].as_array().is_none_or(Vec::is_empty));
     if let Some(w) = rate.map(|r| r["window"].clone()).filter(Value::is_string) {
         dry["window"] = w;
@@ -538,7 +617,7 @@ mod recent_pace_tests {
         Account { key: "k-a".into(), label: "member-a".into(), series, source: json!("native"), takeable: json!(true),
                   why: Value::Null, size: Some(1.0), size_why: Value::Null, credit_pct: None, aged: false, drawn: json!(true),
                   own_history: true, quota_read_issue: Value::Null, meters: vec![], stated: None, reset_rule: Value::Null,
-                  multiplier_ends: vec![] }
+                  multiplier_ends: vec![], corrected_pastes: vec![] }
     }
 
     /// Used percent every 15 min over the last 30 h of a week that reset 9.35 h ago: `old(h)` and `used(h)` give the
@@ -597,6 +676,55 @@ mod recent_pace_tests {
         assert_eq!(fig["dry"]["window"], "2h", "the pool's dry walk reads the same pace: {}", fig["dry"]);
         let line = crate::rooms::fold_text(&fig, NOW);
         assert!(line.contains("at the 2h pace") && line.contains("its 24h pace"), "{line}");
+    }
+
+    // Dec 28: an early weekly refill, then four ticks and two quiet hours. The short
+    // wall stops a sibling taking seats, not its past spend counting toward demand.
+    #[test]
+    fn weekly_refill_replaces_only_the_old_members_projection() {
+        let old = NOW + 135.0 * HOUR;
+        let next = NOW + 161.0 * HOUR;
+        let big = member(vec![(NOW - 24.0 * HOUR, 4.54, Some(old)), (NOW - 7.5 * HOUR, 29.0, Some(old)),
+            (NOW - 7.0 * HOUR, 0.0, Some(next)), (NOW - 6.0 * HOUR, 1.0, Some(next)),
+            (NOW - 5.0 * HOUR, 2.0, Some(next)), (NOW - 4.0 * HOUR, 3.0, Some(next)),
+            (NOW - 3.0 * HOUR, 4.0, Some(next)), (NOW - 2.0 * HOUR, 4.0, Some(next)), (NOW, 4.0, Some(next))]);
+        let small = Account { key: "b".into(), label: "b".into(), size: Some(0.1), takeable: json!(false),
+            ..member(vec![(NOW - 24.0 * HOUR, 0.0, Some(old)), (NOW - 2.0 * HOUR, 24.0, Some(old)), (NOW, 24.0, Some(old))]) };
+        let config = FoldCfg { tol_s: super::super::RESET_TOLERANCE_S, drop_pct: super::super::RESET_DROP_PCT, ..cfg() };
+        let run = |a| fold(&[a, small.clone()], NOW, &config, None, &Value::Null, &[], json!({}));
+        let fig = run(big.clone());
+        assert_eq!(fig["accounts"][0]["pace"][2]["spent"], 28.46);
+        assert_eq!(fig["pace"][2]["spent"], 30.86);
+        let pool = crate::pools::Pool::of(&json!({"state":"AHEAD", "fold":fig}), NOW, None, None);
+        assert_eq!(pool.burn_pct_h, Some(0.671), "4/7 + 2.4/24: {}", fig["dry"]);
+        assert!(pool.forecast.known && pool.forecast.dry_at.is_some());
+        assert_ne!(fig["dry"]["window"], "24h");
+        // With sibling activity the old selector chose 24h instead of zero.
+        let mut active = small.clone();
+        active.series[1].1 = 10.0;
+        let mixed = fold(&[big.clone(), active], NOW, &config, None, &Value::Null, &[], json!({}));
+        assert_eq!(mixed["pace"][2]["pct_per_h"], 1.286);
+        assert_eq!(mixed["dry"]["pct_per_h"], 0.671);
+        let mut scheduled = big.clone();
+        for p in &mut scheduled.series[..2] { p.2 = Some(NOW - 7.0 * HOUR); }
+        assert_eq!(run(scheduled)["dry"]["pct_per_h"], 0.671);
+        let mut broken = big.clone();
+        broken.multiplier_ends.push(NOW - 5.5 * HOUR);
+        assert_eq!(run(broken)["dry"]["window"], "2h");
+        let mut sparse = big.clone();
+        sparse.series.drain(3..6);
+        assert_eq!(run(sparse)["dry"]["window"], "2h");
+        let mut burst = big.clone();
+        burst.series.last_mut().unwrap().1 = 14.0;
+        assert_eq!(run(burst)["dry"]["pct_per_h"], 5.0);
+        let mut conflicted = big.clone();
+        conflicted.series.insert(conflicted.series.len() - 1, (NOW - 14.0, 96.0, Some(next)));
+        let fallback = run(conflicted);
+        assert_eq!(fallback["dry"]["window"], "24h");
+        assert_eq!(fallback["dry"]["pct_per_h"], fallback["pace"][2]["pct_per_h"]);
+        let mut ambiguous = big;
+        for p in &mut ambiguous.series[2..] { p.2 = Some(next - 10.0 * HOUR); }
+        assert_eq!(run(ambiguous)["dry"]["window"], "2h");
     }
 
     #[test]

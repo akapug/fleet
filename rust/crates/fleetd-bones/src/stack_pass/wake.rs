@@ -22,6 +22,7 @@ use crate::bnw::Tell;
 use crate::holder::{Asked, Duties, Holders};
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{clock_hm, secs, Answer, Breach, Obligation};
+use crate::say::{SayBook, SayOutcome, Still};
 use crate::settings::file_values;
 use fleetd_infra::time::pk_span;
 use crate::{Bones, Opener};
@@ -34,6 +35,7 @@ use std::time::SystemTime;
 /// The stack wake subscription's ledger id.
 pub const SUB: &str = "timer:kernel:sub:stack-wake";
 const REMEDY: &str = "stack-wake";
+const OWES_SAY_KIND: &str = "stack-owes";
 pub const ONSET_FILE: &str = "stack-onsets.json";
 const ONSET_MAX_BYTES: u64 = 4 << 20;
 /// Seconds in the units the `stack.breach.*` and `stack.wake_min` settings are written in.
@@ -77,18 +79,24 @@ pub struct BreachSettings {
     pub task_grace_max_h: f64,
 }
 
+/// Minimum grace in minutes that a routed cure holds the next land breach notice.
+const BREACH_ACT_GRACE_MIN: f64 = 30.0;
+/// Maximum hours a cited task holds the next land breach notice.
+const BREACH_TASK_GRACE_MAX_H: f64 = 24.0;
+/// Seats after the lead in the breach escalation chain (empty by default).
+const BREACH_ESCALATION_CHAIN: &[&str] = &[];
+
 impl BreachSettings {
     fn from_values(values: &Map<String, Value>) -> Self {
         let num = |key: &str, default: f64, lo: f64, hi: f64| {
             values.get(key).and_then(Value::as_f64).filter(|v| (lo..=hi).contains(v)).unwrap_or(default)
         };
-        let chain = values.get("stack.breach.escalation_chain").and_then(Value::as_array);
         Self {
             repeat_min: num("stack.breach.repeat_min", 360.0, 1.0, 10080.0),
-            escalate_after: num("stack.breach.escalate_after_repeats", 3.0, 2.0, 12.0) as usize,
-            chain: chain.into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
-            act_grace_min: num("stack.breach.act_grace_min", 30.0, 0.0, 10080.0),
-            task_grace_max_h: num("stack.breach.task_grace_max_h", 24.0, 0.0, 720.0),
+            escalate_after: 3,
+            chain: BREACH_ESCALATION_CHAIN.iter().map(|s| (*s).to_owned()).collect(),
+            act_grace_min: BREACH_ACT_GRACE_MIN,
+            task_grace_max_h: BREACH_TASK_GRACE_MAX_H,
         }
     }
 }
@@ -469,8 +477,15 @@ impl Body for Wake {
                     pages.measured = hold(&self.hub).land_measures();
                     ep.land = Some(pages);
                 }
-            } else if ep.land.as_ref().filter(|_| row.layer == "land").map_or_else(|| recovered(row), |p| p.over(row)) {
-                ep.onsets.remove(&row.layer);
+            } else if ep.land.as_ref().filter(|_| row.layer == "land").map_or_else(|| recovered(row), |p| p.over(row))
+                && ep.onsets.remove(&row.layer).is_some()
+            {
+                let _ = SayBook::open(&self.state_root).clear_prefix(
+                    OWES_SAY_KIND,
+                    &format!("stack/{}/", row.layer),
+                    None,
+                    now,
+                );
             }
         }
         let over = if ep.onsets.contains_key("land") { None } else { ep.land.take() };
@@ -708,8 +723,22 @@ fn wake(
     bar: &SeatBar,
     b: &Breach,
 ) -> Answer {
+    wake_at(hub, episodes, state_root, front, tell, bar, b, secs(SystemTime::now()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wake_at(
+    hub: &Hub,
+    episodes: &Mutex<Episodes>,
+    state_root: &Path,
+    front: &Front,
+    tell: &Tell,
+    bar: &SeatBar,
+    b: &Breach,
+    now: f64,
+) -> Answer {
     if b.args.get("seat_births").is_some() {
-        return seat_births_page(hub, state_root, front, tell, bar, b);
+        return seat_births_page(state_root, front, tell, bar, b);
     }
     if let Some(kind) = b.args["settings_rise"].as_str() {
         let seat = b.owner;
@@ -763,7 +792,6 @@ fn wake(
     if let Some(storm) = b.args["storm"].as_str() {
         return storm_page(hub, episodes, tell, b, seat, at, storm);
     }
-    let now = secs(SystemTime::now());
     let page = page_rows(hub, now);
     let Some(row) = page.iter().find(|r| r.layer == layer && r.state == LayerState::Broken) else {
         let state = page.iter().find(|r| r.layer == layer).map_or("unread", |r| r.state.as_str());
@@ -802,6 +830,59 @@ fn wake(
         births_from: None,
         clock_job_parts: clock_job_parts.as_ref(),
     };
+    if let Some((debtor, n, id)) = row.items.iter().find(|i| i.state == LayerState::Broken).and_then(|i| i.owes.clone()) {
+        let wait_s = if settings.wake_min > 0.0 {
+            settings.wake_min * MINUTE_S
+        } else {
+            LookSettings::load(state_root).unwrap_or_else(|_| LookSettings::defaults()).look_s.max(1.0)
+        };
+        let say_book = SayBook::open(state_root);
+        let debtor_norm = norm_seat(&debtor);
+        let about = format!("{}/{debtor_norm}", b.id);
+        let _ = say_book.clear_prefix(OWES_SAY_KIND, &format!("{}/", b.id), Some(&about), now);
+        let up_target = if norm_seat(seat) != debtor_norm {
+            Some(seat.to_owned())
+        } else {
+            settings.seat().filter(|lead| norm_seat(lead) != debtor_norm).map(str::to_owned)
+        };
+        let plural = if n == 1 { "" } else { "s" };
+        let debtor_text = format!(
+            "@{debtor} you owe {n} addressed row{plural} unanswered, oldest row {id}. fleet chat pending lists them: answer, \
+             or fleet chat ack {id} done"
+        );
+        let index = layer_index(layer).unwrap_or(0) + 1;
+        let since = clock_hm(Some(at as f64));
+        let span = pk_span((now - at as f64).max(0.0));
+        let keeper_label = up_target.as_deref().unwrap_or(seat);
+        let keeper_text = format!(
+            "@{keeper_label} layer {index} {layer} has been broken {span} (since {since}): @{debtor} still owes {n} \
+             addressed row{plural} unanswered (oldest row {id}) after 2 wakes. fleet q stack"
+        );
+        let still = Still::once(now)
+            .repeat_after(wait_s)
+            .escalate_after(Some(3))
+            .up(up_target.into_iter().collect())
+            .stop_after_up(true)
+            .escalated_text(keeper_text);
+        return match say_book.say(OWES_SAY_KIND, &about, &debtor, &debtor_text, &still, |d| {
+            let key = format!("{}/{debtor_norm}/{}", b.id, d.notice);
+            tell_once(tell, d.to, d.text, &key)
+        }) {
+            Ok(SayOutcome::Sent { to, notice, escalated: false, .. }) => Answer::Retry {
+                why: format!("woke @{to} ({notice}/2) for the rows it owes"),
+                after: safe_duration_secs(wait_s),
+            },
+            Ok(SayOutcome::Sent { to, escalated: true, .. }) => {
+                Answer::Done(format!("escalated @{debtor} to layer keeper @{to} after 2 wakes"))
+            }
+            Ok(SayOutcome::Quiet { next_due: Some(due) } | SayOutcome::Waiting { due }) => Answer::Retry {
+                why: format!("waiting before next wake for @{debtor}"),
+                after: safe_duration_secs((due - now).max(1.0)),
+            },
+            Ok(_) => Answer::Done(format!("already escalated @{debtor} for {layer}")),
+            Err(why) => undelivered(state_root, &why),
+        };
+    }
     let index = layer_index(layer).unwrap_or(0) + 1;
     let mut text = format!(
         "layer {index} {layer} has been broken {}, {}: {}. Everything above it rests on it: put a fixer on it before \
@@ -876,14 +957,7 @@ fn owed_still(state_root: &Path, why: String) -> Answer {
     Answer::Retry { why, after: safe_duration_secs(look_s) }
 }
 
-fn seat_births_page(
-    hub: &Hub,
-    state_root: &Path,
-    front: &Front,
-    tell: &Tell,
-    bar: &SeatBar,
-    b: &Breach,
-) -> Answer {
+fn seat_births_page(state_root: &Path, front: &Front, tell: &Tell, bar: &SeatBar, b: &Breach) -> Answer {
     let (Some(seat), Some(step)) = (b.args["seat"].as_str(), b.args["seat_births"].as_str()) else {
         return Answer::Done("not woken: the seat-births obligation names no seat or step".into());
     };
@@ -891,7 +965,6 @@ fn seat_births_page(
         Ok(run) => run,
         Err(e) => return Answer::Done(format!("not woken: the seat-births run did not read: {e}")),
     };
-    let stop_on = b.args["stop_on"].as_bool().unwrap_or(true);
     let values = file_values(state_root);
     let s = births::BirthsSettings::read(&values)
         .or_else(|_| births::BirthsSettings::read(&Map::new()))
@@ -899,7 +972,7 @@ fn seat_births_page(
     if step == "lead" {
         return seat_lead_page(state_root, tell, bar, b, &s, &run);
     }
-    if run.is_parent_bar(&s) && matches!(step, "ask" | "would-stop") {
+    if run.is_parent_bar(&s) && step == "ask" {
         let seat_mains = run
             .seat
             .as_deref()
@@ -910,32 +983,7 @@ fn seat_births_page(
         }
     }
     let (text, did) = if step == "ask" {
-        (births::ask_text(&s, &run, stop_on), String::new())
-    } else if step == "would-stop" {
-        let (would, why) = births::would_stop_tree(
-            &s,
-            &run,
-            &front.proc_root,
-            bar.mains.as_ref(),
-            u64::from(front.pid),
-        );
-        let did = match &why {
-            Some(why) => format!(": would not have stopped: {why}"),
-            None => {
-                let count = {
-                    let mut h = hold(hub);
-                    h.parent_would_stop += 1;
-                    h.parent_would_stop
-                };
-                format!(
-                    ": would have stopped {} pid(s) (pid {} `{}`, count={count})",
-                    would.len(),
-                    run.read.spawner,
-                    run.read.spawner_argv.as_deref().unwrap_or("argv unread"),
-                )
-            }
-        };
-        (births::would_stop_text(&s, &run, &would, why.as_deref()), did)
+        (births::ask_text(&s, &run), String::new())
     } else {
         let (stopped, why) = births::stop_tree(
             &s,
@@ -1003,7 +1051,7 @@ pub fn mount_bar(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u3
     {
         let mut h = hold(hub);
         h.wake_error = held.read_onsets();
-        // A storm held before a restart is the look's to carry on: a run resuming within stack.hub.births_storm_s of its
+        // A storm held before a restart is the look's to carry on: a run resuming within 120 s of its
         // last look is the same storm, its page already sent or not (births::hold).
         if h.storm.is_none() {
             h.storm = held.storm.clone();
@@ -1203,5 +1251,192 @@ mod hardening_w2_tests {
         let out = body.run(&mut ctx);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(out, Outcome::Changed), "expected Changed, got {out:?}");
+    }
+
+    #[test]
+    fn an_owes_break_pages_the_agent_who_owes_and_a_deaf_one_the_keeper() {
+        use super::super::layers::Taken;
+        use super::super::needs::{CommsSeat, Read};
+        let dir = std::env::temp_dir().join(format!("g5-wake-owes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), json!({"stack.breach_breakdown": false}).to_string()).unwrap();
+        let now = secs(SystemTime::now());
+        let paged = |wake_path: &str| {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&calls);
+            let tell: Tell = Arc::new(move |seat, text, key| {
+                hold(&seen).push((seat.to_owned(), text.to_owned(), key.to_owned()));
+                Ok(())
+            });
+            let hub = Hub::default();
+            {
+                let mut h = hold(&hub);
+                h.layers.bound.comms = true;
+                h.layers.comms = Some(Taken {
+                    asked: now,
+                    good: Some((
+                        now,
+                        vec![CommsSeat {
+                            seat: "node-a".into(),
+                            wake: Read::Known(wake_path.into()),
+                            owed: Read::Known(Some((5, now - 7200.0, "abc123".into()))),
+                            in_a_turn: Read::Known(false),
+                            walled_until: None,
+                        }],
+                    )),
+                    why: None,
+                });
+            }
+            let front = Front {
+                pid: std::process::id(),
+                proc_root: dir.join("proc"),
+                duties: Duties::new(&dir, Arc::new(|_| None), Arc::new(|_| None)),
+                job_parts: Arc::new(|_| Vec::new()),
+            };
+            let args = json!({"seat": "node-b", "layer": "comms", "at": now as i64, "notice": 1});
+            let breach = Breach { id: "stack/comms/1", owner: "node-b", args: &args, why: "broken" };
+            let said = wake(&hub, &Mutex::new(Episodes::default()), &dir, &front, &tell, &SeatBar::default(), &breach);
+            let seen = hold(&calls).clone();
+            (said, seen)
+        };
+        let (said, owed) = paged("WORKING");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(said, Answer::Retry { .. }),
+            "first live debtor wake must stay open via Retry so an ignored break escalates"
+        );
+        assert_eq!(owed.len(), 1, "one page, to one seat: {owed:?}");
+        assert_eq!(owed[0].0, "node-a", "the page goes to the agent who owes, not the keeper: {owed:?}");
+        assert!(
+            owed[0].1.contains("5 addressed rows") && owed[0].1.contains("abc123") && owed[0].1.contains("fleet chat pending"),
+            "the owed page carries its count, the oldest id and the way to answer: {}",
+            owed[0].1
+        );
+        assert!(!owed[0].1.contains("put a fixer on it"), "no frame card and no fixer ask on the owed page");
+        let (_, deaf) = paged("DEAF");
+        assert_eq!(deaf.len(), 1, "a DEAF seat is still paged, once: {deaf:?}");
+        assert_eq!(deaf[0].0, "node-b", "a DEAF seat cannot read a page: the keeper keeps it: {deaf:?}");
+    }
+
+    #[test]
+    fn an_ignored_owes_break_wakes_debtor_twice_then_escalates_once_to_keeper() {
+        use super::super::layers::Taken;
+        use super::super::needs::{CommsSeat, Read};
+        let dir = std::env::temp_dir().join(format!("g5-wake-owes-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({"stack.breach_breakdown": false, "stack.wake_min": 10}).to_string(),
+        )
+        .unwrap();
+        let t0 = 1_798_400_000.0;
+        let onset = (t0 - 600.0) as i64;
+        let wait_s = 600.0;
+        let calls = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let seen = Arc::clone(&calls);
+        let tell: Tell = Arc::new(move |seat, text, key| {
+            hold(&seen).push((seat.to_owned(), text.to_owned(), key.to_owned()));
+            Ok(())
+        });
+        let make_hub = |now: f64, debtor: &str, wake_path: &str, count: i64| {
+            let hub = Hub::default();
+            {
+                let mut h = hold(&hub);
+                h.layers.bound.comms = true;
+                h.layers.comms = Some(Taken {
+                    asked: now,
+                    good: Some((
+                        now,
+                        vec![CommsSeat {
+                            seat: debtor.into(),
+                            wake: Read::Known(wake_path.into()),
+                            owed: Read::Known(Some((count, now - 7200.0, "row789".into()))),
+                            in_a_turn: Read::Known(false),
+                            walled_until: None,
+                        }],
+                    )),
+                    why: None,
+                });
+            }
+            hub
+        };
+        let front = Front {
+            pid: std::process::id(),
+            proc_root: dir.join("proc"),
+            duties: Duties::new(&dir, Arc::new(|_| None), Arc::new(|_| None)),
+            job_parts: Arc::new(|_| Vec::new()),
+        };
+        let episodes = Mutex::new(Episodes::default());
+        let args = json!({"seat": "node-b", "layer": "comms", "at": onset, "notice": 1});
+        let breach = Breach { id: "stack/comms/1798399400", owner: "node-b", args: &args, why: "broken" };
+
+        // Step 1: first fire -> pages debtor #1, NOT keeper, returns Retry (after 10m wait).
+        let hub1 = make_hub(t0, "node-a", "WORKING", 5);
+        let ans1 = wake_at(&hub1, &episodes, &dir, &front, &tell, &SeatBar::default(), &breach, t0);
+        assert!(matches!(ans1, Answer::Retry { .. }), "first debtor wake must Retry, not Done");
+        assert_eq!(hold(&calls).len(), 1, "step 1: 1 page total");
+        assert_eq!(hold(&calls)[0].0, "node-a", "step 1: goes to debtor");
+
+        // Early tick before wait elapses -> 0 extra pages, still Retry.
+        let hub_early = make_hub(t0 + 60.0, "node-a", "WORKING", 5);
+        let ans_early = wake_at(&hub_early, &episodes, &dir, &front, &tell, &SeatBar::default(), &breach, t0 + 60.0);
+        assert!(matches!(ans_early, Answer::Retry { .. }), "early tick must stay Retry");
+        assert_eq!(hold(&calls).len(), 1, "early tick must send 0 extra pages");
+
+        // Step 2: after wait, still broken with same debtor -> pages debtor #2, NOT keeper, still Retry.
+        let t2 = t0 + wait_s;
+        let hub2 = make_hub(t2, "node-a", "WORKING", 5);
+        let ans2 = wake_at(&hub2, &episodes, &dir, &front, &tell, &SeatBar::default(), &breach, t2);
+        assert!(matches!(ans2, Answer::Retry { .. }), "second debtor wake must Retry before keeper escalation");
+        assert_eq!(hold(&calls).len(), 2, "step 2: 2 pages total");
+        assert_eq!(hold(&calls)[1].0, "node-a", "step 2: second page goes to debtor");
+        let (k0, k1) = {
+            let log = hold(&calls);
+            (log[0].2.clone(), log[1].2.clone())
+        };
+        assert_ne!(k0, k1, "step 2 must use a distinct delivery key");
+
+        // Step 3: after another wait, still broken with same debtor -> escalates ONCE to keeper naming debtor, count, id, since-when.
+        let t3 = t0 + 2.0 * wait_s;
+        let hub3 = make_hub(t3, "node-a", "WORKING", 5);
+        let ans3 = wake_at(&hub3, &episodes, &dir, &front, &tell, &SeatBar::default(), &breach, t3);
+        assert!(matches!(ans3, Answer::Done(_)), "keeper escalation must end Done");
+        assert_eq!(hold(&calls).len(), 3, "step 3: 3 pages total (2 debtor + 1 keeper)");
+        assert_eq!(hold(&calls)[2].0, "node-b", "step 3: goes to layer keeper");
+        let keeper_msg = hold(&calls)[2].1.clone();
+        assert!(
+            keeper_msg.contains("@node-a")
+                && keeper_msg.contains("5 addressed rows")
+                && keeper_msg.contains("row789")
+                && keeper_msg.contains(&clock_hm(Some(onset as f64))),
+            "keeper escalation must name debtor, count, oldest id, and since-when: {keeper_msg}"
+        );
+
+        // Step 4: further ticks while still broken -> 0 extra pages, Done.
+        let t4 = t0 + 3.0 * wait_s;
+        let hub4 = make_hub(t4, "node-a", "WORKING", 5);
+        let ans4 = wake_at(&hub4, &episodes, &dir, &front, &tell, &SeatBar::default(), &breach, t4);
+        assert!(matches!(ans4, Answer::Done(_)), "post-escalation tick must stay Done");
+        assert_eq!(hold(&calls).len(), 3, "no extra pages after keeper notified once");
+
+        // Recovery before escalation: a fresh episode that recovers after wake #1 never pages keeper,
+        // and a debtor turning DEAF after wake #1 falls through to the layer keeper immediately.
+        let onset2 = (t4 + 100.0) as i64;
+        let args2 = json!({"seat": "node-b", "layer": "comms", "at": onset2, "notice": 1});
+        let breach2 = Breach { id: "stack/comms/1798401900", owner: "node-b", args: &args2, why: "broken" };
+        let hub_w1 = make_hub(t4 + 700.0, "node-c", "WORKING", 2);
+        let a_w1 = wake_at(&hub_w1, &episodes, &dir, &front, &tell, &SeatBar::default(), &breach2, t4 + 700.0);
+        assert!(matches!(a_w1, Answer::Retry { .. }));
+        assert_eq!(hold(&calls).len(), 4);
+        assert_eq!(hold(&calls)[3].0, "node-c");
+        let hub_deaf = make_hub(t4 + 1300.0, "node-c", "DEAF", 2);
+        let a_deaf = wake_at(&hub_deaf, &episodes, &dir, &front, &tell, &SeatBar::default(), &breach2, t4 + 1300.0);
+        assert!(matches!(a_deaf, Answer::Done(_)), "DEAF debtor falls through to keeper");
+        assert_eq!(hold(&calls).len(), 5);
+        assert_eq!(hold(&calls)[4].0, "node-b");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

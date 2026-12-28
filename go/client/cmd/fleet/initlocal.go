@@ -11,7 +11,7 @@ package main
 //     refusal lets exactly this one folder under ~/.fab through, daemon.rs installs_own_fabd);
 //   - fabd is started serving it (detached, log ~/.fab/fabd/fabd.log) when nothing answers on its socket;
 //   - a project and repository are added (PROJECT, else the registered project of the current checkout,
-//     else fabd.unregistered_project = scratch — the same project an unbound `fab test` routes to);
+//     else unregisteredProject, scratch — the same project an unbound `fab test` routes to);
 //   - a client root ~/.fab/<project>/fabd-client is bound by `fabd client-init` with a key of its own, and
 //     that key is enrolled as the local principal with a grant on the project and repo. That client root is
 //     where the compiled client looks for the project's fabd with no environment set (fabd.client_root
@@ -36,7 +36,6 @@ import (
 
 	"github.com/akapug/fleet/client/internal/envhome"
 	"github.com/akapug/fleet/client/internal/fabd"
-	"github.com/akapug/fleet/client/internal/fabsettings"
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
@@ -225,14 +224,7 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 		project = registryProject(globalDir, cwd)
 	}
 	if project == "" {
-		project = "scratch"
-		if r := fabsettings.New(release, fabHome); r != nil {
-			if v, err := r.Setting("fabd.unregistered_project", ""); err == nil {
-				if s, ok := v.(string); ok && s != "" {
-					project = s
-				}
-			}
-		}
+		project = unregisteredProject
 	}
 	if !initLocalAtom.MatchString(project) {
 		fmt.Fprintf(stderr, "fab init-local: project %q is no plain project name (a letter or digit, then letters, digits, dot, underscore or dash)\n", project)
@@ -249,6 +241,9 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	sock := filepath.Join(root, "run", "fabd.sock")
+	if sockDir, serr := frontSocketDirFromSettings(globalDir); serr == nil && sockDir != "" {
+		sock = filepath.Join(sockDir, "fabd.sock")
+	}
 	token := filepath.Join(root, "credentials", "domain-admin.token")
 	adminEnv := append(append([]string{}, os.Environ()...), "FABD_SOCKET="+sock, "FABD_TOKEN_FILE="+token)
 	admin := func(parts ...string) (string, error) {

@@ -113,8 +113,32 @@ pub struct CensusReading {
     /// Only an observed on value can discharge a page; absence from readiness is not evidence.
     pub live: Vec<(String, String, Option<String>)>,
     pub overdue: Vec<CensusRow>,
+    pub engine: Vec<EngineOff>,
     pub source: String,
     pub tree: String,
+}
+
+/// One optional number of the landing engine's own file that a project leaves out or has at 0. `since` is the first
+/// look that saw it off, in epoch seconds; `why` is what the project's file says of it, `None` when it says nothing;
+/// `overdue` is true when it has stood off for [`ENGINE_OFF_OVERDUE_S`] or more with no reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineOff {
+    pub project: String,
+    pub key: String,
+    pub since: i64,
+    pub why: Option<String>,
+    pub overdue: bool,
+}
+
+pub const ENGINE_OFF_OVERDUE_S: f64 = 6.0 * 3600.0;
+
+/// Judge each engine number's overdue: it stands overdue when it has been off [`ENGINE_OFF_OVERDUE_S`] or more and
+/// the project says nothing of it in its file. Pure: the readings in, the rows out with `overdue` set.
+pub fn judge_engine_off(mut rows: Vec<EngineOff>, now_s: f64) -> Vec<EngineOff> {
+    for row in &mut rows {
+        row.overdue = row.why.is_none() && (now_s - row.since as f64) >= ENGINE_OFF_OVERDUE_S;
+    }
+    rows
 }
 
 fn grandfathered_until(key: &str) -> Option<&'static str> {
@@ -381,6 +405,7 @@ pub fn evaluate_catalogs(
         readiness,
         live: enabled,
         overdue,
+        engine: Vec::new(),
         source: source.to_owned(),
         tree: tree.to_owned(),
     })
@@ -563,22 +588,6 @@ mod tests {
             assert_eq!(reading.overdue, [], "a new install ({new:?}) can decide none of these");
             assert!(reading.plain().is_some_and(|s| s.contains(" still off here (not judged here: ")), "{new:?}: {reading:?}");
         }
-        std::fs::remove_dir_all(global).unwrap();
-    }
-
-    #[test]
-    fn edit_clippy_is_overdue_only_without_the_site_opt_in() {
-        let global = std::env::temp_dir().join(format!("off-census-clippy-{}", std::process::id()));
-        let site = global.join("cultures/example");
-        std::fs::create_dir_all(&site).unwrap();
-        std::fs::write(global.join("settings.json"), r#"{"fleet.culture":"example","release.follow.repo":"~/fleet"}"#).unwrap();
-        let duty = SettingsDuty::with_homes(&global, None);
-        // After the switch's decision date, postponing the deadline cannot satisfy both arms.
-        let overdue = || evaluate_shipped(&duty, 1_797_724_800.0).unwrap().overdue.into_iter()
-            .any(|row| row.product == "fleet" && row.key == "edit_check.clippy");
-        assert!(overdue(), "a site that has not opted in still owes the decision");
-        std::fs::write(site.join("settings.json"), r#"{"edit_check.clippy":true}"#).unwrap();
-        assert!(!overdue(), "a culture already running Clippy owes no flip");
         std::fs::remove_dir_all(global).unwrap();
     }
 

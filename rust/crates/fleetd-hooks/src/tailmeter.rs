@@ -5,9 +5,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const DEFAULT_KEEP_MINUTES: i64 = 120;
-/// `hook_tail.bin_ms` default: the histogram bin width.
+/// Histogram bin width in ms.
 const DEFAULT_BIN_MS: i64 = 10;
-/// `hook_tail.max_ms` default: the histogram's censored top.
+/// Histogram censored top in ms.
 const DEFAULT_MAX_MS: i64 = 60000;
 /// `hook_tail.start_window_s` default: calls inside a front's own start window count as `startup`,
 /// never steady.
@@ -24,11 +24,11 @@ const RECENT_MAX_CALLS: usize = 65536;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TailSettings {
-    /// `hook_tail.keep_minutes`: retained steady minutes (floored at 1, as `Meter.__init__`).
+    /// Retained steady minutes (floored at 1, as `Meter.__init__`; default [`DEFAULT_KEEP_MINUTES`]).
     pub keep_minutes: i64,
-    /// `hook_tail.bin_ms`: histogram bin width in ms (floored at 1).
+    /// Histogram bin width in ms (floored at 1).
     pub bin_ms: i64,
-    /// `hook_tail.max_ms`: histogram top in ms (floored at `bin_ms`).
+    /// Histogram top in ms (floored at `bin_ms`).
     pub max_ms: i64,
     /// `hook_tail.start_window_s`: a call younger than this engine age counts as `startup`.
     pub start_window_s: f64,
@@ -70,12 +70,12 @@ impl TailSettings {
         let int = |key: &str, or: i64| settings.get(key).and_then(Value::as_i64).unwrap_or(or);
         let num = |key: &str, or: f64| settings.get(key).and_then(Value::as_f64).filter(|f| f.is_finite()).unwrap_or(or);
         Self {
-            keep_minutes: int("hook_tail.keep_minutes", d.keep_minutes),
-            bin_ms: int("hook_tail.bin_ms", d.bin_ms),
-            max_ms: int("hook_tail.max_ms", d.max_ms),
+            keep_minutes: DEFAULT_KEEP_MINUTES,
+            bin_ms: DEFAULT_BIN_MS,
+            max_ms: DEFAULT_MAX_MS,
             start_window_s: num("hook_tail.start_window_s", d.start_window_s),
-            start_bound_ms: num("hook_tail.start_bound_ms", d.start_bound_ms),
-            steady_minutes: int("hook_tail.steady_minutes", d.steady_minutes),
+            start_bound_ms: DEFAULT_START_BOUND_MS,
+            steady_minutes: DEFAULT_STEADY_MINUTES,
             hook_min_calls: int("stack.hub.hook_min_calls", d.hook_min_calls),
             hook_p99_ms: num("stack.hub.hook_p99_ms", d.hook_p99_ms),
             recent_window_s: num("stack.hook_recent_window_s", d.recent_window_s),
@@ -129,7 +129,7 @@ pub struct FrontTail {
     startup_hist: BTreeMap<u32, u64>,
     /// (at, bin index, handed back) of every call, startup or steady, in the last RECENT_KEEP_S: the
     /// `recent` group a cure is read on. The minute ring answers the long bar and lags a cure by up
-    /// to `hook_tail.keep_minutes`. A deque in arrival order, so the pruning on each call pops from
+    /// to [`DEFAULT_KEEP_MINUTES`]. A deque in arrival order, so the pruning on each call pops from
     /// the front, never walks the ring.
     recent: VecDeque<(f64, u32, bool)>,
 }
@@ -147,7 +147,7 @@ impl FrontTail {
         let minutes = Reading::new(
             "hooks.tail.minutes",
             "tailmeter.rs:FrontTail::minutes",
-            "hook_tail.keep_minutes",
+            "DEFAULT_KEEP_MINUTES (120 min)",
         );
         match peek(tail) {
             Ok(t) => {

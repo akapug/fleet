@@ -30,18 +30,49 @@ pub(crate) use crate::rooms::{num as n, when};
 
 pub type Point = (f64, f64, Option<f64>);
 const FAMILIES: [&str; 5] = ["anthropic", "codex", "devin", "kimi", "antigravity"];
+/// Even-pace band half-width around break-even (fraction of break-even rate).
+pub const BAND: f64 = 0.15;
+/// Weekly quota window length in hours across all metered families.
+pub const WINDOW_H: f64 = 168.0;
+/// Antigravity quota groups treated as shared family allowance.
+pub const ANTIGRAVITY_SHARED_GROUPS: [&str; 1] = ["Gemini Models"];
+/// Default pool drain ordering when drawing multiple accounts.
+pub const DRAIN_ORDER: &str = "earliest_reset";
+/// Seconds within which two reset timestamps are treated as the same reset.
+pub const RESET_TOLERANCE_S: f64 = 300.0;
+/// Minimum percentage-point drop in utilization that signals a quota reset.
+pub const RESET_DROP_PCT: f64 = 2.0;
+/// Maximum bisection iterations when solving break-even pace.
+pub const SOLVE_ITERATIONS: u32 = 40;
+/// Whether wall evidence holds through the stated reset timestamp.
+pub const WALL_EVIDENCE_UNTIL_RESET: bool = true;
+/// Target reserve percentage kept at the end of a weekly pace horizon.
+pub const RESERVE_PCT: f64 = 25.0;
+/// Percentage of weekly allowance assumed carried at a reset boundary.
+pub const CARRY_PCT: f64 = 50.0;
+/// Maximum forecast horizon in hours (one full weekly window).
+pub const HORIZON_MAX_H: f64 = 168.0;
+/// Deadband hysteresis width for clearing an over-pace / under-pace state.
+pub const HYSTERESIS_CLEAR_BAND: f64 = 0.05;
+/// Whether stale readings at a weekly wall count as labelled walled assumptions.
+pub const ASSUME_STALE: bool = true;
+/// Maximum age (seconds, 14 days) for a stale reading to count as a walled assumption.
+pub const ASSUME_STALE_MAX_AGE_S: f64 = 1_209_600.0;
+/// Whether an unread member past its reset counts as zero supply rather than poisoning the pool.
+pub const ASSUME_ZERO_SUPPLY: bool = true;
+/// Slack (seconds) past `valid_until` before the pace producer forces a refresh.
+pub const REFRESH_SLACK_S: f64 = 30.0;
+/// Filename of the published common capacity snapshot under `<global>/.state/`.
+pub const SNAPSHOT_NAME: &str = "even-pace.json";
+const HOMED_VIEW: bool = true;
 const CACHE_VERSION: u64 = 5;
 const CODEX_POLICY: &str = "eligibility-policy.json";
 const CODEX_STATE: &str = "state.json";
 const SPLIT_AUTHORITY_WHY: &str = "no single shared family spend authority; isolated pools remain per-seat";
-const STAMP_KEYS: [&str; 38] = [
-    "evenpace.anthropic_window_h", "poolfold.dry_window", "evenpace.band", "evenpace.carry_pct", "evenpace.codex_window_h",
-    "evenpace.devin_window_h", "evenpace.drain_order", "evenpace.drain_pin", "evenpace.homed_view", "evenpace.horizon_max_h",
-    "evenpace.hysteresis_clear_band", "evenpace.plan_weights", "evenpace.pool_overrides", "evenpace.refresh_slack_s",
-    "evenpace.reserve_pct", "evenpace.reset_drop_pct", "evenpace.reset_tolerance_s", "evenpace.snapshot_name",
-    "evenpace.solve_iterations", "evenpace.wall_evidence_until_reset", "switchrule.excluded_homes", "switchrule.fallback_order",
-    "switchrule.hard_wall_pct", "switchrule.idle_fresh_s", "switchrule.notice_round_s", "switchrule.pool_plan",
-    "switchrule.reading_max_age_s", "switchrule.reading_stale_pct", "switchrule.reset_assumed_pct", "switchrule.session_room_pct",
+const STAMP_KEYS: [&str; 14] = [
+    "poolfold.dry_window", "switchrule.excluded_homes", "switchrule.fallback_order",
+    "switchrule.idle_fresh_s", "switchrule.pool_plan",
+    "switchrule.reading_stale_pct",
     "switchrule.session_wall_pct", "switchrule.week_room_pct", "switchrule.week_wall_pct", "capacity.banked_resets",
     "capacity.homed_pools", "capacity.observed_readings", "claudepace.baseline_capacity_weight", "capacity_pool.account_classes"];
 
@@ -168,15 +199,24 @@ fn span_s(text: &str) -> Option<f64> {
     total
 }
 
+/// Margin (seconds) added to two missed posting periods for cache freshness.
+pub(crate) const CACHE_FRESH_MARGIN_S: f64 = 600.0;
+/// Freshness window (seconds) for pool fold readings.
+pub(crate) const POOLFOLD_FRESH_S: f64 = 1200.0;
+/// Retention window (seconds) for pace fold history windows.
+const PACEFOLD_RETAIN_S: f64 = 691_200.0;
+/// Poll/retry interval (seconds) for the pace producer pass.
+pub(crate) const PACELOOP_POLL_S: f64 = 60.0;
+
 pub fn max_age_s(s: &Settings) -> f64 {
-    let unit = s.text("burn.pass_unit");
+    let unit = "fleet-proxywatch";
     let worded = s.words("timerhealth.cadence").iter().find_map(|w| {
         let (stem, span) = w.split_once('=')?;
         let stem = stem.trim();
         (stem.strip_suffix(".timer").unwrap_or(stem) == unit).then(|| span_s(span.trim())).flatten().filter(|s| *s > 0.0)
     });
     let period = worded.map_or_else(|| s.number("proxywatch.interval_s").unwrap_or_default(), f64::trunc);
-    2.0 * period + s.number("proxywatch.cache_fresh_margin_s").unwrap_or_default()
+    2.0 * period + CACHE_FRESH_MARGIN_S
 }
 
 /// Python's `==` over JSON: numbers equal by value (`168 == 168.0`), everything else structurally.
@@ -228,9 +268,7 @@ fn pairs(words: &[String]) -> BTreeMap<String, String> {
 impl Cfg {
     pub fn of(s: &Settings) -> Cfg {
         let num = |k: &str| s.number(k).unwrap_or_default();
-        let window_h = FAMILIES.iter().map(|f| (f.to_string(), num(&format!("evenpace.{f}_window_h")))).collect();
-        let plan_weights = pairs(&s.words("evenpace.plan_weights")).into_iter()
-            .filter_map(|(p, w)| Some((p.to_lowercase(), w.parse::<f64>().ok().filter(|w| *w > 0.0)?))).collect();
+        let window_h = FAMILIES.iter().map(|f| (f.to_string(), WINDOW_H)).collect();
         let mut homed_pools = BTreeMap::new();
         for (pool, spec) in pairs(&s.words("capacity.homed_pools")) {
             let parts: Vec<&str> = spec.split(':').map(str::trim).collect();
@@ -243,26 +281,26 @@ impl Cfg {
         }
         let bonus = num("codexpace.bonus_tokens_per_credit");
         Cfg {
-            band: num("evenpace.band"),
+            band: BAND,
             window_h,
-            plan_weights,
-            pool_overrides: pairs(&s.words("evenpace.pool_overrides")),
+            plan_weights: BTreeMap::new(),
+            pool_overrides: BTreeMap::new(),
             homed_pools,
-            drain_order: s.text("evenpace.drain_order"),
-            drain_pin: s.words("evenpace.drain_pin"),
-            reset_tolerance_s: num("evenpace.reset_tolerance_s"),
-            reset_drop_pct: num("evenpace.reset_drop_pct"),
-            solve_iterations: num("evenpace.solve_iterations") as u32,
-            wall_evidence_until_reset: s.get("evenpace.wall_evidence_until_reset") == true,
-            reserve_pct: num("evenpace.reserve_pct"),
-            carry_pct: num("evenpace.carry_pct"),
-            horizon_max_h: num("evenpace.horizon_max_h"),
-            hysteresis_clear_band: num("evenpace.hysteresis_clear_band"),
+            drain_order: DRAIN_ORDER.to_owned(),
+            drain_pin: Vec::new(),
+            reset_tolerance_s: RESET_TOLERANCE_S,
+            reset_drop_pct: RESET_DROP_PCT,
+            solve_iterations: SOLVE_ITERATIONS,
+            wall_evidence_until_reset: WALL_EVIDENCE_UNTIL_RESET,
+            reserve_pct: RESERVE_PCT,
+            carry_pct: CARRY_PCT,
+            horizon_max_h: HORIZON_MAX_H,
+            hysteresis_clear_band: HYSTERESIS_CLEAR_BAND,
             max_age_s: max_age_s(s),
             banked_resets: crate::modes::reset_declarations(&s.words("capacity.banked_resets")),
-            assume_stale: s.get("evenpace.assume_stale") == true,
-            assume_stale_max_age_s: num("evenpace.assume_stale_max_age_s"),
-            assume_zero_supply: s.get("evenpace.assume_zero_supply") == true,
+            assume_stale: ASSUME_STALE,
+            assume_stale_max_age_s: ASSUME_STALE_MAX_AGE_S,
+            assume_zero_supply: ASSUME_ZERO_SUPPLY,
             dry_window: fold::named_window(&s.text("poolfold.dry_window")),
             account_classes: s.words("capacity_pool.account_classes"),
             orca_max_age_s: num("orcaread.max_age_s"),
@@ -273,11 +311,15 @@ impl Cfg {
     }
 
     pub fn window_h(&self, family: &str) -> f64 {
-        self.window_h.get(family).copied().unwrap_or(168.0)
+        self.window_h.get(family).copied().unwrap_or(WINDOW_H)
     }
 
     pub fn shared_groups(&self, provider: &str) -> Vec<String> {
-        self.settings.words(&format!("evenpace.{provider}_shared_groups"))
+        if provider == "antigravity" {
+            ANTIGRAVITY_SHARED_GROUPS.iter().map(|g| (*g).to_owned()).collect()
+        } else {
+            Vec::new()
+        }
     }
 
     fn fold_cfg(&self, week_h: f64) -> fold::FoldCfg {
@@ -295,15 +337,15 @@ impl Cfg {
         fold::FoldCfg {
             dry_window,
             recent,
-            recent_ratio: s.number("capacity.pace.recent_ratio").unwrap_or(2.0),
+            recent_ratio: 2.0,
             windows,
-            fresh_s: s.number("poolfold.fresh_s").unwrap_or_default(),
+            fresh_s: POOLFOLD_FRESH_S,
             tol_s: self.reset_tolerance_s,
             drop_pct: self.reset_drop_pct,
             assume_stale: self.assume_stale,
             assume_max_age_s: self.assume_stale_max_age_s,
             week_s: week_h * kernel::HOUR,
-            min_refill_pct: s.number("capacity.runway_min_refill_pct").unwrap_or_default(),
+            min_refill_pct: 5.0,
         }
     }
 }
@@ -540,10 +582,10 @@ fn native_prefilter(line: &[u8]) -> bool {
 }
 
 impl Histories {
-    /// Empty windows, each keeping `pacefold.retain_s` (at least the week and the switch's older band) before its newest row.
-    pub fn new(s: &Settings) -> Histories {
-        let week_and_band = 7.0 * 86400.0 + s.number("switchrule.reading_max_age_s").unwrap_or_default();
-        let retain = s.number("pacefold.retain_s").unwrap_or_default().max(week_and_band).max(adapters::WEIGHT_SPAN_S);
+    /// Empty windows, each keeping `PACEFOLD_RETAIN_S` (at least the week and the switch's older band) before its newest row.
+    pub fn new(_s: &Settings) -> Histories {
+        let week_and_band = 7.0 * 86400.0 + 86400.0;
+        let retain = PACEFOLD_RETAIN_S.max(week_and_band).max(adapters::WEIGHT_SPAN_S);
         Histories {
             codex: history::Window::new(codex_pick, codex_cut, retain),
             money: history::Window::new(money_pick, slim, retain).with_prefilter(money_prefilter),
@@ -564,7 +606,7 @@ impl Histories {
     /// The histories as the clock's `Ledger` inputs, beneath `root` (the native usage history under `user`'s home).
     pub fn paths(root: &Path, s: &Settings, user: &Path) -> [PathBuf; 4] {
         let state = root.join(".state");
-        [state.join("codex-budget-history.jsonl"), root.join("money-history.jsonl"), state.join(s.text("orcaread.history_name")),
+        [state.join("codex-budget-history.jsonl"), root.join("money-history.jsonl"), state.join("longtail-usage-history.jsonl"),
          claude::expand(&s.text("capacity.native_history"), user)]
     }
 
@@ -642,7 +684,35 @@ impl Facts {
 // -- the production -------------------------------------------------------------------------------------------------------
 
 pub fn configuration(s: &Settings) -> String {
-    let doc: Map<String, Value> = STAMP_KEYS.iter().map(|k| (k.to_string(), s.get(k))).collect();
+    let mut doc: Map<String, Value> = STAMP_KEYS.iter().map(|k| (k.to_string(), s.get(k))).collect();
+    for (k, v) in [
+        ("evenpace.anthropic_window_h", json!(WINDOW_H as i64)),
+        ("evenpace.band", json!(BAND)),
+        ("evenpace.carry_pct", json!(CARRY_PCT as i64)),
+        ("evenpace.codex_window_h", json!(WINDOW_H as i64)),
+        ("evenpace.devin_window_h", json!(WINDOW_H as i64)),
+        ("evenpace.drain_order", json!(DRAIN_ORDER)),
+        ("evenpace.drain_pin", json!([])),
+        ("evenpace.homed_view", json!(HOMED_VIEW)),
+        ("evenpace.horizon_max_h", json!(HORIZON_MAX_H as i64)),
+        ("evenpace.hysteresis_clear_band", json!(HYSTERESIS_CLEAR_BAND)),
+        ("evenpace.plan_weights", json!([])),
+        ("evenpace.pool_overrides", json!([])),
+        ("evenpace.refresh_slack_s", json!(REFRESH_SLACK_S as i64)),
+        ("evenpace.reserve_pct", json!(RESERVE_PCT as i64)),
+        ("evenpace.reset_drop_pct", json!(RESET_DROP_PCT as i64)),
+        ("evenpace.reset_tolerance_s", json!(RESET_TOLERANCE_S as i64)),
+        ("evenpace.snapshot_name", json!(SNAPSHOT_NAME)),
+        ("evenpace.solve_iterations", json!(SOLVE_ITERATIONS)),
+        ("evenpace.wall_evidence_until_reset", json!(WALL_EVIDENCE_UNTIL_RESET)),
+        ("switchrule.hard_wall_pct", json!(100)),
+        ("switchrule.notice_round_s", json!(3600)),
+        ("switchrule.reading_max_age_s", json!(86400)),
+        ("switchrule.reset_assumed_pct", json!(0)),
+        ("switchrule.session_room_pct", json!(70)),
+    ] {
+        doc.insert(k.to_string(), v);
+    }
     sha256_hex(fleetd_infra::pyjson::dumps_value(&Value::Object(doc), None, true).as_bytes())
 }
 
@@ -695,6 +765,38 @@ fn stated_points<'a>(rows: &'a [crate::stated::Reading], family: &str, member: &
     out
 }
 
+/// A console's remaining percentage pasted as used, then corrected. The ledger
+/// has no correction id: only skip a complementary pair for pace when adjacent
+/// native samples independently confirm the correction and rule out a reset.
+fn corrected_pastes(said: &[&crate::stated::Reading], native: &[Point], breaks: &[f64], cfg: &fold::FoldCfg, now: f64) -> Vec<f64> {
+    let mut skip = Vec::new();
+    if said.len() < 2 || cfg.week_s != WINDOW_H * kernel::HOUR { return skip; }
+    // A countdown rounded to whole hours can differ from the native deadline
+    // by up to an hour. Require both samples within that same precision bound.
+    let pts = fold::sorted(native);
+    for (i, pair) in said.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
+        let Some(reset) = a.resets_at else { continue };
+        if a.source != "owner-paste" || b.source != a.source || a.account != b.account
+            || a.by.as_deref().is_none_or(|by| by.trim().is_empty()) || b.by != a.by || b.resets_at != Some(reset)
+            || b.read_at <= a.read_at || b.read_at - a.read_at > cfg.tol_s || a.used_pct + b.used_pct != 100.0 {
+            continue;
+        }
+        let j = pts.partition_point(|p| p.0 < a.read_at);
+        if j == 0 || j == pts.len() { continue; }
+        let (before, after) = (pts[j - 1], pts[j]);
+        let Some(deadline) = before.2 else { continue };
+        if after.0 <= b.read_at || after.0 > now || after.0 - before.0 > kernel::HOUR
+            || i > 0 && said[i - 1].read_at >= before.0 || said.get(i + 2).is_some_and(|r| r.read_at <= after.0)
+            || after.2 != before.2 || deadline <= after.0 || reset <= after.0 || (deadline - reset).abs() > kernel::HOUR
+            || fold::straddles_break(before.0, after.0, breaks) { continue; }
+        if before.1 == b.used_pct && after.1 >= before.1 && after.1 - before.1 <= cfg.drop_pct && a.used_pct > after.1 + cfg.drop_pct {
+            skip.extend([a.read_at, b.read_at]);
+        }
+    }
+    skip
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value, members: &[Value], kept_out: &[Value], facts: &Facts, prior: Option<&Value>, now: f64) {
     let hours = n(&p["window_h"]).unwrap_or_else(|| cfg.window_h(family));
@@ -713,6 +815,10 @@ fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p
         // The STATED readings of this member's window (crate::stated): a reading a person stated joins the series, so the
         // fold's newest point is the newest reading of either kind.
         let said = stated_points(&facts.stated, family, m, hours);
+        let multiplier_ends = crate::modes::multiplier_ends(
+            &cfg.settings, family, Some(&key), m["label"].as_str(), m["login_digest"].as_str(),
+        );
+        let corrected_pastes = corrected_pastes(&said, &series, &multiplier_ends, &fcfg, now);
         let stated = said.last().map(|r| json!({"read_at": r.read_at, "source": r.source, "by": r.by}));
         if !said.is_empty() {
             series.extend(said.iter().map(|r| (r.read_at, r.used_pct, r.resets_at)));
@@ -733,9 +839,7 @@ fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p
             own_history: m["assumable"] == true,
             meters: m["windows"].as_array().into_iter().flatten().filter(|x| x.is_object() && **x != w && x["kind"] != w["kind"])
                 .map(|x| { let mut x = x.clone(); x["read_at"] = json!(n(&m["observed_at"])); x }).collect(),
-            multiplier_ends: crate::modes::multiplier_ends(
-                &cfg.settings, family, Some(&key), m["label"].as_str(), m["login_digest"].as_str(),
-            ),
+            multiplier_ends, corrected_pastes,
             label: text(&m["label"]), source: m["source"].clone(), takeable, why, series, key,
         }
     };
@@ -751,10 +855,15 @@ fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p
     let fig = fold::fold(&accounts, now, &fcfg, base, &prior_base, &held, ledger);
     if let Some(rate) = n(&fig["dry"]["pct_per_h"]) {
         let word = text(&fig["dry"]["window"]);
-        let secs = fcfg.windows.iter().find(|w| w.0 == word).map_or(86400, |w| w.1);
         p["actual_pct_per_h"] = json!(rate);
-        p["burn_span_h"] = json!(secs as f64 / kernel::HOUR);
-        p["rate_basis"] = json!(kernel::RATE_BASIS.replace("{}", &word));
+        if let Some((_, secs)) = fcfg.windows.iter().find(|w| w.0 == word) {
+            p["burn_span_h"] = json!(*secs as f64 / kernel::HOUR);
+            p["rate_basis"] = json!(kernel::RATE_BASIS.replace("{}", &word));
+        } else {
+            // A refill-adjusted pool has no single historical span.
+            p["burn_span_h"] = Value::Null;
+            p["rate_basis"] = fig["dry"]["basis_note"].clone();
+        }
     }
     let held_rows: Vec<Value> = kept_out.iter().map(|m| fold::account(&account(m, &all_sizes), now, &fcfg, None)).collect();
     let pool_rows = fig["accounts"].as_array().cloned().unwrap_or_default();
@@ -1094,7 +1203,7 @@ impl Pass {
         }
         self.held_why = None;
         let num = |k: &str| s.number(k).unwrap_or_default().max(0.0);
-        let (slack, gap) = (num("evenpace.refresh_slack_s"), num("paceloop.min_gap_s"));
+        let (slack, gap) = (REFRESH_SLACK_S, num("paceloop.min_gap_s"));
         let (mut held, mut held_doc) = fleetd_bones::clock::note_spent("held_pace", || self.held_meta.load(&path, &s, now));
         let due = match held {
             None => true,
@@ -1117,7 +1226,7 @@ impl Pass {
                     outcome = Outcome::Changed;
                 }
                 Err(why) => {
-                    ctx.wake_in(safe_secs(num("paceloop.poll_s"), 1.0, 86_400.0, 60.0));
+                    ctx.wake_in(safe_secs(PACELOOP_POLL_S, 1.0, 86_400.0, 60.0));
                     return Outcome::Failed(why);
                 }
             }
@@ -1311,6 +1420,53 @@ mod clock_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Dec 28 07:47 UTC: the fifth tick and a corrected used/remaining inversion.
+    #[test]
+    fn weekly_refill_survives_a_tick_and_a_bounded_paste_correction() {
+        let day = 1_798_416_000.0;
+        let now = day + 28039.0;
+        let old = Some(day + 5.0 * 86400.0 + 80711.0);
+        let next = Some(day + 7.0 * 86400.0 + 303.0);
+        let native = vec![(now - 86400.0, 6.0, old), (day - 960.0, 29.0, old),
+            (day + 862.0, 0.0, next), (day + 10020.0, 1.0, next), (day + 11820.0, 2.0, next),
+            (day + 13620.0, 3.0, next), (day + 17220.0, 4.0, next), (day + 26220.0, 4.0, next), (now, 5.0, next)];
+        let paste = |at, used| crate::stated::Reading {
+            family: "codex".into(), family_said: "codex".into(), account: "a".into(), window: "weekly".into(),
+            used_pct: used, resets_at: Some(day + 7.0 * 86400.0 - 1943.0), read_at: day + at,
+            source: "owner-paste".into(), by: Some("reader".into()), seats: vec![], note: Some("supersedes previous".into()),
+        };
+        let settings = Settings::from_doc(Map::new());
+        let run = |stated| {
+            let facts = Facts { policies: Ok(()), policy: Value::Null, codex: None, money: None, money_rows: vec![],
+                orca: None, longtail_rows: vec![], series: BTreeMap::from([("a".into(), native.clone())]), stated,
+                devin_meters: vec![], claude: None, agy: None };
+            let mut held = Histories::new(&settings);
+            let mut counts = RequestCounts { index: &mut held.requests, path: PathBuf::new(), got: Some(Ok(Counts::new())) };
+            let mut p = json!({"members":["a"], "state":"AHEAD", "window_h":168});
+            let m = json!({"label":"a", "key":"a", "capacity_weight":1, "usable":true});
+            fold_pool(Path::new("."), &mut counts, &Cfg::of(&settings), "codex", &mut p, &[m], &[], &facts, None, now);
+            p
+        };
+        let raw = run(vec![]);
+        let pair = || vec![paste(26857.0, 96.0), paste(26871.0, 4.0)];
+        let corrected = run(pair());
+        let burn = |p| crate::pools::Pool::of(p, now, None, None).burn_pct_h;
+        assert_eq!((burn(&raw), burn(&corrected)), (Some(0.662), Some(0.662)));
+        assert!(corrected["burn_span_h"].is_null());
+        assert_eq!(corrected["fold"]["pace"], raw["fold"]["pace"]);
+        let pastes = pair();
+        let said = pastes.iter().collect::<Vec<_>>();
+        let cfg = Cfg::of(&settings).fold_cfg(WINDOW_H);
+        assert!(corrected_pastes(&said, &native, &[day + 26860.0], &cfg, now).is_empty());
+        assert!(corrected_pastes(&said, &native[..native.len()-1], &[], &cfg, now).is_empty());
+        let mut changed = native.clone();
+        changed.last_mut().unwrap().2 = Some(now + cfg.week_s);
+        assert!(corrected_pastes(&said, &changed, &[], &cfg, now).is_empty());
+        let mut ambiguous = pair();
+        ambiguous[1].by = Some("other".into());
+        assert_ne!(run(ambiguous)["fold"]["pace"], raw["fold"]["pace"]);
+    }
 
     // danger: stuck: an account that was there and is gone reads as never set up, and nobody is told its pool is unread.
     #[test]

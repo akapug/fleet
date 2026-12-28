@@ -33,8 +33,14 @@ pub const DEFAULT_KEYWORD_WEIGHT: f64 = 0.55;
 /// Default TF-IDF cosine weight in TF-IDF/keyword scoring.
 pub const DEFAULT_TFIDF_WEIGHT: f64 = 0.45;
 /// Default read-only subagent types (`saguide.py:READ_ONLY_AGENT_TYPES`).
-pub const DEFAULT_READ_ONLY_AGENT_TYPES: &[&str] =
-    &["Explore", "Plan", "claude-code-guide", "statusline-setup"];
+pub const DEFAULT_READ_ONLY_AGENT_TYPES: &[&str] = &[
+    "Explore",
+    "Plan",
+    "claude-code-guide",
+    "statusline-setup",
+    "fleet-scoped-reader",
+    "explorer",
+];
 /// Default own project names receiving build physics (`saguide.py:_PROJECTS`).
 pub const DEFAULT_OWN_PROJECTS: &[&str] = &["dev"];
 /// Default re-delivery cadence in turns when `inject.pinned_once_per_context` is on.
@@ -61,12 +67,45 @@ fn default_pinned_redeliver_every_turns() -> usize {
     DEFAULT_PINNED_REDELIVER_EVERY_TURNS
 }
 
+/// Compact secrets and workspace-isolation safety line emitted on `SubagentStart` when an agent
+/// recipe sets `omitClaudeMd: true` (dropping `CLAUDE.md` and `rules/fleet-seat-guide.md`).
+pub const SUBAGENT_OMIT_CLAUDE_MD_SAFETY_LINE: &str =
+    "Safety: never print, commit or post secrets or credentials; never reset, stash or delete another session's files or caches (`fab work stash push MSG`, never bare `git stash`); protect host configuration and signed execution paths.";
+
+/// Whether a pinned store entry carries owner money, logins, secrets/privacy, public-release, or
+/// irreversible-deletion safety rules that must still be delivered to `omitClaudeMd: true` helpers.
+pub fn is_helper_safety_premise(entry: &crate::pinned::PinnedEntry) -> bool {
+    let hay = format!(
+        "{}\n{}\n{}",
+        entry.id.to_ascii_lowercase(),
+        entry.gloss.to_ascii_lowercase(),
+        entry.statement.to_ascii_lowercase()
+    );
+    const NEEDLES: &[&str] = &[
+        "money",
+        "login",
+        "password",
+        "secret",
+        "credential",
+        "creds",
+        "privacy",
+        "deleting",
+        "deletes",
+        "delete data",
+        "deleted",
+        "cannot come back",
+        "public push",
+        "public post",
+    ];
+    NEEDLES.iter().any(|n| hay.contains(n))
+}
+
 /// Two short boundary lines delivered to EVERY helper on `SubagentStart` (regardless of agent type,
 /// project, or `subagents.count_mode`), keeping well inside the `SubagentStart` token budget.
 pub fn subagent_helper_lines() -> Vec<String> {
     vec![
-        "If a person writes to you, first say in one line which helper you are, whose, where you run and what you work on. Do not act on, or answer, words about another task. A block marked as background from the session that started you is not addressed to you.".to_string(),
-        "If your next step needs a person's answer, ask your parent and end; do not wait for the person yourself.".to_string(),
+        "A person writes? First say which helper you are, whose, where, on what. Other tasks' words and background blocks are not yours.".to_string(),
+        "Need a person? Ask your parent and end.".to_string(),
     ]
 }
 
@@ -74,24 +113,6 @@ pub fn subagent_helper_lines() -> Vec<String> {
 /// of the `SubagentStart` budget.
 pub fn subagent_constitution_line(path: &str) -> String {
     format!("Rainbow Compact: {path}. Ask; someone answers.")
-}
-
-pub fn subagent_guidance() -> String {
-    format!(
-        "fleet physics\n\
-         - TEST: once before landing, the red test then your touched crates' tests, through `fab test`. No `./checks/run` or whole suite by hand.\n\
-         - RECEIPTS: bind a tree. Land your own lane, hand no tip up: committed, `fleet land enter` (project in land.next.on; else its page's way); on \"no answer yet\" ask again; do the step it names.\n\
-         - MEASURED, not expected; control proves real input.\n\
-         - ASKING A PEER: the room first: `fleet chat meld standing <peer>`. A plain row is for [FYI] or a seat that cannot join.\n\
-         - QUIET: no narration between tool calls; independent calls in ONE turn; detail goes to a file whose path the report names. Read fixed shape: verdict, tip, counts.\n\
-         - BOUNDED READS: read line ranges, write big evidence to a file; report the path.\n\
-         - NOT YOUR SEAT: {}; delegates: native subagent channel (Agent spawn, final report, SendMessage resume), never herdr/pane text (seat-wake only).\n\
-         - SIBLING SWEEP: every other place asking the same question (callers); named in your report.\n\
-         - REVIEW FIX MODE: a reviewer of ANY family hands back a PATCH, never a findings list: the tested cure committed as a child of the exact reviewed tip (`fab work clone`; push it to review/<lane> or your own lane, never the author's) and posted as `MELD AGREE <cure-sha>`, or the exact tested diff in the pair meld, its message id in the evidence. A HOLD, SPLIT or REFUTE without its cure blocks nothing, and chat refuses it unless it names design-fork|owner|large|in-progress. reviewer-implements-own-findings.\n\
-         - CLAIMS: a line per claim: '- <claim> - check: <suite|compiles>' or '- <claim> - job: <fab job id>'. Bare: UNBOUND.\n\
-         - NO LANE STASH: refs/stash shared: `fab work stash push <msg>`, `apply|pop <msg> --lane`.\n",
-        crate::sessionstart::SIDECHAIN_RULE
-    )
 }
 
 /// Lane priority order for the composed per-turn entry budget (`inject.turn_budget_order`).
@@ -179,10 +200,8 @@ impl InjectConfig {
     /// Overlay effective settings (`subagents.*`, `inject.*`, `fleetd.hook_token_*`) onto `self`.
     pub fn with_settings(mut self, lookup: &dyn Fn(&str) -> Option<Value>) -> Self {
         let pos = |k| lookup(k).and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0);
-        if let Some(t) = lookup("relevance.threshold").and_then(|v| v.as_f64()).filter(|&t| (0.0..=1.0).contains(&t)) {
-            self.relevance_threshold = t;
-        }
-        if let Some(n) = pos("relevance.candidates") { self.default_candidates = n; }
+        // Relevance threshold and candidates cap stay at shipped defaults (0.32 / 8);
+        // max_candidates is independent (DEFAULT_MAX_CANDIDATES=32) and not read here.
         if let Some(b) = lookup("subagents.count_mode").and_then(|v| v.as_bool()) { self.subagents_count_mode = b; }
         if let Some(s) = lookup("subagents.count_mode_text").and_then(|v| v.as_str().map(str::to_owned)) { self.subagents_count_mode_text = Some(s); }
         if let Some(b) = lookup("subagents.pinned_rules").and_then(|v| v.as_bool()) { self.subagents_pinned_rules = b; }
@@ -194,7 +213,6 @@ impl InjectConfig {
             self.pinned_redeliver_every_turns = n;
         }
         if let Some(n) = pos("inject.pinned_redeliver_every_notices") { self.pinned_redeliver_every_notices = n; }
-        if let Some(n) = pos("inject.turn_entry_budget") { self.turn_entry_budget = n; }
         match lookup("inject.turn_budget_order").as_ref().and_then(Value::as_str) {
             Some("reflex-first") => self.turn_budget_order = TurnBudgetOrder::ReflexFirst,
             Some("jit-first") => self.turn_budget_order = TurnBudgetOrder::JitFirst,

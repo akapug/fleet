@@ -3,6 +3,7 @@
 
 use super::git;
 use fleetd_infra::fs::{read_regular, rename_in_dir_noreplace, replace_atomic, ReplaceError, ReplaceOptions};
+pub use fleetd_infra::shell::quote as shell_quote;
 use fleetd_infra::tail::StatKey;
 use fleetd_infra::text::repr as py_repr;
 use serde_json::{Map, Value};
@@ -33,6 +34,21 @@ pub fn announce_exit(rc: i32, spelling: &str) -> String {
     format!(
         "{spelling}: exit status {rc} ({why}). A piped reader (`fleet land ... | tail`, or a background task's log tailed after it) sees the pipeline's own status 0, not this one: read THIS line, never a pipe's exit code"
     )
+}
+
+/// The job client of the running release: `<release>/entry-points/fab` beside this program's `bin/`.
+pub(crate) fn release_fab() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.parent()?.join("entry-points").join("fab"))
+}
+
+/// The fab client's last JSON object on stdout. `fab build --json` prints one line, but `fab job wait` and `fab job get`
+/// print the job pretty, one key per line: the object read from the last line that opens one at column 0 to the end.
+pub(crate) fn last_json(out: &str) -> Option<Map<String, Value>> {
+    let lines: Vec<&str> = out.lines().collect();
+    (0..lines.len()).rev().filter(|&i| lines[i].starts_with('{')).find_map(|i| {
+        serde_json::from_str::<Value>(lines[i..].join("\n").trim()).ok().and_then(|v| v.as_object().cloned())
+    })
 }
 
 pub(crate) fn now() -> f64 {
@@ -98,15 +114,6 @@ pub(crate) fn rung_queued(line: &str) -> bool {
     })
 }
 
-/// POSIX shell quoting as Python's shlex.quote writes it.
-pub fn shell_quote(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c)) {
-        s.to_owned()
-    } else {
-        format!("'{}'", s.replace('\'', "'\"'\"'"))
-    }
-}
-
 // ------------------------------------------------------------------------------------------- the checkout, from its files
 
 /// os.path.realpath: links resolved as far as the path exists, the rest kept as spelled.
@@ -135,7 +142,7 @@ pub(crate) fn checkout_root(where_: &Path) -> Option<PathBuf> {
 
 /// Upper bound on small Git and hook metadata files read directly.
 pub(crate) const LANDER_META_READ_CAP: u64 = 1 << 20;
-/// Upper bound on `<fleet home>/_global/registry.json` (matches `watch/projectlands.rs`).
+/// Upper bound on `<fleet home>/_global/registry.json`.
 const LANDER_REGISTRY_READ_CAP: u64 = 16 << 20;
 
 /// Read a small UTF-8 regular file without following a final symlink or hanging on a FIFO.
@@ -191,6 +198,7 @@ static TRUNK_CONFIG_CACHE: Mutex<BTreeMap<PathBuf, TrunkConfigEntry>> = Mutex::n
 static PACKED_REFS_CACHE: Mutex<BTreeMap<PathBuf, PackedRefsEntry>> = Mutex::new(BTreeMap::new());
 static OVERRIDE_DOC_CACHE: Mutex<BTreeMap<PathBuf, OverrideDocEntry>> = Mutex::new(BTreeMap::new());
 
+/// own-stamp: the lander's StatKey: its own no-follow stat, compared as a whole
 pub(crate) fn stat_no_follow(path: &Path) -> std::io::Result<Option<StatKey>> {
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(path) {

@@ -48,15 +48,38 @@ func SecretName(path string) bool {
 	return any(secretNames.Holds, strings.Contains)
 }
 
+// SizeWords is client.py's _size.
+func SizeWords(n int64) string {
+	if n >= 1<<30 || n <= -(1<<30) {
+		return fmt.Sprintf("%.2f GiB", float64(n)/float64(1<<30))
+	}
+	return fmt.Sprintf("%.1f MiB", float64(n)/float64(1<<20))
+}
+
+// Ran is what a snapshot ran over its commit alone: how many tracked files differed, and HEAD short as fab prints it.
+// Counted at the snapshot, never later: a commit during the job changes neither.
+type Ran struct {
+	Files int
+	Head  string
+}
+
+// The bounds every fab client puts on a folder's untracked files, in MiB: from 50 a line names the largest, over
+// 1024 nothing is sent without --send-loose.
+const (
+	LooseWarnMB = 50
+	LooseMostMB = 1024
+)
+
 // Sending is the caller's word on the files git does not track.
 type Sending struct {
+	// Dirty, when not nil, receives what this snapshot ran over HEAD alone. nil (the usual caller) asks for nothing.
+	Dirty *Ran
 	Named []string     // --send: each goes whatever its name, spelled as fab prints it
 	Quiet bool         // no line about the files that go; one about a file left out is always said
 	Say   func(string) // nil: stderr
 	Loose bool         // --send-loose: untracked files past the second bound go all the same
-	// Limits answers fab.loose_files_warn_mb and fab.loose_files_max_mb, asked only when an untracked file goes; nil, or a
-	// bound of 0, judges nothing.
-	Limits func() (warnMB, maxMB int64, err error)
+	Warn  int64        // MiB of untracked files that get a line naming the largest; 0 judges nothing (LooseWarnMB)
+	Most  int64        // MiB of them that are refused; 0 refuses none (LooseMostMB)
 }
 
 func (s Sending) say(line string) {
@@ -178,12 +201,8 @@ func leaveOut(repo, top string, env map[string]string, how Sending) ([]string, e
 }
 
 func (s Sending) weigh(top string, goes []string) (string, error) {
-	if s.Limits == nil || len(goes) == 0 {
+	if s.Warn == 0 && s.Most == 0 {
 		return "", nil
-	}
-	warn, most, err := s.Limits()
-	if err != nil {
-		return fmt.Sprintf("the bounds on untracked files do not read (%v); their size is not judged, the job goes on", err), nil
 	}
 	type file struct {
 		name string
@@ -200,8 +219,8 @@ func (s Sending) weigh(top string, goes []string) (string, error) {
 		sum += at.Size()
 	}
 	over := func(mb int64) bool { return mb > 0 && sum > mb<<20 }
-	refused := over(most) && !s.Loose
-	if !refused && !over(warn) {
+	refused := over(s.Most) && !s.Loose
+	if !refused && !over(s.Warn) {
 		return "", nil
 	}
 	slices.SortStableFunc(files, func(a, b file) int { return cmp.Compare(b.size, a.size) })
@@ -211,22 +230,14 @@ func (s Sending) weigh(top string, goes []string) (string, error) {
 		largest = append(largest, fmt.Sprintf("%s (%s)", printable(f.name), SizeWords(f.size)))
 	}
 	if refused {
-		return "", fmt.Errorf("fab: REFUSED: the files git does not track here are %s, over fab.loose_files_max_mb %d, and all"+
+		return "", fmt.Errorf("fab: REFUSED: the files git does not track here are %s, over %d MiB, and all"+
 			" of them would go with this job. The largest: %s. Nothing was submitted. Move them out of %s or name them in its"+
 			" .gitignore; or send a commit alone: --ref HEAD; or send them all the same: --send-loose",
-			SizeWords(sum), most, strings.Join(largest, ", "), top)
+			SizeWords(sum), s.Most, strings.Join(largest, ", "), top)
 	}
 	return fmt.Sprintf("those untracked files are %s, packed and sent with the job. The largest: %s. If the job does not"+
-		" need them, move them out of the folder or name them in .gitignore (fab.loose_files_warn_mb %d)",
-		SizeWords(sum), strings.Join(largest, ", "), warn), nil
-}
-
-// SizeWords is client.py's _size.
-func SizeWords(n int64) string {
-	if n >= 1<<30 || n <= -(1<<30) {
-		return fmt.Sprintf("%.2f GiB", float64(n)/float64(1<<30))
-	}
-	return fmt.Sprintf("%.1f MiB", float64(n)/float64(1<<20))
+		" need them, move them out of the folder or name them in .gitignore",
+		SizeWords(sum), strings.Join(largest, ", ")), nil
 }
 
 // printable is name as it stands, or quoted when it holds a character that would not print.

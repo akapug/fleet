@@ -70,7 +70,7 @@ pub(crate) fn verb_spec(cmd: &str) -> Option<VerbSpec> {
         "counts" => spec(&[], 0, NoTail),
         "events" => spec(&[("--limit", One)], 0, NoTail),
         "lint" => spec(&[("--all", Switch)], 0, NoTail),
-        "gloss" => spec(&[("--clear", Switch), ("--set", Rest), ("--type", One)], 1, NoTail),
+        "gloss" => spec(&[("--by-word", One), ("--clear", Switch), ("--set", Rest), ("--type", One)], 1, NoTail),
         "doctor" => spec(&[("--fix", Switch)], 0, NoTail),
         "miss" => spec(&[
             ("--artifact", One), ("--claimer", One), ("--owner", One), ("--said", One),
@@ -79,8 +79,8 @@ pub(crate) fn verb_spec(cmd: &str) -> Option<VerbSpec> {
         "noise" => spec(&[("--all", Switch), ("--json", Switch)], 0, NoTail),
         "whispers" => spec(&[("--hours", One), ("--json", Switch), ("--seat", One), ("--stats", Switch)], 0, NoTail),
         "coverage" => spec(&[("--json", Switch), ("--store", Switch)], 0, NoTail),
-        "revise" => spec(&[("--drop", Switch), ("--record-existing", Switch), ("--seen-on", One), ("--type", One), ("--undo", Switch)], 1, Guarded),
-        "confirm" => spec(&[("--edit", Rest), ("--force-new", Switch), ("--rescope", Switch), ("--type", One)], 1, NoTail),
+        "revise" => spec(&[("--by-word", One), ("--drop", Switch), ("--record-existing", Switch), ("--seen-on", One), ("--type", One), ("--undo", Switch)], 1, Guarded),
+        "confirm" => spec(&[("--by-word", One), ("--edit", Rest), ("--force-new", Switch), ("--rescope", Switch), ("--type", One)], 1, NoTail),
         "reject" => spec(&[("--type", One)], 1, Literal),
         "xrev-clear" => spec(&[("--by", One), ("--force-new", Switch), ("--type", One)], 1, NoTail),
         "practice" => spec(&[("--article", One), ("--write", Switch)], 0, Guarded),
@@ -158,6 +158,9 @@ pub(crate) fn usage(cmd: &str) -> Option<String> {
     let mut out = parts.join(" ");
     if cmd == "revise" {
         out.push_str("\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).");
+    }
+    if matches!(cmd, "revise" | "confirm" | "gloss") {
+        out.push_str("\n  --by-word RECORD_ID requires a standing owner-words record whose own typed words (at least 5 words) appear word for word in the new statement. The words of a record are never enough by themselves for a real payment, a login, or a deletion; this verb only changes a rule's text.");
     }
     Some(out)
 }

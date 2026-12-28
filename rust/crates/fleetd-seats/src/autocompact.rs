@@ -19,8 +19,8 @@ pub const NON_DRY_REFUSAL: &str = "fleet seat autocompact: not in 0.1 as an actu
 
 const THRESHOLD_REFUSAL: &str = "fleet seat autocompact: --threshold wants a positive finite percent";
 
-/// The threshold the gauge prints against when `--threshold` is not given.
-pub const THRESHOLD_KEY: &str = "seats.compact_threshold_pct";
+/// The default threshold percent the gauge prints against when `--threshold` is not given (prior default of seats.compact_threshold_pct).
+const COMPACT_THRESHOLD_PCT: f64 = 80.0;
 /// How much of a transcript's tail the gauge reads (transcripts.py `read`).
 const TAIL_KEY: &str = "seats.transcript_tail_bytes";
 
@@ -104,21 +104,7 @@ impl SeatRow {
 /// seats, read once; `census` the one walk the binding and the window rule read.
 pub fn gauge(ask: &Ask, verbs: &dyn Verbs, names: &BTreeSet<String>, census: &Census) -> CliAnswer {
     let settings = verbs.settings();
-    let threshold = match ask.threshold {
-        Some(threshold) => threshold,
-        None => match settings.get(THRESHOLD_KEY) {
-            Ok(Value::Number(n)) => match n.as_f64().filter(|v| v.is_finite() && *v > 0.0) {
-                Some(v) => v,
-                None => return CliAnswer::refuse(2, THRESHOLD_REFUSAL.to_owned()),
-            },
-            Ok(Value::String(raw)) => match percent(&raw) {
-                Some(v) => v,
-                None => return CliAnswer::refuse(2, THRESHOLD_REFUSAL.to_owned()),
-            },
-            Ok(_) => return CliAnswer::refuse(2, THRESHOLD_REFUSAL.to_owned()),
-            Err(why) => return CliAnswer::refuse(1, format!("fleet seat autocompact: setting {THRESHOLD_KEY}: {why}")),
-        },
-    };
+    let threshold = ask.threshold.unwrap_or(COMPACT_THRESHOLD_PCT);
     let tail = match settings.number(TAIL_KEY) {
         Ok(n) if n > 0.0 => n as u64,
         Ok(n) => return CliAnswer::refuse(1, format!("fleet seat autocompact: setting {TAIL_KEY} is {n}, not a positive byte count")),

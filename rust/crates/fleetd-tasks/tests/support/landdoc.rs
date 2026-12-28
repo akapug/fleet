@@ -1,10 +1,7 @@
-//! `workgc`'s land-record fixtures, compiled into the crate only for tests — the `#[path]` include in workgc.rs gates
-//! this file on `#[cfg(any(test, feature = "test-support"))]`, and fleetd-tasks' `test-support` feature is what the
-//! integration tests' dev-dependency turns on (fleetd-infra's tests/support/ pattern). It writes `<folder>/landdoc.json`,
-//! the [`LandDoc`] duty 5's logs answer, the shape the front's bound [`LandReader`] serves: this crate does not parse the
-//! landing logs, so a test names the record it means instead of writing log lines for a reader it cannot reach.
+//! `workgc`'s land-record fixtures, a module of each suite that needs them.
+#![allow(dead_code)] // no suite needs all of it
 
-use super::{bind_land_reader, LandDoc, LandReader};
+use fleetd_tasks::workgc::{bind_land_reader, LandDoc, LandReader};
 use std::fs;
 use std::path::Path;
 

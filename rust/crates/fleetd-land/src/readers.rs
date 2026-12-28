@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 /// What is written of a seat whose family nobody could say.
 pub const UNKNOWN: &str = "unknown";
 
-pub(crate) fn is_unknown(family: &str) -> bool {
+pub fn is_unknown(family: &str) -> bool {
     family.trim().is_empty() || family.trim().eq_ignore_ascii_case(UNKNOWN)
 }
 
@@ -37,6 +37,12 @@ fn is_same(seat: &str, as_: &str) -> bool {
 /// one whose own family nobody knows.
 pub fn counts(by: &str, family: &str, author: &str, of: &str) -> bool {
     family == PERSON || !is_unknown(family) && (is_unknown(of) || is_other(family, of)) && !is_same(by, author)
+}
+
+/// Whether the word of this seat is the answer a change waits for ([crate::kinds::Project::reader_wait_ms]): one that counts, and no
+/// person's yes to its commit.
+pub fn answers(by: &str, family: &str, c: &Change) -> bool {
+    family != PERSON && counts(by, family, &c.author, &c.author_family)
 }
 
 /// Whether these have read enough for a change of this author.
@@ -104,7 +110,7 @@ mod tests {
 
     #[test]
     fn two_names_of_one_family_are_not_another_familys_read() {
-        for (one, two) in [("claude", "anthropic"), ("gemini", "gemini-agy"), ("codex", "openai-api-astra"), ("claude", "anthropic-api-opus"), ("deepseek", "demokb")] {
+        for (one, two) in [("claude", "anthropic"), ("gemini", "gemini-agy"), ("codex", "openai-api-astra"), ("claude", "anthropic-api-opus"), ("deepseek", "demolb")] {
             for (family, of) in [(one, two), (two, one)] {
                 assert!(!counts("reader", family, "author", of), "{family} read for {of}");
             }

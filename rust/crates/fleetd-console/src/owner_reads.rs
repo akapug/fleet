@@ -11,7 +11,7 @@ use fleetd_infra::crypto::{hex_encode, sha256};
 use fleetd_infra::fs::configwrite;
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_store::secret_names::is_secret_filename;
-use fleetd_store::settings::{products::Product, rungs::RUNGS_KEY, val};
+use fleetd_store::settings::{products::Product, val};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -116,7 +116,10 @@ pub(crate) fn read_settings_map(store: &DecisionStore) -> Result<Map<String, Val
     let path = store.global_dir().join("settings.json");
     match read_json_opt(&path, store.max_bytes())? {
         None => Ok(Map::new()),
-        Some((Value::Object(map), _)) => Ok(map),
+        Some((Value::Object(mut map), _)) => {
+            fleetd_infra::settings_keyed::merge_shipped(&mut map, fleetd_infra::settings_read::shipped_fleet_json());
+            Ok(map)
+        }
         Some(_) => Err(format!("{} is not a JSON object", path.display())),
     }
 }
@@ -270,7 +273,7 @@ fn parse_word_cap(words: &[String], name: &str, now_s: i64, uncapped: Option<i64
     None
 }
 
-fn read_capacity(store: &DecisionStore, name: &str) -> Result<Value, (u16, String)> {
+pub(crate) fn read_capacity(store: &DecisionStore, name: &str) -> Result<Value, (u16, String)> {
     if !valid_word_token(name) {
         return Err((400, "name must be one exact seat or family token".into()));
     }
@@ -279,20 +282,25 @@ fn read_capacity(store: &DecisionStore, name: &str) -> Result<Value, (u16, Strin
         .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     let default_cap = settings.get("subagent_cap.default").and_then(Value::as_i64).unwrap_or(1);
     let uncapped = uncapped_width(&settings);
-    let direct_word = words.iter().find(|w| w.split_once('=').is_some_and(|(h, _)| h == name)).cloned();
+    let own: Vec<&String> = words.iter().filter(|w| w.split_once('=').is_some_and(|(h, _)| h == name)).collect();
     let now_s = now_epoch();
-    if let Some((limit, word)) = parse_word_cap(&words, name, now_s, uncapped) {
-        return Ok(json!({"name": name, "limit": limit, "source": format!("subagent_cap.by_family ({word})"), "word": direct_word}));
-    }
-    let seat_path = store.state_root().join("seats").join(format!("{name}.json"));
-    if let Some((seat_doc, _)) = read_json_opt(&seat_path, store.max_bytes()).map_err(|e| (503, e))? {
-        if let Some(family) = seat_doc.get("family").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            if let Some((limit, word)) = parse_word_cap(&words, family, now_s, uncapped) {
-                return Ok(json!({"name": name, "limit": limit, "source": format!("family {family} via subagent_cap.by_family ({word})"), "word": direct_word}));
-            }
-        }
-    }
-    Ok(json!({"name": name, "limit": default_cap, "source": format!("subagent_cap.default={default_cap}"), "word": direct_word}))
+    let read = |path: std::path::PathBuf| read_json_opt(&path, store.max_bytes()).map(|doc| doc.map(|(doc, _)| doc)).map_err(|e| (503, e));
+    let seat = read(store.state_root().join("seats").join(format!("{name}.json")))?;
+    let family = seat.as_ref().and_then(|doc| doc["family"].as_str()).filter(|f| !f.is_empty()).unwrap_or(name);
+    // The door's order: an agent's own word, its family's card, the family's word, the limit of every agent.
+    let word = |of: &str| parse_word_cap(&words, of, now_s, uncapped);
+    let by_name = || word(name).map(|(limit, word)| (limit, format!("subagent_cap.by_family ({word})")));
+    let card = read(store.global_dir().join("seat-catalog.json"))?.and_then(|doc| doc["families"][family]["max_subagents"].as_i64());
+    let (limit, source) = by_name().filter(|_| seat.is_some())
+        .or_else(|| card.map(|n| (Some(n), format!("the card of {family}"))))
+        .or_else(by_name)
+        .or_else(|| word(family).map(|(limit, word)| (limit, format!("family {family} via subagent_cap.by_family ({word})"))))
+        .unwrap_or_else(|| (Some(default_cap), format!("subagent_cap.default={default_cap}")));
+    // What the door gives this agent now, as its own record of free places has it.
+    let slots = read(store.global_dir().join(".state").join(format!("stopguard-slots-{name}.json"))).ok().flatten();
+    let now = slots.filter(|_| seat.is_some()).filter(|m| m["at"].as_f64().is_some_and(|at| now_s as f64 - at < 300.0)).map(|m| m["effective"].clone());
+    let version = json!([own, limit, source]).to_string();
+    Ok(json!({"name": name, "limit": limit, "source": source, "word": own.first(), "now": now, "version": version}))
 }
 
 pub(crate) fn codex_member_id(rec: &Map<String, Value>) -> String {
@@ -502,12 +510,7 @@ pub(crate) fn read_config_backups(store: &DecisionStore, display_path: &str, can
         }
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
-    let shown = read_settings_map(store)
-        .ok()
-        .and_then(|m| m.get("owner_web.config_backups_shown").and_then(Value::as_u64))
-        .filter(|&n| (1..=200).contains(&n))
-        .map(|n| n as usize)
-        .unwrap_or(CONFIG_BACKUPS_SHOWN);
+    let shown = CONFIG_BACKUPS_SHOWN;
     found.into_iter().take(shown).map(|(_, v)| v).collect()
 }
 
@@ -715,7 +718,9 @@ fn read_modules_pieces(store: &DecisionStore) -> Value {
     let cards: Vec<Value> = pieces_map.iter().map(|(id, row)| {
         let is_core = core_set.contains(id);
         let state = if off.contains_key(id) { "off" } else { "on" };
-        json!({"id": id, "state": state, "summary": s_of(row, "doc"), "core": is_core, "switchable": !is_core,
+        // A piece that is one guard and nothing more is pressed on the Guards page.
+        let guard = row.pointer("/members/judge.rungs").is_some() && row.get("routes").and_then(Value::as_array).is_none_or(Vec::is_empty);
+        json!({"id": id, "state": state, "summary": s_of(row, "doc"), "core": is_core, "switchable": !is_core, "guard": guard,
             "why": if is_core { Value::String("core, always on".into()) } else { Value::Null }})
     }).collect();
     let mut presets = Map::new();
@@ -1020,33 +1025,38 @@ fn eval_toggle(spec: &ToggleSpec, settings: &Map<String, Value>, ga: Result<bool
 }
 
 pub(crate) fn read_toggle(store: &DecisionStore, name: &str) -> Result<Value, (u16, String)> {
-    let hook_member = name.strip_prefix("hook.").filter(|r| !r.is_empty() && valid_word_token(r));
     let requested: Vec<&ToggleSpec> = if name.is_empty() { TOGGLES.iter().collect() }
     else if let Some(spec) = TOGGLES.iter().find(|t| t.name == name) { vec![spec] }
-    else if hook_member.is_some() { Vec::new() }
     else { return Err((404, format!("{name} is not an optional control"))); };
-    let mut toggles = Map::new();
-    let unk = |k: &str| json!({"key": k, "value": Value::Null, "enabled": Value::Null, "status": "UNKNOWN"});
-    match read_settings_map(store) {
-        Err(_) => {
-            for spec in requested { toggles.insert(spec.name.to_owned(), unk(spec.key)); }
-            if hook_member.is_some() { toggles.insert(name.to_owned(), unk("judge.rungs")); }
-        }
-        Ok(settings) => {
-            let product = crate::owner_writes::settings_product(store).ok();
-            toggles = toggle_rows(&settings, product.as_ref(), requested);
-            if let Some(member) = hook_member {
-                // No override is the shipped list, which the judge runs; never no rung.
-                let shipped = || product.as_ref().and_then(|p| p.lookup(RUNGS_KEY, None)).map(|(v, _)| val::to_serde(&v));
-                let raw = settings.get(RUNGS_KEY).cloned().or_else(shipped).unwrap_or_default();
-                let entry = match raw.as_array() {
-                    Some(arr) if arr.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())) =>
-                        json!({"key": "judge.rungs", "value": raw, "enabled": arr.iter().any(|v| v.as_str() == Some(member)), "status": "observed", "producer": ["hooks:judge"]}),
-                    _ => unk("judge.rungs"),
-                };
-                toggles.insert(name.to_owned(), entry);
-            }
-        }
-    }
+    let toggles = match read_settings_map(store) {
+        Err(_) => requested.iter().map(|spec| (spec.name.to_owned(), json!({"key": spec.key, "value": Value::Null, "enabled": Value::Null, "status": "UNKNOWN"}))).collect(),
+        Ok(settings) => toggle_rows(&settings, crate::owner_writes::settings_product(store).ok().as_ref(), requested),
+    };
     Ok(json!({ "toggles": toggles }))
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+
+    #[test]
+    fn read_settings_map_resolves_words_deltas_for_rungs_and_caps() {
+        let root = std::env::temp_dir().join(format!("owner-reads-delta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            json!({
+                "judge.rungs": {"add": [], "drop": ["public-push"]},
+                "subagent_cap.by_family": {"add": ["demo=4"], "drop": ["none"]},
+            }).to_string(),
+        ).unwrap();
+        let store = DecisionStore::new(global.clone(), root.join("chat"), root.clone());
+        let cap = read_capacity(&store, "demo").expect("read_capacity");
+        assert_eq!(cap["limit"], json!(4), "delta subagent_cap.by_family must resolve: {cap}");
+        let rungs = read_settings_map(&store).expect("settings")["judge.rungs"].as_array().cloned().expect("a list");
+        assert!(!rungs.contains(&json!("public-push")) && !rungs.is_empty(), "delta judge.rungs must resolve: {rungs:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

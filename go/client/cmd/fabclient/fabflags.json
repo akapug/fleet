@@ -1,0 +1,280 @@
+{
+  "_": "One canonical flag table for fab's two clients (go/client/cmd/fabc and go/client/cmd/fabclient), held equal to both sources and cmd/fleet's router by go/client/cmd/fabclient/flag_table_parity_test.go (task/14968).",
+  "verbs": {
+    "test": {
+      "both": [
+        "--artifact",
+        "--booking",
+        "--cache-results",
+        "--cancel-on-exit",
+        "--client-root",
+        "--compiler-use",
+        "--control",
+        "--cores",
+        "--cores-exact",
+        "--cores-max",
+        "--detach",
+        "--docker",
+        "--exact",
+        "--exclude-host",
+        "--executor",
+        "--fabd-repo",
+        "--fallback",
+        "--focus",
+        "--host",
+        "--independent-of-key",
+        "--input",
+        "--isolated-home",
+        "--isolated-network",
+        "--isolated-toolchain",
+        "--job-id",
+        "--json",
+        "--key",
+        "--kind",
+        "--memory-gb",
+        "--no-answer-reuse",
+        "--no-supersede",
+        "--open-home",
+        "--p0",
+        "--plan",
+        "--priority",
+        "--project",
+        "--push-qualification-json",
+        "--quiet",
+        "--quiet-node",
+        "--ref",
+        "--repo",
+        "--require",
+        "--rerun-since",
+        "--research",
+        "--role",
+        "--scratch-gb",
+        "--secret",
+        "--send",
+        "--send-loose",
+        "--serves",
+        "--slots",
+        "--strict",
+        "--suite",
+        "--supersede-key",
+        "--tree",
+        "--volume",
+        "--wall-min"
+      ],
+      "fabclient_routed": [
+        "--again",
+        "--fab-source",
+        "--fab-source-commit",
+        "--fab-source-repo",
+        "--fab-source-tree",
+        "--gate-authority",
+        "--gate-class",
+        "--gate-execution-s",
+        "--gate-expected-tree",
+        "--gate-identity-json",
+        "--gate-label",
+        "--gate-queue-s",
+        "--gate-request-key",
+        "--hub-port",
+        "--input-follow-outside",
+        "--isolated-limits",
+        "--isolated-sockets",
+        "--min-core-speed",
+        "--no-snapshot",
+        "--only",
+        "--patch",
+        "--repo-id",
+        "--snapshot",
+        "--state",
+        "--steps",
+        "--work-kind"
+      ]
+    },
+    "job": {
+      "both": [
+        "--attempt",
+        "--before",
+        "--bytes",
+        "--client-root",
+        "--cores",
+        "--decision",
+        "--failed",
+        "--file",
+        "--generation",
+        "--json",
+        "--key",
+        "--limit",
+        "--offset",
+        "--project",
+        "--push-qualification-only",
+        "--reason",
+        "--running",
+        "--size",
+        "--timeout",
+        "--to",
+        "--wall-min"
+      ],
+      "fabclient_routed": [
+        "--compact",
+        "--follow",
+        "--lane",
+        "--submitted-by",
+        "--tree",
+        "--waiting"
+      ],
+      "subverbs_both": [
+        "artifacts",
+        "cancel",
+        "get",
+        "kill",
+        "list",
+        "log",
+        "reconcile",
+        "resize",
+        "show",
+        "state",
+        "top",
+        "wait"
+      ],
+      "subverbs_fabclient_routed": [
+        "priority",
+        "tail"
+      ]
+    },
+    "status": {
+      "both": [
+        "--client-root",
+        "--history",
+        "--job",
+        "--json",
+        "--limit",
+        "--live",
+        "--project"
+      ],
+      "fabclient_routed": [
+        "--pass-overs",
+        "--until",
+        "--waits",
+        "--window-min"
+      ]
+    },
+    "capacity": {
+      "both": [
+        "--check",
+        "--client-root",
+        "--json",
+        "--meter",
+        "--project"
+      ],
+      "fabclient_routed": []
+    },
+    "nodes": {
+      "both": [
+        "--client-root",
+        "--json"
+      ],
+      "fabclient_routed": []
+    },
+    "whoami": {
+      "both": [
+        "--client-root",
+        "--own-connection",
+        "--project"
+      ],
+      "fabclient_routed": [
+        "--json"
+      ]
+    },
+    "tail": {
+      "both": [
+        "--client-root",
+        "--follow",
+        "--project"
+      ],
+      "fabclient_routed": []
+    },
+    "kill": {
+      "both": [
+        "--client-root",
+        "--generation",
+        "--json",
+        "--key",
+        "--project"
+      ],
+      "fabclient_routed": [
+        "--reason"
+      ]
+    },
+    "artifacts": {
+      "both": [
+        "--client-root",
+        "--generation",
+        "--json",
+        "--key",
+        "--project"
+      ],
+      "fabclient_routed": [
+        "--reason"
+      ]
+    },
+    "agreement": {
+      "both": [
+        "--client-root",
+        "--fabd-repo",
+        "--file",
+        "--project"
+      ],
+      "fabclient_routed": [
+        "--repo-id"
+      ]
+    },
+    "maint": {
+      "whole_verb_fabclient": true,
+      "both": [],
+      "fabclient_routed": [
+        "--ack-drop",
+        "--client-root",
+        "--if-reason-prefix",
+        "--own-connection",
+        "--project",
+        "--reason",
+        "--when-idle"
+      ]
+    },
+    "gc": {
+      "whole_verb_fabclient": true,
+      "both": [],
+      "fabclient_routed": [
+        "--client-root",
+        "--own-connection",
+        "--project"
+      ]
+    },
+    "book": {
+      "whole_verb_fabclient": true,
+      "both": [],
+      "fabclient_routed": [
+        "--by",
+        "--client-root",
+        "--cores",
+        "--ended",
+        "--fixed",
+        "--force",
+        "--holder",
+        "--hosts",
+        "--hours",
+        "--id",
+        "--mem-gb",
+        "--own-connection",
+        "--prio",
+        "--project",
+        "--purpose",
+        "--start",
+        "--started",
+        "--unit",
+        "--whole",
+        "--why"
+      ]
+    }
+  }
+}

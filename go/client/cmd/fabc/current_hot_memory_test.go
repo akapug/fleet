@@ -1,5 +1,7 @@
 package main
 
+import "github.com/akapug/fleet/client/internal/fabd"
+
 import "testing"
 
 func TestHotWordMemory(t *testing.T) {
@@ -20,7 +22,7 @@ func TestHotWordMemory(t *testing.T) {
 		if tc.memory != nil {
 			row["hot_io_memory"] = tc.memory
 		}
-		if got := hotWord(row); got != tc.want {
+		if got := fabd.HotWord(row); got != tc.want {
 			t.Errorf("hotWord(%v) = %q, want %q", row, got, tc.want)
 		}
 		if hot["mount"] != "/work" || hot["path"] != "/work/hot" {

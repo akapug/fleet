@@ -1457,8 +1457,8 @@ pub(crate) fn pull_start_for_ids_path(
 
 /// Read legacy in-room ack JSON objects whose `ack_ids` intersect `ids` (`ackop.rs`).
 /// On a cold room whose `rowindex` places every target row within `COLD_TAIL_CAP` of EOF, scans
-/// only from the earliest target row's end offset to EOF via `delivery::RoomTailCache` (an in-room
-/// ack can only arrive after its target row exists) instead of cold-indexing the entire room.
+/// only from the earliest target row's end offset to EOF (an in-room ack can
+/// only arrive after its target row exists) instead of cold-indexing the entire room.
 pub(crate) fn legacy_ack_rows_for_ids_fast(
     store: &ChatStore,
     room: &str,
@@ -1488,7 +1488,7 @@ pub(crate) fn legacy_ack_rows_for_ids_fast(
             }
             if all_found {
                 if let Some(from) = min_end.filter(|&e| size.saturating_sub(e) <= COLD_TAIL_CAP) {
-                    if let Some(tail) = crate::delivery::read_range_from_cached(&path, dev, ino, from, COLD_TAIL_CAP) {
+                    if let Some(tail) = crate::delivery::read_range_from(&path, dev, ino, from, COLD_TAIL_CAP) {
                         let mut out = Vec::new();
                         for row in crate::rows::parse(&tail).rows {
                             if crate::render::ack_ids(&row).iter().any(|a| ids.contains(a)) {

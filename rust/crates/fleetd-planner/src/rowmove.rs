@@ -237,7 +237,7 @@ impl Clear {
             aging: false,
             root: root.to_path_buf(),
             tier_briefs: s.words(fleetd_tasks::brief::TIER_BRIEFS_KEY),
-            brief_grace_h: s.number(fleetd_tasks::brief::GRACE_H_KEY).unwrap_or(fleetd_tasks::brief::DEFAULT_GRACE_H),
+            brief_grace_h: fleetd_tasks::brief::DEFAULT_GRACE_H,
             brief_cache: std::sync::Mutex::new(fleetd_tasks::brief::PassCache::default()),
         })
     }
@@ -258,6 +258,10 @@ impl Clear {
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(crate) fn owner_names(&self) -> &[String] {
+        &self.owner_names
     }
 
     /// Why a tier 2/3 seat's own row cannot start now (enforced brief gate; respects 48h grace for older rows).
@@ -569,12 +573,12 @@ pub struct Judged<'a> {
 /// Every open row of `project` held by one of `donors` (seat, free lanes) or by nobody, by rank, a rank's ownerless rows first (oldest first), then the holders' in the order lane-fill would take them, each with why it stays.
 #[allow(clippy::too_many_arguments)]
 pub fn judge<'a>(rows: &'a [Value], donors: &BTreeMap<String, i64>, same: &dyn Fn(&str) -> bool, clear: &Clear, ran: &dyn Fn(&str) -> Option<f64>,
-                 priorities: &[String], now: f64, finished: &fleetd_tasks::finished::Finished) -> Vec<Judged<'a>> {
+                 now: f64, finished: &fleetd_tasks::finished::Finished) -> Vec<Judged<'a>> {
     let mut mine: Vec<&Value> = rows.iter()
         // A row with no tag is its owner's project's: every donor stands in this one. With no owner either, it is nobody's.
         .filter(|r| owner(r).is_none_or(|o| donors.contains_key(o)) && row_project(r).map_or_else(|| owner(r).is_some(), same)).collect();
     mine.sort_by_cached_key(|r| {
-        let (rank, due) = offer_key(r, priorities);
+        let (rank, due) = offer_key(r);
         match owner(r) {
             Some(_) => (rank, true, due),
             None => (rank, false, filed_or_taken_at(r).map_or(u64::MAX, |at| at as u64)),
@@ -782,7 +786,7 @@ pub(crate) fn look_at(
                 && clear.tier_brief_stop_move(j.row, to.family.as_deref()).is_none()
                 && j.row.as_object().is_some_and(|row| clear.rules.refusal(&name, Some(&stance), id, row).is_none())
         };
-        let judged = judge(rows, &donors, &same, clear, &ran, &s.words("tasks.priorities"), now, &finished);
+        let judged = judge(rows, &donors, &same, clear, &ran, now, &finished);
         for j in &judged {
             if j.waits {
                 if let Some(why) = &j.why {
@@ -992,7 +996,7 @@ pub(crate) fn look_at(
                     && clear.tier_brief_stop_move(j.row, to.family.as_deref()).is_none()
                     && j.row.as_object().is_some_and(|row| clear.rules.refusal(&seat_name, Some(&stance), id, row).is_none())
             };
-            let judged = judge(rows, &donors, &same_target, clear, &ran, &s.words("tasks.priorities"), now, &finished);
+            let judged = judge(rows, &donors, &same_target, clear, &ran, now, &finished);
             for j in &judged {
                 if j.waits {
                     if let Some(why) = &j.why {

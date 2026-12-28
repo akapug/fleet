@@ -4,7 +4,7 @@
 //! at filing time (`fab task add --look ... --look-must ...`), and this runner runs it — not the builder — so the
 //! builder never chooses what proves him right.
 //!
-//! NO SHELL, NO ROW TEXT IN A COMMAND (fleet-demovb-codex's READ FIRST, right on every point): a look is ONE OF A SHORT LIST
+//! NO SHELL, NO ROW TEXT IN A COMMAND (fleet-demoxb-codex's READ FIRST, right on every point): a look is ONE OF A SHORT LIST
 //! OF NAMED READINGS, run by the program itself with checked arguments, never by `sh -c` and never from a string the
 //! row carries. A row names a reading with `--look 'KIND ARG'` (the KIND's own checked arguments after it) and the words
 //! its answer must hold with `--look-must WORDS`. The reading is parsed and checked WHEN THE ROW IS WRITTEN; a
@@ -60,6 +60,8 @@ pub struct Look {
 /// The named readings, in the order the list is said. A `--look` whose first word is not one of these is refused when
 /// the row is WRITTEN, with this list in the answer; the list grows only by a landing (one entry per reading here).
 pub const READINGS: [&str; 4] = ["setting", "question", "count", "event"];
+
+const MOMENT_QUESTIONS: [&str; 2] = ["idle-seat", "lane-fill"];
 
 /// The SHORT FIXED LIST OF LEDGERS a `count` or `event` reading may read, each under the estate root: one entry per
 /// ledger, and the list grows only by a landing. A ledger is a file the estate already writes, with a time on every
@@ -234,7 +236,48 @@ pub fn check_at_write(look: &str, must: &str) -> Result<(), String> {
     if must.trim().is_empty() {
         return Err("--look needs --look-must WORDS: an empty must passes every answer, so a row written without one is refused".to_owned());
     }
+    if let Some(why) = moment_look_right_form(kind, look.split_whitespace().nth(1).unwrap_or(""), must.trim()) {
+        return Err(why);
+    }
     Ok(())
+}
+
+/// Whether a must is ONE word of the shape a seat name has (`fleet-demonc-qwen-2`): one token, lowercase, `[a-z0-9-]` only.
+/// A phrase is a phrase of the answer and passes; a single such word is a name, and a name of a moment reading is a
+/// state that passes.
+pub fn check_at_write_row(look: &str, must: &str) -> Result<(), String> {
+    check_at_write(look, if must.trim().is_empty() { "row" } else { must.trim() })
+}
+
+fn is_seat_word(must: &str) -> bool {
+    !must.is_empty() && !must.contains(char::is_whitespace) && must.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn moment_look_is_a_state(kind: &str, name: &str, must: &str) -> bool {
+    kind == "question" && MOMENT_QUESTIONS.contains(&name) && is_seat_word(must.trim())
+}
+
+/// The right form a moment look with a seat's own name is told: the reading answers who is idle or has room at this moment, so its must is a STATE that proves the clock, not the work.
+fn moment_look_right_form(kind: &str, name: &str, must: &str) -> Option<String> {
+    if !moment_look_is_a_state(kind, name, must) {
+        return None;
+    }
+    Some(format!(
+        "--look 'question {name}' answers who is idle or has room at this moment, so --look-must '{must}' passes only when \
+         that seat happens to be idle and fails when it is at work: it proves the clock, not the work. Prove the row with a \
+         reading that answers what happened — --look 'count LEDGER FIELD=VALUE since live SPAN', --look 'event LEDGER \
+         FIELD=VALUE since live' or --look 'setting KEY' — or must a phrase of the answer (more than one word)."
+    ))
+}
+
+pub fn moment_look_not_run_text(look: &Look) -> Option<String> {
+    let name = look.args.first().map(String::as_str).unwrap_or("");
+    let must = look.must.trim();
+    let right_form = moment_look_right_form(&look.kind, name, must)?;
+    Some(format!(
+        "NOT SEEN: the look was not run: {right_form} (the look as written: {})",
+        describe(look)
+    ))
 }
 
 /// The look a row carries, when it carries one: its kind, its checked arguments, and the words its answer must hold.
@@ -322,6 +365,10 @@ pub(super) fn reading_of(look: &Look) -> Option<Reading> {
     if look.must.trim().is_empty() {
         return None;
     }
+    let name = look.args.first().map(String::as_str).unwrap_or("");
+    if moment_look_is_a_state(&look.kind, name, &look.must) {
+        return None;
+    }
     checked_reading(&look.kind, look.args.iter().map(String::as_str))
 }
 
@@ -351,7 +398,7 @@ fn checked_reading<'a>(kind: &str, mut args: impl Iterator<Item = &'a str>) -> O
                 return None;
             }
             // Only questions fleet q already serves (fault 4): the list below is what fleet q answers today.
-            const SERVED: &[&str] = &["asks", "bnw", "code-mode", "dissent", "feedback", "fire-inbox", "idle-seat", "lands", "lane-end", "lane-fill", "latch", "main", "mood", "orca-roll", "outbound", "pieces", "pulse", "pushes", "rapid-melds", "relaunch-watch", "reserve-park", "retro-complete", "rollout", "seat-affects", "seat-harness", "seat-health", "seat-memory", "seat-value", "seat-wake", "sensors", "sessions", "stack", "stepins", "tagged", "threads", "trace", "waits", "width"];
+            const SERVED: &[&str] = &["asks", "bnw", "code-mode", "dissent", "feedback", "idle-seat", "lands", "lane-end", "lane-fill", "latch", "main", "mood", "orca-roll", "outbound", "pieces", "pulse", "pushes", "rapid-melds", "relaunch-watch", "reserve-park", "retro-complete", "rollout", "seat-affects", "seat-harness", "seat-health", "seat-memory", "seat-wake", "sensors", "sessions", "stack", "stepins", "tagged", "threads", "trace", "waits", "width"];
             if !SERVED.contains(&name) {
                 return None;
             }
@@ -421,7 +468,7 @@ pub const NO_READER: &str = "no reader of this question is bound in this process
 /// The reader of one `fleet q` question, IN THE PROCESS: the very reader `fleet q` is served by (`fleetd_bones::Bones::cli`),
 /// handed in at the mount beside the other seams. It reads only and needs no seat key, because it never leaves the
 /// process. An `Err` is a look that COULD NOT RUN; an `Ok(Ran)` whose `rc` is not 0 is a run that RAN AND FAILED, and
-/// never a miss of the row's words (fleet-demovb-codex: native rc 4 carries no error text, so the code alone is not the verdict).
+/// never a miss of the row's words (fleet-demoxb-codex: native rc 4 carries no error text, so the code alone is not the verdict).
 pub type QuestionReader = std::sync::Arc<dyn Fn(&str) -> Result<Ran, String> + Send + Sync>;
 
 /// Ask the reader under `timeout`, the same bound a spawned child runs under: the read runs on ONE bounded worker the
@@ -592,11 +639,6 @@ pub fn look_dir(root: &Path) -> std::io::Result<std::path::PathBuf> {
     Ok(dir)
 }
 
-/// Settings for one look pass: the timeout and the most rows one pass runs.
-pub fn knobs(st: &Settings) -> (u64, usize) {
-    (st.liveseen.look_timeout_s, st.liveseen.look_max_rows)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Written {
     /// A comment was pushed: the answer is new on the row.
@@ -610,6 +652,7 @@ pub enum Written {
 
 /// Append only to the same eligible native revision selected before the run. A repeat of the newest `liveseen` words
 /// is not written again ([`Written::Same`]); a guard refusal leaves the look unmarked ([`Written::Refused`]).
+/// native-only: the look's own write: the SEEN and the reason ride on the row as a comment, and only the native record stamps a row's rev and carries the comment under the record's writer lock (`r.full`/`publish`), as `notwhole.rs::reopen_stale` does; the pass's rows are `Tasks`' union view
 pub(super) fn write_comment(root: &Path, settings: &Settings, owed: &super::liveseen::OwedLook, text: &str, now: f64) -> Result<Written, String> {
     use crate::record::{Expect, Record};
     use serde_json::json;
@@ -705,6 +748,29 @@ mod tests {
             let look = look_of(&row("task/5", raw, must));
             assert!(look.as_ref().and_then(reading_of).is_none(), "ran: {raw:?} {must:?}");
         }
+        assert!(check_at_write("question idle-seat", "fleet-demonc-qwen-2").is_err(), "a seat name on a moment reading is a state");
+        assert!(check_at_write("question lane-fill", "fleet-demonc-qwen-2").is_err());
+        assert!(check_at_write("question idle-seat", "seat idle now").is_ok());
+        assert!(check_at_write("question main", "fleet-demonc-qwen-2").is_ok(), "all other looks are unchanged");
+    }
+
+    #[test]
+    fn a_stored_moment_look_with_a_seat_name_is_not_run() {
+        // The writer refuses it (the check the row's own must gets at write).
+        assert!(check_at_write("question idle-seat", "fleet-demonc-qwen-2").is_err());
+        assert!(check_at_write("question lane-fill", "fleet-demonc-qwen-2").is_err());
+        // The runner does NOT run it: reading_of reads as no reading, so the look is never asked of the reader.
+        let moment = look_of(&row("task/1", "question idle-seat", "fleet-demonc-qwen-2")).expect("a look");
+        assert!(reading_of(&moment).is_none(), "a stored moment look with a seat name must not run");
+        let moment2 = look_of(&row("task/2", "question lane-fill", "fleet-demonc-qwen-2")).expect("a look");
+        assert!(reading_of(&moment2).is_none(), "a stored moment look with a seat name must not run");
+        // must not change: rows written rightly still run.
+        let phrase = look_of(&row("task/3", "question idle-seat", "seat idle now")).expect("a look");
+        assert_eq!(reading_of(&phrase), Some(Reading::Question("idle-seat".to_owned())), "a phrase must still run");
+        let other = look_of(&row("task/4", "question main", "fleet-demonc-qwen-2")).expect("a look");
+        assert_eq!(reading_of(&other), Some(Reading::Question("main".to_owned())), "an all-other look is unchanged");
+        let setting = look_of(&row("task/5", "setting tasks.liveseen.enabled", "True")).expect("a look");
+        assert_eq!(reading_of(&setting), Some(Reading::Cli(vec!["fleet".into(), "settings".into(), "get".into(), "tasks.liveseen.enabled".into()])));
     }
 
     #[test]

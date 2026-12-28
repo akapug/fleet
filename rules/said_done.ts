@@ -52,27 +52,10 @@ export const descriptor: RungDescriptor = {
     "payload:session_id",
     "payload:last_assistant_message",
     "setting:" + K_ENABLED,
-    "setting:" + K_SCAN,
     "setting:" + K_PATTERN,
     "setting:" + K_NEGATION,
-    "setting:" + K_WAIT,
-    "setting:" + K_TIME,
-    "setting:" + K_OTHER,
-    "setting:" + K_PLAN,
-    "setting:" + K_WAIT_ONLY,
-    "setting:" + K_ACTORS,
     "setting:" + K_DELEGATE_TOOLS,
     "setting:" + K_DELEGATE_COMMANDS,
-    "setting:" + K_DO_TOOLS,
-    "setting:" + K_DO_COMMANDS,
-    "setting:" + K_MATCH,
-    "setting:" + K_IGNORE,
-    "setting:" + K_SHARE,
-    "setting:" + K_ACT_CHARS,
-    "setting:" + K_WINDOW,
-    "setting:" + K_WIDTH,
-    "setting:" + K_TRACK,
-    "setting:" + K_REMIND,
     "env:HOME",
     "seat.chat_name",
     "seat.record",
@@ -83,6 +66,26 @@ export const descriptor: RungDescriptor = {
     "path.read",
   ],
   effects: ["saiddone_record"],
+};
+
+const SAIDDONE_CONSTS: { readonly [key: string]: Json } = {
+  [K_SCAN]: 4194304,
+  [K_WAIT]: "(?i)\\b(?:once|when|after|as soon as|the moment|until)\\s+(?!I\\b)(?P<event>[^,.;:!?]{3,100})",
+  [K_TIME]: "(?i)\\b(?:in|within|for|at|by|before|until|till|after|around|about)\\s+(?:the\\s+)?(?=\\d|noon\\b|midnight\\b|tomorrow\\b|tonight\\b|today\\b|next\\s|this\\s+(?:morning|afternoon|evening)|morning\\b|afternoon\\b|evening\\b|[ap]\\.?m\\b)|\\b\\d{1,2}:\\d{2}\\b|\\b\\d{1,2}\\s*(?:[ap]\\.?m\\.?|o'clock)\\b|\\b\\d{1,2}\\s*(?:Z|UTC)\\b|\\b(?:noon|midnight|today|tonight|tomorrow)\\b|\\b(?:this|next)\\s+(?:morning|afternoon|evening|week|month|year|quarter|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\b|\\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\\b|\\bend of (?:the )?(?:day|week|month|year|quarter)\\b",
+  [K_OTHER]: "(?i)\\A\\W*(?:@?[a-z0-9]+(?:-[a-z0-9]+){1,}|the (?:builder|helper|reader|keeper|agent|lead|owner))\\b(?:(?!\\bI\\b)[^.;])*?\\b(?:will|'ll|\u2019ll|is going to)\\b|\\b(?:you|he|she|they)\\s*:",
+  [K_PLAN]: "(?i)\\b(?:(?:give|show|write|draft|make) (?:me )?(?:a|the|your) plan|what would you do|how would you (?:do|build|approach)|propose (?:a|the|how))\\b",
+  [K_WAIT_ONLY]: "(?i)\\bI(?:'ll|\u2019ll|'d|\u2019d| will| shall| would| can| am going to| am about to)?(?:\\s+(?:then|also|just|only|now|first|still))*\\s+(?:review|re-?read|read|wait|await|watch|take\\b[^,.;:!?]{0,80}?\\b(?:when|once|after|as soon as))\\b",
+  [K_ACTORS]: ["codex", "claude", "gemini", "kimi", "neon", "flash", "morph", "grok", "glm", "qwen", "deepseek", "opus", "sonnet", "haiku", "meta", "agy", "he", "she", "they"],
+  [K_DO_TOOLS]: ["Edit", "Write", "MultiEdit", "NotebookEdit"],
+  [K_DO_COMMANDS]: "\\bgit (?:-c \\S+ )*(?:commit|push|merge)\\b|\\bfleet store (?:add|revise|confirm|demote|gloss)\\b|\\bfleet (?:settings|capacity) set\\b|\\bfleet land\\b|\\bfleet notify\\b",
+  [K_MATCH]: 3,
+  [K_IGNORE]: ["that", "this", "with", "from", "have", "will", "into", "what", "when", "then", "them", "they", "their", "there", "here", "just", "also", "only", "about", "after", "before", "still", "next", "done", "work", "thing", "piece", "part", "step", "need", "needs", "make", "sure", "going", "now", "today", "tonight", "fleet", "seat", "seats", "chat", "post", "room", "task", "stdin", "tail", "head", "echo", "grep", "true", "false", "none", "your", "you're", "it's", "that's", "isn't", "don't", "i'll", "i'd", "would", "could", "should", "than", "each", "every", "some", "more", "most", "other", "which", "where", "while", "because", "does", "doing", "being", "been", "were", "said", "says", "fab", "eof", "cut", "null", "python3", "print", "json", "sys", "import"],
+  [K_SHARE]: 50,
+  [K_ACT_CHARS]: 1200,
+  [K_WINDOW]: 7,
+  [K_WIDTH]: 220,
+  [K_TRACK]: 60,
+  [K_REMIND]: 3,
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
@@ -555,6 +558,7 @@ interface World {
 function world(host: Host): World {
   const settings: Map<string, Json> = new Map();
   const get: Getter = (key: string): Json => {
+    if (Object.prototype.hasOwnProperty.call(SAIDDONE_CONSTS, key)) return SAIDDONE_CONSTS[key];
     if (!settings.has(key)) settings.set(key, host.fact("setting", key));
     return settings.get(key) as Json;
   };

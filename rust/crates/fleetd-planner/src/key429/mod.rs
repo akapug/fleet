@@ -29,12 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use transcript::{Asked, Ending, Folds, Minutes4, Nodes, Request, SeatAnswer, HUB};
 
-pub(crate) const WINDOW_KEY: &str = "bones.key429.window_min";
 pub(crate) const SHARE_KEY: &str = "bones.key429.share";
-pub(crate) const FLOOR_KEY: &str = "bones.key429.min_attempts";
-pub(crate) const COUNT_KEY: &str = "bones.key429.min_429";
-pub(crate) const SUSTAIN_KEY: &str = "bones.key429.sustain_windows";
-pub(crate) const TAIL_KEY: &str = "bones.key429.tail_bytes";
 /// `verdict`'s answers. BELOW_COUNT and FEW are "not judged": too little evidence either way.
 pub(crate) const BREACH: &str = "breach";
 pub(crate) const UNDER: &str = "under";
@@ -426,15 +421,6 @@ fn proxy_window(path: &Path, size: u64, since: f64, hi: i64, tail_bytes: Option<
     Ok((out, at + (skipped + body.len()) as u64))
 }
 
-#[allow(dead_code)]
-pub(crate) fn proxy_minutes(path: &Path, since: f64, until: f64, tail_bytes: Option<u64>) -> Result<Minutes, String> {
-    let (size, mtime) = stat(path)?;
-    if mtime < since {
-        return Ok(Minutes::new());
-    }
-    proxy_window(path, size, since, (until / 60.0).floor() as i64, tail_bytes).map(|(m, _)| m)
-}
-
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -483,15 +469,6 @@ fn pi_cut(rows: &[(f64, bool)], since: f64, until: f64) -> Minutes {
     out
 }
 
-#[allow(dead_code)]
-pub(crate) fn pi_minutes(path: &Path, since: f64, until: f64, tail_bytes: Option<u64>) -> Result<Minutes, String> {
-    let (size, mtime) = stat(path)?;
-    if mtime < since {
-        return Ok(Minutes::new());
-    }
-    pi_tail(path, size, since, tail_bytes).map(|(rows, _)| pi_cut(&rows, since, until))
-}
-
 pub(crate) fn merge(a: &Minutes, b: &Minutes) -> Minutes {
     let mut out = a.clone();
     for (m, c) in b {
@@ -510,21 +487,6 @@ fn transcript_cells(minutes: &Minutes4, lo: i64, hi: i64) -> Minutes {
 /// The proxies' unit journals by folder: `(folders, since, until) -> {folder: minutes}`.
 pub(crate) trait Journal {
     fn read(&mut self, dirs: &[PathBuf], since: f64, until: f64) -> Result<BTreeMap<PathBuf, Minutes>, String>;
-}
-
-#[allow(dead_code)]
-pub(crate) fn journal_minutes(run: &Run, templates: &[String], dirs: &[PathBuf], since: f64, until: f64) -> Result<BTreeMap<PathBuf, Minutes>, String> {
-    let units = Units::new(run.clone(), proxylog::unit_patterns(templates), false).of(dirs, until)?;
-    let names: Vec<String> = units.values().cloned().collect::<BTreeSet<_>>().into_iter().collect();
-    let (got, _) = proxylog::journal_entries(run, &names, since, until, None)?;
-    let (lo, hi) = ((since / 60.0).floor() as i64, (until / 60.0).floor() as i64);
-    Ok(dirs.iter().map(|d| {
-        let mut held = Minutes::new();
-        for msg in units.get(d).and_then(|u| got.get(u)).into_iter().flatten() {
-            bucket(&mut held, msg, lo, hi);
-        }
-        (d.clone(), held)
-    }).collect())
 }
 
 pub(crate) struct JournalFollower {
@@ -594,18 +556,6 @@ impl Journal for JournalFollower {
             let cut = by_dir.get(&d).and_then(|u| self.minutes.get(u)).map(|h| h.range(..=hi).map(|(m, c)| (*m, c.clone())).collect()).unwrap_or_default();
             (d, cut)
         }).collect())
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) struct JournalOnce {
-    pub run: Run,
-    pub templates: Vec<String>,
-}
-
-impl Journal for JournalOnce {
-    fn read(&mut self, dirs: &[PathBuf], since: f64, until: f64) -> Result<BTreeMap<PathBuf, Minutes>, String> {
-        journal_minutes(&self.run, &self.templates, dirs, since, until)
     }
 }
 
@@ -1085,87 +1035,6 @@ pub(crate) fn heaviest_project(row: &Row) -> Option<String> {
     got.first().map(|(_, p)| (*p).clone()).or_else(|| row.projects.first().cloned())
 }
 
-// -- the replay -------------------------------------------------------------------------------------------------------------
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Replay {
-    pub minutes: i64,
-    pub alarm_minutes: i64,
-    pub episodes: Vec<(f64, f64, f64)>,
-    pub attempts: u64,
-    pub n429: u64,
-    pub first: Option<f64>,
-    pub unread: Vec<String>,
-}
-
-type ReplayAcc = (BTreeMap<i64, (u64, u64)>, Vec<String>);
-type ReplayEpisode = (f64, f64, f64);
-
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn replay(found: &Found, start: f64, end: f64, window_min: i64, share: f64, floor: u64, only: Option<&BTreeSet<String>>, min_429: u64)
-    -> BTreeMap<String, Replay> {
-    let mut per: BTreeMap<String, ReplayAcc> = BTreeMap::new();
-    for src in found.sources.iter().filter(|s| matches!(s.kind.as_str(), "key" | "oauth" | "pi")) {
-        let ident = src.creds.join("+");
-        if let Some(only) = only {
-            if !only.contains(&ident) && !src.creds.iter().any(|c| only.contains(c)) {
-                continue;
-            }
-        }
-        let from = start - (window_min * 60) as f64;
-        let got = if src.kind == "pi" { pi_minutes(Path::new(&src.path), from, end, None) } else { proxy_minutes(Path::new(&src.path), from, end, None) };
-        let (acc, unread) = per.entry(ident).or_default();
-        match got {
-            Err(why) => unread.push(why),
-            Ok(minutes) => {
-                for (m, c) in minutes {
-                    let cell = acc.entry(m).or_default();
-                    cell.0 += c.attempts;
-                    cell.1 += c.n429;
-                }
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    for (ident, (acc, unread)) in per {
-        let (lo, hi) = ((start / 60.0).floor() as i64, (end / 60.0).floor() as i64);
-        let (mut att, mut n4, mut win_a, mut win_n) = (0u64, 0u64, 0u64, 0u64);
-        for m in lo - window_min..lo {
-            if let Some(c) = acc.get(&m) {
-                win_a += c.0;
-                win_n += c.1;
-            }
-        }
-        let mut alarm_minutes: i64 = 0;
-        let mut episodes: Vec<ReplayEpisode> = Vec::new();
-        let mut cur: Option<ReplayEpisode> = None;
-        for m in lo..hi {
-            if let Some(c) = acc.get(&m) {
-                win_a += c.0;
-                win_n += c.1;
-                att += c.0;
-                n4 += c.1;
-            }
-            if let Some(old) = acc.get(&(m - window_min)) {
-                win_a -= old.0;
-                win_n -= old.1;
-            }
-            let row = Row { attempts: Some(win_a), n429: Some(win_n), ..Row::default() };
-            if verdict(&row, share, floor, min_429, false) == BREACH {
-                alarm_minutes += 1;
-                let s = win_n as f64 / win_a as f64;
-                cur = Some(match cur { None => ((m * 60) as f64, (m * 60 + 60) as f64, s), Some(c) => (c.0, (m * 60 + 60) as f64, c.2.max(s)) });
-            } else if let Some(c) = cur.take() {
-                episodes.push(c);
-            }
-        }
-        episodes.extend(cur);
-        out.insert(ident, Replay { minutes: hi - lo, alarm_minutes, first: episodes.first().map(|e| e.0), episodes, attempts: att, n429: n4, unread });
-    }
-    out
-}
-
-// -- the memo and the board's line ------------------------------------------------------------------------------------------
 /// `<root>/.state/key429.json`.
 pub(crate) fn memo_path(root: &Path) -> PathBuf {
     root.join(".state").join(MEMO)

@@ -1,6 +1,6 @@
 //! A waiting job is cancelled once its lane or main moved past its commit, and no other job is.
 use super::active_job_index_tests::{make_job, make_node, test_config, MemStore, NoopExecutor};
-use super::overtaken::{lane_head_spec, validate, OVERTAKEN_AFTER};
+use super::overtaken::lane_head_spec;
 use super::*;
 
 const MIN: u64 = 60_000;
@@ -220,17 +220,6 @@ fn only_an_unstarted_background_job_any_node_may_take_is_overtaken() {
     assert_eq!(look(&r), set(&["old"]), "the control goes and nothing else");
     for id in ids { assert_eq!(r.job(&id).unwrap().state, JobState::Accepted, "{id}"); }
     assert_eq!(r.job("running").unwrap().state, JobState::Running);
-}
-
-#[test]
-fn the_setting_moves_the_wait_and_turns_it_off() {
-    let c = commits("setting");
-    for (value, gone) in [(json!(0), vec![]), (json!(90), vec!["old"]), (json!(121), vec![])] {
-        let r = rig("overtaken-setting", vec![c.waits("old", 120, &c.one, &c.one), c.waits("newest", 1, &c.two, &c.two)]);
-        r.store.lock().unwrap().snapshot_mut().settings.insert(OVERTAKEN_AFTER.into(), value.clone());
-        assert_eq!(look(&r), set(&gone), "{value}");
-    }
-    assert!(validate(OVERTAKEN_AFTER, &json!(0)).unwrap().is_ok() && validate(OVERTAKEN_AFTER, &json!("60")).unwrap().is_err() && validate("job.kinds", &json!(1)).is_none());
 }
 
 #[test]

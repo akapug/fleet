@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fleetd_infra::crypto::random_bytes;
-use fleetd_infra::spawnreserve::{under_lock, Take, ON_KEY, TTL_KEY};
+use fleetd_infra::spawnreserve::{under_lock, Take, RESERVE_LANES_ENABLED, TTL_KEY};
 use serde_json::{Map, Value};
 
 /// Whether the payload carries a real harness `tool_use_id` that can be correlated with a subagent record or
@@ -74,9 +74,9 @@ fn session_root(payload: &Map<String, Value>) -> Option<String> {
     Some(transcript.parent()?.join(stem).join("subagents").to_string_lossy().into_owned())
 }
 
-/// The TTL and whether the reservation is on, from the live settings; the catalog's own defaults when a key is absent.
+/// The TTL and whether the reservation is on.
 pub fn knobs(settings: &BTreeMap<String, Value>) -> (bool, f64) {
-    let on = settings.get(ON_KEY).and_then(Value::as_bool).unwrap_or(true);
+    let on = RESERVE_LANES_ENABLED;
     let ttl = settings.get(TTL_KEY).and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0).unwrap_or(120.0);
     (on, ttl)
 }

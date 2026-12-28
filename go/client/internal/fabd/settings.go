@@ -3,9 +3,12 @@ package fabd
 import (
 	_ "embed"
 	"encoding/json"
+	"math"
 	"strconv"
 	"time"
 )
+
+const maxDurationSeconds = int64(math.MaxInt64 / time.Second)
 
 //go:embed client-settings.json
 var shippedRaw []byte
@@ -14,22 +17,28 @@ var shippedRaw []byte
 // client at enrollment (transport.py DOOR_SETTINGS, plus client.py's follow_patience_s); a door enrolled before one
 // existed reads the shipped default.
 var doorSettings = map[string]string{
-	"server_alive_s":         "client.ssh_server_alive_s",
-	"server_alive_count":     "client.ssh_server_alive_count",
-	"mux_answer_s":           "client.ssh_mux_answer_s",
-	"master_unit_s":          "client.ssh_master_unit_s",
-	"wait_carrier_s":         "client.wait_carrier_s",
-	"follow_patience_s":      "client.follow_patience_s",
-	"job_silent_min":         "client.job_silent_min",
-	"keep_on_loss":           "client.keep_on_loss",
-	"door_probe_s":           "client.door_probe_s",
-	"door_remember_s":        "client.door_remember_s",
-	"door_restart_wait_s":    "client.door_restart_wait_s",
-	"submit_full_attempts":   "client.submit_full_attempts",
-	"submit_full_backoff_s":  "client.submit_full_backoff_s",
-	"artifact_cushion_bytes": "client.artifact_cushion_bytes",
-	"artifact_max_bytes":     "client.artifact_max_bytes",
-	"tail_wait_ms":           "client.tail_wait_ms",
+	"artifact_cushion_bytes":     "client.artifact_cushion_bytes",
+	"artifact_max_bytes":         "client.artifact_max_bytes",
+	"server_alive_s":             "client.ssh_server_alive_s",
+	"server_alive_count":         "client.ssh_server_alive_count",
+	"mux_answer_s":               "client.ssh_mux_answer_s",
+	"master_unit_s":              "client.ssh_master_unit_s",
+	"wait_carrier_s":             "client.wait_carrier_s",
+	"follow_patience_s":          "client.follow_patience_s",
+	"job_silent_min":             "client.job_silent_min",
+	"follow_reconnect_window_ms": "client.follow_reconnect_window_ms",
+	"follow_reconnect_lead_ms":   "client.follow_reconnect_lead_ms",
+	"follow_reconnect_cap_ms":    "client.follow_reconnect_cap_ms",
+	"door_probe_s":               "client.door_probe_s",
+	"door_remember_s":            "client.door_remember_s",
+	"door_restart_wait_s":        "client.door_restart_wait_s",
+	"submit_full_attempts":       "client.submit_full_attempts",
+	"submit_full_backoff_s":      "client.submit_full_backoff_s",
+	"tail_wait_ms":               "client.tail_wait_ms",
+	"hub_port_place_wait_s":      "client.hub_port_place_wait_s",
+	"data_host_timeout_s":        "node.data_host_timeout_s",
+	"data_host_send_bytes_per_s": "node.data_host_send_bytes_per_s",
+	"data_host_read_bytes_per_s": "node.data_host_read_bytes_per_s",
 }
 
 var shipped = func() map[string]int64 {
@@ -87,7 +96,7 @@ func TailWaitMS(b *Binding) int64 {
 // A nil door (a local socket binding) reads the shipped default.
 func doorSetting(door *Door, name string) int64 {
 	if door != nil {
-		if value, ok := door.Tuned[name]; ok {
+		if value, ok := door.Tuned[name]; ok && value >= 0 {
 			return value
 		}
 	}
@@ -114,25 +123,38 @@ const (
 	PatienceEnv = "FABD_FOLLOW_PATIENCE_S"
 )
 
-// KeepOnLoss distinguishes a follower from an explicitly bounded caller. Client
-// death alone is never evidence that the caller requested job cancellation.
-func KeepOnLoss(b *Binding) bool { return doorSetting(b.Gateway, "keep_on_loss") != 0 }
-
-// ArtifactCushionBytes and ArtifactMaxBytes are client.artifact_cushion_bytes (the free space a fetch of job artifacts
-// leaves on the caller's disk) and client.artifact_max_bytes (the most one fetch takes; 0 is no cap), the door's own, else
-// the shipped default (client.py artifact_room).
-func ArtifactCushionBytes(b *Binding) int64 {
-	return doorSetting(gatewayOf(b), "artifact_cushion_bytes")
-}
-
-func ArtifactMaxBytes(b *Binding) int64 { return doorSetting(gatewayOf(b), "artifact_max_bytes") }
-
-func gatewayOf(b *Binding) *Door {
-	if b == nil {
-		return nil
+func ChunkTimeout(b *Binding, sentBytes, readBytes int64) time.Duration {
+	var gw *Door
+	if b != nil {
+		gw = b.Gateway
 	}
-	return b.Gateway
+	baseS := float64(max(doorSetting(gw, "data_host_timeout_s"), 1))
+	sendBps := float64(max(doorSetting(gw, "data_host_send_bytes_per_s"), 1))
+	readBps := float64(max(doorSetting(gw, "data_host_read_bytes_per_s"), 1))
+	secs := baseS
+	if sentBytes > 0 {
+		secs += float64(sentBytes) / sendBps
+	}
+	if readBytes > 0 {
+		secs += float64(readBytes) / readBps
+	}
+	if math.IsNaN(secs) || math.IsInf(secs, 0) || secs >= float64(maxDurationSeconds) {
+		return time.Duration(math.MaxInt64)
+	}
+	d := time.Duration(secs * float64(time.Second))
+	if d <= 0 {
+		return time.Duration(math.MaxInt64)
+	}
+	return d
 }
 
-// seconds is a whole-seconds setting as a duration.
-func seconds(n int64) time.Duration { return time.Duration(n) * time.Second }
+// seconds is a whole-seconds setting as a duration, clamped to [0, math.MaxInt64].
+func seconds(n int64) time.Duration {
+	if n <= 0 {
+		return 0
+	}
+	if n >= maxDurationSeconds {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(n) * time.Second
+}

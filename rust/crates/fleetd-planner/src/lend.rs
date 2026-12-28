@@ -3,7 +3,7 @@
 
 use crate::settings::Settings;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const LEND_PROJECTS_KEY: &str = "runnext.lend_projects";
@@ -144,6 +144,57 @@ pub fn limit_for(rules: &[LendRule], project: &str, seat_family: &str, s: &Setti
         .iter()
         .find(|r| r.project == project && family_matches(&r.family, seat_family, s))
         .map(|r| (r.family.clone(), r.limit))
+}
+
+/// Why `seat` may not begin `row` of another project `project`: None where the loan lets it.
+#[allow(clippy::too_many_arguments)]
+pub fn not_lent_why(root: &Path, row: &Value, project: &str, seat: &str, seat_family: Option<&str>, seat_record: Option<&Value>,
+                    rules: &[LendRule], s: &Settings) -> Option<String> {
+    let family = seat_family.unwrap_or("UNKNOWN");
+    let why = if !seat_family.is_some_and(|fam| limit_for(rules, project, fam, s).is_some()) {
+        format!("{project} has no loan for {family}")
+    } else if !is_lender_seat(seat, s) {
+        format!("{seat} is not named in {LENDERS_KEY}")
+    } else if let Some(why) = seat_record.and_then(fleetd_seats::record::chats_to_training_why) {
+        format!("{why} (chats_to_training)")
+    } else if !row_allows(row) {
+        format!("{project}, no label {LEND_LABEL}")
+    } else if row_is_private(root, row, s) {
+        format!("{project}, private")
+    } else {
+        return None;
+    };
+    Some(why)
+}
+
+/// The loan of `project` to `seat_family`: its family word, its limit and the rows that hold a place of it now. A row
+/// holds one when a lending seat of that family owns it and a helper on it runs or is starting (`active` of that seat).
+/// None: no word lends to it.
+#[allow(clippy::too_many_arguments)]
+pub fn loan_held<'a>(
+    root: &Path,
+    rules: &[LendRule],
+    project: &str,
+    seat_family: &str,
+    rows: impl Iterator<Item = (&'a str, &'a Map<String, Value>)> + Clone,
+    family_of: impl Fn(&str) -> Option<String>,
+    mut active: impl FnMut(&str) -> Result<BTreeSet<String>, String>,
+    s: &Settings,
+) -> Result<Option<(String, usize, BTreeSet<String>)>, String> {
+    let Some((family, limit)) = limit_for(rules, project, seat_family, s) else { return Ok(None) };
+    let mut held = BTreeSet::new();
+    for lender in s.words(LENDERS_KEY) {
+        if !family_of(&lender).is_some_and(|f| family_matches(&family, &f, s)) {
+            continue;
+        }
+        let worked = active(&lender)?;
+        held.extend(rows.clone().filter(|(id, row)| {
+            worked.contains(*id)
+                && fleetd_tasks::record::owner_of(row).eq_ignore_ascii_case(&lender)
+                && canonical_project(root, row.get("project").and_then(Value::as_str).unwrap_or_default()) == project
+        }).map(|(id, _)| id.to_owned()));
+    }
+    Ok(Some((family, limit, held)))
 }
 
 /// Per-project borrowed-helper summary for the capacity board and cross-project limit checks.

@@ -169,7 +169,7 @@ pub fn outbound_send_state(state: &OutboundState, seat: &str, now: f64, refused_
     if let Some(ok) = rec.last_ok {
         return (None, format!("its requests go through (last {})", clock_hm(Some(ok))));
     }
-    (None, format!("no request of it in the api window (bones.seathealth.api_window_s, read {})", clock_hm(rec.read_at)))
+    (None, format!("no request of it in the 30m api window (read {})", clock_hm(rec.read_at)))
 }
 
 pub fn outbound_schedule(rec: &OutboundAsk, cfg: &OutboundConfig) -> (f64, f64) {

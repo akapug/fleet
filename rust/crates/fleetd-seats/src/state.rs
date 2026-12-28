@@ -31,6 +31,12 @@ pub fn proven_stopped(state: &str) -> bool {
     [GONE, ASLEEP, SAVED_ONLY, CRASHED].iter().any(|word| word.eq_ignore_ascii_case(state.trim()))
 }
 
+/// Whether an agent in `state` is there to do its office's work; None where its state did not read, which proves neither.
+pub fn held(state: &str) -> Option<bool> {
+    let is = |words: &[&str]| words.iter().any(|word| word.eq_ignore_ascii_case(state.trim()));
+    (!is(&["", UNKNOWN])).then(|| !is(&[GONE, PAUSED, ASLEEP, SAVED_ONLY, ARCHIVED, RETIRED, CRASHED, PARKED]))
+}
+
 pub fn shown(state: &str) -> &str {
     match state {
         WORKING => "Burning",

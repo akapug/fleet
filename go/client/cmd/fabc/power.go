@@ -34,7 +34,7 @@ func cmdPower(mode string, argv []string) int {
 	fields := map[string]any{"node": words[0], "no_poweroff": noPower}
 	if mode == "sleep" {
 		// A booked node sleeps for its holder alone: say which seat asks, as fab book says which seat booked.
-		if from := caller(); len(from) > 0 {
+		if from := fabd.Caller(); len(from) > 0 {
 			fields["from"] = from
 		}
 		if id != "" {

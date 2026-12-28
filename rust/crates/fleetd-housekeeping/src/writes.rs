@@ -211,12 +211,6 @@ pub fn writes(words: &[String]) -> bool {
     if head2(words, "vitals", "collect") {
         return !words.iter().any(|w| w == "--dry");
     }
-    if head2(words, "superfan", "run") {
-        return !words.iter().any(|w| w == "--dry-run");
-    }
-    if head2(words, "superfan", "outcome") {
-        return true;
-    }
     if head2(words, "seat", "model") {
         return words[2..].iter().filter(|w| !w.starts_with('-')).count() >= 2;
     }

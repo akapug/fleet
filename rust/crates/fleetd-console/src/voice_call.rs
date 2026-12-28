@@ -10,6 +10,7 @@
 
 use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, ReplaceOptions};
 use serde::{Deserialize, Serialize};
+use crate::voice_front::PAGE_BREAK;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -99,9 +100,16 @@ pub(crate) struct CallTurn {
     pub text: String,
     pub at_ms: u64,
     pub heard: HeardState,
+    /// Unheard because he hung up before it was played to the end, and called again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hung_up: bool,
     /// Which way these words of his came in.
     #[serde(default, skip_serializing_if = "TurnSource::is_page")]
     pub via: TurnSource,
+    /// The turn of his that this answer came back for. `turn_id` stays empty then: by it a cut into the opening line would
+    /// take this row too, and "that" would mean both.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answers: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,6 +136,8 @@ pub(crate) struct OpenQuestion {
     pub about: String,
     /// The Call window it was asked with.
     pub window: Option<String>,
+    /// The private lane it was asked in; none: the room.
+    pub room: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,6 +162,17 @@ pub(crate) fn order_key(utterance: &str, via: TurnSource) -> String {
     }
 }
 
+/// The agent he is on a straight line with: until he comes back, his words go to it and to nobody else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Line {
+    pub seat: String,
+    /// The name he hears for it.
+    pub label: String,
+    /// Which way he asked for it, and the Call window he asked with: words that come another way are not meant for it.
+    pub via: TurnSource,
+    pub window: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CallRecord {
     pub v: u8,
@@ -173,6 +194,8 @@ pub(crate) struct CallRecord {
     /// is posted for them, also not by the server after this one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub by_call: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<Line>,
 }
 
 impl CallRecord {
@@ -190,6 +213,7 @@ impl CallRecord {
             recent_orders: Vec::new(),
             rest: String::new(),
             by_call: Default::default(),
+            line: None,
         }
     }
 }
@@ -199,7 +223,6 @@ pub(crate) struct CallSheetStore {
     dir: PathBuf,
     current: Option<CallRecord>,
     cut_turns: HashSet<String>,
-    spoken_norm: HashSet<String>,
     /// Room row IDs posted and watched by THIS process (never double-watched by `resume_open_questions`).
     asked_here: HashSet<String>,
     /// In-flight `(call_id, item.num)` lookups started by THIS process (never failed as cut off by restart).
@@ -209,6 +232,8 @@ pub(crate) struct CallSheetStore {
     coming: std::collections::HashMap<String, String>,
     /// How many calls this process has closed before the open one.
     calls_before: usize,
+    /// The turns of his that this process has ended: no more is said to them.
+    turns_over: HashSet<String>,
 }
 
 impl CallSheetStore {
@@ -219,12 +244,12 @@ impl CallSheetStore {
             dir,
             current: None,
             cut_turns: HashSet::new(),
-            spoken_norm: HashSet::new(),
             asked_here: HashSet::new(),
             lookups_here: HashSet::new(),
             earlier_cache: String::new(),
             coming: Default::default(),
             calls_before: 0,
+            turns_over: HashSet::new(),
         };
         store.restore_recent(now_ms);
         store
@@ -251,16 +276,6 @@ impl CallSheetStore {
                 // The server stopped before these were posted: nothing is on its way.
                 rec.recent_orders.retain(|o| o.row_id.is_some());
                 if now_ms.saturating_sub(rec.updated_ms) <= if rec.ended { SAME_CALL_MS } else { RESUME_IDLE_MS } {
-                    for t in &rec.turns {
-                        if t.role == "assistant" && t.heard != HeardState::Unheard {
-                            for s in split_sentences_for_dedup(&t.text) {
-                                let norm = normalize_sentence(&s);
-                                if norm.len() >= 12 {
-                                    self.spoken_norm.insert(norm);
-                                }
-                            }
-                        }
-                    }
                     self.current = Some(rec);
                 }
             }
@@ -288,7 +303,6 @@ impl CallSheetStore {
             self.calls_before += usize::from(self.current.is_some());
             self.current = Some(rec);
             self.cut_turns.clear();
-            self.spoken_norm.clear();
             self.save();
             prune_old_call_files(&self.dir, MAX_CALL_FILES);
             self.earlier_cache = self.build_earlier_calls_text(now_ms);
@@ -303,8 +317,8 @@ impl CallSheetStore {
         })
     }
 
-    /// He speaks again in such a call: it goes on, from the warm-up on, which comes before his words. Only what he heard to
-    /// the end counts as said.
+    /// He speaks again in such a call: it goes on, from the warm-up on, which comes before his words. What was still to
+    /// be heard when he hung up counts as unheard.
     pub(crate) fn go_on(&mut self) {
         if !self.just_ended() {
             return;
@@ -312,9 +326,36 @@ impl CallSheetStore {
         let Some(rec) = self.current.as_mut() else { return };
         rec.ended = false;
         rec.updated_ms = now_epoch_ms();
-        let heard = rec.turns.iter().filter(|t| t.role == "assistant" && t.heard == HeardState::Heard);
-        self.spoken_norm = heard.flat_map(|t| split_sentences_for_dedup(&t.text)).map(|s| normalize_sentence(&s)).filter(|norm| norm.len() >= 12).collect();
+        for turn in rec.turns.iter_mut().filter(|t| t.heard == HeardState::Pending) {
+            (turn.heard, turn.hung_up) = (HeardState::Unheard, true);
+        }
         self.save();
+    }
+
+    /// The call whose answers may still be his to hear: also one he hung up longer ago than it takes to begin a new one.
+    fn to_hear(&self) -> Option<&CallRecord> {
+        self.current.as_ref().filter(|rec| now_epoch_ms().saturating_sub(rec.updated_ms) <= RESUME_IDLE_MS)
+    }
+
+    /// What he hung up on, as long as he has said nothing since (a "hold on" aside): what is read to him when he asks.
+    pub(crate) fn unheard_answer(&self) -> String {
+        let Some(rec) = self.to_hear() else { return String::new() };
+        let since = rec.turns.iter().rev().take_while(|t| t.role != "user" || crate::voice_stream::is_hold_phrase(&t.text));
+        let mut rows: Vec<&str> = since
+            .filter(|t| (t.hung_up && t.heard == HeardState::Unheard || rec.ended && t.heard == HeardState::Pending) && !is_repeatable_phrase(&normalize_sentence(&t.text)))
+            .map(|t| t.text.as_str())
+            .collect();
+        rows.reverse();
+        rows.join(" ")
+    }
+
+    /// Answers of the call just dropped that did not sound to their end and he did not cut off: the program of a phone
+    /// call keeps nothing of its own, so it asks, and tells them by itself as the page does. One he talks over there is
+    /// not told again by itself, only when he asks ([`Self::unheard_answer`]).
+    pub(crate) fn untold_rows(&self) -> Vec<String> {
+        let Some(rec) = self.to_hear() else { return Vec::new() };
+        let untold = rec.turns.iter().filter(|t| t.role == "assistant" && (t.heard == HeardState::Pending || t.hung_up && t.heard == HeardState::Unheard && !self.is_cut_in(&t.turn_id)));
+        untold.map(|t| t.row_id.clone()).collect()
     }
 
     /// Where the voice's own words are written: an answer that lands after he hung up opens no new call.
@@ -334,8 +375,27 @@ impl CallSheetStore {
                 return;
             }
             rec.ended = true;
+            rec.line = None;
             rec.updated_ms = now_epoch_ms();
             self.save();
+        }
+    }
+
+    /// The agent the words of his row `row_id`, which came by `via`, go straight to.
+    pub(crate) fn line(&self, row_id: &str, via: TurnSource) -> Option<&Line> {
+        let line = self.current.as_ref().filter(|_| self.is_open())?.line.as_ref()?;
+        (line.via == via && line.window.as_ref() == self.window_of(row_id)).then_some(line)
+    }
+
+    pub(crate) fn has_line(&self) -> bool {
+        self.is_open() && self.current.as_ref().is_some_and(|rec| rec.line.is_some())
+    }
+
+    /// None: he is back with the voice. A call that is over holds no line.
+    pub(crate) fn set_line(&mut self, line: Option<Line>) {
+        if let Some(rec) = self.current.as_mut().filter(|rec| !rec.ended && rec.line != line) {
+            rec.line = line;
+            self.touch();
         }
     }
 
@@ -371,6 +431,37 @@ impl CallSheetStore {
         calls
     }
 
+    /// The calls on disk that are not yet told to the lead, oldest first, and the turns this process has ended.
+    pub(crate) fn untold(&self) -> (Vec<CallRecord>, HashSet<String>) {
+        let files = list_call_files(&self.dir);
+        (files.iter().rev().filter(|path| !path.with_extension("told").exists()).filter_map(|path| read_call_file(path)).collect(), self.turns_over.clone())
+    }
+
+    pub(crate) fn turn_over(&mut self, row_id: &str) {
+        self.turns_over.insert(row_id.to_owned());
+    }
+
+    /// Ok for the one server that gives the lead this line, once, also over a restart; `AlreadyExists` for every other.
+    pub(crate) fn claim_line(&self, call: &str, row_id: &str) -> std::io::Result<()> {
+        // fail-open-allow: it reads nothing: it makes the marker anew, and the caller gets the error.
+        std::fs::OpenOptions::new().write(true).create_new(true).open(told_marker(&self.dir, &format!("{call}-{row_id}")))?;
+        Ok(())
+    }
+
+    /// The lead could not be given this line: the next look takes it again.
+    pub(crate) fn give_line_back(&self, call: &str, row_id: &str) {
+        let _ = std::fs::remove_file(told_marker(&self.dir, &format!("{call}-{row_id}")));
+    }
+
+    /// Whether the open call holds this line of his; what the server before this one wrote is read first.
+    pub(crate) fn holds(&mut self, row_id: &str) -> bool {
+        let has = |store: &Self| store.current.as_ref().is_some_and(|rec| rec.turns.iter().any(|t| t.row_id == row_id));
+        if !has(self) {
+            self.reload();
+        }
+        has(self)
+    }
+
     /// The lead could not be given these: they are taken again at the next look.
     pub(crate) fn give_call_back(&self, calls: &[CallRecord]) {
         for rec in calls {
@@ -393,7 +484,9 @@ impl CallSheetStore {
             text: text.to_owned(),
             at_ms: now_ms,
             heard: HeardState::Heard,
+            hung_up: false,
             via,
+            answers: String::new(),
         });
         rec.updated_ms = now_ms;
         self.save();
@@ -411,12 +504,6 @@ impl CallSheetStore {
 
     pub(crate) fn record_front_row(&mut self, row_id: &str, turn_id: &str, text: &str) {
         let now_ms = now_epoch_ms();
-        for s in split_sentences_for_dedup(text) {
-            let norm = normalize_sentence(&s);
-            if norm.len() >= 12 {
-                self.spoken_norm.insert(norm);
-            }
-        }
         let rec = self.own_sheet();
         rec.turns.push(CallTurn {
             role: "assistant".to_owned(),
@@ -425,9 +512,20 @@ impl CallSheetStore {
             text: text.to_owned(),
             at_ms: now_ms,
             heard: HeardState::Pending,
+            hung_up: false,
             via: TurnSource::Page,
+            answers: String::new(),
         });
         rec.updated_ms = now_ms;
+        self.save();
+    }
+
+    /// An answer that came back later, for his turn `answers`.
+    pub(crate) fn record_answer_back(&mut self, row_id: &str, answers: &str, text: &str) {
+        self.record_front_row(row_id, "", text);
+        if let Some(turn) = self.current.as_mut().and_then(|rec| rec.turns.last_mut()) {
+            turn.answers = answers.to_owned();
+        }
         self.save();
     }
 
@@ -436,6 +534,9 @@ impl CallSheetStore {
             return;
         }
         let kept = &mut self.own_sheet().rest;
+        if kept == PAGE_BREAK {
+            kept.clear();
+        }
         if !kept.is_empty() {
             kept.push(' ');
         }
@@ -527,28 +628,6 @@ impl CallSheetStore {
         !turn_id.is_empty() && self.cut_turns.contains(turn_id)
     }
 
-    /// Filter out sentences already spoken in this call (Contract §0e #3: never say the same
-    /// sentence twice in one call, compared without case and punctuation).
-    pub(crate) fn filter_repeated_sentences(&self, text: &str) -> String {
-        let mut kept = Vec::new();
-        let mut local_seen = HashSet::new();
-        for sent in split_sentences_for_dedup(text) {
-            let trimmed = sent.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let norm = normalize_sentence(trimmed);
-            if norm.len() >= 12
-                && !is_repeatable_phrase(&norm)
-                && (self.spoken_norm.contains(&norm) || !local_seen.insert(norm))
-            {
-                continue;
-            }
-            kept.push(trimmed.to_owned());
-        }
-        kept.join(" ")
-    }
-
     pub(crate) fn add_item(
         &mut self,
         about: &str,
@@ -559,7 +638,9 @@ impl CallSheetStore {
     ) -> usize {
         let now_ms = now_epoch_ms();
         let (call_id, num) = {
-            let rec = self.ensure_active(false);
+            // About a line of the call he has just closed, it stands on that sheet.
+            let of_it = self.just_ended() && self.current.as_ref().is_some_and(|rec| rec.turns.iter().any(|t| t.row_id == turn_id));
+            let rec = if of_it { self.own_sheet() } else { self.ensure_active(false) };
             let num = rec.next_item;
             rec.next_item += 1;
             let call_id = rec.id.clone();
@@ -647,7 +728,9 @@ impl CallSheetStore {
                     // By phone and with no window known, none stands.
                     let by_phone = rec.turns.iter().any(|t| t.row_id == item.turn_id && t.via == TurnSource::Phone);
                     let window = rec.by_call.get(&item.turn_id).cloned().or_else(|| by_phone.then(String::new));
-                    open.push(OpenQuestion { item: base + item.num, row_id, about: item.about, window });
+                    // An item that is out has no source yet but the private lane it was asked in.
+                    let room = Some(item.source).filter(|room| !room.is_empty());
+                    open.push(OpenQuestion { item: base + item.num, row_id, about: item.about, window, room });
                 }
             }
         }
@@ -807,6 +890,10 @@ impl CallSheetStore {
         self.item_mut(item).is_some_and(|i| i.state == ItemState::Changed)
     }
 
+    pub(crate) fn is_item_out(&mut self, item: usize) -> bool {
+        self.item_mut(item).is_some_and(|i| i.state == ItemState::Out)
+    }
+
     pub(crate) fn mark_item_told(&mut self, item: usize) {
         if let Some(item) = self.item_mut(item).filter(|i| i.state == ItemState::Back) {
             item.state = ItemState::Told;
@@ -816,7 +903,7 @@ impl CallSheetStore {
 
     /// Told by code, word for word: with no rest kept, he has had all of it.
     pub(crate) fn mark_item_read(&mut self, item: usize) {
-        let whole = !self.has_rest();
+        let whole = !self.has_rest() || self.current.as_ref().is_some_and(|rec| rec.rest == PAGE_BREAK);
         self.mark_item_told(item);
         if let Some(item) = self.item_mut(item).filter(|i| i.state == ItemState::Told) {
             item.read_whole = whole;
@@ -868,7 +955,9 @@ impl CallSheetStore {
         filtered[start..]
             .iter()
             .map(|t| {
-                let text = if t.role == "assistant" && t.heard == HeardState::Unheard {
+                let text = if t.hung_up && t.heard == HeardState::Unheard {
+                    format!("{} [he hung up before he heard this]", t.text)
+                } else if t.role == "assistant" && t.heard == HeardState::Unheard {
                     format!("{} [cut off before you heard the rest]", t.text)
                 } else {
                     t.text.clone()
@@ -1040,14 +1129,52 @@ impl CallSheetStore {
     }
 }
 
-fn list_call_files(dir: &Path) -> Vec<PathBuf> {
+/// One row his door signed: the voice page played it to its end (`heard`) or his chat page of that agent's lane had it open
+/// and visible (`seen`). Its id and the time, once each, for `fleetd_chat::ownerread::Told`.
+pub(crate) fn note_sign(global_dir: &Path, row_id: &str, how: &str) -> Result<(), String> {
+    if !fleetd_chat::render::is_row_id(row_id) { return Ok(()); }
+    let path = fleetd_chat::ownerread::heard_path(global_dir);
+    // Once per row: a row his door already signed is not signed again by the other door, nor by the same one twice.
+    if fleetd_chat::ownerread::heard_marks(global_dir).0.iter().any(|(row, _, _)| row == row_id) { return Ok(()); }
+    path.parent().map_or(Ok(()), |dir| create_private_dirs(dir).map_err(|e| e.to_string()))?;
+    crate::owner_writes::append_jsonl_raw(&path, &serde_json::json!({"row": row_id, "at_ms": now_epoch_ms(), "how": how}))
+}
+
+pub(crate) fn open_signs(global_dir: &Path) -> Result<(), String> {
+    let path = fleetd_chat::ownerread::heard_path(global_dir);
+    if fleetd_chat::ownerread::heard_marks(global_dir).1.is_some() { return Ok(()); }
+    path.parent().map_or(Ok(()), |dir| create_private_dirs(dir).map_err(|e| e.to_string()))?;
+    crate::owner_writes::append_jsonl_raw(&path, &serde_json::json!({fleetd_chat::ownerread::SINCE_KEY: now_epoch_ms()}))
+}
+
+pub(crate) fn note_lane_call(state_root: &Path, seat: &str, event: &str) -> Result<(), String> {
+    let (dir, now) = (state_root.join("voice-calls"), now_epoch_ms());
+    let kept = sheets(&dir, true);
+    let mut sheet: serde_json::Value = match kept.first().filter(|_| event != "open") {
+        Some(path) => serde_json::from_slice(&fleetd_infra::fs::read_regular(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
+        None if event == "open" => serde_json::json!({"v": 1, "id": format!("{now:013}-dm"), "seat": seat, "started_ms": now, "ended": false, "turns": 0}),
+        None => return Ok(()),
+    };
+    if sheet["ended"] != false || sheet["seat"] != seat { return Ok(()); }
+    sheet["updated_ms"] = now.into();
+    sheet["ended"] = (event == "close").into();
+    sheet["turns"] = (sheet["turns"].as_u64().unwrap_or(0) + u64::from(event == "turn")).into();
+    create_private_dirs(&dir).map_err(|e| e.to_string())?;
+    if event == "open" { kept.iter().for_each(|old| { let _ = std::fs::remove_file(old); }); }
+    replace_atomic(&dir.join(format!("{}.json", sheet["id"].as_str().unwrap_or_default())), sheet.to_string().as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())
+}
+
+/// The front's own sheets; a call in an agent's lane is none of its calls.
+fn list_call_files(dir: &Path) -> Vec<PathBuf> { sheets(dir, false) }
+
+fn sheets(dir: &Path, lane: bool) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json") && p.to_string_lossy().ends_with("-dm.json") == lane)
         .collect();
     // Filenames are zero-padded epoch ms (`<start>.json`), so reverse lexicographic is newest first.
     paths.sort();
@@ -1069,8 +1196,13 @@ fn read_call_file(path: &Path) -> Option<CallRecord> {
 
 fn prune_old_call_files(dir: &Path, keep: usize) {
     for old in list_call_files(dir).into_iter().skip(keep) {
-        let _ = std::fs::remove_file(old.with_extension("told"));
-        let _ = std::fs::remove_file(old);
+        let id = old.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        // The sheet and its markers.
+        for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+            if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&id)) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -1120,9 +1252,21 @@ fn is_repeatable_phrase(norm: &str) -> bool {
             | "let me check that"
             | "checking now"
             | "asking the lead"
+            | "sent"
             | "that is already on its way"
             | "i was restarted please say that again"
     )
+}
+
+/// The sentences of `text` that this turn has not said yet: the model may write one twice over. What was said in an earlier
+/// turn is said again, for an answer he asks for again is whole.
+pub(crate) fn unsaid_in(said: &[String], text: &str) -> String {
+    let mut seen: HashSet<String> = said.iter().flat_map(|t| split_sentences_for_dedup(t)).map(|s| normalize_sentence(&s)).collect();
+    let new = |sentence: &String| {
+        let norm = normalize_sentence(sentence);
+        norm.len() < 12 || seen.insert(norm)
+    };
+    split_sentences_for_dedup(text).into_iter().filter(new).collect::<Vec<_>>().join(" ")
 }
 
 pub(crate) fn split_sentences_for_dedup(text: &str) -> Vec<String> {
@@ -1214,12 +1358,6 @@ mod tests {
         assert!(sheet.contains("1. TOLD: looked landed all") && sheet.contains("51 landed"), "{sheet}");
         let hist = reopened.recent_verbatim_messages(None);
         assert_eq!(hist.len(), 3, "{hist:?}");
-        // Repeat-sentence guard remembers what was already spoken before restart.
-        assert_eq!(
-            reopened.filter_repeated_sentences("Fifty-one things landed in the last hour! Fleet had the most."),
-            "Fleet had the most."
-        );
-
         // Of more calls than are kept the newest stay; one in which nothing was said leaves none.
         for _ in 0..MAX_CALL_FILES + 2 {
             reopened.ensure_active(true);
@@ -1294,6 +1432,32 @@ mod tests {
         assert_eq!([store.out_at(now + 12 * min), store.out_at(now + 31 * min)], [1, 0]);
         store.finish_item(asked, ItemState::Back, Some("Friday"), "lead");
         assert_eq!(store.out_at(now), 0, "it is back");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: lost-data: an answer the dropped call never sounded is taken for heard by the next call of the app
+    #[test]
+    fn only_what_neither_sounded_to_its_end_nor_was_cut_off_is_untold() {
+        let root = temp_root("untold");
+        let mut store = CallSheetStore::open(&root);
+        store.record_front_row("heard", "u1", "The first one.");
+        store.mark_row_heard("heard");
+        store.record_front_row("cut", "u2", "The one he talked over.");
+        store.mark_cut_in("u2", Some("cut"));
+        store.record_front_row("dropped", "u3", "The one the line took.");
+        store.end_call();
+        store.record_front_row("late", "u3", "The one that came after.");
+        assert_eq!(store.untold_rows(), ["dropped", "late"]);
+        store.go_on();
+        assert_eq!(store.untold_rows(), ["dropped", "late"]);
+        store.mark_cut_in("u3", Some("dropped"));
+        assert!(store.untold_rows().is_empty(), "a hung-up answer cut off on the next call must not replay again");
+        assert_eq!(store.unheard_answer(), "The one the line took. The one that came after.", "but it is told when he asks for it");
+        store.record_front_row("later", "u4", "The one he had not heard yet.");
+        store.end_call();
+        store.current.as_mut().unwrap().updated_ms -= 2 * SAME_CALL_MS;
+        assert_eq!(store.untold_rows(), ["later"], "called again after two minutes");
+        assert!(store.unheard_answer().ends_with("The one he had not heard yet."), "{}", store.unheard_answer());
         let _ = std::fs::remove_dir_all(&root);
     }
 

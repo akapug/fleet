@@ -5,7 +5,8 @@
 //!
 //! BEHAVIOUR ONLY. What a role may do (seats.role_grants, a team's lead, the `lead` marker a start stamps) is read from the
 //! seat's record by its own readers and never through this module: no row here gives or takes a right, and a seat's
-//! `as:<role>` borrows that role's behaviour while its record, and so its rights, stay as they are.
+//! `as:<role>` borrows that role's behaviour while its record, and so its rights, stay as they are. [`PERMISSION`] is the one
+//! trait near a right, and it can only narrow what the fleet's own setting says.
 //!
 //! A row is `<who>=<trait>:<value>[,<trait>:<value>]`, `<who>` a role word, `seat:<seat>` for one seat, or `*` for every
 //! role with no row. The first of these that names a trait answers it: the seat's row, its role's row, `*`, then the
@@ -30,6 +31,10 @@ pub const OFFERS: &str = "offers";
 pub const EFFORT: &str = "effort";
 pub const HAND_OFF: &str = "hand_off";
 
+/// The permission mode of a Claude start ([`crate::startmode`]): the one trait beside a right, so it only narrows the fleet's
+/// own `seat.launch_permission_mode`; a start refuses one that gives more.
+pub const PERMISSION: &str = "permission";
+
 /// Valid Claude Code `--effort` levels (`claude --help`).
 pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -39,7 +44,7 @@ pub fn valid_effort(level: &str) -> bool {
 }
 
 /// Every trait, the values it takes (none listed: a period, `90m`) and its default.
-pub const TRAITS: [(&str, &[&str], &str); 7] = [
+pub const TRAITS: [(&str, &[&str], &str); 8] = [
     (GOAL_LOOP, &["on", "off"], "off"),
     (GOAL_PERIOD, &[], "2h"),
     (REVIEWS, &["on", "off"], "on"),
@@ -47,6 +52,7 @@ pub const TRAITS: [(&str, &[&str], &str); 7] = [
     (OFFERS, &["on", "off"], "on"),
     (EFFORT, &EFFORT_LEVELS, "high"),
     (HAND_OFF, &["on", "off"], "on"),
+    (PERMISSION, &crate::startmode::WORDS, crate::startmode::FLEET),
 ];
 
 /// The settings these rows replaced. A settings file that still holds one is read through [`carried`].

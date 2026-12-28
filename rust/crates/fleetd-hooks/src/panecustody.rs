@@ -5,7 +5,7 @@
 //!
 //! The chain writes these once the whole call is allowed ([`commit`]), under the store's lock: a call another rule refuses
 //! changes nothing, and of two calls racing for one record the loser is refused. The seat is the hook's own caller binding,
-//! never a word of the command. The store is `<global>/.state/panecustody.json`, pruned past `pane.custody_window_s`.
+//! never a word of the command. The store is `<global>/.state/panecustody.json`, pruned past 300 s.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,8 +24,7 @@ pub(crate) const TYPED: &str = "panetyped_record";
 /// How long a hook call waits for the typed record's lock: a send is never held up for its own record.
 const TYPED_LOCK_WAIT: Duration = Duration::from_millis(250);
 
-/// Seconds a send's record can explain a box; its shipped default when the settings name no number.
-const WINDOW_KEY: &str = "pane.custody_window_s";
+/// Seconds a send's record can explain a box.
 const WINDOW_DEFAULT_S: f64 = 300.0;
 
 fn path(global_dir: &Path) -> PathBuf {
@@ -52,8 +51,8 @@ pub(crate) fn typed(global_dir: &Path, settings: &BTreeMap<String, Value>, effec
 }
 
 /// The records still inside the window, oldest first. A row that does not read whole is not custody.
-pub(crate) fn live(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) -> Vec<Value> {
-    let window = settings.get(WINDOW_KEY).and_then(Value::as_f64).unwrap_or(WINDOW_DEFAULT_S);
+pub(crate) fn live(global_dir: &Path, _settings: &BTreeMap<String, Value>, now: f64) -> Vec<Value> {
+    let window = WINDOW_DEFAULT_S;
     // fail-open-allow: an unread store admits nothing, so the rule's refusal stands
     let doc = crate::facts::read_json_opt(&path(global_dir)).ok().flatten();
     let named = |row: &Value, k: &str| row.get(k).and_then(Value::as_str).is_some_and(|s| !s.is_empty());

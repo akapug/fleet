@@ -7,6 +7,8 @@
 /// Handed over. None may hold a secret.
 pub(crate) const HANDED: &[&str] = &[
     "HOME",
+    "USER",
+    "LOGNAME",
     "XDG_CONFIG_HOME",
     "GH_CONFIG_DIR",
     "FLEET_CHAT_NAME",

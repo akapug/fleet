@@ -3,14 +3,14 @@
 //! ([`SeatsDuty::node_drains_as_kernel`]). The pure plan and its custody are crate::nodedrain's; this file binds its
 //! [`Ports`] to the live system and reads its settings.
 
-use super::{as_kernel, between_turns, end_seat_pane, queue_relaunch, require_manage, seat_relaunch, DrainRest, DutyHostSettings, SeatsDuty};
+use super::{as_kernel, between_turns, end_seat_pane, queue_relaunch, seat_relaunch, DrainRest, DutyHostSettings, SeatsDuty};
 use crate::host::Settings;
 use crate::nodedrain::{self as nd, Ports};
 use crate::wake::rest::RestRecord;
 use crate::wake::Reader;
 use fleetd_infra::duty::{Call, CliAnswer};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub(super) const DRAIN_USAGE: &str = "usage: fleet seat drain --node N [--gen G] [--because TEXT] [--force] [--dry-run] | fleet seat drain --node N --status\n  Puts every live seat whose process runs on node N, or whose model N serves (seats.node_endpoint_families) and no\n  other node that serves it is up, under maintenance: its resume recipe recorded, an open-ended rest \"maintenance N <gen>\", and its stop queued at its turn end\n  by the seat waker's next look (--force queues it while its background work runs). The gen is the node's maintenance\n  hold's (fab maint, seats.node_hold_dir), else --gen, else minted. --dry-run changes nothing. The seat waker opens the same
@@ -104,10 +104,9 @@ impl<'a> DutyPorts<'a> {
     fn stop_with_drain_rest(&mut self, seat: &str, record: &Map<String, Value>, force: bool, drain_rest: Option<DrainRest<'_>>) -> Result<String, String> {
         let duty = self.duty;
         if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI) {
-            // No vendor CLI is measured to hold a typed exit to its turn end, so it is stopped only between turns; the
-            // next look asks again while its turn runs.
+            // A vendor CLI is stopped only between turns; the next look asks again while its turn runs.
             between_turns(duty, seat).map_err(|why| format!("its turn has not ended ({why}); a vendor CLI is stopped only between turns, and the next look asks again"))?;
-            return end_seat_pane(duty, seat, record, "drain", &|| Ok(())).map(|stopped| stopped.map_or_else(|| "already stopped".to_owned(), |left| ["stopped between turns".to_owned()].into_iter().chain(left).collect::<Vec<_>>().join("; ")));
+            return end_seat_pane(duty, seat, record, "drain", &|| Ok(()), false).map(|stopped| stopped.map_or_else(|| "already stopped".to_owned(), |left| ["stopped between turns".to_owned()].into_iter().chain(left).collect::<Vec<_>>().join("; ")));
         }
         let exit = crate::relaunchstop::exit_text(record, &self.settings());
         let census = self.census().clone();
@@ -283,6 +282,18 @@ fn parse(verb: &str, rest: &[String]) -> Result<Words, String> {
     Ok(w)
 }
 
+fn require_node(duty: &SeatsDuty, call: &Call<'_>, label: &str) -> Result<(), CliAnswer> {
+    let held: BTreeSet<String> = call.caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    if let Ok(true) = duty.may_manage(&held) { return Ok(()); }
+    let actor = call.caller_text("name");
+    match duty.may_drain_node(&held) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(CliAnswer::refuse(2, format!("{label}: refused - {} holds no seats.drain_node and no seats.manage; ask {}", actor.unwrap_or("caller"), super::teams::whom_to_ask(duty, actor, None)))),
+        Err(err) => Err(CliAnswer::refuse(1, format!("{label}: refused - {}", err.detail.unwrap_or_else(|| err.reason.to_owned())))),
+    }
+}
+
 /// `fleet seat drain ...` and `fleet seat return ...`.
 pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, verb: &str, rest: &[String]) -> CliAnswer {
     let w = match parse(verb, rest) { Ok(w) => w, Err(usage) => return CliAnswer::refuse(2, usage) };
@@ -295,7 +306,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, verb: &str, rest: &[Strin
     }
     let label = format!("fleet seat {verb}");
     if !w.dry {
-        if let Err(denied) = require_manage(duty, call, &label, None) { return denied; }
+        if let Err(denied) = require_node(duty, call, &label) { return denied; }
     }
     let by = call.caller_text("name").unwrap_or("owner").to_owned();
     let cfg = config(duty);
@@ -352,6 +363,8 @@ mod drain_stop_tests {
     use super::*;
     use crate::census::{Census, Kind, Row};
     use crate::host::{Draft, DraftState, HostError, Pane, PaneHost, Start};
+    use crate::identity;
+    use fleetd_infra::duty::{Duty, WORDS_OP};
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::io::Write;
@@ -569,5 +582,103 @@ mod drain_stop_tests {
             read_bytes < 512 * 1024,
             "repeat pending step read {read_bytes} bytes (expected < 512 KiB, not a 4+ MiB transcript rescan)"
         );
+    }
+
+    impl DrainFixture {
+        fn words_as(&self, by: &str, caps: &[&str], words: &[&str]) -> (i64, String) {
+            let all: Vec<String> = ["seat".to_owned()].into_iter().chain(words.iter().map(|w| (*w).to_owned())).collect();
+            let req = json!({"op": WORDS_OP, "words": all});
+            let caller = json!({"name": by, "capabilities": caps});
+            let call = fleetd_infra::duty::Call { op: WORDS_OP, request: req.as_object().unwrap(), caller: Some(&caller),
+                roster: &NoRoster, deadline: std::time::Instant::now() + std::time::Duration::from_secs(60) };
+            let ans = self.duty.call(&call).expect("SeatsDuty::call answered");
+            let text = ["lines", "notes"].iter().filter_map(|k| ans.get(*k).and_then(Value::as_array)).flatten()
+                .filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+            (ans["rc"].as_i64().unwrap_or(-1), text)
+        }
+    }
+
+    struct NoRoster;
+    impl fleetd_infra::duty::Roster for NoRoster {
+        fn known(&self, _: &str) -> Option<bool> { Some(false) }
+    }
+
+    #[test]
+    fn seats_drain_node_admits_the_two_node_verbs_and_no_other_seat_verb() {
+        let fx = DrainFixture::new("verb-table");
+        // The table of seat verbs: every word duty 2 answers, under its head.
+        let table: Vec<&str> = super::super::seattable::TABLE.iter().flat_map(|(_, verbs)| verbs.iter().map(|v| v.word)).collect();
+        for verb in ["drain", "return"] {
+            assert!(table.contains(&verb), "`{verb}` must be a word of the seat verb table: {table:?}");
+        }
+        // The two node verbs, admitted by seats.drain_node alone: each writes its drain record and says so.
+        for verb in ["drain", "return"] {
+            let words = [verb, "--node", NODE];
+            let (rc, text) = fx.words_as("node-rest", &[identity::DRAIN_NODE], &words);
+            assert!(rc == 0 || text.contains("no drain"), "`fleet seat {verb}` refused the node's rest service: {text}");
+        }
+        // drain wrote the record; return reads it back.
+        assert!(std::path::Path::new(&fx.global).join(".state/node-drain").join(NODE).join("latest.json").exists(),
+            "the drain must write its record before the return can read it");
+        let (rc, text) = fx.words_as("node-rest", &[identity::DRAIN_NODE], &["return", "--node", NODE]);
+        assert!(rc == 0, "`fleet seat return` refused the node's rest service: {text}");
+        // A drain over a live seat sets the phase to returning (its stop is queued at its turn end), and the return says so.
+        assert!(text.contains("the seat waker starts them"), "the return must name who brings the seats back: {text}");
+        let Reader::Read(manifest) = nd::read_latest(&fx.global, NODE) else { panic!("the drain record must read back") };
+        assert_eq!(manifest.phase, nd::RETURNING, "the record must say the node is coming back: {:?}", manifest.phase);
+        // Every OTHER writing verb of duty 2 reads seats.manage: a holder of seats.drain_node alone is refused, and the
+        // refusal names the right it wanted. Each verb is given the words its own usage demands, so the refusal met is the
+        // one about the right, not about the grammar. Only the verbs whose body reads `require_manage`/`may_act` are here:
+        // a verb gated elsewhere (seat type reads the pane's own hold, seat window and seat key read other seams) is not
+        // part of this right's class.
+        let others: &[(&str, &[&str])] = &[
+            ("start", &[SEAT]),
+            ("stop", &[SEAT]),
+            ("relaunch", &[SEAT]),
+            ("freeze", &[SEAT, "--until", "1h", "--because", "test"]),
+            ("thaw", &[SEAT]),
+            ("close", &[SEAT, "--because", "test"]),
+            ("archive", &[SEAT, "--because", "test"]),
+            ("rehome", &[SEAT, "--config-home", "/tmp/x"]),
+        ];
+        for (verb, words) in others {
+            let all: Vec<&str> = std::iter::once(*verb).chain(words.iter().copied()).collect();
+            let (rc, text) = fx.words_as("node-rest", &[identity::DRAIN_NODE], &all);
+            assert_eq!(rc, 2, "`fleet seat {verb}` must refuse a holder of seats.drain_node alone: {text}");
+            assert!(text.contains("holds no seats.manage"), "the refusal must name seats.manage, {verb}: {text}");
+        }
+        // The seat's own name is not a right: `fleet seat stop` over a seat it does not manage reads require_act, and
+        // seats.drain_node gives no right over agents. A seat that holds no right at all is refused (rc 2) naming the
+        // right; the fixture's own seat is stopped by the drain before this call, so its answer here is the drain's own
+        // (its pane already closed), never a right this one gave.
+        let (rc, text) = fx.words_as("stranger", &[], &["stop", SEAT]);
+        assert_eq!(rc, 2, "`fleet seat stop {SEAT}` by a caller that holds no right must be refused: {text}");
+        assert!(text.contains("holds no seats.manage"), "the refusal must name seats.manage: {text}");
+        let (rc, text) = fx.words_as(SEAT, &[], &["stop", SEAT]);
+        assert!(rc != 2 || !text.contains("seats.drain_node"), "`fleet seat stop {SEAT}` by the seat itself must not read seats.drain_node: {text}");
+        // The seat's record was never written by any of these calls: the register still holds the seat as it was set.
+        let record = fx.duty.register().get_map(SEAT).expect("the register reads").expect("the seat is registered");
+        assert_eq!(record.get("seat").and_then(Value::as_str), Some(SEAT), "the seat record must be untouched: {record:?}");
+    }
+
+    #[test]
+    fn the_refusal_names_the_right_and_a_denied_right_admits_nothing() {
+        let fx = DrainFixture::new("refusal");
+        // A caller that holds no right: refused by both node verbs, naming seats.manage and seats.drain_node.
+        let (rc, text) = fx.words_as("nobody", &[], &["drain", "--node", NODE]);
+        assert_eq!(rc, 2, "a caller that holds no right must be refused: {text}");
+        assert!(text.contains("holds no seats.drain_node and no seats.manage"), "the refusal must name both rights, drain_node first: {text}");
+        // A caller holding only seats.manage: admitted, as today.
+        let (rc, text) = fx.words_as("manager", &["seats.manage"], &["drain", "--node", NODE]);
+        assert!(rc == 0, "a holder of seats.manage must still be admitted: {text}");
+        // seats.denied_capabilities strikes seats.drain_node: a holder of it is refused, as the strike strikes every right.
+        std::fs::write(
+            fx.global.join("settings.json"),
+            json!({"seats.denied_capabilities": [identity::DRAIN_NODE], "seats.node_hold_follow": true,
+                   "seats.node_hold_dir": fx.root.join("fab-maint").to_string_lossy()}).to_string(),
+        ).unwrap();
+        let (rc, text) = fx.words_as("node-rest", &[identity::DRAIN_NODE], &["drain", "--node", NODE]);
+        assert_eq!(rc, 2, "a denied seats.drain_node must admit nothing: {text}");
+        assert!(text.contains("holds no seats.drain_node and no seats.manage"), "the denial must read as holding no right: {text}");
     }
 }

@@ -130,9 +130,24 @@ pub struct HealSettings {
     pub answer_text: String,
     pub lead_seat: String,
     pub page_retry_s: f64,
-    /// `heal.guard_source_paths`: the git pathspecs a refusal's opening words are searched in at the running commit.
+    /// The git pathspecs a refusal's opening words are searched in at the running commit.
     pub guard_source_paths: Vec<String>,
 }
+
+/// Minimum drift fires on a check before heal judges it unearned.
+const CHECK_DRIFT_FIRES: i64 = 3;
+/// Maximum real fires allowed on a check before heal stops calling it noise.
+const CHECK_REAL_MAX: i64 = 0;
+/// Minimum fires on a rule before heal judges its legitimate share.
+const RULE_MIN_FIRES: i64 = 5;
+/// Minimum fires on a refusal before heal judges its legitimate share.
+const REFUSAL_MIN_FIRES: i64 = 5;
+/// Legitimate-override share threshold for a refusal.
+const REFUSAL_LEGIT_SHARE: f64 = 0.5;
+/// Overflow share threshold for the pinned lane.
+const PINNED_OVERFLOW_SHARE: f64 = 0.05;
+/// Git pathspecs searched for a refusal's opening words at the running commit.
+const GUARD_SOURCE_PATHS: &[&str] = &["*.py", "*.go", ":(exclude)tests/**", ":(exclude)staging/**", ":(exclude)*_test.go"];
 
 /// The heal settings as they stand at each read, bound at mount (`HealSettings::now`).
 pub(crate) type HealNow = Arc<dyn Fn() -> HealSettings + Send + Sync>;
@@ -147,45 +162,31 @@ impl HealSettings {
     }
 
     pub fn from_values(values: &Map<String, Value>) -> HealSettings {
-        // A words key reads its named default when the file does not name it, as `num` does for a number.
-        let words = |key: &str| {
-            crate::settings::value(values, key)
-                .ok()
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default()
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        };
+        /// Minimum landings before heal stakes a drift claim.
+        const HEAL_STAKE_LANDS: i64 = 20;
         let view = fleetd_infra::settings_read::ShippedView::fleet(values);
         let num = |key: &str| view.number(key);
-        let count = |key: &str| view.int(key);
         HealSettings {
             window_days: num("heal.window_days"),
-            check_drift_fires: count("heal.check.drift_fires"),
-            check_real_max: count("heal.check.real_max"),
-            rule_min_fires: count("heal.rule.min_fires"),
-            rule_legit_share: num("heal.rule.legit_share"),
-            refusal_min_fires: count("heal.refusal.min_fires"),
-            refusal_legit_share: num("heal.refusal.legit_share"),
-            pinned_overflow_share: num("heal.pinned.overflow_share"),
-            drift_bar_fires: count("heal.drift_bar.fires"),
+            check_drift_fires: CHECK_DRIFT_FIRES,
+            check_real_max: CHECK_REAL_MAX,
+            rule_min_fires: RULE_MIN_FIRES,
+            rule_legit_share: 1.0,
+            refusal_min_fires: REFUSAL_MIN_FIRES,
+            refusal_legit_share: REFUSAL_LEGIT_SHARE,
+            pinned_overflow_share: PINNED_OVERFLOW_SHARE,
+            drift_bar_fires: 2,
             drift_bar_window_days: num("heal.drift_bar.window_days"),
-            stake_lands: count("heal.stake_lands"),
-            max_open: count("heal.max_open").max(0) as usize,
-            answer_hours: num("heal.answer_hours"),
-            answer_text: values
-                .get("heal.answer_hours")
-                .cloned()
-                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default("heal.answer_hours"))
-                .to_string(),
+            stake_lands: HEAL_STAKE_LANDS,
+            max_open: 10,
+            answer_hours: 24.0,
+            answer_text: "24".to_owned(),
             lead_seat: fleetd_infra::settings_until::over(values, "heal.lead_seat", crate::settings::now_secs())
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            page_retry_s: num("heal.drift_bar.page_retry_s"),
-            guard_source_paths: words("heal.guard_source_paths"),
+            page_retry_s: 300.0,
+            guard_source_paths: GUARD_SOURCE_PATHS.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
 }

@@ -198,13 +198,11 @@ func TestFabBookRoutesToCurrentFabClientBoundUnboundAndHelp(t *testing.T) {
 		{bound, []string{"book", "host-a", "end", "--holder", "builder-seat", "--force", "--why", "reclaim", "--by", "builder-seat"}, "CURRENT"},
 		{bound, []string{"book", "host-a", "yield", "--id", "b1796800000-12ab34", "--why", "land"}, "CURRENT"},
 		{bound, []string{"book", "list", "--ended", "--hours", "24"}, "CURRENT"},
-		{bound, []string{"book", "host-a", "purpose", "--id", "b1796800000-12ab34", "cards=b70-0"}, "CURRENT"},
-		{bound, []string{"book", "list"}, "CURRENT"},
 		{unbound, []string{"book", "host-a", "end", "--id", "b1796800000-12ab34", "--client-root", "/nonexistent/client-root"}, "CURRENT"},
 		{unbound, []string{"book", "--help"}, "CURRENT"},
 		{bound, []string{"whoami"}, "PRIOR"},
-		{bound, []string{"maint"}, "PRIOR"},
-		{bound, []string{"gc", "host-a"}, "PRIOR"},
+		{bound, []string{"maint"}, "CURRENT"},
+		{bound, []string{"gc", "host-a"}, "CURRENT"},
 	} {
 		release, record := currentComputeRelease(t, true)
 		out, code := serveChild(t, release, c.env, c.line...)
@@ -331,16 +329,6 @@ func TestPostPinFlagsRouteToCurrentFabClientAndPlainCallsStayCompiled(t *testing
 		{[]string{"agreement", "publish", "--file", "/tmp/a.json", "--repo-id=demo"}, "CURRENT"},
 		{[]string{"agreement", "publish", "--file", "/tmp/a.json", "--fabd-repo", "demo"}, "PRIOR"},
 		{[]string{"agreement", "publish", "--repo-id", "demo", "--help"}, "PRIOR"},
-
-		// 6. fab maint reboot --ack-drop
-		{[]string{"maint", "reboot", "host-a", "--when-idle", "--ack-drop", "fleet-foo.service"}, "CURRENT"},
-		{[]string{"maint", "reboot", "host-a", "--when-idle", "--ack-drop=fleet-foo.service"}, "CURRENT"},
-		{[]string{"maint", "reboot", "host-a", "--ack-drop", "fleet-foo.service"}, "CURRENT"},
-		{[]string{"maint", "--client-root", "/nonexistent/client-root", "reboot", "host-a", "--ack-drop", "fleet-foo.service"}, "CURRENT"},
-		{[]string{"maint", "reboot", "host-a", "--when-idle", "--reason", "kernel"}, "PRIOR"},
-		{[]string{"maint", "reboot", "host-a", "cancel"}, "PRIOR"},
-		{[]string{"maint", "reboot", "--ack-drop", "fleet-foo.service", "--help"}, "PRIOR"},
-		{[]string{"maint", "host-a", "1", "--", "reboot", "--ack-drop", "fleet-foo.service"}, "PRIOR"},
 	} {
 		release, record := currentComputeRelease(t, true)
 		out, code := serveChild(t, release, bound, c.line...)

@@ -548,9 +548,8 @@ pub fn record_path(root: &Path, s: &Settings) -> PathBuf {
     root.join(".state").join(safe_state_name(&name, "longtail-usage.json"))
 }
 
-pub fn history_path(root: &Path, s: &Settings) -> PathBuf {
-    let name = s.text("orcaread.history_name");
-    root.join(".state").join(safe_state_name(&name, "longtail-usage-history.jsonl"))
+pub fn history_path(root: &Path, _s: &Settings) -> PathBuf {
+    root.join(".state").join("longtail-usage-history.jsonl")
 }
 
 /// The record at `root`, or None.
@@ -762,10 +761,13 @@ fn windows_of(reading: Option<&Value>) -> Vec<Value> {
 pub fn pools(rec: Option<&Value>, s: &Settings, now: f64) -> (Vec<Value>, Option<String>) {
     let Some(rec) = rec else { return (Vec::new(), Some("pane host usage record absent (the reader has not run)".into())) };
     let max_age = s.number("orcaread.max_age_s").unwrap_or(1200.0);
-    let merged = merged(&s.words("orcaread.merged_families"));
-    let mut skip = s.words("orcaread.skip_providers");
-    skip.extend(LONGTAIL_FAMILIES.iter().map(|p| p.to_string()));
-    skip.extend(s.words("orcaread.retired_providers"));
+    let merged = merged(&["grok=cursor".to_owned()]);
+    let skip: Vec<String> = ["claude", "codex"]
+        .into_iter()
+        .chain(LONGTAIL_FAMILIES.iter().copied())
+        .chain(["muse", "minimax", "zcode", "kimi"])
+        .map(str::to_owned)
+        .collect();
     let collected = num(rec.get("at"));
     let (mut out, mut seen) = (Vec::new(), BTreeMap::<String, Vec<(String, Value)>>::new());
     for (provider, reading) in rec["families"].as_object().into_iter().flatten() {
@@ -826,8 +828,8 @@ pub fn pools(rec: Option<&Value>, s: &Settings, now: f64) -> (Vec<Value>, Option
 
 pub fn spent_reset(rec: Option<&Value>, s: &Settings, provider: &str, window: &str, now: f64) -> Result<f64, String> {
     let rec = rec.ok_or("pane host usage record absent (the reader has not run)")?;
-    let others = [s.words("orcaread.skip_providers"), s.words("orcaread.retired_providers")].concat();
-    if LONGTAIL_FAMILIES.contains(&provider) || others.iter().any(|p| p == provider) {
+    const OTHERS: &[&str] = &["claude", "codex", "muse", "minimax", "zcode", "kimi"];
+    if LONGTAIL_FAMILIES.contains(&provider) || OTHERS.contains(&provider) {
         return Err(format!("{provider} has no one login on this host, so its reading names no seat's pool"));
     }
     let label = match window { "daily" => "1d", "weekly" => "7d", "monthly" => "30d", other => other };
@@ -839,7 +841,7 @@ pub fn spent_reset(rec: Option<&Value>, s: &Settings, provider: &str, window: &s
             None => Ok(reading),
         }
     };
-    let merged = merged(&s.words("orcaread.merged_families"));
+    let merged = merged(&["grok=cursor".to_owned()]);
     let partner = merged.get(provider).and_then(|group| merged.iter().find(|(name, g)| *g == group && name.as_str() != provider));
     let reading = read(provider).or_else(|why| partner.and_then(|(name, _)| read(name).ok()).ok_or(why))?;
     let meter = reading["windows"].as_array().into_iter().flatten().find(|w| w["label"] == label)
@@ -918,9 +920,12 @@ impl Pass {
         let s = Settings::load(&self.root)?;
         let path = record_path(&self.root, &s);
         let previous = try_load_versioned(&path, RECORD_V, "families")?.unwrap_or_else(|| json!({}));
-        let min_s = s.number("orcaread.refresh_min_s").unwrap_or(900.0);
+        const REFRESH_MIN_S: f64 = 900.0;
+        const REFRESH_MAX_S: f64 = 3600.0;
+        let min_s = REFRESH_MIN_S;
         let (refresh, why) = refresh_plan(&previous, now, min_s);
-        let answer = (self.rates)(s.number("orcaread.timeout_s"), refresh);
+        const TIMEOUT_S: f64 = 30.0;
+        let answer = (self.rates)(Some(TIMEOUT_S), refresh);
         let listed = answer.as_ref().ok().map(listed_inactive);
         let mut rec = read_once(answer, now);
         if let (Some(listed), Some(prev_accts), Some(accts)) = (
@@ -944,8 +949,7 @@ impl Pass {
                 }
             }
         }
-        rec["refresh"] = refresh_state(previous.get("refresh").unwrap_or(&Value::Null), &rec, now, refresh, why, min_s,
-                                       s.number("orcaread.refresh_max_s").unwrap_or(3600.0));
+        rec["refresh"] = refresh_state(previous.get("refresh").unwrap_or(&Value::Null), &rec, now, refresh, why, min_s, REFRESH_MAX_S);
         let collected = num(previous.get("at"));
         if let Some(accounts) = rec["accounts"].as_object_mut() {
             for (key, reading) in accounts.iter_mut() {
@@ -982,9 +986,7 @@ impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = ctx.now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let s = Settings::load(&self.root).unwrap_or_else(|_| Settings::empty());
-        let poll = s.number("orcaread.poll_s").unwrap_or(300.0);
-        let poll = if poll.is_finite() { poll.clamp(1.0, 86_400.0) } else { 300.0 };
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(poll));
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(300.0));
         if s.meter_off("orcaread.enabled").is_some() || !fleetd_bones::panehost::orca_used(&self.root) {
             return Outcome::Unchanged;
         }

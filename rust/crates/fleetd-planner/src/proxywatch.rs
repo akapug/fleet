@@ -507,6 +507,7 @@ fn proxy_config(rec: &Map<String, Value>) -> Option<(Option<u16>, Option<String>
     Some((port, key))
 }
 
+/// own-stamp: fold: the watcher's StatKey is the identity as its own struct
 fn stat_regular_no_follow(path: &Path) -> std::io::Result<Option<StatKey>> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => Ok(Some(StatKey {
@@ -597,7 +598,7 @@ struct PassConfig {
 impl PassConfig {
     fn from_settings(s: &Settings) -> Self {
         let mut period_s = s.number("proxywatch.interval_s").unwrap_or(900.0).max(10.0);
-        let pass_unit = s.text("burn.pass_unit");
+        let pass_unit = "fleet-proxywatch";
         for word in s.words("timerhealth.cadence") {
             if let Some((raw_stem, raw_span)) = word.split_once('=') {
                 let stem = raw_stem.trim().strip_suffix(".timer").unwrap_or(raw_stem.trim());
@@ -609,19 +610,23 @@ impl PassConfig {
                 }
             }
         }
-        let margin_s = s.number("proxywatch.cache_fresh_margin_s").unwrap_or(600.0).max(0.0);
+        const CANARY_REPLY_CAP: i64 = 8;
+        const CANARY_WORKERS: usize = 16;
+        const PROBE_TIMEOUT_S: f64 = 6.0;
+        const CANARY_TIMEOUT_S: f64 = 30.0;
+        let margin_s = crate::publisher::CACHE_FRESH_MARGIN_S;
         Self {
             pass_enabled: s.flag("proxywatch.pass_enabled") && s.own_proxy(),
             first_delay_s: s.number("proxywatch.first_delay_s").unwrap_or(30.0).max(1.0),
             dark_every_s: s.number("proxywatch.dark_every_s").unwrap_or(60.0).max(1.0),
             pass_period_s: period_s,
             max_age_s: period_s * 2.0 + margin_s,
-            probe_timeout_s: s.number("proxywatch.probe_timeout_s").unwrap_or(6.0).clamp(1.0, 120.0),
-            canary_timeout_s: s.number("proxywatch.canary_timeout_s").unwrap_or(30.0).clamp(1.0, 300.0),
-            canary_reply_cap: (s.number("proxywatch.canary_reply_cap").unwrap_or(8.0) as i64).clamp(1, 64),
-            canary_workers: (s.number("proxywatch.canary_workers").unwrap_or(16.0) as i64).clamp(1, 32) as usize,
+            probe_timeout_s: PROBE_TIMEOUT_S,
+            canary_timeout_s: CANARY_TIMEOUT_S,
+            canary_reply_cap: CANARY_REPLY_CAP,
+            canary_workers: CANARY_WORKERS,
             canary_models: s.words("proxywatch.canary_models"),
-            canary_skip_families: s.words("proxywatch.canary_skip_families"),
+            canary_skip_families: ["cursor", "openrouter"].into_iter().map(str::to_owned).collect(),
             record_max_bytes: s.number("burn.record_max_bytes").unwrap_or(16_777_216.0).max(1024.0) as u64,
             lock_wait_s: s.number("planner.settings_lock_wait_s").unwrap_or(5.0).max(0.1),
             lock_poll_s: s.number("planner.settings_lock_poll_s").unwrap_or(0.02).max(0.005),
@@ -680,9 +685,8 @@ pub(crate) struct Pass {
     seat_cache: BTreeMap<PathBuf, (StatKey, Option<Map<String, Value>>)>,
     /// Bounded stat-keyed cache of `<proxy_dir>/desired-down.json` reasons.
     down_cache: BTreeMap<PathBuf, (StatKey, String)>,
-    /// The drift rung's fold and clock (crate::proxydrift), and how it starts the collector's unit.
+    /// The drift rung's fold and clock (crate::proxydrift).
     drift: crate::proxydrift::Drift,
-    drift_start: fn(&str) -> Option<String>,
 }
 
 impl Pass {
@@ -700,7 +704,6 @@ impl Pass {
             seat_cache: BTreeMap::new(),
             down_cache: BTreeMap::new(),
             drift: crate::proxydrift::Drift::default(),
-            drift_start: crate::proxydrift::start_unit,
         }
     }
 
@@ -1035,7 +1038,7 @@ impl Pass {
         // with its own `ts`, which `fleet proxywatch` judges apart from the record's.
         if drift_due {
             let post = |room: &str, text: &str, key: &str| self.notice_post.as_ref().map_or(Err("no chat is bound".to_owned()), |post| post(room, text, key));
-            let sample = self.drift.run(&self.root, s, doc.get(crate::proxydrift::KEY), now, &post, &self.drift_start);
+            let sample = self.drift.run(&self.root, s, doc.get(crate::proxydrift::KEY), now, &post);
             doc.insert(crate::proxydrift::KEY.into(), sample);
         }
         let carried: Vec<Value> = doc.keys().filter(|k| !PASS_OWNED.contains(&k.as_str())).map(|k| json!(k)).collect();
@@ -1058,7 +1061,7 @@ impl Pass {
         let call = crate::proxyquota::live(&self.root, s);
         let (cleared, lines) = crate::proxyquota::pass(&self.root, s, now, refilled, call.as_ref());
         if let Some(post) = self.notice_post.as_ref() {
-            crate::proxyquota::tell(&cleared, &s.text("proxywatch.outbox_fyi_room"), &|room, text, key| post(room, text, key));
+            crate::proxyquota::tell(&cleared, "seats", &|room, text, key| post(room, text, key));
         }
         json!({"at": now, "cleared": cleared.iter().map(|c| json!({"proxy": c.proxy, "auth_index": c.auth_index})).collect::<Vec<_>>(), "lines": lines})
     }
@@ -1087,10 +1090,9 @@ impl Body for Pass {
         let due = self.last_full.is_none_or(|lf| now - lf >= cfg.pass_period_s);
         match self.run_pass_with(&s, &cfg, !due, now) {
             Ok(outcome) => {
-                let room = s.text("proxywatch.outbox_fyi_room");
                 let post = |room: &str, text: &str, key: &str| self.notice_post.as_ref().map_or(Err("no chat is bound".to_owned()), |post| post(room, text, key));
                 let push = self.push.as_deref().map(|push| push as &dyn Fn(&str, &str, &str, &str) -> bool);
-                let sink = crate::codexautoreset::Sink { room: &room, post: &post, push };
+                let sink = crate::codexautoreset::Sink { room: "seats", post: &post, push };
                 let rep = crate::codexautoreset::resident_pass(&self.root, &s, now, &crate::codexautoreset::send(), Some(&sink));
                 // A spent credit refills the account now: every proxy's cooldown on it goes at once, not at the next reading.
                 if let Some(file) = rep.refilled.as_ref() {

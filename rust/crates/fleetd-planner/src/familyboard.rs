@@ -81,14 +81,12 @@ fn excluded(inputs: &Inputs, fam: &Fam) -> Map<String, Value> {
     out
 }
 
-/// What one board read: the door's inputs and budgets, the seat facts, the pools (None: not read) and the plan-pace reading's
-/// model families ({family: seats}, or why it did not read).
+/// What one board read: the door's inputs and budgets, the seat facts, the pools (None: not read).
 pub struct Board<'a> {
     pub inputs: &'a Inputs,
     pub fams: &'a BTreeMap<String, Fam>,
     pub facts: &'a BTreeMap<String, SeatFact>,
     pub rooms: Option<&'a [crate::pools::Pool]>,
-    pub models: &'a Result<BTreeMap<String, BTreeSet<String>>, String>,
     pub settings: &'a Settings,
 }
 
@@ -103,10 +101,6 @@ pub fn rows(b: &Board) -> Vec<Value> {
         let typed: BTreeSet<&String> = word.map(|w| w.weights.iter().map(|(s, _)| s).collect()).unwrap_or_default();
         let live = fam.state == State::Active && fam.budget.is_some() && word.is_some_and(|w| w.why.is_none());
         let members: Vec<&String> = if live { fam.weights.iter().map(|(s, _)| s).filter(|s| !typed.contains(s)).collect() } else { Vec::new() };
-        let (members_why, outside) = match b.models {
-            Err(why) => (Some(why.clone()), Vec::new()),
-            Ok(by) => (None, by.get(family).into_iter().flatten().filter(|s| !fam.weights.iter().any(|(w, _)| w == *s)).cloned().collect::<Vec<_>>()),
-        };
         let register_why = live.then(|| b.inputs.register.as_ref().err().cloned()).flatten();
         let source = if fam.state == State::Active && fam.override_by.is_some() { "override" } else { "word" };
         let priority_why = if fam.state != State::Active {
@@ -119,8 +113,7 @@ pub fn rows(b: &Board) -> Vec<Value> {
         let mut row = json!({"family": family, "word": word.map(|w| w.word.clone()), "budget": fam.budget, "basis": fam.basis,
             "state": fam.state.word(), "source": source, "source_text": source_text(fam), "word_budget": fam.budget,
             "derived": Value::Null, "why": word.and_then(|w| w.why.clone()), "valid_until": word.and_then(|w| w.valid_until.clone()),
-            "premise": null, "members": members, "members_why": if live { members_why } else { None },
-            "outside": if live { outside } else { Vec::new() },
+            "premise": null, "members": members,
             "excluded": if live { excluded(b.inputs, fam) } else { Map::new() }, "register_why": register_why,
             "priority": {"mode": "even", "why": priority_why, "seat": null, "row": null}});
         let (mut running, mut queued) = (Some(0i64), Some(0i64));
@@ -189,11 +182,6 @@ fn register_notes(r: &Value) -> Vec<String> {
         notes.push(format!("excluded: {}", ex.iter().map(|(s, w)| format!("{s} ({})", py(w))).collect::<Vec<_>>().join(", ")));
     }
     if r.get("register_why").is_some() { notes.push("registered Gone status not checked".into()); }
-    let outside = str_list(&r["outside"]);
-    if !outside.is_empty() {
-        notes.push(format!("model-family seats outside the split: {} (the plan-pace reading names them; this door admits only \
-                            the split and the register family)", outside.join(", ")));
-    }
     notes
 }
 
@@ -225,10 +213,7 @@ pub fn lines(rows: &[Value]) -> Vec<String> {
                 py(&s["share"]), py(&s["seat"]), q(&s["running"]), q(&s["held"]))
         }).collect();
         // The members are the family's own seats; a model-family read that failed is said, never silent.
-        parts.push(match r["members_why"].as_str() {
-            Some(why) => format!("members: the word's and the register's only; model families UNKNOWN ({why})"),
-            None => format!("members: every {} seat ({} by family, {} weighted in the word)", py(&r["family"]), members.len(), seats.len().saturating_sub(members.len())),
-        });
+        parts.push(format!("members: every {} seat ({} by family, {} weighted in the word)", py(&r["family"]), members.len(), seats.len().saturating_sub(members.len())));
         parts.extend(register_notes(r));
         let said = match (r["source_text"].as_str(), r["basis"].as_str()) {
             (Some(s), _) => format!(" ({s})"), (None, Some(b)) => format!(" (basis {b})"), (None, None) => " (no basis stated)".into(),
@@ -237,17 +222,6 @@ pub fn lines(rows: &[Value]) -> Vec<String> {
             pool_clause(r), r["priority_clause"].as_str().unwrap_or_default(), q(&r["running"]), py(&r["budget"]), q(&r["queued"]), parts.join("; ")));
     }
     out
-}
-
-pub fn model_families(held: &Value) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    if let Some(why) = held.get("error").filter(|e| !e.is_null() && **e != false && **e != "") { return Err(py(why)); }
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for entry in held["keys"].as_object().into_iter().flatten().map(|(_, e)| e) {
-        for (seat, fam) in entry["seat_family"].as_object().into_iter().flatten() {
-            if let Some(fam) = fam.as_str() { out.entry(fam.to_owned()).or_default().insert(seat.clone()); }
-        }
-    }
-    Ok(out)
 }
 
 pub fn held_by(rows: &[Value], seat: &str) -> i64 {
@@ -305,8 +279,8 @@ pub fn serve(call: &crate::Verb, held: &crate::resident::Held, rest: &[String]) 
         got.held = tasks.as_ref().ok().map(|rows| held_by(rows, seat));
         facts.insert(seat.clone(), got);
     }
-    let (rooms, models) = (held.room.pools.as_ref().ok().map(Vec::as_slice), model_families(&held.pace.held));
-    let rows = rows(&Board { inputs, fams: &fams, facts: &facts, rooms, models: &models, settings: s });
+    let rooms = held.room.pools.as_ref().ok().map(Vec::as_slice);
+    let rows = rows(&Board { inputs, fams: &fams, facts: &facts, rooms, settings: s });
     if rows.is_empty() { return CliAnswer::out(0, vec!["family-lanes: no family budget is set (subagent_cap.family_lanes names none)".into()]); }
     let mut clock = match &held.room.pools {
         Ok(_) => format!("pool snapshot {}s ago", (now - held.at).max(0.0) as i64),

@@ -1062,13 +1062,12 @@ pub(super) fn dwell_allows_post(
 #[cfg(test)]
 mod burnflags_settings_tests {
     use super::*;
-    use serde_json::json;
 
     fn cfg_with(dwell_s: f64, lead_pct: f64) -> BurnCfg {
-        let mut doc = serde_json::Map::new();
-        doc.insert("burnflags.change_dwell_s".into(), json!(dwell_s));
-        doc.insert("burnflags.elapsed_lead_pct".into(), json!(lead_pct));
-        BurnCfg::load(&Settings::from_doc(doc)).unwrap()
+        let mut cfg = BurnCfg::load(&Settings::empty()).unwrap();
+        cfg.change_dwell_s = dwell_s;
+        cfg.elapsed_lead_pct = lead_pct;
+        cfg
     }
 
     #[test]

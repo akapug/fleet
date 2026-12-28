@@ -107,13 +107,17 @@ impl Place {
         if let Some(rows) = json_file(&global.join("registry.json")).get("projects").and_then(Value::as_object) {
             projects.extend(rows.values().filter_map(|p| p.get("path").unwrap_or(p).as_str()).map(PathBuf::from));
         }
+        /// Historical project rename mappings (`old=new`) applied during start-history search.
+        const START_HISTORY_RENAMED: [&str; 2] = ["helm=fleet", "fabric=fleet"];
+        /// Minimum match score for a start-history hit.
+        const START_HISTORY_MATCH: f64 = 0.2;
         Self {
             cv: cv_here(setting("sessions.cv_exe").and_then(Value::as_str).unwrap_or_default()),
             homes: fleetd_seats::home::config_homes(&list(setting("door.hook_homes")), global.parent().unwrap_or(global)),
             projects,
-            renamed: list(setting("assistant.start_history_renamed")).iter().filter_map(|r| r.split_once('=')).map(|(a, b)| (a.to_owned(), b.to_owned())).collect(),
+            renamed: START_HISTORY_RENAMED.iter().filter_map(|r| r.split_once('=')).map(|(a, b)| (a.to_owned(), b.to_owned())).collect(),
             names,
-            least: setting("assistant.start_history_match").and_then(Value::as_f64).unwrap_or(0.2),
+            least: START_HISTORY_MATCH,
         }
     }
 
@@ -371,8 +375,8 @@ pub(super) fn run(place: &Place, who: &str, ask: &Ask) -> Got {
         match answer {
             Ok(found) => for (at, hit) in found.into_iter().enumerate() {
                 let Some(id) = hit["id"].as_str().map(str::to_owned) else { continue };
-                // Helpers' sessions alone: a seat's holds its talk with a person, and is never its own answer.
-                if hit["agent_id"].is_string() && !id.contains(who) && !id.contains(who.trim_start_matches("seat-")) {
+                // Helpers' sessions alone: a seat's holds its talk with a person.
+                if hit["agent_id"].is_string() && !id.contains(who) {
                     hits.entry(id).or_insert((0.0, hit)).0 += 1.0 / (20 + at) as f64;
                 }
             },
@@ -749,7 +753,7 @@ fn says_an_end(line: &str) -> bool {
 
 /// A line of the report's frame, a proof that a test ran, or the word of a session that only waits.
 fn is_frame(line: &str) -> bool {
-    const HEADS: &[&str] = &["CLASS", "CURE", "GUARD", "PRIOR-ART", "ANGLES", "OPS", "LAYER", "PARKED", "parked", "Read at", "Read on", "Not checked", "Green on"];
+    const HEADS: &[&str] = &["CASE", "OUT", "CLASS", "CURE", "GUARD", "PRIOR-ART", "ANGLES", "OPS", "LAYER", "PARKED", "parked", "Read at", "Read on", "Not checked", "Green on"];
     line.chars().count() < 30 || HEADS.iter().any(|h| line.starts_with(h)) || ["one criterion", "this agent is paused", "- job: job_", "rustfmt"].iter().any(|h| line.contains(h))
 }
 

@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 /// The two labels a key's block carries, so a seat never reads the key's aggregate as its own width.
 pub const SEAT_LABEL: &str = "this seat's own line, the one it reads for its own width";
 pub const KEY_LABEL: &str = "AGGREGATE of every seat and project on this key, not one seat's width";
+/// Maximum age (seconds) of the minutes fold's last full read before key budget axes read UNKNOWN.
+pub(crate) const AXES_MAX_AGE_S: f64 = 2100.0;
 
 /// The budgets over the board's seats (`(seat, record)`), read at `now`; `fold` is the board's minutes fold, None when the
 /// ledger is not there.
@@ -110,8 +112,8 @@ fn entry(proxy: &str, seats: &[String], counts: &BTreeMap<String, Value>) -> Val
 #[allow(clippy::too_many_arguments)]
 fn axes(root: &Path, s: &Settings, fold: Option<&Value>, creds: &[String], model: &str, entries: &[Value], provider: Option<&str>,
         now: f64) -> Value {
-    let window = s.number("proxyusage.axes_window_min").unwrap_or(15.0).max(1.0) as i64;
-    let max_age = s.number("proxyusage.axes_max_age_s").unwrap_or(2100.0);
+    let window: i64 = 15;
+    let max_age = AXES_MAX_AGE_S;
     let unknown = |why: String| json!({"state": "UNKNOWN", "why": why, "window_min": window});
     let Some(fold) = fold else { return unknown(format!("the minutes fold did not read ({} is not there)", crate::proxy429::LEDGER)) };
     let read_at = |seat: &str| fold["read_at"][seat].as_f64();
@@ -125,7 +127,7 @@ fn axes(root: &Path, s: &Settings, fold: Option<&Value>, creds: &[String], model
     }
     let through = reads.iter().filter_map(|(at, _)| *at).fold(f64::INFINITY, f64::min);
     if now - through > max_age {
-        return unknown(format!("the meter's last full read of this key is {}s old (proxyusage.axes_max_age_s {}s): the ledger is not \
+        return unknown(format!("the meter's last full read of this key is {}s old (max {}s): the ledger is not \
 advancing", (now - through) as i64, max_age as i64));
     }
     let want: BTreeSet<String> = creds.iter().map(|c| format!("cred:{}", c.to_lowercase())).collect();
@@ -148,9 +150,9 @@ advancing", (now - through) as i64, max_age as i64));
         _ => root.join(s.text("planpace.limits_file").replace("{global}", &root.to_string_lossy())),
     };
     let max_bytes = s.number("planpace.record_max_bytes").unwrap_or(1_048_576.0).max(0.0) as u64;
-    let (family, limits, limits_why) = match crate::pace::card_axes(&card, max_bytes) {
+    let (family, limits, limits_why) = match crate::reading::card_axes(&card, max_bytes) {
         Ok(Some((known, limits))) => {
-            let family = crate::pace::model_family(model, &known);
+            let family = crate::reading::card_model_family(model, &known);
             let got = limits.get(&family).copied().unwrap_or((None, None));
             (family, got, None)
         }

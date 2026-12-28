@@ -38,6 +38,7 @@ pub type CloseMoodAsk = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Sen
 pub struct MoodDoors {
     pub comment_row: Option<CommentRow>,
     pub close_mood_ask: Option<CloseMoodAsk>,
+    pub rows_watch: Option<Vec<PathBuf>>,
 }
 const HELPER_WAIT_S: u64 = 1800;
 /// A rating at or under this is unhappy when `mood.obligation_low_rating` is not set.
@@ -46,7 +47,6 @@ const DEFAULT_RECHECK_MESSAGE: &str = "The cure for pain:%(slug)s is in live rel
 const MEASURED: &str = ".measured";
 /// The span a measured reading is scored over, and how new it may be to read as the seat plainly working
 /// ([`measured_working`]). Read by both generations' sides of the ask (this module and `fleetd-hooks`' mood-ask door).
-pub const MEASURED_WINDOW_KEY: &str = "mood.measured_window_s";
 pub const MEASURED_WINDOW_DEFAULT: f64 = 3600.0;
 const LINE_MAX: usize = 200;
 /// A seat's measured reading: `<seat>.measured`, which `fleetd-hooks`' `note_measured_mood` writes on every delivered
@@ -86,11 +86,6 @@ fn lane_ok(s: &str) -> bool {
 
 fn one_line(text: &str) -> bool {
     !text.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{ad}'))
-}
-
-fn seat_file(state_dir: &Path, seat: &str) -> Option<PathBuf> {
-    let key = seat.to_lowercase();
-    seat_ok(&key).then(|| state_dir.join("seat-mood").join(format!("{key}.json")))
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -455,27 +450,6 @@ fn reading(got: &Value, at: Option<f64>, lane: Option<String>) -> Option<Report>
     Some(Report { word: word.into(), at, rating, why: txt("why"), blocker: txt("blocker"), win: txt("win"), lane })
 }
 
-pub fn checkins(state_dir: &Path) -> BTreeMap<String, (Value, f64)> {
-    let mut out = BTreeMap::new();
-    let path = state_dir.join("seat-mood.jsonl");
-    for file in [state_dir.join("seat-mood.jsonl.1"), path] {
-        let Ok(Some(bytes)) = crate::wake::read::read_regular(&file) else { continue };
-        parse_checkins_bytes(&bytes, &mut out);
-    }
-    out.retain(|k, _| !k.starts_with(RATED));
-    out
-}
-
-pub fn latest(state_dir: &Path, seat: &str, history: &BTreeMap<String, (Value, f64)>) -> Option<Report> {
-    let path = seat_file(state_dir, seat)?;
-    let own = read_json(&path).and_then(|g| {
-        let at = g.get("at").and_then(Value::as_f64);
-        let is_system = g.get("kind").is_some_and(|k| !k.is_null() && k != false && k != "");
-        reading(&g, at, None).map(|r| (r, is_system))
-    });
-    combine_latest(own, seat, history).map(|(r, _)| r)
-}
-
 fn level(report: Option<&Report>, happy: &BTreeSet<String>, unhappy: &BTreeSet<String>) -> Option<i64> {
     let r = report?;
     Some(r.rating.unwrap_or(if happy.contains(&r.word) { 4 } else if unhappy.contains(&r.word) { 2 } else { 3 }))
@@ -494,10 +468,10 @@ pub fn measured_working(cause: Option<&str>, at: f64, now: f64, window_s: f64) -
     cause == Some("none") && (now - at).max(0.0) <= window_s
 }
 
-/// [`measured_working`] over one reading and a seat's own settings: the window is [`MEASURED_WINDOW_KEY`], read
+/// [`measured_working`] over one reading: the window is [`MEASURED_WINDOW_DEFAULT`], read
 /// the same way on both sides of the ask.
-pub fn measured_working_reading(s: &Setting, cause: Option<&str>, at: f64, now: f64) -> bool {
-    measured_working(cause, at, now, num(s, MEASURED_WINDOW_KEY, MEASURED_WINDOW_DEFAULT))
+pub fn measured_working_reading(_s: &Setting, cause: Option<&str>, at: f64, now: f64) -> bool {
+    measured_working(cause, at, now, MEASURED_WINDOW_DEFAULT)
 }
 
 pub fn pains_of(text: &str) -> Vec<String> {
@@ -533,6 +507,7 @@ pub fn pains_of(text: &str) -> Vec<String> {
             out.insert(lower[start..end].to_owned());
         }
     }
+    out.remove("slug");
     out.into_iter().collect()
 }
 
@@ -611,6 +586,8 @@ pub struct LiveRow {
     pub state: String,
     pub working: bool,
     pub stale: bool,
+    /// The instant this row's seat last woke (`started_at`): when the seat was launched, which is also when it woke from a sleep.
+    pub started_at: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -752,9 +729,9 @@ fn verdicts(state_dir: &Path, unhappy: &BTreeSet<String>) -> BTreeMap<String, Ve
 }
 
 /// Apply the same check-in clock at projection and at the obligation's deadline.
-fn blocker_current(global: &Path, s: &Setting, seat: &str, at: f64, now: f64, fresh_s: f64) -> bool {
+fn blocker_current(global: &Path, _s: &Setting, seat: &str, at: f64, now: f64, fresh_s: f64) -> bool {
     let age = (now - at).max(0.0);
-    age <= fresh_s || (age <= num(s, "mood.blocker_hold_s", 259_200.0) && !held_aside(global, seat, now))
+    age <= fresh_s || (age <= 259_200.0 && !held_aside(global, seat, now))
 }
 
 pub fn refresh(global: &Path, s: &Setting, now: f64) -> MoodState {
@@ -775,7 +752,7 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
     let fresh_s = num(s, "mood.fresh_s", 86_400.0);
     let low_bar = num(s, "mood.obligation_low_rating", LOW_RATING) as i64;
     let known = words(s, "mood.known_pains");
-    let happy: BTreeSet<String> = words(s, "mood.happy_words").into_iter().collect();
+    let happy: BTreeSet<String> = crate::mood::HAPPY_WORDS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
     let unhappy: BTreeSet<String> = words(s, "mood.unhappy_words").into_iter().collect();
     let levels = measured_levels(&words(s, "mood.measured_levels"));
     let mdir = state_dir.join("seat-mood");
@@ -843,7 +820,8 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
     let mut ranked: Vec<(&String, usize)> = st.pain_seats.iter().map(|(k, v)| (k, v.len())).collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     st.top_pain = ranked.first().map(|(k, n)| ((*k).clone(), *n));
-    st.stale_s = num(s, "mood.checkin_stale_s", 43_200.0);
+    const CHECKIN_STALE_S: f64 = 43_200.0;
+    st.stale_s = CHECKIN_STALE_S;
     let measured_names = listed.iter().filter_map(|n| n.strip_suffix(MEASURED));
     let names: BTreeSet<String> = measured_names.chain(seats.iter().map(String::as_str)).map(str::to_owned).collect();
     let rests = crate::lifecycle::rest_dir(global);
@@ -873,7 +851,8 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
             None if crate::duty::guest_of(Some(&guest_words), global, &seat).is_some() => ("not measured (another computer)".into(), None),
             None => ("not measured".into(), None),
         };
-        st.live.push(LiveRow { seat, word: entry.map(|(r, _)| r.word), measured_at, state, working, stale, checkin_at });
+        let started_at = record.get("started_at").and_then(Value::as_f64).filter(|t| *t > 0.0);
+        st.live.push(LiveRow { seat, word: entry.map(|(r, _)| r.word), measured_at, state, working, stale, checkin_at, started_at });
     }
     st.live.sort_by(|a, b| (a.checkin_at.is_some(), a.checkin_at.unwrap_or(0.0)).partial_cmp(&(b.checkin_at.is_some(), b.checkin_at.unwrap_or(0.0)))
         .unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.seat.cmp(&b.seat)));
@@ -886,14 +865,15 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
             st.asked.insert(seat.to_owned(), asks);
         }
     }
-    let ask_bar = num(s, "mood.obligation_unanswered_asks", 2.0).max(1.0) as usize;
+    const UNANSWERED_ASKS_BAR: usize = 2;
+    let ask_bar = UNANSWERED_ASKS_BAR;
     // The working seat's second bar never sits under the ordinary one: a working agent is let out MORE rope, never less.
-    let work_bar = num(s, "mood.obligation_working_unanswered_asks", 3.0).max(ask_bar as f64) as usize;
+    let work_bar = 3_usize.max(ask_bar);
     let seat_words = words(s, fleetd_infra::seatkeeps::KEY);
     let asked_for_mood = |seat: &str| !fleetd_infra::seatkeeps::drops(seat_words.iter().map(String::as_str), seat, "mood");
     for row in st.live.iter().filter(|r| r.stale && asked_for_mood(&r.seat) && !held_aside(global, &r.seat, now)) {
         let asks = cache.asked_times(&mdir, Some(&listed_set), &row.seat);
-        let bound = rest_at(global, &row.seat);
+        let bound = rest_at(global, &row.seat).into_iter().chain(row.started_at).max_by(f64::total_cmp);
         let unanswered = asks.iter()
             .filter(|a| row.checkin_at.is_none_or(|c| **a > c) && bound.is_none_or(|r| **a > r))
             .count();
@@ -929,7 +909,7 @@ pub fn lines(st: &MoodState, now: f64) -> Vec<String> {
         out.push(format!("  unanswered mood asks ({}): {asks}", st.ask_stale.len()));
     }
     let stale = st.live.iter().filter(|r| r.stale).count();
-    out.push(format!("  check-ins: {stale} of {} live seats stale (older than {}, mood.checkin_stale_s)", st.live.len(), ago(st.stale_s)));
+    out.push(format!("  check-ins: {stale} of {} live seats stale (older than {})", st.live.len(), ago(st.stale_s)));
     let age = |at: Option<f64>| at.map_or_else(|| "never".into(), |a| format!("{} ago", ago(now - a)));
     for r in &st.live {
         let measured = match r.measured_at {
@@ -946,11 +926,13 @@ pub fn lines(st: &MoodState, now: f64) -> Vec<String> {
 
 const CLOSED: [&str; 5] = ["done", "closed", "abandoned", "archived", "cancelled"];
 
+fn is_open_owned(r: &Map<String, Value>) -> bool {
+    let state = r.get("state").or_else(|| r.get("status")).and_then(Value::as_str).unwrap_or("");
+    !CLOSED.contains(&state) && r.get("owner").and_then(Value::as_str).is_some_and(|o| !o.is_empty())
+}
+
 fn open_owned<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>) -> impl Iterator<Item = (&String, &Map<String, Value>)> {
-    rows.iter().map(|(id, r)| (id, r.borrow())).filter(|(_, r)| {
-        let state = r.get("state").or_else(|| r.get("status")).and_then(Value::as_str).unwrap_or("");
-        !CLOSED.contains(&state) && r.get("owner").and_then(Value::as_str).is_some_and(|o| !o.is_empty())
-    })
+    rows.iter().map(|(id, r)| (id, r.borrow())).filter(|(_, r)| is_open_owned(r))
 }
 
 fn has_ref(r: &Map<String, Value>, needle: &str) -> bool {
@@ -1236,6 +1218,8 @@ enum Owned {
 #[derive(Default)]
 struct OwnedCache {
     union: std::sync::Weak<BTreeMap<String, Arc<Map<String, Value>>>>,
+    /// The union's open owned rows, the only ones that can own a seat or a pain.
+    open: Option<Union>,
     entries: BTreeMap<(Owned, String), Option<(String, String)>>,
     cured_release: Option<(String, u64)>,
     cured_entries: BTreeMap<String, Vec<(String, String)>>,
@@ -1244,11 +1228,21 @@ struct OwnedCache {
 impl OwnedCache {
     fn ensure_union(&mut self, rows: &Union) {
         if !self.union.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, rows)) {
+            self.open = None;
             self.entries.clear();
             self.cured_entries.clear();
             self.cured_release = None;
             self.union = Arc::downgrade(rows);
         }
+    }
+
+    /// The open owned rows of `rows`, picked out once per union: every lookup of every obligation searches these, not
+    /// every row ever filed.
+    fn open(&mut self, rows: &Union) -> Union {
+        self.ensure_union(rows);
+        Arc::clone(self.open.get_or_insert_with(|| {
+            Arc::new(rows.iter().filter(|(_, r)| is_open_owned(r)).map(|(id, r)| (id.clone(), Arc::clone(r))).collect())
+        }))
     }
 
     fn lookup(
@@ -1470,6 +1464,17 @@ fn is_selfcheck(text: &str) -> bool {
 }
 
 impl Shared {
+    fn seat_report_files(&self, seat: &str) -> Vec<Input> {
+        let dir = self.global.join(".state").join("seat-mood");
+        let state = self.global.join(".state");
+        let key = seat.to_lowercase();
+        vec![Input::File(dir.join(format!("{key}.json"))), Input::File(dir.join(format!("{key}.asked"))),
+             Input::File(dir.join(format!("{key}.measured"))), Input::File(state.join("seat-mood.jsonl")),
+             Input::File(crate::lifecycle::rest_path(&self.global, seat)),
+             Input::File(crate::record::archive_path(&self.global, seat)),
+             Input::File(state.join(crate::walldoor::RECORD))]
+    }
+
     /// The shared state `mount` and the sub tests build alike: every cache cold, the routes lock free.
     fn new(global: &Path, state_root: &Path, chat_dir: Option<&Path>, seams: Seams, doors: MoodDoors) -> Shared {
         Shared {
@@ -1679,8 +1684,13 @@ impl Shared {
         st
     }
 
+    fn open_rows(&self, rows: &Union) -> Union {
+        hold(&self.owned_cache).open(rows)
+    }
+
     fn owned_seat(&self, rows: &Union, seat: &str) -> Option<(String, String)> {
-        hold(&self.owned_cache).lookup(rows, Owned::Seat, seat, || owned_for_seat(rows, seat))
+        let open = self.open_rows(rows);
+        hold(&self.owned_cache).lookup(rows, Owned::Seat, seat, || owned_for_seat(&open, seat))
     }
 
     /// The seat's ref row for this report.
@@ -1693,8 +1703,8 @@ impl Shared {
         let other = |id: &str| {
             kept_words(&kept, seat, id).is_some_and(|w| w != words && !pains_of(w).iter().any(|p| pains.contains(p)))
         };
-        let found = if other(&first.0) { owned_for_seat_where(rows, seat, |id| !other(id))? } else { first };
-        let key = format!("{ROW_WORDS}{}", found.0);
+        let found = if other(&first.0) { owned_for_seat_where(&self.open_rows(rows), seat, |id| !other(id))? } else { first };
+        let key = format!("{ROW_WORDS}{}{ROW_WORDS_SEP}{seat}", found.0);
         if !kept.contains_key(&key) {
             kept.insert(key, json!({"words": words}));
             // Unwritten, the row is owned as before; `route` reports the same file's failures.
@@ -1715,11 +1725,34 @@ impl Shared {
         self.owned_seat_for(rows, seat, blocker).or_else(|| {
             let record = crate::record::record_read(&self.state_root, seat).ok().flatten();
             let project = record.as_ref().and_then(|r| r.get("project")).and_then(Value::as_str).filter(|p| !p.is_empty());
+            let open = self.open_rows(rows);
             pains.iter().find_map(|p| {
                 hold(&self.owned_cache).lookup(rows, Owned::Pain, &format!("{}\u{1}{p}", project.unwrap_or_default()),
-                                               || owned_for_pain_in(rows, p, project))
+                                               || owned_for_pain_in(&open, p, project))
             })
         })
+    }
+
+    /// [`Shared::owned_mood`], else a row naming the pain that `debtor`, who owes the blocker's obligation, owns or
+    /// filed, in any project: a keeper of agents answers for another project's seat with a row of its own project.
+    fn owned_blocker(&self, rows: &Union, seat: &str, blocker: Option<&str>, pains: &[String], debtor: &str) -> Option<(String, String)> {
+        self.owned_mood(rows, seat, blocker, pains).or_else(|| {
+            let open = self.open_rows(rows);
+            let theirs = |r: &Map<String, Value>| ["owner", "by"].iter().any(|k| r.get(*k).and_then(Value::as_str) == Some(debtor));
+            pains.iter().find_map(|p| {
+                let (fc_ref, mood_ref) = (format!("friction-cause:pain|{p}"), format!("mood:{p}"));
+                hold(&self.owned_cache).lookup(rows, Owned::Pain, &format!("\u{2}{debtor}\u{1}{p}"), || {
+                    open.iter().find(|(_, r)| theirs(r) && (has_ref(r, &fc_ref) || has_ref(r, &mood_ref)))
+                        .map(|(id, r)| (id.clone(), r.get("owner").and_then(Value::as_str).unwrap_or("").to_owned()))
+                })
+            })
+        })
+    }
+
+    /// Whether `seat` was already told a row has these words ([`Shared::reply`]).
+    fn had_row(&self, seat: &str, words: &str) -> bool {
+        let _held = hold(&self.routes);
+        read_rows(&self.global, ROUTES).get(seat).is_some_and(|r| r["words"].as_str() == Some(words) && r["row"].is_string())
     }
 
     fn owned_pain_for(&self, rows: &Union, slug: &str, seats: &[String]) -> Option<(String, String)> {
@@ -1736,10 +1769,11 @@ impl Shared {
         if unscoped {
             scopes.push(None);
         }
+        let open = self.open_rows(rows);
         for project in scopes {
             let found = hold(&self.owned_cache).lookup(rows, Owned::Pain,
                 &format!("{}\u{1}{slug}", project.unwrap_or_default()),
-                || owned_for_pain_in(rows, slug, project));
+                || owned_for_pain_in(&open, slug, project));
             if found.is_some() {
                 return found;
             }
@@ -1894,7 +1928,7 @@ impl Shared {
     /// rooms serve from `SelfCheckCache` (0 B read) and appended rooms read O(delta) bytes; a room that does not read
     /// answers nothing, so the seat is reported.
     fn said_itself(&self, seat: &str, now: f64) -> bool {
-        let span = num(&self.seams.setting, "mood.selfcheck_answers_s", 7200.0);
+        let span = 7200.0_f64;
         let Some(dir) = self.chat_dir.as_deref().filter(|_| span > 0.0) else { return false };
         let mut held = hold(&self.selfchecks);
         if held.last_scan.is_none_or(|at| (now - at).abs() >= 60.0) {
@@ -1939,8 +1973,10 @@ impl Shared {
         let s = &self.seams.setting;
         // A seat whose `inject.seat_keeps` word holds no mood is not asked, so an ask it was marked with is not owed.
         if fleetd_infra::seatkeeps::drops(words(s, fleetd_infra::seatkeeps::KEY).iter().map(String::as_str), seat, "mood") { return false; }
-        let stale_s = num(s, "mood.checkin_stale_s", 43_200.0);
-        let ask_bar = num(s, "mood.obligation_unanswered_asks", 2.0).max(1.0) as usize;
+        const CHECKIN_STALE_S: f64 = 43_200.0;
+        const UNANSWERED_ASKS_BAR: usize = 2;
+        let stale_s = CHECKIN_STALE_S;
+        let ask_bar = UNANSWERED_ASKS_BAR;
         let levels = measured_levels(&words(s, "mood.measured_levels"));
         let state_dir = self.global.join(".state");
         let mdir = state_dir.join("seat-mood");
@@ -1956,7 +1992,7 @@ impl Shared {
             .raw_measured_direct(&mdir, seat)
             .is_some_and(|m| measured_working_reading(s, m.cause.as_deref(), m.at, now));
         let bar = if working {
-            num(s, "mood.obligation_working_unanswered_asks", 3.0).max(ask_bar as f64) as usize
+            3_usize.max(ask_bar)
         } else {
             ask_bar
         };
@@ -1968,7 +2004,11 @@ impl Shared {
             return false;
         }
         let asks = cache.asked_times(&mdir, None, seat);
-        let bound = rest_at(&self.global, seat);
+        let started_at = crate::record::record_read(&self.state_root, seat)
+            .ok().flatten()
+            .and_then(|rec| rec.get("started_at").and_then(Value::as_f64))
+            .filter(|t| *t > 0.0);
+        let bound = rest_at(&self.global, seat).into_iter().chain(started_at).max_by(f64::total_cmp);
         let unanswered = asks.iter()
             .filter(|a| checkin_at.is_none_or(|c| **a > c) && bound.is_none_or(|r| **a > r))
             .count();
@@ -2155,6 +2195,11 @@ impl Sub {
         };
         let mood_inputs = || vec![Input::File(self.shared.global.join(".state").join("seat-mood.jsonl")),
                                   Input::Dir(self.shared.global.join(".state").join("seat-mood"))];
+        let seat_inputs = |seat: &str| {
+            let mut inputs = self.shared.seat_report_files(seat);
+            inputs.extend(self.shared.doors.rows_watch.iter().flatten().cloned().map(Input::File));
+            inputs
+        };
         let deadline = at + Duration::from_secs(86_400);
         // The tell goes to the obligation's owner; an unowned obligation tells nobody and its why says so.
         let open_rows = rows.as_ref().and_then(|r| r.as_ref().ok());
@@ -2224,7 +2269,7 @@ impl Sub {
                 id: format!("{PREFIX_LOW}{}", low.seat), owner: owner_name(&owner),
                 deadline: at + Duration::from_secs(HELPER_WAIT_S),
                 remedy: REMEDY.into(), args: json!({"seat": low.seat, "rating": low.rating, "pains": low.pains, "lead": lead.as_ref().ok()}), why,
-                keep_breached: true, revisable: None, inputs: mood_inputs(),
+                keep_breached: true, revisable: None, inputs: seat_inputs(&low.seat),
                 discharge: Box::new(move |t| {
                     let now = crate::bodies::epoch(t);
                     if held_aside(&shared.global, &seat_d, now) {
@@ -2258,12 +2303,6 @@ impl Sub {
         for f in st.flagged.iter().filter(|f| !low_seats.contains(f.seat.as_str())) {
             let seat_d = f.seat.clone();
             let pains_d = f.pains.clone();
-            let owned = match rows.as_ref() {
-                Some(Ok(r)) => Ok(self.shared.owned_mood(r, &seat_d, f.blocker.as_deref(), &pains_d)),
-                Some(Err(e)) => Err(e.clone()),
-                None => Err("no task union is bound here".into()),
-            };
-            let info = format!("{}{}", self.shared.owned_info_seat(&owned, rows.as_ref(), &seat_d), unowned_hint(&owned, &seat_d));
             let reason = f.blocker.clone().or_else(|| f.why.clone()).unwrap_or_else(|| "no reason".into());
             let said = pains_of(&reason);
             let unsaid: Vec<String> = f.pains.iter().filter(|p| !said.contains(p)).map(|p| format!("pain:{p}")).collect();
@@ -2273,6 +2312,13 @@ impl Sub {
             let owner = self.shared.trouble_keeper(&f.seat, &asks, now)
                 .or_else(|| keeper.clone().filter(|k| !k.eq_ignore_ascii_case(&f.seat)))
                 .map_or_else(|| lead.clone(), Ok);
+            let debtor = owner_name(&owner);
+            let owned = match rows.as_ref() {
+                Some(Ok(r)) => Ok(self.shared.owned_blocker(r, &seat_d, f.blocker.as_deref(), &pains_d, &debtor)),
+                Some(Err(e)) => Err(e.clone()),
+                None => Err("no task union is bound here".into()),
+            };
+            let info = format!("{}{}", self.shared.owned_info_seat(&owned, rows.as_ref(), &seat_d), unowned_hint(&owned, &seat_d));
             let to = self.shared.hearer(&owned, &f.seat, &owner);
             let why = format!("@{} check-in carries a blocker or pain ({reason}{pain_txt}); {info}{}", f.seat, unowned_why(&owner));
             let shared = Arc::clone(&self.shared);
@@ -2280,11 +2326,11 @@ impl Sub {
             let ob = Obligation {
                 id: format!("{PREFIX_BLOCKER}{}", f.seat), owner: owner_name(&owner), deadline,
                 remedy: REMEDY.into(), args: json!({"seat": f.seat, "rating": f.rating, "pains": f.pains, "lead": owner.as_ref().ok()}), why: why.clone(),
-                keep_breached: false, revisable: None, inputs: mood_inputs(),
+                keep_breached: false, revisable: None, inputs: seat_inputs(&seat_d),
                 discharge: Box::new(move |t| {
                     if let Ok(rows) = shared.rows() {
                         let words = shared.blocker_now(&seat_d, crate::bodies::epoch(t), blocker_d.as_deref());
-                        if let Some((id, owner)) = shared.owned_mood(&rows, &seat_d, words.as_deref(), &pains_d) {
+                        if let Some((id, owner)) = shared.owned_blocker(&rows, &seat_d, words.as_deref(), &pains_d, &debtor) {
                             shared.reply(&seat_d, &id, &owner)?;
                             return Ok(Some(format!("owned row exists: {id} (@{owner})")));
                         }
@@ -2296,7 +2342,12 @@ impl Sub {
             let news = owes_nobody(f.rating, &f.pains);
             let ends = if news { String::new() } else { format!(". Obligation {PREFIX_BLOCKER}{}", f.seat) };
             let body = format!("@{} check-in carries a blocker or pain ({reason}{pain_txt}); {info}{ends}", f.seat);
-            let opened = if news { Ok(false) } else { self.open_for(ob, &owned) };
+            // A check-in whose row was already said to the seat owes nothing again, over a restart or the row's close.
+            let had = matches!(owned, Ok(None)) && self.shared.had_row(&f.seat, &reason);
+            let opened = if news || had { Ok(false) } else { self.open_for(ob, &owned) };
+            if matches!(opened, Ok(true)) {
+                self.opener.opened_since(&format!("{PREFIX_BLOCKER}{}", f.seat), fleetd_infra::time::safe_system_time(f.at));
+            }
             let tag = if news { "FYI" } else { "ACT" };
             if let Err(e) = opened.and_then(|_| self.shared.route(tag, "blocker", &f.seat, &reason, f.at, &to, &body)) {
                 failed.push(format!("{PREFIX_BLOCKER}{}: {e}", f.seat));
@@ -2373,8 +2424,7 @@ impl Sub {
             }
         }
         if let (Some((rel_commit, rel_at)), Some(rows), Some(tell)) = (rel, rows.as_ref(), &self.shared.seams.tell) {
-            let tpl_raw = text(s, "mood.recheck_message");
-            let tpl = if tpl_raw.is_empty() { DEFAULT_RECHECK_MESSAGE } else { tpl_raw.as_str() };
+            let tpl = DEFAULT_RECHECK_MESSAGE;
             let rel_label: String = rel_commit.chars().take(10).collect();
             let (asks, unread) = match rows {
                 Ok(rows) => self.shared.cure_asks(st, rows, &rel_commit, rel_at),
@@ -2581,7 +2631,7 @@ fn post(tell: Option<&fleetd_bones::bnw::Tell>, b: &Breach) -> Answer {
     };
     let Some(tell) = tell else { return Answer::Done("post undelivered: no delivery is bound here".into()) };
     let waited = if b.id.starts_with(PREFIX_LOW) { "has no row from its keeper after 30 minutes" } else { "is still unaddressed after 24h" };
-    match tell(lead, &format!("[ACT] @{lead} {} {waited}: {}", b.id, b.why), &format!("mood/breach/{}", b.id)) {
+    match tell(lead, &format!("[FYI] @{lead} {} {waited}: {}", b.id, b.why), &format!("mood/breach/{}", b.id)) {
         Ok(()) => Answer::Done(format!("posted {lead}")),
         Err(e) => Answer::Done(format!("post undelivered: {e}")),
     }
@@ -2641,8 +2691,9 @@ fn occasion_ms(occasion: f64) -> i64 {
 const ASKROWS: &str = "mood-askrows.json";
 /// Under `<global>/.state`: `{seat or pain:<slug>: {words, at_ms, to, row}}`, what stands and whom it was told.
 const ROUTES: &str = "mood-routes.json";
-/// The [`ROUTES`] keys that keep the blocker words a ref row was first routed with.
 const ROW_WORDS: &str = "row:";
+/// What joins the row and the seat in a [`ROW_WORDS`] key.
+const ROW_WORDS_SEP: char = '/';
 const COMMENT_KEY: &str = "comment:";
 const ASK_SENT: &str = "ask:";
 
@@ -2650,9 +2701,11 @@ fn cause_key_for(seat: &str, pains: &[String]) -> String {
     pains.first().map_or_else(|| format!("seat:{}", seat.to_lowercase()), |p| format!("pain:{p}"))
 }
 
-/// The blocker words ref row `id` was first routed with.
 fn kept_words<'a>(kept: &'a Map<String, Value>, seat: &str, id: &str) -> Option<&'a str> {
-    kept.get(&format!("{ROW_WORDS}{id}")).or_else(|| kept.get(seat).filter(|r| r["row"] == id)).and_then(|r| r["words"].as_str())
+    kept.get(&format!("{ROW_WORDS}{id}{ROW_WORDS_SEP}{seat}"))
+        .or_else(|| kept.get(seat).filter(|r| r["row"] == id))
+        .or_else(|| kept.get(&format!("{ROW_WORDS}{id}")))
+        .and_then(|r| r["words"].as_str())
 }
 
 fn read_rows(global: &Path, name: &str) -> Map<String, Value> {
@@ -3056,10 +3109,7 @@ fn friction_window(
     let bypass_prefix = text(setting, "friction.bypass_prefix");
     let bypass_prefix = if bypass_prefix.is_empty() { "bypass:".to_owned() } else { bypass_prefix };
     let retain_days = num(setting, "friction.retain_days", 29.0).max(0.0) as i64;
-    let excluded: Vec<String> = setting("telemetry.exclude_project_prefixes")
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-        .unwrap_or_default();
+    let excluded = vec!["ax-sandbox-".to_owned()];
     // The verb windows whole days; the row's `mood.ask_facts_days` may be fractional, so the file window
     // rounds UP (a superset — each row's own `ts` still decides the count, exactly as the census folds it).
     let files = ledger::read_generations(&base, days.ceil() as i64, now, retain_days);
@@ -3456,7 +3506,6 @@ mod sub_cache_tests {
         let setting: Setting = Arc::new(|k: &str| match k {
             "alive.mood" => json!(true),
             "mood.lead_seat" => json!("lead-1"),
-            "mood.obligation_unanswered_asks" => json!(2),
             _ => Value::Null,
         });
         let (told, tell) = recorder();
@@ -3597,5 +3646,31 @@ mod sub_cache_tests {
         assert_eq!(program_of(Some(&rec(json!({"harness": "vendor-cli", "cli": "devin", "model": "devin/swe-2-flash"})))), "devin");
         assert_eq!(program_of(Some(&rec(json!({"harness": "claude-native", "model": "claude-opus-5-6[1m]"})))), "claude");
         assert_eq!(program_of(Some(&rec(json!({"harness": "claude-proxy", "provider": "local"})))), "qwen4");
+    }
+
+    #[test]
+    fn post_sends_fyi_not_act() {
+        use std::sync::Mutex;
+        let told = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let t_ref = Arc::clone(&told);
+        let tell: fleetd_bones::bnw::Tell = Arc::new(move |to: &str, body: &str, key: &str| {
+            t_ref.lock().unwrap().push((to.to_owned(), body.to_owned(), key.to_owned()));
+            Ok(())
+        });
+        let b = Breach {
+            id: "mood-low/seat-a",
+            owner: "seat-a",
+            args: &json!({"seat": "seat-a", "lead": "lead-1"}),
+            why: "@seat-a rated 1/5",
+        };
+        let answer = post(Some(&tell), &b);
+        assert!(matches!(answer, Answer::Done(_)), "post returns Done");
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 1, "tell was called once");
+        let (to, body, key) = &told[0];
+        assert_eq!(to, "lead-1", "told the lead");
+        assert!(body.starts_with("[FYI]"), "body starts with [FYI], not [ACT]: {body}");
+        assert!(!body.starts_with("[ACT]"), "body does not start with [ACT]");
+        assert_eq!(key, "mood/breach/mood-low/seat-a", "key names the breach");
     }
 }

@@ -1,111 +1,39 @@
 
 use crate::wire::{read_frame, write_frame, HelloRequest};
-use crate::{base64_encode, DEFAULT_MAX_FRAME_BYTES, DEFAULT_PROTO_VERSION};
+use crate::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_PROTO_VERSION};
 use fleetd_infra::crypto::{
-    dregg_seed_key, ed25519_public_key, hex_decode_lower, hex_encode, SDK_KEY_PATH,
+    derive_seat_ed25519, openssh_ed25519_private, openssh_ed25519_public_line,
 };
+#[cfg(test)]
+use fleetd_infra::crypto::{dregg_seed_key, ed25519_public_key, hex_encode, SDK_KEY_PATH};
 use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const SSH_ED25519_KIND: &[u8] = b"ssh-ed25519";
-const OPENSSH_KEY_MAGIC: &[u8] = b"openssh-key-v1\0";
+#[cfg(test)]
 const OPENSSH_PEM_LABEL: &str = "OPENSSH PRIVATE KEY";
 const DEFAULT_KEY_COMMENT: &[u8] = b"fleet-seat";
 const ADMIN_CLIENT_NAME: &str = "fabd/admin";
 const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
-fn ssh_string(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + data.len());
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(data);
-    out
-}
-
 pub fn openssh_private(seed: &[u8; 32], public: &[u8; 32], comment: &[u8]) -> String {
-    let mut public_blob = Vec::new();
-    public_blob.extend_from_slice(&ssh_string(SSH_ED25519_KIND));
-    public_blob.extend_from_slice(&ssh_string(public));
-
-    let check = u32::from_be_bytes([public[0], public[1], public[2], public[3]]).to_be_bytes();
-    let mut keypair = Vec::with_capacity(64);
-    keypair.extend_from_slice(seed);
-    keypair.extend_from_slice(public);
-
-    let mut section = Vec::new();
-    section.extend_from_slice(&check);
-    section.extend_from_slice(&check);
-    section.extend_from_slice(&ssh_string(SSH_ED25519_KIND));
-    section.extend_from_slice(&ssh_string(public));
-    section.extend_from_slice(&ssh_string(&keypair));
-    section.extend_from_slice(&ssh_string(comment));
-    let rem = section.len() % 8;
-    if rem != 0 {
-        for pad in 1..=(8 - rem) {
-            section.push(pad as u8);
-        }
-    }
-
-    let mut body = Vec::new();
-    body.extend_from_slice(OPENSSH_KEY_MAGIC);
-    body.extend_from_slice(&ssh_string(b"none"));
-    body.extend_from_slice(&ssh_string(b"none"));
-    body.extend_from_slice(&ssh_string(b""));
-    body.extend_from_slice(&1u32.to_be_bytes());
-    body.extend_from_slice(&ssh_string(&public_blob));
-    body.extend_from_slice(&ssh_string(&section));
-
-    let encoded = base64_encode(&body);
-    let mut out = format!("-----BEGIN {OPENSSH_PEM_LABEL}-----\n");
-    for chunk in encoded.as_bytes().chunks(70) {
-        if let Ok(line) = std::str::from_utf8(chunk) {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out.push_str(&format!("-----END {OPENSSH_PEM_LABEL}-----\n"));
-    out
+    openssh_ed25519_private(seed, public, comment)
 }
 
 pub fn public_line(public: &[u8; 32]) -> String {
-    let mut blob = Vec::new();
-    blob.extend_from_slice(&ssh_string(SSH_ED25519_KIND));
-    blob.extend_from_slice(&ssh_string(public));
-    format!("ssh-ed25519 {}", base64_encode(&blob))
+    openssh_ed25519_public_line(public)
 }
 
 /// Write `identity` (`0600`) and `identity.pub` from a fleet `<seat>.json` key file.
 pub fn write_from_seat(seat_file: &Path, identity: &Path) -> Result<String, String> {
     let raw = fleetd_infra::fs::read_regular(seat_file)
         .map_err(|e| format!("fab: read {}: {e}", seat_file.display()))?;
-    let doc: Value = serde_json::from_slice(&raw)
-        .map_err(|e| format!("fab: parse {}: {e}", seat_file.display()))?;
-    let seed_hex = doc
-        .get("seed_hex")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("fab: {}: missing seed_hex", seat_file.display()))?;
-    let recorded_pub = doc
-        .get("public_key_hex")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let master_vec = hex_decode_lower(&seed_hex.to_ascii_lowercase())
-        .ok_or_else(|| format!("fab: {}: invalid seed_hex", seat_file.display()))?;
-    let master: [u8; 64] = master_vec
-        .try_into()
-        .map_err(|_| format!("fab: {}: seed_hex must be 64 bytes", seat_file.display()))?;
-    let seed = dregg_seed_key(&master, SDK_KEY_PATH);
-    let public = ed25519_public_key(&seed);
-    if hex_encode(&public) != recorded_pub {
-        return Err(format!(
-            "fab: {}: the seed does not derive the recorded public key",
-            seat_file.display()
-        ));
-    }
+    let (seed, public) = derive_seat_ed25519(&raw)
+        .map_err(|e| format!("fab: {}: {e}", seat_file.display()))?;
     let priv_pem = openssh_private(&seed, &public, DEFAULT_KEY_COMMENT);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true).mode(0o600);
@@ -432,72 +360,6 @@ pub fn cmd_client_init(args: &[String]) -> i32 {
             1
         }
     }
-}
-
-pub fn cmd_follow(args: &[String]) -> i32 {
-    let run = || -> Result<Value, String> {
-        let (sock_opt, rest) = take_opt(args, "--socket")?;
-        let (proj_opt, rest) = take_opt(&rest, "--project")?;
-        let (job_opt, rest) = take_opt(&rest, "--job")?;
-        let (token, rest) = take_opt(&rest, "--token")?;
-        let (timeout_opt, rest) = take_opt(&rest, "--timeout-ms")?;
-        if !rest.is_empty() { return Err(format!("fab: unexpected follow arg '{}'", rest[0])); }
-        let (sock, project, job) = (sock_opt.ok_or("fab: follow requires --socket")?, proj_opt.ok_or("fab: follow requires --project")?, job_opt.ok_or("fab: follow requires --job")?);
-        let timeout_ms: u64 = timeout_opt.as_deref().and_then(|s| s.parse().ok()).unwrap_or(crate::DEFAULT_JOB_WAIT_MAX_MS);
-        let dial = |tok: &Option<String>| -> Result<(UnixStream, Vec<String>), String> {
-            let mut s = fleetd_infra::accept::connect(Path::new(&sock)).map_err(|e| format!("fab: connect {sock}: {e}"))?;
-            let _ = s.set_read_timeout(Some(ADMIN_IO_TIMEOUT)); let _ = s.set_write_timeout(Some(ADMIN_IO_TIMEOUT));
-            write_frame(&mut s, &HelloRequest { op: "hello".into(), proto: DEFAULT_PROTO_VERSION, client: ADMIN_CLIENT_NAME.into(), token: tok.clone(), features: Vec::new(), requires: Vec::new(), extra: Default::default() }, DEFAULT_MAX_FRAME_BYTES).map_err(|e| format!("fab: hello write: {e}"))?;
-            let ack: Value = read_frame(&mut s, DEFAULT_MAX_FRAME_BYTES).map_err(|e| format!("fab: hello read: {e}"))?;
-            if ack.get("ok").and_then(Value::as_bool) != Some(true) { return Err(format!("fab: hello refused: {ack}")); }
-            Ok((s, ack.get("features").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()))
-        };
-        let (mut stream, feats) = dial(&token)?;
-        let mut seen = Value::Null;
-        if feats.iter().any(|f| f == crate::WAIT_MUX_FEATURE) && feats.iter().any(|f| f == crate::WAIT_MUX_FOLLOW_FEATURE) {
-            write_frame(&mut stream, &json!({"op": crate::WAIT_MUX_OP, "project": project}), DEFAULT_MAX_FRAME_BYTES).map_err(|e| format!("fab: mux open: {e}"))?;
-            let open: Value = read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).map_err(|e| format!("fab: mux open read: {e}"))?;
-            if open.get("ok").and_then(Value::as_bool) != Some(true) { return Err(format!("fab: mux open refused: {open}")); }
-            for id in 1u64.. {
-                write_frame(&mut stream, &json!({"op": "wait", "id": id, "job": &job, "seen_revision": &seen, "timeout_ms": timeout_ms}), DEFAULT_MAX_FRAME_BYTES).map_err(|e| format!("fab: mux wait: {e}"))?;
-                let reply: Value = read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).map_err(|e| format!("fab: mux reply: {e}"))?;
-                if reply.get("ok").and_then(Value::as_bool) != Some(true) { return Err(format!("fab: mux wait refused: {reply}")); }
-                if reply["job"]["terminal"] == json!(true) { return Ok(reply); }
-                seen = reply["job"]["revision"].clone();
-            }
-        }
-        let mut first = Some(stream);
-        loop {
-            let mut s = match first.take() { Some(s) => s, None => dial(&token)?.0 };
-            write_frame(&mut s, &json!({"op": "job.wait", "project": &project, "job": &job, "seen_revision": &seen, "timeout_ms": timeout_ms}), DEFAULT_MAX_FRAME_BYTES).map_err(|e| format!("fab: wait write: {e}"))?;
-            let reply: Value = read_frame(&mut s, DEFAULT_MAX_FRAME_BYTES).map_err(|e| format!("fab: wait read: {e}"))?;
-            if reply.get("ok").and_then(Value::as_bool) != Some(true) { return Err(format!("fab: wait refused: {reply}")); }
-            if reply["job"]["terminal"] == json!(true) { return Ok(reply); }
-            seen = reply["job"]["revision"].clone();
-        }
-    };
-    match run() { Ok(doc) => { println!("{doc}"); 0 } Err(msg) => { eprintln!("{msg}"); 1 } }
-}
-
-pub fn fold_modules(command: &[String], bound: usize) -> Vec<String> {
-    if command.len() <= bound || command.len() < 3 || command[1] != "-m" || command[2] != "tests" {
-        return command.to_vec();
-    }
-    let is_mod_word = |w: &str| {
-        !w.is_empty() && w.split('.').all(|seg| {
-            let mut cs = seg.chars();
-            cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
-    let names = &command[3..];
-    if !names.is_empty() && names.iter().all(|n| is_mod_word(n)) {
-        return vec![command[0].clone(), command[1].clone(), command[2].clone(), "--modules".to_owned(), names.join(" ")];
-    }
-    command.to_vec()
-}
-
-pub fn fold_modules_with_policy(command: &[String], cfg: &crate::FabConfig) -> Vec<String> {
-    fold_modules(command, cfg.max_argv_items)
 }
 
 #[cfg(test)]

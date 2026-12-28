@@ -24,6 +24,7 @@ pub mod codex_pool_policy;
 pub mod codexreset;
 pub mod computer_use;
 pub mod crypto;
+pub mod curlcfg;
 pub mod cv;
 pub mod device_map;
 pub mod duties;
@@ -33,7 +34,6 @@ pub mod fabhome;
 /// A stat-keyed cache of whole and tail file reads: an unchanged file's second read moves 0 bytes.
 #[cfg(unix)]
 pub mod filecache;
-pub mod fire_stops;
 #[cfg(unix)]
 pub mod frame;
 pub mod friction;
@@ -42,10 +42,13 @@ pub mod glob;
 pub mod gitstore;
 #[cfg(unix)]
 pub mod guardhooks;
+pub mod guardmodes;
 #[cfg(unix)]
 pub mod hand_start;
 #[cfg(unix)]
 pub mod heap;
+#[cfg(unix)]
+pub mod heapsites;
 pub mod helperplaces;
 pub mod http;
 pub mod install_kind;
@@ -53,6 +56,7 @@ pub mod install_kind;
 pub mod isolation;
 pub mod intent;
 pub mod launchflags;
+pub mod startmode;
 pub mod json;
 #[cfg(unix)]
 pub mod ledger;
@@ -60,6 +64,7 @@ pub mod ledger;
 pub mod ledger_resume;
 pub mod lines;
 pub mod localread;
+pub mod os_user;
 pub mod roomstatus;
 // The one wait for an event (rust/testsupport/wait.rs); `wait` is this crate's own module.
 #[cfg(test)]
@@ -94,6 +99,7 @@ pub mod notary_chain;
 pub mod notary_receipt;
 pub mod owner_wait;
 pub mod ownerwords;
+pub mod pair_room;
 pub mod panetyped;
 pub mod parts;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -104,6 +110,7 @@ pub mod phoneline;
 pub mod pushproof;
 pub mod pyjson;
 pub mod reading;
+pub mod refcheck;
 pub mod release_estate;
 pub mod seatkeeps;
 pub mod regex;
@@ -133,6 +140,7 @@ pub mod stepins;
 #[cfg(unix)]
 pub mod tail;
 pub mod taskid;
+pub mod teamstyle;
 pub mod scoped_words;
 pub mod time;
 pub mod toolhint;

@@ -18,6 +18,13 @@ const CRATE_DIRS: &str = "spawn_door.lastgood.crate_dirs";
 /// The last builders read out of a repository's history: the newest `HOLDER_WINDOW` commits, bounded so a
 /// pathological repository never swells the read.
 const HOLDER_WINDOW: usize = 5000;
+/// Words too common to name a keeper: in `fleet expert who` and in chat a match of these alone names nobody.
+pub const WEAK_WORDS: &[&str] = &[
+    "agent", "agents", "again", "against", "behind", "call", "capacity", "change", "chat", "check",
+    "checks", "console", "door", "files", "fleet", "given", "goes", "land", "landing", "line", "list",
+    "live", "main", "new", "now", "old", "one", "page", "row", "rows", "run", "say", "seat", "seats",
+    "stands", "system", "test", "tests", "time", "whole", "words", "work",
+];
 /// The whole holder read, past which the lookup answers no holder (the path still names its lead).
 const HOLDER_TIMEOUT: Duration = Duration::from_secs(3);
 /// The trailer output cap: one line per commit of one word, so `HOLDER_WINDOW` never reaches it.
@@ -32,9 +39,11 @@ const FILLER: [&str; 26] = ["the", "and", "what", "which", "who", "whose", "how"
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Claim {
     pub seat: String,
-    paths: Vec<String>,
-    words: BTreeSet<String>,
-    programs: BTreeSet<String>,
+    pub paths: Vec<String>,
+    /// The words that name something, kept for a lookup; the chart shows the area's own words, never these.
+    pub words: BTreeSet<String>,
+    /// The programs the area names after `programs:`.
+    pub programs: BTreeSet<String>,
     /// The checkout the seat's own record stands in (`worktree` of the record), which a relative `paths` beginning is
     /// read in. None where the record names no checkout: then its beginnings are read against the repository asked about.
     repo: Option<PathBuf>,
@@ -115,7 +124,7 @@ fn holder_cache() -> &'static Mutex<Vec<HolderRead>> {
 }
 
 /// The seat the last builders of `top`'s history name: the `Fleet-Seat` trailer of the newest `HOLDER_WINDOW` commits, counted among the seats whose record names them expert or lead ([`expert_or_lead`]), the most-built of those answering (a tie says TWO, never settled here).
-fn holder_of(top: &Path, state_root: &Path) -> Option<Keeper> {
+fn holder_of(global: &Path, top: &Path, state_root: &Path) -> Option<Keeper> {
     let head = resolve_ref_sha_no_spawn(top, "HEAD")?;
     let repo = repo_of(top)?;
     let mut cache = holder_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -125,20 +134,22 @@ fn holder_of(top: &Path, state_root: &Path) -> Option<Keeper> {
         return Some(hit.keeper);
     }
     drop(cache);
-    let keeper = read_holders(top, &head, state_root)?;
+    let keeper = read_holders(global, top, &head, state_root)?;
     let mut cache = holder_cache().lock().unwrap_or_else(|e| e.into_inner());
     hold_newest(&mut cache, HOLDER_CACHE_CAP, HolderRead { repo, head, keeper: keeper.clone() }, |old, new| old.repo == new.repo && old.head == new.head);
     Some(keeper)
 }
 
-/// Whether `seat`'s record names it expert or lead: the one holder a repository's history may answer.
-fn expert_or_lead(state_root: &Path, seat: &str) -> bool {
+/// Whether `seat` is an expert or leads its project: the one holder a repository's history may answer.
+fn expert_or_lead(global: &Path, state_root: &Path, seat: &str) -> bool {
     let record: Map<String, Value> = match read_bounded(&state_root.join(format!("seats/{seat}.json")), RECORD_MAX_BYTES) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(_) => return true,
     };
     match record.get("role").and_then(Value::as_str) {
-        Some(role) => role.trim().eq_ignore_ascii_case("expert") || role.trim().eq_ignore_ascii_case("lead"),
+        Some(role) if role.trim().eq_ignore_ascii_case("expert") => true,
+        Some(role) if role.trim().eq_ignore_ascii_case("lead") => crate::duty::leads(global, seat, &record),
+        Some(_) => false,
         None => true,
     }
 }
@@ -146,7 +157,7 @@ fn expert_or_lead(state_root: &Path, seat: &str) -> bool {
 /// The trailer reading itself: `git log` over the newest `HOLDER_WINDOW` commits of `head`, one word per commit, counted
 /// per seat name. A seat that is not a seat name is no builder, never a sentence; a builder whose record names it
 /// neither expert nor lead counts for no holder ([`expert_or_lead`]).
-fn read_holders(top: &Path, head: &str, state_root: &Path) -> Option<Keeper> {
+fn read_holders(global: &Path, top: &Path, head: &str, state_root: &Path) -> Option<Keeper> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(QUIET_GIT)
         .arg("-C").arg(top)
@@ -160,7 +171,7 @@ fn read_holders(top: &Path, head: &str, state_root: &Path) -> Option<Keeper> {
     let done = fleetd_infra::child::capped(&mut cmd, None, HOLDER_TIMEOUT, HOLDER_OUT_CAP).ok()?;
     if !done.finished() || !done.ok() { return None; }
     let mut counts: Vec<(String, usize)> = Vec::new();
-    for seat in done.out_text().lines().flat_map(|line| line.split(',')).map(str::trim).filter(|s| valid_name(s) && expert_or_lead(state_root, s)) {
+    for seat in done.out_text().lines().flat_map(|line| line.split(',')).map(str::trim).filter(|s| valid_name(s) && expert_or_lead(global, state_root, s)) {
         match counts.iter().position(|(name, _)| name == seat) {
             Some(i) => counts[i].1 += 1,
             None => counts.push((seat.to_owned(), 1)),
@@ -173,7 +184,7 @@ fn read_holders(top: &Path, head: &str, state_root: &Path) -> Option<Keeper> {
     if top_seats.len() > 1 {
         return Some(Keeper::Two { seats: top_seats.iter().map(|s| (*s).to_owned()).collect() });
     }
-    Some(Keeper::One { seat: top_seats[0].to_owned(), why: format!("built most of the last {most}") })
+    Some(Keeper::One { seat: top_seats[0].to_owned(), why: format!("built {most} of the last {HOLDER_WINDOW} commits, the most of any expert or lead") })
 }
 
 impl Claim {
@@ -398,7 +409,12 @@ impl Realms<'_> {
                 None, |p| format!("claims {p}"));
             if found == Keeper::Nobody {
                 if let Some(top) = &top {
-                    if let Some(held) = holder_of(top, self.state_root) { return held; }
+                    if let Some(mut held) = holder_of(self.global, top, self.state_root) {
+                        if let Keeper::One { why, .. } = &mut held {
+                            if !top.join(&path).exists() { why.push_str("; no such path here"); }
+                        }
+                        return held;
+                    }
                 }
             }
             return found;
@@ -435,7 +451,7 @@ impl Realms<'_> {
     /// whichever project named it, and a lead of the wrong project is worse than no lead, because an alarm sent to it
     /// looks taken.
     fn own_lead(&self, project: &str) -> Option<String> {
-        let lead = crate::duty::project_lead(self.global, project).ok().flatten()?;
+        let lead = crate::standin::lead_now(self.global, project, self.now).ok().flatten()?;
         (!lead.is_empty()).then(|| lead::reached(self.global, self.chat_dir, &lead, self.now)).flatten()
     }
 
@@ -476,7 +492,9 @@ impl Realms<'_> {
     /// The whole answer to one ask, for a verb: `said` is its line. `state` reads how a seat stands now, as `fleet seat list`
     /// says it.
     pub fn answer(&self, claims: &[Claim], ask: &str, cwd: Option<&Path>, project: Option<&str>, state: &dyn Fn(&str) -> Option<String>) -> Value {
-        let found = self.keeper(claims, ask, cwd);
+        // A question asked here names nobody by a common word; an alarm's own lookup still may ("agents", "seats").
+        let claims: Vec<Claim> = claims.iter().cloned().map(|mut c| { c.words.retain(|w| !WEAK_WORDS.contains(&w.as_str())); c }).collect();
+        let found = self.keeper(&claims, ask, cwd);
         let with = |seat: &str| state(seat).map_or_else(|| seat.to_owned(), |s| format!("{seat} [{s}]"));
         let lies = self.path_of(ask, cwd).and_then(|(top, _)| top);
         let lead = || self.lead_of(lies.as_deref(), cwd, project);
@@ -704,13 +722,25 @@ mod tests {
         assert_eq!(keeper_of(&home.0, Some(&missing_other), &["crates/app-land/x.rs"]), None);
     }
 
+    // danger: reached-people: a common word alone ("fleet") sent `expert who` to a seat that keeps something else
+    #[test]
+    fn a_common_word_alone_names_no_keeper() {
+        let home = home("weak", &[]);
+        let state_root = home.0.join("state");
+        let realms = Realms { global: &home.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
+        let claims = [Claim::of("orca-expert", "fleet orca"), Claim::of("seats-expert", "creds wake")];
+        let who = |ask: &str| realms.answer(&claims, ask, None, None, &|_| None)["keeper"].clone();
+        assert_eq!(who("the fleet command"), Value::Null);
+        assert_eq!(who("fleet creds"), "seats-expert");
+    }
+
     // danger: reached-people: at a tie in words the question goes to the seat holding its last word, which names the
     // thing; when both hold it the tie stands.
     #[test]
     fn a_tie_in_words_goes_to_the_seat_holding_the_last_word() {
         const LIVE: &[(&str, &str)] = &[
-            ("fleet-demosb-claude", "rust/crates/fleetd-console | the console, every page, chat and melds, the voice call and its page, notify; programs: ask-close voice-front"),
-            ("demovc-claude", "local models, their engines and gates, training, speech engines: hearing, speaking, and their server; programs: gpu-seat-watch vllm-canary"),
+            ("fleet-demotb-claude", "rust/crates/fleetd-console | the console, every page, chat and melds, the voice call and its page, notify; programs: ask-close voice-front"),
+            ("democd-claude", "local models, their engines and gates, training, speech engines: hearing, speaking, and their server; programs: gpu-seat-watch vllm-canary"),
         ];
         let who = |realms: &Realms, claims: &[Claim], ask: &str| match realms.keeper(claims, ask, None) {
             Keeper::One { seat, .. } => seat,
@@ -722,8 +752,8 @@ mod tests {
         let realms = Realms { global: &live_home.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
         let claims = realms.claims();
         assert_eq!(claims.len(), 2, "the two live records must be read");
-        for (ask, seat) in [("voice models", "demovc-claude"), ("voice", "fleet-demosb-claude"), ("voice call", "fleet-demosb-claude"),
-            ("voice page", "fleet-demosb-claude"), ("speech engine", "demovc-claude")] {
+        for (ask, seat) in [("voice models", "democd-claude"), ("voice", "fleet-demotb-claude"), ("voice call", "fleet-demotb-claude"),
+            ("voice page", "fleet-demotb-claude"), ("speech engine", "democd-claude")] {
             assert_eq!(who(&realms, &claims, ask), seat, "{ask}");
         }
 
@@ -742,21 +772,21 @@ mod tests {
         let h = home(
             "keeps-area",
             &[
-                ("fleet-demosb-claude", "rust/crates/fleetd-console rust/crates/fleetd-actuators/src/notify | the console, notify"),
-                ("fleet-demofc", "rust/crates/fleetd-hooks | hook facts"),
+                ("fleet-demotb-claude", "rust/crates/fleetd-console rust/crates/fleetd-actuators/src/notify | the console, notify"),
+                ("fleet-demojc", "rust/crates/fleetd-hooks | hook facts"),
                 ("no-area-seat", ""),
             ],
         );
         let state_root = h.0.join("state");
         let realms = Realms { global: &h.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
-        assert!(realms.keeps_area("fleet-demosb-claude", "console"));
-        assert!(realms.keeps_area("FLEET-DEMOSB-CLAUDE", "console"));
-        assert!(realms.keeps_area("fleet-demosb-claude", "notify"));
-        assert!(realms.keeps_area("fleet-demofc", "hooks"));
-        assert!(!realms.keeps_area("fleet-demofc", "console"));
+        assert!(realms.keeps_area("fleet-demotb-claude", "console"));
+        assert!(realms.keeps_area("FLEET-DEMOTB-CLAUDE", "console"));
+        assert!(realms.keeps_area("fleet-demotb-claude", "notify"));
+        assert!(realms.keeps_area("fleet-demojc", "hooks"));
+        assert!(!realms.keeps_area("fleet-demojc", "console"));
         assert!(!realms.keeps_area("no-area-seat", "console"));
-        assert!(!realms.keeps_area("fleet-demosb-claude", "hooks"));
-        assert!(!realms.keeps_area("fleet-demosb-claude", "../console"));
+        assert!(!realms.keeps_area("fleet-demotb-claude", "hooks"));
+        assert!(!realms.keeps_area("fleet-demotb-claude", "../console"));
         assert!(!realms.keeps_area("", "console"));
 
         // Tie on the same crate path fails closed for BOTH claimants.
@@ -772,16 +802,16 @@ mod tests {
         assert!(!tied_realms.keeps_area("seat-b", "console"));
 
         // Archived keeper fails closed.
-        let arch = home("keeps-area-arch", &[("fleet-demosb-claude", "rust/crates/fleetd-console | console")]);
-        let arch_path = crate::record::archive_path(&arch.0, "fleet-demosb-claude");
+        let arch = home("keeps-area-arch", &[("fleet-demotb-claude", "rust/crates/fleetd-console | console")]);
+        let arch_path = crate::record::archive_path(&arch.0, "fleet-demotb-claude");
         std::fs::create_dir_all(arch_path.parent().unwrap()).unwrap();
         std::fs::write(
             &arch_path,
-            json!({"v": 1, "seat": "fleet-demosb-claude", "by": "admin", "because": "retired", "at": 1}).to_string(),
+            json!({"v": 1, "seat": "fleet-demotb-claude", "by": "admin", "because": "retired", "at": 1}).to_string(),
         )
         .unwrap();
         let arch_realms = Realms { global: &arch.0, state_root: &arch.0.join("state"), chat_dir: None, setting: &setting, now: 0.0 };
-        assert!(!arch_realms.keeps_area("fleet-demosb-claude", "console"));
+        assert!(!arch_realms.keeps_area("fleet-demotb-claude", "console"));
     }
 
     /// One commit in `repo`, stamped with `seat`'s `Fleet-Seat` trailer, over a file named `name`.
@@ -823,7 +853,7 @@ mod tests {
         let realms = Realms { global: &home.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
         let claims = realms.claims();
         let ask = repo.join("a").display().to_string();
-        assert_eq!(realms.keeper(&claims, &ask, Some(&repo)), Keeper::One { seat: "majority-seat".into(), why: "built most of the last 3".into() }, "{ask}");
+        assert_eq!(realms.keeper(&claims, &ask, Some(&repo)), Keeper::One { seat: "majority-seat".into(), why: "built 3 of the last 5000 commits, the most of any expert or lead; no such path here".into() }, "{ask}");
         // (2) A tie says TWO, never settled here: the experts' meld settles it.
         let (tied, _) = built_home("holders-tie", &[("a", Some("seat-a")), ("b", Some("seat-b"))]);
         let tied_realms = Realms { global: &tied.0, state_root: &tied.0.join("state"), chat_dir: None, setting: &setting, now: 0.0 };
@@ -847,7 +877,7 @@ mod tests {
         std::fs::write(roled.0.join("state/seats/the-expert.json"), json!({"v": 2, "seat": "the-expert", "role": "expert"}).to_string()).unwrap();
         let roled_realms = Realms { global: &roled.0, state_root: &roled.0.join("state"), chat_dir: None, setting: &setting, now: 0.0 };
         let ask = repo.join("a").display().to_string();
-        assert_eq!(roled_realms.keeper(&roled_realms.claims(), &ask, Some(&repo)), Keeper::One { seat: "the-expert".into(), why: "built most of the last 1".into() }, "{ask}");
+        assert_eq!(roled_realms.keeper(&roled_realms.claims(), &ask, Some(&repo)), Keeper::One { seat: "the-expert".into(), why: "built 1 of the last 5000 commits, the most of any expert or lead; no such path here".into() }, "{ask}");
         // (6) A worker built all of it and no expert or lead built any: nobody answers, and the path still names its
         // lead — the filter excluded, it did not read no trailer.
         let (allworker, repo) = built_home("holders-allworker", &[("a", Some("busy-worker")), ("b", Some("busy-worker"))]);

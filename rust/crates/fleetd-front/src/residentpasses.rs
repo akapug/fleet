@@ -34,15 +34,6 @@ impl Setting {
             .map(|(v, _)| fleetd_store::settings::val::to_serde(&v))
     }
 
-    /// The value from the fab settings product (`shipped_fab.json` + fab overrides), or None when unknown or unbound.
-    pub fn found_fab(&self, key: &str) -> Option<Value> {
-        self.0
-            .fold()
-            .get("fab")
-            .and_then(|p| p.lookup(key, None))
-            .map(|(v, _)| fleetd_store::settings::val::to_serde(&v))
-    }
-
     pub fn value(&self, key: &str) -> Value {
         self.found(key).unwrap_or(Value::Null)
     }
@@ -130,11 +121,18 @@ fn cv_listing(every: f64, exe: &str, run: impl FnOnce(&str) -> Result<Vec<Value>
     })
 }
 
+/// Number of sessions listed per cv poll.
+const CV_ROWS: u64 = 200;
+/// Seconds until the cv source retries after a busy lock refusal.
+const CV_BUSY_RETRY_S: f64 = 60.0;
+/// Minutes main may stay red before the landing probe reads red.
+const MAIN_RED_AFTER_MIN: f64 = 20.0;
+
 impl Body for CvSource {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let every = fleetd_infra::settings_read::off_if_unread(self.setting.num("bones.cv.every_s"));
-        let rows = self.setting.num_or_shipped("bones.cv.rows").max(1.0) as u64;
-        let timeout = fleetd_infra::time::safe_duration_secs(self.setting.num_or_shipped("bones.read_timeout_s").max(1.0));
+        let rows = CV_ROWS;
+        let timeout = std::time::Duration::from_secs(fleetd_bones::settings::READ_TIMEOUT_S);
         let exe = fleetd_infra::settings_read::off_if_unread(self.setting.text("sessions.cv_exe"));
         let tmpdir = self.setting.text("sessions.cv_tmpdir");
         let argv = ["ls", "--json", "--limit"].iter().map(|s| (*s).to_owned()).chain([rows.to_string()]).collect::<Vec<_>>();
@@ -162,7 +160,7 @@ impl Body for CvSource {
         for s in &seen {
             ctx.emit_at("session.seen", &s.key(), s.data(), fleetd_infra::time::safe_system_time(s.updated.max(0.0)));
         }
-        let retry = self.setting.num_or_shipped("bones.cv.busy_retry_s").max(1.0);
+        let retry = CV_BUSY_RETRY_S;
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(if busy { retry.min(every) } else { every }));
         match why {
             Some(why) => Outcome::Failed(why),
@@ -533,7 +531,9 @@ fn run_beacon_pass_once(
     let mut failed = posted.failure();
     let mut moved = posted.moved();
     let mut parts = posted.parts.clone();
-    let after_s = fleetd_infra::settings_read::off_if_unread(setting.num("beacons.deaf_wake_after_min")) * 60.0;
+    /// Minutes a seat stays DEAF before the beacon pass wakes/pages its lead (prior default `beacons.deaf_wake_after_min`).
+    const DEAF_WAKE_AFTER_MIN: f64 = 10.0;
+    let after_s = DEAF_WAKE_AFTER_MIN * 60.0;
     // A held seat's waiting rows reach its lead unless seats.rest_rows_to says hold (fleetd-seats duty.rs ROWS_TO_KEY).
     let rows_to = setting.text_or_shipped(fleetd_seats::duty::ROWS_TO_KEY);
     let held_to_lead = rows_to.trim() == "lead";
@@ -595,9 +595,9 @@ pub struct BeaconPass {
 
 impl Body for BeaconPass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let every = self.setting.num_or_shipped("beacons.pass_every_s").max(60.0);
+        let every = fleetd_chat::attendance::PASS_EVERY_S.max(60.0);
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
-        if self.setting.value("beacons.pass_enabled").as_bool() != Some(true) {
+        if !fleetd_chat::attendance::PASS_ENABLED {
             return Outcome::Unchanged;
         }
         let BeaconPass { roots, setting, chat, poster, worker, reach_seams, reroute } = self;
@@ -671,7 +671,7 @@ impl Body for ProxyAddrPass {
 fn proxy_lead(roots: &Roots, seat: &str) -> String {
     let project = roots.seats.seat_record(seat).ok().flatten()
         .and_then(|record| record.get("project").and_then(Value::as_str).map(str::to_owned));
-    project.and_then(|p| fleetd_seats::duty::project_lead(&roots.global, &p).ok().flatten()).unwrap_or_else(|| seat.to_owned())
+    project.and_then(|p| fleetd_seats::standin::lead_now(&roots.global, &p, fleetd_store::time::now()).ok().flatten()).unwrap_or_else(|| seat.to_owned())
 }
 
 fn proxyaddr_watcher(roots: &Roots, setting: &Setting) -> Result<fleetd_housekeeping::proxyaddr::Watcher, String> {
@@ -692,7 +692,7 @@ fn proxyaddr_watcher(roots: &Roots, setting: &Setting) -> Result<fleetd_housekee
         let key = format!("proxyaddr-crashed:{seat}:{}:{}", row["address"].as_str().unwrap_or(""), fleetd_bones::clock::now_utc().as_unix_f64() as i64);
         machine_post(&alert_roots, fleetd_seats::seatevents::SENDER, &alert_room, &text, &key).map(|_| ())
     }));
-    if setting.value("proxyanswers.enabled").as_bool() == Some(true) {
+    {
         let lead_roots = roots.clone();
         let notify: proxyanswers::NotifyLead = Box::new(move |seat: &str, text: &str| {
             let lead = proxy_lead(&lead_roots, seat);
@@ -715,6 +715,7 @@ fn proxyaddr_watcher(roots: &Roots, setting: &Setting) -> Result<fleetd_housekee
     }
 }
 
+/// native-only: whether the ledger file is there, no row
 fn mount_proxyaddr(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting) -> Result<(), String> {
     let every = setting.num_or_shipped("proxyaddr.sweep_s").max(0.5);
     let live = fleetd_tasks::settings::Settings::load(&roots.global).is_ok_and(|st| roots.global.join(&st.ledger_file).is_file());
@@ -1006,11 +1007,9 @@ pub(crate) fn mount_incidents_pass(
         .then(|| format!("{}:{console_port}", tailnet_bind.trim()));
 
     let landing = stands.map(|held| {
-        let after = setting.clone();
         Arc::new(move |now: f64| {
-            let after_min = after.num("bones.red.after_min").unwrap_or(20.0);
             let held = fleetd_bones::clock::hold(&held);
-            [held.still(now), held.main_red(now, after_min)].map(|(well, said)| match well {
+            [held.still(now), held.main_red(now, MAIN_RED_AFTER_MIN)].map(|(well, said)| match well {
                 Some(true) => ProbeReading::green(said),
                 Some(false) => ProbeReading::red(said),
                 None => ProbeReading::unknown(said),
@@ -1167,19 +1166,17 @@ pub(crate) fn mount_incidents_pass(
         let green: fleetd_bones::flips::Green = Arc::new(move || snapshot_is_green(&snap, &k_s));
         let owner = flip_setting.text("incidents.lead_seat").unwrap_or_else(|| "incidents".into());
         let decision = flips.hold(&bones_for_flip, key, opened, now, window_s, &owner, green, Vec::new());
-        let unread_max_s = flip_setting.num_or_shipped("incidents.flip_unread_max_s").max(0.0);
-        flip_hold_active(&decision, opened, now, unread_max_s)
+        const FLIP_UNREAD_MAX_S: f64 = 180.0;
+        flip_hold_active(&decision, opened, now, FLIP_UNREAD_MAX_S)
     });
 
-    let growth_setting = setting.clone();
     let growth_global = global.clone();
     let task_growth: fleetd_housekeeping::incidents::TaskGrowthFn = Arc::new(move |now: f64| {
-        let window_s = growth_setting.num_or_shipped("incidents.tasks_growing.window_s").max(1.0);
-        let growth = fleetd_tasks::burn::per_project(&tasks, now, window_s)?;
+        let growth = fleetd_tasks::burn::per_project(&tasks, now, fleetd_housekeeping::incidents::TASKS_GROWING_WINDOW_S)?;
         growth
             .into_iter()
             .map(|(project, fig)| {
-                let lead = fleetd_seats::duty::project_lead(&growth_global, &project).unwrap_or(None);
+                let lead = fleetd_seats::standin::lead_now(&growth_global, &project, now).unwrap_or(None);
                 Ok(ProjectGrowth { project, opened: fig.opened(), ended: fig.ended(), open: fig.open(), lead })
             })
             .collect()
@@ -1330,7 +1327,7 @@ pub fn mount_chat_flush(bones: &fleetd_bones::Bones, global: &Path, chat: Arc<fl
 
 /// Mount the attended beacon pass over duty 9's own census (`chat`, built after the duty 2 passes).
 pub fn mount_beacon_pass(bones: &fleetd_bones::Bones, roots: &Roots, chat: Arc<fleetd_chat::ChatDuty>, setting: &Setting, reroute: Option<ReviewDoor>) -> Result<(), String> {
-    let every = setting.num_or_shipped("beacons.pass_every_s").max(60.0);
+    let every = fleetd_chat::attendance::PASS_EVERY_S.max(60.0);
     // The dots pass (fleetd-seats seatdots.rs) asks this keeper for one seat at once, through the pass's own pane side.
     let (asked, how, keeper) = (roots.clone(), setting.clone(), Arc::clone(&chat));
     roots.seats.bind_keeper(Arc::new(move |seat: &str| {
@@ -1528,8 +1525,8 @@ impl fleetd_seats::goalrearm::Seams for GoalRearmSeams<'_> {
                 .map(|idx| self.records[idx].1.clone())
                 .unwrap_or_default()
         };
-        let working = self.setting.num_or_shipped(fleetd_seats::working::WORKING_WRITE_S);
-        let (state, _) = fleetd_seats::gather::session_hook_turn(global, session, now, &record, owing, recent, tail, working);
+        let working = fleetd_seats::working::WORKING_WRITE_DEFAULT_S;
+        let (state, _) = fleetd_seats::gather::session_hook_turn(global, session, now, &record, owing, recent, self.setting.num_or_shipped("seats.turn_stall_s"), tail, working);
         let ended = fleetd_seats::gather::hook_edges(global, session, now)
             .and_then(|(_, _, ended)| ended)
             .or_else(|| read_json(&fleetd_seats::gather::counters_path(global, session)).and_then(|doc| doc.get("turn-ended-at").and_then(Value::as_f64)));
@@ -1571,7 +1568,9 @@ impl fleetd_seats::goalrefresh::Seams for GoalRearmSeams<'_> {
     }
     fn open_tasks(&self, names: &[String]) -> Result<std::collections::BTreeMap<String, usize>, String> {
         let seats: std::collections::BTreeSet<String> = names.iter().cloned().collect();
-        self.tasks.open_work_of(&seats, fleetd_bones::clock::now_utc().as_unix_f64())
+        fleetd_tasks::resident::lanefill::with_pass_scope(|| {
+            self.tasks.open_work_of(&seats, fleetd_bones::clock::now_utc().as_unix_f64())
+        })
     }
     fn type_line(&self, seat: &str, _record: &Map<String, Value>, line: &str) -> Result<(), String> {
         match fleetd_seats::duty::seat_type_as(&self.roots.seats, seat, fleetd_seats::goalrefresh::SENDER, line) {
@@ -1582,17 +1581,25 @@ impl fleetd_seats::goalrefresh::Seams for GoalRearmSeams<'_> {
     }
 }
 
+/// Cadence (seconds) between goal-rearm and goal-refresh sweeps on fleetd's clock.
+const GOAL_REARM_EVERY_S: f64 = 60.0;
+/// Hours after which an API-cleared /goal is no longer re-armed (the seat is parked).
+const GOAL_REARM_MAX_AGE_H: f64 = 12.0;
+/// Seconds a seat's hook record must read IDLE before re-arming a cleared /goal.
+const GOAL_REARM_IDLE_S: f64 = 30.0;
+/// Trailing transcript bytes read by the goal-rearm pass when a transcript changes.
+const GOAL_REARM_TAIL_BYTES: usize = 65_536;
+
 impl Body for GoalRearmPass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let every = self.setting.num_or_shipped("seats.goal_rearm_every_s").max(1.0);
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(GOAL_REARM_EVERY_S));
         if self.setting.value("seats.goal_rearm_enabled").as_bool() != Some(true) {
             return Outcome::Unchanged;
         }
         let cfg = fleetd_seats::goalrearm::Config {
-            max_age_h: self.setting.num_or_shipped("seats.goal_rearm_max_age_h"),
-            idle_s: self.setting.num_or_shipped("seats.goal_rearm_idle_s"),
-            tail_bytes: self.setting.num_or_shipped("seats.goal_rearm_tail_bytes").max(1024.0) as usize,
+            max_age_h: GOAL_REARM_MAX_AGE_H,
+            idle_s: GOAL_REARM_IDLE_S,
+            tail_bytes: GOAL_REARM_TAIL_BYTES,
         };
         let now = fleetd_bones::clock::now_utc().as_unix_f64();
         let map = self.roots.seats.records().unwrap_or_default();
@@ -1639,11 +1646,10 @@ impl Body for GoalRearmPass {
 /// Mount every duty 2 resident pass this file adapts on `bones`.
 pub fn mount(bones: &fleetd_bones::Bones, roots: &Roots, setting: &Setting, tasks: Arc<fleetd_tasks::Tasks>) -> Result<(), String> {
     let global = roots.global.as_path();
-    let rearm_every = setting.num_or_shipped("seats.goal_rearm_every_s").max(1.0);
     bones
         .mount("timer:pass:goal-rearm", Mount {
             inputs: Vec::new(),
-            due_in: Some(fleetd_infra::time::safe_duration_secs(rearm_every)),
+            due_in: Some(fleetd_infra::time::safe_duration_secs(GOAL_REARM_EVERY_S)),
             at_start: false,
             doc: "re-arms a harness /goal cleared by an API auth error once the seat is idle, and serves the goal prompt every goal_period to a program that keeps no loop of its own".into(),
             body: Box::new(GoalRearmPass {
@@ -2502,7 +2508,7 @@ mod tests {
         std::fs::create_dir_all(&proc_root).unwrap();
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.goal_rearm_enabled": true, "seats.goal_rearm_every_s": 60}).to_string(),
+            serde_json::json!({"seats.goal_rearm_enabled": true}).to_string(),
         )
         .unwrap();
 
@@ -2809,12 +2815,7 @@ mod tests {
 
     #[test]
     fn t14079_flip_unread_max_s_caps_unread_release_journal_hold() {
-        let global = scratch("t14079-flip-unread");
-        std::fs::write(global.join("settings.json"), r#"{"incidents.flip_unread_max_s": 45}"#).unwrap();
-        let duty = Arc::new(fleetd_store::SettingsDuty::new(&global));
-        let setting = Setting::from_duty(duty);
-        let unread_max_s = setting.num_or_shipped("incidents.flip_unread_max_s");
-        assert_eq!(unread_max_s, 45.0);
+        let unread_max_s = 180.0;
 
         let unread = fleetd_bones::health_passes::flips::FlipHold::Unread {
             note: "release journal unread".into(),
@@ -2827,12 +2828,10 @@ mod tests {
         };
         let pass = fleetd_bones::health_passes::flips::FlipHold::Pass;
 
-        assert!(flip_hold_active(&unread, 1000.0, 1044.0, unread_max_s), "Unread must hold before opened + flip_unread_max_s");
-        assert!(!flip_hold_active(&unread, 1000.0, 1045.0, unread_max_s), "Unread must release at opened + flip_unread_max_s");
+        assert!(flip_hold_active(&unread, 1000.0, 1179.0, unread_max_s), "Unread must hold before opened + flip_unread_max_s");
+        assert!(!flip_hold_active(&unread, 1000.0, 1180.0, unread_max_s), "Unread must release at opened + flip_unread_max_s");
         assert!(flip_hold_active(&hold, 1000.0, 1500.0, unread_max_s), "Hold must stay held regardless of unread_max_s");
         assert!(!flip_hold_active(&pass, 1000.0, 1001.0, unread_max_s), "Pass must never hold");
-
-        let _ = std::fs::remove_dir_all(&global);
     }
 
     #[test]

@@ -17,6 +17,9 @@ func TestStdinAfterTheOperandReadsTheBodyFromStdin(t *testing.T) {
 		{"reply", []string{"abc123", "--stdin"}, true, []string{"abc123"}},
 		{"dm", []string{"--seat", "seat-a", "seat-b", "--stdin"}, true, []string{"--seat", "seat-a", "seat-b"}},
 		{"dm", []string{"seat-b", "pass", "--stdin"}, false, []string{"seat-b", "pass", "--stdin"}},
+		{"post", []string{"hello", "--stdin"}, true, []string{"hello", "--stdin"}},
+		{"post", []string{"note", "--dm", "bob", "--stdin"}, true, []string{"note", "--dm", "bob", "--stdin"}},
+		{"post", []string{"--", "--stdin"}, false, []string{"--", "--stdin"}},
 	} {
 		got := chatStdinAfterOperand(chatScan(c.args, map[string]bool{"--seat": true}, false), c.verb)
 		if got.stdin != c.stdin || !reflect.DeepEqual(got.rest, c.rest) {

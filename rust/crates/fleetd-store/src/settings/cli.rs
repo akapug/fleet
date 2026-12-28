@@ -1,4 +1,5 @@
 
+use super::choices;
 use super::hostbinding;
 use super::products::{until_of, Product};
 use super::products_write::{RevertOpts, SetOpts, WordEdit, WriteResult};
@@ -22,9 +23,25 @@ pub fn asks_help(argv: &[String]) -> bool {
     fleetd_infra::argv::asks_help(argv) || argv.first().map(String::as_str) == Some("help")
 }
 
+/// Extract `--project P` / `--project=P` from a CLI `argv` for project-scoped authority checks.
+pub(crate) fn project_flag(argv: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < argv.len() {
+        if let Some(v) = argv[i].strip_prefix("--project=") {
+            return (!v.is_empty()).then(|| v.to_owned());
+        }
+        if argv[i] == "--project" && i + 1 < argv.len() {
+            let v = &argv[i + 1];
+            return (!v.is_empty()).then(|| v.clone());
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Read-only CLI dispatch (`settings.cli_read`).
 pub fn cli_read(product: &Product, argv: &[String], who: &str) -> (i64, Vec<String>, Vec<String>) {
-    match run(product, argv, who, None, None) {
+    match run(product, argv, who, None, None, None, None) {
         CliWriteOutcome::Wrote { rc, out, err } => (rc, out, err),
         CliWriteOutcome::Unchanged(line) => (0, vec![line], vec![]),
         CliWriteOutcome::AdmitDenied(why) => (1, vec![], vec![why]),
@@ -32,6 +49,9 @@ pub fn cli_read(product: &Product, argv: &[String], who: &str) -> (i64, Vec<Stri
 }
 
 pub type AdmitFn<'a> = &'a dyn Fn(&str) -> Result<(), String>;
+pub type AdmitValueFn<'a> = &'a dyn Fn(&str, &Value, &Value) -> Result<(), String>;
+/// [`RevertOpts::set_as`].
+pub(crate) type SetAs<'a> = Option<Result<Option<&'a Scope>, &'a str>>;
 
 /// Mutating CLI dispatch (`settings.cli_write`).
 pub fn cli_write(
@@ -41,7 +61,39 @@ pub fn cli_write(
     admit: AdmitFn<'_>,
     scope: Option<&Scope>,
 ) -> CliWriteOutcome {
-    run(product, argv, who, Some(admit), scope)
+    run(product, argv, who, Some(admit), None, scope, None)
+}
+
+/// Mutating CLI dispatch (`settings.cli_write`) with value-level caller admission (e.g. `seats.guest_rights`).
+pub(crate) fn cli_write_gated(
+    product: &Product,
+    argv: &[String],
+    who: &str,
+    admit: AdmitFn<'_>,
+    admit_value: AdmitValueFn<'_>,
+    scope: Option<&Scope>,
+    set_as: SetAs<'_>,
+) -> CliWriteOutcome {
+    run(product, argv, who, Some(admit), Some(admit_value), scope, set_as)
+}
+
+/// Bare `settings [--json]`, the choices by group in the words of the console's page; None for every other line, and for a
+/// product that offers no choice yet (its bare `settings` lists every key, as `settings get` does).
+pub fn cli_choices(product: &Product, argv: &[String], may: choices::May<'_>) -> Option<(i64, Vec<String>, Vec<String>)> {
+    if argv.first().is_some_and(|a| a != "--json" && !a.starts_with("--project")) || !choices::any(&product.cat) {
+        return None;
+    }
+    let mut tail = argv.to_vec();
+    let json = take_json(&mut tail);
+    let (project, wrong) = extract_project(product, &mut tail);
+    if let Some(why) = wrong.or_else(|| tail.first().map(|a| format!("unknown arg '{a}'"))) {
+        return Some(tuple_err(2, format!("{} settings: {why}", product.name)));
+    }
+    Some(match choices::read(product, project.as_deref(), may) {
+        Err(why) => tuple_err(1, format!("{} settings: the choices did not read: {why}", product.name)),
+        Ok(doc) if json => (0, vec![doc.to_string()], vec![]),
+        Ok(doc) => (0, choices::lines(product.name, &doc), vec![]),
+    })
 }
 
 fn retired_subcommand(sub: &str) -> Option<&'static str> {
@@ -93,7 +145,21 @@ fn unknown_key_detail(product: &Product, key: &str, project: Option<&str>) -> St
     if let Some(note) = product.dead_key_note(key, project) {
         detail.push_str(&note);
     }
+    if let Some(where_s) = not_here_word(product.name, key) {
+        detail.push_str(&format!("; a {where_s}"));
+    }
     detail
+}
+
+/// Where a word of this shape lives when no catalog holds it. `node.pinned_drain_*` is fabd's own pin drain
+/// (`fleetd-fab` engine.rs `pin_drain`, whose `node.pinned_drain_max_hold_s` reads 600 out of fabd.json's policy
+/// today), so the word lives in fabd's policy file, written by `fab config set`, and in no settings catalog: saying
+/// only "explain lists them" sent the reader to a list that names nothing.
+fn not_here_word(product: &str, key: &str) -> Option<String> {
+    if product != "fab" || !key.starts_with("node.pinned_drain_") {
+        return None;
+    }
+    Some("word lives in fabd's own policy file (fabd.json, written by `fab config set`), which no settings catalog holds and no `fab settings` verb reads".to_owned())
 }
 
 fn unknown_arg_in(tail: &[String]) -> Option<&str> {
@@ -108,7 +174,9 @@ fn run(
     argv: &[String],
     who: &str,
     writes: Option<AdmitFn<'_>>,
+    admit_value: Option<AdmitValueFn<'_>>,
     scope: Option<&Scope>,
+    set_as: SetAs<'_>,
 ) -> CliWriteOutcome {
     if asks_help(argv) {
         return wrote_ok(vec![product.usage.to_string()]);
@@ -143,8 +211,8 @@ fn run(
         "stale" => from_tuple(run_stale(product, &tail)),
         "get" => from_tuple(run_get(product, &tail, project.as_deref())),
         "explain" => from_tuple(run_explain(product, &tail)),
-        "set" => run_set(product, &tail, project.as_deref(), who, writes.unwrap(), scope),
-        "revert" => run_revert(product, &tail, project.as_deref(), who, writes.unwrap(), scope),
+        "set" => run_set(product, &tail, project.as_deref(), who, writes.unwrap(), admit_value, scope),
+        "revert" => run_revert(product, &tail, project.as_deref(), who, writes.unwrap(), admit_value, (scope, set_as)),
         _ => wrote_err(2, format!("{} settings: unknown subverb '{sub}' ({})", product.name, product.usage)),
     }
 }
@@ -364,22 +432,11 @@ fn run_explain(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Str
     }
 }
 
-fn search_limits(product: &Product) -> (usize, usize) {
-    let int_setting = |key: &str, min: usize, max: usize| -> usize {
-        product
-            .lookup(key, None)
-            .and_then(|(v, _)| val::as_i64(&v))
-            .and_then(|n| usize::try_from(n).ok())
-            .map(|n| n.clamp(min, max))
-            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_usize(key))
-    };
-    (
-        int_setting("settings.search_doc_chars", 20, 2000),
-        int_setting("settings.search_partial_keys", 1, 200),
-    )
-}
+/// Description width a search hit line carries (chars) and cap on ranked partial hits.
+const SEARCH_DOC_CHARS: usize = 100;
+const SEARCH_PARTIAL_KEYS: usize = 8;
 
-/// First sentence on one line. A dot inside a key such as `settings.search_doc_chars` is not a stop.
+/// First sentence on one line. A dot inside a key such as `settings.stale_days` is not a stop.
 fn search_doc_line(doc: &str, width: usize) -> String {
     let mut one = doc.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some(end) = one.find(". ") {
@@ -405,7 +462,7 @@ fn run_search(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Stri
             ),
         );
     }
-    let (width, cap) = search_limits(product);
+    let (width, cap) = (SEARCH_DOC_CHARS, SEARCH_PARTIAL_KEYS);
     let mut ranked = Vec::new();
     let own = product.cat.keys.iter().map(|(key, entry)| {
         let default = format!("default {}", val::repr_py(entry.get("default").unwrap_or(&Value::Null)));
@@ -467,6 +524,12 @@ fn run_stale(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Strin
     (0, product.stale_lines(days, Product::now_secs()), vec![])
 }
 
+fn no_such_key(product: &Product, key: &str) -> bool {
+    let want = key.trim_end_matches(['.', '*']);
+    let under = format!("{want}.");
+    !want.is_empty() && !product.cat.keys.keys().any(|k| k == want || k.starts_with(&under)) && product.known_elsewhere(want).is_none()
+}
+
 fn run_history(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<String>) {
     let bad_last = || tuple_err(2, format!("{} settings history: --last needs a positive integer", product.name));
     let mut key: Option<String> = None;
@@ -498,6 +561,10 @@ fn run_history(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Str
     } else {
         product.history_lines(key.as_deref(), last)
     };
+    // No write and no such key or prefix: a mistyped key, not a setting nobody changed. --json still answers [].
+    if let Some(k) = key.as_deref().filter(|k| !json && lines.len() == 1 && no_such_key(product, k)) {
+        return unknown_key_err(product, "history", k, None);
+    }
     (0, lines, vec![])
 }
 
@@ -516,6 +583,7 @@ struct ParsedWriteFlags {
     replace: bool,
     pin: bool,
     all: bool,
+    to_default: bool,
 }
 
 fn take_flag_if(
@@ -581,6 +649,9 @@ fn parse_write_flags(
         } else if arg == "--pin" && is_set {
             out.pin = true;
             i += 1;
+        } else if arg == "--default" && allow_all {
+            out.to_default = true;
+            i += 1;
         } else if arg == "--all" && allow_all {
             out.all = true;
             i += 1;
@@ -606,6 +677,7 @@ fn run_set(
     project: Option<&str>,
     who: &str,
     admit: &dyn Fn(&str) -> Result<(), String>,
+    admit_value: Option<AdmitValueFn<'_>>,
     scope: Option<&Scope>,
 ) -> CliWriteOutcome {
     let parsed = match parse_write_flags(product, "set", tail, false) {
@@ -656,7 +728,10 @@ fn run_set(
         opts.until = parsed.until.as_deref();
         opts.refuse_clear = false;
         let rows = super::swings::changes_of(&product.changes_path(), product.name, canon, project);
-        let res = product.set_key(canon, Value::Array(vec![]), who, &opts, admit);
+        let res = match admit_value {
+            Some(check) => product.set_key_gated(canon, Value::Array(vec![]), who, &opts, admit, check),
+            None => product.set_key(canon, Value::Array(vec![]), who, &opts, admit),
+        };
         let stood = match &res {
             WriteResult::Wrote { old_value, new_value, .. } => words_back(product, canon, &rows, &parsed.add, old_value, new_value),
             _ => vec![],
@@ -683,7 +758,10 @@ fn run_set(
     // `set_key` takes the value by move; the tell reads the same value afterwards, so it keeps its own.
     let asked = value.clone();
     let rows = super::swings::changes_of(&product.changes_path(), product.name, canon, project);
-    let res = product.set_key(canon, value, who, &opts, admit);
+    let res = match admit_value {
+        Some(check) => product.set_key_gated(canon, value, who, &opts, admit, check),
+        None => product.set_key(canon, value, who, &opts, admit),
+    };
     let res = match res {
         WriteResult::AdmitDenied(why)
             if scope.is_some() && scoped::SCOPED_KEYS.contains(&canon) =>
@@ -760,7 +838,8 @@ fn run_revert(
     project: Option<&str>,
     who: &str,
     admit: &dyn Fn(&str) -> Result<(), String>,
-    scope: Option<&Scope>,
+    admit_value: Option<AdmitValueFn<'_>>,
+    (scope, set_as): (Option<&Scope>, SetAs<'_>),
 ) -> CliWriteOutcome {
     let parsed = match parse_write_flags(product, "revert", tail, true) {
         Ok(p) => p,
@@ -783,6 +862,8 @@ fn run_revert(
         held_by: parsed.held_by.as_deref(),
         accept_loss: parsed.accept_loss.as_deref(),
         scope,
+        to_default: parsed.to_default,
+        set_as,
         ..RevertOpts::default()
     };
     let keys = (!parsed.all).then_some(parsed.operands.as_slice());
@@ -792,7 +873,10 @@ fn run_revert(
         let rows = super::swings::changes_of(&product.changes_path(), product.name, &canon, project);
         (canon, rows)
     });
-    let res = product.revert_keys(keys, parsed.all, who, &opts, admit);
+    let res = match admit_value {
+        Some(check) => product.revert_keys_gated(keys, parsed.all, who, &opts, admit, check),
+        None => product.revert_keys(keys, parsed.all, who, &opts, admit),
+    };
     let stood = match (&single, &res) {
         (Some((canon, rows)), WriteResult::Wrote { out, old_value, new_value, .. })
             if product.cat.has(canon) && !out.iter().any(|l| l.contains("the old name of")) =>
@@ -868,13 +952,12 @@ pub fn parse_cli_value(kind: &str, raw: &str, empty: bool) -> Value {
             if let Ok(v @ Value::Object(_)) = val::loads_strict(t) {
                 return v;
             }
-            let whole = kind == "ranks";
             let pairs: Vec<(String, Value)> = t
                 .split(',')
                 .filter_map(|part| {
                     let (k, v) = part.trim().split_once('=')?;
                     let vs = v.trim();
-                    let val_v = if vs.parse::<i64>().is_ok() || (!whole && vs.parse::<f64>().ok().is_some_and(f64::is_finite)) {
+                    let val_v = if vs.parse::<i64>().is_ok() {
                         Value::Int(vs.to_string())
                     } else {
                         Value::Str(vs.to_string())

@@ -27,6 +27,7 @@ pub(crate) fn write_room_rows(store: &ChatStore, room: &str, rows: &[Value]) {
 
 /// Write `<chat>/.roster.json` from a whole document value.
 pub(crate) fn write_roster(store: &ChatStore, doc: Value) {
+    std::fs::create_dir_all(store.chat_dir.join(".roster.json").parent().unwrap()).unwrap();
     std::fs::write(store.chat_dir.join(".roster.json"), doc.to_string()).unwrap();
 }
 

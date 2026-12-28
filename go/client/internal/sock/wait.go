@@ -37,7 +37,8 @@ type servePhase struct {
 	Phase      string `json:"phase"`
 	Warm   float64 `json:"warm"`
 	WarmBy float64 `json:"warm_by"`
-	// Asked is the signal that asked for a stop on purpose, on a stopping record alone, and Since its time (StoppedAt).
+	// Asked is the signal that asked for a stop on purpose, on a stopping record alone, and Since its time (StoppedAt); or
+	// "start", once a start has taken that mark and before it says so itself (ComingBack).
 	Asked string  `json:"asked"`
 	Since float64 `json:"since"`
 }
@@ -115,6 +116,23 @@ func (p servePhase) warming(now time.Time) bool {
 func Starting(sockPath string) bool {
 	rec, ok := readPhase(sockPath)
 	return ok && rec.live() && (rec.Phase == phaseStarting || rec.warming(time.Now()))
+}
+
+// comingBackBound is how long after a stop on purpose, or after a start began, a caller may wait for the server. A
+// stop takes up to 27 s (fleetd.stop_active_s, stop_budget_s and the 2 s exit tail) and a start up to 16 s until
+// it answers. A stop nobody follows with a start in that time is meant to last.
+const comingBackBound = time.Minute
+
+// ComingBack is how much longer this socket's server may still be on its way: it was stopped on purpose, or a start is under
+// way, less than comingBackBound ago. 0 for a server that serves, one that died, and one that stays stopped.
+func ComingBack(sockPath string) time.Duration {
+	rec, ok := readPhase(sockPath)
+	stopped := rec.Phase == phaseStopping && rec.Asked != "" && rec.BootID != "" && rec.BootID == bootID()
+	if !ok || !stopped && !Starting(sockPath) {
+		return 0
+	}
+	age := time.Since(time.UnixMilli(int64(rec.Since * 1000)))
+	return min(max(0, comingBackBound-age), comingBackBound)
 }
 
 // FrontStarting requires evidence of a start, not merely an estate that once

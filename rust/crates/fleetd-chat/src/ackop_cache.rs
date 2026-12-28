@@ -22,6 +22,7 @@ const PROBE_BYTES: usize = 64;
 type Stamp = (u64, u64, u64, i128, i128, u32);
 const NONE_INTERN: u32 = u32::MAX;
 
+/// own-stamp: holds meta.mode() beside the identity
 fn stamp_of(meta: &fs::Metadata) -> Stamp {
     let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
     let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
@@ -640,13 +641,19 @@ pub(crate) fn owner_prompts(record: &Path) -> Result<Arc<OwnerPrompts>, String> 
     load_incremental(&OWNER_PROMPTS_CACHE, record, false).map_err(|e| format!("the owner's record {} does not read: {e}", record.display()))
 }
 
-/// Whether a prompt of `record` stands withdrawn, by its id.
+/// Whether a prompt of `record` stands withdrawn, by its full id or an 8-hex census prefix of one.
 pub fn withdrawn(record: &Path) -> Result<impl Fn(&str) -> bool, String> {
     let path = fleetd_infra::ownerwords::withdrawn_path(record);
     let held = load_incremental(&WITHDRAWN_CACHE, &path, true).map_err(|e| format!("the withdrawal sidecar {} does not read: {e}", path.display()))?;
     match held.bad {
         Some(why) => Err(format!("the withdrawal sidecar {} {why}", path.display())),
-        None => Ok(move |id: &str| held.ids.contains(id)),
+        None => Ok(move |id: &str| {
+            let cited = fleetd_infra::ownerwords::CITED;
+            let hex8 = |s: &str| s.len() == cited && s.bytes().all(|b| b.is_ascii_hexdigit());
+            held.ids.contains(id)
+                || (hex8(id) && held.ids.range::<str, _>((Bound::Included(id), Bound::Unbounded)).next().is_some_and(|w| w.starts_with(id)))
+                || id.get(..cited).is_some_and(|p| hex8(p) && held.ids.contains(p))
+        }),
     }
 }
 

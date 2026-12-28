@@ -46,10 +46,6 @@ fn at(epoch: f64) -> SystemTime {
     super::safe_system_time(epoch)
 }
 
-pub fn disposition(row: Option<&str>, rows: &Result<Arc<crate::union::View>, String>, seat: &str) -> (String, Option<String>) {
-    disposition_in(row, rows, seat, None)
-}
-
 /// [`disposition`] with an explicit fleet `_global` root for resolving project-lead / integrator / owner `UNBLOCKED:` authority.
 pub fn disposition_in(
     row: Option<&str>,

@@ -426,13 +426,13 @@ fn bounds(s: &Settings, reader: &str) -> (f64, Option<f64>) {
         }
         "vendor" => (
             number("vendorread.max_age_s", 2400.0),
-            Some(number("vendorread.poll_s", 600.0)),
+            Some(600.0),
         ),
         "usage" => (
             number("orcaread.max_age_s", 1200.0),
             Some(number("usageread.interval_s", 600.0)),
         ),
-        "capboard" => (number("proxyusage.axes_max_age_s", fleetd_infra::settings_read::fleet_default_f64("proxyusage.axes_max_age_s")), None),
+        "capboard" => (crate::keybudget::AXES_MAX_AGE_S, None),
         _ => (3600.0, None),
     }
 }

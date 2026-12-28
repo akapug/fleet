@@ -11,12 +11,12 @@
 //! tokens and refuses new threads once `abandoned_running() + settling >= max_abandoned`, recovering the slot
 //! automatically when an abandoned thread exits.
 //!
-//! LAZY RECLAIM AT THE CALL'S CAP. QuickJS's interrupt stops a polling rule `hooks.rulehost.js_interrupt_lead_ms`
-//! ahead of [`call_cap`], but a worker the scheduler holds off its CPU after the interrupt hands its answer up a
-//! few ms past the cap. The caller answers LATE at the cap as before (the hook's latency is unchanged), but the
-//! lane keeps that thread SETTLING ([`Settling`]) instead of abandoning it: the lane's next use, any lane acquire,
-//! and [`ApartEngine::stats`] look whether it handed itself back, and reuse it if so; only a thread still out at
-//! its settle deadline (`cap + hooks.rulehost.cap_settle_ms`) is abandoned. While it settles it counts toward
+//! LAZY RECLAIM AT THE CALL'S CAP. QuickJS's interrupt stops a polling rule `js_interrupt_lead_ms` (5 ms) ahead of
+//! [`call_cap`], but a worker the scheduler holds off its CPU after the interrupt hands its answer up a few ms past
+//! the cap. The caller answers LATE at the cap as before (the hook's latency is unchanged), but the lane keeps that
+//! thread SETTLING ([`Settling`]) instead of abandoning it: the lane's next use, any lane acquire, and
+//! [`ApartEngine::stats`] look whether it handed itself back, and reuse it if so; only a thread still out at its
+//! settle deadline (`cap + hooks.rulehost.cap_settle_ms`) is abandoned. While it settles it counts toward
 //! `max_abandoned`, so the bound on threads never loosens.
 //!
 //! [`CpuClock`] defaults to [`ProcClock`] for each reading. Tests can override CPU time or wall time independently
@@ -36,6 +36,9 @@ use crate::Call;
 
 /// Default number of concurrent `Apart` rule-execution lanes in [`ApartEngine`].
 pub const DEFAULT_POOL_SIZE: usize = 8;
+/// Idle TTL for pooled rule worker threads (10 min): burst lanes untouched for 10 minutes exit and
+/// drop their thread-local QuickJS runtimes while the hot LIFO lane stays warm.
+const WORKER_IDLE_TTL: Duration = fleetd_infra::filecache::DEFAULT_IDLE_TTL;
 /// Settings key configuring [`ApartEngine`] concurrency (`hooks.rulehost.pool_size`).
 pub const POOL_SIZE_KEY: &str = "hooks.rulehost.pool_size";
 
@@ -158,11 +161,11 @@ pub struct ApartLimits {
     pub wall_us: u64,
     /// A settle pack's CPU wall ([`QuickJsLimits::settle_wall_us`]).
     pub settle_wall_us: u64,
-    /// Grace past `wall_us` before abandoning the worker thread, in microseconds (`hooks.rulehost.abandon_grace_us`).
+    /// Grace past `wall_us` before abandoning the worker thread, in microseconds (default 20,000 us).
     pub grace_us: u64,
-    /// Maximum still-running abandoned threads before refusing new threads (`hooks.rulehost.max_abandoned`).
+    /// Maximum still-running abandoned threads before refusing new threads (default 4).
     pub max_abandoned: u64,
-    /// Script stack limit used to size the worker's native thread stack (`hooks.rulehost.stack_bytes`).
+    /// Script stack limit used to size the worker's native thread stack (default 256 KiB).
     pub stack_bytes: usize,
     /// Maximum wall wait past budget when the worker thread is frozen (not spending CPU).
     pub frozen_max: Duration,
@@ -628,6 +631,7 @@ fn spawn_worker(
                     if !fleetd_infra::dutyio::fold("rulehost-world", || run_on_worker(&*engine, &*clock, &progress_w, &cancel_w, &jobs, &out, *job)) {
                         return;
                     }
+                    crate::quickjs::release_idle_scratch();
                 }
             }
         })
@@ -690,6 +694,8 @@ pub struct Apart {
     settling: Option<Settling>,
     /// The hook call ([`Call::seq`]) this lane last served.
     last_call: u64,
+    /// When this lane was last returned idle to [`ApartPool`].
+    idle_since: Option<Instant>,
 }
 
 impl Apart {
@@ -716,6 +722,7 @@ impl Apart {
             thread: None,
             settling: None,
             last_call: 0,
+            idle_since: None,
         }
     }
 
@@ -766,13 +773,6 @@ impl Apart {
         }
     }
 
-    pub fn tracker(&self) -> &Arc<ApartTracker> {
-        &self.tracker
-    }
-
-    pub fn limits(&self) -> ApartLimits {
-        self.limits
-    }
 
     /// Run one call's chain on the worker thread, one job for the whole chain, each rule abandoned if it runs past `wall + grace` (the rest then run on a new thread).
     pub fn run_chain(
@@ -1070,8 +1070,8 @@ impl Drop for Apart {
 struct ApartPool {
     idle: Mutex<Vec<Apart>>,
     ready: Condvar,
-    size: usize,
     clock: Arc<dyn CpuClock>,
+    idle_ttl: Duration,
 }
 
 impl ApartPool {
@@ -1095,23 +1095,38 @@ impl ApartPool {
         Self {
             idle: Mutex::new(idle),
             ready: Condvar::new(),
-            size,
             clock,
+            idle_ttl: WORKER_IDLE_TTL,
         }
     }
 
-    /// Every idle lane settles the thread it parked at a cap ([`Apart::settle`]), waiting for none: a lane's use, any lane's
-    /// acquire, and a stats read each look.
-    fn sweep(guard: &mut [Apart]) {
-        for apart in guard.iter_mut().filter(|apart| apart.settling.is_some()) {
+    /// Every idle lane settles any parked thread and drops workers idle past `idle_ttl`.
+    fn sweep(guard: &mut [Apart], idle_ttl: Duration) {
+        for apart in guard.iter_mut() {
             let now = apart.clock.wall_now();
-            apart.settle(Some(now));
+            if apart.settling.is_some() {
+                apart.settle(Some(now));
+            }
+            if apart.settling.is_none()
+                && apart.thread.is_some()
+                && apart.idle_since.is_some_and(|at| now.saturating_duration_since(at) >= idle_ttl)
+            {
+                apart.thread = None;
+                apart.idle_since = None;
+            }
         }
     }
 
     /// [`Self::sweep`] over the idle lanes now.
     fn settle_idle(&self) {
-        Self::sweep(&mut self.idle.lock().unwrap_or_else(|e| e.into_inner()));
+        Self::sweep(&mut self.idle.lock().unwrap_or_else(|e| e.into_inner()), self.idle_ttl);
+    }
+
+    /// Non-blocking idle sweep for heap census passes.
+    fn prune_idle_nonblocking(&self) {
+        if let Ok(mut guard) = self.idle.try_lock() {
+            Self::sweep(&mut guard, self.idle_ttl);
+        }
     }
 
     /// An idle lane, the one that served this call's last rule when it is idle (its thread's world is begun for the
@@ -1122,7 +1137,7 @@ impl ApartPool {
         let mut waited = false;
         let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            Self::sweep(&mut guard);
+            Self::sweep(&mut guard, self.idle_ttl);
             // A lane whose thread is still settling is taken last: its use would wait on that thread.
             let same = guard.iter().rposition(|apart| apart.last_call == call && apart.settling.is_none());
             let free = guard.iter().rposition(|apart| apart.settling.is_none());
@@ -1130,6 +1145,7 @@ impl ApartPool {
                 drop(guard);
                 tracker.note_lane(waited, self.clock.wall_now().saturating_duration_since(asked));
                 apart.last_call = call;
+                apart.idle_since = None;
                 return Some(ApartLease { pool: self, apart: Some(apart) });
             }
             waited = true;
@@ -1181,6 +1197,7 @@ impl Drop for ApartLease<'_> {
             if std::thread::panicking() {
                 apart.thread = None;
             }
+            apart.idle_since = apart.thread.is_some().then(|| self.pool.clock.wall_now());
             let mut guard = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
             guard.push(apart);
             self.pool.ready.notify_one();
@@ -1241,9 +1258,6 @@ impl ApartEngine {
     /// Build each call's fact host with `provider` ([`Engine::call_facts`]); a chain lends it to its worker ([`Facts::Owned`]).
     pub fn with_fact_provider(mut self, provider: FactProvider) -> Self { self.fact_provider = Some(provider); self }
 
-    pub fn pool_size(&self) -> usize {
-        self.pool.size
-    }
 
     pub fn tracker(&self) -> Arc<ApartTracker> {
         Arc::clone(&self.tracker)
@@ -1253,6 +1267,20 @@ impl ApartEngine {
     pub fn stats(&self) -> ApartStats {
         self.pool.settle_idle();
         self.tracker.stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prune_idle_at(&self, now: Instant) {
+        let mut guard = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+        for apart in guard.iter_mut() {
+            if apart.settling.is_none()
+                && apart.thread.is_some()
+                && apart.idle_since.is_some_and(|at| now.saturating_duration_since(at) >= self.pool.idle_ttl)
+            {
+                apart.thread = None;
+                apart.idle_since = None;
+            }
+        }
     }
 }
 
@@ -1317,6 +1345,43 @@ impl Engine for ApartEngine {
     }
 
     fn heap_census(&self) -> crate::quickjs::QuickJsHeapCensus {
+        self.pool.prune_idle_nonblocking();
         self.engine.heap_census()
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    use crate::call::Decode as _;
+    use crate::quickjs::QuickJsEngine;
+
+    #[test]
+    fn idle_pooled_workers_evict_after_10m_and_release_quickjs_runtimes() {
+        struct Empty;
+        impl FactHost for Empty {
+            fn read(&mut self, name: &str, _args: &Json) -> Result<Json, String> {
+                Err(format!("unexpected {name}"))
+            }
+        }
+        let cfg = crate::rulewall::answering();
+        let limits = ApartLimits::from(cfg.limits);
+        let inner = Arc::new(QuickJsEngine::new(cfg));
+        let compiled = inner.compile("idle_evict.ts", r#"
+export const descriptor = { id: "idle-evict", events: ["PreToolUse"], phase: "judge", cost: "cheap", facts: [], effects: [] };
+export function judge() { return { kind: "abstain" }; }
+"#).unwrap();
+        let engine = ApartEngine::new(inner, limits);
+        let call = Call::decode(crate::Event::PreToolUse, br#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#).unwrap();
+        let mut facts: Box<dyn FactHost> = Box::new(Empty);
+        engine.run_chain(&[&compiled], &call, &mut facts, Hold::EVERY, &mut |_, _, _| true);
+        assert_eq!(engine.heap_census().runtimes, 1);
+        engine.prune_idle_at(Instant::now() + WORKER_IDLE_TTL + Duration::from_secs(1));
+        crate::testwait::until("idle worker exits and drops QuickJS runtime", || {
+            (engine.heap_census().runtimes == 0).then_some(())
+        });
+        // Subsequent call cleanly spawns a fresh worker thread.
+        engine.run_chain(&[&compiled], &call, &mut facts, Hold::EVERY, &mut |_, _, _| true);
+        assert_eq!(engine.heap_census().runtimes, 1);
     }
 }

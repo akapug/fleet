@@ -165,7 +165,7 @@ fn vendor_bot(low: &str, marks: &[String], models: &[String]) -> bool {
 }
 
 /// Whether a token of `low` is a seat-shaped id: parts joined by `-` or `+`, the last carrying a digit and an earlier one
-/// a family word (`fleet-demosb-claude-2`; `Jean-Claude` carries no version and stays a person).
+/// a family word (`fleet-demotb-claude-2`; `Jean-Claude` carries no version and stays a person).
 fn joined_id(low: &str, models: &[String]) -> bool {
     low.split(|c: char| is_py_space(c) || matches!(c, '<' | '>' | ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')).any(|token| {
         let parts: Vec<&str> = token.split(['-', '+']).filter(|p| !p.is_empty()).collect();
@@ -474,7 +474,7 @@ mod tests {
         for line in [
             "Generated with [Devin]",
             "Co-Authored-By: Devin <devin@example.com>",
-            "Co-Authored-By: fleet-devin-2",
+            "Co-Authored-By: fleet-demozb-devin-2",
         ] {
             let msg = format!("fix: x\n\n{line}\n");
             assert_eq!(authoring_lines(&msg, &marks, &models), vec![(3, line.to_string())], "must catch: {line}");

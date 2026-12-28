@@ -1,6 +1,6 @@
 //! No measured pace, or a reading past orcaread.max_age_s: autoswitch.wall_pace_default_min stands in, and the line says so.
 //! A whole-percent setting (99, 100) computes nothing. A refusal still answers whatever this missed. The timer passes every
-//! five minutes, so from autoswitch.wall_look_pct on Kicker::watch_wall looks every autoswitch.wall_look_every_s.
+//! five minutes, so from [`WALL_LOOK_PCT`] on Kicker::watch_wall looks every autoswitch.wall_look_every_s.
 
 use super::{email_of, rule, Pass};
 use serde_json::{json, Value};
@@ -9,11 +9,15 @@ use serde_json::{json, Value};
 const KEY: &str = "near_wall";
 /// A whole percent is the nearest one: 99 is read from 98.5 on.
 const ROUNDING: f64 = 0.5;
+/// Weekly percent from which the active Claude account is looked at between passes.
+pub(super) const WALL_LOOK_PCT: f64 = 98.0;
+/// Latest seconds before computed 100% that the account is left.
+const WALL_MARGIN_S: f64 = 60.0;
 
 /// What one look at an account read.
 #[derive(Default)]
 pub struct Near {
-    /// It is at or past autoswitch.wall_look_pct: look again soon.
+    /// It is at or past [`WALL_LOOK_PCT`]: look again soon.
     pub close: bool,
     /// The computed use reached the setting (the wall itself speaks for a reading at or past it).
     pub fire: Option<String>,
@@ -43,7 +47,7 @@ impl Pass<'_> {
             held = held.into_iter().chain(host).max_by(|a, b| a.2.total_cmp(&b.2));
         }
         let Some((percent, reset, seen)) = held else { return Near::default() };
-        if percent < self.num("autoswitch.wall_look_pct") || reset.is_some_and(|r| r <= self.now) {
+        if percent < WALL_LOOK_PCT || reset.is_some_and(|r| r <= self.now) {
             if !self.get(KEY).is_null() { self.set(KEY, Value::Null); }
             return Near::default();
         }
@@ -65,7 +69,7 @@ impl Pass<'_> {
         let (pace_s, basis) = match measured {
             Some((window, per_h)) => (3600.0 / per_h, format!("{:.1} min a percent over the last {window}", 60.0 / per_h)),
             None => {
-                let min = self.num("autoswitch.wall_pace_default_min");
+                let min = 5.0_f64;
                 (min * 60.0, format!("{} min a percent, the default (autoswitch.wall_pace_default_min): {}", rule::g(min), if stale {
                     format!("the reading is {:.0} min old, past orcaread.max_age_s {}", (self.now - seen) / 60.0, rule::g(limit))
                 } else {
@@ -74,7 +78,7 @@ impl Pass<'_> {
             }
         };
         let first = held["seen_at"].as_f64().unwrap_or(seen);
-        let due = due_at(bar, percent, first, pace_s, self.num("autoswitch.wall_margin_s"));
+        let due = due_at(bar, percent, first, pace_s, WALL_MARGIN_S);
         let from = format!("weekly_all {}% first seen {}, {basis}", rule::g(percent), &crate::clock::utc_stamp(first)[11..]);
         if reset.is_some_and(|r| r <= due.max(self.now)) {
             return Near { said: Some(format!("near its weekly wall ({from}), but its week resets first: used to its end")), ..near };

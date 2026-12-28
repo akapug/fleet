@@ -1,7 +1,7 @@
 //! PRACTICES: the store entries a seat resolved or applied most before its compaction, carried into the first turn after it beside the standing rules.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -11,7 +11,8 @@ use crate::pinnedlane::PinnedSource;
 use crate::Object;
 
 pub(crate) const CHARS_SETTING: &str = "compaction.practices_chars";
-pub(crate) const WINDOW_SETTING: &str = "compaction.practices_window_s";
+/// Lookback window in seconds for counting applied practices in compaction carry.
+const PRACTICES_WINDOW_S: f64 = 86_400.0;
 /// How many dropped practices the cut line names before it counts the rest.
 const CUT_NAMES: usize = 6;
 
@@ -30,8 +31,7 @@ fn int(settings: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
 /// most recently used, then by id: `(id, uses)`. Cached incrementally per log file via `filecache::AppendLogCache`
 /// so settled rotated `.1` logs read 0 bytes and growing live logs read only newly appended complete lines.
 pub(crate) fn uses(log: &Path, now: f64, window_s: f64) -> Vec<(String, usize)> {
-    use fleetd_infra::filecache::{AppendLogCache, FileStamp};
-    use std::io::{Seek, SeekFrom};
+    use fleetd_infra::filecache::AppendLogCache;
     use std::sync::OnceLock;
 
     const LOG_CACHE_CAP: usize = 32;
@@ -56,41 +56,7 @@ pub(crate) fn uses(log: &Path, now: f64, window_s: f64) -> Vec<(String, usize)> 
         if modified.is_none_or(|m| m.as_secs_f64() < since) {
             continue;
         }
-        if let Some(evs) = cache.settled_hit(&path) {
-            for (t, id) in evs {
-                record_event(t, &id);
-            }
-            continue;
-        }
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        // fail-open-allow: an unreadable fire log carries no practices; the carry it rides never fails on it.
-        let Ok(mut fh) = fleetd_infra::fs::open_no_follow(&path, &mut opts, true) else { continue };
-        let Ok(meta) = fh.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let post_stamp = FileStamp::from_meta(&meta);
-        let (mut events, mut read_to) = match cache.resume_or_hit(&path, &mut fh, post_stamp) {
-            Ok(evs) => {
-                for (t, id) in evs {
-                    record_event(t, &id);
-                }
-                continue;
-            }
-            Err(resume) => resume,
-        };
-        if fh.seek(SeekFrom::Start(read_to)).is_err() {
-            continue;
-        }
-        let _ = fleetd_infra::lines::Lines::new(&fh, read_to).for_each(|line| {
-            if !line.terminated {
-                return;
-            }
-            read_to = line.at.saturating_add(line.len);
-            if line.over_long {
-                return;
-            }
+        let read = cache.fold(&path, |events, line| {
             let Ok(row) = serde_json::from_slice::<Value>(line.bytes()) else { return };
             let t = row.get("t").and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY);
             if !t.is_finite() {
@@ -112,10 +78,10 @@ pub(crate) fn uses(log: &Path, now: f64, window_s: f64) -> Vec<(String, usize)> 
                 _ => {}
             }
         });
-        for (t, id) in &events {
-            record_event(*t, id);
+        // fail-open-allow: an unreadable fire log carries no practices; the carry it rides never fails on it.
+        for (t, id) in read.into_iter().flatten() {
+            record_event(t, &id);
         }
-        cache.store(&path, &mut fh, post_stamp, read_to, events);
     }
     let mut ranked: Vec<(String, usize, f64)> = seen.into_iter().map(|(id, (n, last))| (id, n, last)).collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.total_cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
@@ -140,8 +106,7 @@ pub(crate) fn restore(
     let (Some(budget), Some(lane)) = (int(settings, CHARS_SETTING).filter(|n| *n > 0), lane) else {
         return Practices::default();
     };
-    let window = int(settings, WINDOW_SETTING).filter(|n| *n > 0).unwrap_or(86_400);
-    let used = uses(log, now, window as f64);
+    let used = uses(log, now, PRACTICES_WINDOW_S);
     let wanted: HashSet<String> = used.iter().map(|(id, _)| id.clone()).collect();
     let entries = lane.practice_entries(payload, &wanted);
     let listed: Vec<(&str, String)> = used
@@ -153,7 +118,7 @@ pub(crate) fn restore(
     }
     let head = format!(
         "PRACTICES you resolved or applied most in the last {} before this compaction (store entries by use, from your fire log; full text: fleet store get <type>:<id>):",
-        span(window)
+        span(PRACTICES_WINDOW_S as i64)
     );
     // Strict rank order: the first line past the budget ends the inline list, so no less-used practice stands in for a
     // more-used one. The budget charges the practice lines, as `compaction.rules_chars` charges the rule lines.

@@ -17,6 +17,7 @@ export const descriptor: RungDescriptor = {
     "chatdelivery.entry",
     "chatdelivery.rest",
     "chatdelivery.heads",
+    "chatdelivery.helper_line",
     "saecho.pending",
     "payload:session_id",
     "payload:transcript_path",
@@ -266,6 +267,8 @@ export function judge(_facts: Facts, host: Host): Verdict {
 
   const agent = host.fact("payload", "agent_id");
   if (typeof agent === "string" && agent.trim() !== "") {
+    const helperLine = host.fact("chatdelivery.helper_line", { seat: entry.seat, agent: agent });
+    if (helperLine.waits) return { kind: "cannot_decide", why: "not_moved:chat-delivery.helper" };
     const pending = host.fact("saecho.pending", entry.chat_dir);
     if ("not_moved" in pending) return { kind: "cannot_decide", why: "not_moved:" + pending.not_moved };
     if (pending.lines === 0) return { kind: "abstain", effects };

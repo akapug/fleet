@@ -241,26 +241,6 @@ pub mod waiters {
         !matches!(parse(words).0.get("any"), Some(Flag::Bool(true)))
     }
 
-    pub fn unread(fd1: FdKind, follower: bool, owned: bool, alive: bool, sid: SidProof) -> Option<&'static str> {
-        if !owned || !alive {
-            return None;
-        }
-        match fd1 {
-            FdKind::Fifo | FdKind::Socket => None,
-            FdKind::Char => None, // a terminal a person reads, or a device: the caller passes Char only for a terminal major
-            FdKind::Regular => {
-                if follower {
-                    Some("a --follow wait writes a file that is read only when it exits, which a follower never does")
-                } else if sid.reader_lives() {
-                    None
-                } else {
-                    Some("its stdout is a file whose launching call has ended (a shell `&` job outlives the tool call that started it)")
-                }
-            }
-            FdKind::Other => Some("its stdout is neither a pipe, a socket, a terminal nor a file"),
-        }
-    }
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SidProof {
         /// The session id, when it read.
@@ -290,13 +270,23 @@ pub mod waiters {
         }
     }
 
-    /// The shipped `beacons.arm_recipes` catalog default (`shipped_fleet.json`), read once per process.
+    /// Per-harness beacon arm command templates (`<harness>=<cmd>`, fallback `*=<cmd>`, substituting `{seat}`; prior default `beacons.arm_recipes`).
+    pub const ARM_RECIPES: &[&str] = &[
+        "*=fleet chat wait --seat {seat}",
+        "agy=fleet chat wait --seat {seat}",
+        "claude-native=fleet chat wait --seat {seat} --replace --follow",
+        "claude-proxy=fleet chat wait --seat {seat} --replace --follow",
+    ];
+    /// Streaming Monitor lease duration in seconds (Claude Code's 30-minute cap; prior default `beacons.lease_s`).
+    pub const LEASE_S: u64 = 1800;
+    /// Maximum rows a Monitor window may bring and still count as quiet for one-shot fallback (prior default `beacons.quiet_rows`).
+    pub const QUIET_ROWS: i64 = 1;
+    /// Seconds a delivered re-arm or boot turn gets to produce a live beacon before retry (prior default `beacons.rearm_verify_s`).
+    pub const REARM_VERIFY_S: f64 = 1800.0;
+
+    /// The shipped beacon arm recipes ([`ARM_RECIPES`]).
     pub fn shipped_arm_recipes() -> Vec<String> {
-        crate::duty::shipped_defaults()
-            .get("beacons.arm_recipes")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default()
+        ARM_RECIPES.iter().map(|s| (*s).to_owned()).collect()
     }
 
     pub fn arm_recipe_of(names: &[&str], seat: &str, entries: &[String]) -> String {
@@ -318,14 +308,14 @@ pub mod waiters {
     pub const ONE_SHOT_EXPIRY: &str = "one-shot: a wake ends with exactly one live waiter; if the duplicate guard says one is live, that is the re-arm; never on NO RE-ARM DUE; never record its ID";
     macro_rules! rearm_when {
         () => {
-            "arm the same Monitor again when it reports its timeout, or when a line beside one of your calls asks you to renew it (it replaces the old watch and saves the empty turn a timeout costs)"
+            "while you still expect rows, arm the same Monitor again when it reports its timeout, or when a line beside one of your calls asks you to renew it (it replaces the old watch and saves the empty turn a timeout costs)"
         };
     }
     /// When a follower is armed again, in the words every text that teaches it uses.
     pub const REARM_WHEN: &str = rearm_when!();
-    /// How a follower is re-armed: its rows reach the seat as Monitor events while it runs, so nothing re-arms per row,
-    /// and only the Monitor's own timeout (the harness's lease, `beacons.lease_s`) ends it.
-    pub const WARM_EXPIRY: &str = concat!("WARM: each row reaches you as a Monitor event while it runs, so nothing re-arms per row; ", rearm_when!(), "; after a timeout that brought almost no events, run the same command without --follow in the background instead, which ends only when a row comes; never record its ID");
+    /// How a follower's seat re-arms: a Monitor's rows are events while it runs and only its lease (`beacons.lease_s`) ends
+    /// it; the background wait [`Arm::first`] teaches first ends at its row.
+    pub const WARM_EXPIRY: &str = concat!("WARM: each row reaches you as a Monitor event while it runs, so nothing re-arms per row; ", rearm_when!(), "; after a background wait's row, answer it and run that wait again; never record its ID");
 
     /// Whether an arm command follows (`--follow` without `--once`): it prints each row and keeps waiting, so only a
     /// streaming reader (Claude Code's Monitor) holds it; a background task read on exit never would (the wait refuses it,
@@ -353,9 +343,24 @@ pub mod waiters {
     }
 
     impl Arm {
-        /// The arm inside a sentence ("re-arm {said}"), the words every line typed or said to a seat uses.
         pub fn said(&self) -> String {
-            arm_said(&self.command)
+            if self.warm { self.first() } else { arm_said(&self.command) }
+        }
+
+        /// The wait command without `--follow`: the background wait, which ends only when a row comes.
+        fn background(&self) -> String {
+            self.command.split_whitespace().filter(|w| *w != "--follow").collect::<Vec<_>>().join(" ")
+        }
+
+        pub fn first(&self) -> String {
+            if !self.warm {
+                return self.call.clone();
+            }
+            format!(
+                "Bash(command: {}, run_in_background: true; in a REPL, `.timeout(3000)`), which ends only when a row comes; only while you expect rows within the half hour (an open ask, a meld, a burndown), instead {}",
+                serde_json::to_string(&self.background()).unwrap_or_default(),
+                self.call
+            )
         }
 
         /// The one-shot background command (`--follow` removed) when this warm seat's Monitor just timed out after a quiet
@@ -365,8 +370,7 @@ pub mod waiters {
             if !self.warm || i64::try_from(rows).map_or(true, |rows| rows > self.quiet_rows) {
                 return None;
             }
-            let command: Vec<&str> = self.command.split_whitespace().filter(|w| *w != "--follow").collect();
-            Some(command.join(" "))
+            Some(self.background())
         }
 
         /// What a seat whose Monitor just timed out after `rows` rows is told: a quiet one waits in the background until its next row, because each Monitor timeout costs it a turn and the background wait has none.
@@ -374,13 +378,12 @@ pub mod waiters {
             let command = self.quiet_command(rows)?;
             let s = if rows == 1 { "" } else { "s" };
             Some(format!(
-                "[fleet beacon] Quiet: that Monitor brought {rows} row{s}. Do not arm it again now; run `{command}` in the background instead: Bash with run_in_background: true, or, only in a REPL, which refuses that, await $`{command}`.timeout(3000), which moves it there and leaves it running. It ends when a row comes, or when a newer wait of this seat takes over, so a \"still running\" notice about it needs nothing. Arm the Monitor again only when that background wait ends with a row; when that background wait ends without one, a newer wait of this seat already has the rows: do nothing."
+                "[fleet beacon] Quiet: that Monitor brought {rows} row{s}. Do not arm it again now; run `{command}` in the background instead: Bash with run_in_background: true, or, only in a REPL, which refuses that, await $`{command}`.timeout(3000), which moves it there and leaves it running. It ends when a row comes, or when a newer wait of this seat takes over, so a \"still running\" notice about it needs nothing. When that background wait ends with a row, answer it and run the same background wait again; the Monitor only if you expect more within the half hour. When it ends without one, a newer wait of this seat already has the rows: do nothing."
             ))
         }
     }
 
-    /// [`Arm::said`] of a wait command. A recipe that follows is held by a streaming monitor, never a background task (the
-    /// wait refuses it, no_reader); any other exits to wake its seat, so a background task holds it.
+    /// [`Arm::said`] of a wait command.
     pub fn arm_said(command: &str) -> String {
         if arm_follows(command) {
             format!("`{command}` as a Monitor (each row arrives as its event; {REARM_WHEN})")
@@ -395,11 +398,7 @@ pub mod waiters {
         let names = record.map(crate::recipe::arm_names).unwrap_or_default();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let settings = crate::duty::read_settings_map(global).unwrap_or_default();
-        beacon_arm(&names, seat, &|key| match key {
-            "beacons.arm_recipes" => settings.get(key).cloned().or_else(|| Some(serde_json::json!(shipped_arm_recipes()))),
-            _ => settings.get(key).cloned(),
-        })
-        .said()
+        beacon_arm(&names, seat, &|key| settings.get(key).cloned()).said()
     }
 
     /// Whether `seats_advice.beacon_mode` `burst` may make this seat's arm follow: only where the shipped `beacons.arm_recipes` recipe for its names follows, the class of harness whose Monitor streams a follower (the Claude Code harnesses).
@@ -407,11 +406,10 @@ pub mod waiters {
         arm_follows(&arm_recipe_of(names, seat, &shipped_arm_recipes()))
     }
 
-    /// The seat's [`Arm`] from its settings: `beacons.quiet_rows` ([`Arm::quiet`]), `beacons.arm_recipes` (a recipe with `--follow` is the WARM beacon, the shipped default for the Claude Code harnesses, whose Monitor streams it), `seats_advice.beacon_mode` (`burst` makes the arm follow for a seat of the following class, [`burst_follows`]) and `beacons.lease_s` (the Monitor's `timeout_ms`).
+    /// The seat's [`Arm`] from [`ARM_RECIPES`], [`LEASE_S`], [`QUIET_ROWS`], and `seats_advice.beacon_mode` (`burst`
+    /// makes the arm follow for a seat of the following class, [`burst_follows`]).
     pub fn beacon_arm(names: &[&str], seat: &str, setting: &dyn Fn(&str) -> Option<serde_json::Value>) -> Arm {
-        let recipes: Vec<String> = setting("beacons.arm_recipes")
-            .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()))
-            .unwrap_or_default();
+        let recipes = shipped_arm_recipes();
         let mut command = arm_recipe_of(names, seat, &recipes);
         let burst = setting("seats_advice.beacon_mode").is_some_and(|v| v.as_str() == Some("burst"));
         if burst && !arm_follows(&command) && burst_follows(names, seat) {
@@ -420,17 +418,15 @@ pub mod waiters {
         let warm = arm_follows(&command);
         let quoted = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
         let call = if warm {
-            let lease_s = setting("beacons.lease_s").and_then(|v| v.as_u64()).unwrap_or(1800);
-            format!("Monitor(command: {}, description: {}, timeout_ms: {})", quoted(&command), quoted(BEACON_DESCRIPTION), lease_s.saturating_mul(1000))
+            format!("Monitor(command: {}, description: {}, timeout_ms: {})", quoted(&command), quoted(BEACON_DESCRIPTION), LEASE_S.saturating_mul(1000))
         } else {
             format!("Bash(command: {}, run_in_background: true)", quoted(&command))
         };
-        let quiet_rows = setting("beacons.quiet_rows").and_then(|v| v.as_i64()).unwrap_or(1);
-        Arm { command, call, warm, expiry: if warm { WARM_EXPIRY } else { ONE_SHOT_EXPIRY }, quiet_rows }
+        Arm { command, call, warm, expiry: if warm { WARM_EXPIRY } else { ONE_SHOT_EXPIRY }, quiet_rows: QUIET_ROWS }
     }
 
     pub fn renew_in_turn(arm: &Arm) -> String {
-        format!("renew your inbox watch beside your next tool call: {} (the running one ends soon; this saves an empty turn)", arm.call)
+        format!("renew your inbox watch beside your next tool call: {} (only while you expect rows within the half hour, else let it end; this saves an empty turn)", arm.call)
     }
 
     /// A reader that cannot answer is UNKNOWN, not "no waiter".
@@ -684,10 +680,6 @@ pub mod rest {
         }
     }
 
-    pub fn read(bytes: Result<Option<Vec<u8>>, Why>, seat: &str) -> Reader<RestRecord> {
-        parse("rest", bytes, seat)
-    }
-
     pub(super) fn parse(label: &str, bytes: Result<Option<Vec<u8>>, Why>, seat: &str) -> Reader<RestRecord> {
         let bytes = match bytes {
             Ok(Some(bytes)) => bytes,
@@ -846,18 +838,57 @@ pub mod rest {
     /// The field a close writes when it replaces a standing rest: that rest's whole record.
     pub const BEFORE: &str = "rest_before";
 
+    /// The field a rest or a close written over NO recorded wall carries (item 209's read-after): its end was decided
+    /// when it was written, so the standing-wall pass never dates it from its reason's words. An old record without
+    /// the field keeps the words reading.
+    pub const ENDED_AT_WRITE: &str = "ended_at_write";
+
     /// The owner's name on a rest he set, or on the one a close took over from him ([`BEFORE`]); None where no rest of his is under it.
     pub fn owner_of(record: &RestRecord, owners: &[String]) -> Option<String> {
+        hands(record).into_iter().find(|name| is_owner_name(name, owners)).map(str::to_owned)
+    }
+
+    /// Who set the rest, then who set each one a close took over ([`BEFORE`]).
+    pub fn hands(record: &RestRecord) -> Vec<&str> {
+        let mut names = vec![record.by.as_str()];
         let mut before = record.rest.get(BEFORE);
-        let mut by = Some(record.by.as_str());
-        while let Some(name) = by {
-            if is_owner_name(name, owners) {
-                return Some(name.to_owned());
-            }
-            by = before.and_then(|b| b.get("by")).and_then(Value::as_str);
+        while let Some(name) = before.and_then(|b| b.get("by")).and_then(Value::as_str) {
+            names.push(name);
             before = before.and_then(|b| b.get(BEFORE));
         }
+        names
+    }
+
+    /// The owner's own pause that stands at `now` on `record`, or under it where a close took it over ([`BEFORE`]): the rest
+    /// he set himself, from his console or his window. A wall rest ends with its wall and a drain's with the drain, whoever
+    /// asked for it, so neither is one.
+    pub fn owners_pause(record: &RestRecord, owners: &[String], now: f64) -> Option<RestRecord> {
+        let mut link = record.clone();
+        while !over(&link, now) {
+            if is_owner_name(&link.by, owners) {
+                let drains = [crate::nodedrain::MAINTENANCE, crate::fleetdrain::DRAIN_REST_FIELD].iter().any(|field| link.rest.contains_key(*field));
+                return (!drains && !crate::duty::wall_rest(&link)).then_some(link);
+            }
+            let under = link.rest.get(BEFORE)?;
+            // A link that holds less than a whole record still says whose it is.
+            link = serde_json::from_value(under.clone()).unwrap_or_else(|_| RestRecord {
+                by: under["by"].as_str().unwrap_or_default().to_owned(), at: under["at"].as_f64().unwrap_or_default(), ..RestRecord::default()
+            });
+        }
         None
+    }
+
+    pub fn undo_refusal(global_dir: &std::path::Path, seat: &str, standing: &RestRecord, by: &str, because: Option<&str>, now: f64) -> Option<String> {
+        use crate::host::Settings;
+        use fleetd_infra::ownerwords;
+        let owners = owner_names(global_dir);
+        let his = owners_pause(standing, &owners, now).filter(|_| !is_owner_name(by, &owners))?;
+        let file = crate::duty::DutyHostSettings { global: global_dir, state_root: global_dir }.text(ownerwords::RECORD_KEY).ok();
+        let record = ownerwords::record_path(global_dir, file.as_deref(), None);
+        let why = ownerwords::later_word(&record, because.unwrap_or_default(), &owners, his.at, (by == seat).then_some(seat)).err()?;
+        Some(format!("{seat} rests by {}'s own hand since {}, so {by} does not end or replace that rest and nothing was written: {why}. \
+{} ends it in the console or in a window of their own. On their later word, the lead of its project, a holder of seats.manage, or {seat} itself when it was told, relays it: \
+`fleet seat rest {seat} --end --because \"WORDS (record ID)\"`, ID being the id of their message in {}", his.by, epoch_ts(his.at), his.by, record.display()))
     }
 
     /// The reason a `fleet seat rest` records when its caller said none.
@@ -880,9 +911,22 @@ pub mod rest {
         if !super::safe_segment(seat) {
             return Err(format!("{} is not a seat name; nothing was written", py_repr(seat)));
         }
-        if let Reader::Unknown(why) = super::read::rest_record(global_dir, seat) {
-            return Err(format!("{seat}'s rest record does not read ({why}); nothing was written. End it first: fleet seat rest {seat} --end"));
+        match super::read::rest_record(global_dir, seat) {
+            Reader::Unknown(why) => return Err(format!("{seat}'s rest record does not read ({why}); nothing was written. End it first: fleet seat rest {seat} --end")),
+            // A write that carries the standing rest on whole (a close's [`BEFORE`]) undoes nothing of it.
+            Reader::Read(standing) if extra.get(BEFORE) != serde_json::to_value(&standing).ok().as_ref() => {
+                if let Some(why) = undo_refusal(global_dir, seat, &standing, by, Some(because), now) {
+                    return Err(why);
+                }
+            }
+            _ => {}
         }
+        marked(global_dir, seat, because, by, role, until, now, extra)
+    }
+
+    /// The write of [`mark_with`], its caller having asked whose rest it writes over.
+    #[allow(clippy::too_many_arguments)]
+    fn marked(global_dir: &std::path::Path, seat: &str, because: &str, by: &str, role: &str, until: Option<f64>, now: f64, extra: serde_json::Map<String, serde_json::Value>) -> Result<RestRecord, String> {
         const MODELED: &[&str] = &["v", "seat", "by", "role", "because", "at", "until", "kind", "ended"];
         let rest_extra: BTreeMap<String, Value> = extra
             .into_iter()
@@ -910,7 +954,10 @@ pub mod rest {
         let was = match super::read::rest_record(global_dir, seat) {
             Reader::Absent => return Ok(None),
             Reader::Read(r) if r.ended.is_some() => return Ok(None),
-            Reader::Read(r) => r,
+            Reader::Read(r) => match undo_refusal(global_dir, seat, &r, by, because, now) {
+                Some(why) => return Err(why),
+                None => r,
+            },
             Reader::Unknown(why) if role == "derived" => return Err(format!("{seat}'s rest record does not read ({why}); a derived rest never ends UNKNOWN intent. The owner ends it: fleet seat rest {seat} --end")),
             Reader::Unknown(why) => RestRecord {
                 v: VERSION,
@@ -922,6 +969,12 @@ pub mod rest {
                 ..RestRecord::default()
             },
         };
+        end_of(global_dir, seat, &was, by, role, because, now)?;
+        Ok((!over(&was, now)).then_some(was))
+    }
+
+    /// The write of [`end`] over `was`, its caller having asked whose rest it ends.
+    fn end_of(global_dir: &std::path::Path, seat: &str, was: &RestRecord, by: &str, role: &str, because: Option<&str>, now: f64) -> Result<(), String> {
         let ended = RestRecord {
             ended: Some(Ended {
                 by: by.to_owned(),
@@ -931,8 +984,7 @@ pub mod rest {
             }),
             ..was.clone()
         };
-        write(global_dir, seat, &ended)?;
-        Ok((!over(&was, now)).then_some(was))
+        write(global_dir, seat, &ended)
     }
 
     /// Why a guarded write ([`mark_over`], [`end_over`]) wrote nothing: the record is no longer the one its caller read (a
@@ -951,11 +1003,12 @@ pub mod rest {
 
     /// [`mark`] over the rest `expected` only, read again just before the write: a writer that looked elsewhere between its
     /// read and its write (the wall door reading a pool's meter) never writes over a rest a hand set meanwhile. Rest writers
-    /// share no lock, so this narrows the window to the read and the rename.
+    /// share no lock, so this narrows the window to the read and the rename. The wall door alone calls this and [`end_over`], on
+    /// a rest it holds an entry for: a wall's rest, so [`undo_refusal`] is not asked.
     #[allow(clippy::too_many_arguments)]
     pub fn mark_over(global_dir: &std::path::Path, seat: &str, expected: &RestRecord, because: &str, by: &str, role: &str, until: Option<f64>, now: f64) -> Result<RestRecord, Unwritten> {
         still(global_dir, seat, expected)?;
-        mark(global_dir, seat, because, by, role, until, now).map_err(Unwritten::Failed)
+        marked(global_dir, seat, because, by, role, until, now, serde_json::Map::new()).map_err(Unwritten::Failed)
     }
 
     /// The rest `expected` given an end, a date (`until`), words (`fields`) or both: its writer, its reason, its start and every
@@ -971,7 +1024,7 @@ pub mod rest {
     /// [`end`] of the rest `expected` only, read again just before the write (as [`mark_over`]).
     pub fn end_over(global_dir: &std::path::Path, seat: &str, expected: &RestRecord, by: &str, role: &str, because: Option<&str>, now: f64) -> Result<(), Unwritten> {
         still(global_dir, seat, expected)?;
-        end(global_dir, seat, by, role, because, now).map(|_| ()).map_err(Unwritten::Failed)
+        end_of(global_dir, seat, expected, by, role, because, now).map_err(Unwritten::Failed)
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1215,7 +1268,6 @@ pub mod beacon {
 
 
 pub mod rebootplan {
-    use super::Reader;
     use std::collections::{BTreeMap, BTreeSet};
 
     pub const PLAN_NAME: &str = "reboot-plan.json";
@@ -1256,28 +1308,6 @@ pub mod rebootplan {
         };
         let get_str = |k: &str| object.get(k).and_then(serde_json::Value::as_str).map(str::to_owned);
         Ok(Plan { preset: get_str("preset"), seats, others, saved_at: object.get("saved_at").and_then(serde_json::Value::as_f64).filter(|v| v.is_finite()), used_at, used_epoch: get_str("used_epoch"), used_boot: get_str("used_boot") })
-    }
-
-    /// Read and validate a plan's bytes, answering the three-way reader: absent is [`Reader::Absent`] (no saved plan —
-    /// the `as-is` default), a file that will not read or validate is [`Reader::Unknown`] (the pass refuses to widen), a
-    /// valid plan is [`Reader::Read`] (rebootplan.py `read`, 198-211).
-    pub fn read(bytes: Result<Option<Vec<u8>>, String>) -> Reader<Plan> {
-        let bytes = match bytes {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return Reader::Absent,
-            Err(why) => return Reader::Unknown(why),
-        };
-        let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-            Ok(value) => value,
-            Err(_) => return Reader::Unknown("the reboot plan is unreadable or has duplicate fields".to_owned()),
-        };
-        if value.is_null() {
-            return Reader::Unknown("the reboot plan is null, not absent".to_owned());
-        }
-        match validate(&value) {
-            Ok(plan) => Reader::Read(plan),
-            Err(why) => Reader::Unknown(why),
-        }
     }
 
     pub fn choices(plan: &Plan, seats: &[&str]) -> Result<BTreeMap<String, String>, String> {
@@ -1423,6 +1453,8 @@ pub mod boot {
         fn eval_seat(&mut self, seat: &str) -> SeatEval;
         fn start_seat(&mut self, seat: &str) -> Result<String, String>;
         fn prove_live(&mut self, seat: &str) -> Result<(), String>;
+        /// Whether `seat` has somewhere to start now; one that has not stays in line.
+        fn has_place(&self, _seat: &str) -> bool { true }
     }
 
     pub fn argv_session(proc_root: &std::path::Path, pid: i32) -> Option<String> {
@@ -1526,6 +1558,26 @@ pub mod boot {
         }
     }
 
+    /// At the first save of a manager's pass, under the same record lock as reserve_try. Keep the machine
+    /// boot id for older readers. Old ledgers dated each try to the second; retain an ambiguous same-second try.
+    pub(crate) fn begin_manager(record: &mut serde_json::Map<String, serde_json::Value>, boot: &str, ticks: u64, epoch: f64) {
+        use serde_json::{json, Value};
+        let tries = record.entry("tries").or_insert_with(|| json!({"boot":boot, "seats":{}}));
+        if tries.get("boot").and_then(Value::as_str).is_some_and(|old| old != boot) {
+            *tries = json!({"boot":boot, "seats":{}});
+        }
+        let prior = tries.get("manager_ticks").and_then(Value::as_u64);
+        if prior.is_some_and(|old| old >= ticks) { return; }
+        let Some(seats) = tries.get_mut("seats").and_then(Value::as_object_mut) else { return };
+        if prior.is_some() { seats.clear(); } else {
+            for entries in seats.values_mut().filter_map(Value::as_array_mut) {
+                entries.retain(|e| e.get("at").and_then(Value::as_str).and_then(fleetd_infra::time::parse_ts_epoch)
+                    .is_none_or(|at| at >= epoch.floor()));
+            }
+        }
+        tries["manager_ticks"] = json!(ticks);
+    }
+
     // writes: fleet's own
     fn reserve_try(global_dir: &std::path::Path, boot: &str, seat: &str, by: &str, cap: usize, now: f64) -> Reserve {
         let state_dir = global_dir.join(".state");
@@ -1543,12 +1595,16 @@ pub mod boot {
         let mut seats = attempt_seats(&record, boot).cloned().unwrap_or_default();
         let mut list = seats.get(seat).and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
         if by != "hand" && list.len() >= cap {
-            return Reserve::Capped(format!("started {} time(s) this boot ({TRIES_KEY} {cap}): not started again until the next boot or a hand", list.len()));
+            return Reserve::Capped(format!("started {} time(s) this session ({TRIES_KEY} {cap}): not started again until the service manager or computer restarts, or a hand", list.len()));
         }
         list.push(serde_json::json!({"at": rest::epoch_ts(now), "by": by}));
         seats.insert(seat.to_owned(), serde_json::Value::Array(list));
         record.insert("v".into(), serde_json::json!(1));
-        record.insert("tries".into(), serde_json::json!({"boot": boot, "seats": seats}));
+        if attempt_seats(&record, boot).is_some() {
+            record["tries"]["seats"] = serde_json::Value::Object(seats);
+        } else {
+            record.insert("tries".into(), serde_json::json!({"boot": boot, "seats": seats}));
+        }
         match super::write_atomic_json(&path, &serde_json::Value::Object(record)) {
             Ok(()) => Reserve::Reserved,
             Err(e) => Reserve::Unwritten(format!("this start could not be counted ({e})")),
@@ -1647,7 +1703,7 @@ pub mod rebind {
     }
 
     /// A record's recorded pid proven gone: no such process, a zombie, or one born at another time than the record says.
-    pub(crate) fn pid_gone(proc_root: &Path, rec: &Map<String, Value>) -> Option<String> {
+    pub fn pid_gone(proc_root: &Path, rec: &Map<String, Value>) -> Option<String> {
         let pid = rec.get("session_pid").and_then(Value::as_i64).filter(|p| *p > 0)?;
         let pid_i32 = i32::try_from(pid).ok()?;
         let gone = match super::relaunch::stat_info(proc_root, pid_i32) {
@@ -1904,7 +1960,7 @@ pub mod rebind {
     #[derive(Debug, Clone, PartialEq)]
     pub(crate) struct Proven { pub pid: i32, pub identity: String, pub session: Option<String> }
 
-    pub(crate) struct Launch<'a> { pub handle: &'a str, pub pane_key: Option<&'a str>, pub by: &'a str, pub session: Option<&'a str>, pub role: Option<&'a str>, pub started: Option<&'a crate::rehome::Started> }
+    pub(crate) struct Launch<'a> { pub handle: &'a str, pub pane_key: Option<&'a str>, pub by: &'a str, pub asked_by: Option<&'a str>, pub session: Option<&'a str>, pub role: Option<&'a str>, pub started: Option<&'a crate::rehome::Started> }
 
     #[cfg(test)]
     pub(crate) fn record_start(register: &Register, seat: &str, prior: &Map<String, Value>, launch: &Launch<'_>, process: Option<Proven>) -> Result<(), String> {
@@ -1939,6 +1995,9 @@ pub mod rebind {
             current.insert("started_at".into(), Value::from(started));
             if let Some(stamp) = crate::record::epoch_ts(started) { current.insert("ts".into(), Value::from(stamp)); }
             current.insert("started_by".into(), Value::from(launch.by));
+            if let Some(asked) = launch.asked_by.map(str::trim).filter(|n| !n.is_empty() && crate::record::valid_name(n)) {
+                current.insert(crate::record::OPENED_BY.into(), Value::from(asked.to_owned()));
+            }
             current.remove(super::rest::STOPPED);
             current.insert("session".into(), Value::from(session.clone()));
             if let Some(role) = launch.role.filter(|r| !r.is_empty()) {
@@ -2104,7 +2163,7 @@ pub mod panewake {
         }
         ledger.rows.insert(step_key.clone(), serde_json::json!({"noticed_at": noticed, "escaped_at": t}));
         let pressed = host.send(handle, crate::atrest::ESCAPE, false);
-        let _ = host.title(handle, &crate::identity::pane_name(&serde_json::Value::Object(record.clone()), None));
+        let _ = host.title(handle, &crate::identity::pane_name(None, &serde_json::Value::Object(record.clone()), None));
         if let Err(err) = &pressed {
             if err.code() == Some(crate::cliprompt::ASKING) {
                 // Nothing was pressed into the CLI's own question, so the one Escape is still to come.
@@ -2271,8 +2330,7 @@ pub mod live_set {
     pub const LIVE_DIR: &str = "resume-live-set";
     pub const RECORD: &str = "seat-wake.json";
     pub const HOLD_MARKER: &str = "fleet-hold";
-    pub const CARRY_KEY: &str = "seats.live_set_carry_s";
-    /// [`CARRY_KEY`]'s shipped default (settings/shipped_fleet.json): one day.
+    /// How long a member no read finds live is carried, counted from its `last_live` (one day).
     pub const CARRY_DEFAULT_S: f64 = 86_400.0;
     /// The words [`carried_past`]'s reason starts with, which the boot pass's judgement keys on.
     pub const CARRIED_PAST: &str = "carried forward, last live";
@@ -2291,12 +2349,7 @@ pub mod live_set {
         }
         let at = last_live(entry)?;
         let stamp = entry.get("last_live").and_then(serde_json::Value::as_str).unwrap_or_default();
-        (now - at > bound).then(|| format!("{CARRIED_PAST} {stamp}, past {CARRY_KEY} ({} s), so it is not called awake", bound as i64))
-    }
-
-    /// [`CARRY_KEY`] from a settings map: a finite, non-negative number, else the shipped default.
-    pub fn carry_bound(value: Option<&serde_json::Value>) -> f64 {
-        value.and_then(serde_json::Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(CARRY_DEFAULT_S)
+        (now - at > bound).then(|| format!("{CARRIED_PAST} {stamp}, past seats.live_set_carry_s ({} s), so it is not called awake", bound as i64))
     }
 
     #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2322,7 +2375,7 @@ fn safe_segment(name: &str) -> bool {
 }
 
 pub mod read {
-    use super::{rebootplan, rest, safe_segment, Reader};
+    use super::{rest, safe_segment, Reader};
     use std::path::Path;
 
     pub fn rest_record(global_dir: &Path, seat: &str) -> Reader<rest::RestRecord> {
@@ -2354,10 +2407,6 @@ pub mod read {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(format!("{} unreadable ({err})", path.display())),
         }
-    }
-
-    pub fn reboot_plan(global_dir: &Path) -> Reader<rebootplan::Plan> {
-        rebootplan::read(read_regular(&global_dir.join(rebootplan::PLAN_NAME)))
     }
 
     pub fn live_set(global_dir: &Path, boot: &str) -> Result<Option<super::live_set::LiveSet>, String> {

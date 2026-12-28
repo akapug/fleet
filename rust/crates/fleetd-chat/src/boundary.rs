@@ -2,7 +2,7 @@
 use crate::cursor::{self, Anchor};
 use crate::deliverable::{self, Scope};
 use crate::delivery::{self, Reaching, SessionKey};
-use crate::render::{py_str, truthy, Row};
+use crate::render::{helper_short_id, py_str, truthy, Row};
 use crate::settings::Settings;
 use crate::store::{seat_key, slug, ChatStore, DM_PREFIX};
 use crate::wait::WakePlane;
@@ -31,6 +31,7 @@ pub struct Ask<'a> {
     pub primary: &'a str,
     /// A subagent's boundary: a beat of its seat that reads no row.
     pub sidechain: bool,
+    pub helper_to: Option<&'a str>,
 }
 
 /// What the pass did with one boundary.
@@ -77,10 +78,17 @@ fn claim(key: &Key) -> bool {
     !held.contains_key(key)
 }
 
-/// `_spend`'s hold: the session's next pass waits for these moves, at most `chat.boundary_commit_hold_s`.
-fn hold(key: Key, settings: &Settings) {
+/// `_spend`'s hold: the session's next pass waits for these moves, at most `BOUNDARY_COMMIT_HOLD_S`.
+const BOUNDARY_COMMIT_HOLD_S: u64 = 5;
+const BOUNDARY_LIST_S: u64 = 30;
+const RECOVER_INLINE_MAX_AGE_S: f64 = 86_400.0;
+const WAKE_BATCH_MAX: usize = 25;
+const BROADCAST_BUDGET_BYTES: usize = 700;
+const WAKE_FUTURE_SKEW_S: f64 = 5.0;
+
+fn hold(key: Key, _settings: &Settings) {
     let now = Instant::now();
-    let secs = settings.int("chat.boundary_commit_hold_s").max(1) as u64;
+    let secs = BOUNDARY_COMMIT_HOLD_S;
     let mut held = out().lock().unwrap_or_else(|e| e.into_inner());
     held.retain(|_, until| *until > now);
     while !held.contains_key(&key) && held.len() >= MAX_OUT {
@@ -115,10 +123,10 @@ fn scans() -> &'static Mutex<HashMap<Key, Scan>> {
 type Listed = HashMap<PathBuf, (Instant, Vec<String>)>;
 static LISTED: OnceLock<Mutex<Listed>> = OnceLock::new();
 
-/// `_listing`: every room, re-listed at most once per `chat.boundary_list_s`.
-fn listing(store: &ChatStore, settings: &Settings) -> Vec<String> {
+/// `_listing`: every room, re-listed at most once per `BOUNDARY_LIST_S`.
+fn listing(store: &ChatStore, _settings: &Settings) -> Vec<String> {
     let cache = LISTED.get_or_init(|| Mutex::new(HashMap::new()));
-    let ttl = Duration::from_secs(settings.int("chat.boundary_list_s").max(0) as u64);
+    let ttl = Duration::from_secs(BOUNDARY_LIST_S);
     if let Some((at, names)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&store.chat_dir) {
         if !names.is_empty() && at.elapsed() < ttl {
             return names.clone();
@@ -139,13 +147,107 @@ pub fn pass(store: &ChatStore, ask: &Ask<'_>, resting: bool) -> Pass {
     pass_on(store, None, None, ask, resting, None)
 }
 
+fn helper_to_seen_path(store: &ChatStore, seat: &str, helper_to: &str) -> PathBuf {
+    store.state_path("helper_to_seen", &format!("{}.{}", seat_key(seat), helper_to))
+}
+
+/// The row ids already said to this helper (empty when none yet or the file is unreadable).
+fn helper_to_seen(store: &ChatStore, seat: &str, helper_to: &str) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    // fail-open-allow: an absent or unreadable seen file is "nothing said yet" — the row is then said and marked, so a
+    // transient read fault costs at most one repeat, never a lost row; a seen mark is best-effort provenance.
+    if let Ok(bytes) = fleetd_infra::fs::read_regular(&helper_to_seen_path(store, seat, helper_to)) {
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let id = line.trim();
+            if !id.is_empty() { seen.insert(id.to_string()); }
+        }
+    }
+    seen
+}
+
+/// Record `id` as said to this helper, so a later boundary does not say it again.
+fn helper_to_mark_seen(store: &ChatStore, seat: &str, helper_to: &str, id: &str) {
+    let mut seen = helper_to_seen(store, seat, helper_to);
+    seen.insert(id.to_string());
+    let mut body = seen.into_iter().collect::<Vec<_>>().join("\n");
+    body.push('\n');
+    let _ = crate::store::atomic_write(&helper_to_seen_path(store, seat, helper_to), body.as_bytes());
+}
+
+fn helper_addressed_to(stamp: &str, seat: &str, to: &str, others: &BTreeSet<String>) -> bool {
+    if stamp.eq_ignore_ascii_case(to) { return true; }
+    let short = helper_short_id(seat, to);
+    stamp.eq_ignore_ascii_case(&short)
+        && !others.iter().any(|other| !other.eq_ignore_ascii_case(to) && helper_short_id(seat, other).eq_ignore_ascii_case(&short))
+}
+
+fn lane_helper_ids(path: &std::path::Path) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let Ok(bytes) = fleetd_infra::filecache::read_bounded(path, 1 << 24) else { return ids };
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.is_empty() { continue; }
+        let Ok(row) = serde_json::from_slice::<Map<String, Value>>(line) else { continue };
+        if let Some(helper) = row.get("helper").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            ids.insert(helper.to_string());
+        }
+    }
+    ids
+}
+
+fn helper_to_row(store: &ChatStore, seat: &str, helper_to: &str) -> Option<String> {
+    let path = store.room_path(&crate::store::dm_room(seat));
+    let bytes = fleetd_infra::filecache::read_bounded(&path, 1 << 24).ok()?;
+    let seen = helper_to_seen(store, seat, helper_to);
+    let others = lane_helper_ids(&path);
+    let mut last: Option<(String, String)> = None;
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.is_empty() { continue; }
+        let Ok(row) = serde_json::from_slice::<Map<String, Value>>(line) else { continue };
+        let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
+        if row.get("helper_to").and_then(Value::as_str).is_some_and(|h| helper_addressed_to(h, seat, helper_to, &others))
+            && !seen.contains(id) {
+            let from = row.get("from").and_then(Value::as_str).unwrap_or("?").to_string();
+            let helper = row.get("helper").and_then(Value::as_str).unwrap_or("?").to_string();
+            last = Some((id.to_string(), format!("{from}/helper/{helper}")));
+        }
+    }
+    let (id, sender) = last?;
+    helper_to_mark_seen(store, seat, helper_to, &id);
+    Some(format!("a row from {sender} reaches you: {id}"))
+}
+
+pub fn helper_line_waits(store: &ChatStore, seat: &str, agent: &str) -> bool {
+    let agent = agent.trim();
+    if agent.is_empty() { return false; }
+    let path = store.room_path(&crate::store::dm_room(seat));
+    let Ok(bytes) = fleetd_infra::filecache::read_bounded(&path, 1 << 24) else { return false };
+    let seen = helper_to_seen(store, seat, agent);
+    let others = lane_helper_ids(&path);
+    bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| serde_json::from_slice::<Map<String, Value>>(line).ok())
+        .filter(|row| row.get("id").and_then(Value::as_str).is_some_and(|id| !seen.contains(id)))
+        .filter(|row| row.get("helper_to").and_then(Value::as_str).is_some_and(|h| helper_addressed_to(h, seat, agent, &others)))
+        .count()
+        > 0
+}
+
+
 pub fn pass_on(
     store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatch>, ask: &Ask<'_>, resting: bool,
     stamps: Option<&RoomStamps>,
 ) -> Pass {
     let seen = seen_path(store, ask.seat);
     let quiet = |outcome| Pass { outcome, seen: seen.clone(), moves: Vec::new(), quiet_until: None };
-    if ask.sidechain { return quiet(Outcome::Quiet); }
+    if ask.sidechain {
+        if let Some(helper_to) = ask.helper_to.filter(|h| !h.trim().is_empty()) {
+            if let Some(line) = helper_to_row(store, ask.seat, helper_to) {
+                return Pass { outcome: Outcome::Said(line), seen, moves: Vec::new(), quiet_until: None };
+            }
+        }
+        return quiet(Outcome::Quiet);
+    }
     let Some(session) = ask.session.filter(|s| !s.is_empty()) else { return quiet(Outcome::Quiet); };
     let key: Key = (store.chat_dir.clone(), ask.seat.to_string(), session.to_string());
     if !claim(&key) { return quiet(Outcome::Quiet); }
@@ -449,7 +551,6 @@ fn rooms(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatch>
 /// `_standing_rooms`: the listed standing rooms that may be this seat's (`meldstanding.room_for`): a name segment is
 /// one of its names, as `room_for` cuts it.
 pub(crate) fn standing_rooms(listed: &[String], names: &[String]) -> Vec<String> {
-    const PREFIX: &str = "meld-0-standing-";
     let mut marks: Vec<String> = Vec::new();
     for n in names {
         let cut: String = n
@@ -470,7 +571,7 @@ pub(crate) fn standing_rooms(listed: &[String], names: &[String]) -> Vec<String>
     }
     listed
         .iter()
-        .filter(|n| n.strip_prefix(PREFIX).is_some_and(|rest| {
+        .filter(|n| n.strip_prefix(crate::meld::standing::PREFIX).is_some_and(|rest| {
             let framed = format!("-{rest}-");
             marks.iter().any(|m| framed.contains(m.as_str()))
         }))
@@ -664,14 +765,14 @@ enum Recover {
 fn recover_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, session: &str, sc: &Scope, names: &[String],
                  floor: Option<(u64, u64, u64)>) -> Recover {
     let Ok(owed) = owed_window(store, settings, room, seat, session, sc, None, floor) else { return Recover::No };
-    let cutoff = now_secs() - settings.int("chat.recover_inline_max_age_s").max(0) as f64;
+    let cutoff = now_secs() - RECOVER_INLINE_MAX_AGE_S;
     let old = |row: &Row| row.get("ts").and_then(Value::as_str).and_then(crate::readop::parse_ts_epoch).is_some_and(|at| (at as f64) < cutoff);
     let olds: Vec<&Row> = owed.entries.iter().map(|(r, _, _)| r).filter(|r| old(r)).collect();
     if floor.is_none() && (owed.entries.len() < 2 || olds.is_empty()) {
         return Recover::No;
     }
     let fresh: Vec<&(Row, u64, u64)> = owed.entries.iter().filter(|(r, _, _)| !old(r)).collect();
-    let cap = settings.usize("chat.wake_batch_max").max(1);
+    let cap = WAKE_BATCH_MAX;
     let shown = &fresh[..fresh.len().min(cap)];
     let to = if fresh.len() > cap { shown.last().map_or(owed.end, |e| e.2) } else { owed.end };
     if floor.is_some() && shown.is_empty() {
@@ -691,7 +792,7 @@ fn recover_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str,
     let rows: Vec<Row> = shown.iter().map(|(r, _, _)| r.clone()).collect();
     let (rendered, complete) = render_group(&rows, &where_, seat, names, settings);
     let budget = crate::wake::seat_word(settings, "chat.broadcast_budget_bytes_by_seat", seat)
-        .unwrap_or_else(|| settings.int("chat.broadcast_budget_bytes").max(0) as usize);
+        .unwrap_or(BROADCAST_BUDGET_BYTES);
     let (kept, _, kept_ids) = broadcast_budget(settings, &rows, rendered, names, budget, room.starts_with(DM_PREFIX));
     lines.extend(kept);
     if fresh.len() > shown.len() {
@@ -733,10 +834,12 @@ pub fn hold_until(settings: &Settings, rows: &[Row], names: &[String], now: f64)
     if window_s <= 0 || rows.is_empty() {
         return None;
     }
-    let skew = settings.int("chat.wake_future_skew_s") as f64;
+    let skew = WAKE_FUTURE_SKEW_S;
     let mut eldest: Option<f64> = None;
     for row in rows {
-        if crate::needs_act::needs_act(settings, row, names) {
+        // What fleet says of his own acts is heard at the next step.
+        let his = ["TEAM", "OWNER"].iter().any(|tag| crate::needs_act::from_fleet(settings, row, tag));
+        if his || crate::deliverable::landed_line(row) || crate::needs_act::needs_act(settings, row, names) {
             return None;
         }
         let at = row.get("ts").and_then(Value::as_str).and_then(crate::readop::parse_ts_epoch)? as f64;
@@ -754,7 +857,7 @@ pub fn hold_until(settings: &Settings, rows: &[Row], names: &[String], now: f64)
 /// reaction ends it.
 fn batch(settings: &Settings, entries: &[(Option<Row>, u64, u64)], i: usize, reach: &Reaching<'_>, names: &[String])
          -> Vec<usize> {
-    let cap = settings.usize("chat.wake_batch_max").max(1);
+    let cap = WAKE_BATCH_MAX;
     let mut acts = entries[i].0.as_ref().is_some_and(|row| crate::needs_act::needs_act(settings, row, names));
     let mut picked = Vec::new();
     for (k, (row, start, end)) in entries.iter().enumerate().skip(i + 1) {
@@ -984,13 +1087,21 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
             && wake_cur.get("off").and_then(Value::as_u64).unwrap_or(0) > s
     });
     let mut reach = Reaching::new(dev, ino, &wake_cur, seat, room, settings, sc, BTreeSet::new(), true, false, got.replaced, None, false);
-    let acked = if wake_past_eof_any || got.entries.iter().any(|(row, start, end)| reach.needs_acked(row.as_ref(), *start, *end)) {
-        let a = delivery::acked_at(store, room, &got.entries, seat, &SessionKey::Of(Some(session.to_string())));
-        reach.set_acked(a.clone());
-        a
+    let mut acked = if wake_past_eof_any || got.entries.iter().any(|(row, start, end)| reach.needs_acked(row.as_ref(), *start, *end)) {
+        delivery::acked_at(store, room, &got.entries, seat, &SessionKey::Of(Some(session.to_string())))
     } else {
         BTreeSet::new()
     };
+    // A row this seat's wait already printed is passed like an acked one. The owner's stays: the boundary says his whole.
+    let handed = delivery::handed_ids(store, seat);
+    if !handed.is_empty() {
+        acked.extend(got.entries.iter().filter_map(|(row, start, _)| {
+            let row = row.as_ref().filter(|r| !crate::needs_act::owner_message(r, settings))?;
+            let id = row.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string);
+            handed.contains(&id.unwrap_or_else(|| delivery::row_key(row))).then_some(*start)
+        }));
+    }
+    reach.set_acked(acked.clone());
     let entries = &got.entries;
     let at = Stood { got: &got, from: &delivery_cur, wake: &wake_cur, reach: &reach, acked: &acked };
     let mut crossed: Vec<(Option<Row>, u64, u64)> = Vec::new();
@@ -1117,7 +1228,7 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
         )
     } else {
         let budget = crate::wake::seat_word(settings, "chat.broadcast_budget_bytes_by_seat", seat)
-            .unwrap_or_else(|| settings.int("chat.broadcast_budget_bytes").max(0) as usize);
+            .unwrap_or(BROADCAST_BUDGET_BYTES);
         let owners = crate::needs_act::owner_names(settings);
         grouped.sort_by_key(|row| !crate::needs_act::bears_owner_name(row, &owners));
         let (rendered, complete) = render_group(&grouped, &where_, seat, names, settings);
@@ -1446,7 +1557,7 @@ mod tests {
     }
 
     fn ask(primary: &str) -> Ask<'_> {
-        Ask { seat: SEAT, session: Some(SESSION), primary, sidechain: false }
+        Ask { seat: SEAT, session: Some(SESSION), primary, sidechain: false, helper_to: None }
     }
 
     #[test]
@@ -1851,15 +1962,78 @@ mod tests {
     fn the_boundaries_this_pass_does_not_answer() {
         let (root, store) = scratch("floors");
         plant(&store, "ops", "seat-b", "@seat-a look", 600);
-        let side = Ask { sidechain: true, ..ask("ops") };
+        let side = Ask { sidechain: true, helper_to: None, ..ask("ops") };
         assert_eq!(pass(&store, &side, false).outcome, Outcome::Quiet);
-        let none = Ask { session: None, ..ask("ops") };
+        let none = Ask { session: None, helper_to: None, ..ask("ops") };
         assert_eq!(pass(&store, &none, false).outcome, Outcome::Quiet);
         let resting = pass(&store, &ask("ops"), true);
         assert_eq!(resting.outcome, Outcome::Quiet);
         assert!(resting.moves.is_empty());
         assert_eq!(pass(&store, &ask("ops"), false).seen, seen_path(&store, SEAT));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_helper_to_helper_row_is_said_once_and_not_repeated_at_the_next_call() {
+        let (root, store) = scratch("helper_to_once");
+        // Two helper-to-helper rows addressed to `to_id`, written into the seat's own DM lane.
+        let lane = store.room_path(&crate::store::dm_room(SEAT));
+        for (id, text) in [("aaaa00000001", "first ask"), ("bbbb00000002", "second ask")] {
+            let row = json!({"ts": "2026-12-26T00:00:00Z", "from": "seat-a/helper/caller1", "helper": "caller1", "helper_to": "to_id", "text": text, "id": id});
+            let mut line = serde_json::to_vec(&row).unwrap();
+            line.push(b'\n');
+            std::io::Write::write_all(&mut fs::OpenOptions::new().create(true).append(true).open(&lane).unwrap(), &line).unwrap();
+        }
+        let side = || Ask { seat: SEAT, session: Some(SESSION), primary: "ops", sidechain: true, helper_to: Some("to_id") };
+        // First call: the newest un-seen row is said once.
+        let first = pass(&store, &side(), false);
+        let Outcome::Said(line) = &first.outcome else { panic!("the first un-seen row is owed: {:?}", first.outcome) };
+        assert!(line.contains("bbbb00000002"), "the newest un-seen row is said: {line}");
+        // Second call: NOT the last row again — the next un-seen row is said.
+        let second = pass(&store, &side(), false);
+        let Outcome::Said(line2) = &second.outcome else { panic!("the second un-seen row is owed: {:?}", second.outcome) };
+        assert!(line2.contains("aaaa00000001"), "the older un-seen row is said next: {line2}");
+        // Third call: every row is seen, so nothing is said again.
+        assert_eq!(pass(&store, &side(), false).outcome, Outcome::Quiet, "a seen row is not said again");
+        // The seen mark holds both rows.
+        let seen = fs::read_to_string(helper_to_seen_path(&store, SEAT, "to_id")).unwrap();
+        assert!(seen.contains("aaaa00000001") && seen.contains("bbbb00000002"), "both rows are marked seen: {seen}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_helper_row_addressed_by_its_short_form_reaches_that_helper_alone() {
+        let to = "agent-runner-of-the-long-night";
+        let short = helper_short_id(SEAT, to);
+        assert_eq!(short, "agent-runner", "the label a read prints is the first 12 characters: {short}");
+        let lane_row = |store: &ChatStore, id: &str, helper_to: &str, helper: &str| {
+            let lane = store.room_path(&crate::store::dm_room(SEAT));
+            let body = json!({"ts": "2026-12-27T00:00:00Z", "from": "seat-a", "helper": helper, "helper_to": helper_to, "text": "come look", "id": id});
+            let mut line = serde_json::to_vec(&body).unwrap();
+            line.push(b'\n');
+            std::io::Write::write_all(&mut fs::OpenOptions::new().create(true).append(true).open(&lane).unwrap(), &line).unwrap();
+        };
+        let (root, store) = scratch("helper_to_short");
+        lane_row(&store, "cccc00000003", &short, "caller");
+        let side = || Ask { seat: SEAT, session: Some(SESSION), primary: "ops", sidechain: true, helper_to: Some(to) };
+        // The read the rule answers a helper's call from says a line waits, and says it before the pass marks it.
+        assert!(helper_line_waits(&store, SEAT, to), "a short-form row waits for its helper");
+        let Outcome::Said(line) = &pass(&store, &side(), false).outcome else {
+            panic!("the short-form address must reach this helper: {:?}", pass(&store, &side(), false).outcome)
+        };
+        assert!(line.contains("cccc00000003"), "the row addressed by the short form is said: {line}");
+        assert_eq!(pass(&store, &side(), false).outcome, Outcome::Quiet, "and only once");
+        let _ = fs::remove_dir_all(&root);
+
+        // The same address in a lane that also names a helper of the seat whose short form is the same: the stamp fits
+        // two helpers, so it is no helper's alone and is said to neither.
+        let (twin_root, twin_store) = scratch("helper_to_short_twin");
+        let twin = "agent-runner-of-the-dawn";
+        assert_eq!(helper_short_id(SEAT, twin), short, "the twin helper prints the same label");
+        lane_row(&twin_store, "dddd00000004", &short, twin);
+        assert_eq!(pass(&twin_store, &side(), false).outcome, Outcome::Quiet, "a stamp that fits two helpers is said to neither");
+        assert!(!helper_line_waits(&twin_store, SEAT, to), "and the rule waits for nobody on it");
+        let _ = fs::remove_dir_all(&twin_root);
     }
 
     /// `hold_until`: an all-FYI batch younger than `chat.wake_coalesce_s` is held to the moment its eldest row leaves it.
@@ -1880,10 +2054,17 @@ mod tests {
                 assert_eq!(hold_until(&settings, &[row(1.0)], &names, now), None, "a row that needs this seat's ACT is never held");
             } else {
                 assert_eq!(hold_until(&settings, &[row(1.0)], &names, now), Some(now + window - 1.0));
+                let mut team = row(1.0);
+                team.extend([("from".into(), json!("bones")), ("text".into(), json!("[FYI] [TEAM] owner made bert the lead in kettles."))]);
+                assert_eq!(hold_until(&settings, &[row(1.0), team], &names, now), None, "a changed team is heard at the next step");
             }
             assert_eq!(hold_until(&settings, &[row(window + 1.0)], &names, now), None);
         }
         assert_eq!(hold_until(&settings, &[], &names, now), None);
+        let mut landed = row(1.0);
+        landed.extend([("from".into(), json!("auto-land")), ("text".into(), json!(format!("@{SEAT} FYI, nothing to do: landed: lane/a as 0123456789ab, its tests run behind it")))]);
+        assert!(!crate::needs_act::needs_act(&settings, &landed, &names) && deliverable::hold_row(&settings, &landed, "shop-room", &names), "it starts no idle seat by itself");
+        assert_eq!(hold_until(&settings, &[landed], &names, now), None, "a landing is heard beside the author's next call");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1991,7 +2172,7 @@ mod tests {
             let _held = cursor::moving(&store, &room, "lead-claude-next", Some("sess-15327")).unwrap();
             cursor::commit(&store, &room, "lead-claude-next", Some("sess-15327"), Some(at.clone()), Some(at)).unwrap();
         }
-        let got = pass(&store, &Ask { seat: "lead-claude-next", session: Some("sess-15327"), primary: "team-room", sidechain: false }, false);
+        let got = pass(&store, &Ask { seat: "lead-claude-next", session: Some("sess-15327"), primary: "team-room", sidechain: false, helper_to: None }, false);
         let _ = fs::remove_dir_all(&root);
         assert!(matches!(&got.outcome, Outcome::Said(s) if s.contains("Can I take first response")), "got: {:?}", got.outcome);
     }

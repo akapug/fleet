@@ -592,7 +592,6 @@ fn collect_transform_and_check_oids(
         let needs_bytes = graph_export_needs_all
             || path.ends_with(".py")
             || path.ends_with("Cargo.toml")
-            || checks::is_kept_client_patch(path)
             || manifest.refs.as_ref().is_some_and(|refs| {
                 entry.mode != "120000"
                     && refs.kinds.iter().any(|k| path.ends_with(k))
@@ -1241,7 +1240,6 @@ pub fn export_tree_with_disk_verdicts(
     let source_path_set: BTreeSet<String> = by_path.keys().cloned().collect();
     let source_blob_set: BTreeSet<String> = by_path.iter().filter(|(_, e)| e.kind == "blob").map(|(p, _)| p.clone()).collect();
     refusals.extend(checks::dangling_imports(&kept, &blobs, &source_blob_set, &found.gated));
-    refusals.extend(checks::dangling_kept_client_patches(&kept, &blobs));
     if let Some(refs_cfg) = &manifest.refs {
         refusals.extend(checks::dangling_refs(refs_cfg, &kept, &blobs, &source_path_set, lists.names_slice(), lists.needles_slice()));
     }

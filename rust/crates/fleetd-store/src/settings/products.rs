@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use fleetd_infra::role_traits;
+use fleetd_infra::release_estate::{RELEASES_DIR, STAGING_RELEASES_DIR};
 use fleetd_infra::time::UtcTimestamp;
 
 use super::catalog::{self, Catalog};
@@ -28,7 +29,7 @@ pub fn running_release_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().and_then(|p| fs::canonicalize(&p).or(Ok(p))).ok()?;
     let (bin, tree) = (exe.parent()?, exe.parent()?.parent()?);
     let ch = tree.parent()?.file_name()?;
-    (bin.file_name()? == "bin" && (ch == "releases" || ch == "releases-staging")).then(|| tree.to_path_buf())
+    (bin.file_name()? == "bin" && (ch == RELEASES_DIR || ch == STAGING_RELEASES_DIR)).then(|| tree.to_path_buf())
 }
 
 pub fn resolve_culture_dir(global: &Path, name: &str, release_root: Option<&Path>) -> Option<PathBuf> {
@@ -91,8 +92,8 @@ fn read_culture_settings_with_doc(
     read_file_shared(&resolve_culture_part_with_doc(global, name, "settings", release_root, Some(own_doc))?).0
 }
 
-pub const FLEET_USAGE: &str = "settings get [KEY] [--json] | explain [KEY [--seat S]] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
-pub const FAB_USAGE: &str = "settings get [KEY] [--project P] [--json] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace) | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FLEET_USAGE: &str = "settings get [KEY] [--json] | (alone, or with --json: the choices a person makes, by group) | explain [KEY [--seat S]] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT [--default] (KEY: the value set before; --default: the shipped one); a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FAB_USAGE: &str = "settings get [KEY] [--project P] [--json] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace) | revert KEY --because TEXT [--default] [--project P] (KEY: the value set before; --default: the shipped one); a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
 
 /// Which layer of the 4-layer lookup (`default -> culture -> override -> project`) supplied a resolved value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,7 +148,7 @@ pub fn until_of(source: &str) -> Option<String> {
 impl Resolved {
     /// From the lookup's own `(value, source)`: the layer the source names, and the instant it ends at when the
     /// source carries one that is not a lapsed dose's expired note.
-    fn of(key: &str, value: Value, source: String) -> Self {
+    pub(super) fn of(key: &str, value: Value, source: String) -> Self {
         let ended = source.ends_with(" expired)");
         let base = match source.split_once(" until ") {
             Some((base, _)) if !ended => base.to_owned(),
@@ -310,6 +311,67 @@ impl Product {
     /// Lookup a single key at current wall time: `Some((value, source))` or `None` if unknown.
     pub fn lookup(&self, key: &str, project: Option<&str>) -> Option<(Value, String)> {
         self.lookup_at(key, project, Self::now_secs())
+    }
+
+    /// Resolve `key` (optionally scoped to `project`) through the exact same layered resolver as `settings get`
+    /// (`default -> culture -> host override -> project override`, including `{add, drop}` list deltas, keyed merges,
+    /// and `_settings_until`), returning `Err` instead of silently falling back to a lower layer when a project or
+    /// host settings file exists and cannot be read or holds a malformed value / timed record for `key`.
+    pub fn lookup_strict(&self, key: &str, project: Option<&str>) -> Result<serde_json::Value, String> {
+        let canon = self.cat.resolve_key(key).ok_or_else(|| format!("{key} is not a known {} setting", self.name))?;
+        let entry = self.cat.entry(canon).ok_or_else(|| format!("{key} is not a known {} setting", self.name))?;
+        let now = Self::now_secs();
+        let root = Some(self.state_root.as_path());
+        let layers = self.preload_layers(project);
+
+        let ensure_readable = |path: &Path, doc: Option<&Value>, label: &str| -> Result<(), String> {
+            if doc.is_none() {
+                match fs::symlink_metadata(path) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(format!("{label} {} does not read", path.display())),
+                }
+            }
+            Ok(())
+        };
+        let check_doc = |doc: &Value, label: &str, over_host: bool| -> Result<(), String> {
+            let was = entry.get("was").and_then(val::as_list).unwrap_or_default();
+            for name in std::iter::once(canon).chain(was.iter().filter_map(Value::as_str)) {
+                let seen = timed::view(doc, name, now);
+                if seen.malformed {
+                    return Err(format!("{label}: {canon} has a malformed timed override"));
+                }
+                if let Some(raw) = seen.value {
+                    let (resolved, _) = self.resolve_words(entry, &raw, || {
+                        if over_host {
+                            self.lookup_with_layers(canon, None, Some(&layers), now)
+                        } else {
+                            self.beneath_override(canon, entry, layers.own.as_deref(), Some(&layers), now)
+                        }
+                    });
+                    if let Some(why) = catalog::value_error(canon, &resolved, entry, root) {
+                        return Err(format!("{label}: {canon} holds an invalid value ({why})"));
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        ensure_readable(&self.own_path, layers.own.as_deref(), &format!("{} host settings", self.name))?;
+        if let Some((proj, doc)) = &layers.project {
+            let Some(path) = self.project_override_path(proj) else {
+                return Err(format!("invalid project name {proj:?}"));
+            };
+            ensure_readable(&path, doc.as_deref(), &format!("project {proj}'s settings"))?;
+            if let Some(doc) = doc.as_deref() {
+                check_doc(doc, &format!("project {proj}"), true)?;
+            }
+        }
+        if let Some(doc) = layers.own.as_deref() {
+            check_doc(doc, &format!("{} host settings", self.name), false)?;
+        }
+        self.lookup_with_layers(canon, project, Some(&layers), now)
+            .map(|(v, _)| val::to_serde(&v))
+            .ok_or_else(|| format!("{canon} did not resolve"))
     }
 
     /// Read an unscoped, host-only text authority setting for admission, not display.
@@ -514,6 +576,12 @@ impl Product {
         now: f64,
     ) -> Option<(Value, Option<String>)> {
         let tv = timed::view(doc, canon, now);
+        if canon == fleetd_infra::guardmodes::KEY && tv.malformed {
+            if let Some(raw) = doc.get(canon) {
+                self.record_refusal_once(canon, raw, "malformed timed override");
+            }
+            return None;
+        }
         if let Some(v) = tv.value {
             return Some((v, tv.until));
         }
@@ -575,6 +643,17 @@ impl Product {
         read.and_then(|(v, _)| v.as_str().map(|s| s.trim().to_owned())).ok_or_else(|| format!("{canon} did not read"))
     }
 
+    /// What `canon` reads once this layer's own value is out: the host's for a project, else the sibling's or the shipped one.
+    pub(super) fn without_layer(&self, canon: &str, project: Option<&str>) -> Option<Value> {
+        self.without_layer_at(canon, project, Self::now_secs())
+    }
+
+    pub(super) fn without_layer_at(&self, canon: &str, project: Option<&str>, now: f64) -> Option<Value> {
+        let mut layers = self.preload_layers(None);
+        if project.is_none() { layers.own = None; }
+        self.lookup_with_layers(canon, None, Some(&layers), now).map(|(v, _)| v)
+    }
+
     /// `src` as a person is shown it: a live end (`... until T`) says what the key reads after it, the value the dose
     /// replaced or the default.
     pub fn source_said(&self, key: &str, project: Option<&str>, src: &str) -> String {
@@ -586,8 +665,15 @@ impl Product {
                 let default = if from.starts_with("default") { "the default " } else { "" };
                 format!("{src}, then {default}{}", val::repr_py(&v))
             }
-            None => src.to_string(),
+            None => self.source_plain(src),
         }
+    }
+
+    fn source_plain(&self, src: &str) -> String {
+        if self.name == "fab" && src == "default" {
+            return "this release's shipped default; fabd also reads fabd.json (its policy file), which this answer does not read".to_owned();
+        }
+        src.to_string()
     }
 
     /// All catalog keys with `(key, value, source)` sorted by key.
@@ -722,6 +808,13 @@ impl Product {
         if let Some(doc) = entry.get("doc").and_then(Value::as_str) {
             if !doc.is_empty() {
                 lines.push(format!("  {doc}"));
+            }
+        }
+        if val == *default {
+            if let Some(because) = entry.get("off_because").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let class = entry.get("off_class").and_then(Value::as_str).unwrap_or("record");
+                let until = entry.get("until").and_then(Value::as_str).map(|u| format!(" (until {u})")).unwrap_or_default();
+                lines.push(format!("  off by {class}: {because}{until}"));
             }
         }
         lines.push(match self.cat.fabd_reads(canon) {
@@ -1163,6 +1256,12 @@ pub fn fleet_at(state_root: &Path) -> Product {
     Product::fleet(state_root, None, Catalog::shipped_fleet_arc())
 }
 
+/// What the owner made of each guard (`judge.guard_modes`), for a door outside the hook chain: read at the refusal.
+pub fn guard_modes(fleet: &Product) -> fleetd_infra::guardmodes::GuardModes {
+    let value = fleet.lookup(fleetd_infra::guardmodes::KEY, None).map(|(v, _)| super::val::to_serde(&v));
+    fleetd_infra::guardmodes::GuardModes::of_value(value.as_ref())
+}
+
 /// The value `<state_root>/settings.json` supplies for `key`, through the read-once cache: the direct read
 /// `inject`, the event writer and the store's own knobs take. See [`Product::host_override`].
 pub fn host_setting(state_root: &Path, key: &str) -> Option<serde_json::Value> {
@@ -1445,6 +1544,7 @@ pub fn read_file_fresh(path: &Path) -> (Option<Value>, Option<String>) {
     (doc, why)
 }
 
+/// own-stamp: a signature of dev, ino and both times for the settings' own record
 pub fn stat_sig(path: &Path) -> Result<StatSig, std::io::Error> {
     let md = fs::symlink_metadata(path)?;
     #[cfg(unix)]
@@ -1470,6 +1570,11 @@ pub fn is_racy(sig: &StatSig) -> bool {
     let changed = (sig.3 as f64 + sig.4 as f64 / 1e9).max(sig.5 as f64 + sig.6 as f64 / 1e9);
     let wall = Product::now_secs();
     wall - changed < crate::store_jit::RACY_S
+}
+
+impl PreloadedLayers<'_> {
+    /// Why the host's own settings did not read, None when they did.
+    pub(super) fn unread(&self) -> Option<&str> { self.own_unread.as_deref() }
 }
 
 pub(super) struct PreloadedLayers<'a> {

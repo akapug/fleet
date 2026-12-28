@@ -121,7 +121,7 @@ pub fn note(
     now: f64,
     seat: &dyn Fn() -> Option<String>,
 ) -> Option<String> {
-    let rearm_s = settings.get("beacons.rearm_in_turn_s").and_then(Value::as_f64).unwrap_or(REARM_DEFAULT_S);
+    let rearm_s = REARM_DEFAULT_S;
     if rearm_s <= 0.0 || !first_tool_call(global_dir, session) {
         return None;
     }
@@ -140,10 +140,7 @@ pub fn note(
     let record = register.peek_map(&seat).ok().flatten();
     let names = record.as_ref().map(fleetd_seats::recipe::arm_names).unwrap_or_default();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let arm = fleetd_seats::wake::waiters::beacon_arm(&names, &seat, &|key| match key {
-        "beacons.arm_recipes" => settings.get(key).cloned().or_else(|| Some(serde_json::json!(fleetd_seats::wake::waiters::shipped_arm_recipes()))),
-        _ => settings.get(key).cloned(),
-    });
+    let arm = fleetd_seats::wake::waiters::beacon_arm(&names, &seat, &|key| settings.get(key).cloned());
     Some(fleetd_seats::wake::waiters::renew_in_turn(&arm))
 }
 
@@ -213,7 +210,6 @@ mod tests {
         std::fs::create_dir_all(&global).unwrap();
         let now = 1_800_000_000.0;
         let settings = BTreeMap::new();
-        let seat_of = || Some("seat-x".to_string());
         // A young capped watch: under the threshold.
         let young = format!("young-{}", std::process::id());
         write_row(&global, &young, 60.0, true, now);
@@ -223,11 +219,6 @@ mod tests {
         let plain = format!("plain-{}", std::process::id());
         write_row(&global, &plain, 2000.0, false, now);
         assert_eq!(note(&global, &front, "s1", &settings, now, &|| Some(plain.clone())), None, "a wait with no end earns nothing");
-        // The setting off.
-        write_row(&global, &plain, 2000.0, true, now);
-        let mut off = BTreeMap::new();
-        off.insert("beacons.rearm_in_turn_s".to_string(), json!(0));
-        assert_eq!(note(&global, &front, "s1", &off, now, &seat_of), None, "0 turns the line off");
         // Not the turn's first tool call.
         counters(&global, "s2", 3);
         let busy = format!("busy-{}", std::process::id());

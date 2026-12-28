@@ -2,76 +2,11 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const PREFIX: &str = "meld-0-standing-";
+pub use fleetd_infra::pair_room::{is_pair_room as is_standing_room, room_for, PREFIX};
 pub const CARRY_SUFFIX: &str = ".standing-carry.json";
 /// `DISCIPLINE`: what the opening row says the room is.
 pub const DISCIPLINE: &str = "a STANDING room for this pair: no exchange cap, never sealed, say never blocks (the others are woken by their beacons), recv returns at once.";
 const KINDS: [&str; 6] = ["OPEN", "ADD", "GUEST", "LEFT", "JOINED", "ROUND"];
-
-/// `_ROOM.fullmatch` — `meld-0-standing-[a-z0-9-]{1,44}\Z`.
-pub fn is_standing_fold_room(room: &str) -> bool {
-    let Some(rest) = room.strip_prefix(PREFIX) else { return false };
-    !rest.is_empty()
-        && rest.len() <= 44
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-/// `meldstanding.is_standing_room` — the same `_ROOM.fullmatch`, named for
-/// the delivery chain's caller (`deliverable.pair_row`).
-pub fn is_standing_room(room: &str) -> bool {
-    is_standing_fold_room(room)
-}
-
-const PART: usize = 14;
-
-/// `meldstanding.room_for(a, b)`: the standing room of the pair {a, b}, in
-/// either order.
-pub fn room_for(a: &str, b: &str) -> String {
-    // `sorted([str(a), str(b)], key=lambda s: (s.casefold(), s))` — a stable
-    // sort on the (casefold, original) tuple.
-    let mut raw = [a.to_string(), b.to_string()];
-    raw.sort_by(|x, y| {
-        let xc = x.to_lowercase();
-        let yc = y.to_lowercase();
-        xc.cmp(&yc).then_with(|| x.cmp(y))
-    });
-    // `re.sub(r"[^a-z0-9-]", "-", s.casefold()).strip("-") or "seat"`
-    let parts: Vec<String> = raw
-        .iter()
-        .map(|s| {
-            let folded = s.to_lowercase();
-            let slugged: String = folded
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
-                        c
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
-            let trimmed = slugged.trim_matches('-');
-            if trimmed.is_empty() {
-                "seat".to_string()
-            } else {
-                trimmed.to_string()
-            }
-        })
-        .collect();
-    let name = format!("{}{}", PREFIX, parts.join("-"));
-    // `any(p != s for p, s in zip(parts, raw)) or len(name) > 60`
-    let changed = parts.iter().zip(raw.iter()).any(|(p, s)| p != s);
-    if !changed && name.chars().count() <= 60 {
-        return name;
-    }
-    let joined = format!("{}\n{}", raw[0], raw[1]);
-    let digest = fleetd_infra::crypto::blake2b_hex(joined.as_bytes(), 4);
-    let p0: String = parts[0].chars().take(PART).collect::<String>().trim_matches('-').to_string();
-    let p1: String = parts[1].chars().take(PART).collect::<String>().trim_matches('-').to_string();
-    format!("{}{}-{}-{}", PREFIX, p0, p1, digest)
-}
 
 /// `read._reply_field` — `\\` first, then `\x1e` -> `\\x1e`.
 fn reply_field(value: &str) -> String {

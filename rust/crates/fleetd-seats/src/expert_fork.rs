@@ -317,7 +317,7 @@ pub fn fork_settings(author: Option<&str>, allowed: &[String]) -> Result<String,
 /// start gives it (duty/start.rs): no telemetry, its flags from the home's cache.
 pub(crate) fn claude_command(exe: &str) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env_remove("FLEET_CHAT_NAME").env_remove("FLEETD_KEY_FILE")
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env_remove("FLEET_CHAT_NAME").env_remove("FLEETD_KEY_FILE").env_remove(crate::recipe::KEY_PLACE_ENV)
         .envs([("DISABLE_TELEMETRY", "1"), ("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", "1"), ("DO_NOT_TRACK", "1")]);
     cmd
 }

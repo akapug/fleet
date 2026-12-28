@@ -9,12 +9,13 @@ use std::time::Instant;
 
 use fleetd_chat::names::{canonical, recipient_matches};
 use fleetd_chat::address::declared_act;
-use fleetd_chat::pending::{ack_acts_shared, epoch as chat_epoch, is_ask, recipients, ASK_CLOSE};
+use fleetd_chat::pending::{ack_acts, epoch as chat_epoch, is_ask, recipients, ASK_CLOSE};
 use fleetd_chat::readop::rooms as chat_rooms;
 use fleetd_chat::render::{ack_ids, py_str as chat_str, truthy as chat_truthy, Row};
 use fleetd_chat::roster::roster_checked;
 use fleetd_chat::store::ChatStore;
 use fleetd_chat::tags::{paged_ask, FIELD as TAGS_FIELD};
+use fleetd_infra::filecache::{meta_stamp, FileStamp, StatCache};
 use fleetd_infra::fs::{open_no_follow, read_regular};
 use fleetd_infra::heap::{HeapSize, Reading};
 use fleetd_infra::lines::read_span;
@@ -32,8 +33,7 @@ const LANDED_REF: &str = "refs/remotes/origin/main";
 const MAX_FILE_TAIL_BYTES: usize = 2 * 1024 * 1024;
 const TAIL_PROBE_BYTES: usize = 64;
 const TAIL_RACY_S: f64 = 2.0;
-/// The setting that bounds the tail cache by estimated heap bytes (0 = cache nothing; every carry re-reads its tails).
-pub const TAIL_CACHE_BYTES_SETTING: &str = "compaction.delegated_tail_cache_bytes";
+/// Estimated heap byte budget for the delegated-results tail cache.
 pub const DEFAULT_TAIL_CACHE_BYTES: usize = 24 * 1024 * 1024;
 
 /// Which carry reader a tail feeds. Each keeps only the rows and fields that reader looks at, so the cache holds
@@ -140,13 +140,6 @@ impl TailCache {
             self.forget(&oldest);
         }
     }
-}
-
-/// `compaction.delegated_tail_cache_bytes` from the effective settings, else its default; a negative or non-integer value
-/// reads as the default, since a bound that fails open is not a bound.
-fn tail_cache_cap(settings: &BTreeMap<String, Value>) -> usize {
-    settings.get(TAIL_CACHE_BYTES_SETTING).filter(|v| !v.is_boolean()).and_then(Value::as_i64).filter(|v| *v >= 0)
-        .map_or(DEFAULT_TAIL_CACHE_BYTES, |v| usize::try_from(v).unwrap_or(usize::MAX))
 }
 
 /// Tails read for one carry, through the process's cache bounded by `cap` estimated bytes.
@@ -329,14 +322,7 @@ pub(crate) fn census() -> Vec<Reading> {
     )
     .bound(FAB_STATE_CACHE_MAX);
     let fab = match FAB_STATE_CACHE.get() {
-        Some(m) => fab_base.read(m, |r, c| {
-            let bytes: u64 = c
-                .entries
-                .values()
-                .map(|e| e.cost as u64)
-                .fold(0u64, u64::saturating_add);
-            r.entries(c.entries.len()).bytes(bytes)
-        }),
+        Some(m) => fab_base.read(m, |r, c| r.entries(c.len()).bytes(c.total_bytes() as u64)),
         None => fab_base.entries(0).bytes(0),
     };
     vec![tails, fab]
@@ -365,7 +351,7 @@ pub(crate) fn collect_for_seat(
     global_dir: &Path, chat_dir: &Path, fab_home: &Path, settings: &BTreeMap<String, Value>,
     environ: &BTreeMap<String, String>, payload: &Map<String, Value>, seat: &str, open_rows: &[Value],
 ) -> Option<Projection> {
-    let tails = Tails { cache: TAILS.get_or_init(Default::default), cap: tail_cache_cap(settings) };
+    let tails = Tails { cache: TAILS.get_or_init(Default::default), cap: DEFAULT_TAIL_CACHE_BYTES };
     collect_with(&tails, global_dir, chat_dir, fab_home, settings, environ, payload, seat, open_rows)
 }
 
@@ -599,7 +585,7 @@ fn collect_chat(
         // (fleetd-chat ackop.rs:456 / owedasks.rs:956); skip reading sidecars of rooms with no asks
         // or machine closes for `seat`.
         let sidecar_acts = if room_has_seat_work {
-            Some(ack_acts_shared(&store, room).0)
+            Some(ack_acts(&store, room).0)
         } else {
             None
         };
@@ -674,6 +660,7 @@ fn emit_chat_close(seat: &str, aid: &str, cl: &ChatClose, base_recheck: String, 
     });
 }
 
+/// native-only: the native half of DELEGATED RESULTS, closes included; `collect_routed` reads the other
 fn collect_tasks(
     tails: &Tails<'_>, global_dir: &Path, settings: &BTreeMap<String, Value>, seat: &str, seat_cf: &str,
     chat_ask_ids: &BTreeSet<String>, out: &mut Vec<Entry>,
@@ -745,25 +732,10 @@ fn collect_routed(open_rows: &[Value], seat: &str, seat_cf: &str, chat_ask_ids: 
 
 const FAB_STATE_CACHE_MAX: usize = 8;
 
-type FabStateStamp = (u64, u64, u64, i128, i128);
+static FAB_STATE_CACHE: OnceLock<Mutex<StatCache<PathBuf, TailRows>>> = OnceLock::new();
 
-struct FabStateEntry {
-    tick: u64,
-    stamp: FabStateStamp,
-    cost: usize,
-    rows: TailRows,
-}
-
-#[derive(Default)]
-struct FabStateCache {
-    tick: u64,
-    entries: HashMap<PathBuf, FabStateEntry>,
-}
-
-static FAB_STATE_CACHE: OnceLock<Mutex<FabStateCache>> = OnceLock::new();
-
-fn fab_state_cache() -> &'static Mutex<FabStateCache> {
-    FAB_STATE_CACHE.get_or_init(Default::default)
+fn fab_state_cache() -> &'static Mutex<StatCache<PathBuf, TailRows>> {
+    FAB_STATE_CACHE.get_or_init(|| Mutex::new(StatCache::new(FAB_STATE_CACHE_MAX)))
 }
 
 fn fab_state_rows(path: &Path) -> TailRows {
@@ -771,34 +743,21 @@ fn fab_state_rows(path: &Path) -> TailRows {
         Ok(m) if m.file_type().is_file() => m,
         _ => {
             if let Some(c) = FAB_STATE_CACHE.get() {
-                c.lock().unwrap_or_else(|e| e.into_inner()).entries.remove(path);
+                c.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
             }
             return Arc::new(Vec::new());
         }
     };
-    let (mtime_ns, ctime_ns) = meta_ns(&smeta);
-    let stamp: FabStateStamp = (smeta.dev(), smeta.ino(), smeta.len(), mtime_ns, ctime_ns);
-    let now_wall = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
-    let settled = stat_settled(mtime_ns, ctime_ns, now_wall);
+    let (stamp, settled) = meta_stamp(&smeta);
     if settled {
         let mut guard = fab_state_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let hit = guard
-            .entries
-            .get(path)
-            .filter(|e| e.stamp == stamp)
-            .map(|e| Arc::clone(&e.rows));
-        if let Some(rows) = hit {
-            guard.tick = guard.tick.wrapping_add(1);
-            let tick = guard.tick;
-            if let Some(e) = guard.entries.get_mut(path) {
-                e.tick = tick;
-            }
-            return rows;
+        if let Some(rows) = guard.get_matching(path, &stamp) {
+            return Arc::clone(rows);
         }
     }
     let Ok(bytes) = read_regular(path) else {
         if let Some(c) = FAB_STATE_CACHE.get() {
-            c.lock().unwrap_or_else(|e| e.into_inner()).entries.remove(path);
+            c.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
         }
         return Arc::new(Vec::new());
     };
@@ -815,25 +774,10 @@ fn fab_state_rows(path: &Path) -> TailRows {
         }
     }
     let rows: TailRows = Arc::new(projected);
-    if settled
-        && std::fs::symlink_metadata(path).is_ok_and(|m| {
-            let (mt, ct) = meta_ns(&m);
-            m.file_type().is_file() && (m.dev(), m.ino(), m.len(), mt, ct) == stamp
-        })
-    {
-        let cost = std::mem::size_of::<FabStateEntry>() + path.heap_bytes() + rows.heap_bytes();
+    if settled && FileStamp::of_file(path) == Some(stamp) {
+        let cost = std::mem::size_of::<(u64, FileStamp, usize, TailRows)>() + path.heap_bytes() + rows.heap_bytes();
         let mut guard = fab_state_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.entries.contains_key(path) && guard.entries.len() >= FAB_STATE_CACHE_MAX {
-            if let Some(oldest) = guard.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
-                guard.entries.remove(&oldest);
-            }
-        }
-        guard.tick = guard.tick.wrapping_add(1);
-        let tick = guard.tick;
-        guard.entries.insert(
-            path.to_path_buf(),
-            FabStateEntry { tick, stamp, cost, rows: Arc::clone(&rows) },
-        );
+        guard.put(path.to_path_buf(), stamp, Arc::clone(&rows), cost);
     }
     rows
 }
@@ -1098,18 +1042,15 @@ mod tests {
             raw += std::fs::metadata(&path).unwrap().len();
         }
         let cap = 256 * 1024usize;
-        let with_cap = |bytes: usize| -> BTreeMap<String, Value> {
-            BTreeMap::from([("compaction.delegated_tail_cache_bytes".to_string(), Value::from(bytes as u64))])
-        };
-        let (unbounded, bounded) = (with_cap(1 << 40), with_cap(cap));
+        let empty = BTreeMap::new();
         let cache = local_cache();
-        let render = |settings: &BTreeMap<String, Value>, seat: &str| {
-            let tails = Tails { cache: &cache, cap: tail_cache_cap(settings) };
-            render_with(&tails, &global, &chat, &fab, settings, &BTreeMap::new(), &Map::new(), seat, 1 << 20).unwrap_or_default()
+        let render = |limit: usize, seat: &str| {
+            let tails = Tails { cache: &cache, cap: limit };
+            render_with(&tails, &global, &chat, &fab, &empty, &BTreeMap::new(), &Map::new(), seat, 1 << 20).unwrap_or_default()
         };
-        let (full_a, full_c) = (render(&unbounded, "seat-a"), render(&unbounded, "seat-c"));
+        let (full_a, full_c) = (render(1 << 40, "seat-a"), render(1 << 40, "seat-c"));
         let (before_n, before_b) = fixture_tail_bytes(&cache, &td);
-        let (small_a, small_c) = (render(&bounded, "seat-a"), render(&bounded, "seat-c"));
+        let (small_a, small_c) = (render(cap, "seat-a"), render(cap, "seat-c"));
         let (after_n, after_b) = fixture_tail_bytes(&cache, &td);
         let counted = cache.lock().unwrap().bytes;
         assert!(counted <= cap, "tail cache counts {counted}B past its {cap}B budget");

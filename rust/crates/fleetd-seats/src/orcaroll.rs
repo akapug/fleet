@@ -18,7 +18,7 @@
 //! THE ORDER, each look (`bones.orca_roll.look_s`), under `orca.roll_old_daemon_seats` (off by default):
 //!
 //! THE OLD DAEMON IS NEVER STOPPED HERE. Once the seats this pass moved are all off, the report reads 0 seats on an old
-//! daemon, and EVERY seat the old daemon was seen hosting (`hosted`) is proven on a current one, it posts ONE row (to the lead, else the trunk keeper's escalation seat, keyed per old daemon) saying the old
+//! daemon, and EVERY seat the old daemon was seen hosting (`hosted`) is proven on a current one, it posts ONE row (to the escalation seat — this file's keeper, else the lead, else the trunk keeper's, keyed per old daemon) saying the old
 //! daemon serves 0 seat panes and can retire at the next quiet moment. Stopping a daemon stays a person's act.
 //!
 //! The record `<fleet global>/.state/orca-roll.json` keeps the asks in flight and waiting on their drain, the seats moved, the stuck seats and the
@@ -206,15 +206,14 @@ impl<R: Readers> Watch<R> {
         self.global.join(".state").join(RECORD)
     }
 
-    /// Who a row of this pass is addressed to: the lead, else the trunk keeper's escalation seat.
     fn page_to(&self) -> Option<String> {
-        crate::relaunchwatch::escalation_seat(&self.seams.setting, &[LEAD_KEY])
+        crate::relaunchwatch::escalation_seat(&self.global, &self.seams.setting, &[], crate::here!())
     }
 
     /// One keyed row; the answer is what happened to it.
     fn post(&self, body: &str, key: &str) -> Result<String, String> {
         let Some(to) = self.page_to() else {
-            return Err(format!("no row target ({LEAD_KEY}, tasks.trunk_keeper.escalation_seat)"));
+            return Err(format!("no row target (the keeper of {}, {LEAD_KEY}, tasks.trunk_keeper.escalation_seat)", crate::here!()));
         };
         let Some(tell) = &self.seams.tell else { return Err("no delivery is bound here".into()) };
         match crate::relaunchwatch::deliver_once(tell, &to, &body.replace("@{to}", &format!("@{to}")), key) {

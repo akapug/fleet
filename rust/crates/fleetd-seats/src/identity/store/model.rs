@@ -202,12 +202,6 @@ fn walk(
     }
 }
 
-/// Hex-encode bytes (`crypto::hex_encode` is the base crate's; this names it here so callers in this
-/// module read one import).
-pub fn hex(bytes: &[u8]) -> String {
-    crypto::hex_encode(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

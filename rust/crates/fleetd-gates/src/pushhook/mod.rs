@@ -24,7 +24,7 @@ pub fn cli_dispatch(
         serde_json::from_str(&raw).map_err(|e| format!("invalid push-hook json: {e}"))?
     };
     let out = match sub {
-        "push-tests" => handle_push_tests(&req),
+        "push-tests" => push_tests_with(&req, None),
         other => return Err(format!("unknown push-hook subcommand {other:?}")),
     };
     let encoded = serde_json::to_string(&out).map_err(|e| format!("encode json: {e}"))?;
@@ -35,8 +35,9 @@ pub fn cli_dispatch(
 /// `push-tests`: the duty-4 test-selection rung, run as `fleetd land-door push-hook push-tests` by the
 /// pre-push hook (pending:push-tests-hook). The caller sends git's ref-update lines as `refs`
 /// (`<local ref> <local sha> <remote ref> <remote sha>` per line); the answer's `rc` is the hook's
-/// exit code and `lines` are the verdict lines the hook writes to stderr.
-fn handle_push_tests(req: &Value) -> Value {
+/// exit code and `lines` are the verdict lines the hook writes to stderr. `tools` is a test's own fab client and unit
+/// runner; the hook gives none.
+pub fn push_tests_with(req: &Value, tools: Option<(String, Vec<String>)>) -> Value {
     use crate::land::pushtests::{self, Push, RungSettings};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -64,10 +65,13 @@ fn handle_push_tests(req: &Value) -> Value {
         .map(PathBuf::from)
         .or_else(fleetd_infra::fabhome::fab_home);
     let mut settings = fab_home.map_or_else(RungSettings::default, |home| RungSettings::read(&home, at));
+    if let Some((fab, runner)) = tools {
+        (settings.fab, settings.runner) = (fab, runner);
+    }
     settings.fleet_home = req.get("fleet_home").and_then(Value::as_str).map(PathBuf::from);
     settings.destination = req.get("destination").and_then(Value::as_str).filter(|d| crate::land::git::is_oid(d)).map(str::to_owned);
     settings.reuse &= settings.destination.is_some(); // older hook: no destination binding, so run everything
-    let warm = if !land && settings.warm_selection && std::env::var(pushtests::WARM_ENV).map_or(true, |v| v != "0") {
+    let warm = if !land && std::env::var(pushtests::WARM_ENV).map_or(true, |v| v != "0") {
         warm_line(root.as_path(), &refs, &trunk_ref, &settings)
     } else {
         String::new()
@@ -84,7 +88,7 @@ fn handle_push_tests(req: &Value) -> Value {
 /// dir per changed path under rust/crates/), or why nothing runs. It is a warm, not a verdict: its red reaches the
 /// author through the job's log before the land's gate would say it.
 fn clippy_line(root: &Path, base: &str, head: &str, settings: &crate::land::pushtests::RungSettings) -> String {
-    let diff = crate::land::git::run(root, &["diff", "--name-only", "--no-renames", base, head], std::time::Duration::from_secs(60), &crate::gate_reuse::PINNED_GIT);
+    let diff = crate::land::git::run(root, &["diff", "--name-only", "--no-renames", base, head], std::time::Duration::from_secs(60), &crate::land::git::PINNED_GIT);
     if !diff.ok() {
         return " Clippy: not warmed (the diff cannot be read)".into();
     }

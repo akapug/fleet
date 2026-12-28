@@ -9,10 +9,9 @@
 use serde_json::{Map, Value};
 use std::path::Path;
 
-pub const FRESH_KEY: &str = "seats.told_fresh_s";
+/// Seconds a guest's told facts remain fresh after being written.
 const FRESH_DEFAULT_S: f64 = 600.0;
-pub const SILENT_KEY: &str = "seats.guest_silent_s";
-/// About two of the longest calls the gate holds open (its "wait", 1500 s), which it logs only when they end.
+/// Seconds of guest silence before reporting it as silent (about two 1500s waits).
 const SILENT_DEFAULT_S: f64 = 3000.0;
 /// The one sign a silent guest gets: the roster's row and the dots pass (crate::seatdots) name it so.
 pub const SILENT_SIGN: &str = "silent";
@@ -75,7 +74,7 @@ pub fn quiet(global_dir: &Path, seat: &str, now: f64) -> Option<Quiet> {
     if let Some(told) = told.filter(|t| t.word("state") == Some("asleep") && last <= t.at as f64 + 5.0) {
         return Some(Quiet::Asleep(told.at - told.number("since").unwrap_or(0) as i64));
     }
-    let limit = crate::duty::settings::read_setting(global_dir, SILENT_KEY).and_then(|v| v.as_f64()).unwrap_or(SILENT_DEFAULT_S);
+    let limit = SILENT_DEFAULT_S;
     (limit > 0.0 && now - last > limit).then_some(Quiet::Silent(last as i64))
 }
 
@@ -118,7 +117,7 @@ pub fn read(global_dir: &Path, seat: &str, now: f64) -> Result<Option<Told>, Str
     let Some(Value::Object(doc)) = doc.filter(|d| d["v"] == 1) else {
         return Err(unread("not a version 1 record of at most 4 KB".into()));
     };
-    let fresh_s = crate::duty::settings::read_setting(global_dir, FRESH_KEY).and_then(|v| v.as_f64()).unwrap_or(FRESH_DEFAULT_S);
+    let fresh_s = FRESH_DEFAULT_S;
     let age = (now - at).max(0.0);
     Ok(Some(Told { at: at as i64, age_s: age as u64, fresh: age < fresh_s, doc }))
 }

@@ -230,17 +230,6 @@ impl CaughtStops {
     pub fn int(&self) -> bool {
         INT_SEEN.load(std::sync::atomic::Ordering::SeqCst)
     }
-
-    /// End this process by the INT it caught, as the default action would have (a shell reads the signal, not a code).
-    #[allow(unsafe_code)]
-    pub fn die_by_int(&self) -> ! {
-        // SAFETY: back to the default action, then the same signal to this process; exit only if it somehow returns.
-        unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::raise(libc::SIGINT);
-        }
-        std::process::exit(130)
-    }
 }
 
 impl Drop for CaughtStops {

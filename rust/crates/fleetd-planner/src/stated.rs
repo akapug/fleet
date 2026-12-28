@@ -498,6 +498,7 @@ fn blank_pct(text: &str) -> String {
     out
 }
 
+/// The first percentage as usage. Bare percentages mean used unless the next word says how much is left.
 fn first_pct(text: &str) -> Option<f64> {
     let (bytes, mut i) = (text.as_bytes(), 0);
     while i < bytes.len() {
@@ -506,7 +507,13 @@ fn first_pct(text: &str) -> Option<f64> {
         let num_end = scan_decimal_end(bytes, i);
         let mut j = num_end;
         while j < bytes.len() && bytes[j] == b' ' { j += 1; }
-        if j < bytes.len() && bytes[j] == b'%' { return text[start..num_end].parse().ok(); }
+        if j < bytes.len() && bytes[j] == b'%' {
+            let pct = text[start..num_end].parse::<f64>().ok()?;
+            let suffix = text[j + 1..].trim_start();
+            let word = suffix.split(|c: char| !c.is_alphanumeric() && c != '_').next()?;
+            let left = word.eq_ignore_ascii_case("left") || word.eq_ignore_ascii_case("remaining");
+            return Some(if left { 100.0 - pct } else { pct });
+        }
         i = start + 1;
     }
     None
@@ -829,7 +836,7 @@ pub(crate) fn append(
     note: Option<&str>,
 ) -> Result<Vec<Value>, Body> {
     let file = path(root);
-    let tol = settings.number("evenpace.reset_tolerance_s").unwrap_or(300.0);
+    let tol = crate::publisher::RESET_TOLERANCE_S;
     let built: Vec<Value> = readings
         .iter()
         .map(|r| make_row(family, account, &r.window, r.used_pct, r.resets_at, read_at, source, by, seats, note))
@@ -1161,6 +1168,7 @@ mod tests {
 
     #[test]
     fn parse_paste_reads_window_battery() {
+        // (window, used_pct, resets_at, precision_s)
         type Reading<'a> = (&'a str, f64, Option<f64>, Option<f64>);
         let cases: &[(&str, &[Reading<'static>])] = &[
             (
@@ -1172,6 +1180,11 @@ mod tests {
                 ],
             ),
             ("Weekly 100% used, resets in 3d", &[("weekly", 100.0, Some(1_795_459_800.0), Some(86400.0))]),
+            ("Weekly limit\nResets in 6d 16h\n96% left", &[("weekly", 4.0, Some(READ + 160.0 * 3600.0), Some(3600.0))]),
+            ("Daily 93.5% REMAINING, resets in 1h", &[("daily", 6.5, Some(READ + 3600.0), Some(3600.0))]),
+            ("Daily 96%", &[("daily", 96.0, None, None)]),
+            ("Daily 96% used, one hour left", &[("daily", 96.0, None, None)]),
+            ("Daily 96% leftover", &[("daily", 96.0, None, None)]),
             ("daily\n5% used", &[("daily", 5.0, None, None)]),
             ("monthly\n100% used\nresets 2026-12-07T02:50:00Z", &[("monthly", 100.0, Some(1_796_611_800.0), None)]),
             ("5h\n1.5% used\nresets in 30m", &[("5h", 1.5, Some(1_795_202_400.0), Some(60.0))]),

@@ -41,7 +41,7 @@ pub struct Bounds {
     pub kept_for: Duration,
     /// `work.git_kept_bytes`: the most output bytes kept.
     pub kept_bytes: usize,
-    /// `bones.inotify_buffer_bytes`: one read of the kernel's queue.
+    /// The kernel's inotify queue bound (fleetd_bones::settings::INOTIFY_BUFFER_BYTES): one read of the queue.
     pub buffer: usize,
     /// `work.git_file_bytes`: the most of one repository file read in process (crate::gitfiles); 0 asks git every time.
     pub file_bytes: usize,
@@ -128,6 +128,7 @@ struct ConfigCore {
 /// A file's identity as one stat says it: (dev, ino, size, mtime ns, ctime ns), None when it is not there.
 type Stamp = Option<(u64, u64, u64, i128, i128)>;
 
+/// own-stamp: fold: the kept record keys a file by the identity it read
 fn stamp(path: &Path) -> Stamp {
     const NS: i128 = 1_000_000_000;
     let m = std::fs::symlink_metadata(path).ok()?;
@@ -255,6 +256,15 @@ pub(crate) struct PendingRun {
     before: Option<Vec<Rest>>,
     epoch: u64,
     pub(crate) file_bytes: usize,
+}
+
+impl PendingRun {
+    /// Whether the folder watches hold this read: `before` is the claimed rests, Some only when every dependency
+    /// armed. A room the watch cannot hold (too big for `work.git_watch_max`, refused, no inotify) reads live
+    /// every walk, its miss carrying None.
+    pub(crate) fn watched(&self) -> bool {
+        self.before.is_some()
+    }
 }
 
 /// Outcome of `Kept::begin`: either a fresh kept answer or an armed miss ready to run lock-free.
@@ -1069,6 +1079,27 @@ impl RoomMarks {
     /// half as long as it has been quiet, at least `work.git_kept_s` and at most a day.
     pub(crate) fn believed(&self, kept_for: Duration) -> Duration {
         (self.quiet / 2).min(QUIET_MAX).max(kept_for)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct HeadMarks {
+    pub name: String,
+}
+
+impl HeadMarks {
+    /// The marks' name from three stats; None when none of the three can be stat'd — a room whose gitdir is gone
+    /// is not to be judged by them.
+    pub(crate) fn of(gitdir: &Path) -> Option<HeadMarks> {
+        let stamps = [
+            stamp(&gitdir.join("HEAD")),
+            stamp(&gitdir.join("logs").join("HEAD")),
+            stamp(&gitdir.join("index")),
+        ];
+        if stamps.iter().all(Option::is_none) {
+            return None;
+        }
+        Some(HeadMarks { name: fleetd_infra::crypto::sha256_hex(format!("{stamps:?}").as_bytes()) })
     }
 }
 

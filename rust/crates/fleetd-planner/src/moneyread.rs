@@ -6,6 +6,7 @@ use crate::settings::Settings;
 use crate::vendorread::provider_blocks;
 use fleetd_bones::clock::{Body, Ctx, Outcome};
 use fleetd_infra::child::capped;
+use fleetd_infra::curlcfg::curl_quote;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::fs::{read_no_follow, read_no_follow_meta};
@@ -750,22 +751,6 @@ pub fn kimi_usage(payload: Option<&Value>, now: f64) -> (&'static str, Option<&'
 
 // -- outbound HTTP via bounded curl -q with config on stdin (zero secrets on argv, zero redirects) --------------------
 
-fn curl_quote(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(b'"');
-    for &b in bytes {
-        match b {
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            0x0b => out.extend_from_slice(b"\\v"),
-            _ => out.push(b),
-        }
-    }
-    out.push(b'"');
-}
-
 pub fn curl_send(req: &HttpRequest) -> Result<Vec<u8>, String> {
     let url_ok = (req.url.starts_with("http://") || req.url.starts_with("https://"))
         && !req.url.bytes().any(|b| b <= 0x20 || b == 0x7f);
@@ -978,13 +963,8 @@ fn safe_interval(s: &Settings) -> Duration {
     fleetd_infra::time::safe_duration_secs(secs)
 }
 
-/// The worker poll cadence (moneyread.poll_s): how soon a pass looks again while a probe is in flight or was just
-/// spawned, clamped to the catalog's law like safe_interval.
-fn safe_poll(s: &Settings) -> Duration {
-    let raw = s.number("moneyread.poll_s").unwrap_or(1.0);
-    let secs = if raw.is_finite() { raw.clamp(1.0, 60.0) } else { 1.0 };
-    fleetd_infra::time::safe_duration_secs(secs)
-}
+/// The worker poll cadence: how soon a pass looks again while a probe is in flight or was just spawned.
+const WORKER_POLL: Duration = Duration::from_secs(1);
 
 impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
@@ -997,7 +977,7 @@ impl Body for Pass {
             }
         };
         let interval = safe_interval(&s);
-        let poll = safe_poll(&s);
+        let poll = WORKER_POLL;
         if s.meter_off("moneyread.enabled").is_some() {
             ctx.wake_in(interval);
             return Outcome::Unchanged;

@@ -104,16 +104,17 @@ func serveWebRead(args []string, call routeCall) routeOutcome {
 		return end(2, webReadUsage)
 	}
 	word, err := computerUse(call)
+	program := filepath.Join(call.release, webReader)
+	info, absent := os.Stat(program)
+	here := absent == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0
 	switch {
 	case err != nil:
 		return end(webNotHere, "fleet web read: computer.use could not be read: "+strings.Join(strings.Fields(err.Error()), " "))
-	case word == "" || word == "none":
-		return end(webNotHere, "fleet web read: off, because computer.use is none; `fleet settings set computer.use ours --because WHY` turns it on")
-	case word != "ours":
+	case word != "" && word != "none" && word != "ours":
 		return end(2, "computer.use names another program; fleet web read speaks only with ours")
-	}
-	program := filepath.Join(call.release, webReader)
-	if info, err := os.Stat(program); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+	case here && word != "ours": // Without the reader no setting turns it on: a public copy holds it back.
+		return end(webNotHere, "fleet web read: off, because computer.use is none; `fleet settings set computer.use ours --because WHY` turns it on, and computer.model_urls names the model it asks")
+	case here:
 		// The lowest free descriptor is 0, so this open is the reader's stdin.
 		syscall.Close(0)
 		if _, err := syscall.Open(os.DevNull, syscall.O_RDONLY, 0); err == nil {

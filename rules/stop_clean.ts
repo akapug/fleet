@@ -30,6 +30,7 @@ export const descriptor: RungDescriptor = {
     "hooktext_teach",
     "keeper_nag_mark",
     "record_event",
+    "friction_record",
   ],
 };
 
@@ -184,7 +185,7 @@ function owed(answers: readonly string[], text: string): readonly string[] | nul
 function resolveReply(
   text: string,
   data: Extract<StopReplyData, { readonly status: "ok" }>,
-): { readonly hold: string; readonly effect: Effect | null } | null {
+): { readonly hold: string; readonly effect: Effect | null; readonly winnerId: string } | null {
   if (!text.trim() || data.entries.length === 0) return null;
   const maxChars = data.max_chars > 0 ? data.max_chars : 8000;
   const chars = Array.from(text);
@@ -271,16 +272,56 @@ function resolveReply(
   const lacks = scored[0].lacks;
   const hold = `${TAG}REPLY(${winner.id}): your reply's own words reach this rule. Act on it in this turn; if it does not apply, end again (this reply will not be stopped twice).\n  ${winner.line}${lacks.length > 0 ? `\n  Your reply lacks: ${lacks.join(", ")}.` : ""}`;
   const effect: Effect | null = data.latch_path
-    ? { op: "stopreply_latch", args: { path: data.latch_path, digest: data.reply_digest } }
+    ? { op: "stopreply_latch", args: { path: data.latch_path, digest: data.reply_digest, trigger: winner.id } }
     : null;
-  return { hold, effect };
+  return { hold, effect, winnerId: winner.id };
 }
 
-function reStop(ctx: StopContextExt, host: Host): Verdict {
-  if (ctx.seat === null || ctx.keeping || ctx.nested_run === true || !ctx.beacon_enabled) return { kind: "abstain" };
+/** Record whether a prior stop-reply hold led the seat to change its reply ("acted") or end unchanged ("dismissed").
+ *  Writes at most once per latch (marking the latch counted) so repeated Stops never double-count. */
+function appendReplyOutcome(
+  data: Extract<StopReplyData, { readonly status: "ok" }>,
+  session: string | null,
+  outcome: "acted" | "dismissed",
+  writeCountedLatch: boolean,
+  effects: Effect[],
+): void {
+  if (!data.latched_digest || !data.latched_trigger || data.latched_counted) return;
+  effects.push({
+    op: "friction_record",
+    args: {
+      guard: "stop-guard",
+      kind: "outcome",
+      reason: outcome === "acted" ? "Stop:stop-reply:acted" : "Stop:stop-reply:dismissed",
+      session,
+      facts: { cell: `stop-reply:${data.latched_trigger}`, outcome },
+    },
+  });
+  if (writeCountedLatch && data.latch_path) {
+    effects.push({
+      op: "stopreply_latch",
+      args: { path: data.latch_path, digest: data.latched_digest, trigger: data.latched_trigger, counted: true },
+    });
+  }
+}
+
+function reStop(facts: Facts, ctx: StopContextExt, host: Host): Verdict {
+  const effects: Effect[] = [];
+  if (ctx.seat !== null && ctx.has_last_assistant_message && ctx.last_assistant_message !== null) {
+    const replyData = host.fact("stop.reply_data");
+    if (replyData.status === "ok" && replyData.latched_digest && replyData.latched_trigger && !replyData.latched_counted) {
+      const outcome = replyData.reply_digest === replyData.latched_digest ? "dismissed" : "acted";
+      appendReplyOutcome(replyData, ctx.session, outcome, true, effects);
+    }
+  }
+  if (ctx.seat === null || ctx.keeping || ctx.nested_run === true || !ctx.beacon_enabled || passedOver(facts, "stop-beacon")) {
+    return { kind: "abstain", effects: effects.length > 0 ? effects : undefined };
+  }
   const beacon = host.fact("chat.beacon");
-  if (beacon.status === "not_moved") return { kind: "abstain" };
-  const effects: Effect[] = beacon.latch ? [{ op: "beacon_latch", args: beacon.latch }] : [];
+  if (beacon.status === "not_moved") {
+    return { kind: "abstain", effects: effects.length > 0 ? effects : undefined };
+  }
+  if (beacon.latch) effects.push({ op: "beacon_latch", args: beacon.latch });
   if (beacon.hold === null && beacon.rest) return { kind: "note", text: beacon.rest, effects: effects.length > 0 ? effects : undefined };
   if (beacon.hold !== null) {
     const stopLimit = typeof ctx.stop_line_chars === "number" ? ctx.stop_line_chars : 300;
@@ -347,10 +388,15 @@ function isHelper(host: Host): boolean {
   return typeof agent === "string" && agent.trim() !== "";
 }
 
-export function judge(_facts: Facts, host: Host): Verdict {
+/** Whether this hold was turned down by the owner and the rule is asked for what stands behind it. */
+function passedOver(facts: Facts, name: string): boolean {
+  return facts.passed_over !== undefined && facts.passed_over.includes(descriptor.id + "/" + name);
+}
+
+export function judge(facts: Facts, host: Host): Verdict {
   const read: StopContextExt = host.fact("stop.context");
   const ctx: StopContextExt = isHelper(host) ? { ...read, keeping: true } : read;
-  if (ctx.stop_hook_active) return reStop(ctx, host);
+  if (ctx.stop_hook_active) return reStop(facts, ctx, host);
 
   if (ctx.seat === null) {
     if (ctx.unseated_taught) return { kind: "abstain" };
@@ -363,9 +409,10 @@ export function judge(_facts: Facts, host: Host): Verdict {
   // Resolve the reply BEFORE inbox/beacon so a fail-closed deferral returns before touching their latches or emitting
   // a partial refusal.
   let replyHold: string | null = null;
+  let replyWinnerId: string | null = null;
   const effects: Effect[] = [];
 
-  if (ctx.has_last_assistant_message && ctx.last_assistant_message !== null) {
+  if (ctx.has_last_assistant_message && ctx.last_assistant_message !== null && !passedOver(facts, "stop-reply")) {
     const replyData = host.fact("stop.reply_data");
     if (replyData.status === "not_moved") {
       return { kind: "cannot_decide", why: `not_moved:${replyData.reason ?? "stop.reply_resolve"}` };
@@ -373,7 +420,19 @@ export function judge(_facts: Facts, host: Host): Verdict {
     const hit = resolveReply(ctx.last_assistant_message, replyData);
     if (hit !== null) {
       replyHold = hit.hold;
-      if (hit.effect !== null) effects.push(hit.effect);
+      replyWinnerId = hit.winnerId;
+    }
+    if (replyData.latched_digest && replyData.latched_trigger && !replyData.latched_counted) {
+      if (replyData.latched_digest === replyData.reply_digest) {
+        appendReplyOutcome(replyData, ctx.session, "dismissed", true, effects);
+      } else if (replyWinnerId === null) {
+        appendReplyOutcome(replyData, ctx.session, "acted", true, effects);
+      } else if (replyWinnerId !== replyData.latched_trigger) {
+        appendReplyOutcome(replyData, ctx.session, "acted", false, effects);
+      }
+    }
+    if (hit !== null && hit.effect !== null) {
+      effects.push(hit.effect);
     }
   }
 
@@ -383,7 +442,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
   // Neither does a run the seat started inside its session: the waiter and the rows are the enrolled session's.
   const owes = !ctx.keeping && ctx.nested_run !== true;
   let youngNote: string | null = null;
-  if (owes && ctx.inbox_enabled) {
+  if (owes && ctx.inbox_enabled && !passedOver(facts, "stop-inbox")) {
     const inbox = host.fact("chat.inbox");
     if (inbox.status === "not_moved") {
       return { kind: "cannot_decide", why: `not_moved:${inbox.reason ?? "chat.inbox_unavailable"}` };
@@ -392,7 +451,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
     if (inbox.latch) effects.push({ op: "inbox_latch", args: inbox.latch });
     youngNote = inbox.young ?? null;
   }
-  if (owes && ctx.beacon_enabled) {
+  if (owes && ctx.beacon_enabled && !passedOver(facts, "stop-beacon")) {
     const beacon = host.fact("chat.beacon");
     if (beacon.status === "not_moved") {
       return { kind: "cannot_decide", why: `not_moved:${beacon.reason ?? "stop.beacon_epoch"}` };
@@ -402,18 +461,22 @@ export function judge(_facts: Facts, host: Host): Verdict {
     restNote = beacon.rest ?? null;
   }
 
-  // Order: inbox, beacon, reply.
-  const allBlocks: Array<readonly [string, string]> = replyHold !== null ? [...blocks, ["reply", replyHold]] : blocks;
+  // Order: inbox, beacon, reply; the first names the refusal. One the owner turned down is answered by itself, before them.
+  const every: Array<readonly [string, string]> = replyHold !== null ? [...blocks, ["reply", replyHold]] : blocks;
+  const down = every.find(([k]) => facts.turned_down !== undefined && facts.turned_down.includes(descriptor.id + "/stop-" + k));
+  const allBlocks = down !== undefined ? [down] : every;
 
   let refuseReason: string | null = null;
   let refuseName = "";
+  let refuseCell: string | undefined = undefined;
   if (allBlocks.length > 0) {
-    refuseName = blocks.length > 0
-      ? (blocks.some(([k]) => k === "inbox") ? "stop-inbox" : "stop-beacon")
-      : "stop-reply";
+    refuseName = "stop-" + allBlocks[0][0];
+    if (allBlocks[0][0] === "reply" && replyWinnerId !== null) {
+      refuseCell = `stop-reply:${replyWinnerId}`;
+    }
     const stopLimit = typeof ctx.stop_line_chars === "number" ? ctx.stop_line_chars : 300;
     refuseReason = formatHeld(allBlocks, ctx.inbox_taught, ctx.beacon_taught, ctx.session, stopLimit, effects);
-  } else if (!ctx.keeping && ctx.helper_nag && ctx.helper_nag.hold) {
+  } else if (!ctx.keeping && ctx.helper_nag && ctx.helper_nag.hold && !passedOver(facts, "keeper")) {
     if (ctx.helper_nag.session) {
       effects.push({
         op: "keeper_nag_mark",
@@ -432,6 +495,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
       kind: "refuse",
       reason: refuseReason,
       name: refuseName,
+      cell: refuseCell,
       effects: effects.length > 0 ? effects : undefined,
     };
   }

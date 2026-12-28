@@ -13,19 +13,35 @@ use super::timed;
 use super::val::{self, Value};
 use super::wordgrammar;
 
+mod back;
 mod lead_handoff;
 mod rename;
 mod temporary;
 mod words;
+use back::Back;
 use temporary::{put_back_said, Reason};
 pub use lead_handoff::{LeadHandoffEntry, LeadHandoffOpts, LeadHandoffReport, KEYS_SETTING as LEAD_HANDOFF_KEYS_SETTING};
-pub use rename::{Grant, GrantAnswer, SeatSetting};
+pub use rename::{Grant, GrantAnswer, RenamePlan, SeatSetting};
+
+pub(crate) type ValueAdmitFn<'a> = &'a dyn Fn(&str, &Value, &Value) -> Result<(), String>;
+
+#[derive(Clone, Copy)]
+struct WriteAdmit<'a> {
+    key: &'a dyn Fn(&str) -> Result<(), String>,
+    value: Option<ValueAdmitFn<'a>>,
+}
 
 enum Expected<'a> {
     ScopedWords(&'a Value),
     RawOverride(&'a Value),
+    /// A seat rename's write under a timed one: the raw value, the end and what stands after it are still as planned;
+    /// the value and what stands after take `after`, the end stays.
+    Timed { before: &'a Value, record: &'a Value, after: Option<&'a Value> },
     /// The value the caller judged still reads under the lock; else a conflict, whoever wrote it and however.
     Standing(&'a Value),
+    /// `revert` putting an earlier value back: as `Standing`; the row is a `revert`'s, and a dose that comes back
+    /// ends to `under`.
+    Back { before: &'a Value, under: Option<&'a Value> },
 }
 
 /// Options for one `set_key` call.
@@ -213,9 +229,13 @@ fn edit_words(canon: &str, standing: &Value, mode: WordEditMode<'_>, edit: &Word
 /// The catalog key whose phrases mark a write's reason as temporary: such a write without `--until` is refused.
 pub const TEMPORARY_WORDS: &str = "settings.temporary_words";
 
-/// The catalog key whose phrases mark a write's reason as ending on a condition rather than a time: such a write
+/// Phrases that mark a write's reason as ending on a condition rather than a time: such a write
 /// is asked for its end the same way (stale.rs reads the same words to list the overrides already written).
-pub const CONDITION_WORDS: &str = "settings.condition_words";
+pub const CONDITION_WORDS: &[&str] = &["until", "stopgap", "bridge", "situational"];
+
+pub fn condition_word_values() -> Vec<Value> {
+    CONDITION_WORDS.iter().map(|w| Value::str(w)).collect()
+}
 
 /// The first of `phrases` that `because` holds, matched without case at word boundaries (a letter, digit or `_`
 /// on neither side), a space in a phrase matching any run of whitespace and a `#` any run of digits: `for # h`
@@ -265,6 +285,12 @@ pub struct RevertOpts<'a> {
     pub watches: Option<&'a str>,
     /// Drop a live `--until` dose with the key, never back to the value it replaced: the next layer's value is what was asked.
     pub drop_dose: bool,
+    /// `--default`: the shipped default, never the value set before.
+    pub to_default: bool,
+    /// A `set` at the default drops the override through here: its row says so, and `revert` can undo it.
+    pub followed: bool,
+    /// What the caller may `set` with, or why it may not, when putting an earlier value back; None: as `scope`.
+    pub set_as: Option<Result<Option<&'a Scope>, &'a str>>,
     /// As [`SetOpts::refuse_clear`], judged on the file this revert drops from.
     pub refuse_clear: bool,
     pub scope: Option<&'a Scope>,
@@ -352,7 +378,7 @@ impl super::SettingsDuty {
         };
         let requested = Value::Array(word.into_iter().map(Value::Str).collect());
         let admit = |k: &str| gate.admit_key(product, k);
-        match product.set_key_inner(BY_FAMILY, requested, &gate.seat, &opts, &admit, Some(Expected::ScopedWords(&val::from_serde(before)))) {
+        match product.set_key_inner(BY_FAMILY, requested, &gate.seat, &opts, WriteAdmit { key: &admit, value: None }, Some(Expected::ScopedWords(&val::from_serde(before)))) {
             Ok(WriteResult::Wrote { .. }) => Ok(true),
             Ok(WriteResult::Unchanged(_)) => Ok(false),
             Err(WriteErr::Refused(why) | WriteErr::AdmitDenied(why)) => Err(why),
@@ -449,7 +475,21 @@ impl Product {
         opts: &SetOpts<'_>,
         admit: &dyn Fn(&str) -> Result<(), String>,
     ) -> WriteResult {
-        self.set_key_inner(key, value, who, opts, admit, None)
+        self.set_key_inner(key, value, who, opts, WriteAdmit { key: admit, value: None }, None)
+            .unwrap_or_else(WriteErr::into_result)
+    }
+
+    /// Set a single key with an additional value-level caller admission check (`admit_value`).
+    pub(crate) fn set_key_gated(
+        &self,
+        key: &str,
+        value: Value,
+        who: &str,
+        opts: &SetOpts<'_>,
+        admit: &dyn Fn(&str) -> Result<(), String>,
+        admit_value: ValueAdmitFn<'_>,
+    ) -> WriteResult {
+        self.set_key_inner(key, value, who, opts, WriteAdmit { key: admit, value: Some(admit_value) }, None)
             .unwrap_or_else(WriteErr::into_result)
     }
 
@@ -602,7 +642,7 @@ impl Product {
         value: Value,
         who: &str,
         opts: &SetOpts<'_>,
-        admit: &dyn Fn(&str) -> Result<(), String>,
+        admit: WriteAdmit<'_>,
         expected: Option<Expected<'_>>,
     ) -> Result<WriteResult, WriteErr> {
         let canon = self.cat.resolve_key(key).ok_or_else(|| WriteErr::UnknownKey(key.to_string()))?;
@@ -656,7 +696,7 @@ impl Product {
         if opts.project.is_some() && !self.cat.is_project_scoped(canon) {
             return Err(WriteErr::Refused(format!("{canon} is host-scoped, not a project setting")));
         }
-        admit(canon).map_err(WriteErr::AdmitDenied)?;
+        (admit.key)(canon).map_err(WriteErr::AdmitDenied)?;
 
         let at_default = matches!(expected, None | Some(Expected::Standing(_)))
             && self.at_default_with_area(canon, entry, &value, opts, kept_area.is_some());
@@ -674,7 +714,7 @@ impl Product {
         let (old_val, _) = self
             .lookup_at(canon, opts.project, now)
             .unwrap_or_else(|| (Value::Null, "default".to_string()));
-        if matches!(expected, Some(Expected::Standing(before)) if before != &old_val) {
+        if matches!(expected, Some(Expected::Standing(before) | Expected::Back { before, .. }) if before != &old_val) {
             return Err(WriteErr::VersionConflict);
         }
         if expected.is_none() {
@@ -682,7 +722,13 @@ impl Product {
         }
         // Words added to or dropped from a list that has an end leave that end to the other words.
         let under_end = self.edit_under_end(canon, entry, opts, asked_until.as_deref(), now)?;
-        let until_iso = under_end.as_ref().map_or_else(|| asked_until.clone(), |held| Some(held.until.clone()));
+        let until_iso = match &expected {
+            Some(Expected::Timed { record, .. }) => record.get("until").map(|end| match end {
+                Value::Str(iso) => iso.clone(),
+                _ => timed::view(&Value::Object(vec![(canon.to_string(), old_val.clone()), (timed::RECORDS.to_string(), Value::Object(vec![(canon.to_string(), (*record).clone())]))]), canon, now).until.unwrap_or_default(),
+            }),
+            _ => under_end.as_ref().map_or_else(|| asked_until.clone(), |held| Some(held.until.clone())),
+        };
 
         // A person naming what the override already holds, with another reason than its newest write's, renews the reason:
         // one row, the file untouched. The same reason again stays the no-op below, so a loop cannot fill the ledger. A
@@ -697,10 +743,16 @@ impl Product {
             };
         if holds_it {
             let pairs = read_override_pairs(&target)?;
-            let held = pairs.iter().any(|(k, _)| k == canon);
+            let existing = pairs.iter().find(|(k, _)| k == canon).map(|(_, v)| v);
+            let held = existing.is_some();
+            // Explicit `--replace` on a `{add, drop}` delta override converts it on disk to a plain whole-list
+            // array instead of short-circuiting as unchanged even when the resolved list already matches.
+            let replacing_delta = opts.replace
+                && opts.word_edit.is_none()
+                && existing.is_some_and(|v| catalog::delta_parts(v).is_some());
             let ending = opts.word_edit.is_none() && timed::live_restore(&Value::Object(pairs), canon, now).is_some();
             let (newest_by, newest) = self.last_set(canon, opts.project);
-            if held && !ending && !newest_by.is_empty() && newest.trim() != opts.because.trim() {
+            if held && !ending && !replacing_delta && !newest_by.is_empty() && newest.trim() != opts.because.trim() {
                 self.ledger_row_marked(
                     "set",
                     canon,
@@ -790,6 +842,16 @@ impl Product {
         {
             return Err(WriteErr::Refused(why));
         }
+        if let Some(check) = admit.value {
+            check(canon, &old_val, &new_val).map_err(WriteErr::AdmitDenied)?;
+            if let Some(held) = &under_end {
+                let after = held
+                    .after_resolved
+                    .clone()
+                    .unwrap_or_else(|| word_beneath.clone().unwrap_or_else(|| self.words_beneath(canon, entry, opts.project, now)));
+                check(canon, &held.prior, &after).map_err(WriteErr::AdmitDenied)?;
+            }
+        }
         // An edit that leaves the list where it reads with no override (a dropped word added back) follows the default,
         // as a whole-list write at that value does.
         if opts.word_edit.is_some() && opts.follow_default && !opts.pin && asked_until.is_none() && under_end.is_none() {
@@ -826,6 +888,13 @@ impl Product {
                 return Err(WriteErr::Refused(format!("{canon} changed or is timed; nothing written")));
             }
         }
+        if let Some(Expected::Timed { before, record, .. }) = expected {
+            let raw = pairs.iter().find(|(k, _)| k == canon).map(|(_, v)| v);
+            let held = pairs.iter().find(|(k, _)| k == timed::RECORDS).and_then(|(_, v)| v.get(canon));
+            if raw != Some(before) || held != Some(record) {
+                return Err(WriteErr::Refused(format!("{canon} or its end changed; nothing written")));
+            }
+        }
         if let Some(Expected::ScopedWords(before)) = expected {
             // Keep capacity's compare-under-lock guard. Never publish a fallback over a refused
             // override, erase another word's timer, or lose a non-word through the scoped merge.
@@ -853,7 +922,11 @@ impl Product {
             .then(|| timed::live_restore(&Value::Object(pairs.clone()), canon, now))
             .flatten()
             .map(|(_, until)| until);
-        if ends.is_none() && !opts.pin && until_iso.is_none() && (already_in_file || expected.is_some()) && val::py_eq(&old_val, &new_val) {
+        let replacing_delta = opts.replace
+            && opts.word_edit.is_none()
+            && !is_delta_write
+            && pairs.iter().find(|(k, _)| k == canon).is_some_and(|(_, v)| catalog::delta_parts(v).is_some());
+        if ends.is_none() && !opts.pin && !replacing_delta && until_iso.is_none() && (already_in_file || expected.is_some()) && val::py_eq(&old_val, &new_val) {
             return Ok(WriteResult::Unchanged(format!(
                 "{} settings set: {canon} is already {} in {}",
                 self.name,
@@ -868,12 +941,16 @@ impl Product {
 
         // Capture the old raw override for expiry; for readback-tracked dials, `--until` restores
         // the last CREDITED value rather than an uncredited intermediate or stale chained prior.
-        let credited_prior = if until_iso.is_some() && opts.project.is_none() {
+        let credited_prior = if let Some(Expected::Back { under, .. }) = expected {
+            until_iso.is_some().then(|| under.cloned())
+        } else if until_iso.is_some() && opts.project.is_none() && !matches!(expected, Some(Expected::Timed { .. })) {
             self.credited_prior_for_until(canon, entry, &pairs, now)?
         } else {
             None
         };
-        if let Some(held) = &under_end {
+        if let Some(Expected::Timed { after, .. }) = expected {
+            timed::edit_live(&mut pairs, canon, &raw_val, after);
+        } else if let Some(held) = &under_end {
             timed::edit_live(&mut pairs, canon, &raw_val, held.after.as_ref());
         } else {
             let previous_raw = val::map_remove(&mut pairs, canon);
@@ -897,8 +974,12 @@ impl Product {
         if let Some(area) = kept_area.as_deref() {
             extra.extend(area_ledger_fields(who, area, opts.because));
         }
+        let back_row = matches!(expected, Some(Expected::Back { .. }));
+        if back_row {
+            extra.push(("back", Value::Bool(true)));
+        }
         self.ledger_row_marked(
-            "set",
+            if back_row { "revert" } else { "set" },
             canon,
             [old_val.clone(), new_val.clone()],
             (who, opts.because, opts.project),
@@ -1099,7 +1180,7 @@ impl Product {
         value: Value,
         who: &str,
         opts: &SetOpts<'_>,
-        admit: &dyn Fn(&str) -> Result<(), String>,
+        admit: WriteAdmit<'_>,
     ) -> Result<WriteResult, WriteErr> {
         let said = |did: &str| {
             format!(
@@ -1118,8 +1199,10 @@ impl Product {
             other_side: opts.other_side,
             watches: opts.watches,
             drop_dose: true,
+            followed: true,
             refuse_clear: opts.refuse_clear && emptied(&value),
             scope: opts.scope,
+            ..RevertOpts::default()
         };
         Ok(match self.revert_keys_inner(Some(&[canon.to_string()]), false, who, &revert, admit)? {
             WriteResult::Wrote { rc, mut out, err, version, old_value, .. } => {
@@ -1183,8 +1266,44 @@ impl Product {
         opts: &RevertOpts<'_>,
         admit: &dyn Fn(&str) -> Result<(), String>,
     ) -> WriteResult {
-        self.revert_keys_inner(keys, all, who, opts, admit)
+        self.revert_or_step_back(keys, all, who, opts, WriteAdmit { key: admit, value: None })
             .unwrap_or_else(WriteErr::into_result)
+    }
+
+    /// Revert one key, multiple keys, or all overrides with value-level caller admission (`admit_value`).
+    pub(crate) fn revert_keys_gated(
+        &self,
+        keys: Option<&[String]>,
+        all: bool,
+        who: &str,
+        opts: &RevertOpts<'_>,
+        admit: &dyn Fn(&str) -> Result<(), String>,
+        admit_value: ValueAdmitFn<'_>,
+    ) -> WriteResult {
+        self.revert_or_step_back(keys, all, who, opts, WriteAdmit { key: admit, value: Some(admit_value) })
+            .unwrap_or_else(WriteErr::into_result)
+    }
+
+    fn revert_or_step_back(
+        &self,
+        keys: Option<&[String]>,
+        all: bool,
+        who: &str,
+        opts: &RevertOpts<'_>,
+        admit: WriteAdmit<'_>,
+    ) -> Result<WriteResult, WriteErr> {
+        let mut note = None;
+        if let Some(keys) = keys.filter(|_| !all && !opts.drop_dose && !opts.to_default) {
+            match self.step_back(keys, who, opts, admit)? {
+                Back::Stepped(wrote) => return Ok(wrote),
+                Back::No(passed_over) => note = passed_over,
+            }
+        }
+        let mut done = self.revert_keys_inner(keys, all, who, opts, admit)?;
+        if let WriteResult::Wrote { out, .. } = &mut done {
+            out.extend(note);
+        }
+        Ok(done)
     }
 
     fn revert_keys_inner(
@@ -1193,7 +1312,7 @@ impl Product {
         all: bool,
         who: &str,
         opts: &RevertOpts<'_>,
-        admit: &dyn Fn(&str) -> Result<(), String>,
+        admit: WriteAdmit<'_>,
     ) -> Result<WriteResult, WriteErr> {
         if opts.because.trim().is_empty() {
             return Err(WriteErr::Refused("settings writes need --because".to_string()));
@@ -1248,22 +1367,28 @@ impl Product {
         };
 
         for k in &to_revert {
-            admit(self.cat.resolve_key(k).unwrap_or(k)).map_err(WriteErr::AdmitDenied)?;
+            (admit.key)(self.cat.resolve_key(k).unwrap_or(k)).map_err(WriteErr::AdmitDenied)?;
         }
 
         let now = Self::now_secs();
         let where_s = self.where_label(opts.project);
-        let mut removed = Vec::new();
-        let mut ended = Vec::new();
-        let (mut last_old, mut last_new) = (Value::Null, Value::Null);
+        struct PlannedRevert {
+            key: String,
+            old_val: Value,
+            after: Value,
+            mark: Vec<(&'static str, Value)>,
+            restored: bool,
+        }
+        let mut planned: Vec<PlannedRevert> = Vec::new();
 
+        // Phase 1: compute and validate EVERY key in memory under the lock before writing any ledger row.
         for k in &to_revert {
             if opts.refuse_clear {
                 if let Some(why) = pairs.iter().find(|(held, _)| held == k).and_then(|(_, held)| clear_why(k, held)) {
                     return Err(WriteErr::Refused(why));
                 }
             }
-            let restore = if all || opts.drop_dose { None } else { timed::live_restore(&Value::Object(pairs.clone()), k, now) };
+            let restore = if all || opts.drop_dose || opts.to_default { None } else { timed::live_restore(&Value::Object(pairs.clone()), k, now) };
             // A dead key — the file holds it and no catalog of this release knows it, or it is an old name beside the
             // key that replaced it — ends absent: no shipped default stands under it, and a live dose's prior is just
             // as unread, so neither is written back.
@@ -1286,26 +1411,70 @@ impl Product {
                 pairs.push((k.clone(), prior.clone()));
             }
             if removed_val.is_some() {
+                let canon = self.cat.resolve_key(k).unwrap_or(k);
                 let def = self.cat.default_of(k).cloned().unwrap_or(Value::Null);
-                let after = restored.clone().unwrap_or(def);
+                let after = match &restored {
+                    Some(prior) => {
+                        if let Some(entry) = self.cat.entry(canon).filter(|_| !dead) {
+                            let beneath = self.words_beneath(canon, entry, opts.project, now);
+                            catalog::resolve_words_override(entry, &beneath, prior)
+                                .map_or_else(|| prior.clone(), |(resolved, _)| resolved)
+                        } else {
+                            prior.clone()
+                        }
+                    }
+                    None if !dead => self.without_layer_at(canon, opts.project, now).unwrap_or(def),
+                    None => def,
+                };
+                if !dead {
+                    if let Some(entry) = self.cat.entry(canon) {
+                        if restored.is_some() {
+                            if let Some(why) = catalog::value_error(canon, &after, entry, Some(&self.state_root))
+                                .or_else(|| catalog::write_error_against(canon, Some(&old_val), &after, entry))
+                            {
+                                return Err(WriteErr::Refused(why));
+                            }
+                        }
+                        if let Some(check) = admit.value {
+                            check(canon, &old_val, &after).map_err(WriteErr::AdmitDenied)?;
+                        }
+                    }
+                }
                 let mut mark: Vec<(&'static str, Value)> = ended_until.iter().map(|u| ("ended_until", u.clone())).collect();
+                if opts.followed {
+                    mark.push(("followed", Value::Bool(true)));
+                }
                 mark.extend(ask_fields_for(opts.other_side, opts.watches));
                 if let Some(area) = revert_areas.get(k) {
                     mark.extend(area_ledger_fields(who, area, opts.because));
                 }
-                self.ledger_row_marked("revert", k, [old_val.clone(), after.clone()], (who, opts.because, opts.project), None, mark)?;
-                last_old = old_val;
-                last_new = after;
-                if restored.is_some() {
-                    ended.push(k.clone());
-                }
-                removed.push(k.clone());
+                planned.push(PlannedRevert {
+                    key: k.clone(),
+                    old_val,
+                    after,
+                    mark,
+                    restored: restored.is_some(),
+                });
             }
         }
 
-        if removed.is_empty() {
+        if planned.is_empty() {
             let label = if all { "no overrides".to_string() } else { to_revert.join(", ") };
             return Ok(WriteResult::Unchanged(format!("{} settings revert: {label} already at default in {where_s}", self.name)));
+        }
+
+        // Phase 2: every key passed validation; append ledger rows, then atomically replace settings.json.
+        let mut removed = Vec::with_capacity(planned.len());
+        let mut ended = Vec::new();
+        let (mut last_old, mut last_new) = (Value::Null, Value::Null);
+        for item in planned {
+            self.ledger_row_marked("revert", &item.key, [item.old_val.clone(), item.after.clone()], (who, opts.because, opts.project), None, item.mark)?;
+            last_old = item.old_val;
+            last_new = item.after;
+            if item.restored {
+                ended.push(item.key.clone());
+            }
+            removed.push(item.key);
         }
 
         write_override_pairs(&target, pairs)?;

@@ -34,13 +34,24 @@ func serveLandService(args []string, call routeCall) routeOutcome {
 		socket = explicit
 	}
 	logs := landLogs()
-	answer, err := landServiceCall(socket, append([]string{"land"}, args...))
+	started := time.Now()
+	words := append([]string{"land"}, args...)
+	answer, err := landServiceCall(socket, words)
 	if err == nil && answer.Ask != nil {
 		if why := landAsk(*answer.Ask, landShellIsNoPersons(), os.Stdin, os.Stdout); why != "" {
 			fmt.Fprintln(os.Stderr, "fleet land yes: "+why)
 			return routeOutcome{served: true, exit: 1}
 		}
-		answer, err = landServiceCall(socket, append(append([]string{"land"}, args...), "--code", answer.Ask.Code))
+		words = append(words, "--code", answer.Ask.Code)
+		answer, err = landServiceCall(socket, words)
+	}
+	if len(args) > 0 && args[0] == "enter" && !landEnterDry(args[1:]) {
+		for waited := false; err == nil && answer.RC == 3 && !answer.NotMoved && answer.Exec == nil && time.Since(started) < landEnterWait; waited = true {
+			if !waited {
+				fmt.Fprintln(os.Stderr, "still working, I wait up to 100 s")
+			}
+			answer, err = landServiceCall(socket, words)
+		}
 	}
 	var lost *landLost
 	if errors.As(err, &lost) {
@@ -152,7 +163,20 @@ var landNextWords = []string{"enter", "undo", "read", "heads", "yes"}
 var (
 	landLostFor   = time.Minute
 	landLostPause = 2 * time.Second
+	landEnterWait = 100 * time.Second
 )
+
+func landEnterDry(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--dry":
+			return true
+		case "--repo", "--because", "--message", "--request", "--code":
+			i++
+		}
+	}
+	return false
+}
 
 func landNextWord(words []string) string {
 	if len(words) > 1 && words[0] == "land" && landIn(landNextWords, words[1]) {

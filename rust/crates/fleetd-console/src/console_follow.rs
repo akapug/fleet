@@ -14,7 +14,7 @@ use fleetd_infra::json::truthy;
 const MAX_JSON_BYTES: u64 = 4 << 20;
 
 fn read_json_object(path: &Path) -> Option<Map<String, Value>> {
-    let (bytes, _) = read_no_follow(path, MAX_JSON_BYTES, false).ok()?;
+    let bytes = fleetd_infra::filecache::read_bounded(path, MAX_JSON_BYTES).ok()?;
     serde_json::from_slice::<Value>(&bytes).ok()?.as_object().cloned()
 }
 
@@ -424,7 +424,7 @@ fn is_safe_request_target(target: &str) -> bool {
 
 const MAX_HTTP_HEADERS: usize = 64 << 10;
 // 16 MiB loopback read cap (matching run_walk's 16 MiB output cap): bounds OOM while allowing
-// legitimate 24h ?format=json envelopes such as /whispers?format=json (>2 MiB on live hubs).
+// legitimate 24h ?format=json envelopes (>2 MiB on live hubs).
 // Page HTML byte budgets are enforced separately by cache::over_budget / settings::PageBudgets.
 const MAX_HTTP_BODY: usize = 16 << 20;
 
@@ -1404,6 +1404,10 @@ pub fn walk_local_with_browser(
 
 mod presses;
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "../tests/support/hands.rs"]
+pub mod hands;
+
 #[cfg(test)]
 mod browser_tests;
 
@@ -2097,9 +2101,9 @@ mod hardening_tests {
             let listed = crate::navplan::ROWS.iter().find(|row| row.label == crate::navplan::EXPERIMENTAL).unwrap().tabs.iter().any(|(key, _)| *key == page.key);
             assert_eq!(grade(&mut one), listed, "{}: graded unless the menu lists it under Experimental", page.path);
         }
-        assert!(!grade(&mut [fault(SESSION_RULE, "/pulse")]), "no page answers without a session");
+        assert!(!grade(&mut [fault(SESSION_RULE, "/map")]), "no page answers without a session");
         assert!(!grade(&mut [fault("http-status", "/not-a-page")]), "a page nobody lists is graded");
-        let mut found = [fault("browser-overflow", "/pulse"), fault("browser-overflow", "/signing")];
+        let mut found = [fault("browser-overflow", "/map"), fault("browser-overflow", "/signing")];
         grade(&mut found);
         let receipt = build_receipt(&found, &Map::new(), None, None, "12-22");
         assert_eq!(receipt["agent"], json!({"date": "12-22", "findings": 2, "majors_open": 1, "experimental": 1}));
@@ -2281,7 +2285,7 @@ mod hardening_tests {
     fn http_request_local_reads_multi_mib_json_envelope_and_still_caps_oversized() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        // ~2.4 MiB JSON envelope (> 2 MiB old cap, matching live /whispers?format=json at ~2.26 MiB).
+        // ~2.4 MiB JSON envelope (> 2 MiB old cap).
         let pad = "w".repeat(2_400_000);
         let big_json = serde_json::to_string(&json!({"data": {"state": "ok", "pad": pad}})).unwrap();
         let big_len = big_json.len();
@@ -2331,13 +2335,13 @@ mod hardening_tests {
             }
         });
 
-        let (st1, body1) = http_get_local(port, "/whispers?format=json").expect("2.4 MiB Content-Length JSON must succeed");
+        let (st1, body1) = http_get_local(port, "/sessions?format=json").expect("2.4 MiB Content-Length JSON must succeed");
         assert_eq!(st1, 200);
         assert_eq!(body1.len(), big_len);
         let v1: Value = serde_json::from_str(&body1).expect("2.4 MiB JSON must parse intact");
         assert_eq!(v1["data"]["state"], "ok");
 
-        let (st2, body2) = http_get_local(port, "/whispers?format=json").expect("2.4 MiB chunked JSON must succeed");
+        let (st2, body2) = http_get_local(port, "/sessions?format=json").expect("2.4 MiB chunked JSON must succeed");
         assert_eq!(st2, 200);
         assert_eq!(body2.len(), big_len);
 
@@ -2350,7 +2354,7 @@ mod hardening_tests {
     #[test]
     fn split_word_eval_runs_in_a_real_browser_red_on_a_narrow_cell_green_on_plain_words() {
         let Some((bin, _engine)) = find_browser_binary(None) else {
-            // skip-vacuity-allow: the land gate places a console-touching tip on a node with the browser (scripts/land --require browser), where this runs; a node without one names the skip
+            assert!(std::env::var_os("FAB_JOB_ID").is_none(), "NOT RUN: this box has no headless browser; ask for one by its build: fab test --require browser=NAME (fab nodes --json lists them)");
             eprintln!("SKIPPED: split_word_eval_runs_in_a_real_browser_red_on_a_narrow_cell_green_on_plain_words — no headless chromium binary on this host");
             return;
         };

@@ -122,6 +122,7 @@ pub struct PinnedSource {
     settings: Arc<BTreeMap<String, Value>>,
     pinned: PinnedConfig,
     projects: Option<ProjectLens>,
+    lens_cap: usize,
     rows: Mutex<Vec<HeldRows>>,
 }
 
@@ -142,7 +143,13 @@ impl PinnedSource {
         pinned: PinnedConfig,
     ) -> Self {
         let projects = store_dir.as_deref().map(ProjectLens::new);
-        Self { entries, store_dir, release_root, settings, pinned, projects, rows: Mutex::new(Vec::new()) }
+        Self { entries, store_dir, release_root, settings, pinned, projects, lens_cap: PINNED_LENS_CAP, rows: Mutex::new(Vec::new()) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_lens_cap(mut self, cap: usize) -> Self {
+        self.lens_cap = cap.clamp(1, 4096);
+        self
     }
 
     pub(crate) fn project_for_cwd(&self, cwd: &str) -> Option<String> {
@@ -237,13 +244,7 @@ impl PinnedSource {
             .fold(f64::INFINITY, f64::min);
         let prepared = prepare_pinned_lane(&self.entries, &eligible, self.pinned.slug_cap).map(Arc::new);
         if !read.unverified && sigs.iter().all(|sig| now - sig.changed_s() >= racy) {
-            let cap = self
-                .settings
-                .get("inject.index_projects_max")
-                .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 1.0).map(|f| f as u64)))
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|n| (1..=4096).contains(n))
-                .unwrap_or(PINNED_LENS_CAP);
+            let cap = self.lens_cap;
             let mut held = self.rows.lock().unwrap_or_else(|e| e.into_inner());
             fleetd_infra::filecache::hold_newest(&mut held, cap, HeldRows {
                 lens,

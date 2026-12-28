@@ -14,8 +14,11 @@ else if(!pn()&&!location.search&&$(".raildrag")?.offsetWidth){
 $("#new:not(.room:has(.exchanges) *)")?.scrollIntoView();
 const low=r=>r.scrollHeight-r.scrollTop-r.clientHeight<40;
 let end,top=0;
-const sized=new ResizeObserver(()=>{lt();if(end)bottom();});
-const lt=()=>{const r=$(R),b=$(".jump");if(b){b.hidden=end=low(r)||end&&r.scrollTop>=top;if(end)b.textContent="Latest";}top=r?.scrollTop;};
+// While he answers a sentence of it, the rows stand still: his next tap finds the words where he sees them,
+// and Latest shows when there is more below.
+const free=()=>!ds($("form[data-seat]"))?.quote&&!/^> /m.test($("form.post textarea")?.value),follow=()=>end&&free();
+const sized=new ResizeObserver(()=>{lt();if(follow())bottom();});
+const lt=()=>{const r=$(R),b=$(".jump");if(b){b.hidden=end=low(r)||follow()&&r.scrollTop>=top;if(end)b.textContent="Latest";}top=r?.scrollTop;};
 on("scroll",lt,cap);
 on("click",async ev=>{
   const t=ev.target,row=cl(t,"article");
@@ -43,7 +46,7 @@ const wide=async()=>{
   const w=all(R+" .long:not(.open,.shut)"),c=w.filter(a=>$("[data-cut]",a));
   if(c.length)await full(c);
   w.forEach(a=>$("[data-cut]",a)||flip(a,true));
-  if(end)bottom();
+  if(follow())bottom();
 };
 const of=()=>{
   if(window.Notification?.permission!=="default"||$(".notify"))return;
@@ -80,7 +83,7 @@ async function draw(){
   if(!$("form.post",next)!==!tx()||!fl.size&&renew(pg))return location.reload();
   arr.forEach(a=>fl.delete(a));
   lt();
-  const stay=end&&!$(".reacts:hover"),edge=topOf(r),views=all(B,r).filter(a=>!cl(a,"details:not([open])")&&a.getBoundingClientRect().bottom>edge&&topOf(a)<edge+r.clientHeight),tops=new Map(views.map(a=>[idOf(a),topOf(a)]));
+  const stay=follow()&&!$(".reacts:hover"),edge=topOf(r),views=all(B,r).filter(a=>!cl(a,"details:not([open])")&&a.getBoundingClientRect().bottom>edge&&topOf(a)<edge+r.clientHeight),tops=new Map(views.map(a=>[idOf(a),topOf(a)]));
   const said=newest(),folds=new Map(all("details",r).map(d=>[fold(d),d.open])),long=new Set(all("[data-t].open",r).map(idOf));
   // Moving a row drops the words he has marked in it, and with them the Quote button.
   const m=getSelection(),sel=!m.isCollapsed&&[m.anchorNode,m.anchorOffset,m.focusNode,m.focusOffset];
@@ -125,7 +128,8 @@ let es;
 const ls=()=>{
   es?.close();
   const u=ds(pn()||D.body).live;
-  if(!u||D.hidden)return;
+  // In a call with an agent the answer is spoken with the screen dark too (console_voice.js).
+  if(!u||D.hidden&&!ds(D.body).call)return;
   es=win?win.follow(u):new EventSource(u);
   const ev=(k,f)=>es.addEventListener(k,f);
   ev("hello",e=>{if(e.data!==ds(pn())?.gen)pull();});
@@ -143,16 +147,18 @@ const key=ds(D.body).key;
 if(!key||wrOn)return;
 wrOn=1;
 let rp=null,ak="",ac=[],aci=0,told,ans;
-// What he typed and did not send waits for him in this room's box, whatever he does in between.
-const dk="fleet.draft."+lp;
+// What he typed and did not send waits for him in this room's box, whatever he does in between. Words the console has not
+// said ok to are part of it, and keep their `once`, by which the room takes them one time however often they are sent.
+const dk="fleet.draft."+lp,uk="fleet.once."+lp,LOST="no answer from the console";
 if(tx())tx().value||=kp(dk)||"";
-for(const k of["visibilitychange","pagehide"])addEventListener(k,()=>tx()&&kp(dk,tx().value),true);
+const keep=()=>tx()&&kp(dk,[...[...fl].filter(a=>!a.done).map(a=>a.lastChild.textContent),tx().value].filter(Boolean).join("\n"));
+for(const k of["visibilitychange","pagehide"])addEventListener(k,keep,true);
 const send=async(path,body)=>{
   try{
     const r=await fetch("/api/owner/"+path,{method:"POST",headers:{"Content-Type":"application/json","X-Fleet-Page":key,...win?.headers()},body:JSON.stringify(body)});
-    const a=await r.json().catch(()=>({error:"the console answered "+r.status}));
-    told=a.note?a.said+" "+a.note:a.said;ans=a;return a.error||"";
-  }catch{return "no answer from the console";}
+    const a=await r.json();
+    told=a.note?a.said+" "+a.note:a.said;ans=a;return a.code==="unknown"?LOST:a.error||"";
+  }catch{return LOST;}
 };
 const say=(why,fine)=>{const s=$("#said");if(s){s.textContent=why||fine||"";s.className=why?"said bad":"said";}};
 const sr=row=>{
@@ -232,17 +238,20 @@ on("submit",async ev=>{
   if(!words)return;
   const a=el("article","mine pending");
   a.append(el("div","meta","sending…"),el("div","txt",words));fl.add(a);$(R).append(a);bottom();
-  t.value="";sr(rp=null);drawAc();say("");
-  const r=ds(rm())?.room,why=await(ds(f).seat?send("dm",{seat:ds(f).seat,text:words}):was?send("reply",{room:r,to:was.id,text:words}):send("chat",{room:r,text:words}));
-  if(!why){if(win||ans?.context||ans?.note)say("",told);a.done=1;return pull();}
-  fl.delete(a);a.remove();t.value=words+(t.value&&"\n"+t.value);rp=was;
-  say("Not sent: "+why+". Your words are back in the box.");pull();
+  let u=JSON.parse(kp(uk)||"null");
+  if(u?.[0]!==words||was&&was.id!==u[1])u=[words,was?.id,Date.now()+""+Math.random()];
+  const mine=JSON.stringify(u),[,to,once]=u,{seat}=ds(f);
+  kp(uk,mine);t.value="";keep();sr(rp=null);drawAc();say("");
+  const why=await send(seat?"dm":to?"reply":"chat",{room:ds(rm())?.room,seat,to,text:words,once});
+  if(!why){if(kp(uk)===mine)kp(uk,"");a.done=1;keep();if(win||ans?.context||ans?.note)say("",told);return pull();}
+  fl.delete(a);a.remove();t.value=words+(t.value&&"\n"+t.value);rp=was;keep();
+  say(why===LOST?"No answer, so it is not known whether this was sent. Your words are in the box; Send again cannot post them twice.":"Not sent: "+why+". Your words are back in the box.");pull();
 });
 const seen=async ev=>{
   const r=rm(),at=ds(r)?.unread&&ds(r).room+"@"+ds(r).unread;
   if(win||!at||!ev.isTrusted||D.hidden||!D.hasFocus()||at===ak)return;
   ak=at;
-  if(await send("chat/read",{room:ds(r).room}))ak="";
+  if(await send("chat/read",{room:ds(r).room,rows:+ds(r).unread}))ak="";
   else{delete ds(r).unread;all(".room h2 .pill, [data-read]").forEach(e=>e.remove());}
 };
 for(const k of["pointerdown","keydown","wheel","touchmove"])on(k,seen,cap);

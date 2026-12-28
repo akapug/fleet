@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,7 @@ import (
 )
 
 func TestSourceFrontHelpBudgetAndOfflineResident(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", routesFile))
+	raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), routesFile))
 	if err != nil {
 		t.Fatal(err)
 	}

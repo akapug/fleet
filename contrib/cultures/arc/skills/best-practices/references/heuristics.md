@@ -61,19 +61,21 @@ Prefer declarative, pack-shaped,
 cap-gated, replay-safe additions; substrate code only when the primitive
 cannot live safely at a higher layer.
 
-### #11 No hardcodes: anything a team might change is a setting.
+### #11 No hardcodes — a setting needs somebody who would set it; else a named constant beside the code that uses it, with its reason.
 
-One of the
-top rules, for builders AND planners. Limits, timeouts, retries, counts,
-who-may-do-what policy, vendors (GitHub or not), plus identity (ids, paths,
-users, tenants, hosts, branches, sessions) are a setting (a key in the
-release's catalog, with a local override over the shipped default), a catalog row, or
-discovery, with a named default, never a literal. A spec or brief that
-says "any seat may", "at most N" or "after K minutes" is a hardcode too:
-write it as a setting. Exceptions are rare and cite their task in a
-comment. Bug class: `hardcode-is-eventual-failure`. A setting presumes
-the rule earns its place: a gate, quota or required count with no named
-harm and no owner ask is deleted, never made configurable.
+One of the top rules, for builders AND planners. Keep identity (ids,
+paths, users, tenants, hosts, branches, role routing), owner policy,
+vendors (GitHub or not), and real user/team choices (guards, rights,
+logins, money, publishing, knobs operators actually tune) as live
+settings (a key in the release's catalog, with a local override over the
+shipped default), a catalog row, or discovery — never an unlabeled
+literal. Internal implementation thresholds, retry/buffer numbers, and
+one-off bounds nobody would set stay named constants beside the code
+that uses them, with a comment stating their reason; related tunables
+hang on one key rather than multiplying catalog rows. Bug class:
+`hardcode-is-eventual-failure` (and its dual, setting bloat). A setting
+presumes the rule earns its place: a gate, quota or required count with
+no named harm and no owner ask is deleted, never made configurable.
 
 ## 0NSST: the 0ns Standard
 

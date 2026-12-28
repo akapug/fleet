@@ -5,11 +5,11 @@ use fleetd_infra::time::UtcTimestamp;
 
 use super::super::timed;
 use super::super::val::{self, Value};
-use super::{phrase_at, temporary_phrase, SetOpts, WriteResult, CONDITION_WORDS, TEMPORARY_WORDS};
+use super::{condition_word_values, phrase_at, temporary_phrase, SetOpts, WriteResult, TEMPORARY_WORDS};
 use crate::settings::products::Product;
 
 /// The hours a temporary reason that names no time lasts.
-const TEMPORARY_HOURS: &str = "settings.temporary_hours";
+const TEMPORARY_HOURS: f64 = 24.0;
 
 /// Key areas, beside every `authority.act=owner` key, whose writes are never ended by a guess.
 const NEVER_GUESSED: [&str; 3] = ["judge.", "custody.", "hub_load_guard."];
@@ -49,8 +49,8 @@ impl Product {
         };
         let (temporary, phrase, key) = match phrase_of(TEMPORARY_WORDS) {
             Some(phrase) => (true, phrase, TEMPORARY_WORDS),
-            None => match phrase_of(CONDITION_WORDS) {
-                Some(phrase) => (false, phrase, CONDITION_WORDS),
+            None => match temporary_phrase(opts.because, &condition_word_values()) {
+                Some(phrase) => (false, phrase.to_string(), "settings.condition_words"),
                 None => return Ok(None),
             },
         };
@@ -92,16 +92,13 @@ impl Product {
         if !temporary {
             return Ok(Some(Reason::Open { phrase }));
         }
-        let hours = self
-            .lookup(TEMPORARY_HOURS, None)
-            .and_then(|(v, _)| val::as_f64(&v))
-            .unwrap_or(0.0);
+        let hours = TEMPORARY_HOURS;
         let iso = timed::format_iso((now + hours * 3600.0).floor()).ok_or_else(|| {
-            format!("{TEMPORARY_HOURS} = {hours} is out of range; name the end with --until TIME")
+            format!("temporary_hours = {hours} is out of range; name the end with --until TIME")
         })?;
         Ok(Some(Reason::Ends {
             iso,
-            why: format!("the reason reads as temporary ({phrase:?}) and names no time, so {TEMPORARY_HOURS} = {hours}"),
+            why: format!("the reason reads as temporary ({phrase:?}) and names no time, so default {hours} h"),
         }))
     }
 

@@ -73,6 +73,11 @@ impl Catalog {
         Catalog::clone(Self::cached_fab())
     }
 
+    /// The cached shipped fab catalog as a shared handle, sharing the one parse instead of deep-cloning on each call.
+    pub fn shipped_fab_arc() -> Arc<Self> {
+        Arc::clone(Self::cached_fab())
+    }
+
     /// Cached shipped fleet and fab catalogs with `cross_read` merged once per process.
     pub fn shipped_merged_arcs() -> (Arc<Self>, Arc<Self>) {
         static CACHE: OnceLock<(Arc<Catalog>, Arc<Catalog>)> = OnceLock::new();
@@ -446,7 +451,7 @@ pub fn entry_error(key: &str, entry: &Value) -> Option<String> {
     if let Some(why) = value_error(key, default, entry, None) {
         return Some(format!("{key} default invalid: {why}"));
     }
-    if let Some(why) = hostbinding::entry_error(key, entry) {
+    if let Some(why) = hostbinding::entry_error(key, entry).or_else(|| super::choices::entry_error(key, entry)) {
         return Some(why);
     }
     if let Some(wg) = entry.get("word_grammar") {
@@ -558,6 +563,11 @@ pub fn write_error_against(
     value: &Value,
     entry: &Value,
 ) -> Option<String> {
+    if key == super::guest_rights::KEY {
+        if let Some(why) = super::guest_rights::write_error(value) {
+            return Some(why);
+        }
+    }
     if key == super::rungs::RUNGS_KEY {
         if let Value::Array(items) = value {
             let standing: Vec<&str> = current
@@ -618,12 +628,6 @@ fn type_error(key: &str, value: &Value, entry: &Value) -> Option<String> {
             if kind == "int" && !val::is_exact_int(value) {
                 return Some(format!(
                     "{key} must be a whole number, not {}",
-                    val::repr_py(value)
-                ));
-            }
-            if !val::is_finite_number(value) {
-                return Some(format!(
-                    "{key} must be a finite number, not {}",
                     val::repr_py(value)
                 ));
             }
@@ -711,22 +715,24 @@ fn type_error(key: &str, value: &Value, entry: &Value) -> Option<String> {
             None
         }
         "object" => {
+            let words: Vec<&str> = entry.get("choices").and_then(val::as_list).map(|xs| xs.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let holds = words.join("|");
             let Some(pairs) = val::as_map(value) else {
                 return Some(format!(
-                    "{key} must be a map of name -> number, not {}",
+                    "{key} must be a map of name -> {holds}, not {}",
                     val::repr_py(value)
                 ));
             };
             if pairs.is_empty() && !empty_ok(entry) {
-                return Some(format!("{key} must be a non-empty map of name -> number"));
+                return Some(format!("{key} must be a non-empty map of name -> {holds}"));
             }
             let mut seen = BTreeSet::new();
             for (k, v) in pairs {
                 if k.trim().is_empty() || !seen.insert(k.as_str()) {
                     return Some(format!("{key} name {} is invalid", val::repr_py(&Value::Str(k.clone()))));
                 }
-                if let Some(why) = bounds_error(&format!("{key} {k}"), v, entry) {
-                    return Some(why);
+                if !v.as_str().is_some_and(|w| words.contains(&w)) {
+                    return Some(format!("{key} {k} must be one of {}, not {}", words.join(", "), val::repr_py(v)));
                 }
             }
             None
@@ -747,7 +753,9 @@ fn empty_ok(entry: &Value) -> bool {
 
 /// A number inside the entry's `min` and `max`, the one law `int`, `number` and every value of an `object` share.
 fn bounds_error(key: &str, value: &Value, entry: &Value) -> Option<String> {
-    let got = val::as_f64(value)?;
+    let Some(got) = val::as_f64(value) else {
+        return Some(format!("{key} must be a finite number, not {}", val::repr_py(value)));
+    };
     if let Some(min_v) = entry.get("min") {
         if let Some(floor) = val::as_f64(min_v) {
             if got < floor {

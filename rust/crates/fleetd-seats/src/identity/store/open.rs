@@ -447,7 +447,10 @@ pub(super) fn check_artifacts(root: &Path) -> Result<(), StoreError> {
     let meta = std::fs::symlink_metadata(root)
         .map_err(|_| StoreError::new(code::FENCED, "the store root is gone"))?;
     let uid = fleetd_infra::peer::effective_uid();
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+    if !meta.is_dir()
+        || meta.uid() != uid
+        || meta.mode() & fleetd_infra::os_user::state_root_forbidden_mode_bits(root) != 0
+    {
         return Err(StoreError::new(
             code::UNSAFE_PATH,
             "the store root is not a private directory owned by this user",
@@ -561,7 +564,10 @@ fn check_root_mode(root: &Path) -> Result<(), StoreError> {
         return Err(StoreError::new(code::UNSAFE_PATH, "the store root is a symlink"));
     }
     let uid = fleetd_infra::peer::effective_uid();
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+    if !meta.is_dir()
+        || meta.uid() != uid
+        || meta.mode() & fleetd_infra::os_user::state_root_forbidden_mode_bits(root) != 0
+    {
         return Err(StoreError::new(
             code::UNSAFE_PATH,
             "the store root is not a private directory owned by this user",
@@ -978,5 +984,86 @@ mod tests {
         };
         assert_eq!(err.code, code::SCHEMA_UNSAFE);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: refusal: when `seats.isolated_seats` is active, `<global>/fleetd-front` must be allowed at 0710 (group-traverse only) so enrolled isolated OS users can traverse to `run/fleetd.sock`, while non-isolated roots, `identity/` subdirs, wider modes (0750/0730/0711), and non-0600 store files must remain refused with UNSAFE_PATH.
+    #[test]
+    fn isolation_0710_root_allowed_only_for_enrolled_state_root_never_non_isolated_or_subdirs() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("fleetd-open-iso-0710-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let global = base.join("_global");
+        let state_root = global.join("fleetd-front");
+        let identity_sub = state_root.join("identity");
+        for d in [&global, &state_root, &identity_sub] {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d).unwrap();
+        }
+        let limits = Limits::default();
+
+        // 1. Without seats.isolated_seats enrolled: 0710 on fleetd-front MUST be refused with UNSAFE_PATH.
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o710)).unwrap();
+        let err = match open(&state_root, super::super::sqlite::Sqlite::new(limits), &limits) {
+            Ok(_) => panic!("0710 state_root without isolated_seats must be refused"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, code::UNSAFE_PATH);
+
+        // 2. Enroll isolated seat (delta form written by `fleet settings set --add`): 0710 on `<global>/fleetd-front`
+        // opens cleanly, check_artifacts succeeds, and read-only prewarm / open_ro succeeds.
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({
+                fleetd_infra::os_user::ISOLATED_SEATS_KEY: {"add": ["app-qwen"], "drop": []},
+                fleetd_infra::os_user::OS_USER_MAP_KEY: {"add": ["app-qwen=app_qwen"], "drop": []},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut opened = open(&state_root, super::super::sqlite::Sqlite::new(limits), &limits)
+            .expect("0710 fleetd-front must open when seats.isolated_seats is active");
+        check_artifacts(&state_root).expect("check_artifacts must accept 0710 isolated fleetd-front");
+        let warm = prewarm(&state_root, &limits).expect("prewarm/open_ro must accept 0710 isolated fleetd-front");
+        assert!(warm.is_some());
+        drop(warm);
+        opened.close();
+        drop(opened);
+
+        // 3. Even when isolated, wider modes (0750, 0730, 0711) on state_root MUST be refused with UNSAFE_PATH.
+        for bad in [0o750, 0o730, 0o711] {
+            std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(bad)).unwrap();
+            let err = match open(&state_root, super::super::sqlite::Sqlite::new(limits), &limits) {
+                Ok(_) => panic!("mode {bad:04o} on state_root must be refused"),
+                Err(e) => e,
+            };
+            assert_eq!(err.code, code::UNSAFE_PATH, "mode {bad:04o} must be UNSAFE_PATH");
+        }
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o710)).unwrap();
+
+        // 4. Store files inside state_root MUST stay strictly 0600 (0640/0610 refused even when isolated).
+        std::fs::set_permissions(state_root.join("state.sqlite3"), std::fs::Permissions::from_mode(0o610)).unwrap();
+        assert_eq!(check_artifacts(&state_root).unwrap_err().code, code::UNSAFE_PATH);
+        std::fs::set_permissions(state_root.join("state.sqlite3"), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 5. Subdirectories like `identity/` MUST ALWAYS refuse 0710 even when global has isolated seats.
+        std::fs::set_permissions(&identity_sub, std::fs::Permissions::from_mode(0o710)).unwrap();
+        let sub_err = match open(&identity_sub, super::super::sqlite::Sqlite::new(limits), &limits) {
+            Ok(_) => panic!("0710 on identity/ subdir must always be refused"),
+            Err(e) => e,
+        };
+        assert_eq!(sub_err.code, code::UNSAFE_PATH);
+
+        // 6. Explicit FLEETD_STATE_ROOT layout (settings.json directly inside root) also allows 0710 when enrolled.
+        let explicit_root = base.join("explicit-root");
+        std::fs::DirBuilder::new().recursive(true).mode(0o710).create(&explicit_root).unwrap();
+        std::fs::write(
+            explicit_root.join("settings.json"),
+            serde_json::json!({fleetd_infra::os_user::ISOLATED_SEATS_KEY: ["app-qwen"]}).to_string(),
+        )
+        .unwrap();
+        let mut explicit_opened = open(&explicit_root, super::super::sqlite::Sqlite::new(limits), &limits)
+            .expect("explicit 0710 state_root holding settings.json with isolated_seats must open");
+        explicit_opened.close();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

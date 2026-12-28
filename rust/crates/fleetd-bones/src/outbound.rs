@@ -65,8 +65,14 @@ fn knobs(root: &Path) -> Knobs {
             due_min: num("bones.outbound.due_min"),
             min_window_min: num("bones.outbound.min_window_min"),
             reminders: num("bones.outbound.reminders").max(0.0) as u32,
-            horizon_hours: num("bones.outbound.horizon_hours"),
-            refused_min: num("bones.outbound.refused_min").max(0.0) as u64,
+            horizon_hours: {
+                const OUTBOUND_HORIZON_HOURS: f64 = 24.0;
+                OUTBOUND_HORIZON_HOURS
+            },
+            refused_min: {
+                const OUTBOUND_REFUSED_MIN: u64 = 2;
+                OUTBOUND_REFUSED_MIN
+            },
         },
         poll_s: {
             let raw = num("bones.poll_s");

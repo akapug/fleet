@@ -1,4 +1,4 @@
-//! Batch 1 (first 17) `POST /api/owner/*` Owner Door write handlers.
+//! Batch 1 (first 16) `POST /api/owner/*` Owner Door write handlers.
 //!
 //! Every file read uses `owner_reads::read_regular` (`open_no_follow` + byte bound) and every
 //! state update writes atomically via `fleetd_infra::fs::replace_atomic` under `LockGuard`.
@@ -16,7 +16,7 @@ use fleetd_infra::crypto::{hex_encode, random_bytes, sha256};
 use fleetd_infra::fs::{configwrite, open_no_follow, replace_atomic, LockGuard, ReplaceError, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_store::settings::products::Product;
-use fleetd_store::settings::products_write::{SetOpts, WriteResult};
+use fleetd_store::settings::products_write::{RevertOpts, SetOpts, WriteResult};
 use fleetd_store::settings::scoped::BY_FAMILY;
 use fleetd_store::settings::{models, val, SettingsDuty};
 use serde_json::{json, Map, Value};
@@ -47,7 +47,6 @@ pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<Strin
         "/api/owner/friction/dial" => post_friction_dial(store, payload),
         "/api/owner/furlough/recall" => post_furlough_recall(store, payload),
         "/api/owner/homes" => post_homes(store, payload),
-        "/api/owner/inject/act" => post_inject_act(store, payload),
         "/api/owner/kudos" => post_kudos(store, payload),
         "/api/owner/launch" => post_launch(store, payload),
         "/api/owner/models" => post_models(store, payload),
@@ -142,13 +141,23 @@ pub(crate) fn settings_product(store: &DecisionStore) -> Result<Product, (u16, V
 pub(crate) fn owner_admit(product: &Product) -> impl Fn(&str) -> Result<(), String> + '_ {
     move |key: &str| match product.cat.authority_of(key).and_then(|a| a.get("write")).and_then(val::Value::as_str) {
         None | Some("identity.add" | "settings.set") => Ok(()),
+        Some(_) if key == "hooks.owner_turn_pass_kinds" => Ok(()),
+        Some("seats.manage") if product.cat.entry(key).is_some_and(|e| e.get("choice").is_some()) => Ok(()),
         Some(grant) => Err(format!("{key} needs the {grant} grant: set it with `fleet settings set`")),
     }
 }
 /// One press as the one settings writer's write, as him: the value the key holds now, and the writer's line when that is
 /// what it held.
 pub(crate) fn set_setting(store: &DecisionStore, product: &Product, key: &str, value: &Value, opts: &SetOpts<'_>) -> Result<(Value, Option<String>), (u16, Value)> {
-    match product.set_key(key, val::from_serde(value), store.owner_name(), opts, &owner_admit(product)) {
+    write_answer(product.set_key(key, val::from_serde(value), store.owner_name(), opts, &owner_admit(product)), value)
+}
+/// One press that takes this layer's own value of a key out, a trial's with what it replaced: the key reads what is beneath.
+pub(crate) fn take_back(store: &DecisionStore, product: &Product, key: &str, project: Option<&str>, because: &str, version: i64) -> Result<(), (u16, Value)> {
+    let opts = RevertOpts { project, because, expected_version: Some(version), drop_dose: true, to_default: true, ..RevertOpts::default() };
+    write_answer(product.revert_keys(Some(&[key.to_owned()]), false, store.owner_name(), &opts, &owner_admit(product)), &Value::Null).map(|_| ())
+}
+fn write_answer(result: WriteResult, value: &Value) -> Result<(Value, Option<String>), (u16, Value)> {
+    match result {
         WriteResult::Wrote { new_value, .. } => Ok((val::to_serde(&new_value), None)),
         WriteResult::Unchanged(line) => Ok((value.clone(), Some(line))),
         WriteResult::Refused(why) | WriteResult::AdmitDenied(why) => Err(verb_refused(why)),
@@ -311,9 +320,13 @@ fn post_capacity_set(store: &DecisionStore, payload: &Map<String, Value>) -> Wri
         }
     }
     if let Some(pr) = premise { if !valid_word_token(pr) { return Err(e400(format!("--premise {pr:?} is no canonical store id"))); } }
-    // The other words ride through; the version refuses a write another settings write came before.
+    // The other words ride through; the version refuses a write another settings write came before, and the form's own
+    // version one that his page did not show.
     let product = settings_product(store)?;
     let version = product.version().map_err(e503)?;
+    if crate::owner_reads::read_capacity(store, name).map_err(|(_, why)| e503(why))?["version"].as_str() != payload.get("expected").and_then(Value::as_str) {
+        return Err(e409("It changed since this page was read; nothing was changed.", "stale"));
+    }
     let held = product.lookup(BY_FAMILY, None).map(|(v, _)| val::to_serde(&v)).unwrap_or_default();
     let (old, mut words): (Vec<String>, Vec<String>) = held.as_array().into_iter().flatten().filter_map(Value::as_str)
         .filter(|w| w.contains('=')).map(str::to_owned).partition(|w| w.split_once('=').is_some_and(|(h, _)| h == name));
@@ -612,47 +625,6 @@ fn post_homes(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
         }
         _ => Err(e400("action must be create, verify, archive, unarchive or migrate")),
     }
-}
-
-fn post_inject_act(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
-    check_keys(payload, &["action", "id", "reason", "owner", "project", "text", "keywords"])?;
-    let (action, id) = (trim_s(payload.get("action")), trim_s(payload.get("id")));
-    if !matches!(action, "demote" | "undemote" | "pin" | "retire" | "rescope" | "reword" | "keywords") || id.is_empty() || id.len() > 400 || id.contains('\n') {
-        return Err(e400("action and id are required"));
-    }
-    let (reason, owner, project) = (trim_s(payload.get("reason")), trim_s(payload.get("owner")), trim_s(payload.get("project")));
-    let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-    let keywords: Option<Vec<String>> = match payload.get("keywords") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.contains('\n') && s.len() <= 400 => Some(s.split(',').map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect()),
-        Some(Value::Array(arr)) if arr.len() <= 200 && arr.iter().all(|v| v.as_str().is_some_and(|s| !s.contains('\n') && s.len() <= 400)) => {
-            Some(arr.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
-        }
-        _ => return Err(e400("keywords must be a list of lines")),
-    };
-    if matches!(action, "demote" | "pin" | "retire") && reason.is_empty() { return Err(e400(format!("{action} requires a reason"))); }
-    if action == "rescope" && owner.is_empty() { return Err(e400("rescope requires owner")); }
-    if action == "reword" && text.trim().is_empty() { return Err(e400("reword requires text")); }
-    if action == "keywords" && keywords.as_ref().is_none_or(Vec::is_empty) { return Err(e400("keywords requires at least one keyword")); }
-    edit_json_obj(store, &store.global_dir().join(".state/inject-actions.json"), |doc| {
-        let obj = doc.entry(id.to_owned()).or_insert_with(|| json!({"id": id, "history": []})).as_object_mut().ok_or_else(|| e503("malformed inject entry"))?;
-        match action {
-            "demote" => { obj.insert("demoted".into(), json!(true)); }
-            "undemote" => { obj.insert("demoted".into(), json!(false)); }
-            "pin" => { obj.insert("pinned".into(), json!(true)); }
-            "retire" => { obj.insert("retired".into(), json!(true)); }
-            "rescope" => { obj.insert("owner".into(), if owner == "-" { Value::Null } else { json!(owner) }); }
-            "reword" => { obj.insert("text".into(), json!(text)); }
-            "keywords" => { obj.insert("keywords".into(), json!(keywords.unwrap_or_default())); }
-            _ => {}
-        }
-        if !project.is_empty() { obj.insert("project".into(), json!(project)); }
-        if !reason.is_empty() { obj.insert("reason".into(), json!(reason)); }
-        if let Some(arr) = obj.entry("history").or_insert_with(|| json!([])).as_array_mut() {
-            arr.push(json!({"action": action, "ts": now_iso(), "by": store.owner_name(), "reason": reason}));
-        }
-        Ok(json!({"ok": true, "action": action, "id": id, "said": format!("{action} {id}: done.")}))
-    })
 }
 
 fn post_kudos(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {

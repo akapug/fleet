@@ -23,6 +23,9 @@ impl Held {
 
     /// Whether two handles share the exact same underlying cached `PageData` allocation.
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+
+    /// The read itself without moving the handle: the Arc clones, the `PageData` never copies.
+    pub fn clone_held(&self) -> Self { Self(self.0.clone()) }
 }
 
 impl From<PageData> for Held {
@@ -43,7 +46,8 @@ impl std::ops::DerefMut for Held {
 }
 
 /// Compact core SWR pages kept warm across idle sweeps while under [`CORE_IDLE_KEEP_MAX_BYTES`]
-/// (used by `/home`'s `going()`, `/chat`'s `count_presence()`, and start-seeded `/landed`).
+/// (used by `/home`'s `going()`, `/chat`'s `count_presence()`, and start-seeded `/landed`), and each project's places
+/// (`team:PROJECT`, http.rs held_chart): dropped after a quiet quarter of an hour, the next draw read them itself.
 const CORE_IDLE_KEEP_KEYS: &[&str] = &["seats", "home", "landed"];
 const CORE_IDLE_KEEP_MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -343,7 +347,7 @@ impl PageCache {
                 let active = now.saturating_duration_since(entry.accessed_at) < ttl
                     || st.inflight.contains_key(&entry.key)
                     || st.cold_flights.contains_key(&entry.key)
-                    || (CORE_IDLE_KEEP_KEYS.contains(&entry.key.as_str())
+                    || ((CORE_IDLE_KEEP_KEYS.contains(&entry.key.as_str()) || entry.key.starts_with("team:"))
                         && entry.approx_bytes <= CORE_IDLE_KEEP_MAX_BYTES);
                 if active {
                     kept_memo.push_back(entry);
@@ -834,22 +838,22 @@ impl PageCache {
         }
     }
 
-    fn forget_chat(&self) {
+    fn forget_all_of(&self, name: &str) {
         let evicted = {
             let mut st = lock(&self.state);
-            let is_chat = |k: &str| k == "chat" || k.starts_with("chat:");
-            st.drop_memo(|e| is_chat(&e.key));
-            st.inflight.retain(|key, _| !is_chat(key));
+            let is_its = |k: &str| k.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
+            st.drop_memo(|e| is_its(&e.key));
+            st.inflight.retain(|key, _| !is_its(key));
             let mut out = Vec::new();
             st.cold_flights.retain(|key, slot| {
-                if is_chat(key) {
+                if is_its(key) {
                     out.push(Arc::clone(slot));
                     false
                 } else {
                     true
                 }
             });
-            st.drop_json(|e| e.cache_key.0 == "chat");
+            st.drop_json(|e| e.cache_key.0 == name);
             out
         };
         self.fill_done.notify_all();
@@ -862,20 +866,22 @@ impl PageCache {
         if MODEL_ROUTES.contains(&path) { self.forget(&["models", "models-life"]); }
         if EXPERT_ROUTES.contains(&path) { self.forget(&["experts"]); }
         if ACTUATOR_ROUTES.contains(&path) { self.forget(&["actuators", "actuators-state", "actuators-digest", "deps-switches", "health", "health:ops_readings"]); }
-        if CHAT_ROUTES.contains(&path) { self.forget_chat(); }
+        if CHAT_ROUTES.contains(&path) { self.forget_all_of("chat"); }
         if DECIDE_ROUTES.contains(&path) { self.forget(&["on-you"]); }
         if LAND_VETO_ROUTES.contains(&path) { self.forget(&["work", "landed", "home"]); }
+        // Each project's places are held under `team:PROJECT`, with the version its next press names.
+        if path == "/api/owner/projects/team" { self.forget_all_of("team"); }
         // The presses that stand on a held page: the page read after one shows what it changed, not the read before it.
         self.forget(match path {
             "/api/owner/seat" | "/api/owner/seat/rename" | "/api/owner/kudos" | "/api/owner/launch" | "/api/owner/cwd" | "/api/owner/furlough/recall" =>
                 &["seats", "team", "roster", "capacity", "home"],
             "/api/owner/capacity/set" | "/api/owner/accounts" | "/api/owner/homes" | "/api/owner/burn/declare" | "/api/owner/codex-reset" =>
                 &["capacity", "quota", "home"],
-            "/api/owner/projects/state" | "/api/owner/projects/team" => &["projects", "home"],
-            "/api/owner/inject/act" => &["whispers"],
+            "/api/owner/projects/state" | "/api/owner/projects/team" => &["projects", "team", "home"],
             "/api/owner/prune" => &["sessions"],
             "/api/owner/task/comment" | "/api/owner/force-move" => &["work", "home"],
             "/api/owner/node" => &["nodes", "capacity", "home"],
+            "/api/owner/guard" | "/api/owner/outward" => &["guards"],
             _ => return,
         });
     }
@@ -1027,7 +1033,7 @@ pub struct PageTiming {
     pub walks: Vec<WalkTiming>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageReads {
     /// Summed rchar of the builds that could be measured.
     pub bytes: u64,
@@ -1035,6 +1041,10 @@ pub struct PageReads {
     pub measured: u64,
     /// Builds whose thread could not read its io counters (non-Linux, a hardened /proc).
     pub unmeasured: u64,
+    /// Each measuring thread's summed rchar under its actor label (`fleetd_infra::proc::thread_label`:
+    /// spawn name + kernel id), so `fleet q stack` names WHICH thread pulled the bytes — same-named
+    /// pool workers stay distinct — not only which page. Empty where the kernel id cannot be read.
+    pub threads: BTreeMap<String, u64>,
 }
 
 struct MetricsState {
@@ -1102,12 +1112,18 @@ impl PageMetrics {
     }
 
     pub fn note_page_read(&self, key: &str, read: Option<u64>) {
+        // The label's procfs read stays out of the metrics lock, and an unmeasured build never pays for it.
+        let actor = read.and_then(|_| fleetd_infra::proc::thread_label());
         let mut st = lock(&self.state);
         let row = st.reads.entry(key.to_owned()).or_default();
         match read {
             Some(bytes) => {
                 row.bytes = row.bytes.saturating_add(bytes);
                 row.measured += 1;
+                if let Some(actor) = actor {
+                    let slot = row.threads.entry(actor).or_insert(0);
+                    *slot = slot.saturating_add(bytes);
+                }
             }
             None => row.unmeasured += 1,
         }
@@ -1499,6 +1515,11 @@ impl<T: Clone + Send + 'static> Kept<T> {
     /// The value, and how many seconds ago its reading began. One younger than `fresh_s` is given unread. `by` None:
     /// nobody waits, so it is read here. None: no reading ended by `by` and there is none from before.
     pub(crate) fn read(&self, fresh_s: f64, by: Option<Instant>, read: impl FnOnce() -> T + Send + 'static) -> Option<(T, u64)> {
+        self.read_when(fresh_s, |_| true, by, read)
+    }
+
+    /// As [`Self::read`], except a held value is only reused while `valid` holds for it (e.g. its backing file stamps match).
+    pub(crate) fn read_when(&self, fresh_s: f64, valid: impl FnOnce(&T) -> bool, by: Option<Instant>, read: impl FnOnce() -> T + Send + 'static) -> Option<(T, u64)> {
         let given = |state: &KeptState<T>| state.last.as_ref().map(|(at, v)| (v.clone(), at.elapsed().as_secs()));
         let keep = |kept: &Self, began: Instant, value: T| {
             let mut state = kept.state();
@@ -1506,7 +1527,7 @@ impl<T: Clone + Send + 'static> Kept<T> {
             if state.last.as_ref().is_none_or(|(at, _)| *at <= began) { state.last = Some((began, value)); }
         };
         let mut state = self.state();
-        if state.last.as_ref().is_some_and(|(at, _)| at.elapsed().as_secs_f64() < fresh_s) { return given(&state); }
+        if state.last.as_ref().is_some_and(|(at, v)| at.elapsed().as_secs_f64() < fresh_s && valid(v)) { return given(&state); }
         let Some(by) = by else {
             drop(state);
             let began = Instant::now();
@@ -1562,7 +1583,7 @@ mod heap_census_tests {
     fn a_press_drops_the_held_read_of_the_page_it_stands_on() {
         for (route, page, other) in [
             ("/api/owner/seat", "seats", "projects"), ("/api/owner/seat/rename", "seats", "projects"), ("/api/owner/accounts", "capacity", "seats"),
-            ("/api/owner/projects/team", "projects", "seats"), ("/api/owner/inject/act", "whispers", "seats"), ("/api/owner/prune", "sessions", "seats"),
+            ("/api/owner/projects/team", "projects", "seats"), ("/api/owner/prune", "sessions", "seats"),
             ("/api/owner/task/comment", "work", "seats"),
         ] {
             let cache = Arc::new(PageCache::from_settings(&ConsoleSettings::default()));

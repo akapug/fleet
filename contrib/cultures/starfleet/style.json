@@ -1,0 +1,32 @@
+{
+  "name": "starfleet",
+  "places": {
+    "person": "Admiral",
+    "chief": "Commodore",
+    "lead": "Captain",
+    "expert": "Commander",
+    "reviewer": "Tactical",
+    "builder": "Lieutenant",
+    "worker": "Ensign",
+    "helper": "Away Team",
+    "front door": "Comms Officer"
+  },
+  "areas": {
+    "console": "Operations",
+    "change to main": "Transporter Room",
+    "landing": "Transporter Room",
+    "accounts": "Quartermaster",
+    "rules": "Judge Advocate",
+    "boxes": "Engineering",
+    "local models": "Holodeck Control",
+    "memory": "Ship's Library",
+    "cv search": "Ship's Library",
+    "orca": "Helm",
+    "seat guides": "Starfleet Academy",
+    "chat": "Communications",
+    "voice": "Communications",
+    "tasks": "Mission Log",
+    "planning": "Stellar Cartography",
+    "review": "Tactical"
+  }
+}

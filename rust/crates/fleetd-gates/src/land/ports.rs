@@ -72,5 +72,15 @@ pub trait RoomPost: Send + Sync {
 /// `fleet chat ack ID done --sha SHA` through fleetd-chat's own ack op for each open row the engine posted
 /// for `lane` in `room` — never a row of another lane, of another project, or of another sender.
 pub trait ActClose: Send + Sync {
-    fn close(&self, room: &str, project: &str, lane: &str, sha: &str) -> Result<(), String>;
+    /// `by`: the seat whose landing it is, for the asks that lie in its own lane of messages.
+    fn close(&self, room: &str, project: &str, lane: &str, sha: &str, by: &str) -> Result<(), String>;
+
+    /// Duty 9's close of the read-ask rows a recorded reading discharges: the ordinary ack on each open `[ACT] @seat` row in `room` that asks `seat` to read `sha` — never a row of another seat, of another sha, or already acked.
+    fn close_reads(&self, _room: &str, _seat: &str, _sha: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
+
+/// What may not go live (`fleetd_release::release_follow_rows`), over the release follower's own settings, which the front
+/// reads. A bad commit alone is held; one with its cure names that cure in the row that waits for one. -> what stands; None: no row waits.
+pub type Holds = dyn Fn(&fleetd_release::release_follow_rows::Ask<'_>) -> Result<Option<String>, String> + Send + Sync;

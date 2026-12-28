@@ -124,7 +124,7 @@ impl Toy {
     }
     fn proof(&self, check: Check, at: &Place, runner: &str, job: &str, started_ms: u64) -> Proof {
         let red = check == Check::Test(test("bad")) && self.is_red(num(&at.commit));
-        Proof { check, place: at.clone(), answer: if red { Answer::Failed } else { Answer::Passed }, inputs: None, runner: runner.into(), job: job.into(), started_ms, ended_ms: self.now_ms(), core_ms: 1_000 }
+        Proof { check, place: at.clone(), answer: if red { Answer::Failed } else { Answer::Passed }, inputs: None, runner: runner.into(), job: job.into(), started_ms, ended_ms: self.now_ms(), core_ms: 1_000, tests_ms: 0 }
     }
     /// False: it was called off first.
     fn sleeps(&self, ms: u64, off: &AtomicBool) -> bool {

@@ -3,7 +3,6 @@
 //! Failed or empty look-ups return an explicit anti-hallucination ready sentence (Contract §0e #1).
 
 use crate::pages_people_trace::Seen;
-use crate::voice_call::age_words;
 use crate::voice_stream::{LookCmd, LookKind};
 use fleetd_chat::render::{truthy, Row};
 use fleetd_chat::rows::parse as parse_rows;
@@ -24,16 +23,13 @@ const LOOKUP_MAX_BYTES: usize = 6 * 1024;
 /// How much of a room's end a look-up reads: the busiest room is 35 MB, and there are hundreds.
 const ROOM_TAIL_BYTES: u64 = 256 * 1024;
 /// What a look-up with nothing to tell begins with. It is for the model and never spoken.
-const READY: &str = "Answer with this and nothing from memory: ";
+pub(crate) const READY: &str = "Answer with this and nothing from memory: ";
 /// Bounded read cap for individual seat files.
 const META_MAX_BYTES: u64 = 64 * 1024;
-/// Bounded read cap for multi-project registry files (live `_global/registry.json` is ~75 KB+).
-const REGISTRY_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Callback signature for reading transcript ACL status lines for a slice of `(seat, program, face)`.
 pub type StatusReader = Arc<dyn Fn(&[(&str, &str, &str)]) -> Vec<Value> + Send + Sync>;
 type AgentsReader = Arc<dyn Fn() -> Option<(Vec<Seen>, u64)> + Send + Sync>;
-type StatusFn<'a> = &'a dyn Fn(&[(&str, &str, &str)]) -> Vec<Value>;
 
 /// In-process console readers optionally bound onto `ChatPage` / `VoiceFront` so look-ups and
 /// project headlines use what the console already holds without spawning subprocesses.
@@ -77,6 +73,8 @@ pub(crate) struct AskedTime {
     named: bool,
     /// He asked for counts: every project's is then told, not only the two busiest.
     every_project: bool,
+    /// He asked for the last or newest thing: it is told by its time, not by its weight.
+    newest: bool,
 }
 
 /// The hours of "the last 12 hours", "past twenty-four hours", "half a day", "last day"; none named: None.
@@ -178,10 +176,10 @@ impl AskedTime {
         let evening = |days_ago: i64| midnight - days_ago * 86_400 + 17 * 3600;
         if let Some(hours) = asked_hours(&words) {
             let span = if hours == 1 { "the last hour".into() } else { format!("the last {hours} hours").into() };
-            return Self { zone: Arc::new(zone), now, since: now - hours * 3600, span, hours: Some(hours), named: true, every_project: false };
+            return Self { zone: Arc::new(zone), now, since: now - hours * 3600, span, hours: Some(hours), named: true, every_project: false, newest: false };
         }
         if let Some((since, span)) = asked_since(&words, &zone, now) {
-            return Self { zone: Arc::new(zone), now, since, span: span.into(), hours: None, named: true, every_project: false };
+            return Self { zone: Arc::new(zone), now, since, span: span.into(), hours: None, named: true, every_project: false, newest: false };
         }
         let (since, span) = if says(&["overnight", "last night"]) {
             (evening(1), "last night")
@@ -198,9 +196,9 @@ impl AskedTime {
         } else if says(&["ever"]) {
             (0, "any day")
         } else {
-            return Self { zone: Arc::new(zone), now, since: now - 86_400, span: "the last day".into(), hours: None, named: false, every_project: false };
+            return Self { zone: Arc::new(zone), now, since: now - 86_400, span: "the last day".into(), hours: None, named: false, every_project: false, newest: false };
         };
-        Self { zone: Arc::new(zone), now, since, span: span.into(), hours: None, named: true, every_project: false }
+        Self { zone: Arc::new(zone), now, since, span: span.into(), hours: None, named: true, every_project: false, newest: false }
     }
 
     fn told(&self, at: i64) -> String {
@@ -354,9 +352,11 @@ pub(crate) fn told_plainly(results: &[LookResult]) -> String {
         .map(|r| match r.text.strip_prefix(READY) {
             Some(sentence) => sentence.to_owned(),
             None => {
+                // A transcript is an agent's words to itself: it is never read out as it stands.
                 let plain: Vec<&str> = r
                     .text
                     .lines()
+                    .filter(|l| !l.contains(" (transcript): "))
                     .take(3)
                     .map(|l| l.split_once(" Say that first;").map_or(l, |(head, _)| head))
                     .collect();
@@ -480,155 +480,24 @@ pub(crate) fn spoken_seat_label(store: &ChatStore, default_fleet_lead: &str, sea
     seat_trim.replace('-', " ")
 }
 
-/// Discover all registered projects and their lead seats from the live console files
-/// (`<global>/registry.json`, `<fleet_home>/*/registry.json`, `<global>/registry-authored.json`,
-/// `<global>/land/*.jsonl`, and seat records).
+/// The registered projects and their authored leads ([`crate::said::population`]); one retired or on the shelf is
+/// left out of what the voice names.
 pub(crate) fn discover_projects(store: &ChatStore, default_fleet_lead: &str) -> BTreeMap<String, ProjectInfo> {
-    let mut projects: BTreeMap<String, ProjectInfo> = BTreeMap::new();
-    let global = store.fleet_global();
+    let mut projects: BTreeMap<String, ProjectInfo> = crate::said::population(store)
+        .into_iter()
+        .map(|p| {
+            let leads = p.lead.ok().flatten().into_iter().collect();
+            (p.name.clone(), ProjectInfo { name: p.name, leads, retired: p.retired || p.shelved })
+        })
+        .collect();
 
-    let ingest_projects_map = |projects: &mut BTreeMap<String, ProjectInfo>, map: &serde_json::Map<String, Value>| {
-        for (raw_key, entry) in map {
-            let name = entry
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| raw_key.split('/').next().unwrap_or(raw_key).trim());
-            if name.is_empty() || name.starts_with('.') {
-                continue;
-            }
-            let retired = entry.get("retired").and_then(Value::as_bool).unwrap_or(false)
-                || entry
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| matches!(s, "shelf" | "retired" | "archived" | "dormant"));
-            let info = projects
-                .entry(name.to_owned())
-                .or_insert_with(|| ProjectInfo { name: name.to_owned(), ..Default::default() });
-            if retired {
-                info.retired = true;
-            }
-            if let Some(members) = entry.pointer("/team/members").and_then(Value::as_array) {
-                for m in members {
-                    let role = m.get("role").and_then(Value::as_str).unwrap_or("").trim();
-                    let seat = m.get("seat").and_then(Value::as_str).unwrap_or("").trim();
-                    if role.eq_ignore_ascii_case("lead")
-                        && !seat.is_empty()
-                        && !info.leads.iter().any(|s| s.eq_ignore_ascii_case(seat))
-                    {
-                        info.leads.push(seat.to_owned());
-                    }
-                }
-            }
-        }
-    };
-
-    // 1. Landed logs under `<global>/land/*.jsonl`.
-    if let Ok(all) = crate::engine_lands::read(global) {
-        for p in all {
-            if !p.name.starts_with('.') {
-                projects
-                    .entry(p.name.clone())
-                    .or_insert_with(|| ProjectInfo { name: p.name, ..Default::default() });
-            }
-        }
-    }
-
-    // 2. `<global>/registry.json` (`{"projects": { ... }}`, live registry copied into scratch homes too).
-    if let Some(val) = read_json_bounded_limit(&global.join("registry.json"), REGISTRY_MAX_BYTES) {
-        if let Some(map) = val.get("projects").and_then(Value::as_object) {
-            ingest_projects_map(&mut projects, map);
-        }
-    }
-
-    // 3. `<fleet_home>/*/registry.json` (per-project registries; skip `_global` and multi-project maps).
-    if let Some(fleet_home) = global.parent() {
-        if let Ok(entries) = std::fs::read_dir(fleet_home) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_str().is_some_and(|n| n.starts_with('_') || n.starts_with('.')) {
-                    continue;
-                }
-                let reg_path = entry.path().join("registry.json");
-                let Some(val) = read_json_bounded_limit(&reg_path, REGISTRY_MAX_BYTES) else {
-                    continue;
-                };
-                if let Some(map) = val.get("projects").and_then(Value::as_object) {
-                    ingest_projects_map(&mut projects, map);
-                    continue;
-                }
-                let name = val
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| entry.file_name().to_str().map(str::to_owned));
-                let Some(name) = name.filter(|n| !n.starts_with('.')) else { continue };
-                let retired = val.get("retired").and_then(Value::as_bool).unwrap_or(false)
-                    || val
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| matches!(s, "shelf" | "retired" | "archived" | "dormant"));
-                let info = projects
-                    .entry(name.clone())
-                    .or_insert_with(|| ProjectInfo { name, ..Default::default() });
-                if retired {
-                    info.retired = true;
-                }
-                if let Some(members) = val.pointer("/team/members").and_then(Value::as_array) {
-                    for m in members {
-                        let role = m.get("role").and_then(Value::as_str).unwrap_or("").trim();
-                        let seat = m.get("seat").and_then(Value::as_str).unwrap_or("").trim();
-                        if role.eq_ignore_ascii_case("lead")
-                            && !seat.is_empty()
-                            && !info.leads.iter().any(|s| s.eq_ignore_ascii_case(seat))
-                        {
-                            info.leads.push(seat.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 4. `<global>/registry-authored.json`.
-    if let Some(val) = read_json_bounded_limit(&global.join("registry-authored.json"), REGISTRY_MAX_BYTES) {
-        if let Some(map) = val.get("projects").and_then(Value::as_object) {
-            ingest_projects_map(&mut projects, map);
-        }
-    }
-
-    // 4. Seat register (`<state>/seats/*.json`).
-    let register = fleetd_seats::record::Register::new(store.global_dir.join("seats"), global.join("seats"));
-    for stem in register.own_names().unwrap_or_default() {
-        let Some(val) = read_json_bounded(&register.own_path(&stem)) else {
-            continue;
-        };
-        let archived = val.get("retired").and_then(Value::as_bool).unwrap_or(false)
-            || val.get("archived").and_then(Value::as_bool).unwrap_or(false);
-        if archived {
-            continue;
-        }
-        let proj = val.get("project").and_then(Value::as_str).unwrap_or("").trim();
-        let role = val.get("role").and_then(Value::as_str).unwrap_or("").trim();
-        if !proj.is_empty() {
-            let info = projects
-                .entry(proj.to_owned())
-                .or_insert_with(|| ProjectInfo { name: proj.to_owned(), ..Default::default() });
-            if role.eq_ignore_ascii_case("lead") && !info.leads.iter().any(|s| s.eq_ignore_ascii_case(&stem)) {
-                info.leads.push(stem);
-            }
-        }
-    }
-
-    // 5. Configured fleet lead ensures `fleet` is known even in minimal test fixtures.
+    // The configured fleet lead ensures `fleet` is known, and leads it where no authored team does.
     if !default_fleet_lead.is_empty() {
         let info = projects
             .entry("fleet".to_owned())
             .or_insert_with(|| ProjectInfo { name: "fleet".to_owned(), ..Default::default() });
-        if !info.leads.iter().any(|s| s.eq_ignore_ascii_case(default_fleet_lead)) {
-            info.leads.insert(0, default_fleet_lead.to_owned());
+        if info.leads.is_empty() {
+            info.leads.push(default_fleet_lead.to_owned());
         }
     }
 
@@ -832,59 +701,6 @@ pub(crate) fn suggest_seat_by_sound(requested: &str, valid_seats: &[String]) -> 
     }
 }
 
-/// Collect cross-project lead headlines from transcripts via `crate::sensors::statuses` (Contract §0b):
-/// newest first, with age, plain words without scores!
-pub(crate) fn collect_project_headlines(
-    store: &ChatStore,
-    statuses_fn: StatusFn<'_>,
-    default_fleet_lead: &str,
-) -> Vec<String> {
-    let projects = discover_projects(store, default_fleet_lead);
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    let mut seen_seats: BTreeSet<String> = BTreeSet::new();
-    for info in projects.values().filter(|p| !p.retired) {
-        for lead in &info.leads {
-            let lower = lead.to_ascii_lowercase();
-            if seen_seats.insert(lower) {
-                pairs.push((info.name.clone(), lead.clone()));
-            }
-        }
-    }
-    if pairs.is_empty() {
-        return Vec::new();
-    }
-    let asked: Vec<(&str, &str, &str)> = pairs
-        .iter()
-        .map(|(_, seat)| (seat.as_str(), "its program", ""))
-        .collect();
-    let results = statuses_fn(&asked);
-    let now_s = now_epoch_s();
-
-    let mut ranked: Vec<(f64, String)> = Vec::new();
-    for ((proj, seat), val) in pairs.into_iter().zip(results) {
-        let words = val
-            .get("status")
-            .and_then(Value::as_str)
-            .or_else(|| val.get("text").and_then(Value::as_str))
-            .map(single_line)
-            .unwrap_or_default();
-        if words.is_empty() {
-            continue;
-        }
-        let at = val.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-        let age = if at > 0.0 {
-            age_words((now_s - at).max(0.0) as u64)
-        } else {
-            "unknown age".to_owned()
-        };
-        let line = format!("{} ({seat}, {age} ago): {}", spoken_project_name(&proj), clip_chars(&words, 160));
-        ranked.push((at, line));
-    }
-    // Newest first!
-    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    ranked.into_iter().take(12).map(|(_, line)| line).collect()
-}
-
 /// The newest landings of a span whose subjects are read to choose what is told.
 const WEIGHED: usize = 1000;
 
@@ -916,15 +732,27 @@ fn spoken_what(raw: &str) -> String {
 }
 
 /// The tasks he asked for, each with the gist of what he asked (`.state/his-asks.jsonl`; a later row of an ask wins).
-fn his_asked(global: &Path) -> BTreeMap<String, String> {
+pub(crate) fn his_asked(global: &Path) -> BTreeMap<String, String> {
     // fail-open-allow: with no record of his asks, the priority of a task alone says what is major
     let text = std::fs::read_to_string(global.join(crate::his_asks::FILE)).unwrap_or_default();
+    let record = fleetd_infra::ownerwords::record_path(global, None, None);
+    let Ok(gone) = fleetd_chat::owner_words_withdrawn(&record) else { return BTreeMap::new() };
     let rows: BTreeMap<String, Value> = text
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter_map(|row| Some((row.get("id")?.as_str()?.to_owned(), row)))
         .collect();
-    rows.values().filter_map(|row| Some((row.get("task")?.as_str()?.to_owned(), row.get("gist").and_then(Value::as_str).unwrap_or("").to_owned()))).collect()
+    rows.values()
+        .filter(|row| !crate::his_asks::withdrawn_row(row, &gone))
+        .filter_map(|row| Some((row.get("task")?.as_str()?.to_owned(), row.get("gist").and_then(Value::as_str).unwrap_or("").to_owned())))
+        .collect()
+}
+
+/// A lane's name as words: no `lane/`, no numbers.
+fn lane_words(branch: &str) -> String {
+    let name = branch.rsplit('/').next().unwrap_or(branch);
+    let words: Vec<&str> = name.split(['-', '_', '~']).filter(|w| *w != "task" && !w.chars().all(|c| c.is_ascii_digit())).collect();
+    words.join(" ")
 }
 
 /// The task a lane or a subject names: `task/7`, `task-7`.
@@ -935,29 +763,65 @@ fn named_task(text: &str) -> Option<String> {
     })
 }
 
+/// A thing that landed, to be heard.
+struct Thing {
+    at: u64,
+    project: String,
+    what: String,
+    /// Whether its task has ended; None with no task.
+    ended: Option<bool>,
+}
+
+/// What stands before a thing: "Finished: " or "Work went on at: " where a group begins.
+fn group_head(before: Option<bool>, ended: Option<bool>) -> &'static str {
+    match ended {
+        _ if before == ended => "",
+        Some(true) => "Finished: ",
+        Some(false) => "Work went on at: ",
+        None => "",
+    }
+}
+
+/// A landing that changed only notes, by the paths on its record; where they are none or cut, by its subject.
+fn only_notes(paths: &[String], subject: &str) -> bool {
+    if (1..8).contains(&paths.len()) {
+        paths.iter().all(|p| p.ends_with(".md") || p.split('/').any(|d| matches!(d, "docs" | "journal" | "results")))
+    } else {
+        subject.starts_with("docs")
+    }
+}
+
 /// Up to three of `lands` (newest first) as what they do: the title of the task a landing names (else what he asked for), else the subject of its commit.
-fn things_landed<'a>(store: &ChatStore, lookups: &VoiceLookups, lands: &[(u64, &'a str, &fleetd_land::lands::Land)]) -> Vec<(u64, &'a str, String)> {
+fn things_landed(store: &ChatStore, lookups: &VoiceLookups, projects: &BTreeMap<String, ProjectInfo>, logs: &[String], lands: &[(u64, &str, &fleetd_land::lands::Land)], newest: bool) -> Vec<Thing> {
     let lands: Vec<_> = lands.iter().filter(|(.., l)| l.out.is_none()).take(WEIGHED).collect();
     let asked: Vec<_> = lands.iter().map(|(_, project, l)| (*project, *l)).collect();
     let subjects = crate::veto::first_lines(store.fleet_global(), &asked);
     let lands: Vec<_> = lands.into_iter().map(|(at, project, l)| {
         let subject = subjects.get(crate::veto::tip_of(l)).map_or("", String::as_str);
-        (at, project, subject, named_task(&l.branch).or_else(|| named_task(subject)))
+        (at, project, subject, named_task(&l.branch).or_else(|| named_task(subject)), l)
     }).collect();
     let ids: Vec<String> = lands.iter().filter_map(|l| l.3.clone()).collect();
     let tasks = lookups.named.as_ref().and_then(|read| read(&ids).ok()).unwrap_or_default();
     let tasks: BTreeMap<&str, &Value> = tasks.iter().filter_map(|t| Some((t.get("id")?.as_str()?, t))).collect();
     let his = his_asked(store.fleet_global());
-    let mut weighed: Vec<(u8, u64, &str, String)> = Vec::new();
-    for (at, project, subject, id) in lands {
+    let mut weighed: Vec<(u8, Thing)> = Vec::new();
+    for (at, project, subject, id, land) in lands {
         let lower = subject.to_ascii_lowercase();
         if lower.starts_with("take out ") || lower.starts_with("revert") {
             continue;
         }
         let task = id.as_deref().and_then(|id| tasks.get(id).copied());
         let gist = id.as_deref().and_then(|id| his.get(id));
+        // A dropped task is neither finished nor work that goes on; notes name no task.
+        let row = task.and_then(Value::as_object);
+        let done = row.is_some_and(|r| fleetd_tasks::record::state_word(r) == Some("done") || matches!(fleetd_tasks::record::s(r, "status"), "done" | "completed"));
+        if (!done && row.is_some_and(fleetd_tasks::record::closed)) || (id.is_some() && only_notes(&land.paths, &lower)) {
+            continue;
+        }
         let title = task.and_then(|t| t.get("title")?.as_str()).map(spoken_what).filter(|t| !t.is_empty());
         let title = title.or_else(|| gist.map(|g| spoken_what(g)).filter(|g| !g.is_empty()));
+        // A merge or a landing's own commit says nothing of what changed: the lane's name does.
+        let unsaid = lower.starts_with("merge ") || lower.starts_with("land ");
         let (weight, what) = match title {
             Some(title) => match task.and_then(|t| t.get("priority")?.as_str()) {
                 _ if gist.is_some() => (6, title),
@@ -965,30 +829,47 @@ fn things_landed<'a>(store: &ChatStore, lookups: &VoiceLookups, lands: &[(u64, &
                 Some("P1") => (4, title),
                 _ => (3, title),
             },
-            // A merge or a landing's own commit says nothing of what changed.
-            None if lower.starts_with("merge ") || lower.starts_with("land ") => continue,
+            None if unsaid => (1, lane_words(&land.branch)),
             None => {
                 let clean_up = ["test", "chore", "docs", "refactor", "ci", "build", "style", "ledger"];
                 let kind = lower.split(['(', ':', '!']).next().unwrap_or("");
                 (u8::from(!clean_up.contains(&kind)), spoken_what(&crate::veto::plain_subject(subject)))
             }
         };
-        if !what.is_empty() && !weighed.iter().any(|w| w.3 == what) {
-            weighed.push((weight, *at, *project, what));
+        if !what.is_empty() && !weighed.iter().any(|w| w.1.what == what) {
+            let own = task.and_then(|t| t.get("project")?.as_str()).filter(|p| !p.is_empty());
+            let own = own.map(|p| logs.iter().find(|log| same_project(projects, p, log)).map_or(p, String::as_str));
+            let ended = (weight > 2).then_some(done);
+            weighed.push((weight, Thing { at: *at, project: own.unwrap_or(project).to_owned(), what, ended }));
         }
     }
-    let least = match weighed.iter().map(|w| w.0).max() {
-        Some(4..) => 4,
-        Some(3) => 3,
-        _ => 0,
+    if newest {
+        return weighed.into_iter().map(|w| w.1).max_by_key(|t| t.at).into_iter().collect();
+    }
+    // Of one group, the major ones first and other projects before a second of one.
+    let pick = |mut group: Vec<(u8, Thing)>, room: usize| -> Vec<Thing> {
+        let least = match group.iter().map(|w| w.0).max() {
+            Some(4..) => 4,
+            Some(3) => 3,
+            _ => 0,
+        };
+        group.retain(|w| w.0 >= least);
+        group.sort_by_key(|(weight, thing)| std::cmp::Reverse((*weight, thing.at)));
+        let mut seen = BTreeSet::new();
+        let (mut told, rest): (Vec<_>, Vec<_>) = group.into_iter().partition(|(weight, t)| *weight > 0 && seen.insert(spoken_project_name(&t.project)));
+        told.truncate(room);
+        told.extend(rest.into_iter().take(room - told.len()));
+        told.into_iter().map(|w| w.1).collect()
     };
-    weighed.retain(|w| w.0 >= least);
-    weighed.sort_by_key(|(weight, at, ..)| std::cmp::Reverse((*weight, *at)));
-    let mut seen = BTreeSet::new();
-    let (mut told, rest): (Vec<_>, Vec<_>) = weighed.into_iter().partition(|(weight, _, project, _)| *weight > 0 && seen.insert(spoken_project_name(project)));
-    told.truncate(3);
-    told.extend(rest.into_iter().take(3 - told.len()));
-    told.into_iter().map(|(_, at, project, what)| (at, project, what)).collect()
+    let (done, mut open): (Vec<_>, Vec<_>) = weighed.into_iter().partition(|w| w.1.ended == Some(true));
+    // With a task to tell, a bare commit is none; with two finished, an open one only if he asked for it.
+    if !done.is_empty() || open.iter().any(|w| w.1.ended.is_some()) {
+        open.retain(|w| w.1.ended.is_some() && (done.len() < 2 || w.0 == 6));
+    }
+    let mut told = pick(done, 3 - usize::from(open.iter().any(|w| w.0 == 6)));
+    let room = 3 - told.len();
+    told.extend(pick(open, room));
+    told
 }
 
 /// "3 had alpha" said as a sentence or two: the two busiest of more projects, all when he asks for counts.
@@ -1020,6 +901,8 @@ pub(crate) fn landed_answer(store: &ChatStore, lookups: &VoiceLookups, lead_seat
 fn asked_time(store: &ChatStore, asked: &str, written: &str) -> AskedTime {
     let mut time = Some(AskedTime::of(store, asked)).filter(|t| t.named).unwrap_or_else(|| AskedTime::of(store, written));
     let said = format!(" {} ", crate::voice_call::normalize_sentence(asked));
+    const LAST: &[&str] = &[" latest ", " newest ", " most recent ", " last thing ", " last one ", " last landing ", " landed last ", " the last to land "];
+    time.newest = LAST.iter().any(|w| said.contains(w));
     time.every_project = [" how many ", " count ", " counts ", " numbers ", " each project ", " per project "].iter().any(|w| said.contains(w));
     time
 }
@@ -1042,6 +925,7 @@ fn look_landed(store: &ChatStore, lookups: &VoiceLookups, lead_seat: &str, raw_p
         }
     };
     let now_ms = now_epoch_ms();
+    let logs: Vec<String> = all.iter().map(|p| p.name.clone()).collect();
     let filtered: Vec<_> = all
         .into_iter()
         .filter(|p| target.as_deref().is_none_or(|t| same_project(&projects_map, t, &p.name)))
@@ -1098,12 +982,20 @@ fn look_landed(store: &ChatStore, lookups: &VoiceLookups, lead_seat: &str, raw_p
     };
     // What was done comes before how much, and the voice says them in this order.
     let within = newest.partition_point(|(at, ..)| *at >= since);
-    let things = things_landed(store, lookups, &newest[..within]);
+    let things = things_landed(store, lookups, &projects_map, &logs, &newest[..within], false);
     // Nothing in the span: the last thing before it, with its day, so that it is not told as news.
-    let before = if within == 0 { things_landed(store, lookups, &newest).into_iter().next() } else { None };
+    let before = if within == 0 { things_landed(store, lookups, &projects_map, &logs, &newest, false).into_iter().next() } else { None };
     let at_s = |at: u64| i64::try_from(at / 1000).unwrap_or_default();
+    let latest = time.newest.then(|| things_landed(store, lookups, &projects_map, &logs, &newest, true).pop()).flatten();
+    if let Some(t) = latest {
+        let (when, project) = (time.told(at_s(t.at)), spoken_project_name(&t.project));
+        let said = format!("The newest landing was on {when}: {}, in {project}.", t.what);
+        return (true, if spoken { said } else { format!("{said} Say that one, with its time.\n{counts}") }, "lands".into());
+    }
     if spoken {
-        let mut said: Vec<String> = things.iter().map(|(_, project, what)| format!("{}, in {}.", capitalized(what), spoken_project_name(project))).collect();
+        let one = |head: &str, t: &Thing| format!("{head}{}, in {}.", capitalized(&t.what), spoken_project_name(&t.project));
+        let mut last = None;
+        let mut said: Vec<String> = things.iter().map(|t| one(group_head(std::mem::replace(&mut last, t.ended), t.ended), t)).collect();
         let (total, by) = by_since(since);
         said.push(if total == 0 {
             format!("Nothing landed {when}.")
@@ -1114,19 +1006,23 @@ fn look_landed(store: &ChatStore, lookups: &VoiceLookups, lead_seat: &str, raw_p
             let plural = if total == 1 { "" } else { "s" };
             format!("{head} {total} thing{plural} landed{recent}.{}", spoken_by_project(&by, time.every_project))
         });
-        if let Some((at, project, what)) = before {
-            said.push(format!("The last one before that was on {}. {}, in {}.", time.told(at_s(at)), capitalized(&what), spoken_project_name(project)));
+        if let Some(t) = before {
+            said.push(format!("The last one before that was on {}. {}", time.told(at_s(t.at)), one(group_head(None, t.ended), &t)));
         }
         return (true, said.join(" "), "lands".into());
     }
     let mut out = Vec::new();
     if !things.is_empty() {
-        let each: Vec<String> = things.iter().map(|(_, project, what)| format!("{what} ({})", spoken_project_name(project))).collect();
-        out.push(format!("Landed, by what each does: {}", each.join("; ")));
+        let mut last = None;
+        let each: Vec<String> = things
+            .iter()
+            .map(|t| format!("{}{} ({})", group_head(std::mem::replace(&mut last, t.ended), t.ended), t.what, spoken_project_name(&t.project)))
+            .collect();
+        out.push(format!("Landed, the weightiest first, not by time: {}", each.join("; ")));
     }
     out.push(counts);
-    if let Some((at, project, what)) = before {
-        out.push(format!("The last before that: {}{what} ({})", time.before_row(Some(at_s(at))), spoken_project_name(project)));
+    if let Some(t) = before {
+        out.push(format!("The last before that: {}{}{} ({})", time.before_row(Some(at_s(t.at))), group_head(None, t.ended), t.what, spoken_project_name(&t.project)));
     }
     (true, out.join("\n"), "lands".into())
 }
@@ -1144,13 +1040,18 @@ fn look_tasks(store: &ChatStore, lookups: &VoiceLookups, raw_words: &str, time: 
     };
     let projects = discover_projects(store, "");
     let resolved_proj = resolve_project_name(&projects, raw_words).ok().flatten();
-    let tokens: Vec<String> = raw_words
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '-' && c != '_')
-        .map(str::to_ascii_lowercase)
-        .filter(|t| t.len() >= 2 && !is_stopword(t))
-        .collect();
+    // Whole words, a plural as its singular.
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 2).map(|w| w.to_ascii_lowercase().trim_end_matches('s').to_owned()).collect()
+    };
+    let tokens = words(&raw_words
+        .split_whitespace()
+        .filter(|t| !is_stopword(&t.to_ascii_lowercase()) && !["a", "an", "in", "is", "of", "on", "to", "task", "tasks"].contains(&t.to_ascii_lowercase().as_str()))
+        .collect::<Vec<_>>()
+        .join(" "));
 
-    let mut matches: Vec<(usize, String)> = Vec::new();
+    // How well it fits, its line, its title.
+    let mut matches: Vec<(usize, String, String)> = Vec::new();
     for r in &rows {
         let state = r
             .get("status")
@@ -1174,24 +1075,15 @@ fn look_tasks(store: &ChatStore, lookups: &VoiceLookups, raw_words: &str, time: 
         if id.is_empty() && title.is_empty() {
             continue;
         }
-        let hay = format!("{id} {proj} {owner} {title} {next}").to_ascii_lowercase();
-        let mut score = 0usize;
-        if let Some(ref rp) = resolved_proj {
-            if proj.eq_ignore_ascii_case(rp) {
-                score += 3;
-            }
-        }
-        for tok in &tokens {
-            if hay.contains(tok) {
-                score += 1;
-            }
-        }
-        if tokens.is_empty() && resolved_proj.is_none() {
-            score = 1;
-        }
-        if score == 0 {
+        // Of the project he names, or with every word he said somewhere on it.
+        let of_project = resolved_proj.as_deref().is_some_and(|rp| proj.eq_ignore_ascii_case(rp));
+        let hay = words(&format!("{id} {proj} {owner} {title} {next}"));
+        let all_said = if tokens.is_empty() { resolved_proj.is_none() } else { tokens.iter().all(|t| hay.contains(t)) };
+        if !of_project && !all_said {
             continue;
         }
+        let in_title = words(title);
+        let score = 3 * usize::from(of_project) + tokens.iter().filter(|t| in_title.contains(t)).count();
         // An open task stands today however old it is: it carries its day, and no OLD.
         let changed = status_time(r).or_else(|| r.get("ts").and_then(Value::as_str).and_then(parse_ts_epoch).map(|t| t as i64)).map(|at| format!(", last changed {}", time.told(at))).unwrap_or_default();
         let line = format!(
@@ -1199,19 +1091,24 @@ fn look_tasks(store: &ChatStore, lookups: &VoiceLookups, raw_words: &str, time: 
             spoken_project_name(proj),
             clip_chars(&single_line(title), 120)
         );
-        matches.push((score, line));
+        matches.push((score, line, single_line(title).split(' ').take(8).collect::<Vec<_>>().join(" ")));
     }
     matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     if matches.is_empty() {
         return (
             true,
-            ready_empty(&format!("There are no open tasks matching {raw_words}.")),
+            ready_empty(&format!("No open task has all of these words: {raw_words}.")),
             "tasks".into(),
         );
     }
     let total = matches.len();
-    let mut lines = vec![format!("Matching open tasks ({total} found):")];
-    for (_, line) in matches.into_iter().take(15) {
+    let titles: Vec<&str> = matches.iter().take(3).map(|m| m.2.as_str()).filter(|t| !t.is_empty()).collect();
+    let more = match total - titles.len() {
+        0 => String::new(),
+        n => format!(", and {n} more, {total} in all"),
+    };
+    let mut lines = vec![format!("{}{more}. Say that first; these are the open tasks:", titles.join("; "))];
+    for (_, line, _) in matches.into_iter().take(15) {
         lines.push(format!("- {line}"));
     }
     (true, lines.join("\n"), "tasks".into())
@@ -1369,8 +1266,18 @@ fn look_lead(
         );
     }
     let mut lines = Vec::new();
+    // Of one project its lead's own sentence comes first, while it is news.
+    if let Some(target) = target.as_deref() {
+        let rows = crate::said::read(store).map(|said| said.rows).unwrap_or_default();
+        if let Some(row) = rows.iter().find(|r| r["old"] == false && r["project"].as_str().is_some_and(|p| same_project(&projects, target, p))) {
+            // "by" is who wrote it: a lead before, or an agent allowed to, is not quoted as today's lead.
+            let own = row["by"].as_str().zip(row["lead"].as_str()).is_some_and(|(by, lead)| by.eq_ignore_ascii_case(lead));
+            let whose = if own { "its lead's own word" } else { "what was last said of it" };
+            lines.push(format!("{} Say that first; it is {whose}.", crate::said::spoken(row)));
+        }
+    }
 
-    // Transcript headlines first via console's own statuses reader when bound.
+    // Then the transcript headlines, for the model alone, via console's own statuses reader when bound.
     if let Some(statuses_fn) = &lookups.statuses {
         let mut pairs: Vec<(&str, &str)> = Vec::new();
         for p in &selected {
@@ -1991,21 +1898,61 @@ mod tests {
                     "project-a-platform": {"name": "project-a-platform", "status": "active"},
                     "project-b-inc": {"name": "project-b-inc", "status": "active"},
                     "project-b-support": {"name": "project-b-support", "status": "active"},
-                    "old-app": {"name": "old-app", "status": "shelf"}
+                    "old-app": {"name": "old-app", "status": "active"},
+                    "mill": {"name": "mill", "status": "shelf"}
                 }
             })
             .to_string(),
         )
         .unwrap();
+        let team = json!({"v": 1, "members": [{"seat": "mill-lead", "family": "claude", "role": "lead"}]});
+        std::fs::write(global.join("registry-authored.json"), json!({"projects": {"mill": {"team": team}}}).to_string()).unwrap();
+        std::fs::create_dir_all(global.join("seats")).unwrap();
+        for project in ["project-a-platform", "project-b-inc", "project-b-support"] {
+            std::fs::write(global.join(format!("seats/{project}-builder.json")), json!({"seat": format!("{project}-builder"), "project": project}).to_string()).unwrap();
+        }
         let store = ChatStore::new(&chat_dir, &global);
         let projects = discover_projects(&store, "lead-seat");
         assert_eq!(resolve_project_name(&projects, "ProjectA").unwrap().as_deref(), Some("project-a-platform"));
         assert_eq!(resolve_project_name(&projects, "project-b").unwrap().as_deref(), Some("project-b-inc"));
-        assert!(resolve_project_name(&projects, "old-app").is_err(), "shelf projects must stay inactive");
+        assert!(resolve_project_name(&projects, "old-app").is_err(), "a project with no lead and no seat is on the shelf, whatever the scan says");
+        assert_eq!(resolve_project_name(&projects, "mill").unwrap().as_deref(), Some("mill"), "a lead keeps it open, whatever the scan says");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // One population for every surface: another state root, a launch tree that stood still, a renamed
+        // project and a lead the authored layer changed.
+        let root = root.with_extension("one");
+        let global = root.join("_global");
+        let state = root.join("other-state");
+        std::fs::create_dir_all(&global).unwrap();
+        let rec = |name: &str| json!({"name": name, "path": root.join(name)});
+        std::fs::write(global.join("registry.json"), json!({"projects": {"alpha": rec("alpha"), "new-name": rec("new-name"), "worked": rec("worked"), "gone": rec("gone")}}).to_string()).unwrap();
+        let led = |seat: &str| json!({"team": {"v": 1, "members": [{"seat": seat, "family": "claude", "role": "lead"}]}});
+        let mut gone = led("gone-lead");
+        gone["retired"] = json!(true);
+        std::fs::write(global.join("registry-authored.json"), json!({"projects": {"alpha": led("new-lead"), "new-name": led("name-lead"), "gone": gone}}).to_string()).unwrap();
+        for (tree, seat, project) in [(&global, "old-lead", "old-name"), (&state, "old-lead", "alpha"), (&state, "builder", "worked")] {
+            std::fs::create_dir_all(tree.join("seats")).unwrap();
+            let role = if seat == "old-lead" { "lead" } else { "builder" };
+            std::fs::write(tree.join(format!("seats/{seat}.json")), json!({"seat": seat, "project": project, "role": role}).to_string()).unwrap();
+        }
+        let voice = discover_projects(&ChatStore::new(root.join("chat"), &state).with_settings_root(&global), "");
+        let active: Vec<&str> = voice.values().filter(|p| !p.retired).map(|p| p.name.as_str()).collect();
+        let settings = crate::ConsoleSettings::default();
+        let console = crate::BackingStore::new(&state, crate::ReadLimits::from_settings(&settings)).with_global_root(&global);
+        let rows: Vec<Value> = ["alpha", "new-name", "worked", "gone"].iter().map(|n| { let mut r = rec(n); r["project"] = json!(n); r }).collect();
+        let home = crate::projects::home_counts(&console, &json!({"rows": rows}));
+        let auth = fleetd_store::registry_read::read_layer(&global.join("registry-authored.json")).unwrap();
+        let reg = fleetd_store::registry_read::merge(&fleetd_store::registry_read::read_layer(&global.join("registry.json")).unwrap(), &auth).unwrap();
+        let said = crate::said::list(&reg, &auth, &state, &global, 24.0).unwrap();
+        assert_eq!(home["total"], 3, "{home}");
+        assert_eq!(active, ["alpha", "new-name", "worked"], "voice lookups name the population Home counts");
+        assert_eq!(said.leadless, ["worked"], "the lead words ask the same seats");
+        assert_eq!(voice["alpha"].leads, ["new-lead"], "the authored team says who leads");
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // danger: false-green: "what landed on fleet" is answered with nothing, for the landings stand under the project's longer name
+// danger: false-green: "what landed on fleet" is answered with nothing, for the landings stand under the project's longer name
     #[test]
     fn one_spoken_name_finds_every_project_it_stands_for() {
         let project = |name: &str, leads: &[&str]| {
@@ -2050,9 +1997,9 @@ mod tests {
     fn a_report_tells_what_landed_before_it_counts_and_names_no_lane() {
         let root = std::env::temp_dir().join(format!("voice-look-things-{}-{}", std::process::id(), now_epoch_ms()));
         let subjects = [
-            ("alpha", vec![("lane/task-7-kettle", "fix: k (task/7)"), ("lane/teapot", "feat(tea): the teapot pours without dripping"), ("lane/sweep", "chore: sweep the shed")]),
+            ("alpha", vec![("lane/task-7-kettle", "fix: k (task/7)"), ("lane/teapot", "feat(tea): the teapot pours without dripping"), ("lane/sweep", "chore: sweep the shed"), ("lane/task-8-door", "fix: d (task/8)"), ("lane/task-9-log", "docs: j (task/9)")]),
             ("beta", vec![("lane/gate", "fix(gate): the garden gate shuts by itself"), ("lane/gone", "take out lane/gate: seat-b said so")]),
-            ("gamma", vec![("lane/brush", "docs: a note on brushes")]),
+            ("gamma", vec![("lane/brush", "docs: a note on brushes"), ("lane/rake", "feat: the rake stays sharp|Merge branch 'main' into lane/rake"), ("lane/old-mill", "land lane/old-mill")]),
         ];
         for (project, lands) in &subjects {
             let repo = root.join("land").join(project);
@@ -2064,27 +2011,39 @@ mod tests {
             };
             git(&["init", "-q"]);
             let rows: String = lands.iter().enumerate().map(|(seq, (change, subject))| {
-                git(&["commit", "-q", "--allow-empty", "-m", subject]);
+                subject.split('|').for_each(|s| drop(git(&["commit", "-q", "--allow-empty", "-m", s])));
                 let landed = json!({"change": change, "author": "seat-a", "place": {"commit": git(&["rev-parse", "HEAD"]), "tree": "d".repeat(40), "parent": "e".repeat(40)},
                     "touched": {"paths": [], "parts": [], "dangers": []}, "asked_at_ms": 1});
                 format!("{}\n", json!({"seq": seq + 1, "at_ms": now_epoch_ms() - (100 - seq as u64) * 60_000, "event": {"landed": landed}}))
             }).collect();
             std::fs::write(root.join(format!("land/{project}.jsonl")), rows).unwrap();
         }
+        // The project its agents belong to is said by the name it lands under: they have one lead.
+        let led = json!({"team": {"v": 1, "members": [{"role": "lead", "seat": "seat-l", "family": "claude"}]}});
+        std::fs::write(root.join("registry.json"), json!({"projects": {"zeta-hands": {}, "gamma": {}}}).to_string()).unwrap();
+        std::fs::write(root.join("registry-authored.json"), json!({"projects": {"zeta-hands": led, "gamma": led}}).to_string()).unwrap();
         let store = ChatStore::new(root.join("chat"), &root);
         let lookups = VoiceLookups {
-            named: Some(Arc::new(|_| Ok(vec![json!({"id": "task/7", "priority": "P0", "title": "The kettle stops itself (seen twice)"})]))),
+            named: Some(Arc::new(|_| Ok(vec![
+                json!({"id": "task/7", "state": "open", "priority": "P0", "title": "The kettle stops itself (seen twice)"}),
+                json!({"id": "task/8", "state": "done", "priority": "P1", "project": "zeta-hands", "title": "The door latches"}),
+                json!({"id": "task/9", "state": "done", "priority": "P0", "title": "The journal is written"}),
+            ]))),
             ..VoiceLookups::default()
         };
         let ask = |asked: &str| run_lookups_parallel(&store, &lookups, "", &[LookCmd { kind: LookKind::Landed, arg: "all".into() }], asked)[0].text.clone();
         let text = ask("a status of all projects over the last twelve hours");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines, [
-            // The changes with no task are only counted beside an urgent one.
-            "Landed, by what each does: The kettle stops itself (alpha)",
-            "Landed in the last 12 hours: 6 (alpha 3, beta 2)",
+            // Changes with no task are only counted beside a task. Ended first, in its task's project; an open task is work that goes on; notes name no task.
+            "Landed, the weightiest first, not by time: Finished: The door latches (gamma); Work went on at: The kettle stops itself (alpha)",
+            "Landed in the last 12 hours: 10 (alpha 5, gamma 3)",
         ]);
-        assert!(ask("how many landed in the last twelve hours").ends_with("6 (alpha 3, beta 2, gamma 1)"));
+        let newest = || run_lookups_parallel(&store, &lookups, "", &[LookCmd { kind: LookKind::Landed, arg: "gamma".into() }], "what is the last thing that landed in gamma?")[0].text.clone();
+        let (by_name, _) = (newest(), std::fs::write(root.join("land/gamma.jsonl"), std::fs::read_to_string(root.join("land/gamma.jsonl")).unwrap().lines().take(2).map(|l| format!("{l}\n")).collect::<String>()).unwrap());
+        assert!(by_name.contains("old mill"), "a landing by a landing's own commit is its lane: {by_name}");
+        let by_subject = newest();
+        assert!(by_subject.contains("the rake stays sharp"), "a lane that ends in a merge of main is its own newest work: {by_subject}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2109,6 +2068,8 @@ mod tests {
         let cmds = [LookCmd { kind: LookKind::Tasks, arg: "lander".into() }];
         let got = run_lookups_within(&store, &lookups, "", &cmds, "", Duration::from_millis(50));
         assert!(!got[0].ok && told_plainly(&got) == "I could not read the tasks just now.", "{got:?}");
+        let found = LookResult { what: "lead".into(), ms: 0, ok: true, source: "lead".into(), text: "today harbor lead x (transcript): ZEBRA\ntoday harbor in #alpha: the pier is open".into() };
+        assert_eq!(told_plainly(&[found]), "today harbor in #alpha: the pier is open");
         drop(hold);
         let _ = std::fs::remove_dir_all(&root);
     }

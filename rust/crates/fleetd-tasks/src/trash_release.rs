@@ -24,10 +24,11 @@
 //! (`verify`) checks the same binding and that every pin still resolves, and keeps the entry if any node under it
 //! changed after `read_at_ns`.
 //!
-//! A proved room whose `.fab-artifacts` holds a file fabd's store has no equal copy of keeps too (`outputs_held`): git ignores
-//! that folder, so the proof takes it for a cache, and a measurement fetched there may be the only copy. The receipt records
-//! each checked output and its store copy under schema 2, so pre-change schema-1 receipts are re-proved and `verify` checks
-//! before reaping that fabd's store still holds the same bytes.
+//! Git ignores `.fab-artifacts`, so the proof takes it for a cache, and a measurement fetched there may be the only copy
+//! (`outputs_held`). Fab drops its own copy a day after a client received one (`node.gc_out_fetched_h`), so that fabd's store
+//! has none says nothing of its worth. An output the store holds is named in the receipt with that copy, and `verify` compares
+//! the bytes again before the reap. One it does not hold leaves a proved room for a folder of its own in the same trash
+//! (`shelve`), which the trash reap keeps for the job-outputs retention window, and the room is proved again without it.
 //!
 //! A pass runs for `work.trash_release_max_s`, then leaves the rest for the next. One room it refuses is remembered with its
 //! reason (`REFUSED`) and stands back for `work.trash_release_retry_h`, or until its folders change; the rooms no pass tried
@@ -52,6 +53,10 @@ pub const RECEIPTS: &str = ".state/trash-releases";
 pub const REFUSED: &str = ".state/trash-release-refused.json";
 /// The folder a job's fetched outputs lie in, one folder a job.
 const OUTPUTS: &str = ".fab-artifacts";
+/// The trash folder of what waits longer than the trash's own days, one `<UTC stamp>-<n>` folder an entry (gc_disk.rs, gc_trash.rs).
+pub const SHELF: &str = "fleet-disk";
+/// What names the job outputs in such a folder, beside `files/<their path in the room>`; the trash reap keeps it by this name.
+pub const OUTPUTS_RECORD: &str = "job-outputs.json";
 /// The receipt schema (2: binds checked `.fab-artifacts` outputs to fabd's store; schema-1 receipts are re-proved).
 pub const SCHEMA: u64 = 2;
 /// The rescue namespace of a trashed room's pins.
@@ -61,7 +66,7 @@ const DIGESTED: [&str; 10] = ["locked", "HEAD", "ORIG_HEAD", "AUTO_MERGE", "inde
 /// The most bytes one admin file or collect.json may hold for the proof.
 const SMALL: u64 = 64 << 20;
 /// Counts the proof's rules: a room refused under older ones is tried at the next pass, not `work.trash_release_retry_h` later.
-const RULES: u32 = 4;
+const RULES: u32 = 6;
 /// A tick between the clock read and the proof, so a later change carries a later ctime.
 const READ_TICK: Duration = Duration::from_millis(20);
 
@@ -93,6 +98,8 @@ pub struct Proof {
     pub digests: BTreeMap<String, String>,
     pub outputs: BTreeMap<String, String>,
     pub read_at_ns: i128,
+    /// What [`shelve`] did with the outputs only this room held, for the pass's line; no part of the receipt.
+    pub shelved: String,
 }
 
 impl Proof {
@@ -132,7 +139,7 @@ impl Proof {
             entry: v["entry"].as_str()?.to_owned(), name: v["name"].as_str()?.to_owned(), room: v["room"].as_str()?.to_owned(),
             repo: v["repo"].as_str()?.to_owned(), collected_at: v["collected_at"].as_i64()?, common: v["common"].as_str()?.to_owned(),
             head, roots, trees: set("trees")?, blobs: if v["blobs"].is_null() { BTreeSet::new() } else { set("blobs")? }, ids, digests, outputs,
-            read_at_ns: v["read_at_ns"].as_i64().filter(|n| *n > 0)? as i128,
+            read_at_ns: v["read_at_ns"].as_i64().filter(|n| *n > 0)? as i128, shelved: String::new(),
         })
     }
 }
@@ -226,10 +233,15 @@ impl<'a> RoomGit<'a> {
 /// the lease book, which drops a grant only once it ended, reads and carries no grant of it that still runs. A book
 /// that is absent, does not read or was never written, an id the lane's record does not name, and every other lock
 /// text keep the room.
-fn lease_ended(settings: &Settings, global: &Path, admin: &Path, room: &str, common: &str) -> Result<(), String> {
+///
+/// Git deletes the lane's record with its branch, and a landed lane's branch goes, so no record could ever answer
+/// for such a room. With both gone the book alone answers, once the lock is older than the longest lease
+/// (`work.claim_ttl_max_s`); a book with one row that does not read is none. Ok(true) says so, and `prove` then
+/// wants the room's commit on a ref.
+fn lease_ended(settings: &Settings, global: &Path, admin: &Path, room: &str, common: &str) -> Result<bool, String> {
     let lock = admin.join("locked");
     let raw = match small(&lock)? {
-        None => return Ok(()),
+        None => return Ok(false),
         Some(raw) if std::fs::symlink_metadata(&lock).is_ok_and(|md| md.is_file() && md.nlink() == 1) => raw,
         Some(_) => return Err("its lock is not a plain file".into()),
     };
@@ -251,27 +263,42 @@ fn lease_ended(settings: &Settings, global: &Path, admin: &Path, room: &str, com
     }
     let lane = Path::new(room).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let config = Path::new(common).join("config").to_string_lossy().into_owned();
+    let git = |args: &[&str]| Git { timeout: settings.retire.git_timeout }.call(Path::new(common), args, How { read: true, unset: &crate::vcs::SELECTION_ENV, ..How::default() });
     let record = |key: &str| -> Result<Option<String>, String> {
-        let ran = Git { timeout: settings.retire.git_timeout }.call(Path::new(common), &["config", "--file", &config, "--get-all", &format!("branch.lane/{lane}.{key}")],
-            How { read: true, unset: &crate::vcs::SELECTION_ENV, ..How::default() });
+        let ran = git(&["config", "--file", &config, "--get-all", &format!("branch.lane/{lane}.{key}")]);
         match ran.code {
             0 => Ok(ran.out.lines().last().map(|l| l.trim().to_owned())),
             1 => Ok(None),
             _ => Err(format!("its lane's lease record does not read ({})", ran.err)),
         }
     };
-    if record("fabLeaseId")?.as_deref() != Some(id) {
+    let named = record("fabLeaseId")?;
+    if named.as_deref() == Some(id) {
+        return match record("fabLeaseEnds")?.map(|at| crate::clock::parse_stamp(&at)) {
+            None => Ok(false),
+            Some(Some(at)) if at <= grants.now => Ok(false),
+            Some(_) => live("its recorded end has not passed"),
+        };
+    }
+    let refs = git(&["for-each-ref", "--format=%(refname)", &format!("refs/heads/lane/{lane}")]);
+    let keys = git(&["config", "--file", &config, "--name-only", "--list"]);
+    if [&refs, &keys].iter().any(|ran| !ran.ok() || !ran.err.is_empty()) {
+        return live("whether its lane is gone does not read");
+    }
+    if named.is_some() || !refs.out.is_empty() || keys.out.lines().any(|key| key.starts_with(&format!("branch.lane/{lane}."))) {
         return live("its lane's record does not name it");
     }
-    match record("fabLeaseEnds")?.map(|at| crate::clock::parse_stamp(&at)) {
-        None => Ok(()),
-        Some(Some(at)) if at <= grants.now => Ok(()),
-        Some(_) => live("its recorded end has not passed"),
+    let locked = std::fs::symlink_metadata(&lock).map_err(|e| format!("its lock cannot be read ({})", crate::text::strerror(&e)))?.mtime();
+    if grants.now - locked as f64 <= settings.claim_ttl_max_s as f64 {
+        return live("its lane is gone and its lock is no older than work.claim_ttl_max_s");
     }
+    Ok(true)
 }
 
-/// Prove one trashed room releasable, reading only; `read_at_ns` is the clock read before it. Err is why it keeps.
-pub fn prove(settings: &Settings, global: &Path, entry: &Path, read_at_ns: i128) -> Result<Proof, String> {
+/// Prove one trashed room releasable, reading only; `read_at_ns` is the clock read before it, and the second answer is
+/// the ignored-file inventory the proof named, which [`outputs_held`] takes instead of listing the checkout a second
+/// time for the same instant (one `rg.ignored` per proof, not two). Err is why it keeps.
+fn prove(settings: &Settings, global: &Path, entry: &Path, read_at_ns: i128) -> Result<(Proof, String), String> {
     let caps = &settings.retire;
     let real = std::fs::canonicalize(entry).map_err(|e| format!("{} cannot be resolved ({})", entry.display(), crate::text::strerror(&e)))?;
     let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -316,7 +343,7 @@ pub fn prove(settings: &Settings, global: &Path, entry: &Path, read_at_ns: i128)
     if let Some(lock) = retire::STORE_LOCKS.iter().find(|l| Path::new(&common).join(l).exists()) {
         return Err(format!("the common store has an active git lock ({lock})"));
     }
-    lease_ended(settings, global, &admin, &room, &common)?;
+    let by_book = lease_ended(settings, global, &admin, &room, &common)?;
     // The commits the room names.
     let head_raw = String::from_utf8_lossy(&small(&admin.join("HEAD"))?.ok_or("its HEAD is gone")?).trim().to_owned();
     let log = small(&admin.join("logs/HEAD"))?.unwrap_or_default();
@@ -382,6 +409,18 @@ pub fn prove(settings: &Settings, global: &Path, entry: &Path, read_at_ns: i128)
     if got != wanted {
         return Err("a commit or tree it names is not whole in its repository".into());
     }
+    if by_book {
+        // Its branch is gone: landed, pushed or saved it is on a ref; deleted by hand it may be nobody's but this room's. The pins
+        // of an earlier try are no such ref.
+        let (own, how) = (format!("--exclude={PIN_NAMESPACE}/*"), How { read: true, unset: &crate::vcs::SELECTION_ENV, ..How::default() });
+        let ran = git.call(Path::new(&common), &["rev-list", "-n1", &head, "--not", &own, "--glob=refs/*"], how);
+        if !ran.ok() || !ran.err.is_empty() {
+            return Err(format!("its lane is gone and whether a ref keeps its commit does not read ({})", ran.err));
+        }
+        if !ran.out.is_empty() {
+            return Err(format!("its lane is gone and no ref keeps its commit: {head}"));
+        }
+    }
     // A room that leaves folders out: its rules read and are in force, by the reading a live room's release makes.
     let read = |args: &[&str], stdin: Option<&[u8]>, missing: bool| -> Result<Option<String>, retire::Keep> {
         match rg.call(&worktree, args, stdin)? {
@@ -430,7 +469,7 @@ pub fn prove(settings: &Settings, global: &Path, entry: &Path, read_at_ns: i128)
     for f in DIGESTED {
         digests.insert(f.to_owned(), small(&admin.join(f))?.map(|b| sha256_hex(&b)).unwrap_or_default());
     }
-    Ok(Proof { entry: real.to_string_lossy().into_owned(), name, room, repo, collected_at, common, head, roots, trees, blobs, ids, digests, outputs: BTreeMap::new(), read_at_ns })
+    Ok((Proof { entry: real.to_string_lossy().into_owned(), name, room, repo, collected_at, common, head, roots, trees, blobs, ids, digests, outputs: BTreeMap::new(), read_at_ns, shelved: String::new() }, ignored))
 }
 
 /// Every file under `dir`, relative to it, links never followed.
@@ -554,28 +593,49 @@ fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(matched)
 }
 
-/// Every file a proved room keeps in a `.fab-artifacts` folder lies in fabd's store too, under the job it was fetched from
-/// and with the same bytes. A file written or changed there after the job is none of the store's. Err names the first
-/// that is not held. -> `{worktree-relative output path: canonical store file path}`. The folders the proof takes for caches
-/// by another name (`target`) are not opened.
-fn outputs_held(settings: &Settings, global: &Path, p: &Proof) -> Result<BTreeMap<String, String>, String> {
+/// The job outputs of a checkout: those fabd's store holds too, `{worktree-relative path: canonical store file path}`, and the
+/// paths of those it does not.
+type Outputs = (BTreeMap<String, String>, Vec<PathBuf>);
+
+/// The files a proved room keeps in a `.fab-artifacts` folder, by whether fabd's store holds each under the job it was fetched
+/// from and with the same bytes. A file written or changed there after the job is none of the store's. The folders the proof
+/// takes for caches by another name (`target`) are not opened. `ignored` is the proof's own ignored-file inventory ([`prove`]):
+/// the same answer for the same instant, so the checkout is not listed a second time.
+fn outputs_held(settings: &Settings, global: &Path, p: &Proof, ignored: &str) -> Result<Outputs, String> {
     let entry = Path::new(&p.entry);
-    let (admin, worktree) = (entry.join("admin").to_string_lossy().into_owned(), entry.join("worktree"));
-    let at = worktree.to_string_lossy().into_owned();
-    let rg = RoomGit::new(settings.retire.git_timeout, &admin, &p.common, &at);
-    outputs_in(settings, global, entry, &worktree, &rg.ignored(&worktree)?)
+    outputs_split(settings, global, entry, &entry.join("worktree"), ignored)
+}
+
+/// [`outputs_held`] of a room that is removed without the trash (`retire::snapshot`): Err names the first the store does not hold.
+pub(crate) fn outputs_in(settings: &Settings, global: &Path, within: &Path, worktree: &Path, ignored: &str) -> Result<BTreeMap<String, String>, String> {
+    let (held, loose) = outputs_split(settings, global, within, worktree, ignored)?;
+    loose.first().map_or(Ok(held), |shown| Err(not_held(worktree, shown)))
+}
+
+/// The job a file under `.fab-artifacts` was fetched from; None when it lies in no job's folder or its name does not read.
+fn job_of(shown: &Path) -> Option<&str> {
+    let mut below = shown.iter().skip_while(|part| **part != *OUTPUTS).skip(1);
+    let job = below.next()?;
+    below.next()?;
+    job.to_str()
+}
+
+fn not_held(worktree: &Path, shown: &Path) -> String {
+    let at = worktree.join(shown);
+    format!("it holds a job output fabd's store does not hold: {} ({} bytes, fetched from {}). If it can be built again (a program this lane built), `rm {}` and release again",
+            shown.display(), std::fs::symlink_metadata(&at).map_or(0, |m| m.len()), job_of(shown).unwrap_or("no job"), at.display())
 }
 
 /// [`outputs_held`] of the checkout at `worktree`, whose ignored files git named NUL by NUL; a copy that lies under `within`,
-/// which goes with it, proves nothing. A room removed without the trash is asked the same (`retire::snapshot`).
-pub(crate) fn outputs_in(settings: &Settings, global: &Path, within: &Path, worktree: &Path, ignored: &str) -> Result<BTreeMap<String, String>, String> {
+/// which goes with it, proves nothing.
+fn outputs_split(settings: &Settings, global: &Path, within: &Path, worktree: &Path, ignored: &str) -> Result<Outputs, String> {
     // One reading per folder: git names it whole, or, when it is not ignored as a folder, each thing in it.
     let folders: BTreeSet<PathBuf> = ignored.split_terminator('\0').filter_map(|rec| {
         let parts: Vec<&str> = rec.trim_end_matches('/').split('/').collect();
         parts.iter().position(|part| *part == OUTPUTS).map(|i| parts[..=i].iter().collect())
     }).collect();
     let store = fabd_state(settings, global).join("artifacts");
-    let mut outputs = BTreeMap::new();
+    let (mut outputs, mut loose) = (BTreeMap::new(), Vec::new());
     for folder in folders {
         let dir = worktree.join(&folder);
         plain_dir(&dir)?;
@@ -605,19 +665,101 @@ pub(crate) fn outputs_in(settings: &Settings, global: &Path, within: &Path, work
                     }
                 }
             }
-            let Some((k, v)) = matched else {
-                let (at, job) = (dir.join(&rel), job.to_string_lossy().into_owned());
-                let bytes = std::fs::symlink_metadata(&at).map_or(0, |m| m.len());
-                return Err(format!(
-                    "it holds a job output fabd's store does not hold: {} ({bytes} bytes, fetched from {job}). If it can be built again (a program this lane built), `rm {}` and release again",
-                    shown.display(),
-                    at.display()
-                ));
-            };
-            outputs.insert(k, v);
+            match matched {
+                Some((k, v)) => {
+                    outputs.insert(k, v);
+                }
+                None => loose.push(shown),
+            }
         }
     }
-    Ok(outputs)
+    Ok((outputs, loose))
+}
+
+/// The sha256 of a plain file, no link followed.
+fn digest(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let (mut file, _) = fleetd_infra::fs::open_regular(path)?.ok_or(std::io::ErrorKind::NotFound)?;
+    let (mut sum, mut buf) = (fleetd_infra::crypto::Sha256Running::new(), vec![0u8; 1 << 20]);
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(sum.hexdigest()),
+            n => sum.update(&buf[..n]),
+        }
+    }
+}
+
+/// Neither shelving nor returning an output may replace another file at its destination.
+fn move_output(from: &Path, to: &Path) -> std::io::Result<()> {
+    use fleetd_infra::fs::HeldDirectory;
+    let (Some(src), Some(dst), Some(name), Some(target)) = (from.parent(), to.parent(), from.file_name(), to.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    HeldDirectory::open(src)?.rename_child_noreplace(name, &HeldDirectory::open(dst)?, target)
+}
+
+/// Move the job outputs only this proved room holds to `<its trash>/fleet-disk/<UTC stamp>-<n>/files/<path in the room>`, a
+/// rename on the same filesystem, with [`OUTPUTS_RECORD`] beside them, written first: each one's path, job, size and sha256.
+/// One that does not read back with that sha256 goes back and the room keeps. A room with one that lies in no job's folder, is
+/// no plain file or has a name that does not read keeps them all. -> what was done, or (`live` false) what would be.
+// writes: fleet's own
+fn shelve(p: &Proof, loose: &[PathBuf], live: bool) -> Result<String, String> {
+    let entry = Path::new(&p.entry);
+    let worktree = entry.join("worktree");
+    let (mut files, mut total) = (Vec::new(), 0u64);
+    for shown in loose {
+        let from = worktree.join(shown);
+        let md = std::fs::symlink_metadata(&from).ok().filter(|md| md.is_file());
+        let (Some(md), Some(job), Some(path)) = (md, job_of(shown), shown.to_str()) else {
+            return Err(not_held(&worktree, shown));
+        };
+        let sha256 = if live { digest(&from).map_err(|e| format!("a job output only it holds does not read: {path} ({e})"))? } else { String::new() };
+        total += md.len();
+        files.push(json!({"path": path, "job": job, "bytes": md.len(), "sha256": sha256}));
+    }
+    let shelf = entry.parent().ok_or("the entry lies in no trash")?.join(SHELF);
+    let said = format!("; {} job output(s) only it held ({total} bytes) {}", files.len(), if live { "kept in " } else { "would be kept in " });
+    if !live {
+        return Ok(said + &shelf.to_string_lossy());
+    }
+    let now = fleetd_infra::time::UtcTimestamp::from_unix_parts((p.read_at_ns / 1_000_000_000) as i64, 0).ok_or("the clock does not read")?;
+    // The checkout's inode tells apart two rooms of one second; a folder that is there already is an error, never written into.
+    let unit = shelf.join(format!("{}-{}", now.format_utc_seconds().replace(['-', ':'], ""), p.ids[0].1));
+    let failed = |what: &str, e: String| format!("the job outputs only it holds stay in it: {what} ({e})");
+    std::fs::create_dir_all(&shelf).map_err(|e| failed("no folder for them", e.to_string()))?;
+    plain_dir(&shelf)?;
+    std::fs::create_dir(&unit).map_err(|e| failed("no folder for them", e.to_string()))?;
+    let record = |rows: &[Value]| {
+        let data = json!({"entry": p.entry, "room": p.room, "repo": p.repo, "head": p.head, "files": rows}).to_string();
+        fleetd_infra::fs::replace_atomic(&unit.join(OUTPUTS_RECORD), data.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+    };
+    record(&files).map_err(|e| failed("their record cannot be written", format!("{e:?}")))?;
+    let paths = |shown: &Path| (worktree.join(shown), unit.join("files").join(shown));
+    // Only the successful prefix moved. Return it even if one name has since been reclaimed; never overwrite that name.
+    let unwind = |count: usize, mut why: String| {
+        let mut remaining = Vec::new();
+        for (shown, row) in loose[..count].iter().zip(&files).rev() {
+            let (from, to) = paths(shown);
+            if let Err(e) = move_output(&to, &from) {
+                why.push_str(&format!("; could not return {} to {} ({e})", to.display(), from.display()));
+                remaining.push(row.clone());
+            }
+        }
+        why.push_str(&format!("; returned {} of {count} moved outputs to {}", count - remaining.len(), worktree.display()));
+        if let Err(e) = record(&remaining) {
+            why.push_str(&format!("; {} may still list the original plan ({e:?})", unit.join(OUTPUTS_RECORD).display()));
+        }
+        why
+    };
+    for (i, (shown, row)) in loose.iter().zip(&files).enumerate() {
+        let (from, to) = paths(shown);
+        to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| move_output(&from, &to))
+            .map_err(|e| unwind(i, format!("could not move {} to {} ({e})", from.display(), to.display())))?;
+        if digest(&to).ok().as_deref() != row["sha256"].as_str() {
+            return Err(unwind(i + 1, format!("{} did not read back the same", to.display())));
+        }
+    }
+    Ok(said + &unit.to_string_lossy())
 }
 
 /// [`outputs_in`]'s files counted by job, for a removal's receipt: `[{job, files, bytes, copy}]`. `copy` is the folder of
@@ -703,16 +845,22 @@ fn pinned(timeout: Duration, p: &Proof) -> Result<(), String> {
 pub fn release(settings: &Settings, global: &Path, entry: &Path) -> Result<Proof, String> {
     let read_at_ns = wall_ns();
     std::thread::sleep(READ_TICK);
-    let mut p = prove(settings, global, entry, read_at_ns)?;
-    let outputs = outputs_held(settings, global, &p)?;
+    let (mut p, ignored) = prove(settings, global, entry, read_at_ns)?;
+    let (outputs, loose) = outputs_held(settings, global, &p, &ignored)?;
+    if !loose.is_empty() {
+        let shelved = shelve(&p, &loose, true)?;
+        // The move changed the room, so it is proved from a new reading of the clock.
+        return release(settings, global, entry).map(|p| Proof { shelved, ..p });
+    }
     let timeout = settings.retire.git_timeout;
     pin(timeout, &p)?;
     pinned(timeout, &p)?;
-    let again = prove(settings, global, entry, read_at_ns)?;
-    if again != p || outputs_held(settings, global, &again)? != outputs {
+    let (again, ignored_again) = prove(settings, global, entry, read_at_ns)?;
+    let held = (outputs, loose);
+    if again != p || outputs_held(settings, global, &again, &ignored_again)? != held {
         return Err("it changed while its commits were pinned".into());
     }
-    p.outputs = outputs;
+    p.outputs = held.0;
     let path = receipt_path(global, &p.entry);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("the receipt directory cannot be made ({e})"))?;
@@ -863,15 +1011,19 @@ pub fn pass(settings: &Settings, global: &Path, live: bool, now_s: i64) -> Relea
         let got = if live {
             release(settings, global, &entry)
         } else {
-            prove(settings, global, &entry, wall_ns()).and_then(|mut p| {
-                p.outputs = outputs_held(settings, global, &p)?;
+            prove(settings, global, &entry, wall_ns()).and_then(|(mut p, ignored)| {
+                let (outputs, loose) = outputs_held(settings, global, &p, &ignored)?;
+                if !loose.is_empty() {
+                    p.shelved = shelve(&p, &loose, false)?;
+                }
+                p.outputs = outputs;
                 Ok(p)
             })
         };
         match got {
             Ok(p) => {
-                out.lines.push(format!("trash-release: {} {} ({} pinned under {})", if live { "RELEASED" } else { "[DRY] would release" },
-                                       entry.display(), p.roots.len() + p.trees.len() + p.blobs.len(), p.prefix()));
+                out.lines.push(format!("trash-release: {} {} ({} pinned under {}){}", if live { "RELEASED" } else { "[DRY] would release" },
+                                       entry.display(), p.roots.len() + p.trees.len() + p.blobs.len(), p.prefix(), p.shelved));
                 out.released.push(entry.to_string_lossy().into_owned());
                 refused.remove(&k);
             }
@@ -919,6 +1071,25 @@ mod tests {
         json!({"schema": SCHEMA, "entry": "/t/room-1", "name": "room-1", "room": "/w/room", "repo": "/w/repo", "collected_at": 1,
                "common": "/w/repo/.git", "head": a, "roots": [a, b], "trees": [], "ids": [[1, 2], [1, 3]],
                "digests": {"HEAD": ""}, "outputs": {}, "read_at_ns": 5, "pins": "refs/rescue/trash/room-1/"})
+    }
+
+    /// danger: lost-data: a later move fails after the only copy of an earlier output left the room.
+    #[test]
+    fn partial_shelf_returns_prior_outputs() {
+        let root = std::env::temp_dir().join(format!("partial-shelf-{}-{}", std::process::id(), wall_ns()));
+        std::fs::create_dir(&root).unwrap();
+        let mut p = Proof::from_json(&receipt()).unwrap();
+        p.entry = root.join("room-1").to_str().unwrap().into();
+        p.read_at_ns = wall_ns();
+        let rel = PathBuf::from(".fab-artifacts/job_a/result");
+        let source = Path::new(&p.entry).join("worktree").join(&rel);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"only copy").unwrap();
+        // Both pass preflight; the second source is absent when its turn comes.
+        let why = shelve(&p, &[rel.clone(), rel], true).unwrap_err();
+        let restored = std::fs::read(&source);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(restored.as_deref().ok(), Some(&b"only copy"[..]), "{why}");
     }
 
     #[test]
@@ -1033,5 +1204,63 @@ mod tests {
         assert!(!same_bytes(&sym, &b).unwrap(), "symlink must fail closed");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: release: without this guard, outputs_held re-lists the checkout's ignored files the proof already named —
+    /// a second `ls-files --others` pair per proof, twice per release.
+    #[test]
+    fn outputs_held_takes_the_proofs_ignored_inventory_without_a_second_listing() {
+        fn git_fixture(cwd: &Path, args: &[&str]) {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("g5-trash-release-shared-ignored-{pid}-{}", wall_ns()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let room = base.join("room");
+        let global = base.join("global");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        git_fixture(&repo, &["init", "-q", "-b", "main"]);
+        git_fixture(&repo, &["config", "user.name", "t"]);
+        git_fixture(&repo, &["config", "user.email", "t@t"]);
+        git_fixture(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("README.md"), b"hello\n").unwrap();
+        git_fixture(&repo, &["add", "."]);
+        git_fixture(&repo, &["commit", "-q", "-m", "init"]);
+        git_fixture(&repo, &["worktree", "add", "-q", "-b", "lane/x", room.to_str().unwrap(), "HEAD"]);
+        std::fs::write(room.join("work.txt"), b"w\n").unwrap();
+        git_fixture(&room, &["add", "."]);
+        git_fixture(&room, &["commit", "-q", "-m", "room"]);
+        // The trashed shape gc leaves: the room and its admin moved under the entry, collect.json naming where it was.
+        let entry = base.join("trash-entry");
+        std::fs::create_dir_all(&entry).unwrap();
+        let admin = String::from_utf8(
+            std::process::Command::new("git").current_dir(&room).args(["rev-parse", "--absolute-git-dir"])
+                .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output().unwrap().stdout).unwrap().trim().to_owned();
+        std::fs::rename(&room, entry.join("worktree")).unwrap();
+        std::fs::rename(&admin, entry.join("admin")).unwrap();
+        std::fs::write(entry.join("collect.json"),
+            serde_json::json!({"room": room, "repo": repo, "collected_at": 1, "record_only": false}).to_string()).unwrap();
+
+        let settings = Settings::from_values(&serde_json::Map::new()).unwrap();
+        let (p, ignored) = prove(&settings, &global, &entry, wall_ns())
+            .unwrap_or_else(|why| panic!("a clean trashed room proves: {why}"));
+        let before = crate::git::thread_git_execs();
+        let held = outputs_held(&settings, &global, &p, &ignored).unwrap();
+        let execs = crate::git::thread_git_execs() - before;
+        assert!(held.0.is_empty() && held.1.is_empty(), "no .fab-artifacts folder, nothing to hold: {held:?}");
+        assert_eq!(execs, 0, "outputs_held must not spawn git: it reads the proof's ignored inventory, got {execs} execs");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

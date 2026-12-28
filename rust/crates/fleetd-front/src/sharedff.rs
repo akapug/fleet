@@ -30,7 +30,7 @@ const GIT_OUTPUT_MAX: usize = 4 * 1024 * 1024;
 const FILE_READ_MAX: u64 = 4 * 1024 * 1024;
 const LOCAL_TIMEOUT_S: u64 = 60;
 const USAGE: &str = "usage: fleet shared-ff [--apply [--restore|--unlock]] [--repo PATH]\n\
-Fast-forwards the shared checkout to <shared_ff.remote>/<shared_ff.branch> when it is on that branch with no tracked \
+Fast-forwards the shared checkout to origin/<shared_ff.branch> when it is on that branch with no tracked \
 change, as fleetd's own timer does every shared_ff.interval_s. Bare, it fetches and says what --apply would do. \
 --unlock first moves aside an index.lock older than shared_ff.stale_lock_s that no process holds open and no git at work there \
 owns; look that nothing else is writing the checkout. \
@@ -94,9 +94,7 @@ fn load_settings(global: &Path) -> SharedFfSettings {
     let mut out = SharedFfSettings::default();
     let Ok(Some(Value::Object(m))) = read_settings_doc(global) else { return out };
     if let Some(s) = m.get("shared_ff.checkout").and_then(Value::as_str) { out.checkout = s.to_owned(); }
-    if let Some(s) = m.get("shared_ff.remote").and_then(Value::as_str).filter(|s| !s.is_empty()) { out.remote = s.to_owned(); }
     if let Some(s) = m.get("shared_ff.branch").and_then(Value::as_str).filter(|s| !s.is_empty()) { out.branch = s.to_owned(); }
-    if let Some(n) = m.get("shared_ff.fetch_timeout_s").and_then(Value::as_i64).filter(|&n| n > 0) { out.fetch_timeout_s = (n as u64).min(600); }
     if let Some(n) = m.get("shared_ff.interval_s").and_then(Value::as_i64) { out.interval_s = n.clamp(0, 86_400); }
     if let Some(n) = m.get("shared_ff.first_s").and_then(Value::as_i64).filter(|&n| n > 0) { out.first_s = (n as u64).min(86_400); }
     if let Some(b) = m.get("shared_ff.follow_detached").and_then(Value::as_bool) { out.follow_detached = b; }

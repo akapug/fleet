@@ -1,5 +1,5 @@
 //! A pass is two local reads (`fab capacity --json`, `fab status --json`, through `forge.fab_cli`, bounded in time and
-//! bytes), one ring row in `utilization.log_file` (at most `utilization.keep_rows`), the overflow fold in
+//! bytes), one ring row in `utilization.log_file` (at most `KEEP_ROWS`), the overflow fold in
 //! `utilization.state_file`, and the page to `utilization.room` (none when it names none) from `fab-alarm`.
 
 use fleetd_infra::child::capped;
@@ -24,17 +24,18 @@ pub const USAGE: &str = "usage: fleet utilization run [--dry-run] [--json]\n    
 const SETTINGS_READ_MAX: u64 = 4 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 const LOCK_POLL: Duration = Duration::from_millis(50);
+/// Maximum ring rows retained in `utilization.log_file`.
+const KEEP_ROWS: i64 = 2016;
+/// Timeout in seconds for each `fab` subprocess call during utilization passes.
+const FAB_TIMEOUT_S: f64 = 120.0;
+
+const LOG_FILE: &str = "{global}/.state/utilization.jsonl";
+const OVERFLOW_MIN_JOB_MIN: f64 = 30.0;
+const REPEAT_MIN: f64 = 50.0;
+const FAB_OUTPUT_BYTES: usize = 4_194_304;
 
 fn default(key: &str) -> Value {
     match key {
-        "utilization.enabled" => json!(true),
-        "utilization.log_file" => json!("{global}/.state/utilization.jsonl"),
-        "utilization.state_file" => json!("{global}/.state/utilization-alarm.json"),
-        "utilization.keep_rows" => json!(2016),
-        "utilization.fab_timeout_s" => json!(120),
-        "utilization.fab_output_bytes" => json!(4194304),
-        "utilization.overflow_min_job_min" => json!(30),
-        "utilization.repeat_min" => json!(50),
         "utilization.room" => json!(""),
         FAB_CLI_KEY => json!("fab"),
         _ => Value::Null,
@@ -62,26 +63,11 @@ impl Setting {
         }
     }
 
-    fn num(&self, key: &str) -> f64 {
-        self.get(key).as_f64().unwrap_or_else(|| default(key).as_f64().unwrap_or(0.0))
-    }
-
     fn text(&self, key: &str) -> String {
         match self.get(key) {
             Value::String(s) => s,
             Value::Null => String::new(),
             other => py(&other),
-        }
-    }
-
-    fn truthy(&self, key: &str) -> bool {
-        match self.get(key) {
-            Value::Bool(b) => b,
-            Value::Null => false,
-            Value::Number(n) => n.as_f64() != Some(0.0),
-            Value::String(s) => !s.is_empty(),
-            Value::Array(a) => !a.is_empty(),
-            Value::Object(o) => !o.is_empty(),
         }
     }
 }
@@ -380,14 +366,11 @@ pub type Poster<'a> = &'a dyn Fn(&str, &str) -> bool;
 pub fn run(setting: &Setting, global: &Path, now: f64, dry_run: bool, child: RunChild<'_>, poster: Option<Poster<'_>>, which_fn: &dyn Fn(&str) -> Option<PathBuf>) -> (i32, Vec<String>, Value) {
     let mut lines = Vec::new();
     let mut report = json!({"schema": SCHEMA, "at": f(now), "nodes": [], "unknown": [], "overflow": {}, "posted": false});
-    if !setting.truthy("utilization.enabled") {
-        return (0, vec!["utilization: off (utilization.enabled=false): nothing read, recorded or posted".into()], report);
-    }
     if fleetd_bones::settings::fab_off(&setting.0) {
         return (0, vec![format!("utilization: {}: nothing read, recorded or posted", fleetd_bones::settings::NO_FAB)], report);
     }
-    let timeout = fleetd_infra::time::safe_duration_secs(setting.num("utilization.fab_timeout_s").max(0.0));
-    let cap = setting.num("utilization.fab_output_bytes").max(0.0) as usize;
+    let timeout = fleetd_infra::time::safe_duration_secs(FAB_TIMEOUT_S);
+    let cap = FAB_OUTPUT_BYTES;
     let (capacity, why_cap) = fab_json(setting, child, "capacity", timeout, cap, which_fn);
     let (status, why_status) = fab_json(setting, child, "status", timeout, cap, which_fn);
     let mut unknown_all: Vec<String> = Vec::new();
@@ -406,16 +389,16 @@ pub fn run(setting: &Setting, global: &Path, now: f64, dry_run: bool, child: Run
     }
     let seen = overflow(&nodes);
     report["overflow"] = Value::Object(seen.iter().map(|(k, (h, c, e))| (k.clone(), json!({"host": h, "cores": f(*c), "earlier": e}))).collect());
-    let state_path = expand(&setting.text("utilization.state_file"), global);
+    let state_path = expand("{global}/.state/utilization-alarm.json", global);
     let mut state = load_state(&state_path);
     let (closed, open_jobs) = account(&mut state, &seen, now);
     let job_min = state.get("job_min").and_then(Value::as_f64).unwrap_or(0.0) + closed;
     state.insert("job_min".into(), f(job_min));
     report["job_min"] = f(round1(job_min));
     report["open_jobs"] = json!(open_jobs);
-    let log_path = expand(&setting.text("utilization.log_file"), global);
+    let log_path = expand(LOG_FILE, global);
     let row = json!({"schema": SCHEMA, "at": f(now), "nodes": nodes, "unknown": report["unknown"], "overflow_jobs": seen.keys().collect::<Vec<_>>(), "job_min": f(round1(job_min))});
-    if !dry_run && !append_row(&log_path, &row, setting.num("utilization.keep_rows") as i64) {
+    if !dry_run && !append_row(&log_path, &row, KEEP_ROWS) {
         lines.push("utilization: the log's lock could not be had; this pass recorded nothing".into());
     }
     for node in &nodes {
@@ -437,15 +420,15 @@ pub fn run(setting: &Setting, global: &Path, now: f64, dry_run: bool, child: Run
             if gpus.is_empty() { "-".to_string() } else { gpus.join("; ") }
         ));
     }
-    let threshold = setting.get("utilization.overflow_min_job_min");
+    let threshold = json!(OVERFLOW_MIN_JOB_MIN as i64);
     let room = setting.text("utilization.room").trim().to_string();
     let earlier_at = rows(&log_path).iter().filter_map(|r| r.get("at").and_then(Value::as_f64)).rfind(|at| *at < now);
     let window_s = earlier_at.map_or(now.min(3600.0), |at| now - at);
     let posted_at = state.get("posted").and_then(Value::as_f64);
-    let repeat = setting.get("utilization.repeat_min");
-    if job_min < threshold.as_f64().unwrap_or(0.0) {
+    let repeat = json!(REPEAT_MIN as i64);
+    if job_min < OVERFLOW_MIN_JOB_MIN {
         lines.push(format!("utilization: {job_min:.0} job-min of overflow, under the {} page bar", py(&threshold)));
-    } else if posted_at.is_some_and(|p| now - p < repeat.as_f64().unwrap_or(0.0) * 60.0) {
+    } else if posted_at.is_some_and(|p| now - p < REPEAT_MIN * 60.0) {
         lines.push(format!("utilization: {job_min:.0} job-min of overflow, held (paged {}, inside {} min)", hhmmz(posted_at.unwrap_or(0.0)), py(&repeat)));
     } else if room.is_empty() {
         lines.push(format!("utilization: {job_min:.0} job-min of overflow, but utilization.room names no room: nothing posted"));
@@ -468,9 +451,9 @@ pub fn run(setting: &Setting, global: &Path, now: f64, dry_run: bool, child: Run
     (0, lines, report)
 }
 
-pub fn show(setting: &Setting, global: &Path, hours: i64, now: f64) -> Value {
+pub fn show(_setting: &Setting, global: &Path, hours: i64, now: f64) -> Value {
     let since = now - (hours as f64) * 3600.0;
-    let got: Vec<Value> = rows(&expand(&setting.text("utilization.log_file"), global))
+    let got: Vec<Value> = rows(&expand(LOG_FILE, global))
         .into_iter()
         .filter(|r| r.get("at").and_then(Value::as_f64).is_some_and(|a| a >= since))
         .collect();

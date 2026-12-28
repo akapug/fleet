@@ -78,10 +78,6 @@ pub struct MergePolicy {
 }
 
 impl MergePolicy {
-    pub fn new(rules: Vec<PolicyRule>) -> Self {
-        Self { rules }
-    }
-
     pub fn default_policy() -> Self {
         Self {
             rules: vec![
@@ -101,12 +97,6 @@ impl MergePolicy {
                     pattern: "ledger/routes-duty1.jsonl".to_string(),
                     rule: MergeRule::KeyedJsonl {
                         key_field: "op".to_string(),
-                    },
-                },
-                PolicyRule {
-                    pattern: "ledger/tests/inventory.jsonl".to_string(),
-                    rule: MergeRule::KeyedJsonl {
-                        key_field: "module".to_string(),
                     },
                 },
                 PolicyRule {

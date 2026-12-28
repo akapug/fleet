@@ -85,12 +85,18 @@ func chatWaitDown(sockPath, keyFile, seat, waiter string) {
 
 // chatOtherSeat is `seat` when it names a seat other than the one the caller's key proves (session.whoami), else
 // "". A key waits only as its own seat, so `--replace --seat S` or `--down --seat S` for another S takes S's waits
-// down by name instead of rotating the caller's own.
-func chatOtherSeat(sockPath, keyFile, seat string) (string, error) {
+// down by name instead of rotating the caller's own. A wait with a `cutoff` (its --timeout) asks no longer than
+// that; the zero time is chatPatience.
+func chatOtherSeat(sockPath, keyFile, seat string, cutoff time.Time) (string, error) {
 	if seat == "" {
 		return "", nil
 	}
-	resp, err := chatRetry(sockPath, keyFile, 5*time.Second, chatPatience, proto.Request{Op: "session.whoami", Fields: map[string]any{}})
+	until := time.Now().Add(chatPatience)
+	bounded := !cutoff.IsZero() && cutoff.Before(until)
+	if bounded {
+		until = cutoff
+	}
+	resp, err := chatRetryUntil(sockPath, keyFile, 5*time.Second, until, bounded, proto.Request{Op: "session.whoami", Fields: map[string]any{}})
 	if err != nil {
 		return "", err
 	}

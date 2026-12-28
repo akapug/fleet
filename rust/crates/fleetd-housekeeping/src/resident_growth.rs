@@ -37,9 +37,11 @@ impl GrowthSettings {
                 if v > 0 { caps.insert(cap_key.to_string(), v); }
             }
         }
+        /// Minimum span in seconds before resident memory growth is judged.
+        const RESIDENT_GROWTH_MIN_S: f64 = 900.0;
         Self {
             window_s: num("stack.hub.resident_growth_window_s", def.window_s),
-            min_s: num("stack.hub.resident_growth_min_s", def.min_s),
+            min_s: RESIDENT_GROWTH_MIN_S,
             mb_h: num("stack.hub.resident_growth_mb_h", def.mb_h),
             floor_s: num("stack.hub.resident_growth_floor_s", def.floor_s),
             warmup_s: num("stack.hub.resident_growth_warmup_s", def.warmup_s),

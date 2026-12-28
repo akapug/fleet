@@ -8,6 +8,10 @@
 //!   wait_s        started_at - submitted_at (admitted_at where it has not started): what the client's
 //!   "node admission acquired" line waited for
 //!   launch_wait   what that attempt then waited for before its command started (a source ship's turn), when it did
+//!
+//! A row that has not started also says where it stands (`place`, "1 of 2", in submit order) and how long a job of its
+//! priority waited in this window (`about_min`, whole minutes; null when none started). Both are new keys: the reason
+//! the job waited on is untouched.
 
 use crate::store::{AttemptRecord, JobRecord, StoreSnapshot};
 use serde_json::{json, Map, Value};
@@ -19,6 +23,7 @@ pub const RUNNING_MS_KEY: &str = "running_ms";
 /// In an answer cut by the store's load bound: the epoch second since which every job is in it
 /// (`StoreSnapshot::finished_held_since_ms`). Absent when the answer holds all it was asked for.
 pub const HELD_SINCE_KEY: &str = "held_since";
+pub const HELD_WHERE_KEY: &str = "held_where";
 const MS_PER_S: f64 = 1000.0;
 
 fn epoch_s(ms: u64) -> Option<f64> {
@@ -44,7 +49,7 @@ pub fn rows(snap: &StoreSnapshot, readable: impl Fn(&JobRecord) -> bool, since_s
             *slot = att;
         }
     }
-    window.into_iter().map(|job| {
+    let mut out: Vec<Value> = window.into_iter().map(|job| {
         let att = first.get(job.job_id.as_str());
         let submitted = job.created_ms as f64 / MS_PER_S;
         let admitted = att.and_then(|a| epoch_s(a.started_ms));
@@ -62,7 +67,33 @@ pub fn rows(snap: &StoreSnapshot, readable: impl Fn(&JobRecord) -> bool, since_s
         if let Some(why) = job.extra.get(crate::pass_overs::WAITED_ON_KEY) { row[crate::pass_overs::WAITED_ON_KEY] = why.clone(); }
         if let Some(wait) = att.and_then(|a| a.extra.get(crate::engine::LAUNCH_WAIT_KEY)) { row[crate::engine::LAUNCH_WAIT_KEY] = wait.clone(); }
         row
-    }).collect()
+    }).collect();
+    let waiting = out.iter().filter(|r| started(r).is_none() && !terminal(r)).count();
+    let mut waits_by_priority: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for row in out.iter().filter(|r| started(r).is_some()) {
+        waits_by_priority.entry(row["priority"].as_str().unwrap_or_default().to_owned()).or_default()
+            .push(row["wait_s"].as_f64().unwrap_or(0.0));
+    }
+    let mut place = 0;
+    for row in out.iter_mut() {
+        if started(row).is_some() || terminal(row) { continue; }
+        place += 1;
+        row["place"] = json!(format!("{place} of {waiting}"));
+        let key = row["priority"].as_str().unwrap_or_default().to_owned();
+        let about = waits_by_priority.get(&key).map(|w| (percentile(w, 50.0) / 60.0).ceil() as u64);
+        row["about_min"] = json!(about);
+    }
+    out
+}
+
+/// A row whose job started: it has a wait to read, so it is no longer waiting.
+fn started(row: &Value) -> Option<&Value> {
+    row["wait_s"].as_f64().is_some().then_some(row)
+}
+
+/// A row whose job ended in one of the [TERMINAL] states.
+fn terminal(row: &Value) -> bool {
+    row["state"].as_str().is_some_and(|s| TERMINAL.contains(&s))
 }
 
 /// Nearest-rank percentile of a non-empty list: p50 of [1, 2, 3, 4] is 2, p95 of twenty values the 19th.

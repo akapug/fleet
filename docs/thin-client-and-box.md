@@ -115,7 +115,7 @@ Keep Fab worker machines and shared boxes in `console.worker_devices`, and enrol
 
 Restart `fleetd` on the box (for a login service, `systemctl --user restart fleet-fleetd-current.service`).
 
-For HTTPS (required by browsers if you use voice calls from a laptop or phone), generate a certificate with `tailscale cert <your tailnet name>`, set `console.tls_cert`, `console.tls_key`, and `console.tls` to `true` (optional port in `console.tls_port`), and restart `fleetd`. See [section 6 of More than one machine](other-computers.md#read-the-console-from-your-laptop) for every detail.
+For HTTPS (required by browsers if you use voice calls from a laptop or phone), generate a certificate with `tailscale cert <your tailnet name>`, set `console.tls_cert`, `console.tls_key`, and `console.tls` to `true` (optional port in `console.tls_port`), and restart `fleetd`. [Read the console from your laptop](other-computers.md#read-the-console-from-your-laptop) has every detail.
 
 ### 3. Connect from the thin client
 

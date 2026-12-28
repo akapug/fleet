@@ -496,6 +496,11 @@ fn limit_ended(con: &Connection, session: &str, wall: f64, limit: &dyn Fn(&str) 
 /// [`live`] over the one session, sharing `CONNS` and the end scan's memo with the memo writer. A store that does not
 /// read is Err.
 pub fn running_of(path: &Path, session: &str, since: Option<f64>) -> Result<u64, String> {
+    running_ids(path, session, since).map(|a| a.len() as u64)
+}
+
+/// The agent ids of [`running_of`]'s set (`fleet seat helpers` lists what that counts).
+pub fn running_ids(path: &Path, session: &str, since: Option<f64>) -> Result<Vec<String>, String> {
     let unread = |_| format!("{} did not read (DatabaseError)", path.display());
     let norm = PathBuf::from(abspath(&path.to_string_lossy()));
     let meta = std::fs::symlink_metadata(path).map_err(|e| {
@@ -508,7 +513,7 @@ pub fn running_of(path: &Path, session: &str, since: Option<f64>) -> Result<u64,
     }
     let ino = (meta.dev(), meta.ino());
     with_cached_db(path, &norm, ino, |db, _| {
-        live(&db.conn, &Sql::Text(session.to_owned()), since, Some((&db.real, db.ino)), None).map(|a| a.len() as u64)
+        live(&db.conn, &Sql::Text(session.to_owned()), since, Some((&db.real, db.ino)), None)
     })
     .map_err(unread)
 }

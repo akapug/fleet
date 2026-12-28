@@ -124,9 +124,9 @@ pub(crate) fn sign_in_card(entry: Entry<'_>, card: Option<&str>) -> String {
     let body = match entry {
         Entry::Device => "<h2>Fleet runs the AI agents that work for you. Sign in to answer what they ask.</h2>\
             <button type=\"button\" data-win id=\"owner-device-sign-in\">Sign in on this device</button><noscript><p class=\"sub\">The button needs JavaScript, which is off in this browser.</p></noscript>".to_owned(),
-        Entry::Viewer => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong> {ANSWER_FROM}</p></section>"#),
-        Entry::Unidentified(why) => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong> {ANSWER_FROM}</p><details><summary>Why</summary><p>Fleet could not identify this device on the tailnet: {}.</p></details></section>"#, esc(why)),
-        Entry::Unproven(worker) => return format!(r#"<section class="signin compact"><p><strong>You can look around here, but not answer.</strong></p><details><summary>How to fix it</summary><p>Fleet cannot yet tell this device from one of its worker machines. Reading only: Fleet can’t rule out that this device is the Fab worker <code>{}</code>. Reload after its Tailscale ID is verified and listed in <code>console.worker_devices</code>.</p></details></section>"#, esc(worker)),
+        Entry::Viewer => return format!(r#"<section class="signin compact" id="sign-in"><p><strong>You can look around here, but not answer.</strong> {ANSWER_FROM}</p></section>"#),
+        Entry::Unidentified(why) => return format!(r#"<section class="signin compact" id="sign-in"><p><strong>You can look around here, but not answer.</strong> {ANSWER_FROM}</p><details><summary>Why</summary><p>Fleet could not identify this device on the tailnet: {}.</p></details></section>"#, esc(why)),
+        Entry::Unproven(worker) => return format!(r#"<section class="signin compact" id="sign-in"><p><strong>You can look around here, but not answer.</strong></p><details><summary>How to fix it</summary><p>Fleet cannot yet tell this device from one of its worker machines. Reading only: Fleet can’t rule out that this device is the Fab worker <code>{}</code>. Reload after its Tailscale ID is verified and listed in <code>console.worker_devices</code>.</p></details></section>"#, esc(worker)),
         Entry::Hub(base, None) => {
             let url = hub_on_you(base, card);
             let (href, text) = (esc(&url), break_url(&url));
@@ -136,13 +136,13 @@ pub(crate) fn sign_in_card(entry: Entry<'_>, card: Option<&str>) -> String {
             let url = hub_on_you(base, card);
             let (href, text) = (esc(&url), break_url(&url));
             let span = match ttl { 0 => window_span(0), n => format!("for {}", window_span(n)) };
-            return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Reading only.</p>
-                <button type="button" data-win id="ask-window">Request approval</button><button type="button" data-win id="use-window" hidden>Use my approved window here</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
-                <details><summary>How</summary><p>Press <strong>Request approval</strong> to sign in, then approve this window from your phone or laptop. It lasts {span}. This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> at the foot of the page and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
+            return format!(r#"<section class="signin window" id="sign-in"><div class="windows" id="hub-window"><p role="status">Reading only.</p>
+                <button type="button" data-win id="ask-window">Sign in</button><button type="button" data-win id="use-window" hidden>Use my approved window here</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
+                <details><summary>How</summary><p>Press <strong>Sign in</strong>, then approve this window from your phone or laptop. It lasts {span}. This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> at the foot of the page and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
         }
         Entry::Here => r#"<h2>Fleet runs the AI agents that work for you. Sign in to answer what they ask.</h2><p>Run <code>fleet door</code> <button type="button" data-win id="copy-door">Copy command</button> in a terminal on this computer and open the private link it prints in this browser. Anyone with that link can sign in, so don’t share it.</p>"#.to_owned(),
     };
-    format!("<section class=\"signin\">{body}</section>")
+    format!("<section class=\"signin\" id=\"sign-in\">{body}</section>")
 }
 
 /// How long an approved window may write, in words; 0 is no time at all.
@@ -486,7 +486,7 @@ fn nav_into(current: &Page, badges: &[(&str, &str)], board: bool, advanced: Opti
 }
 
 fn palette_into(advanced: bool, extras: &[&Page], out: &mut String) {
-    out.push_str("<dialog id=\"palette\" aria-labelledby=\"palette-title\" aria-describedby=\"palette-help\"><h2 id=\"palette-title\">Find a view or address</h2><form method=\"get\" action=\"/map\"><label for=\"palette-query\">Search views and map addresses</label><input id=\"palette-query\" name=\"q\" type=\"text\" role=\"searchbox\" inputmode=\"search\" maxlength=\"200\" autocomplete=\"off\" autofocus><div class=\"palette-views\" role=\"navigation\" aria-label=\"Matching views\">");
+    out.push_str("<dialog id=\"palette\" aria-labelledby=\"palette-title\" aria-describedby=\"palette-help\"><h2 id=\"palette-title\">Find a view, a switch or an address</h2><form method=\"get\" action=\"/map\"><label for=\"palette-query\">Search views and map addresses</label><input id=\"palette-query\" name=\"q\" type=\"text\" role=\"searchbox\" inputmode=\"search\" maxlength=\"200\" autocomplete=\"off\" autofocus><div class=\"palette-views\" role=\"navigation\" aria-label=\"Matching views\">");
     for page in PAGES.iter().chain(extras.iter().copied()).filter(|p| advanced || p.state != "experimental") {
         let mut label = vec![page.group()];
         if label[0] == page.title { label.clear(); }
@@ -497,7 +497,7 @@ fn palette_into(advanced: bool, extras: &[&Page], out: &mut String) {
         let title = esc(page.title);
         let _ = write!(out, "<a href=\"{}\" aria-label=\"{title}\">{title} <small>{}</small><i hidden>{}</i></a>", esc(page.path), esc(&label), esc(page.words));
     }
-    out.push_str("<p class=\"palette-empty sub\">No view has that name. Go searches the Map for it.</p></div><p id=\"palette-help\" class=\"sub\">Choose a view, or submit words or an address to search the Map. Use arrow keys and Enter for views. Escape closes. Ctrl/Meta-K opens from any page.</p><div class=\"palette-actions\"><button id=\"palette-go\" type=\"submit\">Go</button><button id=\"palette-close\" type=\"submit\" formmethod=\"dialog\">Close</button></div></form></dialog>");
+    out.push_str("<p class=\"palette-empty sub\">No view has that name. Go searches the Map for it.</p></div><p id=\"palette-help\" class=\"sub\">Say in your own words what you look for or want switched; Enter opens the best match. An address searches the Map. Use arrow keys and Enter for views. Escape closes. Ctrl/Meta-K opens from any page.</p><div class=\"palette-actions\"><button id=\"palette-go\" type=\"submit\">Go</button><button id=\"palette-close\" type=\"submit\" formmethod=\"dialog\">Close</button></div></form></dialog>");
 }
 
 fn close_page(page: &Page, opts: RenderOptions<'_>, foot: &str, html: &mut String) {

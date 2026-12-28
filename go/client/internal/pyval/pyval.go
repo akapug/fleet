@@ -1,8 +1,6 @@
-// Package pyval holds decoded JSON values the way Python's json module and str()/repr() hold and print them, for
-// the compiled clients' ports of Python readers whose output must stay byte for byte (fabc's gate reads,
-// client/cmd/fabc/gateread.go; the fleet front's land reads, client/cmd/fleet/landread.go). Moved whole from
-// gateread.go, where it was written for the gate ledger, so the second port reads through the same values instead
-// of a copy.
+// Package pyval holds decoded JSON values the way Python's json module and str()/repr() hold and print them, for the
+// compiled clients' ports of Python readers whose output must stay byte for byte (the fleet front's land reads,
+// client/cmd/fleet/landread.go).
 package pyval
 
 import (
@@ -365,9 +363,6 @@ func dumpTo(b *strings.Builder, v any, o Opts, depth int) {
 		dumpString(b, fmt.Sprint(t), o.ASCII)
 	}
 }
-
-// DumpString is ensure_ascii=False's string: the quote, the backslash and the C0 controls escaped, the rest as is.
-func DumpString(b *strings.Builder, s string) { dumpString(b, s, false) }
 
 // dumpString is json.dumps' string; ascii is ensure_ascii=True, which escapes every rune outside space..~ as \uXXXX (an
 // astral rune as its UTF-16 surrogate pair).

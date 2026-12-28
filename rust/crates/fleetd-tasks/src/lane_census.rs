@@ -1,6 +1,6 @@
 
 use crate::record::normalize_id;
-use crate::settings::{list, number, text};
+use crate::settings::{number, text};
 use fleetd_infra::fs::{self, open_no_follow};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -68,21 +68,27 @@ pub struct Knobs {
     pub first_commit_s: f64,
     pub lane_types: Vec<String>,
     pub worktree_pattern: String,
-    /// `lane_ledger.git_timeout_s`: the bound on one branch ancestry read (`merge-base --is-ancestor`, `rev-list`).
+    /// Bound on one branch ancestry read (`merge-base --is-ancestor`, `rev-list`).
     pub git_timeout_s: f64,
     /// `lane_ledger.read_cache_bytes`: the most the kept reads of unchanged transcripts may weigh (`Kept`). 0 keeps none.
     pub read_cache_bytes: u64,
-    /// `subagent_cap.stop_statuses`: `<status>` words on a `<task-notification>` that prove a subagent stopped.
+    /// `<status>` words on a `<task-notification>` that prove a subagent stopped.
     pub stop_statuses: Vec<String>,
-    /// `subagent_cap.waiting_marker`: `<note>` substring meaning the agent paused for its own background work (empty = off).
+    /// `<note>` substring meaning the agent paused for its own background work (empty = off).
     pub waiting_marker: String,
     /// `subagent_cap.interrupt_marker`: leading text of an interrupted child's last `user` record (empty = off).
     pub interrupt_marker: String,
-    /// `subagent_cap.notify_window_bytes`: max trailing bytes of the parent transcript searched for stop envelopes.
+    /// Max trailing bytes of the parent transcript searched for stop envelopes.
     pub notify_window_bytes: u64,
     /// `subagent_cap.count_budget_s`: deadline budget in seconds for parent stop scans (default 0.7 s, spawn door).
     pub count_budget_s: f64,
 }
+
+const HEAD_BYTES: u64 = 262_144;
+const ENDED_SHOW_MIN: f64 = 120.0;
+const FIRST_COMMIT_MIN: f64 = 20.0;
+const LANE_AGENT_TYPES: [&str; 2] = ["builder", "fixer"];
+const GIT_TIMEOUT_S: f64 = 5.0;
 
 impl Knobs {
     /// From the state root's flat settings. A value outside its shipped range refuses the read.
@@ -92,18 +98,18 @@ impl Knobs {
         };
         Ok(Knobs {
             live_max_age_s: number(v, "subagent_cap.live_max_age_s", 14400.0, 60.0, 604_800.0)?,
-            tail_bytes: bytes("subagent_cap.tail_bytes", 65536.0, 4096.0, 4_194_304.0)?,
-            head_bytes: bytes("lane_ledger.head_bytes", 262_144.0, 4096.0, 16_777_216.0)?,
-            show_s: number(v, "lane_ledger.ended_show_min", 120.0, 1.0, 1440.0)? * 60.0,
-            first_commit_s: number(v, "lane_ledger.first_commit_min", 20.0, 1.0, 1440.0)? * 60.0,
-            lane_types: list(v, "lane_ledger.lane_agent_types", &["builder", "fixer"])?,
+            tail_bytes: fleetd_seats::helperdoor::DEFAULT_TAIL_BYTES,
+            head_bytes: HEAD_BYTES,
+            show_s: ENDED_SHOW_MIN * 60.0,
+            first_commit_s: FIRST_COMMIT_MIN * 60.0,
+            lane_types: LANE_AGENT_TYPES.iter().map(|s| (*s).to_owned()).collect(),
             worktree_pattern: text(v, "lane_ledger.worktree_pattern", "-wt[/-]")?,
-            git_timeout_s: number(v, "lane_ledger.git_timeout_s", 5.0, 1.0, 300.0)?,
+            git_timeout_s: GIT_TIMEOUT_S,
             read_cache_bytes: bytes("lane_ledger.read_cache_bytes", READ_CACHE_BYTES as f64, 0.0, 1_073_741_824.0)?,
-            stop_statuses: list(v, "subagent_cap.stop_statuses", &fleetd_seats::helperdoor::DEFAULT_STOP_STATUSES)?,
-            waiting_marker: text(v, "subagent_cap.waiting_marker", fleetd_seats::helperdoor::DEFAULT_WAITING_MARKER)?,
+            stop_statuses: fleetd_seats::helperdoor::DEFAULT_STOP_STATUSES.iter().map(|s| (*s).to_owned()).collect(),
+            waiting_marker: fleetd_seats::helperdoor::DEFAULT_WAITING_MARKER.to_owned(),
             interrupt_marker: text(v, "subagent_cap.interrupt_marker", fleetd_seats::helperdoor::INTERRUPTED)?,
-            notify_window_bytes: bytes("subagent_cap.notify_window_bytes", 67_108_864.0, 1_048_576.0, 17_179_869_184.0)?,
+            notify_window_bytes: fleetd_seats::helperdoor::DEFAULT_NOTIFY_WINDOW_BYTES,
             count_budget_s: number(
                 v,
                 "subagent_cap.count_budget_s",
@@ -252,6 +258,10 @@ pub fn slots_memo_path(global: &Path, vals: &Map<String, Value>, seat: &str) -> 
             if path.is_absolute() { path } else { global.join(path) }
         })
         .unwrap_or_else(|| global.join(".state"));
+    slots_memo_file(&dir, seat)
+}
+
+pub fn slots_memo_file(dir: &Path, seat: &str) -> PathBuf {
     let safe: String = seat
         .to_lowercase()
         .chars()
@@ -973,7 +983,7 @@ pub fn seat_rows(
     for found in found {
         let ident = Ident::of(&found.meta);
         let mtime = mtime_of(&found.meta);
-        // The tail and the verdict first: a stopped lane past lane_ledger.ended_show_min is left out on those alone, so its
+        // The tail and the verdict first: a stopped lane past `k.show_s` is left out on those alone, so its
         // head and meta are never read; and a transcript unchanged since its last read is not read again (`Kept`).
         let facts = kept_facts(&found.path, ident, k);
         let running = facts.as_ref().and(verdicts.get(&found.id).copied().flatten());
@@ -1815,8 +1825,14 @@ struct Ident([i64; 5]);
 
 impl Ident {
     fn of(m: &std::fs::Metadata) -> Ident {
-        let ns = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
-        Ident([m.dev() as i64, m.ino() as i64, m.len() as i64, ns(m.mtime(), m.mtime_nsec()), ns(m.ctime(), m.ctime_nsec())])
+        Ident::of_stamp(&fleetd_infra::filecache::FileStamp::from_meta(m))
+    }
+
+    /// The same identity read off a [`fleetd_infra::filecache::FileStamp`]: a shared tail window's stamp is the
+    /// file's own, so a cached tail keeps the identity a fresh stat would give.
+    fn of_stamp(s: &fleetd_infra::filecache::FileStamp) -> Ident {
+        let ns = |secs: i64, n: i64| secs.saturating_mul(1_000_000_000).saturating_add(n);
+        Ident([s.dev as i64, s.ino as i64, s.len as i64, ns(s.mtime, s.mtime_nsec), ns(s.ctime, s.ctime_nsec)])
     }
 }
 
@@ -2515,9 +2531,19 @@ fn tail_facts_full(path: &Path, k: &Knobs) -> Option<TailRead> {
             at_off,
         });
     }
-    let (bytes, cut, meta) = fs::read_no_follow_meta(path, k.tail_bytes, true).ok()?;
-    let fend = meta.len();
-    let read_start = if cut { fend.saturating_sub(k.tail_bytes) } else { 0 };
+    // `read_cache_bytes` 0 is the census's read-everything escape hatch: it bypasses even the shared tail window, so a
+    // call really does read each transcript again. Otherwise the plain tail window is shared process-wide
+    // (`transcript::tail_window`): the planner census's `tail` or any `transcript::tail` reader may already hold these
+    // bytes under this stamp, so a cold pass reads each file once.
+    let (bytes, fend, cut, ident) = if k.read_cache_bytes == 0 {
+        let (bytes, cut, meta) = fs::read_no_follow_meta(path, k.tail_bytes, true).ok()?;
+        (bytes, meta.len(), cut, Ident::of(&meta))
+    } else {
+        let (bytes, stamp) = fleetd_infra::transcript::tail_window(path, k.tail_bytes).ok()??;
+        let fend = stamp.len;
+        (bytes, fend, fend > k.tail_bytes, Ident::of_stamp(&stamp))
+    };
+    let read_start = fend.saturating_sub(bytes.len() as u64);
     let actual_end = read_start.saturating_add(bytes.len() as u64);
     let (facts, text_off, at_off) = tail_walk_offsets(&bytes, read_start, cut);
     let (cursor, proof) = if bytes.ends_with(b"\n") && actual_end == fend {
@@ -2528,7 +2554,7 @@ fn tail_facts_full(path: &Path, k: &Knobs) -> Option<TailRead> {
     };
     Some(TailRead {
         facts: Arc::new(facts),
-        ident: Ident::of(&meta),
+        ident,
         cursor,
         proof,
         text_off,
@@ -3193,23 +3219,17 @@ fn epoch(ts: &str) -> Option<f64> {
     fleetd_infra::time::strptime_head_epoch(ts).map(|s| s as f64)
 }
 
+/// The brief's own CLASS: line, wherever it stands.
 fn class_of(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let t = line.trim_start();
-        let rest = t
-            .strip_prefix("CLASS:")
-            .or_else(|| t.strip_prefix("class:"))?;
-        let rest = rest.trim_start().trim_start_matches('`');
-        let word: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
-            .collect();
-        if word.len() >= 3
-            && word
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-        {
+    for line in text.split('\n') {
+        let rest = line.trim_start_matches([' ', '\t']);
+        if rest.len() < 6 || !rest.is_char_boundary(6) || !rest[..6].eq_ignore_ascii_case("class:") {
+            continue;
+        }
+        let rest = rest[6..].trim_start_matches([' ', '\t']);
+        let rest = rest.strip_prefix('\u{60}').unwrap_or(rest);
+        let word: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        if word.len() >= 3 && word.starts_with(|c: char| c.is_ascii_alphanumeric()) {
             return Some(word.trim_end_matches('-').to_owned());
         }
     }
@@ -3296,24 +3316,11 @@ fn path_char(c: u8) -> bool {
 mod tests {
     use super::*;
 
-    /// Duty 10's census as the front's composition binds it: the running verdicts this read takes.
-    fn planner() -> impl Fn(&Value, f64) -> Result<BTreeMap<String, Option<bool>>, String> {
-        let census = std::sync::Mutex::new(fleetd_planner::census::Census::default());
-        let k = fleetd_planner::census::Knobs {
-            live_max_age_s: 14400.0,
-            tail_bytes: 65536,
-            notify_window_bytes: 67_108_864,
-            notify_scan_max: 64,
-            stop_statuses: ["completed", "failed", "killed", "stopped"].map(String::from).to_vec(),
-            interrupt_marker: "[Request interrupted by user".into(),
-            waiting_marker: "background work of its own still running".into(),
-            count_budget_s: 30.0,
-            shell_search_max: 400,
-            shell_snapshot_s: 2.0,
-            shell_memo_max: 4096,
-            ..Default::default()
-        };
-        move |payload: &Value, now: f64| census.lock().unwrap_or_else(|p| p.into_inner()).running(payload, now, &k)
+    /// Local running-verdict fixture for unit-testing `seat_rows` without a dev-dependency on `fleetd-planner`
+    /// (the real `Census::running` + `seat_rows` cross-crate integration tests live in `fleetd-planner/tests/lane_census.rs`).
+    fn running_verdicts(verdicts: &[(&str, Option<bool>)]) -> impl Fn(&Value, f64) -> Result<BTreeMap<String, Option<bool>>, String> {
+        let map: BTreeMap<String, Option<bool>> = verdicts.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect();
+        move |_payload: &Value, _now: f64| Ok(map.clone())
     }
 
     #[test]
@@ -3324,7 +3331,7 @@ mod tests {
     #[test]
     fn a_seat_with_no_session_names_that() {
         let k = Knobs::of(&Map::new()).unwrap();
-        let (rows, why) = seat_rows(None, "lead", 1_700_000_000.0, &k, false, &planner());
+        let (rows, why) = seat_rows(None, "lead", 1_700_000_000.0, &k, false, &running_verdicts(&[]));
         assert!(rows.is_empty());
         assert_eq!(
             why.as_deref(),
@@ -3443,6 +3450,17 @@ mod tests {
             false,
         );
         write(
+            "young2",
+            "builder",
+            "young lane 2",
+            "KIND: cure\nCLASS: slow-start\nWork task/22345\n",
+            NOW - 600,
+            NOW - 30,
+            "tool_use",
+            "",
+            false,
+        );
+        write(
             "reader",
             "reader",
             "live reader",
@@ -3510,27 +3528,41 @@ mod tests {
 
         let k = Knobs::of(&Map::new()).unwrap();
         let now = NOW as f64;
-        let (rows, why) = seat_rows(None, "missing", now, &k, false, &planner());
+        let empty = running_verdicts(&[]);
+        let (rows, why) = seat_rows(None, "missing", now, &k, false, &empty);
         assert!(rows.is_empty());
         assert_eq!(
             why.as_deref(),
             Some("no live session of missing is known to this resident (it has fired no hook since the resident started)")
         );
         let bare = json!({"transcript_path": ""});
-        let (rows, why) = seat_rows(Some(&bare), "bare", now, &k, false, &planner());
+        let (rows, why) = seat_rows(Some(&bare), "bare", now, &k, false, &empty);
         assert!(rows.is_empty() && why.as_deref() == Some("no session transcript for this seat"));
         let agy = json!({"transcript_path": dir.join("brain/conv/.system_generated/logs/transcript.jsonl").to_string_lossy(), "session_id": "conv"});
-        let (rows, why) = seat_rows(Some(&agy), "agy", now, &k, false, &planner());
+        let agy_missing = |_: &Value, _: f64| Err::<BTreeMap<String, Option<bool>>, _>("agy conversation transcript did not read".to_owned());
+        let (rows, why) = seat_rows(Some(&agy), "agy", now, &k, false, &agy_missing);
         assert!(rows.is_empty() && why.is_some_and(|w| w.contains("agy conversation transcript")), "a missing one is UNKNOWN, not no lanes");
 
         let lead =
             json!({"session_id": "sess", "transcript_path": parent_path(&proj).to_string_lossy()});
-        let (rows, why) = seat_rows(Some(&lead), "lead", now, &k, false, &planner());
+        let verdicts = running_verdicts(&[
+            ("young", Some(true)),
+            ("named", Some(true)),
+            ("ended", Some(false)),
+            ("old", Some(false)),
+            ("reader", Some(true)),
+            ("readone", Some(false)),
+            ("stopped", Some(false)),
+            ("meta", Some(false)),
+            ("git", Some(true)),
+            ("young2", Some(true)),
+        ]);
+        let (rows, why) = seat_rows(Some(&lead), "lead", now, &k, false, &verdicts);
         assert!(why.is_none(), "{why:?}");
         let ids: Vec<&str> = rows.iter().filter_map(|r| r["agent"].as_str()).collect();
         assert_eq!(
             ids,
-            ["reader", "meta", "young", "stopped", "named", "ended", "git"]
+            ["reader", "meta", "young", "young2", "stopped", "named", "ended", "git"]
         );
         let got = |id: &str| rows.iter().find(|r| r["agent"] == id).unwrap();
         let check = |id: &str,
@@ -3593,6 +3625,20 @@ mod tests {
             Some("task/22345"),
             Some("cure"),
             Some("lane/census-young"),
+            true,
+            10,
+            None,
+            30,
+            None,
+        );
+        check(
+            "young2",
+            "working",
+            true,
+            None,
+            Some("task/22345"),
+            Some("slow-start"),
+            None,
             true,
             10,
             None,
@@ -3767,7 +3813,12 @@ mod tests {
         let lead = json!({"session_id": "sess", "transcript_path": parent_path(&proj).to_string_lossy()});
         std::fs::write(parent_path(&proj), format!("{}\n", json!({"type": "user", "timestamp": stamp(NOW - 7200), "message": {"content": "go"}}))).unwrap();
         let k = Knobs::of(&Map::new()).unwrap();
-        let (rows, why) = seat_rows(Some(&lead), "lead", NOW as f64, &k, true, &planner());
+        let verdicts = running_verdicts(&[
+            ("landed", Some(false)),
+            ("open", Some(false)),
+            ("nowhere", Some(false)),
+        ]);
+        let (rows, why) = seat_rows(Some(&lead), "lead", NOW as f64, &k, true, &verdicts);
         assert!(why.is_none(), "{why:?}");
         let got = |id: &str| rows.iter().find(|r| r["agent"] == id).unwrap_or_else(|| panic!("no row {id}: {rows:?}"));
 

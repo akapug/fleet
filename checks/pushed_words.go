@@ -111,8 +111,68 @@ func authorIdent(root string) string {
 }
 
 // identitiesKey is fab's setting of who may make a project's commits, as the guard's install reads it (commitguard install.rs
-// baked): the project's own list, else the host's, else who git says the author is.
+// baked): _global under the project's own override (whole list or {add, drop} delta), else who git says the author is.
 const identitiesKey = "identity_guard.allowed_identities"
+
+func decodeStringSlice(raw json.RawMessage, nonBlank bool) ([]string, bool) {
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil || items == nil {
+		return nil, false
+	}
+	out := make([]string, len(items))
+	for i, item := range items {
+		tok := strings.TrimSpace(string(item))
+		if len(tok) == 0 || tok[0] != '"' || json.Unmarshal(item, &out[i]) != nil {
+			return nil, false
+		}
+		if nonBlank && strings.TrimSpace(out[i]) == "" {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func applyIdentitiesLayer(base []string, raw json.RawMessage) ([]string, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(trimmed, "[") {
+		return decodeStringSlice(raw, false)
+	}
+	var delta map[string]json.RawMessage
+	if !strings.HasPrefix(trimmed, "{") || json.Unmarshal(raw, &delta) != nil || len(delta) == 0 {
+		return nil, false
+	}
+	for k := range delta {
+		if k != "add" && k != "drop" {
+			return nil, false
+		}
+	}
+	var add, drop []string
+	var ok bool
+	if rawAdd, has := delta["add"]; has {
+		if add, ok = decodeStringSlice(rawAdd, true); !ok {
+			return nil, false
+		}
+	}
+	if rawDrop, has := delta["drop"]; has {
+		if drop, ok = decodeStringSlice(rawDrop, true); !ok {
+			return nil, false
+		}
+	}
+	dropped, seen := map[string]bool{}, map[string]bool{}
+	for _, w := range drop {
+		dropped[w] = true
+	}
+	out := make([]string, 0, len(base)+len(add))
+	for _, src := range [][]string{base, add} {
+		for _, w := range src {
+			if !dropped[w] && !seen[w] {
+				seen[w] = true
+				out = append(out, w)
+			}
+		}
+	}
+	return out, true
+}
 
 func declaredIdentities(root string) map[string]bool {
 	home := os.Getenv("HOME")
@@ -122,17 +182,21 @@ func declaredIdentities(root string) map[string]bool {
 			fab = filepath.Join(home, ".fab")
 		}
 	}
+	layers := []string{"_global"}
+	if project := registeredProject(fleet, root); project != "" && project != "_global" {
+		layers = append(layers, project)
+	}
 	var list []string
-	for _, layer := range []string{registeredProject(fleet, root), "_global"} {
+	for _, layer := range layers {
 		var set map[string]json.RawMessage
 		raw, err := os.ReadFile(filepath.Join(fab, layer, "settings.json"))
-		if layer == "" || err != nil || json.Unmarshal(raw, &set) != nil || set[identitiesKey] == nil {
+		if err != nil || json.Unmarshal(raw, &set) != nil || set[identitiesKey] == nil {
 			continue
 		}
-		if json.Unmarshal(set[identitiesKey], &list) != nil {
+		var ok bool
+		if list, ok = applyIdentitiesLayer(list, set[identitiesKey]); !ok {
 			return nil
 		}
-		break
 	}
 	if len(list) == 0 {
 		list = []string{authorIdent(root)}

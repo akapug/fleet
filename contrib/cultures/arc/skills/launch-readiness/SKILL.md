@@ -14,7 +14,9 @@ until the scores stop rising, and tags the release.
 
 - A public push or a release is owner-only. It is allowed here only when the
   owner pre-approved THIS launch, and that approval is posted in the room.
-  Without it, stop at a ready tip and ask once.
+  Without it, stop at a ready tip and ask once: on the publish card, put the
+  standing form (`OWNER/REPO`, so later updates go out by themselves) as the
+  first choice and the dated form (`push:OWNER/REPO@<RFC3339>`) second.
 - The owner reads only the public face (README, the landing page), as a
   naive user. Engineering residuals are ours. Never hand them to the owner.
 
@@ -34,7 +36,7 @@ State the values used for one launch in the room's first post:
 Open one plain chat room per launch, not pair melds (a standing room has no
 round cap). The first post holds:
 
-- the owner's go-live pre-approval, quoted with its message id;
+- his standing go or a go for this release, by record id; do not ask again where one covers it;
 - the bar: every reader scores at least the target bar on both axes,
   OR the room gives an evidence-backed answer to every remaining objection;
 - who is the integrator, and the exact starting tip.

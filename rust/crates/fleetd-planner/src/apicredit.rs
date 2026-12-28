@@ -15,22 +15,25 @@
 //! the idle-seat wake reads no free lane (`reading::headroom`) while the banked allowance or the balance left is under the
 //! reserve. A key whose spend does not read (no ledger, an unpriced model in the cycle) is gated too: an unread meter is
 //! never room. The capacity board prints one line per key.
+//!
+//! THE VENDOR'S WORD beats the count: a request row (written by the gateway) the vendor refused for an empty balance, newer
+//! than the key's last good request, puts the key at EMPTY until its next good request or its next cycle.
 
 use crate::settings::Settings;
 use crate::tokencost;
 use fleetd_infra::ledger_resume::{self, bits_json, bits_of, checkpoint_path, fold_kept_since, window_start, Checkpoint, LedgerCursor};
 use fleetd_infra::time::{civil_from_days, days_from_civil, UtcTimestamp};
+use fleetd_seats::health::{clock_day_hm, credit_empty};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const BUDGETS_KEY: &str = "capacity.api_credit_budgets";
-pub const BANK_KEY: &str = "capacity.api_credit_bank_days";
 pub const DRAIN_KEY: &str = "capacity.api_credit_drain_days";
 pub const FALLBACK_MODES_KEY: &str = "capacity.api_credit_fallback_modes";
 /// The fold's checkpoint name under the ledger's `.state/capacity-board/`.
 pub const CHECKPOINT: &str = "api-credit-spend";
-const CHECKPOINT_V: u64 = 2;
+const CHECKPOINT_V: u64 = 8;
 const DAY: f64 = 86_400.0;
 const HOUR: f64 = 3_600.0;
 /// The bank when `capacity.api_credit_bank_days` does not read (its shipped default).
@@ -186,38 +189,85 @@ impl Budget {
 
 // -- the spend fold ------------------------------------------------------------------------------------------------------
 
-/// Tokens of one (key, model, UTC hour): the five kinds `tokencost::KINDS` names, the rows counted and the rows unread.
+/// The kinds a cell sums: `tokencost::KINDS`, then the part of the cache writes kept an hour, which `tokencost::price` charges at
+/// its own rate (Opus: $8 a million, not $5).
+const SLOTS: [&str; 6] = ["uncached_input", "cached_input", "cache_write", "output_non_reasoning", "output_reasoning", HOUR_WRITES];
+const HOUR_WRITES: &str = "cache_write_1h";
+
+/// Tokens of one (key, model, UTC hour): the kinds `SLOTS` names, those of its long requests apart
+/// (`tokencost::is_long`), the rows counted and the rows unread.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Cell {
-    kinds: [f64; 5],
+    kinds: [f64; SLOTS.len()],
+    long: [f64; SLOTS.len()],
     requests: u64,
     unread: u64,
+    counted: Counted,
 }
 
-/// The proxy-usage ledger folded per watched key, model and hour since `floor`, alongside measured
+/// The ids of the rows one cell has summed.
+type Counted = BTreeSet<String>;
+
+/// The ids a saved cell holds, as a set.
+fn ids_of(v: Option<&Value>) -> Counted {
+    v.and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// Rows arrive on completion but are dated at request start. A late success can fall between
+/// two refusals: keep the times of the outstanding run, not just the first one we heard.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct VendorWord {
+    good: f64,
+    empty: Vec<f64>,
+}
+
+impl VendorWord {
+    fn hear(&mut self, at: f64, empty: bool) {
+        if at <= self.good { return; }
+        if empty {
+            self.empty.push(at);
+        } else {
+            self.good = at;
+            self.empty.retain(|t| *t > at);
+        }
+    }
+
+    fn empty_since(&self, start: f64, now: f64) -> Option<f64> {
+        self.empty.iter().copied().filter(|t| (start..=now).contains(t)).min_by(f64::total_cmp)
+    }
+}
+
+/// The proxy-usage ledger folded per watched key, model and hour since each key's cycle start, alongside measured
 /// orchestration spend attributed via explicit campaign tags (`drain_campaign` / `api_credit_campaign`)
 /// or configured `orchestrator=<key>` seats/families.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SpendFold {
-    floor: f64,
-    keys: BTreeSet<String>,
+    starts: BTreeMap<String, f64>,
     orchestrators: BTreeMap<String, BTreeSet<String>>,
+    seats: BTreeMap<String, String>,
     needles: Vec<String>,
     cells: BTreeMap<(String, String, i64), Cell>,
     campaign_cells: BTreeMap<(String, String, i64), Cell>,
     orch_cells: BTreeMap<(String, String, i64), Cell>,
+    vendor: BTreeMap<String, VendorWord>,
 }
 
-fn build_needles(keys: &BTreeSet<String>, orchestrators: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
-    let mut all: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
+fn build_needles(starts: &BTreeMap<String, f64>, orchestrators: &BTreeMap<String, BTreeSet<String>>, seats: &BTreeMap<String, String>) -> Vec<String> {
+    let mut all: BTreeSet<&str> = starts.keys().map(String::as_str).collect();
     for set in orchestrators.values() {
         for orch in set {
             all.insert(orch.as_str());
         }
     }
+    for (seat, family) in seats {
+        if starts.contains_key(family) {
+            all.insert(seat.as_str());
+        }
+    }
     all.into_iter().map(|k| format!("\"{k}\"")).collect()
 }
 
+/// Sum one row into its cell.
 fn record_cell(
     cells: &mut BTreeMap<(String, String, i64), Cell>,
     key: String,
@@ -225,62 +275,100 @@ fn record_cell(
     hour: i64,
     state: &str,
     kinds: &BTreeMap<&'static str, f64>,
+    id: Option<&str>,
 ) {
     let cell = cells.entry((key, model.to_owned(), hour)).or_default();
+    if let Some(id) = id.filter(|id| !id.is_empty()) {
+        if !cell.counted.insert(id.to_owned()) {
+            return;
+        }
+    }
     if state == "unread" {
         cell.unread += 1;
         return;
     }
     cell.requests += 1;
-    for (i, k) in tokencost::KINDS.iter().enumerate() {
-        cell.kinds[i] += kinds.get(k).copied().unwrap_or(0.0);
+    let sums = if tokencost::is_long(model, kinds) { &mut cell.long } else { &mut cell.kinds };
+    for (i, k) in SLOTS.iter().enumerate() {
+        sums[i] += kinds.get(k).copied().unwrap_or(0.0);
     }
 }
 
 fn save_cells(cells: &BTreeMap<(String, String, i64), Cell>) -> Vec<Value> {
-    cells.iter().map(|((k, m, h), c)| {
-        json!([k, m, h, c.kinds.iter().map(|v| bits_json(*v)).collect::<Vec<_>>(), c.requests, c.unread])
-    }).collect()
+    let bits = |sums: &[f64; SLOTS.len()]| sums.iter().map(|v| bits_json(*v)).collect::<Vec<_>>();
+    cells.iter()
+        .map(|((k, m, h), c)| json!([k, m, h, bits(&c.kinds), c.requests, c.unread, bits(&c.long), c.counted.iter().collect::<Vec<_>>()])).collect()
 }
 
 fn load_cells(val: &Value) -> Option<BTreeMap<(String, String, i64), Cell>> {
+    let sums = |v: &Value| -> Option<[f64; SLOTS.len()]> {
+        let mut out = [0.0; SLOTS.len()];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = bits_of(v.get(i)?)?;
+        }
+        Some(out)
+    };
     let mut cells = BTreeMap::new();
     for row in val.as_array()? {
         let r = row.as_array()?;
-        let kinds_v = r.get(3)?.as_array()?;
-        let mut kinds = [0.0; 5];
-        for (i, slot) in kinds.iter_mut().enumerate() {
-            *slot = bits_of(kinds_v.get(i)?)?;
-        }
-        let cell = Cell { kinds, requests: r.get(4)?.as_u64()?, unread: r.get(5)?.as_u64()? };
+        let cell = Cell { kinds: sums(r.get(3)?)?, long: sums(r.get(6)?)?, requests: r.get(4)?.as_u64()?, unread: r.get(5)?.as_u64()?,
+                          counted: ids_of(r.get(7)) };
         cells.insert((r.first()?.as_str()?.to_owned(), r.get(1)?.as_str()?.to_owned(), r.get(2)?.as_i64()?), cell);
     }
     Some(cells)
 }
 
 impl SpendFold {
-    fn new(floor: f64, keys: BTreeSet<String>, orchestrators: BTreeMap<String, BTreeSet<String>>) -> Self {
-        let needles = build_needles(&keys, &orchestrators);
+    fn new(starts: BTreeMap<String, f64>, orchestrators: BTreeMap<String, BTreeSet<String>>, seats: BTreeMap<String, String>) -> Self {
+        let needles = build_needles(&starts, &orchestrators, &seats);
         Self {
-            floor,
-            keys,
+            starts,
             orchestrators,
+            seats,
             needles,
             cells: BTreeMap::new(),
             campaign_cells: BTreeMap::new(),
             orch_cells: BTreeMap::new(),
+            vendor: BTreeMap::new(),
         }
     }
 
-    fn prune(&mut self, floor: f64) {
-        let hour = (floor / HOUR).floor() as i64;
-        self.cells.retain(|(_, _, h), _| *h >= hour);
-        self.campaign_cells.retain(|(_, _, h), _| *h >= hour);
-        self.orch_cells.retain(|(_, _, h), _| *h >= hour);
-        self.floor = self.floor.max(floor);
+    /// Whole hours can be dropped on rollover, including their counted ids. A start moving
+    /// backwards needs missing rows; a start cutting an existing cell needs its original rows.
+    /// Keep the full key set for campaign precedence, even for a key whose budget ended.
+    fn advance(&mut self, starts: &BTreeMap<String, f64>) -> bool {
+        if &self.starts == starts {
+            return true;
+        }
+        if starts.len() != self.starts.len() || starts.iter().any(|(k, start)| self.starts.get(k).is_none_or(|old| start < old)) {
+            return false;
+        }
+        let mut split = false;
+        for cells in [&mut self.cells, &mut self.campaign_cells, &mut self.orch_cells] {
+            cells.retain(|(key, _, hour), _| {
+                let start = starts[key];
+                let at = *hour as f64 * HOUR;
+                if at + HOUR <= start {
+                    return false;
+                }
+                split |= at < start && start != self.starts[key];
+                true
+            });
+        }
+        if split {
+            return false;
+        }
+        for (key, word) in &mut self.vendor { word.empty.retain(|at| *at >= starts[key]); }
+        self.starts.clone_from(starts);
+        true
     }
 
-    /// One ledger line: a request row of a watched seat, family, campaign, or orchestrator, at or past the floor.
+    /// Test the original timestamp before rounding to hours or recording a request id.
+    fn in_cycle(&self, key: &str, at: f64) -> bool {
+        self.starts.get(key).is_some_and(|start| at >= *start)
+    }
+
+    /// One ledger line: a request row of a watched seat, family, campaign, or orchestrator, at or past its start.
     pub fn fold_line(&mut self, line: &str) {
         // Most of the ledger is other seats' rows: a line that holds no watched key or orchestrator as a quoted string is not decoded.
         if !self.needles.iter().any(|n| line.contains(n.as_str())) {
@@ -290,26 +378,35 @@ impl SpendFold {
         if ev["kind"].as_str() != Some("request") {
             return;
         }
-        let Some(at) = tokencost::clock_of(&ev).filter(|at| *at >= self.floor) else { return };
+        let Some(at) = tokencost::clock_of(&ev) else { return };
+        let seat = ev["seat"].as_str();
+        let family = seat.and_then(|s| self.seats.get(s)).map(String::as_str).or_else(|| ev["family"].as_str());
+
+        // Direct API-credit spend for watched budget keys.
+        let mut hit: Vec<&str> = Vec::new();
+        for candidate in [seat, family].into_iter().flatten() {
+            if self.in_cycle(candidate, at) && !hit.contains(&candidate) {
+                hit.push(candidate);
+            }
+        }
+        let failed = tokencost::truthy(ev.get("failed"));
+        let empty = failed && credit_empty(ev["fail"]["body"].as_str().unwrap_or(""));
+        if empty || !failed {
+            for key in &hit {
+                self.vendor.entry((*key).to_owned()).or_default().hear(at, empty);
+            }
+        }
         let (state, _) = tokencost::row_state(&ev);
         if state == "skipped" {
             return; // a failed request, an old row version, a row with no breakdown: none of its tokens is billed here
         }
         let model = ev["model"].as_str().unwrap_or("");
-        let kinds = tokencost::kinds_of(&ev["token_breakdown"]);
+        let mut kinds = tokencost::kinds_of(&ev["token_breakdown"]);
+        kinds.insert(HOUR_WRITES, ev["token_breakdown"]["input"]["cache_write_1h_tokens"].as_f64().unwrap_or(0.0).trunc());
         let hour = (at / HOUR).floor() as i64;
-        let seat = ev["seat"].as_str();
-        let family = ev["family"].as_str();
-
-        // Direct API-credit spend for watched budget keys.
-        let mut hit: Vec<&str> = Vec::new();
-        for candidate in [seat, family].into_iter().flatten() {
-            if self.keys.contains(candidate) && !hit.contains(&candidate) {
-                hit.push(candidate);
-            }
-        }
+        let id = ev["id"].as_str().filter(|s| !s.is_empty());
         for key in hit {
-            record_cell(&mut self.cells, key.to_owned(), model, hour, state, &kinds);
+            record_cell(&mut self.cells, key.to_owned(), model, hour, state, &kinds, id);
         }
 
         // Measured orchestration spend: explicit campaign tag takes precedence over seat/family orchestrator
@@ -317,16 +414,16 @@ impl SpendFold {
         let campaign = ev["drain_campaign"]
             .as_str()
             .or_else(|| ev["api_credit_campaign"].as_str())
-            .filter(|k| self.keys.contains(*k));
+            .filter(|k| self.starts.contains_key(*k));
         if let Some(target) = campaign {
-            if seat != Some(target) && family != Some(target) {
-                record_cell(&mut self.campaign_cells, target.to_owned(), model, hour, state, &kinds);
+            if self.in_cycle(target, at) && seat != Some(target) && family != Some(target) {
+                record_cell(&mut self.campaign_cells, target.to_owned(), model, hour, state, &kinds, id);
             }
         } else {
             for (budget_key, orch_set) in &self.orchestrators {
                 let is_orch = seat.is_some_and(|s| orch_set.contains(s)) || family.is_some_and(|f| orch_set.contains(f));
-                if is_orch {
-                    record_cell(&mut self.orch_cells, budget_key.clone(), model, hour, state, &kinds);
+                if is_orch && self.in_cycle(budget_key, at) {
+                    record_cell(&mut self.orch_cells, budget_key.clone(), model, hour, state, &kinds, id);
                 }
             }
         }
@@ -339,12 +436,13 @@ impl Checkpoint for SpendFold {
     fn save(&self) -> Value {
         json!({
             "v": CHECKPOINT_V,
-            "floor": bits_json(self.floor),
-            "keys": self.keys,
+            "starts": self.starts.iter().map(|(k, t)| (k.clone(), bits_json(*t))).collect::<Map<_, _>>(),
             "orchestrators": self.orchestrators,
+            "seats": self.seats,
             "cells": save_cells(&self.cells),
             "campaign_cells": save_cells(&self.campaign_cells),
             "orch_cells": save_cells(&self.orch_cells),
+            "vendor": self.vendor.iter().map(|(k, w)| (k.clone(), json!([bits_json(w.good), w.empty.iter().copied().map(bits_json).collect::<Vec<_>>()]))).collect::<Map<_, _>>(),
         })
     }
 
@@ -352,18 +450,26 @@ impl Checkpoint for SpendFold {
         if doc.get("v")?.as_u64()? != CHECKPOINT_V {
             return None;
         }
-        let floor = bits_of(doc.get("floor")?)?;
-        let keys = doc.get("keys")?.as_array()?.iter().map(|k| k.as_str().map(str::to_owned)).collect::<Option<BTreeSet<_>>>()?;
+        let starts = doc.get("starts")?.as_object()?.iter()
+            .map(|(k, t)| Some((k.clone(), bits_of(t)?))).collect::<Option<BTreeMap<_, _>>>()?;
         let mut orchestrators = BTreeMap::new();
         for (k, v) in doc.get("orchestrators")?.as_object()? {
             let set = v.as_array()?.iter().map(|o| o.as_str().map(str::to_owned)).collect::<Option<BTreeSet<_>>>()?;
             orchestrators.insert(k.clone(), set);
         }
+        let seats = doc.get("seats")?.as_object()?
+            .iter()
+            .filter_map(|(seat, family)| family.as_str().map(|f| (seat.clone(), f.to_owned())))
+            .collect();
         let cells = load_cells(doc.get("cells")?)?;
         let campaign_cells = load_cells(doc.get("campaign_cells")?)?;
         let orch_cells = load_cells(doc.get("orch_cells")?)?;
-        let needles = build_needles(&keys, &orchestrators);
-        Some(Self { floor, keys, orchestrators, needles, cells, campaign_cells, orch_cells })
+        let vendor = doc.get("vendor")?.as_object()?
+            .iter()
+            .map(|(k, w)| Some((k.clone(), VendorWord { good: bits_of(w.get(0)?)?, empty: w.get(1)?.as_array()?.iter().map(bits_of).collect::<Option<Vec<_>>>()? })))
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        let needles = build_needles(&starts, &orchestrators, &seats);
+        Some(Self { starts, orchestrators, seats, needles, cells, campaign_cells, orch_cells, vendor })
     }
 
     /// Rows a trim dropped were already summed; the fold keeps them and only its cursor moves.
@@ -372,29 +478,76 @@ impl Checkpoint for SpendFold {
     }
 }
 
-/// Fold what the ledger gained since the checkpoint for `keys` and `orchestrators` back to `floor`; a checkpoint whose
-/// floor is later, that does not watch every key, or whose orchestrator map changed is folded again from the floor's window.
+const SPEND_FOLD_CACHE_CAP: usize = 8;
+
+/// The earliest start bounds the cold seek only. Resume with the new starts before reading appends.
+/// Keeps an in-memory cursor slot per ledger path so warm callers pay zero checkpoint reads when the ledger has not moved.
 fn fold(
     root: &Path,
+    s: &Settings,
     floor: f64,
-    keys: &BTreeSet<String>,
-    orchestrators: &BTreeMap<String, BTreeSet<String>>,
+    starts: BTreeMap<String, f64>,
+    orchestrators: BTreeMap<String, BTreeSet<String>>,
+    register: Option<&BTreeMap<String, crate::capacity::Seat>>,
 ) -> Result<SpendFold, String> {
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    type Entry = (PathBuf, LedgerCursor, SpendFold);
+    static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
+
     let path = root.join(tokencost::LEDGER);
     if !ledger_resume::has_ledger(&path) {
+        if let Ok(mut held) = CACHE.get_or_init(Default::default).lock() {
+            held.retain(|(p, _, _)| p != &path);
+        }
         return Err(format!("the proxy-usage ledger {} is not there", path.display()));
     }
+    let seats = match register {
+        Some(reg) => seat_families_from_register(reg),
+        None => seat_families(root, s),
+    };
     let ckpt = checkpoint_path(&path, CHECKPOINT);
-    let mut slot: Option<(LedgerCursor, SpendFold)> = ledger_resume::load(&ckpt);
-    if slot.as_ref().is_some_and(|(_, f)| f.floor > floor || !keys.is_subset(&f.keys) || &f.orchestrators != orchestrators) {
+    let cache = CACHE.get_or_init(Default::default);
+    let mut slot: Option<(LedgerCursor, SpendFold)> = {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        held.iter().position(|(p, _, _)| p == &path).map(|i| {
+            let (_, cur, fold) = held.remove(i);
+            (cur, fold)
+        })
+    };
+    if slot.is_none() {
+        slot = ledger_resume::load(&ckpt);
+    }
+    if slot.as_mut().is_some_and(|(_, f)| f.orchestrators != orchestrators || f.seats != seats || !f.advance(&starts)) {
         slot = None;
     }
-    let wanted_keys = keys.clone();
-    let wanted_orch = orchestrators.clone();
-    fold_kept_since(&path, &ckpt, &mut slot, window_start(Some(floor)), || SpendFold::new(floor, wanted_keys, wanted_orch),
-                    |f, _, line| f.fold_line(line), |f| f.prune(floor))
+    fold_kept_since(&path, &ckpt, &mut slot, window_start(Some(floor)), || SpendFold::new(starts, orchestrators, seats),
+                    |f, _, line| f.fold_line(line), |_| {})
         .map_err(|e| format!("the proxy-usage ledger {} did not fold: {e}", path.display()))?;
-    slot.map(|(_, f)| f).ok_or_else(|| format!("the proxy-usage ledger {} did not fold", path.display()))
+    match slot {
+        Some((cur, f)) => {
+            let out = f.clone();
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            fleetd_infra::filecache::hold_newest(&mut held, SPEND_FOLD_CACHE_CAP, (path, cur, f), |a, b| a.0 == b.0);
+            Ok(out)
+        }
+        None => Err(format!("the proxy-usage ledger {} did not fold", path.display())),
+    }
+}
+
+fn seat_families_from_register(register: &BTreeMap<String, crate::capacity::Seat>) -> BTreeMap<String, String> {
+    register
+        .iter()
+        .filter_map(|(seat, seat_record)| seat_record.family.as_ref().ok().map(|family| (seat.clone(), family.clone())))
+        .collect()
+}
+
+/// Each seat the register holds whose record names a family, as the authority on a ledger row's family. A register that
+/// does not read, or a seat whose record names no family, holds nothing here: its rows keep the family word they carry.
+fn seat_families(root: &Path, s: &Settings) -> BTreeMap<String, String> {
+    crate::capacity::read_register_with_front(root, s)
+        .map(|reg| seat_families_from_register(&reg))
+        .unwrap_or_default()
 }
 
 // -- the account -----------------------------------------------------------------------------------------------------------
@@ -421,6 +574,8 @@ pub struct Account {
     pub drain_campaign_usd: f64,
     pub requests: u64,
     pub unread: u64,
+    /// When the vendor began to refuse the key for an empty balance (module doc, THE VENDOR'S WORD): `remaining` is then 0.
+    pub empty_since: Option<f64>,
     /// The gate's reason when the key may start no row.
     pub gated: Option<String>,
 }
@@ -499,10 +654,14 @@ fn price_cell(
     if cell.requests == 0 {
         return 0.0;
     }
-    let tokens: Map<String, Value> = tokencost::KINDS.iter().zip(cell.kinds).map(|(k, v)| ((*k).to_owned(), json!(v))).collect();
     let price = tokencost::model_price(model, Some(setting));
-    match tokencost::price(&Value::Object(tokens), Some(rates), price.as_ref(), false).usd {
-        Some(usd) => usd,
+    // Each long request is past the step, so their sum is too, and is priced as one request.
+    let usd = |sums: [f64; SLOTS.len()], request: bool| {
+        let tokens: Map<String, Value> = SLOTS.iter().zip(sums).map(|(k, v)| ((*k).to_owned(), json!(v))).collect();
+        tokencost::price(&Value::Object(tokens), Some(rates), price.as_ref(), request).usd
+    };
+    match usd(cell.kinds, false).zip(usd(cell.long, true)) {
+        Some((base, long)) => base + long,
         None => {
             unpriced.insert(if model.is_empty() { "(no model)".to_owned() } else { model.to_owned() });
             0.0
@@ -515,7 +674,7 @@ fn account(b: &Budget, f: &SpendFold, s: &Settings, now: f64, bank_days: f64, dr
     let Some(cycle) = b.cycle(now) else {
         return Ok(Account { key: b.key.clone(), cycle: Cycle { start: now, end: now, usd: 0.0, stage: "ended" }, spent: 0.0,
                             remaining: 0.0, banked: 0.0, daily: 0.0, reserve: b.reserve, days_left: 0, drain_usd: 0.0,
-                            orchestration_usd: 0.0, drain_campaign_usd: 0.0, requests: 0, unread: 0,
+                            orchestration_usd: 0.0, drain_campaign_usd: 0.0, requests: 0, unread: 0, empty_since: None,
                             gated: Some(format!("api credit {}: its only budget ended and no cycle follows it", b.key)) });
     };
     let setting = tokencost::setting_of(s);
@@ -551,7 +710,8 @@ fn account(b: &Budget, f: &SpendFold, s: &Settings, now: f64, bank_days: f64, dr
         spent += spend;
     }
     let days_left = days - today;
-    let remaining = cycle.usd - spent;
+    let empty_since = f.vendor.get(&b.key).and_then(|w| w.empty_since(cycle.start, now));
+    let remaining = if empty_since.is_some() { 0.0 } else { cycle.usd - spent };
     let in_drain_window = drain_days > 0 && days_left <= drain_days;
     let drain_start_day = days.saturating_sub(drain_days);
 
@@ -586,7 +746,9 @@ fn account(b: &Budget, f: &SpendFold, s: &Settings, now: f64, bank_days: f64, dr
                            tokencost::PRICES_KEY));
     }
 
-    let base_gated = if remaining < b.reserve {
+    let base_gated = if let Some(at) = empty_since {
+        Some(format!("api credit {}: the vendor says empty since {}", b.key, clock_day_hm(at)))
+    } else if remaining < b.reserve {
         Some(format!("api credit {}: {} left of {} is under the reserve {}", b.key, money(remaining), money(cycle.usd), money(b.reserve)))
     } else if bank < b.reserve {
         Some(format!("api credit {}: banked allowance {} is under the reserve {} (accrues {}/day)", b.key, money(bank),
@@ -609,20 +771,16 @@ fn account(b: &Budget, f: &SpendFold, s: &Settings, now: f64, bank_days: f64, dr
     };
     Ok(Account {
         key: b.key.clone(), cycle, spent, remaining, banked: bank, daily, reserve: b.reserve, days_left,
-        drain_usd, orchestration_usd, drain_campaign_usd, requests, unread, gated,
+        drain_usd, orchestration_usd, drain_campaign_usd, requests, unread, empty_since, gated,
     })
 }
 
-fn bank_days(s: &Settings) -> f64 {
-    s.number(BANK_KEY).filter(|d| d.is_finite() && *d >= 1.0).unwrap_or(BANK_DAYS)
+fn bank_days(_s: &Settings) -> f64 {
+    BANK_DAYS
 }
 
 fn drain_days(s: &Settings) -> usize {
     s.number(DRAIN_KEY).filter(|d| d.is_finite() && *d >= 0.0).map_or(DRAIN_DAYS, |d| d.floor() as usize)
-}
-
-fn floor_of(budgets: &[Budget], now: f64) -> f64 {
-    budgets.iter().filter_map(|b| b.cycle(now)).map(|c| c.start).fold(now, f64::min)
 }
 
 /// The modes a fallback key's family must read to open it, when `capacity.api_credit_fallback_modes` does not read.
@@ -762,6 +920,16 @@ pub struct Credit {
 impl Credit {
     /// Read the budgets and the spend at `now`; no budget word reads nothing (the shipped default).
     pub fn load(root: &Path, s: &Settings, now: f64) -> Credit {
+        Self::load_with_register(root, s, now, None)
+    }
+
+    /// [`Self::load`] reusing a seat register the caller already read (avoids a duplicate directory walk).
+    pub(crate) fn load_with_register(
+        root: &Path,
+        s: &Settings,
+        now: f64,
+        register: Option<&BTreeMap<String, crate::capacity::Seat>>,
+    ) -> Credit {
         let (budgets, unread_words, broken) = budgets(s);
         if budgets.is_empty() {
             return Credit { accounts: BTreeMap::new(), fallbacks: BTreeMap::new(), broken, unread_words };
@@ -777,13 +945,15 @@ impl Credit {
                 }
             }
         }
-        let keys: BTreeSet<String> = budgets.iter().map(|b| b.key.clone()).collect();
+        // Ended keys still claim explicit campaign tags, but no longer accumulate spend.
+        let starts: BTreeMap<_, _> = budgets.iter().map(|b| (b.key.clone(), b.cycle(now).map_or(f64::MAX, |c| c.start))).collect();
+        let floor = starts.values().copied().fold(now, f64::min);
         let orchestrators: BTreeMap<String, BTreeSet<String>> = budgets
             .iter()
             .filter(|b| !b.orchestrators.is_empty())
             .map(|b| (b.key.clone(), b.orchestrators.clone()))
             .collect();
-        let folded = fold(root, floor_of(&budgets, now), &keys, &orchestrators);
+        let folded = fold(root, s, floor, starts, orchestrators, register);
         let accounts = budgets.iter()
             .map(|b| (b.key.clone(), folded.as_ref().map_err(Clone::clone).and_then(|f| account(b, f, s, now, bank_days(s), drain_days(s)))))
             .collect();
@@ -843,7 +1013,10 @@ impl Credit {
             let held = fallback.and_then(|f| f.held(key));
             let clause = fallback.map_or_else(String::new, |f| f.clause(got.as_ref().ok()));
             match got {
-            Ok(a) => format!("  api-credit {key}: {}/{} spent ({} left), {} banked allowance ({}/day, reserve {}), cycle resets {}{}{}{}{}",
+            Ok(Account { empty_since: Some(at), spent, cycle, .. }) =>
+                format!("  api-credit {key}: EMPTY, the vendor says empty since {}; fleet counted {} of {}, cycle resets {}{clause}; 0 lanes, no wake",
+                        clock_day_hm(*at), money(*spent), money(cycle.usd), day_text(cycle.end)),
+            Ok(a) => format!("  api-credit {key}: {}/{} spent ({} left, counted by fleet, not read at the vendor), {} banked allowance ({}/day, reserve {}), cycle resets {}{}{}{}{}",
                              money(a.spent), money(a.cycle.usd), money(a.remaining), money(a.banked), money(a.daily), money(a.reserve), day_text(a.cycle.end),
                              if a.drain_usd > 0.0 {
                                  if a.orchestration_usd > 0.0 {
@@ -869,7 +1042,7 @@ impl Credit {
         let mut accounts: Map<String, Value> = self.accounts.iter().map(|(k, got)| (k.clone(), match got {
             Ok(a) => {
                 let overhead = a.check_orchestration_overhead(a.orchestration_usd).ok();
-                json!({"state": "measured", "spent": a.spent, "budget": a.cycle.usd, "remaining": a.remaining, "banked": a.banked,
+                json!({"state": if a.empty_since.is_some() { "empty" } else { "measured" }, "empty_since": a.empty_since, "spent": a.spent, "budget": a.cycle.usd, "remaining": a.remaining, "banked": a.banked,
                        "daily": a.daily, "reserve": a.reserve, "days_left": a.days_left, "drain_usd": a.drain_usd,
                        "orchestration_usd": a.orchestration_usd,
                        "max_orchestration_usd": a.max_orchestration_usd(),

@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::fmt::Write as _;
 
 /// Thousands-separated count, the way the census's own text report groups its numbers.
-fn grouped(n: u64) -> String {
+pub(crate) fn grouped(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, c) in s.chars().enumerate() {
@@ -126,11 +126,11 @@ fn lines(doc: &Value, extra: &[(&str, &Value)]) -> Vec<Line> {
             ),
         },
         Line {
-            rule: "Don't make work wait.",
+            rule: WAIT,
             guard: "idle agents and unanswered messages are chased",
             fires: fact_count(wait),
             why: why(wait),
-            note: "counted now, not this week: the jobs waiting now".to_owned(),
+            note: "the jobs waiting".to_owned(),
         },
         Line {
             rule: "Don't ship it dead.",
@@ -142,6 +142,8 @@ fn lines(doc: &Value, extra: &[(&str, &Value)]) -> Vec<Line> {
         },
     ]
 }
+
+const WAIT: &str = "Don't make work wait.";
 
 /// The page body: heading, the census's own freshness line, the five lines as a phone-safe table,
 /// and the Always footer.
@@ -167,12 +169,14 @@ pub(crate) fn draw(data: &PageData, _settings: &crate::settings::ConsoleSettings
         .iter()
         .filter_map(|key| data.facts.get(*key).map(|v| (*key, v)))
         .collect();
-    let mut rows = String::new();
+    // A count of this moment stands under its own heading, never under the week's.
+    let (mut rows, mut now) = (String::new(), String::new());
     for line in lines(&doc, &extra) {
         let note = if line.note.is_empty() { String::new() } else { format!("<br><small>{}</small>", esc(&line.note)) };
+        let (into, when) = if line.rule == WAIT { (&mut now, "Waiting") } else { (&mut rows, "This week") };
         let _ = write!(
-            rows,
-            "<tr><td data-l=\"The line\"><b>{}</b></td><td data-l=\"Kept by\">{}{}</td><td data-l=\"This week\">{}</td></tr>",
+            into,
+            "<tr><td data-l=\"The line\"><b>{}</b></td><td data-l=\"Kept by\">{}{}</td><td data-l=\"{when}\">{}</td></tr>",
             esc(line.rule), esc(line.guard), note, count(line.fires, line.why)
         );
     }
@@ -186,6 +190,7 @@ pub(crate) fn draw(data: &PageData, _settings: &crate::settings::ConsoleSettings
         "<h1>The Rainbow Compact <small>page one of the constitution — what we owe the work</small></h1>\
          <p class=\"sub\">Each line, the guard that keeps it, and how often it fired this week — {census}. A count that did not read says not read, never 0.</p>\
          {unread}\
-         <div class=\"scroll\"><table class=\"cols\"><thead><tr><th>The line</th><th>Kept by</th><th>This week</th></tr></thead><tbody>{rows}</tbody></table></div>"
+         <div class=\"scroll\"><table class=\"cols\"><thead><tr><th>The line</th><th>Kept by</th><th>This week</th></tr></thead><tbody>{rows}</tbody></table></div>\
+         <h2>Now</h2><div class=\"scroll\"><table class=\"cols\"><thead><tr><th>The line</th><th>Kept by</th><th>Waiting</th></tr></thead><tbody>{now}</tbody></table></div>"
     )
 }

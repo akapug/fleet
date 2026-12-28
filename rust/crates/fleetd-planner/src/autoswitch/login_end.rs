@@ -54,7 +54,7 @@ impl Pass<'_> {
             let verb = if left > 0.0 { "ends" } else { "ended" };
             return Some(Leaving { until, why: format!("login end: its own refresh login {verb} {} (autoswitch.login_end_leave_s {})", rule::short(Some(until)), rule::g(bar)), alone: true });
         }
-        if left < bar + self.num("autoswitch.chain_warn_s") {
+        if left < bar + 259_200.0 {
             lines.push(format!("login end {account}: its own refresh login ends {} ({:.1} h left), and every seat on the fleet home stops with it; fleet WILL leave it from {} \
 (autoswitch.login_end_leave_s {}) for a pool account with a live login and room, unless it is signed in again first",
                 rule::short(Some(until)), left / 3600.0, rule::short(Some(until - bar)), rule::g(bar)));

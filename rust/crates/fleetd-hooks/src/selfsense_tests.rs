@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
-use crate::selfsense::sense_turn;
+use crate::selfsense::{sense_turn, sense_turn_with_cfg, SelfSenseConfig};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -70,32 +70,27 @@ fn selfsense_seats_opened_share_journal_dir_and_read_mb_bounds() {
     let no_journal = BTreeMap::from([
         ("selfsense.seats".into(), json!(["alpha"])),
         ("selfsense.journal_dir".into(), json!("")),
-        ("selfsense.opened_share".into(), json!(0.5)),
     ]);
     assert_eq!(
         sense_turn(tmp.path(), &no_journal, Some("alpha"), Some("s2"), Some(tx.to_str().unwrap()), 1_700_000_000.0, 1024),
         None
     );
 
-    // 3. selfsense.opened_share: 4/10 = 0.4; silent at 0.3, warns at 0.5.
-    let low_share = BTreeMap::from([
+    // 3. opened_share: 4/10 = 0.4; silent at 0.3, warns at 0.5.
+    let base_settings = BTreeMap::from([
         ("selfsense.seats".into(), json!(["alpha"])),
         ("selfsense.journal_dir".into(), json!(journal_dir.to_string_lossy())),
-        ("selfsense.opened_share".into(), json!(0.3)),
     ]);
+    let mut cfg_low = SelfSenseConfig::from_settings(&base_settings);
+    cfg_low.opened_share = 0.3;
     assert_eq!(
-        sense_turn(tmp.path(), &low_share, Some("alpha"), Some("s3"), Some(tx.to_str().unwrap()), 1_700_000_000.0, 1024),
+        sense_turn_with_cfg(tmp.path(), &base_settings, &cfg_low, Some("alpha"), Some("s3"), Some(tx.to_str().unwrap()), 1_700_000_000.0, 1024),
         None
     );
 
-    let high_share = BTreeMap::from([
-        ("selfsense.seats".into(), json!(["alpha"])),
-        ("selfsense.journal_dir".into(), json!(journal_dir.to_string_lossy())),
-        ("selfsense.opened_share".into(), json!(0.5)),
-    ]);
     let warned = sense_turn(
         tmp.path(),
-        &high_share,
+        &base_settings,
         Some("alpha"),
         Some("s4"),
         Some(tx.to_str().unwrap()),
@@ -105,7 +100,7 @@ fn selfsense_seats_opened_share_journal_dir_and_read_mb_bounds() {
     .expect("should warn when opened ratio < opened_share");
     assert!(warned.contains("2026-11-17-audit.md: 4 of 10 lines opened"), "{warned}");
 
-    // 4. selfsense.first_read_mb: >1 MiB transcript hides older mention at 1 MiB, reveals at 2 MiB.
+    // 4. first_read_mb: >1 MiB transcript hides older mention at 1 MiB, reveals at 2 MiB.
     let big_tx = tmp.path().join("big-tx.jsonl");
     let pad_line = format!("{}\n", json!({"role": "user", "content": "z".repeat(4096)}));
     let mut big_buf = format!("{}\n", rows[0]);
@@ -114,40 +109,28 @@ fn selfsense_seats_opened_share_journal_dir_and_read_mb_bounds() {
     }
     fs::write(&big_tx, &big_buf).unwrap();
 
-    let first_1mb = BTreeMap::from([
-        ("selfsense.seats".into(), json!(["alpha"])),
-        ("selfsense.journal_dir".into(), json!(journal_dir.to_string_lossy())),
-        ("selfsense.first_read_mb".into(), json!(1)),
-    ]);
+    let mut cfg_1mb = SelfSenseConfig::from_settings(&base_settings);
+    cfg_1mb.first_read_mb = 1;
     assert_eq!(
-        sense_turn(tmp.path(), &first_1mb, Some("alpha"), Some("s5"), Some(big_tx.to_str().unwrap()), 1_700_000_000.0, 1024),
+        sense_turn_with_cfg(tmp.path(), &base_settings, &cfg_1mb, Some("alpha"), Some("s5"), Some(big_tx.to_str().unwrap()), 1_700_000_000.0, 1024),
         None
     );
 
-    let first_2mb = BTreeMap::from([
-        ("selfsense.seats".into(), json!(["alpha"])),
-        ("selfsense.journal_dir".into(), json!(journal_dir.to_string_lossy())),
-        ("selfsense.first_read_mb".into(), json!(2)),
-    ]);
-    let seen_2mb = sense_turn(tmp.path(), &first_2mb, Some("alpha"), Some("s6"), Some(big_tx.to_str().unwrap()), 1_700_000_000.0, 1024);
+    let mut cfg_2mb = SelfSenseConfig::from_settings(&base_settings);
+    cfg_2mb.first_read_mb = 2;
+    let seen_2mb = sense_turn_with_cfg(tmp.path(), &base_settings, &cfg_2mb, Some("alpha"), Some("s6"), Some(big_tx.to_str().unwrap()), 1_700_000_000.0, 1024);
     assert!(seen_2mb.as_deref().is_some_and(|s| s.contains("2026-11-17-audit.md")));
 
-    // 5. selfsense.step_read_mb: append >1 MiB after first cursor; 1 MiB skips older appended mention, 2 MiB sees it.
+    // 5. step_read_mb: append >1 MiB after first cursor; 1 MiB skips older appended mention, 2 MiB sees it.
     let step_tx = tmp.path().join("step-tx.jsonl");
     fs::write(&step_tx, "{\"role\":\"user\",\"content\":\"init\"}\n").unwrap();
-    let step_1mb = BTreeMap::from([
-        ("selfsense.seats".into(), json!(["alpha"])),
-        ("selfsense.journal_dir".into(), json!(journal_dir.to_string_lossy())),
-        ("selfsense.step_read_mb".into(), json!(1)),
-    ]);
-    let step_2mb = BTreeMap::from([
-        ("selfsense.seats".into(), json!(["alpha"])),
-        ("selfsense.journal_dir".into(), json!(journal_dir.to_string_lossy())),
-        ("selfsense.step_read_mb".into(), json!(2)),
-    ]);
+    let mut cfg_step1 = SelfSenseConfig::from_settings(&base_settings);
+    cfg_step1.step_read_mb = 1;
+    let mut cfg_step2 = SelfSenseConfig::from_settings(&base_settings);
+    cfg_step2.step_read_mb = 2;
     // Prime cursors for two independent sessions.
-    let _ = sense_turn(tmp.path(), &step_1mb, Some("alpha"), Some("step-s1"), Some(step_tx.to_str().unwrap()), 1_700_000_000.0, 1024);
-    let _ = sense_turn(tmp.path(), &step_2mb, Some("alpha"), Some("step-s2"), Some(step_tx.to_str().unwrap()), 1_700_000_000.0, 1024);
+    let _ = sense_turn_with_cfg(tmp.path(), &base_settings, &cfg_step1, Some("alpha"), Some("step-s1"), Some(step_tx.to_str().unwrap()), 1_700_000_000.0, 1024);
+    let _ = sense_turn_with_cfg(tmp.path(), &base_settings, &cfg_step2, Some("alpha"), Some("step-s2"), Some(step_tx.to_str().unwrap()), 1_700_000_000.0, 1024);
     let mut appended = String::from("{\"role\":\"user\",\"content\":\"init\"}\n");
     appended.push_str(&format!("{}\n", rows[0]));
     for _ in 0..290 {
@@ -155,10 +138,10 @@ fn selfsense_seats_opened_share_journal_dir_and_read_mb_bounds() {
     }
     fs::write(&step_tx, &appended).unwrap();
     assert_eq!(
-        sense_turn(tmp.path(), &step_1mb, Some("alpha"), Some("step-s1"), Some(step_tx.to_str().unwrap()), 1_700_000_000.0, 1024),
+        sense_turn_with_cfg(tmp.path(), &base_settings, &cfg_step1, Some("alpha"), Some("step-s1"), Some(step_tx.to_str().unwrap()), 1_700_000_000.0, 1024),
         None
     );
-    let saw_step_2 = sense_turn(tmp.path(), &step_2mb, Some("alpha"), Some("step-s2"), Some(step_tx.to_str().unwrap()), 1_700_000_000.0, 1024);
+    let saw_step_2 = sense_turn_with_cfg(tmp.path(), &base_settings, &cfg_step2, Some("alpha"), Some("step-s2"), Some(step_tx.to_str().unwrap()), 1_700_000_000.0, 1024);
     assert!(saw_step_2.as_deref().is_some_and(|s| s.contains("2026-11-17-audit.md")), "saw_step_2 = {saw_step_2:?}");
 }
 
@@ -204,55 +187,41 @@ fn selfsense_people_wait_days_wait_overlap_and_wait_rare_share() {
         None
     );
 
-    // 2. selfsense.wait_days: 5d-old ask backs the wait at wait_days=7, does not at wait_days=3.
-    let days_7 = BTreeMap::from([
+    // 2. wait_days: 5d-old ask backs the wait at wait_days=7, does not at wait_days=3.
+    let wait_base = BTreeMap::from([
         ("selfsense.seats".into(), json!(["beta"])),
         ("selfsense.people".into(), json!(["alice=alice|ali"])),
-        ("selfsense.wait_days".into(), json!(7.0)),
-        ("selfsense.wait_overlap".into(), json!(2)),
-        ("selfsense.wait_rare_share".into(), json!(0.15)),
     ]);
+    let mut cfg_days7 = SelfSenseConfig::from_settings(&wait_base);
+    cfg_days7.wait_days = 7.0;
+    cfg_days7.wait_overlap = 2;
+    cfg_days7.wait_rare_share = 0.15;
     assert_eq!(
-        sense_turn(tmp.path(), &days_7, Some("beta"), Some("w2"), Some(tx.to_str().unwrap()), now, 1024),
+        sense_turn_with_cfg(tmp.path(), &wait_base, &cfg_days7, Some("beta"), Some("w2"), Some(tx.to_str().unwrap()), now, 1024),
         None,
         "backed by 5d-old ask within 7d window"
     );
 
-    let days_3 = BTreeMap::from([
-        ("selfsense.seats".into(), json!(["beta"])),
-        ("selfsense.people".into(), json!(["alice=alice|ali"])),
-        ("selfsense.wait_days".into(), json!(3.0)),
-        ("selfsense.wait_overlap".into(), json!(2)),
-        ("selfsense.wait_rare_share".into(), json!(0.15)),
-    ]);
-    let warn_days = sense_turn(tmp.path(), &days_3, Some("beta"), Some("w3"), Some(tx.to_str().unwrap()), now, 1024)
+    let mut cfg_days3 = cfg_days7.clone();
+    cfg_days3.wait_days = 3.0;
+    let warn_days = sense_turn_with_cfg(tmp.path(), &wait_base, &cfg_days3, Some("beta"), Some("w3"), Some(tx.to_str().unwrap()), now, 1024)
         .expect("5d-old ask is outside 3d window");
     assert!(warn_days.contains("waiting on alice"), "{warn_days}");
 
-    // 3. selfsense.wait_overlap: 2 rare words ("quartz", "cobalt") pass at 2, fail at 3.
-    let overlap_3 = BTreeMap::from([
-        ("selfsense.seats".into(), json!(["beta"])),
-        ("selfsense.people".into(), json!(["alice=alice|ali"])),
-        ("selfsense.wait_days".into(), json!(7.0)),
-        ("selfsense.wait_overlap".into(), json!(3)),
-        ("selfsense.wait_rare_share".into(), json!(0.15)),
-    ]);
+    // 3. wait_overlap: 2 rare words ("quartz", "cobalt") pass at 2, fail at 3.
+    let mut cfg_ov3 = cfg_days7.clone();
+    cfg_ov3.wait_overlap = 3;
     assert!(
-        sense_turn(tmp.path(), &overlap_3, Some("beta"), Some("w4"), Some(tx.to_str().unwrap()), now, 1024)
+        sense_turn_with_cfg(tmp.path(), &wait_base, &cfg_ov3, Some("beta"), Some("w4"), Some(tx.to_str().unwrap()), now, 1024)
             .is_some(),
         "only 2 rare words shared, overlap 3 must warn"
     );
 
-    // 4. selfsense.wait_rare_share: raising rare_share to 0.6 includes "deploy" (0.50), so overlap=3 now backs it!
-    let rare_06 = BTreeMap::from([
-        ("selfsense.seats".into(), json!(["beta"])),
-        ("selfsense.people".into(), json!(["alice=alice|ali"])),
-        ("selfsense.wait_days".into(), json!(7.0)),
-        ("selfsense.wait_overlap".into(), json!(3)),
-        ("selfsense.wait_rare_share".into(), json!(0.6)),
-    ]);
+    // 4. wait_rare_share: raising rare_share to 0.6 includes "deploy" (0.50), so overlap=3 now backs it!
+    let mut cfg_rare06 = cfg_ov3.clone();
+    cfg_rare06.wait_rare_share = 0.6;
     assert_eq!(
-        sense_turn(tmp.path(), &rare_06, Some("beta"), Some("w5"), Some(tx.to_str().unwrap()), now, 1024),
+        sense_turn_with_cfg(tmp.path(), &wait_base, &cfg_rare06, Some("beta"), Some("w5"), Some(tx.to_str().unwrap()), now, 1024),
         None,
         "with wait_rare_share=0.6, deploy becomes rare so 3 words match"
     );

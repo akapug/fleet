@@ -1,6 +1,6 @@
 # What we tested
 
-The numbers, the edge cases and the known gaps behind a release. Each number comes from one machine, so take it as an example.
+The numbers, the edge cases and the known gaps behind a release. Each number comes from one machine, so take it as an example. Where a line names an older release, we have not repeated it on the newest one.
 
 ## Memory
 

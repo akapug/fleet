@@ -1,7 +1,7 @@
 //! Such a row is in no count of waiting work: not the capacity board's held/waiting words or IDLE
 //! LANES, not lane-fill's queued or "wait on another party" counts, not the mover's ready rows, and
 //! not `fleet plan`'s picks. Each surface reports it as its own "N finished, wait for the lead"
-//! count instead, and the lead's half-hour row names the count and its oldest age once enough stand.
+//! count instead, and the lead's half-hour row names the class (a) rows, their count and oldest age once enough stand.
 //!
 //! THE TWO CLASSES:
 //! - (a) a held row whose owner proposed its close and nobody answered —
@@ -119,15 +119,27 @@ pub fn finished_since(
     mut project_matches: impl FnMut(&str) -> bool,
     now: f64,
 ) -> Option<f64> {
+    let root = rules.global_root();
     let owner = crate::record::owner_of(row);
-    if !owner.is_empty()
-        && fleetd_bones::seat_passes::awaiting_close_confirmation(row, owner, seat_aliases, &mut project_matches)
-    {
-        // A held proposal with no readable `at` still waits for the lead; its age reads as now's.
-        return Some(row["close_proposal"]["at"].as_f64().filter(|at| at.is_finite()).unwrap_or(now));
+    if !owner.is_empty() {
+        let proj = crate::verbs::tagged_project(row)
+            .or_else(|| row.get("close_proposal").and_then(|p| p.get("project")).and_then(Value::as_str));
+        if fleetd_bones::seat_passes::awaiting_close_confirmation(
+            row,
+            owner,
+            seat_aliases,
+            &mut project_matches,
+            |by| root.is_some_and(|r| crate::actuator::is_project_lead_with_aliases(r, proj, by, seat_aliases)),
+        ) {
+            // A held proposal with no readable `at` still waits for the lead; its age reads as now's.
+            return Some(row["close_proposal"]["at"].as_f64().filter(|at| at.is_finite()).unwrap_or(now));
+        }
     }
     if cured_waiting_version(row, rules, waits, now) {
         return Some(row["observed"]["ts"].as_f64().filter(|ts| ts.is_finite()).unwrap_or(now));
+    }
+    if let Some(at) = root.and_then(|r| crate::verbs::selfclose::live_cure_ready_to_end_at(r, row, Duration::from_secs(30))) {
+        return Some(at);
     }
     None
 }
@@ -176,10 +188,9 @@ impl Finished {
         Finished { rules, waits: VersionWaits::new(), seat_aliases, root: root.to_path_buf(), now }
     }
 
-    /// Whether a word or a date on `row` keeps it from being begun, by this pass's rules and clock: the offer judge's holds
-    /// but for placement and stand-down, which the caller answers.
     pub fn held(&self, row: &Map<String, Value>) -> bool {
         self.rules.held_apart_why(row, self.now).is_some()
+            || crate::close_proposal::proposal_unanswered(row, Some(&self.root), &self.seat_aliases)
     }
 
     pub fn row(&self, row: &Map<String, Value>) -> bool {

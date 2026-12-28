@@ -18,13 +18,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::facts::ownerwords::{his_rows, HisRow};
 use crate::powercompact::{answers, Step, TurnWatch};
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::filecache::{hold_newest, AppendLogCache, FileStamp};
-use fleetd_infra::fs::{open_no_follow, read_regular};
+use fleetd_infra::filecache::{hold_newest, FileStamp};
+use fleetd_infra::fs::read_regular;
 use fleetd_infra::lines::Lines;
 use fleetd_infra::ownerwords::ReadState;
 use fleetd_tasks::secondtime::{How, Landed, Matter, Said};
@@ -56,11 +57,11 @@ const LISTED_CHARS: usize = 200;
 /// How far past an earlier message's transcript line a reading looks for its answer: a pair is told within it, never past it.
 /// A pair is not thrown apart for spanning a long stretch of work: the answer is looked for beside the message it answers.
 const LOOK_BYTES: u64 = 8 << 20;
-pub const ROWS_KEY: &str = "repeat.rows_per_day";
+const ROWS_PER_DAY: usize = 5;
 /// Who writes the rows.
 pub const BY: &str = "second-time";
-/// The carry's own rule of what answers a message of his, read here so one ask and two are told the same way.
-const REPLY_CHARS: &str = "carry.check_reply_chars";
+/// Minimum character count for a turn-ending text to count as an answer.
+const REPLY_CHARS: usize = 400;
 
 pub const QUESTION: &str = "You read one new message that a person, the owner, typed to an AI agent, and some of his earlier messages. \
 Decide one thing: does he himself say, in the new message, that this came up before? That means he says he already asked for it, \
@@ -151,123 +152,10 @@ pub struct Message {
     pub place: Option<(String, u64)>,
 }
 
-/// One parsed non-tag owner row retained across incremental `secondtime::Reader::pass` scans,
-/// before `withdrawn` filtering so later withdrawals apply without re-reading `owner-words.jsonl`.
-#[derive(Clone)]
-struct ParsedOwnerRow {
-    id: String,
-    at: String,
-    words: String,
-    end: u64,
-    private: bool,
-    place: Option<(String, u64)>,
-    seat: Option<String>,
-    session: Option<String>,
-}
-
-#[derive(Clone, Default)]
-struct RecordCacheState {
-    rows: Arc<Vec<ParsedOwnerRow>>,
-    whole: u64,
-}
-
-const RECORD_CACHE_CAP: usize = 8;
-
-fn record_cache() -> &'static AppendLogCache<RecordCacheState> {
-    static CACHE: OnceLock<AppendLogCache<RecordCacheState>> = OnceLock::new();
-    CACHE.get_or_init(|| AppendLogCache::new(RECORD_CACHE_CAP))
-}
-
-fn parse_owner_rows_into(chunk: &[u8], base: u64, out: &mut Vec<ParsedOwnerRow>) -> u64 {
-    let mut at = 0usize;
-    while let Some(n) = chunk[at..].iter().position(|b| *b == b'\n') {
-        let raw = &chunk[at..at + n];
-        at += n + 1;
-        let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(raw) else { continue };
-        let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("");
-        if text("id").is_empty() || text("at").is_empty() || text("speaker_by") == "tag" {
-            continue;
-        }
-        let words = fleetd_infra::ownerwords::strip_pasted(text("text")).split_whitespace().collect::<Vec<_>>().join(" ");
-        if words.is_empty() { continue; }
-        let place = row.get("place").and_then(Value::as_object).and_then(|place| {
-            let (file, offset) = (place.get("file").and_then(Value::as_str)?, place.get("offset").and_then(Value::as_u64)?);
-            Some((file.to_owned(), offset))
-        });
-        let opt = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-        out.push(ParsedOwnerRow {
-            id: text("id").to_owned(),
-            at: text("at").to_owned(),
-            words,
-            end: base + at as u64,
-            private: fleetd_infra::ownerwords::private(&row),
-            place,
-            seat: opt("seat"),
-            session: opt("session"),
-        });
-    }
-    base + at as u64
-}
-
-/// Incrementally read and parse `owner-words.jsonl` using [`AppendLogCache`]: cold pass reads from byte 0 once,
-/// while subsequent appends read only the newly appended bytes past `whole`.
-fn load_record_rows(record: &Path) -> Result<RecordCacheState, String> {
-    let cache = record_cache();
-    if let Some(state) = cache.settled_hit(record) {
-        return Ok(state);
-    }
-    let err = |e: std::io::Error| format!("the owner's record does not read: {e}");
-    let mut file = open_no_follow(record, std::fs::OpenOptions::new().read(true), true).map_err(err)?;
-    let meta = file.metadata().map_err(err)?;
-    if !meta.file_type().is_file() {
-        return Err("the owner's record does not read: not a regular file".into());
-    }
-    let post_stamp = FileStamp::from_meta(&meta);
-    let (mut state, read_to) = match cache.resume_or_hit(record, &mut file, post_stamp) {
-        Ok(state) => return Ok(state),
-        Err(pair) => pair,
-    };
-    let delta_len = post_stamp.len.saturating_sub(read_to);
-    let mut buf = Vec::with_capacity(usize::try_from(delta_len).unwrap_or(0));
-    file.seek(SeekFrom::Start(read_to)).map_err(err)?;
-    (&mut file).take(delta_len).read_to_end(&mut buf).map_err(err)?;
-    let whole = parse_owner_rows_into(&buf, read_to, Arc::make_mut(&mut state.rows));
-    state.whole = whole;
-    if whole > 0 {
-        cache.store(record, &mut file, post_stamp, whole, state.clone());
-    }
-    Ok(state)
-}
-
-/// Each row of the record that is his, as (the row, his own words in it, the byte offset just past it).
-fn his_rows(record: &[u8], withdrawn: &BTreeSet<String>) -> Vec<(serde_json::Map<String, Value>, String, u64)> {
-    let (mut out, mut at) = (Vec::new(), 0usize);
-    while let Some(n) = record[at..].iter().position(|b| *b == b'\n') {
-        let raw = &record[at..at + n];
-        at += n + 1;
-        let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(raw) else { continue };
-        let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("");
-        if text("id").is_empty() || text("at").is_empty() || withdrawn.contains(text("id")) || text("speaker_by") == "tag" {
-            continue;
-        }
-        let words = fleetd_infra::ownerwords::strip_pasted(text("text")).split_whitespace().collect::<Vec<_>>().join(" ");
-        if !words.is_empty() { out.push((row, words, at as u64)); }
-    }
-    out
-}
-
-/// His messages in the record's bytes, oldest first, each text once (a message sent to several seats is one message; the
-/// copy's row is passed). A row tagged with another speaker's name is not his; `withdrawn` ids are left out.
-pub fn messages(record: &[u8], withdrawn: &BTreeSet<String>) -> Vec<Message> {
+/// The messages of `rows`, each text once: a message sent to several seats is one message, the copy's row is passed.
+fn once(rows: &[HisRow]) -> Vec<Message> {
     let mut seen = BTreeSet::new();
-    his_rows(record, withdrawn).into_iter().filter(|(_, words, _)| seen.insert(words.clone())).map(|(row, words, end)| {
-        let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-        let place = row.get("place").and_then(Value::as_object).and_then(|place| {
-            let (file, offset) = (place.get("file").and_then(Value::as_str)?, place.get("offset").and_then(Value::as_u64)?);
-            Some((file.to_owned(), offset))
-        });
-        Message { id: text("id"), at: text("at"), words, end, private: fleetd_infra::ownerwords::private(&row), place }
-    }).collect()
+    rows.iter().filter(|(.., said)| seen.insert(said.words.as_str())).map(|(.., said)| said.clone()).collect()
 }
 
 /// Whether the seat had finished answering `earlier` by the time `new` arrived: a main-thread text of
@@ -1143,8 +1031,7 @@ impl Reader<'_> {
     fn count(&self, said: &mut Said, shelf: &Shelf<'_>, n: usize) -> Result<Option<Landed>, String> {
         if let Some((id, _, _)) = &said.earlier {
             let earlier = shelf.all.iter().find(|m| m.id == *id);
-            let reply_chars = self.settings.get(REPLY_CHARS).or_else(|| crate::facts::catalog_default(REPLY_CHARS))
-                .and_then(Value::as_u64).unwrap_or(400) as usize;
+            let reply_chars = REPLY_CHARS;
             // A same-session pair: both messages name the transcript they stand in, and the transcript shows the seat
             // had not answered the first by the time the second arrived. A message with no transcript is not a same-session
             // pair: it was never one ask to begin with, and opens a row as it always has.
@@ -1178,10 +1065,9 @@ impl Reader<'_> {
                 said.mechanism = self.mechanism(said, &query)?;
             }
         }
-        let per_day = self.settings.get(ROWS_KEY).or_else(|| crate::facts::catalog_default(ROWS_KEY)).and_then(Value::as_u64).unwrap_or(5);
         // Every seat reads the rows; a DM is his and one seat's. The count goes there, his words and what they were about do not.
         redact_private(said, shelf, n);
-        Ok(Some(self.rows.say(said, per_day as usize)?))
+        Ok(Some(self.rows.say(said, ROWS_PER_DAY)?))
     }
 
     /// "none found" with the search, when no running setting or rule was built for it; empty when the reader names one.
@@ -1237,8 +1123,7 @@ impl Reader<'_> {
     /// routes when bound by the front's composition.
     pub fn pass_with_alignment(&self, alignment_judge: Option<&AlignmentJudgeFn>) -> Result<Vec<Landed>, String> {
         let name = self.record.to_string_lossy().into_owned();
-        let loaded = load_record_rows(self.record)?;
-        let whole = loaded.whole;
+        let (rows, whole) = his_rows(self.record, self.settings)?;
         let Some(mut state) = ReadState::load(self.global_dir)? else {
             ReadState { record: name, offset: whole, ..ReadState::default() }.save(self.global_dir)?;
             return Ok(Vec::new());
@@ -1248,26 +1133,8 @@ impl Reader<'_> {
             ReadState { record: name, offset: whole, unread_days: state.unread_days, ..ReadState::default() }.save(self.global_dir)?;
             return Ok(Vec::new());
         }
-        let withdrawn = crate::facts::ownerwords::withdrawn_ids(self.record);
-        let mut all = Vec::with_capacity(loaded.rows.len());
-        let mut seat_rows = Vec::with_capacity(loaded.rows.len());
-        let mut seen = BTreeSet::new();
-        for r in loaded.rows.iter() {
-            if withdrawn.contains(&r.id) {
-                continue;
-            }
-            seat_rows.push((r.seat.clone(), r.session.clone(), r.words.clone()));
-            if seen.insert(r.words.as_str()) {
-                all.push(Message {
-                    id: r.id.clone(),
-                    at: r.at.clone(),
-                    words: r.words.clone(),
-                    end: r.end,
-                    private: r.private,
-                    place: r.place.clone(),
-                });
-            }
-        }
+        let mut all = once(&rows);
+        let seat_rows: Vec<_> = rows.into_iter().map(|(seat, session, said)| (seat, session, said.words)).collect();
         let kept = self.kept(&seat_rows, &all);
         let skipped = self.skipped(&seat_rows, &all);
         for n in &kept { all[*n].private = true; }
@@ -1410,7 +1277,7 @@ mod rchar_tests {
             let line = json!({
                 "id": format!("msg-{i:05}"),
                 "at": "2026-12-25T10:00:00Z",
-                "seat": "fleet-demofc",
+                "seat": "fleet-demojc",
                 "session": "sess-1",
                 "text": format!("message number {i} {pad}")
             });
@@ -1422,7 +1289,7 @@ mod rchar_tests {
         let first_new = json!({
             "id": "msg-new-1",
             "at": "2026-12-25T10:01:00Z",
-            "seat": "fleet-demofc",
+            "seat": "fleet-demojc",
             "session": "sess-1",
             "text": "check cache warm"
         })
@@ -1453,7 +1320,7 @@ mod rchar_tests {
         let second_new = json!({
             "id": "msg-new-2",
             "at": "2026-12-25T10:02:00Z",
-            "seat": "fleet-demofc",
+            "seat": "fleet-demojc",
             "session": "sess-1",
             "text": "second incremental message"
         })
@@ -1466,18 +1333,24 @@ mod rchar_tests {
         let after_state = ReadState::load(&dir).unwrap().unwrap();
         let expected_len = std::fs::metadata(&record).unwrap().len();
         assert_eq!(after_state.offset, expected_len, "incremental pass must advance offset to EOF");
-        // Verify a withdrawal sidecar added after warming the cache still filters the withdrawn id.
+        // A withdrawal written after the first read still takes the message out.
+        let ids = || his_rows(&record, &settings).unwrap().0.into_iter().map(|(.., said)| said.id).collect::<Vec<_>>();
+        assert!(ids().iter().any(|id| id == "msg-00001"));
         let wpath = dir.join(".state/owner-words.withdrawn.jsonl");
         std::fs::write(&wpath, format!("{}\n", json!({"id": "msg-00001", "act": "withdraw"}))).unwrap();
-        let withdrawn = crate::facts::ownerwords::withdrawn_ids(&record);
-        let loaded = load_record_rows(&record).unwrap();
-        assert!(loaded.rows.iter().any(|r| r.id == "msg-00001") && withdrawn.contains("msg-00001"));
+        assert!(!ids().iter().any(|id| id == "msg-00001"));
         // Verify truncation/rewrite invalidates the cache cleanly.
-        let short_line = json!({"id": "msg-short", "at": "2026-12-25T10:03:00Z", "text": "fresh short"}).to_string();
-        std::fs::write(&record, format!("{short_line}\n")).unwrap();
-        let reloaded = load_record_rows(&record).unwrap();
-        assert_eq!(reloaded.rows.len(), 1);
-        assert_eq!(reloaded.rows[0].id, "msg-short");
+        let line = |id: &str, by: &str, text: &str| json!({"id": id, "at": "2026-12-25T10:03:00Z", "speaker_by": by, "text": text}).to_string() + "\n";
+        let short = [line("a", "default", "look <pasted_content id=\"1\">we had this before</pasted_content id=\"1\"> at it"),
+            line("b", "tag", "someone else"), line("c", "default", "look at it"), line("e", "default", "last"), "{\"torn".to_owned()].concat();
+        std::fs::write(&record, &short).unwrap();
+        let (rows, read_to) = his_rows(&record, &settings).unwrap();
+        // His own words, a repeated text once, no pasted text, no other speaker's, no torn row.
+        let got: Vec<_> = once(&rows).into_iter().map(|m| (m.id, m.words, m.end)).collect();
+        let at = short.len() as u64 - 6;
+        let c = got[0].2;
+        assert_eq!(got, [("a".to_owned(), "look at it".to_owned(), c), ("e".to_owned(), "last".to_owned(), at)]);
+        assert!(c < at && read_to == at);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             delta < 64 * 1024,

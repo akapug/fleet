@@ -19,38 +19,18 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const USAGE: &str = "usage: fab goal add TITLE... --owner SEAT --words-ref REF (--act TEXT (--due WHEN|--recheck DUR) | --from ID) [--why TEXT] [--project NAME] [--priority RANK] [--force-new --because TEXT]\n       fab goal propose ID | revise ID | measure ID KEY --pass VALUE|--fail VALUE --how CMD [--ref REF]\n       fab goal report ID POST | supersede ID --owner-ref REF [--by ID]\n       fab goal show ID [--json] | list --criteria [--all|--done] [--json] | cycle [--since WHEN|--days N] [--json] | sync\n       fab goal reconcile --cursor SHA256 (admitted seats.manage operator; completes only a proved durable intent)\nadd reads WORDS: then CRITERIA: on stdin. Each criterion is '- outcome :: proof'; exactly one '-!' tests his why.\nrevise reads CRITERIA: only. Approval, evidence after that approval, closed children and an actual report are required for done.";
 
-struct Knobs {
-    max_criteria: usize,
-    text_max: usize,
-    proof_max: usize,
-    words_max: usize,
-    ref_max: usize,
-    why_max: usize,
-    field_max: usize,
-    card_context_max: usize,
-}
-
-impl Knobs {
-    fn of(v: &Map<String, Value>) -> Self {
-        let get = |k: &str, def: usize| {
-            v.get(k)
-                .and_then(Value::as_u64)
-                .map(|n| n as usize)
-                .filter(|&n| n > 0)
-                .unwrap_or(def)
-        };
-        Self {
-            max_criteria: get("goals.max_criteria", 7),
-            text_max: get("goals.text_max", 200),
-            proof_max: get("goals.proof_max", 300),
-            words_max: get("goals.words_max", 6000),
-            ref_max: get("goals.ref_max", 300),
-            why_max: get("goals.why_max", 1200),
-            field_max: get("goals.field_max", 600),
-            card_context_max: get("goals.card_context_max", 4000),
-        }
-    }
-}
+/// What one goal may hold, in characters. A goal is read whole on one owner card, so its words stay short.
+/// Criteria: more than seven is no longer one goal.
+const MAX_CRITERIA: usize = 7;
+const TEXT_MAX: usize = 200;
+const PROOF_MAX: usize = 300;
+const WORDS_MAX: usize = 6000;
+const REF_MAX: usize = 300;
+const WHY_MAX: usize = 1200;
+/// A measured value, and how it was measured.
+const FIELD_MAX: usize = 600;
+/// An owner card's context holds no more (the card's own bound).
+const CARD_CONTEXT_MAX: usize = 4000;
 
 fn check_field_max(text: &str, limit: usize, over: &str) -> Result<(), String> {
     if text.chars().count() > limit {
@@ -192,14 +172,10 @@ fn build_criteria(
     version: u64,
     prior: &[Value],
     mut next_key: u64,
-    knobs: &Knobs,
 ) -> Result<(Vec<Value>, u64), String> {
     let why_count = parsed.iter().filter(|c| c.why_test).count();
-    if parsed.is_empty() || parsed.len() > knobs.max_criteria || why_count != 1 {
-        return Err(
-            "give at least one criterion, within goals.max_criteria, exactly one marked -! for his why"
-                .into(),
-        );
+    if parsed.is_empty() || parsed.len() > MAX_CRITERIA || why_count != 1 {
+        return Err(format!("give at least one criterion, at most {MAX_CRITERIA}, exactly one marked -! for his why"));
     }
     let mut old_map: BTreeMap<(String, String, bool), Value> = BTreeMap::new();
     for c in prior {
@@ -214,8 +190,8 @@ fn build_criteria(
     let mut out = Vec::with_capacity(parsed.len());
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for c in parsed {
-        check_field_max(c.text.as_str(), knobs.text_max, "criterion text exceeds goals.text_max")?;
-        check_field_max(c.proof.as_str(), knobs.proof_max, "criterion proof exceeds goals.proof_max")?;
+        check_field_max(c.text.as_str(), TEXT_MAX, "criterion text exceeds 200 characters")?;
+        check_field_max(c.proof.as_str(), PROOF_MAX, "criterion proof exceeds 300 characters")?;
         if !seen.insert(c.text.to_lowercase()) {
             return Err("repeated criterion".into());
         }
@@ -252,7 +228,7 @@ fn open_cards(root: &Path, st: &Settings) -> Result<Cards, String> {
     cards.max_options = st.max_options;
     cards.citations = st.citations;
     cards.citation_due_h = st.citation_due_h;
-    cards.set_command_words(st.refuse_pasted_command, &st.needs_command_words);
+    cards.refuse_commands = st.refuse_pasted_command;
     cards
         .book
         .read()
@@ -466,7 +442,7 @@ fn entry(r: &Record, row: &Row, cards: &Cards) -> Value {
 
 /// The words and options of the card that asks the owner to approve `goal`, or why there can be none. A verb that writes the
 /// goal first asks this first, so a refused card never leaves a goal behind that waits on it.
-fn card_text(cards: &Cards, title: &str, goal: &Map<String, Value>, knobs: &Knobs) -> Result<(String, Vec<Value>), String> {
+fn card_text(cards: &Cards, title: &str, goal: &Map<String, Value>) -> Result<(String, Vec<Value>), String> {
     let words = goal.get("words").and_then(Value::as_str).unwrap_or("");
     let crit_lines: Vec<String> = goal
         .get("criteria")
@@ -483,7 +459,7 @@ fn card_text(cards: &Cards, title: &str, goal: &Map<String, Value>, knobs: &Knob
         })
         .collect();
     let context = format!("WORDS:\n{words}\n\nCRITERIA:\n{}", crit_lines.join("\n"));
-    check_field_max(context.as_str(), knobs.card_context_max, "criteria do not fit one owner card")?;
+    check_field_max(context.as_str(), CARD_CONTEXT_MAX, "criteria do not fit one owner card")?;
     let options = vec![json!({
         "key": "yes",
         "label": "Yes, done means these",
@@ -501,7 +477,6 @@ fn propose_card(
     cards: &mut Cards,
     row: &Row,
     by: &str,
-    knobs: &Knobs,
     revise: bool,
 ) -> Result<(Row, bool), String> {
     let goal = row
@@ -513,7 +488,7 @@ fn propose_card(
     let refs = vec![rid.clone(), format!("goal-criteria:v{version}")];
     let title = s(row, "title").to_owned();
     let owner = s(row, "owner").to_owned();
-    let (context, options) = card_text(cards, &title, goal, knobs)?;
+    let (context, options) = card_text(cards, &title, goal)?;
 
     let carries = |cand: &Row| {
         cand.get("title").and_then(Value::as_str) == Some(title.as_str())
@@ -620,8 +595,8 @@ pub(crate) fn locate_chat_row(t: &Tasks, ref_id: &str, verb: &str) -> Result<(Ro
     Ok((found, room))
 }
 
-fn verify_owner_word(t: &Tasks, cards: &Cards, row: &Row, ref_id: &str, knobs: &Knobs) -> Result<Value, String> {
-    check_field_max(ref_id, knobs.ref_max, "owner reference exceeds goals.ref_max")?;
+fn verify_owner_word(t: &Tasks, cards: &Cards, row: &Row, ref_id: &str) -> Result<Value, String> {
+    check_field_max(ref_id, REF_MAX, "owner reference exceeds 300 characters")?;
     let goal = row
         .get("goal")
         .and_then(Value::as_object)
@@ -764,6 +739,7 @@ pub(crate) fn run(
     }
 }
 
+/// native-only: goals, which only the native record holds
 fn execute(
     t: &Tasks,
     p: &Parsed,
@@ -785,7 +761,6 @@ fn execute(
         return Ok(());
     }
 
-    let knobs = Knobs::of(&crate::resident::values(t.root()));
     t.with_record(|r| {
         r.refresh()?;
         let mut cards = open_cards(r.root(), &r.settings)?;
@@ -909,12 +884,12 @@ fn execute(
                     );
                 }
                 let (words_text, parsed_criteria) = body_sections(body, true)?;
-                check_field_max(words_text.as_str(), knobs.words_max, "goal words exceeds configured limit")?;
-                check_field_max(words_ref.as_str(), knobs.ref_max, "goal ref exceeds configured limit")?;
+                check_field_max(words_text.as_str(), WORDS_MAX, "goal words exceed 6000 characters")?;
+                check_field_max(words_ref.as_str(), REF_MAX, "goal ref exceeds 300 characters")?;
                 if let Some(w) = p.opts.get("--why") {
-                    check_field_max(w, knobs.why_max, "goal why exceeds configured limit")?;
+                    check_field_max(w, WHY_MAX, "goal why exceeds 1200 characters")?;
                 }
-                let (criteria, next_key) = build_criteria(&parsed_criteria, 1, &[], 1, &knobs)?;
+                let (criteria, next_key) = build_criteria(&parsed_criteria, 1, &[], 1)?;
                 if p.switches.contains("--force-new") && !p.opts.contains_key("--because") {
                     return Err("--force-new requires --because".into());
                 }
@@ -974,7 +949,7 @@ fn execute(
                     "superseded": Value::Null,
                 });
                 let carded = old.as_ref().map_or(title.as_str(), |row| s(row, "title"));
-                card_text(&cards, carded, goal_obj.as_object().expect("made as one"), &knobs)?;
+                card_text(&cards, carded, goal_obj.as_object().expect("made as one"))?;
                 let written = if let Some(existing) = old {
                     let mut new = existing.clone();
                     new.insert("criteria_goal".into(), Value::Bool(true));
@@ -1016,7 +991,7 @@ fn execute(
                     rec.insert("id".into(), Value::from(format!("task/{}", top + 1)));
                     append(r, rec, "add", by, Value::Null, None, false).map_err(stop_text)?
                 };
-                let (proposed, _) = propose_card(t, r, &mut cards, &written, by, &knobs, false)?;
+                let (proposed, _) = propose_card(t, r, &mut cards, &written, by, false)?;
                 let card_id = proposed
                     .get("goal")
                     .and_then(|g| g.get("card"))
@@ -1067,7 +1042,7 @@ fn execute(
                 }
                 match sub {
                     "propose" => {
-                        let (_, changed) = propose_card(t, r, &mut cards, &row, by, &knobs, false)?;
+                        let (_, changed) = propose_card(t, r, &mut cards, &row, by, false)?;
                         if !changed {
                             say.out(&said(s(&row, "id"), "bound to this criteria card"));
                             return Ok(());
@@ -1099,13 +1074,13 @@ fn execute(
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
                         let (revised, next_key) =
-                            build_criteria(&parsed_crit, cur_ver + 1, prior, cur_next, &knobs)?;
+                            build_criteria(&parsed_crit, cur_ver + 1, prior, cur_next)?;
                         if revised == prior {
                             if card.is_some_and(|c| goal.get("card_rev").and_then(Value::as_i64) == card_rev(c)) {
                                 say.out(&said(s(&row, "id"), "at these criteria"));
                                 return Ok(());
                             }
-                            propose_card(t, r, &mut cards, &row, by, &knobs, true)?;
+                            propose_card(t, r, &mut cards, &row, by, true)?;
                             say.out(&format!("{} criteria card reconciled", s(&row, "id")));
                             return Ok(());
                         }
@@ -1115,11 +1090,11 @@ fn execute(
                         new_goal.insert("next_key".into(), Value::from(next_key));
                         new_goal.insert("criteria_version".into(), Value::from(cur_ver + 1));
                         new_goal.insert("card_rev".into(), Value::Null);
-                        card_text(&cards, s(&row, "title"), &new_goal, &knobs)?;
+                        card_text(&cards, s(&row, "title"), &new_goal)?;
                         new.insert("goal".into(), Value::Object(new_goal));
                         let saved = append(r, new, "revise", by, Value::from("revise criteria"), Some(row), false)
                             .map_err(stop_text)?;
-                        propose_card(t, r, &mut cards, &saved, by, &knobs, true)?;
+                        propose_card(t, r, &mut cards, &saved, by, true)?;
                         say.out(&format!("{} revise recorded", s(&saved, "id")));
                         Ok(())
                     }
@@ -1140,12 +1115,12 @@ fn execute(
                         let ref_opt = p.opts.get("--ref").map(String::as_str);
                         check_field_max(
                             val_str,
-                            knobs.field_max,
-                            &format!("{} exceeds goals.field_max", if has_pass { "--pass" } else { "--fail" }),
+                            FIELD_MAX,
+                            &format!("{} exceeds 600 characters", if has_pass { "--pass" } else { "--fail" }),
                         )?;
-                        check_field_max(how_str, knobs.field_max, "--how exceeds goals.field_max")?;
+                        check_field_max(how_str, FIELD_MAX, "--how exceeds 600 characters")?;
                         if let Some(rf) = ref_opt {
-                            check_field_max(rf, knobs.ref_max, "--ref exceeds goals.ref_max")?;
+                            check_field_max(rf, REF_MAX, "--ref exceeds 300 characters")?;
                         }
                         let mut new = row.clone();
                         let mut new_goal = goal.clone();
@@ -1154,7 +1129,7 @@ fn execute(
                             let rf = ref_opt.ok_or_else(|| {
                                 "reopening done requires --fail --ref to his later word".to_owned()
                             })?;
-                            let said_word = verify_owner_word(t, &cards, &row, rf, &knobs)?;
+                            let said_word = verify_owner_word(t, &cards, &row, rf)?;
                             let mut reopen_item = said_word.as_object().cloned().unwrap_or_default();
                             reopen_item.insert("key".into(), Value::from(key.as_str()));
                             reopen_item.insert("report_ref".into(), new_goal.get("report_ref").cloned().unwrap_or(Value::Null));
@@ -1212,7 +1187,7 @@ fn execute(
                             .opts
                             .get("--owner-ref")
                             .ok_or_else(|| "supersede requires --owner-ref".to_owned())?;
-                        let said_word = verify_owner_word(t, &cards, &row, owner_ref, &knobs)?;
+                        let said_word = verify_owner_word(t, &cards, &row, owner_ref)?;
                         if let Some(by_id) = p.opts.get("--by") {
                             if by_id == s(&row, "id") || r.get(by_id).is_none() {
                                 return Err("--by must name another existing task".into());
@@ -1244,7 +1219,7 @@ fn execute(
                             return Err("only the accountable seat may report this goal".into());
                         }
                         let post_ref = &p.words[1];
-                        check_field_max(post_ref, knobs.ref_max, "report reference exceeds goals.ref_max")?;
+                        check_field_max(post_ref, REF_MAX, "report reference exceeds 300 characters")?;
                         let (post, room) = locate_chat_row(t, post_ref, "fab goal report")
                             .map_err(|_| "report must resolve to the accountable seat's actual chat post".to_owned())?;
                         if post.get("from").and_then(Value::as_str) != Some(by) || truthy(post.get("react")) {

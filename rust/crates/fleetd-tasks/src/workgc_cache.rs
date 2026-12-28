@@ -61,6 +61,7 @@ pub(super) struct FileStamp {
 }
 
 impl FileStamp {
+/// own-stamp: fold: the workgc cache's stamp is the identity as its own struct
     fn from_meta(md: &fs::Metadata) -> Self {
         Self {
             dev: md.dev(),

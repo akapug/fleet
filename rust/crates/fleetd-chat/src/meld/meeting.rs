@@ -7,8 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const STYLE: &str = "meeting.style";
 pub const STALL: &str = "meeting.stall_after_m";
-pub const ABANDON: &str = "meeting.abandon_after_h";
-pub const QUOTE: &str = "meeting.quote_rule";
+/// Hours of inactivity after which a meeting is abandoned.
+pub const ABANDON_AFTER_H: i64 = 24;
+/// Whether the meeting quote rule is enabled by default.
+pub const QUOTE_RULE: bool = true;
 /// `QUOTE_FLOOR`: the shortest quote the quote rule reads as a line of the change.
 pub const QUOTE_FLOOR: usize = 8;
 /// `ADVICE`: the advisor's three answers, closed.

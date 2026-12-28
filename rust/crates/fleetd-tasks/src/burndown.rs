@@ -192,7 +192,8 @@ struct Native {
     by_project: BTreeMap<String, LedgerRead>,
 }
 
-/// The record under the fleet's global dir, or None on a host that has written none yet.
+/// The record under the fleet's global dir, or None on a host that has written none yet. native-only: each row's
+/// history, line by line, which no fold keeps; a project it holds no row of is read from its routed ledger
 fn native(root: &Path) -> Result<Option<Native>, String> {
     use fleetd_infra::reading::{read, written_at, Unread};
     let path = root.join(crate::settings::Settings::load(root)?.ledger_file);
@@ -267,10 +268,6 @@ impl Native {
         let open = |read: &LedgerRead| read.1.values().filter(|s| s.as_str() == Some("open")).count() as i64;
         self.by_project.iter().filter(|(word, _)| !named.contains(word)).map(|(_, read)| open(read)).sum()
     }
-}
-
-pub fn figures(path: &Path, since: f64, now: f64) -> Result<Map<String, Value>, String> {
-    figures_of(events_of(path)?, path, since, now)
 }
 
 fn figures_of((events, status, size): LedgerRead, path: &Path, since: f64, now: f64) -> Result<Map<String, Value>, String> {
@@ -465,10 +462,6 @@ pub fn line(zone: &Zone, row: &Map<String, Value>) -> String {
         i("net"),
         zone_name(off)
     )
-}
-
-pub fn tick(path: &Path, projects: &[String], fab: &Path, now: f64, zone: &Zone) -> (i32, String, Option<Map<String, Value>>) {
-    tick_with(path, projects, fab, None, now, zone)
 }
 
 /// [`tick`] over the task record under `root`, the fleet's global dir, resolving each project through its registry.

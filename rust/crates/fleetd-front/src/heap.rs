@@ -205,7 +205,11 @@ pub fn pass(front: &HeapCensus, duties: &[Arc<dyn Duty>], release: Option<&str>,
     let mut line = line(front, duties, release, budget);
     // Only in a process whose allocator was started to profile: what each call site holds, beside what the census can name.
     if let Some(profile) = path.parent().and_then(|p| fleetd_infra::alloc::dump_heap_profile(&p.join("heap-profiles"))) {
-        line["heap_profile"] = profile.map_or_else(|e| json!({"error": e}), |p| json!(p));
+        let sites = profile.and_then(|p| Ok((fleetd_infra::heapsites::read(&p, Path::new("/proc/self/exe")).map_err(|e| e.to_string())?, p)));
+        line["heap_profile"] = match sites {
+            Ok((sites, at)) => by_site(&sites, &at),
+            Err(e) => json!({"error": e}),
+        };
     }
     if let Err(e) = append(path, max_bytes, &line) {
         line["write_error"] = json!(format!("{}: {e}", path.display()));
@@ -213,6 +217,27 @@ pub fn pass(front: &HeapCensus, duties: &[Arc<dyn Duty>], release: Option<&str>,
     front.keep(line.clone());
     line
 }
+
+/// The profile's reading: what each crate holds, and the biggest call sites one by one. `unnamed_bytes` is what no fleet
+/// function was on the stack for.
+fn by_site(sites: &[fleetd_infra::heapsites::Site], profile: &Path) -> Value {
+    let mut crates: std::collections::BTreeMap<&str, u64> = Default::default();
+    for site in sites {
+        *crates.entry(site.owner().unwrap_or_default()).or_default() += site.bytes;
+    }
+    let unnamed = crates.remove("").unwrap_or(0);
+    json!({
+        "path": profile,
+        "named_bytes": crates.values().sum::<u64>(),
+        "unnamed_bytes": unnamed,
+        "crates": crates,
+        "sites": sites.iter().take(SITES_NAMED).collect::<Vec<_>>(),
+        "other_sites": sites.len().saturating_sub(SITES_NAMED),
+    })
+}
+
+/// The call sites one census line names one by one; the rest are in their crate's sum.
+const SITES_NAMED: usize = 100;
 
 /// A census line's write failure (`write_error`, set by [`pass`]), or None for a line that reached its file.
 pub fn write_error(line: &Value) -> Option<String> {
@@ -410,6 +435,7 @@ pub(crate) struct FrontCaches<'a> {
     pub pager: &'a Arc<Pager>,
     pub meter: &'a Arc<Meter>,
     pub recorder: &'a Arc<OnceLock<Recorder>>,
+    pub refusal_notice: &'a Arc<crate::refusal_notice::RefusalNotice>,
     pub routes_len: usize,
     pub settings: &'a Settings,
 }
@@ -505,6 +531,19 @@ pub(crate) fn register_front(census: &HeapCensus, c: FrontCaches<'_>) {
             None,
             None,
             "routes.table_x_reasons",
+        )
+    });
+    let rn_told = Arc::downgrade(c.refusal_notice);
+    census.register(move || {
+        let entries = rn_told.upgrade().map_or(0, |r| r.census_count());
+        reading(
+            "refusal_notice.told",
+            "refusal_notice.rs:RefusalNotice::told",
+            entries,
+            Some(crate::refusal_notice::MAX_LATCH),
+            None,
+            None,
+            "refusal_notice.max_latch",
         )
     });
     let m_callers = Arc::downgrade(c.meter);
@@ -643,6 +682,42 @@ pub(crate) fn register_front(census: &HeapCensus, c: FrontCaches<'_>) {
     });
 
     census.register(crate::autoswitch_pass_census_reading);
+
+    census.register(|| {
+        let c = crate::proxyusage::notary_witness_loop_census();
+        reading(
+            "notary.witness_loop.seen",
+            "notary/witness.rs:SeatWitnessLoop::seen",
+            c.seen_entries,
+            None,
+            Some(c.seen_bytes),
+            None,
+            "notary.seats",
+        )
+    });
+    census.register(|| {
+        let c = crate::proxyusage::notary_witness_loop_census();
+        reading(
+            "notary.witness_loop.refused",
+            "notary/witness.rs:SeatWitnessLoop::refused",
+            c.refused_entries,
+            Some(crate::notary::witness::REFUSED_GAP_CAP),
+            Some(c.refused_bytes),
+            None,
+            "notary.witness_refused_gap_cap",
+        )
+    });
+    census.register(|| {
+        reading(
+            "notary.witness_loop.scanned_heads",
+            "notary/witness.rs:ScannedLog::heads",
+            0,
+            None,
+            None,
+            None,
+            "per call, dropped before pass ends",
+        )
+    });
 }
 
 /// Register the console's bounded `RoomRows::held` cache using a `Weak` handle so `HeapCensus` owns no reference cycle.

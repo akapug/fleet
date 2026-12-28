@@ -5,7 +5,7 @@ use serde_json::Value;
 
 /// How many times its width a seat's working and parked helpers may reach together (`subagent_cap.waiting_ceiling_x`); 1 where a
 /// parked one holds a lane (`subagent_cap.waiting_holds_lane`). Accepts the shipped keyed words list
-/// (`["*=2", "qwen4=1", "fleet-demojc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > shipped default 2) or a legacy scalar.
+/// (`["*=2", "qwen4=1", "fleet-demonc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > shipped default 2) or a legacy scalar.
 pub fn parked_x(holds_lane: bool, raw: &Value, seat: Option<&str>, family: Option<&str>, family_word: impl Fn(&str) -> String) -> f64 {
     if holds_lane {
         return 1.0;
@@ -124,8 +124,32 @@ pub fn stated_kind(brief: &str) -> Option<String> {
     (!word.is_empty()).then(|| word.chars().take(40).collect())
 }
 
+/// The command forms helpers were most often refused for, each said as the way that passes: the fleet physics block of an in-agent helper and the first words of a started one both carry it.
+pub const HELPER_PASSING_FORMS: &str = "Search with `git grep`, never a recursive find or grep over ~/.fleet or home; never `cd $(...)`; edit in a claimed lane (`fab work claim LANE`), commit with plain `git commit`, never make up a `user.email`.";
+
+pub fn helper_lessons(dir: Option<&std::path::Path>) -> String {
+    let rust = dir.and_then(|d| d.ancestors().find(|a| a.join(".git").exists()))
+        .is_some_and(|top| top.join("Cargo.toml").is_file() || top.join("rust/Cargo.toml").is_file());
+    let mut said = "Grep all callers, tests too, before changing a signature. Red without the cure, then green, by job number.".to_string();
+    if rust {
+        said.push_str(" Rust: a log not naming your test ran nothing; inline: `cargo test -p CRATE --lib`.");
+    }
+    said
+}
+
+/// The value of a `PART:` that follows its row in one line (`task/N. PART: <word>`); `PART:` anywhere else in a line is prose.
+fn part_after_row(brief: &str) -> Option<&str> {
+    brief.match_indices("PART:").find_map(|(at, label)| {
+        let before = brief[..at].rsplit('\n').next().unwrap_or("").trim_end();
+        let word = before.trim_end_matches(['.', ',', ';', '*', '`']).rsplit([' ', '\t']).next().unwrap_or("");
+        let row = word.trim_start_matches(['*', '`', '(']).strip_prefix("task/")?;
+        let rest = brief[at + label.len()..].split('\n').next().unwrap_or("");
+        (!row.is_empty() && row.bytes().all(|b| b.is_ascii_digit())).then(|| rest.trim_start_matches([' ', '\t', '*', '`']))
+    })
+}
+
 pub fn stated_part(brief: &str) -> Option<String> {
-    let value = header_value(brief, "PART")?;
+    let value = header_value(brief, "PART").or_else(|| part_after_row(brief))?;
     let head = value.split(['|', ',', ';', '(', ')']).next().unwrap_or("").trim();
     let tok = head.split_whitespace().next().unwrap_or("");
     let tok = tok
@@ -194,5 +218,9 @@ mod tests {
         assert_eq!(stated_kind("KIND: cure"), Some("cure".into()));
         assert_eq!(stated_part("- PART: rules"), Some("rules".into()));
         assert_eq!(stated_part("The PART: rules of this row"), None);
+        // A brief that names its part right after its row, in one line.
+        assert_eq!(stated_part("KIND: cure. TASK: task/25790. PART: revert-one-step"), Some("revert-one-step".into()));
+        assert_eq!(stated_part("work task/25486, PART: health-deadline"), Some("health-deadline".into()));
+        assert_eq!(stated_part("its row is task/25281, not 15463; put PART: rails70-leg in the brief."), None);
     }
 }

@@ -1,16 +1,16 @@
 //! Session-bound owner-prompt classification for the transcript backfill.
 
 use fleetd_infra::filecache::FileStamp;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
-use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::{open_no_follow, read_regular};
+use fleetd_infra::fs::read_regular;
 use fleetd_infra::heap::Reading;
 use fleetd_infra::programtext::{fleet_nudge, UPKEEP_WIRES};
 pub(crate) use fleetd_infra::programtext::{machine_words, opens_a_machine_envelope, paste_inner, poster_mark};
@@ -33,8 +33,8 @@ enum Provenance {
 /// promptshape.py `OWNER_PROMPT_SOURCES`: the promptSource stamps of the owner's own pane keys. The one list every owner
 /// reader (the record's writers, the power-compact carry, the turn door) reads.
 pub(crate) const OWNER_PROMPT_SOURCES: &[&str] = &["typed", "queued", "suggestion_accepted"];
-const K_TYPED_WINDOW: &str = "punt.typed_window_s";
-const K_RELAY_WINDOW: &str = "resumeturn.relay_text_window_secs";
+const TYPED_WINDOW_S: f64 = 3600.0;
+const RELAY_WINDOW_S: f64 = 600.0;
 
 /// Python's `str.isspace` for one character (Rust's white space plus the four separators U+001C..U+001F).
 fn py_space(c: char) -> bool {
@@ -305,24 +305,20 @@ fn is_turn_opening_record(d: &Object, session: &str) -> bool {
         || d.get("isSidechain").is_some_and(truthy)
         || d.get("isMeta").is_some_and(truthy)
         || d.get("isCompactSummary").is_some_and(truthy)
-        || d.contains_key("toolUseResult")
+        || carries_tool_result(d)
     {
         return false;
     }
     let Some(msg) = d.get("message").and_then(Value::as_object) else {
         return false;
     };
-    if msg.get("role").and_then(Value::as_str) != Some("user") {
-        return false;
-    }
-    if let Some(Value::Array(blocks)) = msg.get("content") {
-        if !blocks.is_empty()
-            && blocks.iter().all(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-        {
-            return false;
-        }
-    }
-    true
+    msg.get("role").and_then(Value::as_str) == Some("user")
+}
+
+fn carries_tool_result(d: &Object) -> bool {
+    d.contains_key("toolUseResult")
+        || d.get("message").and_then(|m| m.get("content")).and_then(Value::as_array)
+            .is_some_and(|blocks| !blocks.is_empty() && blocks.iter().all(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")))
 }
 
 /// The turn closing at `Stop`, read once from the hook's own transcript tail (bounded by `punt.prompt_tail_bytes`, through
@@ -450,11 +446,42 @@ impl StopTurn {
             .any(|said| !said.is_empty() && said != marker)
     }
 
+    /// Ending a turn requires positive machine evidence, not merely a lack of proof that the owner spoke.
+    /// In particular a human delivery can be visible before it has the id and timestamp used for attribution.
+    pub(crate) fn restartable(&self, global: &Path, settings: &Settings) -> bool {
+        let open = self.opener();
+        let machine = injected_prompt(open) || Ledgers::new(global, settings).fleet_typed(
+            open.get("message").and_then(|m| m.get("content")), open.get("timestamp"), Some(&self.session),
+        ) == Some(true);
+        machine && !self.after.iter().any(|row| {
+            let Some(att) = row.get("attachment").and_then(Value::as_object) else { return false };
+            text(att, "type") == Some("queued_command") && (att.get("humanTurn").is_some_and(truthy) || !injected_prompt(att))
+        })
+    }
+
+    /// The record that opened the turn closing at Stop. [`StopTurn::read`] passes over the `isMeta` prompt a timer, a wake
+    /// or a hook opens a turn with, so `open` may be his message of an earlier turn: the prompt of its own standing after
+    /// `open` ([`StopTurn::ends_the_turn`]) is the record the search passed over, and this turn's opener. A record that
+    /// carries the turn's own promptId (a skill's body, a compaction's summary) opens nothing, and so does the harness's
+    /// end mark, so his own turn keeps `open`.
+    fn opener(&self) -> &Object {
+        self.after
+            .iter()
+            .rev()
+            .find(|d| {
+                self.ends_the_turn(d)
+                    && d.get("type").and_then(Value::as_str) == Some("user")
+                    && d.get("message").and_then(Value::as_object).and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user")
+                    && !carries_tool_result(d)
+            })
+            .unwrap_or(&self.open)
+    }
+
     /// Whether the turn is owner-present or machine-opened. When `admit_midturn` is true (`away.midturn_owner_present`),
     /// a proven owner `queued_command` attachment delivered inside the turn upgrades a machine-opened turn to `Owner`.
     pub(crate) fn provenance(&self, global: &Path, settings: &Settings, admit_midturn: bool) -> StopTurnProvenance {
         let ledgers = Ledgers::new(global, settings);
-        match ledgers.provenance(Some(&self.open)) {
+        match ledgers.provenance(Some(self.opener())) {
             Provenance::Owner => StopTurnProvenance::Owner,
             Provenance::Unknown => StopTurnProvenance::Unknown,
             Provenance::Machine => {
@@ -470,6 +497,332 @@ impl StopTurn {
             }
         }
     }
+
+    /// Whether `d`, written after the opening record, shows that turn over: the harness's end mark, or a prompt that is not
+    /// of it. A skill's body or a compaction's summary carries the turn's own promptId and no source; a tool's result opens
+    /// nothing and may carry an older id.
+    fn ends_the_turn(&self, d: &Object) -> bool {
+        if d.get("isSidechain").is_some_and(truthy) {
+            return false;
+        }
+        match text(d, "type") {
+            Some("system") => text(d, "subtype") == Some("turn_duration"),
+            Some("user") => !carries_tool_result(d)
+                && (text(d, "promptId").is_none_or(|id| text(&self.open, "promptId") != Some(id)) || d.get("promptSource").is_some_and(truthy)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn owner_opened_record_id(&self, global: &Path, settings: &Settings) -> Option<String> {
+        if self.after.iter().any(|d| self.ends_the_turn(d)) {
+            return None;
+        }
+        let ledgers = Ledgers::new(global, settings);
+        if ledgers.provenance(Some(&self.open)) != Provenance::Owner {
+            return None;
+        }
+        let words = self.prompt()?;
+        if mask_pasted(&words).trim_matches(py_space).is_empty() {
+            return None;
+        }
+        let row = ledgers.owner_row(&Value::Object(self.open.clone()))?;
+        row.get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ScratchSkipReason {
+    /// The record's `workspace`, `cwd`, `project`, or `workspace_roots` lies under a scratch/temp root.
+    Workspace,
+    /// The transcript file's own path lies under a scratch/temp root outside the estate root.
+    Transcript,
+    /// A Claude `projects/<encoded>` directory encodes a path under a scratch/temp root.
+    EncodedProject,
+}
+
+impl ScratchSkipReason {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace_under_scratch",
+            Self::Transcript => "transcript_under_scratch",
+            Self::EncodedProject => "encoded_project_under_scratch",
+        }
+    }
+}
+
+static SCRATCH_SKIP_WORKSPACE: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_SKIP_TRANSCRIPT: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_SKIP_ENCODED: AtomicU64 = AtomicU64::new(0);
+
+/// Record one prompt passed over because its session ran in a scratch or system temp folder,
+/// incrementing the process-wide per-reason counter so no exclusion happens in silence.
+pub(crate) fn note_scratch_skip(reason: ScratchSkipReason) {
+    let counter = match reason {
+        ScratchSkipReason::Workspace => &SCRATCH_SKIP_WORKSPACE,
+        ScratchSkipReason::Transcript => &SCRATCH_SKIP_TRANSCRIPT,
+        ScratchSkipReason::EncodedProject => &SCRATCH_SKIP_ENCODED,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Process-wide counts of prompts passed over for running under a scratch or system temp folder,
+/// keyed by reason label.
+#[cfg(test)]
+pub(crate) fn scratch_skip_counts() -> BTreeMap<&'static str, u64> {
+    BTreeMap::from([
+        (ScratchSkipReason::Workspace.label(), SCRATCH_SKIP_WORKSPACE.load(Ordering::Relaxed)),
+        (ScratchSkipReason::Transcript.label(), SCRATCH_SKIP_TRANSCRIPT.load(Ordering::Relaxed)),
+        (ScratchSkipReason::EncodedProject.label(), SCRATCH_SKIP_ENCODED.load(Ordering::Relaxed)),
+    ])
+}
+
+/// Configured and system scratch/temp roots used to exclude test/scratch sessions across every program
+/// (agy `history.jsonl`, Claude transcripts, and prompt-time recording).
+#[derive(Clone, Debug)]
+struct ScratchRoots {
+    /// Normalized (and canonicalized when extant) absolute scratch/temp roots.
+    roots: Vec<PathBuf>,
+    /// Subset of `roots` that do not contain `global_dir`, so a synthetic test estate rooted under
+    /// `std::env::temp_dir()` does not reject its own fake home solely by transcript path prefix while
+    /// a real estate under `/home/<user>/.fleet/_global` enforces every root on `transcript_path`.
+    transcript_roots: Vec<PathBuf>,
+    /// Claude `projects/<encoded>` directory prefixes for every root in `roots`.
+    encoded_roots: Vec<String>,
+}
+
+fn clean_abs_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+            Component::Prefix(_) => return None,
+        }
+    }
+    (out != Path::new("/")).then_some(out)
+}
+
+/// Canonicalize `cleaned` (already an absolute, lexically normalized path); if the leaf no longer
+/// exists on disk (e.g. a reaped scratch dir), canonicalize its deepest existing ancestor and
+/// re-append the remaining components so symlinks like `/tmp -> /private/tmp` or symlinked links into
+/// scratch still resolve.
+fn canonicalize_best_effort(cleaned: &Path) -> Option<PathBuf> {
+    if let Ok(real) = fs::canonicalize(cleaned) {
+        return (real != Path::new("/")).then_some(real);
+    }
+    let mut tail = Vec::new();
+    let mut cur = cleaned;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+        if let Ok(mut real) = fs::canonicalize(cur) {
+            for part in tail.into_iter().rev() {
+                real.push(part);
+            }
+            return (real != Path::new("/")).then_some(real);
+        }
+    }
+    None
+}
+
+fn encode_claude_project(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn glob_literal_prefix(pattern: &str) -> Option<PathBuf> {
+    let p = Path::new(pattern);
+    if !p.is_absolute() {
+        return None;
+    }
+    let mut prefix = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::RootDir => prefix.push(comp.as_os_str()),
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.contains('*') || s.contains('?') || s.contains('[') {
+                    break;
+                }
+                prefix.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                prefix.pop();
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    clean_abs_path(&prefix)
+}
+
+fn setting_text(settings: &Settings, key: &str) -> Option<String> {
+    match settings.get(key) {
+        Some(v) => v.as_str().map(str::to_owned),
+        None => crate::facts::catalog_default(key).and_then(Value::as_str).map(str::to_owned),
+    }
+}
+
+fn setting_words(settings: &Settings, key: &str) -> Vec<String> {
+    let raw = settings.get(key).or_else(|| crate::facts::catalog_default(key));
+    raw.and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn expand_workspace_template(template: &str, workspace: &str, uid: u32) -> String {
+    template
+        .replace("{workspace}", workspace.trim_end_matches('/'))
+        .replace("{uid}", &uid.to_string())
+}
+
+impl ScratchRoots {
+    fn from_settings(global: &Path, settings: &Settings) -> Self {
+        let mut raw: Vec<PathBuf> = Vec::new();
+        let uid = fleetd_infra::peer::effective_uid();
+        let workspace = setting_text(settings, "launch.workspace_root")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/work".to_owned());
+
+        if let Some(tpl) = setting_text(settings, "launch.workspace_fab_scratch").filter(|s| !s.trim().is_empty()) {
+            let expanded = PathBuf::from(expand_workspace_template(&tpl, &workspace, uid));
+            if let Some(parent) = expanded.parent().filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("scratch")) {
+                raw.push(parent.to_path_buf());
+            }
+            raw.push(expanded);
+        }
+        if let Some(tpl) = setting_text(settings, "launch.workspace_tmpdir").filter(|s| !s.trim().is_empty()) {
+            raw.push(PathBuf::from(expand_workspace_template(&tpl, &workspace, uid)));
+        }
+        if let Some(work_tmp) = setting_text(settings, "ram.work_tmp").filter(|s| !s.trim().is_empty()) {
+            raw.push(PathBuf::from(work_tmp));
+        }
+        for key in ["disk.class.seat_scratch.paths", "disk.class.job_scratch.paths", "disk.class.ram_scratch.paths"] {
+            for pattern in setting_words(settings, key) {
+                if let Some(prefix) = glob_literal_prefix(&pattern) {
+                    raw.push(prefix);
+                }
+            }
+        }
+        for env_key in ["FAB_SCRATCH_DIR", "MELD_SCRATCH_DIR", "FLEET_WORK_TMP", "CLAUDE_CODE_TMPDIR", "TMPDIR"] {
+            if let Ok(val) = std::env::var(env_key) {
+                if !val.trim().is_empty() {
+                    raw.push(PathBuf::from(val));
+                }
+            }
+        }
+        raw.push(PathBuf::from("/tmp"));
+        raw.push(PathBuf::from("/var/tmp"));
+        raw.push(std::env::temp_dir());
+
+        let mut root_set = BTreeSet::new();
+        for cand in raw {
+            if let Some(clean) = clean_abs_path(&cand) {
+                if let Some(real) = canonicalize_best_effort(&clean) {
+                    root_set.insert(real);
+                }
+                root_set.insert(clean);
+            }
+        }
+        let roots: Vec<PathBuf> = root_set.into_iter().collect();
+
+        let mut global_variants = Vec::new();
+        if let Some(clean) = clean_abs_path(global) {
+            if let Some(real) = canonicalize_best_effort(&clean) {
+                global_variants.push(real);
+            }
+            global_variants.push(clean);
+        }
+        let transcript_roots: Vec<PathBuf> = roots
+            .iter()
+            .filter(|r| !global_variants.iter().any(|g| g.starts_with(r)))
+            .cloned()
+            .collect();
+
+        let mut enc_set = BTreeSet::new();
+        for r in &roots {
+            let enc = encode_claude_project(r);
+            if enc.len() > 1 {
+                enc_set.insert(enc);
+            }
+        }
+        let encoded_roots: Vec<String> = enc_set.into_iter().collect();
+        ScratchRoots { roots, transcript_roots, encoded_roots }
+    }
+
+    fn path_under(path: &Path, roots: &[PathBuf]) -> bool {
+        let Some(cleaned) = clean_abs_path(path) else { return false };
+        if roots.iter().any(|r| cleaned.starts_with(r)) {
+            return true;
+        }
+        canonicalize_best_effort(&cleaned).is_some_and(|real| roots.iter().any(|r| real.starts_with(r)))
+    }
+
+    fn encoded_under(&self, encoded: &str) -> bool {
+        self.encoded_roots.iter().any(|er| {
+            encoded == er || encoded.strip_prefix(er.as_str()).is_some_and(|rest| rest.starts_with('-'))
+        })
+    }
+}
+
+/// Extract Claude's encoded project directory name when `path` sits at `.../projects/<encoded>/<file>`.
+fn claude_encoded_project_dir(path: &Path) -> Option<&str> {
+    let project_dir = path.parent()?;
+    let projects_root = project_dir.parent()?;
+    if projects_root.file_name().and_then(|n| n.to_str()) != Some("projects") {
+        return None;
+    }
+    project_dir.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty())
+}
+
+/// Whether `d` is a structurally valid human prompt or mid-turn `queued_command` candidate (before
+/// checking fleet send ledgers), so scratch-folder exclusion counts only candidate prompt lines and
+/// never unrelated assistant/sidechain/tool lines.
+fn is_human_prompt_candidate(d: &Object) -> bool {
+    if d.get("type").and_then(Value::as_str) == Some("attachment") {
+        let stamped = ["agentId", "agent_id", "isMeta", "isSynthetic", "isCompactSummary"]
+            .iter()
+            .any(|k| d.get(*k).is_some_and(truthy));
+        if d.get("isSidechain") != Some(&Value::Bool(false)) || stamped {
+            return false;
+        }
+        let Some(att) = d.get("attachment").and_then(Value::as_object) else { return false };
+        return att.get("type").and_then(Value::as_str) == Some("queued_command")
+            && att.get("commandMode").and_then(Value::as_str) == Some("prompt")
+            && att.get("humanTurn") == Some(&Value::Bool(true))
+            && att.get("origin") == Some(&serde_json::json!({"kind": "human"}))
+            && !att.get("isMeta").is_some_and(truthy)
+            && prompt_words(att.get("prompt")).is_some();
+    }
+    let flags = ["isSidechain", "isMeta", "isCompactSummary", "isSynthetic"];
+    let msg = d.get("message").and_then(Value::as_object);
+    if flags.iter().any(|k| d.get(*k).is_some_and(|v| !v.is_boolean() || truthy(v)))
+        || ["agentId", "agent_id"].iter().any(|k| d.get(*k).is_some_and(truthy))
+        || d.get("type").and_then(Value::as_str) != Some("user")
+        || d.get("turnOrigin").and_then(Value::as_str) != Some("human")
+        || msg.and_then(|m| m.get("role")).and_then(Value::as_str) != Some("user")
+        || d.contains_key("toolUseResult")
+        || d.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind")).and_then(Value::as_str) != Some("human")
+        || text(d, "promptId").is_none()
+        || text(d, "sessionId").is_none()
+    {
+        return false;
+    }
+    prompt_words(msg.and_then(|m| m.get("content"))).is_some()
 }
 
 /// The send records fleet's typing leaves under `<global>/.state`, read strictly: a record that does not read proves
@@ -485,6 +838,8 @@ pub(crate) struct Ledgers<'a> {
     sends: OnceCell<Result<Arc<Vec<PaneSend>>, ()>>,
     // Seat registrations can appear inside existing directories between any two calls.
     recipients: OnceCell<BTreeMap<String, String>>,
+    scratch_roots: OnceCell<ScratchRoots>,
+    scratch_skips: RefCell<BTreeMap<ScratchSkipReason, usize>>,
     unconfirmed: Cell<bool>,
     // The last None came from a send whose words did not read: it will answer the same for ever, unlike a record that
     // does not read.
@@ -513,41 +868,30 @@ struct PaneSend {
 
 /// Maximum cached entries per ledger type so tests with many temp dirs never leak unbounded RAM.
 const LEDGER_CACHE_CAP: usize = 64;
-/// Do not reuse or publish a file stamp while a same-length rewrite can share its timestamp,
-/// regardless of the size of the JSON document (as in powercompact/owners.rs).
-const LEDGER_SETTLE_S: f64 = 2.0;
 /// Trailing overlap bytes verified before accepting an incremental append to `panetyped.jsonl`.
 const PANETYPED_PROBE_BYTES: usize = 64;
 
-fn is_settled(meta: &fs::Metadata) -> bool {
-    let Some(now_ns) = fleetd_infra::time::unix_now_ns() else {
-        return false;
-    };
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    now_ns - mtime_ns.max(ctime_ns) >= (LEDGER_SETTLE_S * 1e9) as i128
-}
-
 struct PaneSendsEntry {
-    stamp: FileStamp,
     parsed_end: u64,
     tail_probe: Vec<u8>,
     sends: Arc<Vec<PaneSend>>,
-    approx_bytes: u64,
 }
 
-struct InjectionCacheEntry {
-    stamp: FileStamp,
-    self_written: bool,
-    digests: Arc<BTreeSet<String>>,
-    approx_bytes: u64,
-}
-
-#[derive(Default)]
 struct LedgerCache {
-    injections: Vec<(PathBuf, InjectionCacheEntry)>,
-    relays: Vec<(PathBuf, FileStamp, Arc<Relays>, u64)>,
-    sends: Vec<(PathBuf, PaneSendsEntry)>,
+    injections: fleetd_infra::filecache::StatCache<PathBuf, (bool, Arc<BTreeSet<String>>)>,
+    relays: fleetd_infra::filecache::StatCache<PathBuf, Arc<Relays>>,
+    sends: fleetd_infra::filecache::StatCache<PathBuf, PaneSendsEntry>,
+}
+
+impl Default for LedgerCache {
+    fn default() -> Self {
+        use fleetd_infra::filecache::StatCache;
+        Self {
+            injections: StatCache::new(LEDGER_CACHE_CAP),
+            relays: StatCache::new(LEDGER_CACHE_CAP),
+            sends: StatCache::new(LEDGER_CACHE_CAP),
+        }
+    }
 }
 
 impl LedgerCache {
@@ -556,17 +900,7 @@ impl LedgerCache {
     }
 
     fn approx_bytes(&self) -> u64 {
-        let mut total = 0u64;
-        for (_, e) in &self.injections {
-            total = total.saturating_add(e.approx_bytes);
-        }
-        for (_, _, _, b) in &self.relays {
-            total = total.saturating_add(*b);
-        }
-        for (_, e) in &self.sends {
-            total = total.saturating_add(e.approx_bytes);
-        }
-        total
+        (self.injections.total_bytes() + self.relays.total_bytes() + self.sends.total_bytes()) as u64
     }
 }
 
@@ -605,36 +939,21 @@ fn empty_sends() -> Arc<Vec<PaneSend>> {
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
 }
 
-fn lru_put<T>(vec: &mut Vec<(PathBuf, T)>, path: PathBuf, entry: T) {
-    vec.retain(|(p, _)| p != &path);
-    while vec.len() >= LEDGER_CACHE_CAP {
-        vec.remove(0);
-    }
-    vec.push((path, entry));
-}
-
-fn approx_injection_bytes(path: &Path, digests: &BTreeSet<String>) -> u64 {
-    path.as_os_str().len() as u64
-        + 128
-        + digests.iter().map(|s| s.len() as u64 + 32).sum::<u64>()
+fn approx_injection_bytes(path: &Path, digests: &BTreeSet<String>) -> usize {
+    path.as_os_str().len() + 128 + digests.iter().map(|s| s.len() + 32).sum::<usize>()
 }
 
 /// Seed or evict the stat-keyed `resumeturn.json` injection-digest cache immediately after this process atomically
-/// rewrites `path` (`replace_atomic` mints a fresh inode). Keeps concurrent provenance checks from re-reading the full
-/// file inside the 2 s settle window while external atomic replaces still invalidate immediately by inode change.
+/// rewrites `path` (`replace_atomic` mints a fresh inode).
 pub(crate) fn seed_resumeturn_injections(path: &Path, stamp: FileStamp, digests: Option<Arc<BTreeSet<String>>>) {
     let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
     match digests {
         Some(digests) => {
-            let approx_bytes = approx_injection_bytes(path, &digests);
-            lru_put(
-                &mut held.injections,
-                path.to_path_buf(),
-                InjectionCacheEntry { stamp, self_written: true, digests, approx_bytes },
-            );
+            let cost = approx_injection_bytes(path, &digests);
+            held.injections.put(path.to_path_buf(), stamp, (true, digests), cost);
         }
         None => {
-            held.injections.retain(|(p, _)| p != path);
+            held.injections.remove(path);
         }
     }
 }
@@ -642,16 +961,8 @@ pub(crate) fn seed_resumeturn_injections(path: &Path, stamp: FileStamp, digests:
 /// Drop `path` from the `resumeturn.json` injection-digest cache (fail-closed on write/stat error).
 pub(crate) fn evict_resumeturn_injections(path: &Path) {
     if let Some(cache) = LEDGER_CACHE.get() {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).injections.retain(|(p, _)| p != path);
+        cache.lock().unwrap_or_else(|e| e.into_inner()).injections.remove(path);
     }
-}
-
-fn lru_put4<A, B, C>(vec: &mut Vec<(PathBuf, A, B, C)>, path: PathBuf, a: A, b: B, c: C) {
-    vec.retain(|(p, _, _, _)| p != &path);
-    while vec.len() >= LEDGER_CACHE_CAP {
-        vec.remove(0);
-    }
-    vec.push((path, a, b, c));
 }
 
 fn read_strict(path: &Path) -> Result<Option<PyJson>, ()> {
@@ -774,15 +1085,11 @@ fn parse_pane_lines(bytes: &[u8], out: &mut Vec<PaneSend>) -> Result<(), ()> {
     Ok(())
 }
 
-fn approx_sends_bytes(path: &Path, sends: &[PaneSend]) -> u64 {
-    let base = path.as_os_str().len() as u64 + 128;
-    let rows: u64 = sends
+fn approx_sends_bytes(path: &Path, sends: &[PaneSend]) -> usize {
+    let base = path.as_os_str().len() + 128;
+    let rows: usize = sends
         .iter()
-        .map(|s| {
-            64u64
-                + s.to.as_ref().map_or(0, |v| v.len() as u64)
-                + s.digest.as_ref().map_or(0, |v| v.len() as u64)
-        })
+        .map(|s| 64 + s.to.as_ref().map_or(0, String::len) + s.digest.as_ref().map_or(0, String::len))
         .sum();
     base.saturating_add(rows)
 }
@@ -799,38 +1106,11 @@ fn try_append_sends(
     prev_probe: &[u8],
     prev_sends: &Arc<Vec<PaneSend>>,
 ) -> Result<AppendOutcome, ()> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    let mut fh = match open_no_follow(path, &mut opts, true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(AppendOutcome::Fallback),
-        Err(_) => return Err(()),
-    };
-    let Ok(fmeta) = fh.metadata() else { return Err(()) };
-    if !fmeta.is_file() {
-        return Err(());
-    }
-    if fmeta.dev() != prev_stamp.dev || fmeta.ino() != prev_stamp.ino || fmeta.len() <= prev_stamp.len || fmeta.len() < prev_parsed_end {
-        return Ok(AppendOutcome::Fallback);
-    }
-    let probe_len = prev_probe.len();
-    let Some(read_start) = prev_parsed_end.checked_sub(probe_len as u64) else {
+    let fleetd_infra::filecache::AppendDelta::Delta { buf, probe_len, stamp, settled } =
+        fleetd_infra::filecache::read_append_delta(path, prev_stamp, prev_parsed_end, prev_probe).map_err(|_| ())?
+    else {
         return Ok(AppendOutcome::Fallback);
     };
-    let delta_total = fmeta.len().saturating_sub(read_start);
-    let Ok(need) = usize::try_from(delta_total) else {
-        return Ok(AppendOutcome::Fallback);
-    };
-    if fh.seek(SeekFrom::Start(read_start)).is_err() {
-        return Ok(AppendOutcome::Fallback);
-    }
-    let mut buf = Vec::with_capacity(need);
-    if fh.by_ref().take(delta_total).read_to_end(&mut buf).is_err() || buf.len() != need {
-        return Ok(AppendOutcome::Fallback);
-    }
-    if &buf[..probe_len] != prev_probe {
-        return Ok(AppendOutcome::Fallback);
-    }
     let appended = &buf[probe_len..];
     let delta_end = appended.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
     let (new_sends, new_parsed_end, new_probe) = if delta_end == 0 {
@@ -841,27 +1121,16 @@ fn try_append_sends(
         parse_pane_lines(&appended[..delta_end], &mut combined)?;
         let consumed = probe_len + delta_end;
         let keep = PANETYPED_PROBE_BYTES.min(consumed);
-        let probe = buf[consumed - keep..consumed].to_vec();
-        (Arc::new(combined), prev_parsed_end + delta_end as u64, probe)
+        (Arc::new(combined), prev_parsed_end + delta_end as u64, buf[consumed - keep..consumed].to_vec())
     };
-    let after_stamp = FileStamp::from_meta(&fmeta);
-    // A short read or a concurrent rotation is not a verified append. Take the strict full path.
-    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && FileStamp::from_meta(&m) == after_stamp) {
-        return Ok(AppendOutcome::Fallback);
-    }
-    if is_settled(&fmeta) {
+    if settled {
         let approx = approx_sends_bytes(path, &new_sends);
         let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-        lru_put(
-            &mut held.sends,
+        held.sends.put(
             path.to_path_buf(),
-            PaneSendsEntry {
-                stamp: after_stamp,
-                parsed_end: new_parsed_end,
-                tail_probe: new_probe,
-                sends: Arc::clone(&new_sends),
-                approx_bytes: approx,
-            },
+            stamp,
+            PaneSendsEntry { parsed_end: new_parsed_end, tail_probe: new_probe, sends: Arc::clone(&new_sends) },
+            approx,
         );
     }
     Ok(AppendOutcome::Updated(new_sends))
@@ -883,15 +1152,88 @@ fn sent_forms(words: &str) -> Vec<String> {
 
 impl<'a> Ledgers<'a> {
     pub(crate) fn new(global: &'a Path, settings: &'a Settings) -> Self {
-        Ledgers { global, settings, injections: OnceCell::new(), relays: OnceCell::new(), sends: OnceCell::new(), recipients: OnceCell::new(), unconfirmed: Cell::new(false), blind: Cell::new(false) }
+        Ledgers {
+            global,
+            settings,
+            injections: OnceCell::new(),
+            relays: OnceCell::new(),
+            sends: OnceCell::new(),
+            recipients: OnceCell::new(),
+            scratch_roots: OnceCell::new(),
+            scratch_skips: RefCell::new(BTreeMap::new()),
+            unconfirmed: Cell::new(false),
+            blind: Cell::new(false),
+        }
     }
 
-    fn window(&self, key: &str) -> Result<f64, ()> {
-        self.settings
-            .get(key)
-            .or_else(|| crate::facts::catalog_default(key))
-            .and_then(Value::as_f64)
-            .ok_or(())
+    fn scratch_roots(&self) -> &ScratchRoots {
+        self.scratch_roots.get_or_init(|| ScratchRoots::from_settings(self.global, self.settings))
+    }
+
+    pub(crate) fn record_skip(&self, reason: ScratchSkipReason) {
+        *self.scratch_skips.borrow_mut().entry(reason).or_insert(0) += 1;
+        note_scratch_skip(reason);
+    }
+
+    pub(crate) fn skip_counts(&self) -> BTreeMap<ScratchSkipReason, usize> {
+        self.scratch_skips.borrow().clone()
+    }
+
+    pub(crate) fn scratch_skip_reason(
+        &self,
+        record: Option<&Object>,
+        extra_cwd: Option<&str>,
+        transcript_path: Option<&Path>,
+    ) -> Option<ScratchSkipReason> {
+        let sr = self.scratch_roots();
+        let mut explicit_dirs: Vec<&str> = Vec::new();
+        if let Some(dir) = extra_cwd.filter(|s| !s.is_empty()) {
+            explicit_dirs.push(dir);
+        }
+        if let Some(d) = record {
+            for key in ["workspace", "cwd"] {
+                if let Some(dir) = text(d, key) {
+                    explicit_dirs.push(dir);
+                }
+            }
+            if let Some(proj) = text(d, "project").filter(|s| s.starts_with('/')) {
+                explicit_dirs.push(proj);
+            }
+            if let Some(arr) = d.get("workspace_roots").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(dir) = item.as_str().filter(|s| s.starts_with('/')) {
+                        explicit_dirs.push(dir);
+                    }
+                }
+            }
+        }
+        if let Some(tp) = transcript_path {
+            if ScratchRoots::path_under(tp, &sr.transcript_roots) {
+                return Some(ScratchSkipReason::Transcript);
+            }
+            if let Some(encoded) = claude_encoded_project_dir(tp) {
+                // For a Claude transcript under `.../projects/<folder>`, decide from that project
+                // folder and the transcript path alone — never from the row's live `cwd`, which
+                // moves whenever the agent `cd`s into a scratchpad while the owner types. Still
+                // honour an explicit non-scratch dir that encodes identically to `<folder>` so
+                // hyphenated real folders like `/srv/op/scratch-notes` never false-positive.
+                let explained_by_real_dir = explicit_dirs.iter().any(|dir| {
+                    !ScratchRoots::path_under(Path::new(dir), &sr.roots)
+                        && clean_abs_path(Path::new(dir)).is_some_and(|c| {
+                            encode_claude_project(&c) == encoded
+                                || canonicalize_best_effort(&c).is_some_and(|r| encode_claude_project(&r) == encoded)
+                        })
+                });
+                return (!explained_by_real_dir && sr.encoded_under(encoded))
+                    .then_some(ScratchSkipReason::EncodedProject);
+            }
+        }
+        for dir in &explicit_dirs {
+            if ScratchRoots::path_under(Path::new(dir), &sr.roots) {
+                return Some(ScratchSkipReason::Workspace);
+            }
+        }
+        None
     }
 
     fn typed_injections(&self) -> Result<&BTreeSet<String>, ()> {
@@ -903,58 +1245,37 @@ impl<'a> Ledgers<'a> {
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) if m.is_file() => m,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.injections.retain(|(p, _)| p != &path);
+                ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).injections.remove(&path);
                 return Ok(empty_injections());
             }
             _ => {
-                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.injections.retain(|(p, _)| p != &path);
+                ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).injections.remove(&path);
                 return Err(());
             }
         };
-        let stamp = FileStamp::from_meta(&meta);
-        let cacheable = is_settled(&meta);
+        let (stamp, cacheable) = fleetd_infra::filecache::meta_stamp(&meta);
+        if let Some((_, val)) = ledger_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .injections
+            .get_if(&path, |s, (self_written, _)| *s == stamp && (*self_written || cacheable))
         {
-            let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = held
-                .injections
-                .iter()
-                .position(|(p, e)| p == &path && e.stamp == stamp && (e.self_written || cacheable))
-            {
-                let val = Arc::clone(&held.injections[pos].1.digests);
-                if pos + 1 < held.injections.len() {
-                    let hit = held.injections.remove(pos);
-                    held.injections.push(hit);
-                }
-                return Ok(val);
-            }
+            return Ok(Arc::clone(val));
         }
         let parsed = match parse_injections(&path) {
             Ok(set) => Arc::new(set),
             Err(()) => {
-                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.injections.retain(|(p, _)| p != &path);
+                ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).injections.remove(&path);
                 return Err(());
             }
         };
-        if cacheable {
-            if let Ok(post) = fs::symlink_metadata(&path) {
-                if post.is_file() && FileStamp::from_meta(&post) == stamp {
-                    let approx_bytes = approx_injection_bytes(&path, &parsed);
-                    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    lru_put(
-                        &mut held.injections,
-                        path,
-                        InjectionCacheEntry {
-                            stamp,
-                            self_written: false,
-                            digests: Arc::clone(&parsed),
-                            approx_bytes,
-                        },
-                    );
-                }
-            }
+        if cacheable && FileStamp::of_file(&path) == Some(stamp) {
+            let cost = approx_injection_bytes(&path, &parsed);
+            ledger_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .injections
+                .put(path, stamp, (false, Arc::clone(&parsed)), cost);
         }
         Ok(parsed)
     }
@@ -968,56 +1289,46 @@ impl<'a> Ledgers<'a> {
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) if m.is_file() => m,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.relays.retain(|(p, _, _, _)| p != &path);
+                ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).relays.remove(&path);
                 return Ok(empty_relays());
             }
             _ => {
-                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.relays.retain(|(p, _, _, _)| p != &path);
+                ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).relays.remove(&path);
                 return Err(());
             }
         };
-        let stamp = FileStamp::from_meta(&meta);
-        let cacheable = is_settled(&meta);
+        let (stamp, cacheable) = fleetd_infra::filecache::meta_stamp(&meta);
         if cacheable {
-            let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = held.relays.iter().position(|(p, s, _, _)| p == &path && *s == stamp) {
-                let val = Arc::clone(&held.relays[pos].2);
-                if pos + 1 < held.relays.len() {
-                    let hit = held.relays.remove(pos);
-                    held.relays.push(hit);
-                }
-                return Ok(val);
+            if let Some(val) = ledger_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .relays
+                .get_matching(&path, &stamp)
+            {
+                return Ok(Arc::clone(val));
             }
         }
         let parsed = match parse_relays(&path) {
             Ok(relays) => Arc::new(relays),
             Err(()) => {
-                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.relays.retain(|(p, _, _, _)| p != &path);
+                ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).relays.remove(&path);
                 return Err(());
             }
         };
-        if cacheable {
-            if let Ok(post) = fs::symlink_metadata(&path) {
-                if post.is_file() && FileStamp::from_meta(&post) == stamp {
-                    let approx = path.as_os_str().len() as u64
-                        + 128
-                        + parsed
-                            .0
-                            .iter()
-                            .map(|r| {
-                                64u64
-                                    + r.to.as_ref().map_or(0, |s| s.len() as u64)
-                                    + r.digest.as_ref().map_or(0, |s| s.len() as u64)
-                            })
-                            .sum::<u64>()
-                        + parsed.1.iter().map(|(k, _)| k.len() as u64 + 32).sum::<u64>();
-                    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    lru_put4(&mut held.relays, path, stamp, Arc::clone(&parsed), approx);
-                }
-            }
+        if cacheable && FileStamp::of_file(&path) == Some(stamp) {
+            let approx = path.as_os_str().len()
+                + 128
+                + parsed
+                    .0
+                    .iter()
+                    .map(|r| 64 + r.to.as_ref().map_or(0, String::len) + r.digest.as_ref().map_or(0, String::len))
+                    .sum::<usize>()
+                + parsed.1.iter().map(|(k, _)| k.len() + 32).sum::<usize>();
+            ledger_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .relays
+                .put(path, stamp, Arc::clone(&parsed), approx);
         }
         Ok(parsed)
     }
@@ -1033,52 +1344,50 @@ impl<'a> Ledgers<'a> {
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) if m.is_file() => m,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.sends.retain(|(p, _)| p != &path);
+                ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).sends.remove(&path);
                 return Ok(empty_sends());
             }
             _ => {
-                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.sends.retain(|(p, _)| p != &path);
+                ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).sends.remove(&path);
                 return Err(());
             }
         };
-        let stamp = FileStamp::from_meta(&meta);
-        let cacheable = is_settled(&meta);
+        let (stamp, cacheable) = fleetd_infra::filecache::meta_stamp(&meta);
         let append_candidate = {
             let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = held.sends.iter().position(|(p, _)| p == &path) {
-                if cacheable && held.sends[pos].1.stamp == stamp {
-                    let val = Arc::clone(&held.sends[pos].1.sends);
-                    if pos + 1 < held.sends.len() {
-                        let hit = held.sends.remove(pos);
-                        held.sends.push(hit);
-                    }
-                    return Ok(val);
+            if cacheable {
+                if let Some(e) = held.sends.get_matching(&path, &stamp) {
+                    return Ok(Arc::clone(&e.sends));
                 }
-                let e = &held.sends[pos].1;
-                if e.stamp.dev == stamp.dev && e.stamp.ino == stamp.ino && stamp.len > e.stamp.len && e.parsed_end <= stamp.len {
-                    Some((e.stamp, e.parsed_end, e.tail_probe.clone(), Arc::clone(&e.sends)))
-                } else {
-                    // A rotation, rewrite or truncation ends the append chain even if the
-                    // replacement is too recent to cache yet.
-                    held.sends.remove(pos);
+            }
+            match held.sends.get_entry(&path) {
+                Some((&prev_stamp, e))
+                    if prev_stamp.dev == stamp.dev
+                        && prev_stamp.ino == stamp.ino
+                        && stamp.len > prev_stamp.len
+                        && e.parsed_end <= stamp.len =>
+                {
+                    Some((prev_stamp, e.parsed_end, e.tail_probe.clone(), Arc::clone(&e.sends)))
+                }
+                Some(_) => {
+                    held.sends.remove(&path);
                     None
                 }
-            } else {
-                None
+                None => None,
             }
         };
         if let Some((prev_stamp, prev_end, prev_probe, prev_sends)) = append_candidate {
             match try_append_sends(&path, prev_stamp, prev_end, &prev_probe, &prev_sends) {
                 Ok(AppendOutcome::Updated(sends)) => return Ok(sends),
                 Ok(AppendOutcome::Fallback) => {
-                    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    held.sends.retain(|(p, e)| p != &path || e.stamp != prev_stamp);
+                    ledger_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sends
+                        .retain(|p, s, _| p != &path || *s != prev_stamp);
                 }
                 Err(()) => {
-                    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    held.sends.retain(|(p, _)| p != &path);
+                    ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).sends.remove(&path);
                     return Err(());
                 }
             }
@@ -1086,44 +1395,31 @@ impl<'a> Ledgers<'a> {
         let bytes = match read_regular(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.sends.retain(|(p, _)| p != &path);
+                ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).sends.remove(&path);
                 return Ok(empty_sends());
             }
             Err(_) => {
-                let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.sends.retain(|(p, _)| p != &path);
+                ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).sends.remove(&path);
                 return Err(());
             }
         };
         let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
         let mut out = Vec::new();
         if parse_pane_lines(&bytes[..end], &mut out).is_err() {
-            let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-            held.sends.retain(|(p, _)| p != &path);
+            ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).sends.remove(&path);
             return Err(());
         }
         let parsed = Arc::new(out);
-        if cacheable {
-            if let Ok(post) = fs::symlink_metadata(&path) {
-                if post.is_file() && FileStamp::from_meta(&post) == stamp {
-                    let keep = PANETYPED_PROBE_BYTES.min(end);
-                    let tail_probe = bytes[end - keep..end].to_vec();
-                    let approx = approx_sends_bytes(&path, &parsed);
-                    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    lru_put(
-                        &mut held.sends,
-                        path,
-                        PaneSendsEntry {
-                            stamp,
-                            parsed_end: end as u64,
-                            tail_probe,
-                            sends: Arc::clone(&parsed),
-                            approx_bytes: approx,
-                        },
-                    );
-                }
-            }
+        if cacheable && FileStamp::of_file(&path) == Some(stamp) {
+            let keep = PANETYPED_PROBE_BYTES.min(end);
+            let tail_probe = bytes[end - keep..end].to_vec();
+            let approx = approx_sends_bytes(&path, &parsed);
+            ledger_cache().lock().unwrap_or_else(|e| e.into_inner()).sends.put(
+                path,
+                stamp,
+                PaneSendsEntry { parsed_end: end as u64, tail_probe, sends: Arc::clone(&parsed) },
+                approx,
+            );
         }
         Ok(parsed)
     }
@@ -1230,7 +1526,7 @@ impl<'a> Ledgers<'a> {
         if self.typed_injections().ok()?.iter().any(|d| digests.contains(d)) {
             return Some(true);
         }
-        let relay_window = self.window(K_RELAY_WINDOW).ok()?;
+        let relay_window = RELAY_WINDOW_S;
         let (records, _) = self.relays().ok()?;
         let relayed = records.iter().filter(|r| !r.unextractable).any(|r| {
             r.digest.as_deref().is_some_and(|d| digests.iter().any(|x| x == d))
@@ -1255,9 +1551,9 @@ impl<'a> Ledgers<'a> {
         if self.whole_prompt_sent(&words, epoch, session)? {
             return Some(true);
         }
-        let relay_window = self.window(K_RELAY_WINDOW).ok()?;
+        let relay_window = RELAY_WINDOW_S;
         let (records, horizons) = self.relays().ok()?;
-        let typed_window = self.window(K_TYPED_WINDOW).ok()?;
+        let typed_window = TYPED_WINDOW_S;
         let sends = self.pane_sends().ok()?;
         let reaches = |to: &Option<String>| self.applies(to.as_deref(), session);
         let blind = typed_window.min(relay_window);
@@ -1284,8 +1580,8 @@ impl<'a> Ledgers<'a> {
     /// unproven for an hour in every pane. A row of a pane a register resolves reaches that pane alone and keeps the
     /// whole window.
     fn sent(&self, words: &str, epoch: Option<f64>, session: Option<&str>) -> Result<bool, ()> {
-        let window = self.window(K_TYPED_WINDOW)?;
-        let anywhere = self.window(K_RELAY_WINDOW).unwrap_or(window).min(window);
+        let window = TYPED_WINDOW_S;
+        let anywhere = RELAY_WINDOW_S.min(window);
         let forms = sent_forms(words);
         Ok(self.pane_sends()?.iter().any(|s| {
             if !s.digest.as_ref().is_some_and(|d| forms.contains(d)) || !near(epoch, Some(s.at), window) {
@@ -1310,8 +1606,8 @@ impl<'a> Ledgers<'a> {
     }
 
     fn after_typed(&self, words: &str, ts: Option<&Value>, session: Option<&str>) -> Option<String> {
-        let window = self.window(K_TYPED_WINDOW).ok()?;
-        let anywhere = self.window(K_RELAY_WINDOW).unwrap_or(window).min(window);
+        let window = TYPED_WINDOW_S;
+        let anywhere = RELAY_WINDOW_S.min(window);
         let epoch = ts.and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64);
         if self.whole_prompt_sent(words, epoch, session) != Some(false) {
             return None;
@@ -1416,9 +1712,25 @@ impl<'a> Ledgers<'a> {
         (self.provenance(Some(&shaped)) == Provenance::Owner).then(|| ident.to_owned())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn backfill_row(&self, record: &Value) -> Result<Option<Object>, ()> {
+        self.backfill_row_at(record, None)
+    }
+
+    /// [`Ledgers::backfill_row`] with the transcript's own path so sessions under a scratch or temp folder
+    /// (by `cwd`/`workspace`/`project`, transcript path, or Claude encoded project dir) are excluded and
+    /// counted with their reason.
+    pub(crate) fn backfill_row_at(&self, record: &Value, transcript_path: Option<&Path>) -> Result<Option<Object>, ()> {
         self.unconfirmed.set(false);
         self.blind.set(false);
+        if let Some(d) = record.as_object() {
+            if is_human_prompt_candidate(d) {
+                if let Some(reason) = self.scratch_skip_reason(Some(d), None, transcript_path) {
+                    self.record_skip(reason);
+                    return Ok(None);
+                }
+            }
+        }
         let row = self.owner_row(record);
         // A prompt in a blind send's window is not proven his and never will be: it is passed over, not asked again.
         if self.unconfirmed.get() && !self.blind.get() { Err(()) } else { Ok(row) }
@@ -1426,14 +1738,18 @@ impl<'a> Ledgers<'a> {
 
     /// One row of agy's own list of the prompts typed into its box (`history.jsonl`: `display`, `timestamp` in ms,
     /// `conversationId`) as a record row, or None: a slash or shell command (it has a `type`), a row with no conversation,
-    /// or words fleet typed there. Err: the typed record does not read, so the row is asked again. agy's transcript stamps
+    /// a session under a scratch or temp folder, or words fleet typed there. Err: the typed record does not read, so the row is asked again. agy's transcript stamps
     /// no human origin (a scripted `-p` prompt reads like a typed one). The list says what stood in the box, never who typed it,
     /// so the row is context and proves nothing (`fleetd_infra::ownerwords::attributed`).
-    pub(crate) fn agy_typed_row(&self, record: &Value) -> Result<Option<Object>, ()> {
+    pub(crate) fn agy_typed_row_at(&self, record: &Value, transcript_path: Option<&Path>) -> Result<Option<Object>, ()> {
         let text = |k: &str| record.get(k).and_then(Value::as_str).unwrap_or("");
         let (words, conversation) = (text("display"), text("conversationId"));
         let Some(ms) = record.get("timestamp").and_then(Value::as_u64) else { return Ok(None) };
         if words.trim().is_empty() || conversation.is_empty() || record.get("type").is_some_and(truthy) {
+            return Ok(None);
+        }
+        if let Some(reason) = self.scratch_skip_reason(record.as_object(), None, transcript_path) {
+            self.record_skip(reason);
             return Ok(None);
         }
         let at = format!("{}.{:03}Z", &fleetd_infra::time::epoch_ts((ms / 1000) as i64)[..19], ms % 1000);
@@ -1597,7 +1913,7 @@ mod first_turn_tests {
     use super::*;
 
     fn composed(template: &str, seat: &str) -> String {
-        folded(&template.replace("{seat}", seat).replace("{purpose}", "Hold the fold.").replace("{held}", "2").replace("{width}", "4"))
+        folded(&template.replace("{seat}", seat).replace("{purpose}", "Hold the fold.").replace("{tree}", "").replace("{held}", "2").replace("{width}", "4"))
     }
 
     #[test]
@@ -1754,9 +2070,7 @@ mod ledger_cache_tests {
         )
         .unwrap();
 
-        let mut settings = Settings::new();
-        settings.insert(K_RELAY_WINDOW.into(), Value::from(600.0));
-        settings.insert(K_TYPED_WINDOW.into(), Value::from(600.0));
+        let settings = Settings::new();
 
         let owner_prompt = Value::String("genuine owner prompt not sent by fleet".into());
         let ts_val = Value::String("2026-12-14T18:00:00Z".into());
@@ -1766,9 +2080,9 @@ mod ledger_cache_tests {
         // as small ones. Start the cold/warm measurement on a stable fixture.
         let recent = Ledgers::new(&global, &settings);
         assert_eq!(recent.pane_sends().unwrap().len(), 220);
-        if !is_settled(&fs::metadata(&pane_path).unwrap()) {
+        if !FileStamp::from_meta(&fs::metadata(&pane_path).unwrap()).settled() {
             let held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-            assert!(!held.sends.iter().any(|(p, _)| p == &pane_path));
+            assert!(held.sends.get_entry(&pane_path).is_none());
         }
         let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
         // Cold fill (1 call)
@@ -2041,6 +2355,57 @@ mod ledger_cache_tests {
         let away_eff = super::super::turn_door::effect(&global, &make_payload("pid-away"), &chat, &env, &settings);
         assert!(away_eff.is_some(), "owner /away prompt must still emit turn_door effect");
 
+        let _ = fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn scratch_skip_reason_enforces_component_boundaries_symlinks_and_claude_encoded_dirs() {
+        let global = temp_global("scratch-boundaries");
+        let real_dir = global.join("real-workspace");
+        let link_to_tmp = real_dir.join("link-into-tmp");
+        let tmp_target = std::env::temp_dir().join(format!("g5-ow-symlink-target-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_target);
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&tmp_target).unwrap();
+        std::os::unix::fs::symlink(&tmp_target, &link_to_tmp).unwrap();
+
+        let mut settings = Settings::new();
+        settings.insert("launch.workspace_fab_scratch".into(), Value::from("/srv/op/scratch"));
+        settings.insert("ram.work_tmp".into(), Value::from("/work/tmp"));
+        let ledgers = Ledgers::new(&global, &settings);
+
+        for ok in ["/srv/op/scratchpad", "/srv/op/scratch-notes", "/tmp2/real", "/tmp/x/../../srv/op/dev"] {
+            assert_eq!(ledgers.scratch_skip_reason(None, Some(ok), None), None, "must keep {ok}");
+        }
+        let link_child = link_to_tmp.join("missing-sub").to_string_lossy().into_owned();
+        for bad in ["/srv/op/scratch", "/srv/op/scratch/sub", "/work/tmp/fleetrt-live", "/srv/op/dev/../../../tmp/run", &link_child] {
+            assert_eq!(ledgers.scratch_skip_reason(None, Some(bad), None), Some(ScratchSkipReason::Workspace), "must reject {bad}");
+        }
+        assert_eq!(
+            ledgers.scratch_skip_reason(None, None, Some(Path::new("/home/op/.claude/projects/-tmp-probe/s.jsonl"))),
+            Some(ScratchSkipReason::EncodedProject)
+        );
+        assert_eq!(ledgers.scratch_skip_reason(None, None, Some(Path::new("/home/op/.claude/projects/-srv-op-scratchpad/s.jsonl"))), None);
+        assert_eq!(
+            ledgers.scratch_skip_reason(None, Some("/srv/op/scratch-notes"), Some(Path::new("/home/op/.claude/projects/-srv-op-scratch-notes/s.jsonl"))),
+            None
+        );
+        // Real Claude project folder whose agent cd'd into scratch keeps owner words; scratch project folder skips even with real cwd.
+        let rec_scratch_cwd = serde_json::json!({"cwd": "/srv/op/scratch/run-1"});
+        assert_eq!(
+            ledgers.scratch_skip_reason(rec_scratch_cwd.as_object(), Some("/srv/op/scratch/run-1"), Some(Path::new("/home/op/.claude/projects/-srv-op-workspace-app/s.jsonl"))),
+            None
+        );
+        let rec_real_cwd = serde_json::json!({"cwd": "/srv/op/workspace/app"});
+        assert_eq!(
+            ledgers.scratch_skip_reason(rec_real_cwd.as_object(), Some("/srv/op/workspace/app"), Some(Path::new("/home/op/.claude/projects/-srv-op-scratch-run-1/s.jsonl"))),
+            Some(ScratchSkipReason::EncodedProject)
+        );
+        let before = scratch_skip_counts()["workspace_under_scratch"];
+        ledgers.record_skip(ScratchSkipReason::Workspace);
+        assert!(scratch_skip_counts()["workspace_under_scratch"] > before);
+
+        let _ = fs::remove_dir_all(&tmp_target);
         let _ = fs::remove_dir_all(&global);
     }
 }

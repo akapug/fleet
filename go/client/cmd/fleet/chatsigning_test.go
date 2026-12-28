@@ -26,14 +26,14 @@ func TestSigningReadsAreServedHereAndOnlyTransportAckIsNotYet(t *testing.T) {
 			t.Errorf("%v: code %d out %q stderr %q", args, code, out, stderr)
 		}
 	}
-	// A spelling the handler declines answers not-yet by its verb and flags.
+	// A spelling the handler declines is refused by its verb and flags, with the usage: the verb itself is here.
 	for _, tc := range []struct {
 		args     []string
 		spelling string
 	}{{[]string{"chat", "transport", "bogus"}, "fleet chat transport"}, {[]string{"chat", "verify", "--room"}, "fleet chat verify --room"},
 		{[]string{"chat", "verify", "x"}, "fleet chat verify"}} {
 		out, stderr, code := runEntry(t, t.TempDir(), entry, nil, tc.args...)
-		if !answeredNotYet(out, stderr, code, tc.spelling) {
+		if code != 2 || !strings.HasPrefix(stderr, tc.spelling+": not a spelling this verb takes") || !strings.Contains(stderr, "usage: ") {
 			t.Errorf("%v: code %d out %q stderr %q", tc.args, code, out, stderr)
 		}
 	}

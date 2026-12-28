@@ -47,7 +47,7 @@ fleet store add premise "my-rule | Run the tests before you say a change works. 
 
 `--source` says whose word the rule is and when; without it `add` refuses, and nothing is written.
 
-That writes `~/.fleet/_global/premises/my-rule.md`, and it stays through an update. An agent, or you, reads it with
+That writes `~/.fleet/_global/premises/prior-my-rule.md`, and it stays through an update. An agent, or you, reads it with
 `fleet store get premise:my-rule`. On a fresh install Fleet does not show it to agents by itself: `inject.enabled`, which
 lets Fleet add rules from this store to what an agent is sent, is off. A rule that every agent must follow belongs in your
 project's own `CLAUDE.md` or `AGENTS.md`.
@@ -59,6 +59,10 @@ fleet settings set seats.pane_host tmux --because "I use tmux"
 ```
 
 Settings go to `~/.fleet/_global/settings.json`.
+
+You don't have to know a setting's name. In the console press **Find** (Ctrl-K), type what you want, such as `messages to my phone`,
+and press Enter: it opens that switch, which says how it is set now. The switches a person needs most stand together under **Settings**,
+**Choices**; `fleet settings` prints the same list in a terminal.
 
 ## After an update
 

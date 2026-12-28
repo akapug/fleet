@@ -19,8 +19,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SOCKET_REL: &str = "run/fabd.sock";
-/// Setting key controlling `fabd`'s own soft `RLIMIT_NOFILE` raise at start (0 disables; children restore inherited).
-pub const NOFILE_KEY: &str = "fabd.nofile";
 /// The capability probes fabd ships (as `fabd_node.rs` ships its disk policy, `diskdefaults.json`).
 const CAPABILITY_BASE: &str = include_str!("capabilitydefaults.json");
 pub const DEFAULT_BRIDGE_REL: &str = "run/bridge.sock";
@@ -323,16 +321,9 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             }
             "stream.max_connections_per_principal" => if let Some(n) = value_usize(v).filter(|n| *n > 0) { cfg.max_connections_per_principal = n; }
             "wait.mux_max_jobs" => if let Some(n) = value_usize(v) { cfg.wait_mux_max_jobs = n; }
-            "scoreboard.seat_unknown_max_share" => if let Some(f) = v.as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f)) { cfg.seat_unknown_max_share = f; }
-            "scoreboard.autorun_reattach_attempts" => if let Some(n) = value_usize(v) { cfg.autorun_reattach_attempts = n.min(10); }
             "stream.max_waits" | "wait.max_waits" | "max_waits" => {
                 if let Some(n) = value_usize(v).filter(|n| *n > 0) {
                     cfg.max_waits = n;
-                }
-            }
-            "dispatch.inventory_poll_s" => {
-                if let Some(s) = v.as_f64().filter(|s| *s > 0.0) {
-                    cfg.dispatch_poll_ms = (s * 1000.0).round().max(1.0) as u64;
                 }
             }
             "node.book_drain_max_hours" => {
@@ -345,9 +336,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "placement.measured_speed_min_wall_s" => {
                 cfg.measured_speed_min_wall_s = value_u64(v).ok_or_else(|| format!("policy.{k} must be a whole number of seconds (0 keeps every command)"))?;
             }
-            "placement.measured_speed_half_life_s" => {
-                cfg.measured_speed_half_life_s = value_u64(v).ok_or_else(|| format!("policy.{k} must be a whole number of seconds (0 turns the measured speed off)"))?;
-            }
             "placement.measured_speed_prior" => {
                 cfg.measured_speed_prior = v.as_f64().filter(|f| f.is_finite() && *f > 0.0)
                     .ok_or_else(|| format!("policy.{k} must be a positive number of comparisons"))?;
@@ -359,9 +347,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     return Err(format!("policy.{k} {f} leaves placement.measured_speed_factor_min {min} above _max {max}"));
                 }
                 (cfg.measured_speed_factor_min, cfg.measured_speed_factor_max) = (min, max);
-            }
-            "placement.finish_runs_kept" => {
-                cfg.finish_runs_kept = value_usize(v).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be an integer >= 1"))?;
             }
             "placement.rank_tie_margin" => {
                 let m = v.as_f64().filter(|f| f.is_finite() && (0.0..1.0).contains(f))
@@ -462,11 +447,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "node.stop_timeout_s" | "default_job_timeout_secs" => {
                 if let Some(n) = value_u64(v).filter(|n| *n > 0) {
                     cfg.default_job_timeout_secs = n;
-                }
-            }
-            "input.max_bytes" => {
-                if let Some(n) = value_u64(v).filter(|n| *n > 0) {
-                    cfg.input_max_bytes = n;
                 }
             }
             "input.blob_store_max_bytes" | "input_cache_max_bytes" => {
@@ -599,9 +579,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "placement.pack_first" => {
                 cfg.pack_first = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false (false: a near-tie goes to the most declared capacity, spreading work)"))?;
             }
-            "placement.pack_sleepable_last" => {
-                cfg.pack_sleepable_last = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false (false: a near-tie joins the busier node though autosleep could turn it off)"))?;
-            }
             "placement.finish_wait_max_s" => {
                 cfg.finish_wait_max_s = value_u64(v).ok_or_else(|| format!("policy.{k} must be a whole number of seconds (0 never holds)"))?;
             }
@@ -633,36 +610,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     cfg.local_executor_host = Some(s.to_owned());
                 }
             }
-            "room.post_max_bytes" => {
-                if let Some(n) = value_u64(v).filter(|n| *n > 0) {
-                    cfg.room_post_max_bytes = n;
-                }
-            }
-            "room.sender_posts_per_min" => {
-                if let Some(n) = value_u64(v).filter(|n| *n > 0) {
-                    cfg.room_sender_posts_per_min = n;
-                }
-            }
-            "room.room_posts_per_min" => {
-                if let Some(n) = value_u64(v).filter(|n| *n > 0) {
-                    cfg.room_posts_per_min = n;
-                }
-            }
-            "room.backlog_max" => {
-                if let Some(n) = value_u64(v).filter(|n| *n > 0) {
-                    cfg.room_backlog_max = n;
-                }
-            }
-            "room.pull_max" => {
-                if let Some(n) = value_u64(v).filter(|n| *n > 0) {
-                    cfg.room_pull_max = n;
-                }
-            }
-            "room.final_ack_window_s" => {
-                if let Some(n) = value_u64(v) {
-                    cfg.room_final_ack_window_s = n;
-                }
-            }
             "placement.memory_claims" => {
                 cfg.memory_policy.memory_claims = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?;
             }
@@ -683,8 +630,8 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "placement.memory_family_prior" => {
                 cfg.book_policy.memory_family_prior = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?;
             }
-            crate::compiler_use::NET_PERCENTILE | crate::compiler_use::NET_MARGIN | crate::compiler_use::NET_FAMILY_RUNS | crate::compiler_use::NET_REPO_RUNS => {
-                crate::compiler_use::parse_net_rule(k, v)?;
+            crate::compiler_use::NET_MARGIN => {
+                crate::compiler_use::parse_net_margin(v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
             crate::compiler_use::MEMORY_OWN_RUNS => {
@@ -714,15 +661,10 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "ci.shell_compiler_use" => if let Some(Ok(m)) = v.as_str().map(crate::compiler_use::ShellCompilerUse::parse) { cfg.shell_compiler_use = m; }
             "ci.compiler_use_default" => if let Some(Ok(m)) = v.as_str().map(crate::compiler_use::CompilerUseDefault::parse) { cfg.compiler_use_default = m; }
             "job.target_slot_max_gb" => if let Some(n) = value_u64(v) { cfg.target_slot_max_gb = n; }
-            key if key == crate::write_rate::LIGHT_IO => {
-                crate::write_rate::validate(v)?;
-                cfg.extra.insert(key.to_owned(), v.clone());
-            }
             "placement.disk_claims_written" => { cfg.disk_policy.disk_claims_written = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; }
             "node.gc_fill_pct" => if let Some(n) = value_u64(v) { cfg.disk_policy.gc_fill_pct = n; }
             "node.gc_keep_days" => { cfg.gc_keep_days = value_u64(v).ok_or_else(|| format!("policy.{k} must be a non-negative integer"))?; }
-            "placement.min_free_gb" => if let Some(n) = value_u64(v) { cfg.disk_policy.min_free_gb = n; cfg.node_min_free_gb = n; }
-            "node.expected_disk_gb" | "placement.expected_disk_gb" => {
+            "node.expected_disk_gb" => {
                 cfg.disk_policy.expected_disk_gb = value_u64(v).ok_or_else(|| format!("policy.{k} must be a non-negative integer"))?;
             }
             "storage.admission_reserve_bytes" => {
@@ -733,21 +675,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "disk.work_refuse_pct" => { cfg.disk_work_refuse_pct = value_u64(v).filter(|n| *n <= 100).ok_or_else(|| format!("policy.{k} must be an integer in 0..=100"))?; }
             // One parser for this file and a live config.set (crate::grant_release::apply_policy_entry), read live by the engine.
             k if crate::grant_release::live_key(k) => { crate::grant_release::apply_policy_entry(&mut cfg.grant_policy, k, v)?; }
-            "client.keep_on_loss" => {
-                cfg.client_keep_on_loss = match v {
-                    Value::Bool(b) => *b,
-                    Value::Number(n) if n.as_u64() == Some(0) => false,
-                    Value::Number(n) if n.as_u64() == Some(1) => true,
-                    _ => return Err("policy.client.keep_on_loss must be 0 or 1".to_owned()),
-                };
-            }
-            "client.kept_wall_ms" => {
-                cfg.client_kept_wall_ms = value_u64(v).filter(|n| *n >= 1).ok_or_else(|| "policy.client.kept_wall_ms must be >= 1".to_owned())?;
-            }
-            "client.lost_grace_s" => {
-                cfg.client_lost_grace_s = value_u64(v).ok_or_else(|| "policy.client.lost_grace_s must be a non-negative integer".to_owned())?;
-            }
-            "client.keep_kinds" => {
+            crate::CLIENT_KEEP_KINDS => {
                 let arr = v.as_array().ok_or_else(|| "policy.client.keep_kinds must list distinct job class names".to_owned())?;
                 let mut seen = std::collections::BTreeSet::new();
                 cfg.client_keep_kinds = arr.iter().map(|w| w.as_str().filter(|s| !s.is_empty() && seen.insert(*s)).map(str::to_owned).ok_or_else(|| "policy.client.keep_kinds must list distinct job class names".to_owned())).collect::<Result<Vec<_>, _>>()?;
@@ -764,16 +692,10 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             }
             "placement.push_proof_key_prefix" | "push_proof_key_prefix" => if let Some(s) = v.as_str() { cfg.push_proof_key_prefix = s.to_owned(); }
             k if k == fleetd_infra::settings_spec::fab::PLACEMENT_ADMIT_IO_PRESSURE_MAX_PCT.key || k == "admit_io_pressure_max_pct" => if fleetd_infra::settings_spec::fab::PLACEMENT_ADMIT_IO_PRESSURE_MAX_PCT.kind.admissible(v) { if let Some(f) = v.as_f64() { cfg.admit_io_pressure_max_pct = f; cfg.capacity_stall_bar = Some(f); } }
-            "placement.stall_psi_scope" | "stall_psi_scope" => if let Some(s) = v.as_str().filter(|s| matches!(*s, "fab" | "node")) { cfg.stall_psi_scope = s.to_owned(); }
             "placement.host_io_pressure_max_pct" => { cfg.host_io_pressure_max_pct = v.as_f64().filter(|f| f.is_finite() && (0.0..=100.0).contains(f))
                 .ok_or_else(|| format!("policy.{k} must be a percent from 0 to 100 (0: the host's I/O stall never counts under scope fab)"))?; }
             "node.watch_calls" | "node_watch_calls" => if let Some(b) = v.as_bool() { cfg.node_watch_calls = b; }
-            "node.exit_watch" | "node_exit_watch" => if let Some(b) = v.as_bool() { cfg.node_exit_watch = b; }
-            crate::run_history::RUN_HISTORY_MAX_BYTES => {
-                crate::run_history::validate(k, v)?;
-                cfg.extra.insert(k.to_owned(), v.clone());
-            }
-            crate::engine::LEARNED_CLAIMS | crate::engine::LEARNED_CLAIMS_LAND | crate::engine::LEARN_BY_TESTS | crate::engine::LEARNED_CLAIM_MARGIN_CORES
+            crate::engine::LEARNED_CLAIMS | crate::engine::LEARN_BY_TESTS | crate::engine::LEARNED_CLAIM_MARGIN_CORES
             | crate::engine::LEARNED_CLAIM_PRIOR_RUNS | crate::engine::LEARNED_CLAIM_PRIOR_FRESH_S => {
                 crate::engine::validate_learned_claim_setting(k, v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -782,17 +704,9 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             | "placement.stretch_exact_asks" | "placement.overcommit_kinds" | "placement.grant_lent_load" | "placement.grant_within_load"
             | "placement.learned_claim_max_factor" => {}
             "placement_health.idle_fast_speed_ratio" | "placement_health.idle_fast_duration_s" => {}
-            "placement.charge_model" | "placement.charge_shadow_examples" => {}
-            // Retired (crate::reserves): the gate floor, the p0 hold and its
-            // preempt. Reserves lend and land work takes the land reserve first; none of these lands in `extra`.
-            k if crate::reserves::retired(k) => {}
-            // Retired (grant_release::retired): one resize round and one pin
-            // patience replaced job.idle_claim_window_s, job.grow_past_placed, placement.exact_p0_yield_after_s and
-            // node.pinned_drain_patience_s; none lands in `extra`.
-            k if crate::grant_release::retired(k) => {}
-            // Retired (job_feed::retired): a wait is woken by its job's change, so there is no poll to pace.
-            k if crate::job_feed::retired(k) => {}
-            crate::engine::idle_claims::AFTER_S | crate::engine::idle_claims::PIN_BACKFILL_S => {
+            // What the catalog retired: a site file written before still starts fabd, and none lands in `extra`.
+            k if retired_why(k).is_some() => {}
+            crate::engine::idle_claims::PIN_BACKFILL_S => {
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a nonnegative whole number of seconds"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
@@ -852,20 +766,15 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of GiB"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            crate::engine::OVERFLOW_MAX_FSYNC_MS | crate::engine::DISK_STALL_FSYNC_MS | crate::engine::OVERFLOW_MAX_IO_FULL_PCT => {
-                // The overflow volume's health bars (engine overflow_health) and the hot disk's (one_jobs_stall): a number, the I/O stall a percent.
-                let f = v.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && (k != crate::engine::OVERFLOW_MAX_IO_FULL_PCT || *f <= crate::engine::MAX_IO_FULL_PCT))
-                    .ok_or_else(|| format!("policy.{k} must be a number of at least 0 (a percent for the I/O stall)"))?;
+            crate::engine::OVERFLOW_MAX_FSYNC_MS => {
+                // The overflow volume's health bar (engine overflow_health).
+                let f = v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).ok_or_else(|| format!("policy.{k} must be a number of at least 0"))?;
                 cfg.extra.insert(k.to_owned(), Value::from(f));
             }
             crate::engine::OVERFLOW_HEALTH_FILE => {
                 // The disk watch's per-volume 4 KiB + fsync readings file (engine overflow_health); "" judges none: space alone decides.
                 let p = v.as_str().ok_or_else(|| format!("policy.{k} must be a path (\"\": space alone decides)"))?;
                 cfg.extra.insert(k.to_owned(), Value::from(p));
-            }
-            crate::engine::OVERFLOW_HEALTH_MAX_AGE_S => {
-                let n = v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of seconds"))?;
-                cfg.extra.insert(k.to_owned(), Value::from(n));
             }
             "placement.spill_warm_wait_s" | "spill_warm_wait_s" => {
                 // How long a spilled land gate waits for a warm target slot before it builds cold (engine DEFAULT_SPILL_WARM_WAIT_S).
@@ -874,10 +783,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             }
             crate::engine::SPILL_IDLE_WARM | crate::engine::SPILL_FREES_SLOT | crate::engine::SLOT_PICK_WARM => {
                 cfg.extra.insert(k.to_owned(), Value::Bool(v.as_bool().ok_or_else(|| format!("policy.{k} must be a boolean"))?));
-            }
-            crate::engine::IDLE_FLOOR_PCTS => {
-                crate::engine::parse_idle_floors(v)?;
-                cfg.extra.insert(k.to_owned(), v.clone());
             }
             crate::engine::DISK_OVERFLOW_KEEPS => {
                 crate::engine::parse_overflow_keeps(v)?;
@@ -912,17 +817,14 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             }
             "job.disk_full_requeue" | "disk_full_requeue" => { cfg.disk_full_requeue = v.as_bool().ok_or_else(|| format!("policy.{k} must be a boolean"))?; }
             "job.restart_requeue" => { cfg.restart_requeue = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; }
-            crate::engine::SPILL_FINISH_GAIN => { crate::engine::spill_finish_gain(v).ok_or_else(|| format!("policy.{k} must be a share from 0 to 1"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "job.cpu_burst" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            crate::engine::CAP_IDLE_FLOOR_PCT => { v.as_f64().filter(|p| (0.0..=100.0).contains(p)).ok_or_else(|| format!("policy.{k} must be a percent from 0 to 100"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "job.weight_by_claim" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // JobEngine::job_tmp_on reads them live (snap.settings, else cfg.extra).
-            crate::job_tmp::MAX_GB | crate::job_tmp::NODE_PCT | crate::job_tmp::FULL_HOLD_S | crate::job_tmp::SHOWN_S | crate::job_tmp::SHOWN_PCT => { crate::job_tmp::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            crate::start_use::LEARNED | crate::start_use::PCT | crate::start_use::RUNS | crate::start_use::KEPT | crate::start_use::QUIET_PCT => { crate::start_use::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::job_tmp::MAX_GB | crate::job_tmp::NODE_PCT | crate::job_tmp::FULL_HOLD_S => { crate::job_tmp::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // JobEngine::unplaceable_cores reads them live (snap.settings, else cfg.extra).
             crate::engine::UNASKED_MAX_CORES => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::engine::LOCAL_MAX_CORES => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number (0: no bound)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            crate::engine::REFUSE_UNPLACEABLE | crate::engine::REQUIRE_REPO_TOOLCHAIN | crate::engine::REQUIRE_TEST_NEEDS => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::engine::REQUIRE_REPO_TOOLCHAIN | crate::engine::REQUIRE_TEST_NEEDS => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::incremental::SETTING => { crate::incremental::validate(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::fabtest_trial::SETTING => { crate::fabtest_trial::validate(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::engine::RUSTC_RAM_TEMPS => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of GiB (0: off)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
@@ -931,7 +833,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 v.as_u64().filter(|n| (1..=10_000).contains(n)).ok_or_else(|| format!("policy.{k} must be a whole number 1 to 10000"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            "job.cpu_weight_class_factor" => { crate::node_runner::cpu_weight_class_factors(Some(v))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "job.cpu_quota_percent_per_core" | "job.cpu_weight_per_core" => {
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -959,7 +860,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 crate::requirements::valid_userns_helper(v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            crate::probe::TOOLS_EVERY_S => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of seconds >= 0 (0: at every probe)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "node.browsers_dir" => {
                 v.as_str()
                     .filter(|s| crate::node_runner::valid_browsers_dir(s))
@@ -976,12 +876,18 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     .ok_or_else(|| format!("policy.{k} must be a whole number from 0 to {}", crate::cold_outputs::GC_OUT_COLD_KEEP_MAX_DAYS))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            crate::node_gc::GC_CAP_FROM_SLOTS | crate::node_gc::GC_OPEN_HOMES | "node.gc_docker" | "node.gc_docker_reclaim" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            k if crate::node_gc::MIRROR_GC.iter().any(|(key, _)| *key == k) => {
+            "node.gc_docker" | "node.gc_docker_bind_dirs" | "node.gc_docker_reclaim" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::node_gc::MIRROR_GC_S => {
                 v.as_u64().filter(|n| *n <= crate::node_gc::MIRROR_GC_MAX).ok_or_else(|| format!("policy.{k} must be a whole number from 0 to {}", crate::node_gc::MIRROR_GC_MAX))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
             crate::node_gc::GC_CACHE_HOLD => { crate::node_gc::parse_cache_hold(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            "node.gc_docker_bind_roots" => {
+                if !v.as_array().is_some_and(|a| a.iter().all(|r| r.as_str().is_some_and(crate::node_gc::docker_bind_root_ok))) {
+                    return Err(format!("policy.{k} must be a list of absolute directories, none of them / or a home"));
+                }
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             "node.gc_docker_reclaim_image" => {
                 v.as_str().filter(|s| crate::node_gc::reclaim_image_ok(s))
                     .ok_or_else(|| format!("policy.{k} must be an image pinned by digest, NAME@sha256:<64 hex> (a bare tag is refused)"))?;
@@ -995,16 +901,10 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             // node_runner reads these from cfg.extra (DEFAULT_ADOPT_PROBE_RETRIES, DEFAULT_ADOPT_SSH_PER_NODE, DEFAULT_SHIP_TRIES,
             // DEFAULT_SHIP_LINK_TRIES, DEFAULT_SHIP_LINK_WAIT_MS).
             "node.adopt_probe_retries" => { v.as_u64().filter(|n| *n <= 10).ok_or_else(|| format!("policy.{k} must be a whole number from 0 to 10"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            crate::node_runner::SHIPS_AT_ONCE | crate::node_runner::DOCKER_LEAST_CPUS | "node.ship_link_wait_ms" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            crate::node_runner::TASKS_MAX | crate::node_runner::TASKS_PER_CORE => {
+            "node.ship_link_wait_ms" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::node_runner::TASKS_MAX => {
                 v.as_u64().filter(|n| *n <= crate::node_runner::MAX_TASKS_MAX)
                     .ok_or_else(|| format!("policy.{k} must be a whole number from 0 to {} (0: no bound)", crate::node_runner::MAX_TASKS_MAX))?;
-                cfg.extra.insert(k.to_owned(), v.clone());
-            }
-            NOFILE_KEY => {
-                v.as_u64()
-                    .filter(|n| *n <= fleetd_infra::nofile::MAX_TARGET)
-                    .ok_or_else(|| format!("policy.{k} must be a whole number from 0 to {}", fleetd_infra::nofile::MAX_TARGET))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
             "node.adopt_ssh_per_node" | "node.ship_tries" | "node.ship_link_tries" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a positive integer"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
@@ -1037,7 +937,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "node.log_stream_poll_ms" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // GatewayConfig::from_fab_config reads them from cfg.extra when the door starts.
             crate::door_bridge::MAX_STARTUPS | crate::door_bridge::LOG_LEVEL => { crate::door_bridge::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
-            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::CLAIM_GROWTH_MAX_GB | crate::engine::CREDITS_WRITTEN | crate::engine::CREDITS_LEASES | crate::engine::CLAIM_POOLED => {
+            crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::CLAIM_GROWTH_MAX_GB | crate::engine::CREDITS_WRITTEN => {
                 crate::engine::validate_claim_setting(k, v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
@@ -1049,7 +949,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
             // node_runner SLOT_SWEEP_SH: keep per crate 0 and generations under 2 each turn the release sweep off.
-            "job.target_slot_wait_max_s" | "job.target_slot_cap_measure_s" | "job.target_slot_closest_s" | "job.target_slot_closest_min_pct" | "job.target_slot_settle_s" | "node.warm_slot_keep_per_crate" | "node.gc_keep_generations" => {
+            "job.target_slot_wait_max_s" | "job.target_slot_cap_measure_s" | "node.warm_slot_keep_per_crate" | "node.gc_keep_generations" => {
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
@@ -1058,16 +958,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     .ok_or_else(|| format!("policy.{k} must be an exit code in 1..=254"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            // engine/round_share.rs reads these live, from the settings over cfg.extra.
-            crate::engine::round_share::LOCK_HOLD_MAX | crate::engine::round_share::LOCK_REST_PCT | crate::engine::round_share::LOCK_WAIT_ALARM => {
-                crate::engine::round_share::validate(k, v).unwrap_or(Ok(()))?;
-                cfg.extra.insert(k.to_owned(), v.clone());
-            }
             "dispatch.blocked_wait_rank" => { cfg.dispatch_blocked_wait_rank = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; }
-            crate::engine::overtaken::OVERTAKEN_AFTER => {
-                crate::engine::overtaken::validate(k, v).unwrap_or(Ok(()))?;
-                cfg.extra.insert(k.to_owned(), v.clone());
-            }
             "dispatch.unplaced_reason_chars" => { cfg.unplaced_reason_chars = value_usize(v).filter(|n| *n >= 80).ok_or_else(|| format!("policy.{k} must be an integer >= 80"))?; }
             "placement.disk_written_fresh_s" => { cfg.disk_written_fresh_s = value_u64(v).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be an integer >= 1"))?; }
             "placement.disk_refusal_claims_max" => { cfg.disk_refusal_claims_max = value_usize(v).ok_or_else(|| format!("policy.{k} must be a non-negative integer"))?; }
@@ -1127,7 +1018,7 @@ pub(crate) fn built_in(key: &str) -> Option<Value> {
         e::FLOOR_READS_MEASURED => json!(d.floor_reads_measured_speed),
         "fab.land_reserve" => json!([format!("*={}", crate::DEFAULT_LAND_RESERVE_CORES)]), "fab.land_disk_reserve_gb" => json!([format!("*={}", crate::DEFAULT_LAND_DISK_RESERVE_GB)]),
         "placement.admit_by_measured" => json!(d.admit_by_measured), "placement.gate_min_cores" => json!(d.gate_min_cores),
-        "placement.pack_first" => json!(d.pack_first), "placement.pack_sleepable_last" => json!(d.pack_sleepable_last),
+        "placement.pack_first" => json!(d.pack_first),
         "placement.rank_by_finish_all" => json!(d.rank_by_finish_all), "placement.rank_tie_margin" => json!(d.rank_tie_margin),
         "placement.finish_wait_max_s" => json!(d.finish_wait_max_s), "placement.finish_runs_min" => json!(d.finish_runs_min),
         "placement.admit_io_pressure_max_pct" => json!(d.admit_io_pressure_max_pct),
@@ -1139,8 +1030,9 @@ pub(crate) fn built_in(key: &str) -> Option<Value> {
         "placement.learned_scratch" => json!(d.disk_policy.learned_scratch), "placement.disk_claims" => json!(d.disk_policy.disk_claims),
         "placement.disk_claims_written" => json!(d.disk_policy.disk_claims_written),
         nr::CACHE_CREDIT_PRESSURE => json!(nr::DEFAULT_CACHE_CREDIT_PRESSURE_MAX_PCT), crate::node_gc::GC_CACHE_HOLD => json!([]),
-        "node.pin_patience_s" => json!(d.pin_patience_ms() / 1000), "client.lost_grace_s" => json!(d.client_lost_grace_s),
-        "artifact.error_exit" => json!(crate::DEFAULT_ARTIFACT_ERROR_EXIT), nr::TASKS_MAX => json!(nr::DEFAULT_TASKS_MAX), nr::TASKS_PER_CORE => json!(nr::DEFAULT_TASKS_PER_CORE), "job.disk_full_requeue" => json!(d.disk_full_requeue),
+        "node.pin_patience_s" => json!(d.pin_patience_ms() / 1000),
+        "artifact.error_exit" => json!(crate::DEFAULT_ARTIFACT_ERROR_EXIT), nr::TASKS_MAX => json!(nr::DEFAULT_TASKS_MAX), "job.disk_full_requeue" => json!(d.disk_full_requeue),
+        crate::CLIENT_KEEP_KINDS => json!(d.client_keep_kinds),
         "job.sandbox" => json!(d.job_sandbox), "job.sandbox_network" => json!(d.job_sandbox_network),
         "job.silence_s" => json!(d.job_silence_s), "job.silence_busy_cpu_s" => json!(d.job_silence_busy_cpu_s),
         "job.silence_declared_max_s" => json!(d.job_silence_declared_max_s), "job.service_idle_held_s" => json!(d.job_service_idle_held_s), "job.silent_snapshot_bytes" => json!(d.job_silent_snapshot_bytes),
@@ -1149,21 +1041,14 @@ pub(crate) fn built_in(key: &str) -> Option<Value> {
         "placement.gate_keeps_width" => json!(g.gate_keeps_width), "job.grant_release_reserve" => json!(g.grant_release_reserve),
         "job.busy_window_s" => json!(g.busy_window_s), "job.busy_window_fab_s" => json!(g.busy_window_fab_s),
         "job.grant_release_interval_s" => json!(g.grant_release_interval_s), "job.grant_release_margin" => json!(g.grant_release_margin),
-        "job.grant_release_floor_cores" => json!(g.grant_release_floor_cores), "job.grant_release_grow_share" => json!(g.grant_release_grow_share),
+        "job.grant_release_grow_share" => json!(g.grant_release_grow_share),
         gr::POLICY_KEY_GRANT_RELEASE_GROW_MIN_FACTOR => json!(g.grant_release_grow_min_factor),
         "placement.learned_claim_fresh_s" => json!(g.learned_claim_fresh_s),
         gr::POLICY_KEY_HUB_PORT_PLACE_WAIT_S | gr::DOOR_SETTING_HUB_PORT_PLACE_WAIT_S => json!(g.hub_port_place_wait_s),
         "placement.p0_is_gate_class" => json!(c.p0_is_gate_class), gc::RUNQ_KEY => json!(c.gate_max_runq_per_core),
         "placement.timing_patience_s" => json!(c.timing_patience_s), gc::TIMING_LOAD_KEY => json!(c.timing_max_load_per_thread), "placement.gate_io_pressure_max_pct" => json!(c.gate_io_pressure_max_pct),
         gc::CALM_HOLD_KEY => json!(c.gate_calm_hold), gc::RECLAIM_LENT_KEY => json!(c.gate_reclaim_lent), gc::RECLAIM_MAX_KEY => json!(c.gate_reclaim_max_cores),
-        "placement_health.enabled" => json!(h.enabled), "placement_health.interval_s" => json!(h.interval_s),
-        "placement_health.cure_enabled" => json!(h.cure_enabled), "placement_health.idle_fast_max_load_pct" => json!(h.idle_fast_max_load_pct),
-        "placement_health.threads_over_pct" => json!(h.threads_over_pct), "placement_health.runaway_p90_mult" => json!(h.runaway_p90_mult),
-        "placement_health.runaway_min_s" => json!(h.runaway_min_s), "placement_health.runaway_min_samples" => json!(h.runaway_min_samples),
-        "placement_health.duplicate_enabled" => json!(h.duplicate_enabled), "placement_health.stuck_enabled" => json!(h.stuck_enabled),
-        "placement_health.hold_without_work_enabled" => json!(h.hold_without_work_enabled),
-        "placement_health.hold_without_work_grace_s" => json!(h.hold_without_work_grace_s),
-        "placement_health.hold_without_work_warn_s" => json!(h.hold_without_work_warn_s),
+        "placement_health.enabled" => json!(h.enabled), "placement_health.runaway_p90_mult" => json!(h.runaway_p90_mult),
         "booking.ci_backlog_yield_enabled" => json!(h.ci_backlog_yield_enabled), "booking.ci_backlog_yield_s" => json!(h.ci_backlog_yield_s),
         "booking.ci_backlog_check_s" => json!(h.ci_backlog_check_s), "booking.cards_hold_cpu" => json!(h.cards_hold_cpu),
         "booking.ci_backlog_new" => json!(h.ci_backlog_new), "booking.ci_backlog_keep" => json!(h.ci_backlog_keep),
@@ -1203,6 +1088,13 @@ pub(crate) fn apply_settings_doc(cfg: &mut FabConfig, doc: &Value) -> Result<(),
     // A flat policy key at the top of the file is policy too; the file's own fields (data_dir, domain_name) are not.
     record_taken(cfg, obj.iter().filter(|(k, v)| k.contains('.') && !v.is_object()));
     Ok(())
+}
+
+/// Why `key` is a setting no more: the catalog's own word (shipped_fab.json `retired`). A policy file that names it starts
+/// fabd as before; `config.set` refuses it with this. The gate floor's settings went as a family, so a prefix names them.
+pub(crate) fn retired_why(key: &str) -> Option<&'static str> {
+    if key.starts_with("placement.gate_floor.") { return Some("retired 12-14: land work comes first by placement.reserves and placement.land.min_core_speed"); }
+    fleetd_infra::settings_read::fab_retired_why(key)
 }
 
 /// Record in `policy_read` each policy entry that changes what a fresh config runs, with its value: one a parser took.
@@ -1975,6 +1867,87 @@ fn listening(sock: &Path) -> bool {
     fleetd_infra::accept::connect(sock).is_ok()
 }
 
+fn validate_socket_dir(dir: &Path, allow_group_traverse: bool) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let uid = fleetd_infra::peer::effective_uid();
+    if !allow_group_traverse
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && meta.uid() == uid
+        && (meta.mode() & 0o067 == 0)
+        && (meta.mode() & 0o010 != 0)
+        && std::fs::canonicalize(dir).ok().as_deref() == Some(dir)
+    {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(meta.mode() & !0o010));
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let forbidden = if allow_group_traverse { 0o067 } else { 0o077 };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & forbidden != 0 {
+        let expected = if allow_group_traverse { "mode 0700 or 0710" } else { "mode 0700" };
+        return Err(format!("{} must be a directory owned by uid {uid} with {expected}", dir.display()));
+    }
+    if std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))? != dir {
+        return Err(format!("{} has a symlink on its path", dir.display()));
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_serve_socket_path(
+    cfg: &FabConfig,
+    socket_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if socket_override.is_some() {
+        return Ok(cfg.socket_path.clone());
+    }
+    let Some(settings_path) = cfg.fleet_settings.as_deref() else {
+        return Ok(cfg.socket_path.clone());
+    };
+    let sock_dir = match fleetd_infra::os_user::socket_dir_for_settings_file(settings_path) {
+        Ok(dir) => dir,
+        Err(why) => {
+            eprintln!("fabd: front.socket_dir ignored because settings did not read ({why}); using default socket dir");
+            None
+        }
+    };
+    let Some(dir) = sock_dir else {
+        return Ok(cfg.socket_path.clone());
+    };
+    let allow_group_traverse =
+        fleetd_infra::os_user::socket_mode_for_settings_file(settings_path) == fleetd_infra::os_user::SOCKET_MODE_ISOLATED;
+    validate_socket_dir(&dir, allow_group_traverse)?;
+    Ok(dir.join(DEFAULT_SOCKET_FILE_NAME))
+}
+
+/// Lay `<state_root>/run/fabd.sock -> <sock_path>` when `fabd.sock` is bound in `front.socket_dir`,
+/// so server-side tools pointing at the default `<state_root>/run/fabd.sock` keep working while
+/// `<state_root>` stays `0700` private.
+fn lay_legacy_socket_alias(root: &Path, sock_path: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let legacy = root.join(DEFAULT_SOCKET_REL);
+    if legacy == sock_path {
+        return;
+    }
+    if let Some(parent) = legacy.parent() {
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
+    }
+    match std::fs::symlink_metadata(&legacy) {
+        Ok(m) if m.file_type().is_symlink() => {
+            if std::fs::read_link(&legacy).ok().as_deref() == Some(sock_path) {
+                return;
+            }
+            let _ = std::fs::remove_file(&legacy);
+        }
+        Ok(_) if !listening(&legacy) => {
+            let _ = std::fs::remove_file(&legacy);
+        }
+        Ok(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    let _ = std::os::unix::fs::symlink(sock_path, &legacy);
+}
+
 fn cmd_serve(
     root: &Path,
     socket_override: Option<&Path>,
@@ -1990,14 +1963,12 @@ fn cmd_serve(
     cfg.settings_ledger = fab_home.as_ref().map(|h| h.join(crate::policy_file::LEDGER_REL));
     cfg.fleet_settings = fleetd_infra::fabhome::fleet_home_in(&|k| std::env::var(k).ok()).map(|h| h.join("_global/settings.json"));
     cfg.site_settings = fab_home.map(|h| h.join(crate::site_settings::FILE_REL));
+    cfg.socket_path = resolve_serve_socket_path(&cfg, socket_override)?;
     for line in crate::site_settings::at_start(&mut cfg) { eprintln!("fabd: fab settings: {line}"); }
-    let nofile_target = cfg
-        .extra
-        .get(NOFILE_KEY)
-        .and_then(Value::as_u64)
-        .unwrap_or(fleetd_infra::nofile::DEFAULT_TARGET);
-    if let Err(e) = fleetd_infra::nofile::raise_soft_limit(nofile_target) {
-        eprintln!("fabd: nofile ({NOFILE_KEY}={nofile_target}): {e}");
+    // Its own soft limit only: its children get back what it was started with.
+    let open_files = fleetd_infra::nofile::DEFAULT_TARGET;
+    if let Err(e) = fleetd_infra::nofile::raise_soft_limit(open_files) {
+        eprintln!("fabd: open files, to {open_files}: {e}");
     }
     cfg.node_ssh_config = node_ssh_config.or_else(|| extract_ssh_config_from_executors(&cfg));
     if cfg.local_executor_host.is_none() {
@@ -2012,7 +1983,8 @@ fn cmd_serve(
         }
     }
     let sock_path = cfg.socket_path.clone();
-    let bridge_sock = sock_path.parent().unwrap_or(root).join("bridge.sock");
+    // bridge.sock always stays private inside <state_root>/run/, never in shared front.socket_dir.
+    let bridge_sock = root.join("run").join("bridge.sock");
     let gw_cfg = crate::door_bridge::GatewayConfig::from_fab_config(&cfg, bridge_sock.clone(), crate::door_bridge::BRIDGE_PROBE_TIMEOUT)
         .map_err(|e| format!("fabd: gateway: {e}"))?;
     // Validate inventory.toml fail-closed before binding sockets or spawning threads.
@@ -2131,6 +2103,8 @@ fn cmd_serve(
             return Err(format!("fabd: gateway start: {e}"));
         }
     }
+
+    lay_legacy_socket_alias(root, &sock_path);
 
     println!(
         "fabd: domain {domain_id} epoch {epoch} on {}",
@@ -2273,13 +2247,7 @@ pub fn run_argv(argv: &[String]) -> i32 {
     match argv.first().map(String::as_str) {
         Some("admin") => return crate::client_cli::cmd_admin(&argv[1..]),
         Some("client-init") => return crate::client_cli::cmd_client_init(&argv[1..]),
-        Some("follow") => return crate::client_cli::cmd_follow(&argv[1..]),
         Some("gc-classes") => return crate::node_gc_classes::cmd(&argv[1..]),
-        Some("fold-modules") => {
-            let folded = crate::client_cli::fold_modules_with_policy(&argv[1..], &FabConfig::default());
-            println!("{}", folded.join(" "));
-            return 0;
-        }
         Some("src") => {
             let cfg = match crate::mirror::MirrorConfig::from_env_or(&FabConfig::default().data_dir) {
                 Ok(c) => c,
@@ -2304,13 +2272,6 @@ pub fn run_argv(argv: &[String]) -> i32 {
             }
             return rc;
         }
-        Some("watch") => return match argv.get(1) {
-            Some(dir) => match crate::node_runner::run_watch_stdio(Path::new(dir)) {
-                Ok(()) => 0,
-                Err(e) => { eprintln!("fabd watch: {e}"); 1 }
-            },
-            None => { eprintln!("usage: fabd watch <logs_dir>"); 2 }
-        },
         _ => {}
     }
     let parsed = match parse(GRAMMAR, argv) {
@@ -2844,5 +2805,61 @@ mod capability_probe_inventory_tests {
         refresh_from_inventory(&mut node, &spec(json!({"threads": 8, "probe": ["vm"]})));
         assert_eq!(crate::requirements::evidence(&node, "probe=tool"), crate::requirements::Evidence::Supported);
         assert_eq!(crate::requirements::evidence(&node, "probe=vm"), crate::requirements::Evidence::Unsupported);
+    }
+
+    // danger: refusal: fabd honors front.socket_dir when set (0700 or 0710 under isolated_seats), tightens leftover
+    // 0710 back to 0700 after unenroll, and refuses world/group-readable or symlinked socket dirs.
+    #[test]
+    fn resolve_serve_socket_path_honors_front_socket_dir_and_refuses_wide_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("fabd-sockdir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("state");
+        let settings = base.join("settings.json");
+        let sock_dir = base.join("runtime-sockets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o710)).unwrap();
+
+        let mut cfg = FabConfig::for_dir(&root);
+        cfg.socket_path = root.join(DEFAULT_SOCKET_REL);
+        cfg.fleet_settings = Some(settings.clone());
+
+        // Isolated seat active: 0710 socket_dir resolves to <sock_dir>/fabd.sock.
+        std::fs::write(
+            &settings,
+            json!({
+                "front.socket_dir": sock_dir,
+                "seats.isolated_seats": ["seat-a"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resolved = resolve_serve_socket_path(&cfg, None).expect("0710 allowed with isolated_seats");
+        assert_eq!(resolved, sock_dir.join(DEFAULT_SOCKET_FILE_NAME));
+
+        // Explicit --socket override always wins over front.socket_dir.
+        let explicit = base.join("custom.sock");
+        cfg.socket_path = explicit.clone();
+        assert_eq!(resolve_serve_socket_path(&cfg, Some(&explicit)).unwrap(), explicit);
+        cfg.socket_path = root.join(DEFAULT_SOCKET_REL);
+
+        // Unenrolled (isolated_seats empty): leftover 0710 is tightened back to 0700.
+        std::fs::write(&settings, json!({"front.socket_dir": sock_dir, "seats.isolated_seats": []}).to_string()).unwrap();
+        assert_eq!(resolve_serve_socket_path(&cfg, None).unwrap(), sock_dir.join(DEFAULT_SOCKET_FILE_NAME));
+        assert_eq!(std::fs::symlink_metadata(&sock_dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // Wide directory (0755) must be refused fail-closed.
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_serve_socket_path(&cfg, None).is_err(), "0755 socket_dir must be refused");
+
+        // Symlinked directory must be refused fail-closed.
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.join("sock-link");
+        std::os::unix::fs::symlink(&sock_dir, &link).unwrap();
+        std::fs::write(&settings, json!({"front.socket_dir": link}).to_string()).unwrap();
+        assert!(resolve_serve_socket_path(&cfg, None).is_err(), "symlinked socket_dir must be refused");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

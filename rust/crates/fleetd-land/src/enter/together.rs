@@ -563,7 +563,7 @@ impl Door<'_> {
                 }
                 self.git.head().map_err(Fault)?
             };
-            let (mut all, unfit) = self.stack(&main, waits)?;
+            let (mut all, unfit) = self.stack(group,&main, waits)?;
             // Who does not fit on main itself hears so now: no check of others changes that, and with nobody else there the same
             // empty group would form forever.
             for (seat, who) in unfit {
@@ -589,7 +589,7 @@ impl Door<'_> {
                 }
                 let (out, rest): (Vec<_>, Vec<_>) = all.into_iter().enumerate().partition(|(n, _)| named.contains(n));
                 aside.extend(out.into_iter().map(|(_, one)| one.back()));
-                let (fit, unfit) = self.stack(&main, rest.into_iter().map(|(_, one)| one.back()).collect())?;
+                let (fit, unfit) = self.stack(group,&main, rest.into_iter().map(|(_, one)| one.back()).collect())?;
                 all = fit;
                 // All others stand on those: each finds out by itself.
                 if all.is_empty() {
@@ -645,7 +645,7 @@ impl Door<'_> {
     }
 
     /// Each merged onto the one before it, and those that have to wait: they do not fit, or are not plain there.
-    fn stack(&self, main: &Oid, waits: Waits) -> Result<(Vec<One>, Waits), Fault> {
+    fn stack(&self, group: &Group, main: &Oid, waits: Waits) -> Result<(Vec<One>, Waits), Fault> {
         let (mut all, mut later) = (Vec::<One>::new(), Vec::new());
         // Who may wait for its reader stands on top: the others go in without it.
         let mut waits = waits;
@@ -653,7 +653,20 @@ impl Door<'_> {
         for (seat, who) in waits {
             // What it does not fit has to be on main before that is an answer.
             match self.on(all.last().map_or(main, |below| &below.merged.place.commit), &who)? {
-                Some((merged, touched)) => all.push(One { seat, who, merged, touched }),
+                Some((merged, touched)) => {
+                    // The prefix may go without this waiter, and waiters can go in either order. Never let
+                    // one supply what makes another build. Compare both on the same, unchanged parts graph.
+                    if who.reader.is_some() && !all.is_empty() {
+                        let parts = self.parts_at(&merged.place.commit)?;
+                        if merged.paths != who.merged.paths || parts != self.parts_at(main)? || parts != self.parts_at(&merged.place.parent)?
+                            || all.iter().any(|one| !parts.touched(&one.merged.paths).is_disjoint(&touched.parts))
+                        {
+                            group.tell(seat, Told::Alone);
+                            continue;
+                        }
+                    }
+                    all.push(One { seat, who, merged, touched });
+                }
                 None => later.push((seat, who)),
             }
         }
@@ -748,7 +761,7 @@ impl Door<'_> {
                 }
             }
             let builds = self.side_by_side(group, main, ones, places, &mut later)?;
-            let (all, unfit) = self.stack(main, builds)?;
+            let (all, unfit) = self.stack(group,main, builds)?;
             later.extend(unfit);
             if !all.is_empty() {
                 if self.halves(group, main, &all, None)?.is_none() {
@@ -962,7 +975,7 @@ impl Door<'_> {
     /// that does not answer is asked once more: for a type check of many that is the lower half. A red is what one box says.
     /// The first time they are asked in the `room` that is there for them.
     fn answers(&self, asks: &[Ask], again: bool, mut room: Option<Box<dyn Room>>) -> Result<Vec<Proof>, Fault> {
-        let none = |a: &Ask| Proof { check: a.check.clone(), place: a.place.clone(), answer: Answer::NotAnswered("nobody answered".into()), inputs: None, runner: String::new(), job: String::new(), started_ms: 0, ended_ms: 0, core_ms: 0 };
+        let none = |a: &Ask| Proof { check: a.check.clone(), place: a.place.clone(), answer: Answer::NotAnswered("nobody answered".into()), inputs: None, runner: String::new(), job: String::new(), started_ms: 0, ended_ms: 0, core_ms: 0 , tests_ms: 0 };
         let mut said: Vec<Proof> = asks.iter().map(|a| self.book().stands(&a.check, &a.place).cloned().unwrap_or_else(|| none(a))).collect();
         for time in 0..2 {
             let (now, mut open): (Vec<Ask>, Vec<&mut Proof>) = asks

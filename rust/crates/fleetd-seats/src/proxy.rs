@@ -564,6 +564,14 @@ pub fn unit_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-') && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@:".contains(c))
 }
 
+/// Whether a start of this seat brings its proxy up itself ([`ensure_for_start`]): its own proxy, or an outside one whose
+/// unit its record names. A seat that rides another's proxy, or an outside one with no unit named, has to find it up.
+pub fn start_brings_it(record: &Map<String, Value>) -> bool {
+    if text(record, "harness").as_deref() != Some(CLAUDE_PROXY) { return false; }
+    if external(record) { return text(record, EXTERNAL_UNIT).is_some_and(|u| unit_name(&u)); }
+    own(record).is_none()
+}
+
 /// Start the external unit `unit` and wait, up to `seats.proxy_start_wait_s`, for `port` to answer. The unit is not
 /// fleet's: one that does not come up is left as the user manager has it, never stopped.
 fn start_external(unit: &str, port: i64, setting: Setting<'_>, units: &dyn Units) -> Result<(), ProxyError> {
@@ -600,10 +608,10 @@ pub fn ensure_for_start(seat: &str, record: &Map<String, Value>, setting: Settin
         return Some(format!("{seat} has no readable proxy port in config.yaml (missing or unreadable config.yaml); refusing to start"));
     };
     if let Some(route) = text(&record, "front_route").filter(|_| crate::proxytriple::freeze_on_wall(setting)) {
-        let offset = number(setting, "proxy.freeze_front_port_offset").unwrap_or(20_000.0);
+        const FREEZE_FRONT_PORT_OFFSET: i64 = 20_000;
         let front_port = crate::proxytriple::route_url(Path::new(route.as_str())).ok()
             .and_then(|url| crate::proxytriple::route_port(&url))
-            .map_or((port as f64 + offset) as i64, i64::from);
+            .map_or(port + FREEZE_FRONT_PORT_OFFSET, i64::from);
         if !(1..65_536).contains(&front_port) || front_port == port {
             return Some(format!("{seat} has front_route {route} and proxy.freeze_on_wall is on, but its wall-hold front port {front_port} is invalid or is its upstream; refusing to start"));
         }

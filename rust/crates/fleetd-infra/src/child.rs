@@ -168,7 +168,7 @@ fn take_pending_subcommand() -> Option<String> {
 static REAPED_READ: AtomicU64 = AtomicU64::new(0);
 static REAPED_WRITE: AtomicU64 = AtomicU64::new(0);
 
-/// (rchar, wchar) of every child reaped so far whose counters were read.
+/// Disk (read, written) bytes of every child reaped so far whose counters were read.
 pub fn reaped_io() -> (u64, u64) { (REAPED_READ.load(Ordering::Relaxed), REAPED_WRITE.load(Ordering::Relaxed)) }
 
 fn note_reaped_child(program: &str, subcommand: Option<&str>, (read, write): (Option<u64>, Option<u64>)) {
@@ -183,7 +183,7 @@ fn note_reaped_child(program: &str, subcommand: Option<&str>, (read, write): (Op
     *writes = writes.zip(write).and_then(|(a, b)| a.checked_add(b));
 }
 
-/// Program, fixed subcommand (empty if absent), reap count, rchar, wchar, in program/subcommand order.
+/// Program, fixed subcommand (empty if absent), reap count, disk bytes read, written, in program/subcommand order.
 pub type ReapedChild = (String, String, u64, Option<u64>, Option<u64>);
 
 /// Cumulative bounded children, sorted by program and label.
@@ -194,16 +194,16 @@ pub fn reaped_children() -> Vec<ReapedChild> {
     }
 }
 
-/// Isolated check children by caller label: cumulative isolated runs, measured rchar/wchar bytes (captured from each
+/// Isolated check children by caller label: cumulative isolated runs, measured disk bytes (captured from each
 /// transient check service's `/proc/$$/io` receipt), count of isolated runs whose receipt was unavailable, and explicit
 /// direct-fallback runs (whose I/O is already folded into the parent resident's `/proc/<pid>/io` by the kernel and is
-/// never double-billed into `runs`/`rchar`/`wchar`).
+/// never double-billed into `runs`/`read_bytes`/`write_bytes`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckChildIo {
     pub label: String,
     pub runs: u64,
-    pub rchar: u64,
-    pub wchar: u64,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
     pub unknown_io: u64,
     pub fallback_runs: u64,
     pub last_fallback_reason: Option<&'static str>,
@@ -213,7 +213,7 @@ static CHECK_CHILDREN: Mutex<Option<BTreeMap<String, CheckChildIo>>> = Mutex::ne
 #[cfg(target_os = "linux")]
 static CHECK_SLICE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn record_check_io(label: &str, rchar: Option<u64>, wchar: Option<u64>) {
+fn record_check_io(label: &str, (read, write): IoCounters) {
     let mut guard = CHECK_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(BTreeMap::new);
     let row = map.entry(label.to_string()).or_insert_with(|| CheckChildIo {
@@ -221,10 +221,10 @@ fn record_check_io(label: &str, rchar: Option<u64>, wchar: Option<u64>) {
         ..CheckChildIo::default()
     });
     row.runs = row.runs.saturating_add(1);
-    match (rchar, wchar) {
+    match (read, write) {
         (Some(r), Some(w)) => {
-            row.rchar = row.rchar.saturating_add(r);
-            row.wchar = row.wchar.saturating_add(w);
+            row.read_bytes = row.read_bytes.saturating_add(r);
+            row.write_bytes = row.write_bytes.saturating_add(w);
         }
         _ => {
             row.unknown_io = row.unknown_io.saturating_add(1);
@@ -249,6 +249,43 @@ pub fn check_children() -> Vec<CheckChildIo> {
         Some(map) => map.values().cloned().collect(),
         None => Vec::new(),
     }
+}
+
+/// A `NAME=VALUE` assignment env(1) accepts: a shell identifier name, any value (it may hold `=`).
+fn env_assignment(arg: &str) -> Option<(&str, &str)> {
+    let (name, value) = arg.split_once('=')?;
+    let plain = !name.is_empty()
+        && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    plain.then_some((name, value))
+}
+
+/// `env NAME=VALUE ... [--] PROG ARGS` run as ONE exec: -> (PROG's index in `argv`, the assignments env(1)
+/// would have set on it). Spawning argv[0] `env` costs a second execve for the same image; a caller that
+/// applies the pairs with `Command::env` gets env(1)'s environment with one process. None when `argv`
+/// does not open with that plain form — env's own options (`-i`, `-u`, `-S`, `--ignore-signal=`), a
+/// program candidate that is itself an assignment or an option, or no program after the assignments —
+/// and the caller spawns `argv` as given, env included.
+pub fn env_exec(argv: &[String]) -> Option<(usize, Vec<(String, String)>)> {
+    if argv.first().map(String::as_str) != Some("env") {
+        return None;
+    }
+    let mut pairs = Vec::new();
+    let mut at = 1;
+    while let Some((name, value)) = argv.get(at).and_then(|a| env_assignment(a)) {
+        pairs.push((name.to_owned(), value.to_owned()));
+        at += 1;
+    }
+    // `env K=V -- PROG`: the `--` ends env's options, so what follows is the program even starting with '-'.
+    let dashdash = argv.get(at).map(String::as_str) == Some("--");
+    if dashdash {
+        at += 1;
+    }
+    let prog = argv.get(at)?;
+    if prog.contains('=') || (!dashdash && prog.starts_with('-')) {
+        return None;
+    }
+    Some((at, pairs))
 }
 
 /// Environment policy for [`capped_in_slice`].
@@ -377,7 +414,7 @@ fn exited_io(child: &mut Child, file: Option<std::fs::File>) -> (Option<u64>, Op
     if !matches!(exited_unreaped(child), Ok(true)) { return (None, None); }
     let mut text = String::new();
     if file.read_to_string(&mut text).is_err() { return (None, None); }
-    (crate::proc::io_counter(&text, "rchar:"), crate::proc::io_counter(&text, "wchar:"))
+    crate::proc::disk_io(&text)
 }
 
 impl Reap {
@@ -595,10 +632,10 @@ pub fn bounded_pipe(producer: &mut Command, consumer: &mut Command, timeout: Dur
 }
 
 /// Run a bounded check in a transient user systemd service under `opts.slice` so its child I/O is NOT folded into
-/// this process's `/proc/<pid>/io` on `wait()`, while capturing its exact `rchar`/`wchar` from `/proc/$$/io` into
+/// this process's `/proc/<pid>/io` on `wait()`, while capturing its exact counters from `/proc/$$/io` into
 /// [`check_children`]. Falls back cleanly to direct [`capped`] when `opts.slice` is empty or `systemd-run --user` is
 /// unavailable, counting the fallback in `CheckChildIo::fallback_runs` without double-billing direct child I/O into
-/// isolated `runs`/`rchar`/`wchar` (since the kernel already folds direct child I/O into the parent resident).
+/// isolated `runs`/`read_bytes`/`write_bytes` (since the kernel already folds direct child I/O into the parent resident).
 #[track_caller]
 pub fn capped_in_slice(
     program: &OsStr,
@@ -867,14 +904,6 @@ fn build_check_wrapper_script(
 }
 
 #[cfg(target_os = "linux")]
-fn parse_proc_io_text(text: &str) -> (Option<u64>, Option<u64>) {
-    (
-        crate::proc::io_counter(text, "rchar:"),
-        crate::proc::io_counter(text, "wchar:"),
-    )
-}
-
-#[cfg(target_os = "linux")]
 fn read_check_io_receipt(path: &Path) -> (Option<u64>, Option<u64>) {
     let Ok((bytes, _)) = crate::fs::read_no_follow(path, 8192, false) else {
         return (None, None);
@@ -882,7 +911,7 @@ fn read_check_io_receipt(path: &Path) -> (Option<u64>, Option<u64>) {
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return (None, None);
     };
-    parse_proc_io_text(text)
+    crate::proc::disk_io(text)
 }
 
 #[cfg(target_os = "linux")]
@@ -997,15 +1026,13 @@ fn try_capped_in_slice(
     let answer = capped(&mut sd, opts.stdin, opts.timeout, opts.cap).map_err(|_| "spawn_failed")?;
     if !answer.finished() {
         stop_transient_unit(&unit, policy.unit_stop_wait());
-        let (rchar, wchar) = read_check_io_receipt(&io_path);
-        record_check_io(opts.label, rchar, wchar);
+        record_check_io(opts.label, read_check_io_receipt(&io_path));
         return Ok(Ok(answer));
     }
     if !started_path.exists() {
         return Err("unit_not_started");
     }
-    let (rchar, wchar) = read_check_io_receipt(&io_path);
-    record_check_io(opts.label, rchar, wchar);
+    record_check_io(opts.label, read_check_io_receipt(&io_path));
     Ok(Ok(answer))
 }
 
@@ -1329,6 +1356,13 @@ pub fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn exited_unreaped(child: &mut Child) -> io::Result<bool> { child.try_wait().map(|s| s.is_some()) }
 
+/// Let the child's existing deadline loop feed stdin even when the reader stalls.
+#[cfg(unix)]
+pub fn nonblocking_stdin(pipe: &std::process::ChildStdin) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    set_nonblocking(pipe.as_raw_fd())
+}
+
 /// Take at most one buffer of diagnostic bytes from a child-owned stderr pipe without waiting for EOF.
 /// Consumes the read end; an empty pipe is a successful read of zero bytes even if a writer is still open.
 #[cfg(unix)]
@@ -1356,6 +1390,31 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(script);
         cmd
+    }
+
+    /// `env K=V ... PROG` unwraps to PROG's index and pairs; anything env itself interprets stays env's.
+    #[test]
+    fn env_exec_unwraps_plain_assignments_only() {
+        let argv = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+        assert_eq!(
+            env_exec(&argv(&["env", "GIT_CONFIG_GLOBAL=/dev/null", "git", "-C", "/r", "log"])),
+            Some((2, vec![("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned())]))
+        );
+        assert_eq!(env_exec(&argv(&["env", "git", "status"])), Some((1, vec![])));
+        assert_eq!(
+            env_exec(&argv(&["env", "A=1", "B=x=y", "--", "fab", "job"])),
+            Some((4, vec![("A".to_owned(), "1".to_owned()), ("B".to_owned(), "x=y".to_owned())]))
+        );
+        for stays in [
+            &["git", "status"][..],
+            &["env", "-i", "HOME=/h", "bash"][..],
+            &["env", "--ignore-signal=CHLD", "t"][..],
+            &["env", "-S", "sh ./g.sh"][..],
+            &["env", "K=V"][..],
+            &["env", "K=V", "-"][..],
+        ] {
+            assert_eq!(env_exec(&argv(stays)), None, "{stays:?} must spawn env itself");
+        }
     }
 
     /// A reap that comes past 2 s is still waited for: `dead` waits the reap itself, never a wall clock of its own.
@@ -1551,9 +1610,9 @@ mod tests {
         assert_eq!(got.out_text(), "pipe-data|lit$HOME/${USER}/'q'");
         assert!(started.exists(), "started marker created");
         assert!(!run_sh.exists(), "the script, which holds the environment, is gone once it runs");
-        let (rchar, wchar) = read_check_io_receipt(&io_file);
-        assert!(rchar.is_some_and(|r| r >= 1 << 20), "expected >= 1 MiB rchar, got {rchar:?}");
-        assert!(wchar.is_some_and(|w| w >= 1 << 20), "expected >= 1 MiB wchar, got {wchar:?}");
+        // Device-to-device copies touch no disk, so only that the receipt parses is asserted here.
+        let (read, write) = read_check_io_receipt(&io_file);
+        assert!(read.is_some() && write.is_some(), "the receipt reads: {read:?} {write:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

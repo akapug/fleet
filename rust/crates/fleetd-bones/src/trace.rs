@@ -702,6 +702,8 @@ impl Default for TraceCacheLimits {
 #[derive(Default)]
 struct TraceShapeCache {
     tick: u64,
+    /// When a draw last asked for a held transcript.
+    asked: Option<std::time::Instant>,
     /// The tick a running document's pass began at: what the pass has read so far is newer. None between passes.
     pass: Option<u64>,
     bytes: usize,
@@ -717,8 +719,16 @@ struct TraceShapeCache {
 
 impl TraceShapeCache {
     fn next_tick(&mut self) -> u64 {
+        self.asked = Some(std::time::Instant::now());
         self.tick = self.tick.wrapping_add(1);
         self.tick
+    }
+
+    /// With no draw in [`fleetd_infra::filecache::IDLE`] all go, and the next draw reads the checkpoint again.
+    fn drop_idle(&mut self) {
+        if self.asked.is_some_and(|at| at.elapsed() >= fleetd_infra::filecache::IDLE) {
+            (self.entries, self.bytes, self.loaded, self.asked) = (BTreeMap::new(), 0, None, None);
+        }
     }
 
     fn remove(&mut self, path: &Path) {
@@ -977,6 +987,9 @@ fn trace_shape_cache_census() -> fleetd_infra::heap::Reading {
     let Some(cache) = TRACE_SHAPE_CACHE.get() else {
         return r.entries(0).bytes(0);
     };
+    if let Ok(mut held) = cache.try_lock() {
+        held.drop_idle();
+    }
     r.read(cache, |r, st| {
         r.bound(st.limits.max_files)
             .bound_bytes(st.limits.max_bytes as u64)
@@ -2954,7 +2967,7 @@ fn build_until(
         }
     }
     if ring.is_empty() {
-        notes.push("no bones event: the ring is the live resident's memory, bounded (bones.ring_events), and an export outside it carries none".into());
+        notes.push("no bones event: the ring is the live resident's memory, bounded, and an export outside it carries none".into());
     }
     Ok(tr.document(t0, t1, notes))
 }

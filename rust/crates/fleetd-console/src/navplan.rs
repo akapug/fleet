@@ -20,7 +20,7 @@ pub const EXPERIMENTAL: &str = "Experimental";
 
 /// The menu, left to right. The first row is the brand.
 pub const ROWS: &[Row] = &[
-    Row { label: "Home", page: "home", views: &crate::home_work::TABS, tabs: &[("health", "Health")] },
+    Row { label: "Home", page: "home", views: &crate::home_work::TABS, tabs: &[("health", "Health"), ("climbs", "Climbs")] },
     Row { label: "On you", page: "on-you", views: &crate::decisions::TABS, tabs: &[] },
     Row { label: "Chat", page: "chat", views: &[], tabs: &[] },
     Row { label: "Activity", page: "activity", views: &crate::activity_page::TABS, tabs: &[("landed", "Land record"), ("signing", "Signing")] },
@@ -28,15 +28,12 @@ pub const ROWS: &[Row] = &[
     Row { label: "Agents", page: "seats", views: &crate::pages_people_trace::TABS, tabs: &[("sessions", "Sessions"), ("experts", "Experts")] },
     Row { label: "Machines", page: "nodes", views: &crate::nodes_page::TABS, tabs: &[("drives", "Disks")] },
     Row { label: "Capacity", page: "capacity", views: crate::capacity_page::TABS, tabs: &[] },
-    Row { label: "Settings", page: "settings", views: &[], tabs: &[("models", "Models"), ("configs", "Skills"), ("features", "Features"), ("actuators", "Switches")] },
+    Row { label: "Settings", page: "settings", views: &[], tabs: &[("choices", "Choices"), ("guards", "Guards"), ("models", "Models"), ("configs", "Skills"), ("features", "Features"), ("actuators", "Switches")] },
     Row {
         label: EXPERIMENTAL,
         page: "",
         views: &[],
-        tabs: &[
-            ("pulse", "Pulse"), ("big-asks", "Big asks"), ("whispers", "Whispers"), ("slice", "Slice"), ("fire", "Fire"),
-            ("map", "Map"), ("sensors", "Seat sensors"), ("loop", "Loop"), ("trace", "Trace"), ("morning-trend", "Morning trend"),
-        ],
+        tabs: &[("fire", "Fire"), ("map", "Map"), ("morning-trend", "Morning trend")],
     },
 ];
 
@@ -44,27 +41,8 @@ pub const ROWS: &[Row] = &[
 /// [`held_strip`]: its sections, then the way back to its row.
 const HELD_VIEWS: &[(&str, &[(&str, &str)])] = &[("health", &crate::health_page::TABS), ("signing", &crate::pages_tail::SIGNING_TABS)];
 
-const EXPERIMENTAL_VIEWS: &[(&str, &[(&str, &str)])] = &[
-    ("whispers", &crate::pages_tail::WHISPERS_TABS),
-    ("sensors", &crate::pages_sensors_util::SENSORS_TABS),
-    ("fire", &crate::pages_b1::FIRE_TABS),
-    ("trace", &crate::pages_people_trace::TRACE_TABS),
-];
-
 fn held_views(key: &str) -> Option<&'static [(&'static str, &'static str)]> {
     HELD_VIEWS.iter().find(|(page, _)| *page == key).map(|(_, views)| *views)
-}
-
-fn experimental_views(key: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    EXPERIMENTAL_VIEWS.iter().find(|(page, _)| *page == key).map(|(_, views)| *views)
-}
-
-/// The strip of an Experimental page's own sections: its tabs as links on `route`, `here.keep` carrying the rest of the
-/// address (`since`, `seat`, `cat`, `hours`, `sort`, `only`, `quiet`, ...), so changing sections loses none of it. Empty for a page with none.
-pub(crate) fn experimental_strip(key: &str, route: &str, here: Here<'_>) -> String {
-    let (Some(page), Some(views)) = (page_by_key(key), experimental_views(key)) else { return String::new() };
-    let links = view_links(Here { route, on: here.on, keep: here.keep }, views);
-    look::strip(look::Heading::Page(page.title), &links)
 }
 
 /// The strip of a page in [`HELD_VIEWS`]. `on` is the section drawn; empty while the page shows one named record.
@@ -133,7 +111,7 @@ pub fn row_of(key: &str) -> Option<&'static Row> {
 /// Whether the page draws its strip itself (see [`Row::views`] and [`HELD_VIEWS`]); the shell draws every other page's.
 pub(crate) fn draws_own_strip(key: &str) -> bool {
     // /due-truth is on no menu and draws under Burndown's tabs.
-    key == "due-truth" || held_views(key).is_some() || experimental_views(key).is_some()
+    key == "due-truth" || held_views(key).is_some()
         || row_of(key).is_some_and(|row| row.opens(key) && !row.views.is_empty())
 }
 

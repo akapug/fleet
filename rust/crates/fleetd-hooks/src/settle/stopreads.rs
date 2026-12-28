@@ -18,8 +18,8 @@ use super::{py_str, truthy, Settlement};
 
 /// `stopreads.ON`: the switch that records a live Stop.
 pub const ON: &str = "stop_guard.reads_ledger";
-/// `stopreads.CAP_MB`: MiB the ledger grows to before it turns over to its one older generation.
-pub const CAP_MB: &str = "stop_guard.reads_ledger_mb";
+/// MiB the ledger grows to before it turns over to its one older generation.
+const CAP_BYTES: u64 = 16 * MIB;
 /// `stopreads.DIR` / `FILE` / `VERSION`.
 pub const DIR: &str = "stop-reads";
 pub const FILE: &str = "stop-reads.jsonl";
@@ -200,15 +200,14 @@ pub fn line(payload: &Map<String, Value>, said: &str, aside: &str, code: i64, at
     Some(format!("{}\n", pyjson::dumps(&doc)))
 }
 
-/// `stopreads._append`: one line onto the ledger; past [`CAP_MB`] the ledger turns over to its one older generation.
-fn append(global_dir: &std::path::Path, settings: &BTreeMap<String, Value>, data: &str) -> Option<()> {
-    let cap = (settings.get(CAP_MB).and_then(Value::as_i64)?.max(0) as u64).saturating_mul(MIB);
+/// `stopreads._append`: one line onto the ledger; past [`CAP_BYTES`] the ledger turns over to its one older generation.
+fn append(global_dir: &std::path::Path, data: &str) -> Option<()> {
     let dir = global_dir.join(".state").join(DIR);
     std::fs::create_dir_all(&dir).ok()?;
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     let path = dir.join(FILE);
     let size = std::fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size > 0 && size.saturating_add(data.len() as u64) > cap {
+    if size > 0 && size.saturating_add(data.len() as u64) > CAP_BYTES {
         let _ = std::fs::rename(&path, dir.join(format!("{FILE}.1")));
     }
     let mut f = super::append_to(&path, std::fs::OpenOptions::new().mode(0o600))?;
@@ -219,7 +218,7 @@ fn append(global_dir: &std::path::Path, settings: &BTreeMap<String, Value>, data
 pub fn record(env: &super::record::Env<'_>, s: &Settlement) {
     let Some(rec) = s.reads.as_deref() else { return };
     if let Some(data) = line(&s.payload, &s.action, &s.stderr, s.exit, s.at, rec) {
-        let _ = append(env.global_dir, env.settings, &data);
+        let _ = append(env.global_dir, &data);
     }
 }
 
@@ -259,13 +258,11 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let mut settings = BTreeMap::new();
-        settings.insert(CAP_MB.into(), Value::from(i64::MAX));
         let line = format!("{}\n", serde_json::json!({"v": 1}));
-        let res = append(&dir, &settings, &line);
+        let res = append(&dir, &line);
         let written = std::fs::read_to_string(dir.join(".state").join(DIR).join(FILE)).ok();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(res.is_some(), "huge CAP_MB must saturate without overflow panic");
+        assert!(res.is_some(), "append writes under shipped 16 MiB cap");
         assert_eq!(written.as_deref(), Some(line.as_str()));
     }
 }

@@ -41,6 +41,7 @@ use crate::readers::{self, counts, enough, is_other, is_unknown, Reader, PERSON}
 use crate::reds::Reds;
 use crate::said::{faults, names, names_a_file_of, quoted, taken_away, without_warnings};
 use crate::seams::{Ask, Choice, Choose, Cure, Enter, For, Forge, Lack, Picked, Red, Road, Run, Since, Stands, Time};
+use crate::take_out::{self, Trees};
 use crate::watch::{NOT_IN, NOT_READ};
 use crate::words;
 use book::{Book, Lost, Stay};
@@ -286,6 +287,14 @@ impl Record {
 struct ReenterGuard {
     out: Oid,
     entered_seq: u64,
+}
+
+/// What a change that comes back is merged over ([Door::over]).
+enum Over {
+    /// `first` is the original fork for the record, `base` the tree to merge over now.
+    Ready { base: Option<Oid>, first: Option<Oid>, reverts: Vec<Oid> },
+    /// Replaying from the original fork would also replay main's intervening changes.
+    Clash(Vec<String>),
 }
 
 enum PutEnd {
@@ -682,14 +691,13 @@ impl<'a> Door<'a> {
     fn reader_until(&self, c: &Change) -> Option<u64> {
         let ms = self.project.reader_wait_ms.get(crate::desk::seat_of(&c.author).trim())?;
         let until = c.asked_at_ms.saturating_add(*ms);
-        if c.because.is_some() || self.now() >= until {
+        if self.now() >= until {
             return None;
         }
         // fail-open-allow: a log that does not read names nobody, and then it waits its time
         drop(self.read_log());
         let book = self.book();
-        let by_reader = |by: &str, family: &str| family != PERSON && counts(by, family, &c.author, &c.author_family);
-        let answered = book.reads.iter().any(|(tip, by, family, _)| *tip == c.tip && by_reader(by, family)) || book.nos.iter().any(|(_, no)| no.tip == c.tip && by_reader(&no.by, &no.family));
+        let answered = book.reads.iter().any(|(tip, by, family, _)| *tip == c.tip && readers::answers(by, family, c)) || book.nos.iter().any(|(_, no)| no.tip == c.tip && readers::answers(&no.by, &no.family, c));
         (!answered).then_some(until)
     }
 
@@ -1135,7 +1143,7 @@ impl<'a> Door<'a> {
         self.read_log()?;
         let head = self.git.head().map_err(Fault)?;
         self.catch_up(&head)?;
-        let (over, _) = self.over(c).map_err(Fault)?;
+        let Over::Ready { base: over, .. } = self.over(c).map_err(Fault)? else { return Ok(None) };
         let take = Take { tip: c.tip.clone(), over, joins_history: true, message: String::new() };
         let Merge::Clean(merged) = self.git.merge(&head, &take) else { return Ok(None) };
         if !merged.stale.is_empty() {
@@ -1229,7 +1237,8 @@ impl<'a> Door<'a> {
 
     /// What a change that was taken out is merged over when it comes back: the fork from the head it first landed on, plus
     /// the take-out commit(s) on main whose removal it undoes. Not when its author already built on the commit that took it out.
-    fn over(&self, c: &Change) -> Result<(Option<Oid>, Vec<Oid>), String> {
+    /// A tip that took main in between, and so holds the landing, forked later: from there, without the landing.
+    fn over(&self, c: &Change) -> Result<Over, String> {
         let head = held(&self.main).clone();
         let mut stays: Vec<Stay> = self.book().stays(&c.id).cloned().collect();
         if stays.is_empty() && history::holds(&self.git, &head, &c.tip)? {
@@ -1251,19 +1260,47 @@ impl<'a> Door<'a> {
         gone.extend(self.lost(branch, &c.tip)?.into_iter().map(|o| o.stay));
         gone.extend(self.fell(branch, &c.tip)?.map(|(_, stay)| stay));
         let mut over: Option<Oid> = None;
-        let mut reverts: Vec<Oid> = Vec::new();
+        let (mut reverts, mut inside): (Vec<Oid>, Vec<Oid>) = (Vec::new(), Vec::new());
         for stay in gone {
             if let Some(out) = &stay.out {
                 if !reverts.contains(&out.place.commit) {
                     reverts.push(out.place.commit.clone());
                 }
             }
+            let place = &stay.landed.place;
             let from = self.root(&stay, &c.tip)?;
             if match &over { None => true, Some(o) => history::holds(&self.git, o, &from)? } {
                 over = Some(from);
             }
+            if history::holds(&self.git, &c.tip, &place.commit)? {
+                inside.push(place.commit.clone());
+            }
         }
-        Ok((over, reverts))
+        let first = over.clone();
+        if !inside.is_empty() {
+            // On main's first-parent line every landing the tip holds precedes every one it lacks.
+            let fork = history::line_fork(&self.git, &head, &c.tip)?;
+            let landed: Vec<_> = self.book().outs().filter(|s| inside.contains(&s.landed.place.commit)).map(|s| s.landed.clone()).collect();
+            let landed: Vec<&Landed> = landed.iter().map(|l| &**l).collect();
+            // The author can also have merged back the sibling that brought their cure.
+            // If that sibling went out too, neither restoring it all nor leaving it all out is safe.
+            let shared = history::line_fork(&self.git, &c.tip, &fork)?;
+            if self.book().at(&shared).is_none() {
+                let by = history::brought(&self.git, &fork, &shared)?.filter(|by| !inside.contains(by));
+                let carrier = by.and_then(|id| self.book().at(&id).cloned());
+                if let Some(Stay { landed: other, out: Some(out) }) = carrier {
+                    if !history::holds(&self.git, &fork, &out.place.commit)? {
+                        return Ok(Over::Clash(other.touched.paths.iter().cloned().collect()));
+                    }
+                }
+            }
+            let without = self.git.place(&fork).and_then(|at| self.git.without(&at, &landed)).map_err(|e| e.0)?;
+            match without {
+                take_out::Made::Place(at) => over = Some(at.commit),
+                take_out::Made::Clash(paths) => return Ok(Over::Clash(paths)),
+            }
+        }
+        Ok(Over::Ready { base: over, first, reverts })
     }
 
     /// What of this commit was not on main yet when that landing came, whatever it was merged over then.
@@ -1769,6 +1806,16 @@ impl Way<'_> {
         let mut unread = self.unread(&touched, &sticky);
         let blocking = self.blocking_unread(&unread, &touched, &sticky);
         if !blocking.is_empty() {
+            // The look at what the change adds is asked before its reader is: red refuses it in the look's own
+            // words and nobody is called; green stands for this tree, and the reader goes next. The type check
+            // stays behind the reader, against the newest main; no answer of the look in its time is no pass.
+            let owed: Vec<Check> = (!self.door.project.secrets.is_empty() && self.door.book().stands(&Check::Secrets, &merged.place).is_none())
+                .then_some(Check::Secrets)
+                .into_iter()
+                .collect();
+            if let Some(no) = self.check(merged, &merged.place, owed)? {
+                return Ok(Some(no));
+            }
             return Ok(Some(Refusal::ReadFirst(blocking)));
         }
         let Choice { tests: picked, none_owed, .. } = self.door.choice(&merged.place, &touched);
@@ -1984,8 +2031,9 @@ impl Before for Way<'_> {
         let (from, ms) = (door.now(), door.project.reader_wait_ms.get(crate::desk::seat_of(&c.author).trim()).copied().unwrap_or(0));
         held(&door.ready).remove(id);
         door.stands(id, Step::Reader(ms / 1000));
-        while self.reader_until().is_some() {
-            std::thread::sleep(ANSWERED);
+        while let Some(until) = self.reader_until() {
+            let left = std::time::Duration::from_millis(until.saturating_sub(door.now()));
+            std::thread::sleep(ANSWERED.min(left));
         }
         let waited = door.now().saturating_sub(from);
         let mut at = held(&self.at);
@@ -2196,7 +2244,9 @@ impl Door<'_> {
                 request::RequestWords::Merged(by) => return Ok((c.clone(), Some(by))),
             },
             (None, None) => {
-                let (over, _) = self.over(c).map_err(Fault)?;
+                let Over::Ready { base: over, .. } = self.over(c).map_err(Fault)? else {
+                    return Err(refused("the earlier landing does not separate from main".into()));
+                };
                 let base = over.clone().unwrap_or(head.clone());
                 let own = self.git.git(&["log", "--no-merges", "-z", "--format=%B", c.tip.as_str(), &format!("^{base}")]).map_err(Fault)?;
                 let own: Vec<&str> = own.split('\0').filter(|m| !m.trim().is_empty()).collect();
@@ -2233,10 +2283,17 @@ impl Door<'_> {
         let (c, merged_by) = self.worded_change(c)?;
         let c = &c;
         let family = self.git.squash.then(|| c.author_family.clone());
-        let (over, reverts) = self.over(c).map_err(Fault)?;
-        let record = Record { change: c.id.clone(), author: c.author.clone(), asked_at_ms: c.asked_at_ms, undoes: None, because: None, reds: vec![], over, family, yes: self.book().reads.iter().rev().find(|(tip, _, family, _)| *tip == c.tip && family == PERSON).map(|(_, by, ..)| by.clone()), read_first: false };
+        let (over, first, reverts) = match self.over(c).map_err(Fault)? {
+            Over::Ready { base, first, reverts } => (base, first, reverts),
+            Over::Clash(paths) => {
+                let why = Refusal::Conflict { with: vec![], paths, words: Default::default() };
+                self.append(Event::Refused { change: c.id.clone(), author: c.author.clone(), why: why.clone(), legs: vec![] })?;
+                return Ok(AskEnd::Done(Entered::Refused(why)));
+            }
+        };
+        let record = Record { change: c.id.clone(), author: c.author.clone(), asked_at_ms: c.asked_at_ms, undoes: None, because: None, reds: vec![], over: first, family, yes: self.book().reads.iter().rev().find(|(tip, _, family, _)| *tip == c.tip && family == PERSON).map(|(_, by, ..)| by.clone()), read_first: false };
         let words = c.message.as_deref().filter(|_| self.git.squash);
-        let take = Take { tip: c.tip.clone(), over: record.over.clone(), joins_history: true, message: record.message(&reverts, words)? };
+        let take = Take { tip: c.tip.clone(), over, joins_history: true, message: record.message(&reverts, words)? };
         self.enter_take(&record, &take, c, merged_by.as_ref(), reenter)
     }
 
@@ -2259,7 +2316,13 @@ impl Door<'_> {
             self.goes_against(c, p)?;
         }
         match &end {
-            Entered::Refused(why) => self.append(Event::Refused { change: c.id.clone(), author: c.author.clone(), why: why.clone() })?,
+            Entered::Refused(Refusal::Red(p)) if matches!(p.check, Check::Secrets) => {
+                // fail-open-allow: the file is the proof's own kept output; no words is no legs, and the row stands without them
+                let said = if p.job.starts_with('/') { std::fs::read_to_string(&p.job).ok() } else { self.others.run.words(p) };
+                let legs = said.as_deref().and_then(words::legs).unwrap_or_default();
+                self.append(Event::Refused { change: c.id.clone(), author: c.author.clone(), why: Refusal::Red(p.clone()), legs })?;
+            }
+            Entered::Refused(why) => self.append(Event::Refused { change: c.id.clone(), author: c.author.clone(), why: why.clone(), legs: vec![] })?,
             Entered::Landed(l) if l.change != c.id && !self.in_through(c, l)? => return Ok(AskEnd::Retry),
             Entered::Landed(_) => {}
         }
@@ -2330,7 +2393,7 @@ impl Door<'_> {
     /// change in a file of its own, or an earlier landing of the same lane. It makes the very tree on main that `out` undone
     /// makes; or where that undone does not fit (a joined file), it is the same change that landed.
     fn brings_only(&self, c: &Change, landed: &Landed, out: &Landed) -> Result<bool, Fault> {
-        let (Some(over), _) = self.over(c).map_err(Fault)? else { return Ok(false) };
+        let Over::Ready { base: Some(over), .. } = self.over(c).map_err(Fault)? else { return Ok(false) };
         let head = self.git.head().map_err(Fault)?;
         let made = |take: Take| if let Merge::Clean(m) = self.git.merge(&head, &take) { Some((m.place.tree, m.stale)) } else { None };
         let undone = made(Take { tip: out.place.parent.clone(), over: Some(out.place.commit.clone()), joins_history: false, message: String::new() });

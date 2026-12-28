@@ -35,7 +35,7 @@ pub const USAGE: &str = "usage: fleet seat guest join <seat> --project P --room 
   --own: the other computer is yours too, so the fleet's own notes may go there (the right hints). Leave it out for another person's. join makes its record and key and prints the line that lets
   it in; --write also adds that line to ~/.ssh/authorized_keys. Run join in the project's folder, or name it with --cwd.
   <seat> is PROJECT-FAMILY, with -2, -3 and so on for one more: app-claude-2 is of the family claude.
-  leave takes the line out, revokes the key and removes the gate file; run it again if part of it could not be done.";
+  leave takes the line out, revokes the key, moves its key files aside and removes the gate file; run it again if part of it could not be done.";
 
 const HELP: &str = "  help
   inbox               what is addressed to this seat and not yet acked
@@ -68,19 +68,26 @@ const HELP: &str = "  help
   culture tar         the skills and work rules, as a tar
   pull [BRANCH [COMMIT]]
                       a branch of the project, its trunk when you name none, as a git bundle; less what the commit you have holds
+  code                the projects whose code you may read, on a computer of this fleet's own; pull takes such a name too, and
+                      gives that project's trunk without its history
   push BRANCH         stdin: a git bundle with your branch, for a computer that cannot push to the project's remote
   test BRANCH -- COMMAND...
                       runs the command in your pushed branch, on a build machine; prints the job
   job status JOB | job log JOB [LINES]
-                      a job this seat started
+                      a job of this project
   job wait JOB [SECS] [--full]
                       stays to its end and says it in one line: the result, the seconds, the first red; --full prints the whole record
   job stop JOB        stops a job this seat started; nobody else's
   wish                stdin, one line of at most 200 characters: it stands on the owner's page as something to look at; three a day
-  land BRANCH         asks the project's lead to take your pushed branch in; its last commit ends with the line Ready: yes
+  land BRANCH         has your pushed branch taken in; its last commit ends with the line Ready: yes. It asks the project's lead, or, where
+                      the keeper of this seat set it so, puts the branch on the trunk itself and says the commit, or why not and
+                      the next step
                       a commit the project does not declare is refused with the two lines to type:
                       git config user.name NAME
                       git config user.email MAIL
+  land read SHA [--no] WORDS...
+                      says that you read this commit of the project whole, and what you opened (FILE:LINE); --no: that it is not to
+                      stand, and why. It counts under your own name and family, and not for a change of your own family
 ";
 
 /// The caller's half, for the other computer. Its last line is one ssh call.
@@ -181,7 +188,14 @@ fn plain(word: &str) -> bool {
 }
 
 fn named<'a>(word: &'a str, what: &str) -> Result<&'a str, String> {
-    if plain(word) { Ok(word) } else { Err(format!("{what} {:?}", clip(word))) }
+    if plain(word) {
+        return Ok(word);
+    }
+    let lower = word.to_ascii_lowercase();
+    let mut near = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-");
+    near.truncate(64);
+    let near = if near.is_empty() { near } else { format!("; try {near}") };
+    Err(format!("{what} {:?} is no name: use lowercase letters, digits and -, at most 64, no - first{near}", clip(word)))
 }
 
 fn row_id(word: &str) -> bool {
@@ -260,7 +274,7 @@ struct Gate {
     behind: Vec<&'static str>,
     /// Who is asked to take a branch in, when not the project's own lead.
     lead: Option<String>,
-    /// What `land` does: ask (the default) or off.
+    /// What `land` does: ask (the default), enter or off (guest_land.rs).
     land_by: String,
     /// Over there a program beside the agent holds `wait`, not the agent itself.
     program_waits: bool,
@@ -331,6 +345,8 @@ pub use member::shown_to;
 mod culture;
 #[path = "guest_work.rs"]
 mod work;
+#[path = "guest_land.rs"]
+mod land;
 #[path = "guest_push.rs"]
 mod push;
 #[path = "guest_pull.rs"]
@@ -427,7 +443,7 @@ impl Gate {
             ["news", event] => return self.news(event),
             ["wait"] => return self.wait("1500", &caller_gone),
             ["wait", secs] => return self.wait(secs, &caller_gone),
-            ["facts"] => return self.facts(&text(stdin)?),
+            ["facts"] => return self.facts(&text(stdin)?, || culture_of(&self.global)),
             ["mood", words @ ..] => return self.mood(words, stdin).inspect(|reply| if reply.code != 0 { self.ask_again() }).inspect_err(|_| self.ask_again()),
             ["hints"] | ["hints", "ask"] => {
                 let mut words = Vec::new();
@@ -441,10 +457,12 @@ impl Gate {
             ["culture", "tar"] => return Ok(Reply { out: culture::tar(&self.global)?, ..Reply::said(0, String::new()) }),
             ["test", name, "--", command @ ..] => return self.test(name, command),
             ["push", name] => return self.push(name, stdin),
+            ["code"] => return self.code_names(),
             ["pull"] => return self.pull("HEAD", ""),
             ["pull", name] => return self.pull(name, ""),
             ["pull", name, have] => return self.pull(name, have),
             ["job", words @ ..] => return self.job(words),
+            ["land", "read", sha, words @ ..] => return self.land_read(sha, words),
             ["land", name] => return self.land(name),
             ["wish"] => return self.wish(stdin),
             // The form Fleet's own hints name.
@@ -487,6 +505,7 @@ impl Gate {
             return Ok(said);
         };
         if self.run(&run_of(&["fleet", "chat", "ack", id_of(&row), "done", "--reply", posted]))?.0 != 0 {
+            // Fleet's words here may name another seat or room, so the gate's own stand, as they do for a `chat ack` call.
             return Ok(Reply { err: format!("the answer stands; {id} is not closed yet: chat ack {id} reply {posted}\n"), ..said });
         }
         Ok(said)
@@ -650,12 +669,19 @@ impl Gate {
         self.own_task_row(task).map(|_| task)
     }
 
+    /// A row of this project.
     fn own_task_row(&self, task: &str) -> Result<Value, String> {
         if !task_id(task) {
-            return Err(format!("task id {:?}", clip(task)));
+            let full = (1..=9).contains(&task.len()) && task.bytes().all(|b| b.is_ascii_digit());
+            let whole = if full { format!("task/{task}") } else { "task/NUMBER".into() };
+            return Err(format!("task id {:?}: name the full id, {whole}", clip(task)));
         }
-        let (code, out, _) = self.run(&Run { argv: ["fab", "task", "show", task, "--json"].map(str::to_owned).to_vec(), stdin: None })?;
+        let (code, out, err) = self.run(&Run { argv: ["fab", "task", "show", task, "--json"].map(str::to_owned).to_vec(), stdin: None })?;
         let row: Value = if code == 0 { serde_json::from_str(&out).unwrap_or_default() } else { Value::Null };
+        if code != 0 {
+            let why = err.trim();
+            return Err(if why.is_empty() { format!("{} is not a task of {}", task, self.project) } else { clip(why) });
+        }
         let filed = [&row["about"], &row["project"]].into_iter().filter_map(Value::as_str).find(|p| !p.is_empty());
         if row["id"] != json!(task) || filed != Some(self.project.as_str()) {
             return Err(format!("{task} is not a task of {}", self.project));
@@ -737,13 +763,31 @@ fn id_of(row: &Value) -> &str {
     row["id"].as_str().unwrap_or_default()
 }
 
+/// Moves the keys kept here for a guest aside, never deletes one: a key file left behind would keep the next join from
+/// making a new one. Only this seat's name moves, so another seat's hard link to the same file stays as it is.
+// writes: fleet's own
+fn keys_aside(global: &Path, seat: &str, left: &mut Vec<String>, owed: &mut Vec<String>) {
+    // The agent key join's own seat add minted, under the name agentmint.key_file gives it.
+    let leaf = crate::duty::settings::setting_or_shipped(global, "agentmint.key_file")
+        .and_then(|v| crate::agentmint::key_path_at(global, seat, v.as_str().unwrap_or_default()));
+    let agent = leaf.map_err(|why| owed.push(format!("its agent key was not looked for: {why}"))).ok();
+    for key in [Some(key_file(global, seat)), agent].into_iter().flatten() {
+        let aside = key.with_extension(format!("revoked-{}", fleetd_infra::time::now_epoch() as i64));
+        match fs::rename(&key, &aside) {
+            Ok(()) => left.push(format!("moved a key file to {}", aside.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => owed.push(format!("{} was not moved aside ({e})", key.display())),
+        }
+    }
+}
+
 /// Remove per-seat runtime state (started jobs, clone, wait turn, seen/facts) so a withdrawn or re-joined seat
 /// carries no prior project's jobs or git objects, and no count of another's wishes. Lock files stay in place for concurrent
 /// callers.
 // writes: fleet's own
 fn clear_seat_state(base: &Path) -> Vec<String> {
     let mut errs = Vec::new();
-    for ext in ["jobs", "wait", "seen.json", "facts.json", "hints.json", "pushed", "bundle", "pull"] {
+    for ext in ["jobs", "wait", "seen.json", "facts.json", "hints.json", "pushed", "bundle", "pull", "dangers"] {
         let path = base.with_extension(ext);
         if let Err(e) = fs::remove_file(&path) {
             if e.kind() != ErrorKind::NotFound {
@@ -822,11 +866,13 @@ impl Desk {
             .and_then(|()| file.sync_all()).and_then(|()| fs::rename(&new, &path)).map_err(said)
     }
 
-    /// Runs a program of this release with the administrator's key, as the seat-key check does.
+    /// Runs a program of this release with the administrator's key, as the seat-key check does. The flag names it: an agent may
+    /// run this verb, and in its environment the client reads that key as a line of the shell profile and takes the agent's own
+    /// (go/client/internal/ownkey).
     fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
         let bin = entry_points()?;
         let mut cmd = Command::new(bin.join(program));
-        cmd.args(args).env("FLEETD_KEY_FILE", self.state.join("admin-key.json"));
+        cmd.args(args).arg("--key-file").arg(self.state.join("admin-key.json"));
         if let Some(home) = gates_dir(&self.global).ancestors().nth(2) {
             cmd.env("FLEET_HOME", home);
         }
@@ -946,20 +992,13 @@ impl Desk {
                 Err(why) => owed.push(why),
             }
         }
-        let key = key_file(&self.global, seat);
         let front = self.state.join("run/fleetd.sock").display().to_string();
         match self.run("../bin/fleetc", &["identity-revoke", "--name", seat, "--confirm", "--sock", &front], None) {
             Ok(said) => {
                 if !said.contains("unchanged") {
                     left.push("revoked its key".into());
                 }
-                // Moved aside, never deleted: a revoked key's file would keep the next join from making a new one.
-                let aside = key.with_extension(format!("revoked-{}", fleetd_infra::time::now_epoch() as i64));
-                match fs::rename(&key, &aside) {
-                    Ok(()) => left.push(format!("moved the key file to {}", aside.display())),
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => owed.push(format!("{} was not moved aside ({e})", key.display())),
-                }
+                keys_aside(&self.global, seat, &mut left, &mut owed);
             }
             Err(why) => owed.push(format!("its key was not revoked: {why}")),
         }
@@ -1035,7 +1074,7 @@ impl Ask {
         }
         let mut take = |flag: &str| flags.remove(flag);
         let seat = seat.ok_or(USAGE)?;
-        named(&seat, "a guest's name is lowercase letters, digits and -, not")?;
+        named(&seat, "a guest's name")?;
         let project = take("--project").ok_or("--project names the one project it works on")?;
         let room = take("--room").ok_or("--room names the one room it reads and writes")?;
         named(&project, "project")?;
@@ -1046,7 +1085,9 @@ impl Ask {
         }
         let machine = take("--machine");
         if let Some(name) = &machine {
-            named(&name.to_ascii_lowercase(), "--machine")?;
+            if !plain(&name.to_ascii_lowercase()) {
+                named(name, "--machine")?;
+            }
         }
         let waits = take("--waits").unwrap_or_else(|| "agent".into());
         if !matches!(waits.as_str(), "agent" | "program") {

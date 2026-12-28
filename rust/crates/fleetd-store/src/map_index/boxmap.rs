@@ -82,17 +82,13 @@ fn read_inner(p: &Policy) -> Result<BoxMap, Fault> {
         .map(|(k, _)| JsonValue::Object(JsonMap::from_iter([("name".to_owned(), JsonValue::String(k.clone()))]))).collect();
     meta.insert("failed".into(), JsonValue::Array(failed));
     meta.insert("degraded".into(), JsonValue::Bool(!upstream_ok || age.is_nan() || age < 0.0 || age > p.stale_after_s));
-    meta.insert("envelope_age_s".into(), if age >= 0.0 { num(age) } else { JsonValue::Null });
-    meta.insert("stale_after_s".into(), num(p.stale_after_s));
+    meta.insert("envelope_age_s".into(), if age >= 0.0 { super::jfloat(age) } else { JsonValue::Null });
+    meta.insert("stale_after_s".into(), super::jfloat(p.stale_after_s));
     let boxes = match doc.remove("boxes") {
         Some(JsonValue::Array(b)) => b,
         _ => unreachable!("validate checked the boxes array"),
     };
     Ok(BoxMap { boxes, meta, as_of: generated })
-}
-
-fn num(f: f64) -> JsonValue {
-    serde_json::Number::from_f64(f).map_or(JsonValue::Null, JsonValue::Number)
 }
 
 impl BoxMap {
@@ -815,12 +811,16 @@ mod tests {
     #[test]
     fn an_oversize_body_is_refused_never_truncated() {
         let body = box_doc(&now_stamp(), json!({})).to_string();
-        let why = refused("big", http("200 OK", body.as_bytes()), json!({"map.box_map.max_bytes": 64}));
+        let (url, _rx) = serve(http("200 OK", body.as_bytes()), Duration::ZERO);
+        let policy = super::Policy { url, timeout_s: 5.0, max_bytes: 64, stale_after_s: 2100.0 };
+        let why = super::read(&policy).err().expect("oversize refused");
         assert_eq!(why, "ValueError: box map exceeds map.box_map.max_bytes");
         // Without a Content-Length the cap holds on the bytes themselves.
         let mut raw = b"HTTP/1.0 200 OK\r\n\r\n".to_vec();
         raw.extend_from_slice(body.as_bytes());
-        let why = refused("big-nolen", raw, json!({"map.box_map.max_bytes": 64}));
+        let (url2, _rx2) = serve(raw, Duration::ZERO);
+        let policy2 = super::Policy { url: url2, timeout_s: 5.0, max_bytes: 64, stale_after_s: 2100.0 };
+        let why = super::read(&policy2).err().expect("oversize refused");
         assert_eq!(why, "ValueError: box map exceeds map.box_map.max_bytes");
     }
 

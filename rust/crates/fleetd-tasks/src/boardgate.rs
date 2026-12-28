@@ -220,9 +220,9 @@ struct Form {
     code: i32,
 }
 
-/// One lane `work.claim` or `work.release` changed.
+/// One lane `work.claim` or `work.release` changed. `moved`: commits ahead of and behind the trunk, "?" where unread.
 pub(crate) enum LaneChange {
-    Claim { root: String, lane: String, branch: String, path: String, holder: String, ttl_s: u64 },
+    Claim { root: String, lane: String, branch: String, path: String, holder: String, ttl_s: u64, moved: (String, String) },
     Release { root: String, lane: String, path: String, retired: bool },
 }
 
@@ -233,8 +233,8 @@ impl LaneChange {
             LaneChange::Release { root, lane, path, retired } => patch_json_release(board, *all, root, lane, path, *retired),
         };
         let text = match self {
-            LaneChange::Claim { root, lane, path, .. } => board::text_with_room(&board.text.stdout, root, lane, path),
-            LaneChange::Release { path, retired: true, .. } if !Path::new(path).exists() => {
+            LaneChange::Claim { root, lane, path, moved, .. } => board::text_with_room(&board.text.stdout, root, lane, path, (&moved.0, &moved.1)),
+            LaneChange::Release { path, retired: true, .. } if crate::gone::went(Path::new(path)) => {
                 board::text_without_room(&board.text.stdout, path)
             }
             LaneChange::Release { .. } => None,
@@ -400,26 +400,34 @@ impl Gate {
         f(resident)
     }
 
-    /// Run one kept git read yielding the resident lock across the actual subprocess/file I/O:
-    /// 1. Briefly lock resident to check cache or arm watches (`Kept::begin`), then release.
-    /// 2. Execute `gitfiles::answer` or `git.call` with NO lock held.
-    /// 3. Briefly lock resident to commit the result (`Kept::finish`), then release.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn kept_run(
+    /// Phase 1 of a kept read yielding the resident lock across nothing but the bookkeeping: a fresh kept answer,
+    /// or an armed miss whose [`PendingRun::watched`] says whether the folder watches hold the room — the caller
+    /// reads that before choosing what a miss may be answered from (crate::board's `marked_run`).
+    pub(crate) fn kept_begin(
         &self,
         what: &str,
         st: &Settings,
-        git: &Git,
         cwd: &Path,
         args: &[&str],
         deps: impl FnOnce() -> Vec<Dep>,
         how: How,
+    ) -> Begin {
+        self.with_resident(what, st, |resident| resident.kept(st).begin(cwd, args, deps, how))
+    }
+
+    /// Phase 2 of a kept read: run a `Begin::Miss` with NO lock held (`gitfiles::answer` or `git.call_exec`),
+    /// then commit the result (`Kept::finish`) and release the resident back to waiting readers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kept_run_miss(
+        &self,
+        what: &str,
+        st: &Settings,
+        git: &Git,
+        pending: PendingRun,
+        cwd: &Path,
+        args: &[&str],
+        how: How,
     ) -> Ran {
-        let pending = self.with_resident(what, st, |resident| resident.kept(st).begin(cwd, args, deps, how));
-        let pending = match pending {
-            Begin::Hit(ran) => return ran,
-            Begin::Miss(pending) => pending,
-        };
         struct AbortOnDrop<'a> {
             gate: &'a Gate,
             what: &'a str,
@@ -441,6 +449,27 @@ impl Gate {
         };
         let pending = guard.pending.take().expect("set above");
         self.with_resident(what, st, |resident| resident.kept(st).finish(pending, ran, ran_git))
+    }
+
+    /// Run one kept git read yielding the resident lock across the actual subprocess/file I/O:
+    /// 1. Briefly lock resident to check cache or arm watches (`Kept::begin`), then release.
+    /// 2. Execute `gitfiles::answer` or `git.call` with NO lock held.
+    /// 3. Briefly lock resident to commit the result (`Kept::finish`), then release.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kept_run(
+        &self,
+        what: &str,
+        st: &Settings,
+        git: &Git,
+        cwd: &Path,
+        args: &[&str],
+        deps: impl FnOnce() -> Vec<Dep>,
+        how: How,
+    ) -> Ran {
+        match self.kept_begin(what, st, cwd, args, deps, how) {
+            Begin::Hit(ran) => ran,
+            Begin::Miss(pending) => self.kept_run_miss(what, st, git, pending, cwd, args, how),
+        }
     }
 
     /// Who holds the resident (or runs the active refill) now, and since when.
@@ -658,7 +687,7 @@ impl Gate {
 }
 
 fn patch_json_claim(board: &mut Board, all_flag: bool, claim: &LaneChange) -> bool {
-    let LaneChange::Claim { root, lane, branch, path, holder, ttl_s } = claim else { return false };
+    let LaneChange::Claim { root, lane, branch, path, holder, ttl_s, .. } = claim else { return false };
     let Some(mut doc) = pyjson::loads(board.json.stdout.trim_end()) else {
         return false;
     };
@@ -743,7 +772,7 @@ fn patch_json_release(
         same_lane && same_path
     };
     if retired {
-        if Path::new(path).exists() {
+        if !crate::gone::went(Path::new(path)) {
             return false;
         }
         lanes.retain(|e| !matches(e));
@@ -1023,6 +1052,7 @@ mod tests {
                 path: room_str.clone(),
                 holder: "seat-b".into(),
                 ttl_s: 600,
+                moved: ("2".into(), "1".into()),
             },
         );
         gate.record_lane(
@@ -1044,14 +1074,16 @@ mod tests {
             assert_eq!(lanes[0]["holder"], serde_json::json!("seat-b"), "late release must not wipe live holder: {doc}");
 
             assert!(
-                board.text.stdout.contains("GUARDED room-2"),
+                board.text.stdout.contains("GUARDED room-2") && board.text.stdout.contains("+2/-1"),
                 "live recreated room must not be dropped from text board: {}",
                 board.text.stdout
             );
         }
 
-        // Once the room directory is genuinely gone, Release { retired: true } drops it from both boards.
+        // Once the room is genuinely gone, Release { retired: true } drops it from both boards, its marked folder or not.
         std::fs::remove_dir_all(&room).unwrap();
+        crate::gone::leave(Path::new(&root), &room, 24);
+        assert!(crate::gone::is(&room));
         gate.record_lane(
             &dir,
             LaneChange::Release {

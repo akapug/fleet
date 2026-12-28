@@ -52,16 +52,17 @@ impl Terms {
         if other > self.margin * mine {
             return Ok(rates);
         }
-        Err(format!("{rates}, not over {} times it (autoswitch.agy_pick_margin)", rule::g(self.margin)))
+        Err(format!("{rates}, not over {} times it", rule::g(self.margin)))
     }
 }
 
-/// The seat as the pass has read it: where its record runs it, that login's reading, and whether its own process was read
-/// there.
+/// The seat as the pass has read it: where its record runs it, that login's reading, its model's meter bucket, and
+/// whether its own process was read there.
 pub(super) struct Seat<'a> {
     pub name: &'a str,
     pub rec: &'a Value,
     pub binary: &'a str,
+    pub bucket: &'a str,
     pub session: &'a str,
     pub runs: bool,
     pub on: &'a Side<'a>,
@@ -80,14 +81,22 @@ fn week_of(r: &Reading, floor: f64, now: f64) -> Option<Week> {
     r.resets_at.filter(|at| *at > now).map(|reset| Week { left: (left(r) - floor).max(0.0), reset })
 }
 
+const AGY_PICK_MARGIN: f64 = 1.25;
+const AGY_PICK_MIN_STAY_S: f64 = 21_600.0;
+
 fn terms_of(p: &Pass) -> Terms {
-    Terms { now: p.now, pace: crate::agymeter::joint_pace(&p.root, &p.s, p.now), margin: p.num("autoswitch.agy_pick_margin"), stay: p.num("autoswitch.agy_pick_min_stay_s") }
+    Terms { now: p.now, pace: crate::agymeter::joint_pace(&p.root, &p.s, p.now), margin: AGY_PICK_MARGIN, stay: AGY_PICK_MIN_STAY_S }
 }
 
 /// Why the seat is not on login `name`, which no home of its own holds: a choice never turns Orca's selection, so such a
 /// login is taken at the wall of the one the seat is on.
 pub(super) fn unhomed(p: &Pass, seat: &str, on: &str, reading: &Reading, name: &str, other: &Result<Reading, String>) -> String {
     let floor = p.num("autoswitch.agy_weekly_floor");
+    if let Ok(r) = other {
+        if r.resets_at.is_none_or(|t| t <= 0.0) && left(r) >= 1.0 {
+            return format!("agy {seat} choice: {name} not taken: 100.0% of its week is left (untouched); no home of its own holds it, so it is used at {on}'s wall");
+        }
+    }
     let judged = other.as_ref().map_err(Clone::clone).and_then(|r| {
         let (cur, w) = week_of(reading, floor, p.now).zip(week_of(r, floor, p.now)).ok_or("one of the two names no weekly reset ahead")?;
         Ok((r.resets_at, left(r), terms_of(p).judge(cur, w)))
@@ -114,7 +123,7 @@ pub(super) fn pick(p: &mut Pass, accts: &[Account], seat: &Seat, metered: bool, 
     if resting(&p.root, seat.name, p.now) {
         return hold("it rests or is archived, or that record does not read".into());
     }
-    let (held, stay, floor) = (p.get("agy")[seat.name].clone(), p.num("autoswitch.agy_pick_min_stay_s"), p.num("autoswitch.agy_weekly_floor"));
+    let (held, stay, floor) = (p.get("agy")[seat.name].clone(), AGY_PICK_MIN_STAY_S, p.num("autoswitch.agy_weekly_floor"));
     let spent = left(seat.reading) <= floor && held["ok"] != false;
     if let Some(since) = held["at"].as_f64().filter(|at| !spent && p.now - at < stay) {
         return hold(format!("its last move was asked at {} (autoswitch.agy_pick_min_stay_s {})", rule::short(Some(since)), rule::g(stay)));
@@ -134,11 +143,11 @@ pub(super) fn pick(p: &mut Pass, accts: &[Account], seat: &Seat, metered: bool, 
     let mut lines = Vec::new();
     let mut best: Option<(&Account, Reading, Week, String)> = None;
     for a in accts.iter().filter(|a| *a != seat.on.home) {
-        let recorded = (metered || works.is_some()).then(|| super::cached_reading(p, &a.name)).flatten().map(|c| c.0);
+        let recorded = (metered || works.is_some()).then(|| super::cached_reading(p, &a.name, seat.bucket)).flatten().map(|c| c.0);
         let read = match recorded {
             Some(r) => Ok(r),
             None if works.is_some() => Err("no fresh reading of it is on record, and none is made while the seat works".into()),
-            None => p.agy_usage(accts, a, seat.binary),
+            None => p.agy_usage(accts, a, seat.binary, seat.bucket),
         };
         let judged = read.and_then(|r| {
             if p.one_login(weekly_identity(seat.reading), weekly_identity(&r)) {

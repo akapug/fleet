@@ -7,6 +7,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/fabdtest"
 )
 
@@ -143,13 +144,9 @@ func TestSignalCancelCarriesCallerAttributionAndSignalReason(t *testing.T) {
 		}
 		return c.handle(op, fields)
 	})
-	saved := endShared
-	endShared = func() {}
-	t.Cleanup(func() { endShared = saved })
-
 	code := run([]string{"test", "--repo", repo, "--quiet", "--key", "fabc-sig-attr", "--cancel-on-exit", "--", "true"})
-	if code != exitCancelled {
-		t.Fatalf("exit=%d, want %d", code, exitCancelled)
+	if code != fabd.ExitCancelled {
+		t.Fatalf("exit=%d, want %d", code, fabd.ExitCancelled)
 	}
 	var cancel map[string]any
 	for _, r := range s.Seen() {

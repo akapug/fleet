@@ -16,6 +16,8 @@ struct Main {
     jobs: AtomicU64,
     asked_c4: AtomicU64,
     out: Mutex<Vec<String>>,
+    /// The head that each push is held against.
+    against: Mutex<BTreeSet<Oid>>,
 }
 
 const NOW: u64 = 1_000_000_000;
@@ -34,12 +36,12 @@ fn land(n: usize, path: &str, undoes: Option<ChangeId>) -> Landed {
     Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes, unread: false, none_owed: None, reader_ms: 0, lines: None }
 }
 fn proof(check: Check, at: &Place, answer: Answer, runner: &str, job: String, started_ms: u64) -> Proof {
-    Proof { check, place: at.clone(), answer, inputs: None, runner: runner.into(), job, started_ms, ended_ms: started_ms, core_ms: 1 }
+    Proof { check, place: at.clone(), answer, inputs: None, runner: runner.into(), job, started_ms, ended_ms: started_ms, core_ms: 1, tests_ms: 0 }
 }
 
 impl Main {
     fn new(reached: Option<bool>, on_c4: Answer, told: bool) -> Self {
-        let main = Self { log: Rows::default(), reached, on_c4, told, jobs: AtomicU64::new(0), asked_c4: AtomicU64::new(0), out: Mutex::default() };
+        let main = Self { log: Rows::default(), reached, on_c4, told, jobs: AtomicU64::new(0), asked_c4: AtomicU64::new(0), out: Mutex::default(), against: Mutex::default() };
         for (n, path) in ["base", "a", "a", "b"].into_iter().enumerate() {
             main.log.append(n as u64, Event::Landed(land(n, path, None))).unwrap();
         }
@@ -141,6 +143,10 @@ impl Enter for Main {
     fn enter(&self, _: &Change) -> Result<Entered, Fault> {
         Err(Fault("not asked".into()))
     }
+    fn undo_unless(&self, change: &ChangeId, _: &Oid, because: &Because, _: bool, cure: &Cure) -> Result<Option<Entered>, Fault> {
+        held(&self.against).insert(cure.red_on.clone());
+        self.undo(change, because).map(Some)
+    }
     fn undo(&self, change: &ChangeId, _: &Because) -> Result<Entered, Fault> {
         let mut out = held(&self.out);
         out.push(change.0.clone());
@@ -175,13 +181,26 @@ fn what_landed_since_the_proof_is_asked_before_a_group_goes() {
     assert_eq!(main.went(), Vec::<String>::new(), "{last:?}");
     let (end, why) = last.unwrap();
     assert!(rests == Ok(0) && end == Ending::Cured && why.contains(oid(4).as_str()), "{rests:?} {end:?} {why}");
-    // Nobody answers there: nothing goes on that, and the change stays named and is asked for again.
-    let main = Main::new(None, Answer::NotAnswered("the box was lost".into()), false);
+    // Test gone on c4 (deleted, renamed, or skipped): ends Cured with the engine.rs:392 words and closes the red in Clocks.
+    let main = Main::new(None, Answer::NotAnswered(crate::project::NO_SUCH_TEST.into()), false);
     let (rests, last) = main.goes();
-    assert!(main.went().is_empty() && rests.as_ref().is_ok_and(|ms| *ms > 0) && last.is_none(), "{:?} {rests:?} {last:?}", main.went());
+    assert_eq!(main.went(), Vec::<String>::new(), "{last:?}");
+    let (end, why) = last.unwrap();
+    assert!(rests == Ok(0) && end == Ending::Cured && why.starts_with("no such test ran on ") && why.contains(oid(4).as_str()), "{rests:?} {end:?} {why}");
+    let mut clocks = crate::clocks::Clocks::default();
+    clocks.read(&main.log.after(0, usize::MAX).unwrap());
+    assert!(clocks.red_tests().is_empty(), "gone test must close the open red in Clocks: {:?}", clocks.red_tests());
+    // Unanswered (cut, lost, or did not build): nothing goes on that, and the change stays named and is asked for again.
+    for why in ["the box was lost", "job job_1 did not answer it"] {
+        let main = Main::new(None, Answer::NotAnswered(why.into()), false);
+        let (rests, last) = main.goes();
+        assert!(main.went().is_empty() && rests.as_ref().is_ok_and(|ms| *ms > 0) && last.is_none(), "{why}: {:?} {rests:?} {last:?}", main.went());
+    }
     // Red there too: it goes, after that one question.
     let main = Main::new(None, Answer::Failed, false);
     let (_, last) = main.goes();
     assert_eq!((main.went(), last.map(|l| l.0)), (vec!["c2".to_owned(), "c1".into()], Some(Ending::TookOut)));
     assert_eq!(main.asked_c4.load(Ordering::SeqCst), 1);
+    // The look said red on c4: that is what the pushes are held against, not the head of the proof.
+    assert_eq!(*held(&main.against), BTreeSet::from([oid(4)]));
 }

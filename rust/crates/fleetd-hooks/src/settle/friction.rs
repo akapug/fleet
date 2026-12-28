@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use fleetd_infra::fs::{open_no_follow, LockGuard};
+use fleetd_infra::guardmodes::{GuardModes, TurnedDown};
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
@@ -44,6 +45,10 @@ pub struct Tally {
     /// The refusing rule's own name for the table cell that fired (a hub-cost refusal's cost-book or
     /// start-table key), recorded on the row's `facts.cell` so a census groups refusals by shape.
     pub cell: Option<String>,
+    /// The refusals the owner's `judge.guard_modes` took out of this call: each is a row, none a refusal.
+    pub turned: Vec<TurnedDown>,
+    /// PreToolUse refusals noted and passed under a proven owner-opened turn (`hooks.owner_turn_pass_kinds`).
+    pub owner_passes: Vec<crate::owner_turn_pass::OwnerPass>,
 }
 
 impl Tally {
@@ -116,9 +121,21 @@ impl Tally {
         Tally { rung: Some(rung.to_string()), prefix: prefix.to_string(), ..Tally::default() }
     }
 
+    /// [`GuardModes::stands`] for a refusal that comes once the notes are composed: what is left of it joins them.
+    pub fn stands(&mut self, modes: &GuardModes, rung: &str, reason: String, notes: &mut Vec<String>) -> Option<String> {
+        let before = self.turned.len();
+        let refusal = modes.stands(rung, reason, &mut self.turned);
+        notes.extend(self.turned[before..].iter().filter_map(|t| t.said.clone()));
+        refusal
+    }
+
     /// Whether the call writes any row of its own (the seat is looked up only then).
     pub fn writes(&self) -> bool {
-        self.rung.is_some() || !self.through.is_empty() || !self.rewrites.is_empty()
+        self.rung.is_some()
+            || !self.through.is_empty()
+            || !self.rewrites.is_empty()
+            || !self.owner_passes.is_empty()
+            || !self.turned.is_empty()
     }
 }
 
@@ -362,22 +379,22 @@ fn append(global_dir: &Path, row: Row<'_>, at: f64) {
     let _ = try_append(global_dir, row, at);
 }
 
-fn row_from_effect<'a>(effect: &'a ValidatedEffect, seat: Option<&'a str>) -> Option<Row<'a>> {
+fn row_from_effect<'a>(effect: &'a ValidatedEffect, seat: Option<&'a str>, why_max_chars: usize) -> Option<Row<'a>> {
     let arg = |k: &str| effect.args.get(k).and_then(Value::as_str);
     Some(Row {
         guard: arg("guard")?,
         reason: arg("reason"),
         session: arg("session").filter(|v| !v.is_empty()),
         seat,
-        kind: None,
+        kind: arg("kind").filter(|v| !v.is_empty()),
         n: 1,
-        facts: safe_facts(effect.args.get("facts").and_then(Value::as_object)),
+        facts: safe_facts(effect.args.get("facts").and_then(Value::as_object), why_max_chars),
         caught: None,
     })
 }
 
 pub(crate) fn try_append_effect(global_dir: &Path, effect: &ValidatedEffect, seat: Option<&str>, at: f64) -> Result<(), String> {
-    let row = row_from_effect(effect, seat).ok_or("friction_record missing guard")?;
+    let row = row_from_effect(effect, seat, 160).ok_or("friction_record missing guard")?;
     try_append(global_dir, row, at)
 }
 
@@ -435,11 +452,17 @@ pub(crate) fn valid_shape(shape: &str) -> bool {
     }))
 }
 
-/// A row's safe facts (`_record`): token texts, and `repeat` when it is a count of two or more.
-fn safe_facts(facts: Option<&Map<String, Value>>) -> Vec<(String, PyJson)> {
+/// A row's safe facts (`_record`): token texts, screened `cell` ids (trigger/cost-book keys up to `why_max_chars`),
+/// and `repeat` when it is a count of two or more.
+fn safe_facts(facts: Option<&Map<String, Value>>, why_max_chars: usize) -> Vec<(String, PyJson)> {
     let mut out = Vec::new();
     for (k, v) in facts.into_iter().flatten() {
         match v {
+            Value::String(s) if k == "cell" => {
+                if let Some(cell) = screened(s, why_max_chars) {
+                    out.push((k.clone(), PyJson::str(&cell)));
+                }
+            }
             Value::String(s) if k != "shape" && token(s) => out.push((k.clone(), PyJson::str(s))),
             Value::Number(n) if k == "repeat" && n.as_i64().is_some_and(|r| r >= 2) => out.push((k.clone(), PyJson::from(v))),
             _ => {}
@@ -476,6 +499,14 @@ pub fn committed(global_dir: &Path, s: &Settlement, why_max_chars: usize) {
                     .collect()
             })
             .unwrap_or_default();
+        append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, n: 1, facts, caught: None }, s.at);
+    }
+    for down in &t.turned {
+        let reason = down.reason(&t.prefix);
+        let mut facts: Vec<(String, PyJson)> = down.facts().into_iter().map(|(k, v)| (k.to_owned(), PyJson::str(v))).collect();
+        if let Some(id) = text("tool_use_id").filter(|v| token(v)) {
+            facts.push(("tool_use_id".to_string(), PyJson::str(id)));
+        }
         append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, n: 1, facts, caught: None }, s.at);
     }
     match (&t.rung, s.event) {
@@ -518,8 +549,49 @@ pub fn committed(global_dir: &Path, s: &Settlement, why_max_chars: usize) {
         }
         _ => {}
     }
+    if s.event == Event::PreToolUse && !t.owner_passes.is_empty() {
+        let tool = text("tool_name").filter(|v| token(v));
+        for pass in &t.owner_passes {
+            let reason: Vec<&str> = [
+                Some(s.event.as_str()),
+                tool,
+                Some(pass.rule.as_str()).filter(|r| token(r)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let reason = reason.join(":");
+            let mut facts = Vec::new();
+            if token(&pass.rule) {
+                facts.push(("rule".to_string(), PyJson::str(&pass.rule)));
+            }
+            if token(&pass.guard_kind) {
+                facts.push(("guard_kind".to_string(), PyJson::str(&pass.guard_kind)));
+            }
+            if let Some(rec) = screened(&pass.owner_record_id, why_max_chars) {
+                facts.push(("owner_record_id".to_string(), PyJson::str(&rec)));
+            }
+            if let Some(id) = text("tool_use_id").filter(|v| token(v)) {
+                facts.push(("tool_use_id".to_string(), PyJson::str(id)));
+            }
+            append(
+                global_dir,
+                Row {
+                    guard,
+                    reason: Some(&reason),
+                    session,
+                    seat,
+                    kind: Some("owner_pass"),
+                    n: 1,
+                    facts,
+                    caught: None,
+                },
+                s.at,
+            );
+        }
+    }
     for effect in s.after.iter().filter(|e| owns(e)) {
-        if let Some(mut row) = row_from_effect(effect, seat) {
+        if let Some(mut row) = row_from_effect(effect, seat, why_max_chars) {
             // As for a refusal above, only ledger-owned text can become `caught`.
             if row.guard == "argv-guard" && row.reason.is_some_and(|r| r.strip_prefix(&t.prefix) == Some("observe.hub-cost")) {
                 let harm = match effect.args.get("facts").and_then(|f| f.get("branch")).and_then(Value::as_str) {
@@ -794,12 +866,12 @@ mod hardening_tests {
         );
 
         // Real seat refusal still records as expected.
-        committed(&dir, &make("fleet-demofc", "real-session", "toolu_real_1"), 240);
+        committed(&dir, &make("fleet-demojc", "real-session", "toolu_real_1"), 240);
         let raw = fs::read_to_string(&ledger).expect("real seat refusal must write friction.jsonl");
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines.len(), 1, "expected exactly 1 row for real seat: {raw}");
         let row: Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(row["seat"], serde_json::json!("fleet-demofc"));
+        assert_eq!(row["seat"], serde_json::json!("fleet-demojc"));
         assert_eq!(row["facts"]["tool_use_id"], serde_json::json!("toolu_real_1"));
         let _ = fs::remove_dir_all(&dir);
     }

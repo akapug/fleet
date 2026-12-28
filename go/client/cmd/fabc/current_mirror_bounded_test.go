@@ -24,11 +24,7 @@ func mirrorTestCatalog(full bool) string {
   "fab.store.low_speed_time_s": {"type": "int", "default": 60, "min": 0, "max": 3600}`
 	}
 	return `{"keys": {
-  "fab.store.root": {"type": "text", "default": "{state}/store"},
-  "fab.store.lane_prefix": {"type": "text", "default": "refs/heads/lane/"},
-  "fab.store.git_timeout_s": {"type": "int", "default": 900, "min": 10, "max": 7200},
-  "fab.store.ref_max_age_days": {"type": "int", "default": 7, "min": 0, "max": 3650},
-  "fab.store.ship_grace_min": {"type": "int", "default": 60, "min": 0, "max": 10080}` + extra + `
+  "fab.store.root": {"type": "text", "default": "{state}/store"}` + extra + `
 }}`
 }
 

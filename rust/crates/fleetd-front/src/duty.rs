@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 /// The handlers the front answers itself.
-pub const FRONT_OPS: [&str; 2] = ["ops.stats", "session.whoami"];
-const FRONT_VERBS: [&str; 25] = [
-    "capabilities", "capsule", "claude-changes", "cmd", "costprobe", "fixedtext", "fleet", "harness", "index", "launch", "loop",
+pub const FRONT_OPS: [&str; 3] = ["ops.stats", "refusal.notice", "session.whoami"];
+const FRONT_VERBS: [&str; 23] = [
+    "capabilities", "capsule", "claude-changes", "cmd", "costprobe", "fleet", "harness", "launch", "loop",
     "models", "now", "proc", "projects", "search", "shared-ff", "ship", "transcript", "tuning", "utilization", "who",
     "slice-limits", "w0 validate", "w0 dry-round",
 ];
@@ -66,7 +66,7 @@ fn never_writes(_request: &Map<String, Value>) -> bool {
 /// --dry-run; `ship` writes only as `ship mode set` (fleetd_store::settings::shipmode::writes); `launch` as a start does
 /// (fleetd_seats::start_writes); `now` as `now capture` (crate::now::writes); `models` as a lifecycle, proposal or tree
 /// write (fleetd_store::settings::models::writes); `projects` as `add`, `state` or
-/// `repoint` with --apply; `who`, `fleet`, `tuning`, `costprobe`, `transcript`, `search`, `fixedtext`, `loop` and
+/// `repoint` with --apply and as `say NAME`; `who`, `fleet`, `tuning`, `costprobe`, `transcript`, `search`, `fixedtext`, `loop` and
 /// `claude-changes` never write.
 fn front_words_write(request: &Map<String, Value>) -> bool {
     let words: Vec<&str> = request
@@ -81,11 +81,12 @@ fn front_words_write(request: &Map<String, Value>) -> bool {
         Some(&"launch") => fleetd_seats::start_writes(&words[1..]),
         Some(&"now") => crate::now::writes(&words),
         Some(&"models") => fleetd_store::settings::models::writes(&words[1..]),
-        // `projects add|state|repoint|forget|restore|remove-clone|onboard` write only with --apply; every other word reads.
-        Some(&"projects") => words.contains(&"--apply"),
+        // `projects add|state|repoint|forget|restore|remove-clone|onboard` write only with --apply, `say` with a name; every
+        // other word reads.
+        Some(&"projects") => words.contains(&"--apply") || (words.get(1) == Some(&"say") && words[2..].iter().any(|w| !w.starts_with("--"))),
         Some(&"harness") => crate::harness::writes(&words[1..]),
         Some(&"fleet") => fleetd_seats::fleet::writes(&words[1..]),
-        Some(&"who" | &"tuning" | &"costprobe" | &"transcript" | &"search" | &"capabilities" | &"fixedtext" | &"loop" | &"claude-changes" | &"capsule" | &"cmd" | &"proc") => false,
+        Some(&"who" | &"tuning" | &"costprobe" | &"transcript" | &"search" | &"capabilities" | &"loop" | &"claude-changes" | &"capsule" | &"cmd" | &"proc") => false,
         _ => words.contains(&"--apply"),
     }
 }
@@ -95,7 +96,7 @@ pub struct FrontDuty {
     pub heap: Arc<HeapCensus>,
     global: PathBuf,
     state_root: PathBuf,
-    /// The chat store's directory: `fleet fixedtext` and `fleet loop` read its roster.
+    /// The chat store's directory: `fleet loop` reads its roster.
     chat_dir: PathBuf,
     /// The release the front runs from: `fleet claude-changes` reads its routes and shim.
     release_root: Option<PathBuf>,
@@ -109,6 +110,7 @@ pub struct FrontDuty {
     /// census and register) and `fleet launch` (the in-place start). Built by the composition's own builder
     /// (crate::seats_duty), so a start here has the seams duty 2's has (proxy config, default grants, the fact settings).
     seats: Arc<fleetd_seats::SeatsDuty>,
+    refusal_notice: Arc<crate::refusal_notice::RefusalNotice>,
 }
 
 impl FrontDuty {
@@ -145,7 +147,20 @@ impl FrontDuty {
             trim_ticker: Some(crate::heap::TrimTicker::start(global.to_path_buf())),
             fleet_settings: OnceLock::new(),
             seats: Arc::new(crate::seats_duty(global, state_root, chat_dir)),
+            refusal_notice: Arc::new(crate::refusal_notice::RefusalNotice::new(
+                global.to_path_buf(),
+                state_root.to_path_buf(),
+                chat_dir.to_path_buf(),
+            )),
         }
+    }
+
+    pub(crate) fn with_refusal_notice(
+        mut self,
+        refusal_notice: Arc<crate::refusal_notice::RefusalNotice>,
+    ) -> Self {
+        self.refusal_notice = refusal_notice;
+        self
     }
 
     fn ship(&self, args: &[String], caller: Option<&Value>) -> CliAnswer {
@@ -231,7 +246,6 @@ impl Duty for FrontDuty {
         match words.first().map(String::as_str) {
             Some("launch") => self.seats.caller_env(request),
             Some("capabilities") => &crate::capabilities::CALLER_ENV,
-            Some("fixedtext") => &crate::fixedtext::CALLER_ENV,
             Some("harness") => &crate::harness::CALLER_ENV,
             _ => &[],
         }
@@ -245,6 +259,7 @@ impl Duty for FrontDuty {
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         match (call.op, call.caller) {
             ("ops.stats", _) => Ok(self.stats()),
+            ("refusal.notice", _) => Ok(self.refusal_notice.handle_external(call.request)),
             ("session.whoami", Some(caller)) => whoami(caller, call),
             (WORDS_OP, _) => {
                 let words = call.words();
@@ -279,11 +294,6 @@ impl Duty for FrontDuty {
                             .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()).unwrap_or_default();
                         return Ok(crate::capabilities::serve(rest, &env).to_value());
                     }
-                    Some("fixedtext") => {
-                        let env: Option<std::collections::BTreeMap<String, String>> = call.request.get("env").and_then(Value::as_object)
-                            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect());
-                        return Ok(crate::fixedtext::serve(&self.chat_dir, &self.state_root, env.as_ref(), rest).to_value());
-                    }
                     Some("claude-changes") => {
                         return Ok(crate::claudewrites::serve(&self.global, &self.state_root, self.release_root.as_deref(), rest).to_value());
                     }
@@ -296,7 +306,6 @@ impl Duty for FrontDuty {
                         };
                         return Ok(crate::contextloop::answer(&estate, rest).to_value());
                     }
-                    Some("index") => return Ok(crate::indexcap::answer(&self.global, rest).to_value()),
                     Some("capsule") => return Ok(crate::capsule::serve(&self.global, &self.state_root, rest).to_value()),
                     Some("cmd") => return Ok(crate::cmd::serve(&self.global, &self.state_root, rest).to_value()),
                     Some("proc") => return Ok(crate::proc::serve(&self.global, &self.state_root, rest).to_value()),
@@ -350,7 +359,7 @@ impl Duty for FrontDuty {
 }
 
 /// `fleet loop`'s resident folds in the heap census (Weak, so the census holds no fold alive): the readers running behind
-/// an answer, each held fold's message ids (`loop.cache_max` folds of at most IDS_KEEP each) and hook texts (TEXT_KEEP
+/// an answer, each held fold's message ids (6 folds of at most IDS_KEEP each) and hook texts (TEXT_KEEP
 /// each), and the exact-floor index a call builds and drops before it answers (never resident: 0 between calls).
 /// One census row of `fleet loop`'s folds: (owner, source field, bound, which count of [`LoopMount::census_counts`]).
 type LoopField = (&'static str, &'static str, &'static str, fn((usize, usize, usize, usize)) -> usize);
@@ -359,11 +368,11 @@ fn register_loops(heap: &HeapCensus, loops: &Arc<crate::contextloop::LoopMount>)
     use fleetd_infra::heap::Reading;
     let fields: [LoopField; 6] = [
         ("loop.runners", "contextloop.rs:LoopMount::runners", "one per transcript a read is folding", |c| c.0),
-        ("loop.fold.ids", "contextloop.rs:Fold::ids", "IDS_KEEP per held fold, loop.cache_max folds", |c| c.1),
-        ("loop.fold.id_at", "contextloop.rs:Fold::id_at", "IDS_KEEP per held fold, loop.cache_max folds", |c| c.2),
-        ("loop.fold.ups", "contextloop.rs:Fold::ups", "TEXT_KEEP per held fold, loop.cache_max folds", |c| c.3),
-        ("loop.exact.counts", "contextloop.rs:Exact::counts", "per call, dropped before its answer", |_| 0),
-        ("loop.exact.counted", "contextloop.rs:Exact::counted", "per call, dropped before its answer", |_| 0),
+        ("loop.fold.ids", "contextloop/fold.rs:Fold::ids", "IDS_KEEP per held fold, 6 folds", |c| c.1),
+        ("loop.fold.id_at", "contextloop/fold.rs:Fold::id_at", "IDS_KEEP per held fold, 6 folds", |c| c.2),
+        ("loop.fold.ups", "contextloop/fold.rs:Fold::ups", "TEXT_KEEP per held fold, 6 folds", |c| c.3),
+        ("loop.exact.counts", "contextloop/read.rs:Exact::counts", "per call, dropped before its answer", |_| 0),
+        ("loop.exact.counted", "contextloop/read.rs:Exact::counted", "per call, dropped before its answer", |_| 0),
     ];
     for (owner, field, kind, pick) in fields {
         let weak = Arc::downgrade(loops);
@@ -536,10 +545,10 @@ pub(crate) fn unbuilt(verb: &str, owner: u8) -> Refusal {
 }
 
 /// Register the duties against the route table and the CLI ledger. Refused (the front does not start): an op the table
-/// does not give the duty, a verb the ledger does not give it, an op or verb two duties claim, and an op that writes by
-/// request (or verbs, which ride `cli.run`) with no classifier.
+/// does not give the duty, a verb the ledger gives another duty, an op or verb two duties claim, and an op that writes by
+/// request (or verbs, which ride `cli.run`) with no classifier. A verb no row holds is the claiming duty's.
 pub fn register(table: &Table, duties: Vec<Arc<dyn Duty>>) -> Result<Registry, String> {
-    let ledger = Verbs::ledger();
+    let mut ledger = Verbs::ledger();
     let mut ops: HashMap<String, Served> = HashMap::new();
     let mut verbs: HashMap<String, Served> = HashMap::new();
     for duty in &duties {
@@ -584,11 +593,7 @@ pub fn register(table: &Table, duties: Vec<Arc<dyn Duty>>) -> Result<Registry, S
                         "duty {n} claims the verb fleet {verb}, whose ledger row gives duty {owner}"
                     ))
                 }
-                None => {
-                    return Err(format!(
-                        "duty {n} claims the verb fleet {verb}, which no CLI ledger row holds"
-                    ))
-                }
+                None => ledger.give(verb, n),
             }
             let served = Served {
                 duty: Arc::clone(duty),
@@ -713,7 +718,6 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&base);
         assert!(wrong.is_empty(), "duty 14's claims and the ledger disagree:\n{}", wrong.join("\n"));
-        assert!(claimed.contains("superfan"), "fleet superfan is not claimed: {claimed:?}");
     }
 
     /// The kernel-peer bridge (server.rs) reads only names the routed duty requests. Exercise that selection before
@@ -760,10 +764,11 @@ mod tests {
         let seats = Arc::new(fleetd_seats::SeatsDuty::new(&global, &state, None).with_runtime(
             root.join("inert-proc"), Arc::new(|_| fleetd_seats::census::Census::default()), Arc::new(|| Ok(Vec::new())),
         ));
+        let refusal_notice = Arc::new(crate::refusal_notice::RefusalNotice::new(global.clone(), state.clone(), root.join("chat")));
         let front = FrontDuty {
             meter: Arc::new(Meter::default()), heap: Arc::new(HeapCensus::new()), global, state_root: state, chat_dir: root.join("chat"), loops: Arc::default(), release_root: None,
             sharedff: Arc::new(crate::sharedff::SharedFfPass::new(root.join("_global"), None)),
-            proxy_ticker: None, trim_ticker: None, fleet_settings: OnceLock::new(), seats,
+            proxy_ticker: None, trim_ticker: None, fleet_settings: OnceLock::new(), seats, refusal_notice,
         };
         let caller = json!({"name": "plugins", "capabilities": ["seats.manage"]});
         let peer = json!({
@@ -908,6 +913,7 @@ mod tests {
             trim_ticker: None,
             fleet_settings: OnceLock::new(),
             seats: Arc::new(fleetd_seats::SeatsDuty::new(&PathBuf::new(), &PathBuf::new(), None)),
+            refusal_notice: Arc::new(crate::refusal_notice::RefusalNotice::new(PathBuf::new(), PathBuf::new(), PathBuf::new())),
         };
         let mut request = Map::new();
         let ask = |request: &Map<String, Value>| {

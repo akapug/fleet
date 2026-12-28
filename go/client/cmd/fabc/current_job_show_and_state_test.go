@@ -42,3 +42,15 @@ func TestJobShowAndState(t *testing.T) {
 		t.Errorf("job nosuchverb: code=%d err=%q", code, stderr)
 	}
 }
+
+func TestJobStatusOfARunningJobNamesTheWait(t *testing.T) {
+	for _, ended := range []bool{false, true} {
+		setupEnv(t, func(string, map[string]any) map[string]any {
+			return map[string]any{"ok": true, "job": map[string]any{"job_id": "job_15998", "terminal": ended}}
+		})
+		code, out, _ := captureLogCommand(t, "job", "status", "job_15998")
+		if code != 0 || strings.Contains(out, "fab job wait job_15998") == ended {
+			t.Errorf("terminal=%v: code=%d out=%q", ended, code, out)
+		}
+	}
+}

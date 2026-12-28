@@ -1,8 +1,12 @@
+//! A push that sends nothing (`git push --dry-run`, the landing's hand-in) may answer PRIVATE from the kept answer of the
+//! last live `gh` PRIVATE for that exact URL within `commit_guard.private_kept_s`; a push that sends asks gh every time,
+//! and only a PRIVATE answer is ever kept.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
 use fleetd_infra::regex::Regex;
+use fleetd_store::settings::{catalog::Catalog, products::Product, val};
 
 use super::git::Repo;
 
@@ -383,6 +387,7 @@ fn gh_rest_private(repo: Option<&Repo>, slug: &str) -> Result<bool, String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VisibilitySource {
     Cache,
+    Kept,
     Live,
     None,
 }
@@ -455,6 +460,7 @@ pub fn visibility(url: Option<&str>) -> (&'static str, String) {
         url,
         Some(&|args| ssh_config_of(None, args)),
         &|slug| cached_public_veto(None, slug),
+        None,
         &|slug| gh_private(None, slug),
         &|slug| gh_rest_private(None, slug),
     );
@@ -462,26 +468,112 @@ pub fn visibility(url: Option<&str>) -> (&'static str, String) {
 }
 
 /// `visibility` evaluated against `repo`'s git config and environment overlay (public cache veto then live `gh` / REST fallback).
+/// A push that sends nothing takes a kept PRIVATE (its why is [`KEPT`]); a push that sends asks gh every time.
 pub fn visibility_in(repo: &Repo, url: Option<&str>) -> (&'static str, String) {
-    let (state, why, _) = visibility_in_source(repo, url);
+    let (state, why, _) = before_refusing(repo, url, false);
     (state, why)
 }
 
-/// `visibility_in` also reporting whether the proof came from the public cache veto or a live check.
+/// Why a destination is PRIVATE without asking gh.
+pub const KEPT: &str = "kept answer; the push that sends asks again";
+const KEPT_KEY: &str = "commit_guard.private_kept_s";
+
+/// Whether git was told to send nothing: `git [--git-dir D | -C D]... push [quiet words] --dry-run ...` and never
+/// `--no-dry-run`. Any other shape is a push that sends, so that an option's value is not read as the option.
+fn sends_nothing(argv: &[String]) -> bool {
+    let mut words = argv.iter().skip(1).map(String::as_str);
+    let mut word = words.next();
+    while matches!(word, Some("--git-dir" | "-C")) {
+        word = words.nth(1);
+    }
+    word == Some("push")
+        && words.find(|w| !matches!(*w, "--quiet" | "-q" | "--porcelain")) == Some("--dry-run")
+        && !words.any(|w| w.starts_with("--no-d"))
+}
+
+/// When gh last said PRIVATE of one exact push URL: a file named by the URL's sha256 that holds the unix second. No other
+/// answer has a file, and one that does not read is no answer.
+struct KeptPrivate {
+    file: std::path::PathBuf,
+    for_s: u64,
+}
+
+impl KeptPrivate {
+    /// Even when disabled we need the path to forget an earlier answer.
+    fn of(repo: &Repo, url: &str) -> Self {
+        let global = super::nevertrack::fleet_global();
+        let fab = Product::fab(&fleetd_infra::fabhome::for_global_in(&global, &|k| repo.var(k)), Some(&global), Catalog::shipped_fab());
+        let for_s = fab.lookup(KEPT_KEY, None).and_then(|(v, _)| val::as_i64(&v)).and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+        Self { file: global.join(".state/push-private").join(fleetd_infra::crypto::sha256_hex(url.as_bytes())), for_s }
+    }
+
+    fn now() -> Option<u64> {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+    }
+
+    fn holds(&self) -> bool {
+        let at = fleetd_infra::fs::read_regular(&self.file).ok().and_then(|b| std::str::from_utf8(&b).ok()?.trim_end().parse::<u64>().ok());
+        at.zip(Self::now()).and_then(|(at, now)| now.checked_sub(at)).is_some_and(|age| age < self.for_s)
+    }
+
+    /// A file that cannot be written costs the next dry run one question.
+    // writes: fleet's own
+    fn note(&self, private: bool) {
+        let (true, Some(now), Some(dir)) = (private && self.for_s > 0, Self::now(), self.file.parent()) else {
+            let _ = std::fs::remove_file(&self.file);
+            return;
+        };
+        if fleetd_infra::fs::create_private_dirs(dir).is_ok() {
+            let _ = fleetd_infra::fs::replace_atomic(&self.file, format!("{now}\n").as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
+        }
+    }
+}
+
+/// `visibility_in` also reporting whether the proof came from the public cache veto or a live check; a kept PRIVATE
+/// reports [`KEPT`] as its why.
 pub(crate) fn visibility_in_source(repo: &Repo, url: Option<&str>) -> (&'static str, String, VisibilitySource) {
-    visibility_with_live(
+    source_in(repo, url, true)
+}
+
+/// The answer a door may refuse on: a failed read of the remote, and a kept PRIVATE at a door that takes none
+/// (`kept_refuses`), is asked of the remote again, live; a live read that fails, once more. What that says stands.
+pub(super) fn before_refusing(repo: &Repo, url: Option<&str>, kept_refuses: bool) -> (&'static str, String, VisibilitySource) {
+    let mut said = visibility_in_source(repo, url);
+    if kept_refuses && said.2 == VisibilitySource::Kept {
+        said = source_in(repo, url, false);
+    }
+    if said.0 == "UNKNOWN" && said.1.contains(READ_FAILED) {
+        said = source_in(repo, url, false);
+    }
+    said
+}
+
+/// Every failed read of `gh repo view` says it in its why.
+pub(super) const READ_FAILED: &str = "gh repo view";
+
+fn source_in(repo: &Repo, url: Option<&str>, take_kept: bool) -> (&'static str, String, VisibilitySource) {
+    let argv = super::history::push_argv();
+    let kept = argv.as_ref().zip(url).map(|(_, u)| KeptPrivate::of(repo, u));
+    let dry = argv.as_deref().is_some_and(sends_nothing);
+    let (state, why, source) = visibility_with_live(
         url,
         Some(&|args| ssh_config_of(Some(repo), args)),
         &|slug| cached_public_veto(Some(repo), slug),
+        kept.as_ref().filter(|k| take_kept && dry && k.for_s > 0),
         &|slug| gh_private(Some(repo), slug),
         &|slug| gh_rest_private(Some(repo), slug),
-    )
+    );
+    // Only the final verdict counts, including a public veto or REST fallback. A hit never renews itself.
+    if let Some(kept) = kept.filter(|_| source != VisibilitySource::Kept) {
+        kept.note(source == VisibilitySource::Live && state == "PRIVATE");
+    }
+    (state, why, source)
 }
 
 /// `visibility` with its two outside reads injected (`ssh_g` and live `gh`, no ambient cache or REST fallback).
 #[cfg(test)]
 fn visibility_with(url: Option<&str>, ssh_g: Option<&SshG<'_>>, gh: &dyn Fn(&str) -> Result<bool, String>) -> (&'static str, String) {
-    let (state, why, _) = visibility_with_live(url, ssh_g, &|_| false, gh, &|_| Err("rest disabled in unit test".into()));
+    let (state, why, _) = visibility_with_live(url, ssh_g, &|_| false, None, gh, &|_| Err("rest disabled in unit test".into()));
     (state, why)
 }
 
@@ -490,6 +582,7 @@ fn visibility_with_live(
     url: Option<&str>,
     ssh_g: Option<&SshG<'_>>,
     public_veto: &dyn Fn(&str) -> bool,
+    dry_run: Option<&KeptPrivate>,
     gh_view: &dyn Fn(&str) -> Result<bool, String>,
     gh_rest: &dyn Fn(&str) -> Result<bool, String>,
 ) -> (&'static str, String, VisibilitySource) {
@@ -508,6 +601,9 @@ fn visibility_with_live(
     }
     if public_veto(&slug) {
         return ("PUBLIC", String::new(), VisibilitySource::Cache);
+    }
+    if dry_run.is_some_and(KeptPrivate::holds) {
+        return ("PRIVATE", KEPT.into(), VisibilitySource::Kept);
     }
     let mut whys = Vec::new();
     for attempt in 0..2 {
@@ -841,7 +937,7 @@ fn remote_of(rest: &[String], repo: &Repo) -> String {
 
 /// The address a push goes to, and who can read it. The remote's name is not given back: in a push by address it is the
 /// address, which can hold a name or a login, and what this rung says is pasted into rooms.
-fn readers(rest: &[String], repo: &Repo, probe_path: &str) -> (Option<String>, &'static str, String, Option<BTreeSet<String>>) {
+fn readers(rest: &[String], repo: &Repo, probe_path: &str, kept_refuses: bool) -> (Option<String>, &'static str, String, Option<BTreeSet<String>>) {
     let remote = remote_of(rest, repo);
     let url = rest.get(1).cloned().or_else(|| remote_push_url(repo, &remote));
     let probe = read_push_probe(probe_path, url.as_deref());
@@ -852,7 +948,7 @@ fn readers(rest: &[String], repo: &Repo, probe_path: &str) -> (Option<String>, &
             }
         }
     }
-    let (state, why) = visibility_in(repo, url.as_deref());
+    let (state, why, _) = before_refusing(repo, url.as_deref(), kept_refuses);
     (url, state, why, probe.map(|(s, _)| s))
 }
 
@@ -883,7 +979,8 @@ pub fn main(args: &[String], repo: &Repo, global: &std::path::Path, stdin: &mut 
     }
     let rest = positional.as_slice();
     if mode == "--readers" && rest.len() <= 2 {
-        let (_, state, why, _) = readers(rest, repo, probe_path);
+        // The other scan passes on the one word PRIVATE, so a kept answer would refuse there.
+        let (_, state, why, _) = readers(rest, repo, probe_path, true);
         let _ = if why.is_empty() { writeln!(err, "{state}") } else { writeln!(err, "{state}: {why}") };
         return 0;
     }
@@ -920,7 +1017,7 @@ pub fn main(args: &[String], repo: &Repo, global: &std::path::Path, stdin: &mut 
     if tips.is_empty() {
         return 0;
     }
-    let (url, state, why, probe_shas) = readers(rest, repo, probe_path);
+    let (url, state, why, probe_shas) = readers(rest, repo, probe_path, false);
     let evidence = format!("the remote you named: visibility {state}");
     if state == "PRIVATE" {
         let _ = writeln!(err, "{TAG} the remote you named is private — host-path scan skipped");
@@ -993,6 +1090,18 @@ pub fn main(args: &[String], repo: &Repo, global: &std::path::Path, stdin: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_plain_dry_run_sends_nothing() {
+        let says = |line: &str| sends_nothing(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        for line in ["git push --dry-run", "git --git-dir /s push --quiet --dry-run https://x a:b", "/usr/bin/git -C /r push --porcelain --dry-run o"] {
+            assert!(says(line), "{line}");
+        }
+        for line in ["git push o main", "git push --dry-run --no-dry-run o", "git push --dry-run o --no-dry-run", "git push -o --dry-run o", "git push o -- --dry-run",
+            "git -c push push --dry-run", "git push", "git", "git --git-dir push --dry-run", "git hook run pre-push --dry-run", "git-push --dry-run"] {
+            assert!(!says(line), "{line}");
+        }
+    }
 
     #[test]
     fn slugs_and_ref_lines() {

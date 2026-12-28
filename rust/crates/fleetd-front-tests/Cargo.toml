@@ -1,0 +1,33 @@
+[package]
+name = "fleetd-front-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+description = "In-process fleetd-front integration suites decoupled from [[bin]] fleetd."
+
+# The library is empty (src/lib.rs says why); built as a test it is a second test program that runs nothing.
+[lib]
+test = false
+doctest = false
+
+[dev-dependencies]
+fleetd-actuators = { path = "../fleetd-actuators" }
+fleetd-bones = { path = "../fleetd-bones" }
+fleetd-chat = { path = "../fleetd-chat" }
+fleetd-console = { path = "../fleetd-console" }
+# Match Fab integration tests in the shared test build, without enabling fixture APIs in releases.
+fleetd-fab = { path = "../fleetd-fab", features = ["test-support"] }
+fleetd-front = { path = "../fleetd-front" }
+fleetd-gates = { path = "../fleetd-gates" }
+fleetd-hooks = { path = "../fleetd-hooks" }
+fleetd-housekeeping = { path = "../fleetd-housekeeping" }
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
+fleetd-planner = { path = "../fleetd-planner" }
+fleetd-release = { path = "../fleetd-release" }
+fleetd-seats = { path = "../fleetd-seats" }
+fleetd-store = { path = "../fleetd-store" }
+fleetd-tasks = { path = "../fleetd-tasks" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "=1.0.154"
+toml = "=0.8.23"

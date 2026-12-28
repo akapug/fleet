@@ -3,6 +3,7 @@ package fabd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -32,6 +33,9 @@ type provedRequest struct {
 }
 
 func (r provedRequest) MarshalJSON() ([]byte, error) {
+	if r.Auth == nil || r.Auth.PublicKey == "" || r.Auth.Signature == "" {
+		return nil, errors.New("fab: proved request requires non-empty auth")
+	}
 	body, err := json.Marshal(r.Request)
 	if err != nil {
 		return nil, err
@@ -62,7 +66,10 @@ func prove(identity string, ack map[string]any, timeout time.Duration) (*socketP
 		!challengeOK || challenge == "" || strings.ContainsRune(challenge, '\x00') {
 		return nil, proofFailure("local key proof needs domain_id and challenge in hello")
 	}
-	public, err := os.ReadFile(identity + ".pub")
+	if identity == "" || strings.HasPrefix(identity, "-") || strings.ContainsRune(identity, '\x00') {
+		return nil, proofFailure("local identity path is invalid")
+	}
+	public, err := readRegularBounded(identity+".pub", maxPubKeyBytes)
 	if err != nil {
 		return nil, proofFailure("local identity public key is unreadable")
 	}
@@ -71,28 +78,47 @@ func prove(identity string, ack map[string]any, timeout time.Duration) (*socketP
 		return nil, proofFailure("local identity public key is malformed")
 	}
 	publicKey := strings.Join(fields[:2], " ")
+	if strings.ContainsRune(publicKey, '\x00') {
+		return nil, proofFailure("local identity public key is malformed")
+	}
 	// Do not let ssh-keygen satisfy an unreadable private identity through an
-	// inherited agent, or ask for a different credential interactively.
-	key, err := os.Open(identity)
+	// inherited agent, ask for a different credential interactively, or block
+	// forever on a FIFO before the signer timeout even starts.
+	key, err := os.OpenFile(identity, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, proofFailure("local identity private key is unreadable")
 	}
+	st, err := key.Stat()
 	key.Close()
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, proofFailure("local identity private key is unreadable")
+	}
+	if timeout <= 0 {
+		timeout = callTimeout
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ssh-keygen", "-q", "-Y", "sign", "-f", identity, "-n", proofNamespace)
 	cmd.Stdin = strings.NewReader(domain + "\x00" + challenge + "\x00" + publicKey)
-	for _, env := range os.Environ() {
-		if !strings.HasPrefix(env, "SSH_AUTH_SOCK=") && !strings.HasPrefix(env, "SSH_ASKPASS=") &&
-			!strings.HasPrefix(env, "SSH_ASKPASS_REQUIRE=") {
-			cmd.Env = append(cmd.Env, env)
-		}
-	}
-	cmd.Env = append(cmd.Env, "SSH_ASKPASS_REQUIRE=never")
+	cmd.Env = askingNobody()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.WaitDelay = 2 * time.Second
 	signature, err := cmd.Output()
-	if err != nil {
+	if err != nil || strings.TrimSpace(string(signature)) == "" {
 		return nil, proofFailure("ssh-keygen -Y sign failed for local identity")
 	}
 	return &socketProof{PublicKey: publicKey, Signature: string(signature)}, nil
+}
+
+// askingNobody is this program's environment for an ssh program that holds its key in a file: it reaches no agent and opens
+// no window for a passphrase.
+func askingNobody() []string {
+	var kept []string
+	for _, env := range os.Environ() {
+		if !strings.HasPrefix(env, "SSH_AUTH_SOCK=") && !strings.HasPrefix(env, "SSH_ASKPASS=") &&
+			!strings.HasPrefix(env, "SSH_ASKPASS_REQUIRE=") && !strings.HasPrefix(env, "DISPLAY=") {
+			kept = append(kept, env)
+		}
+	}
+	return append(kept, "SSH_ASKPASS_REQUIRE=never")
 }

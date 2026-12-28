@@ -13,7 +13,7 @@ const USAGE: &str = "usage: fleet seat helper add <seat> <name> --brief FILE [--
        fleet seat helper handover <seat> <name> [--why WHY]";
 const FIELD: &str = "helpers";
 const K_MODEL: &str = "helpers.model";
-const K_GRACE: &str = "helpers.handover_grace_s";
+const HANDOVER_GRACE_S: f64 = 120.0;
 const K_BEAT_STALE: &str = "helpers.beat_stale_s";
 const OWNS: [&str; 1] = ["inbox"];
 const HISTORY_MAX: usize = 50;
@@ -534,7 +534,7 @@ fn serve_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], ack: Option<Help
         }
         "claim" => {
             let session = call.session_id().unwrap_or("").to_owned();
-            let grace = setting_f(duty, &raw, K_GRACE, 120.0);
+            let grace = HANDOVER_GRACE_S;
             match claim(&duty.global_dir, &seat, &name, &session, now, grace) {
                 Ok(lines) => ok_lines(lines),
                 Err(e) => CliAnswer::refuse(1, format!("{say}: {e}")),

@@ -101,7 +101,7 @@ function reasonText(seat: string, owes: number, fresh: readonly string[], block:
     " beside held row" + (fresh.length === 1 ? "" : "s") + " " + fresh.join(", ") +
     " that nothing is running. Before this Stop ends, spawn helpers on them — one Agent per row " +
     "(or `fab dispatch send <seat> <lane> '<message>' --ref TIP --kind build --new-work`)" +
-    (block ? ", or record a proven block on each (`fab task comment <row> \"BLOCKED: <why>\"`)" : "") +
+    (block ? ", or record a proven block on each (`fab task comment <row> \"BLOCKED: waits for task/N: <why>\"`; a seat's name, live:SHA or at:TIME may stand in place of task/N)" : "") +
     ". This hold is once per held row; a re-stop passes.";
 }
 

@@ -320,8 +320,8 @@ func missingTestTarget(repo, tree string, command []string) string {
 		}
 		for _, name := range ask.names {
 			if !slices.Contains(targets, name) {
-				return fmt.Sprintf("fab: REFUSED, nothing sent: %s has no test target named %s (targets: %s); a file built into one of them runs as --test SUITE -- %s::",
-					ask.crate, name, strings.Join(targets, ", "), name)
+				return fmt.Sprintf("fab: REFUSED, nothing sent: %s has no test target named %s (its targets are %s). Run one of them, --test %s -- %s::<test>, and give the filter as the test's own name, with no target in front of it",
+					ask.crate, name, strings.Join(targets, ", "), targets[0], name)
 			}
 		}
 	}
@@ -371,8 +371,100 @@ func hubOnlyPath(repoDir, inputPath string, command []string) string {
 			continue
 		}
 		return fmt.Sprintf("fab: REFUSED, nothing sent: %s is a file of this machine and no node holds it, so the job "+
-			"would end 127 on it; the working form is --input %s, and in the job the file is $FAB_INPUT_DIR/%s",
+			"would end 127 on it; the working form is: fab test --input %s -- bash -c 'bash \"$FAB_INPUT_DIR\"/%s' (your program in place of bash; only a shell fills the variable in)",
 			text, text, path.Base(text))
+	}
+	return ""
+}
+
+func inputDirNote(inputPath string, command []string) string {
+	if inputPath == "" {
+		return ""
+	}
+	sent, err := filepath.Abs(inputPath)
+	if err != nil {
+		return ""
+	}
+	for _, text := range everyCommandWord(command) {
+		if !strings.HasPrefix(text, "/") || strings.ContainsAny(text, " \t$~*?[]{}!&;|<>()'\"\\") || !under(text, sent) {
+			continue
+		}
+		rel, err := filepath.Rel(sent, text)
+		if err != nil {
+			continue
+		}
+		return fmt.Sprintf("fab test: %s is under the --input folder, and a node holds that folder at $FAB_INPUT_DIR, "+
+			"so where it is not this machine the working form is the whole line:\n"+
+			"  fab test --input %s -- bash -c 'bash \"$FAB_INPUT_DIR/%s\"'", inputPath, inputPath, rel)
+	}
+	return ""
+}
+
+func notExecutable(repoDir, tip string, command []string) string {
+	if len(command) == 0 || strings.HasPrefix(command[0], "-") || strings.ContainsAny(command[0], " \t") {
+		return ""
+	}
+	first := command[0]
+	// Only a word that is a PATH: a bare word may be a program of PATH that shares a name with a file here.
+	if !strings.Contains(first, "/") && !strings.HasPrefix(first, "./") {
+		return ""
+	}
+	rel := strings.TrimPrefix(first, "./")
+	if strings.HasPrefix(first, "/") {
+		root, err := filepath.Abs(repoDir)
+		if err != nil {
+			return ""
+		}
+		if !under(first, root) {
+			return ""
+		}
+		if rel, err = filepath.Rel(root, first); err != nil {
+			return ""
+		}
+	}
+	out, err := fabd.Git(repoDir, "ls-tree", "--full-tree", tip, "--", rel)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[3] != rel {
+			continue
+		}
+		mode, kind := fields[0], fields[1]
+		// Only a blob git holds as not executable: a folder (040000) is a place a command may stand in, and a link
+		// is run through what it names.
+		if kind != "blob" || mode != "100644" {
+			return ""
+		}
+		runner := runnerFor(rel)
+		if runner != "" {
+			runner = "; name what runs it, for example: " + runner
+		} else {
+			runner = "; name the program that runs this file"
+		}
+		return fmt.Sprintf("fab: REFUSED, nothing sent: %s is a file of the repository and not a program (git holds it "+
+			"as mode %s), so the node could only run it under bwrap and answer Permission denied%s", rel, mode, runner)
+	}
+	return ""
+}
+
+// runnerFor names the program that runs a file of this kind, or "" for one this does not know.
+func runnerFor(name string) string {
+	switch path.Ext(name) {
+	case ".sh", ".bash":
+		return "bash " + name
+	case ".py":
+		return "python3 " + name
+	case ".rb":
+		if base := path.Base(name); strings.HasSuffix(base, "_spec.rb") || strings.HasSuffix(base, "_test.rb") {
+			return "bundle exec rspec " + name
+		}
+		return "ruby " + name
+	case ".js", ".mjs", ".cjs":
+		return "node " + name
+	case ".ts", ".tsx":
+		return "npx tsx " + name
 	}
 	return ""
 }

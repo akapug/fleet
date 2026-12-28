@@ -104,8 +104,6 @@ impl Estate {
         let settings = serde_json::json!({
             "map.doc_roots": [root.join("docs").display().to_string()],
             "map.commits_repos": repos,
-            "map.commits_days": 3650,
-            "map.refresh_s": 3600,
         })
         .to_string();
         fs::write(root.join("home/_global/settings.json"), settings).unwrap();

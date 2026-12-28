@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/fabd"
 )
 
 
@@ -23,7 +25,7 @@ func landingSettings(t *testing.T, fleetHome string, on []string, projects []str
 }
 
 func TestLandingGreenNamesTimeAndCommand(t *testing.T) {
-	line := landingGreen(map[string]any{
+	line := fabd.LandingGreen(map[string]any{
 		"finished_at": 1767225600.0,
 		"argv":        []any{"cargo", "test", "-p", "fabclient"},
 	})
@@ -32,16 +34,16 @@ func TestLandingGreenNamesTimeAndCommand(t *testing.T) {
 		t.Fatalf("landingGreen = %q, want %q", line, want)
 	}
 	// finished_ms wins when the doc carries it.
-	line = landingGreen(map[string]any{
+	line = fabd.LandingGreen(map[string]any{
 		"finished_ms": json.Number("1767225600123"),
 		"argv":        []any{"make", "check"},
 	})
 	if !strings.HasPrefix(line, "green at 2026-01-01T00:00:00Z by make check;") {
-		t.Fatalf("finished_ms landingGreen = %q", line)
+		t.Fatalf("finished_ms fabd.LandingGreen = %q", line)
 	}
 }
 
-// danger: stuck: without the line a green hand run's lane looks unfinished and main's owed tests never get said;
+// Without the line a green hand run's lane looks unfinished and main's owed tests never get said;
 // the settings rewrites prove both halves of the landing membership the line asks.
 func TestGreenHandRunInLandingProjectPrintsTheLine(t *testing.T) {
 	fleetHome := t.TempDir()
@@ -56,6 +58,7 @@ func TestGreenHandRunInLandingProjectPrintsTheLine(t *testing.T) {
 			if job, ok := reply["job"].(map[string]any); ok {
 				job["finished_at"] = 1767225600.0
 				job["argv"] = []any{"bash", "-lc", "true"}
+				job["tests_ran"] = 1
 			}
 		}
 		return reply
@@ -113,6 +116,14 @@ func TestFailedOrWarnedJobNeverPrintsGreen(t *testing.T) {
 				"test_summary":  "0 tests in fleetd-planner",
 				"tests_ran":     0,
 				"fabtest_trial": map[string]any{"v": 1, "lane": "lane/x", "side": "even", "on": true},
+			},
+			wantCode: 0,
+		},
+		{
+			name: "no_test_counted", // `fab test -- ls`: ends 0, ran no test
+			jobDoc: map[string]any{
+				"state": "SUCCEEDED", "node": "node_test", "exit_code": 0, "terminal": true, "revision": 2,
+				"finished_at": 1767225600.0, "argv": []any{"ls"},
 			},
 			wantCode: 0,
 		},

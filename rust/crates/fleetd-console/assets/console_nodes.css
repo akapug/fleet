@@ -13,7 +13,9 @@
 table.boxes td{vertical-align:middle;padding:5px 12px 5px 0}
 .boxes th{padding-right:12px;white-space:nowrap}
 .boxes th a{color:var(--mut)}.boxes th a.on{color:var(--fg)}
-.boxes .box{min-width:7rem;max-width:12rem;overflow-wrap:anywhere}
+
+table.boxes thead .ts{display:block;width:100%}
+.boxes .box{min-width:7rem;max-width:12rem;overflow-wrap:anywhere;line-height:1.3}
 .boxes .box a{color:var(--fg);font-weight:650;font-size:var(--t-base)}
 .boxes .box a::before{content:"\25b8";display:inline-block;width:1em;color:var(--mut)}
 .boxes .on .box a::before{content:"\25be"}
@@ -22,7 +24,7 @@ table.boxes td{vertical-align:middle;padding:5px 12px 5px 0}
 .boxes .meter{margin:3px 0 0;height:4px}
 .boxes .chart{width:24%;min-width:170px}
 .boxes :is(.age,.free){white-space:nowrap}.boxes .age b{white-space:normal}
-.boxes td small{white-space:nowrap}
+.boxes td small,.boxes th b{white-space:nowrap}
 .boxes .note{max-width:13rem;line-height:1.3}
 .one{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .boxes tr{scroll-margin-top:calc(var(--bar) + 8px)}
@@ -33,8 +35,8 @@ table.boxes td{vertical-align:middle;padding:5px 12px 5px 0}
 /* Too narrow for ten columns: each box is a block, its cells named by themselves; four abreast, two on a phone. */
 @media (max-width:1100px){
 .figs{gap:0 18px}.figs b{font-size:var(--t-md)}
-table.boxes,table.boxes tbody{display:block}
-table.boxes thead,table.boxes thead tr{display:flex;flex-wrap:wrap;gap:4px 18px;border:0;padding:0}
+table.boxes,table.boxes tbody,table.boxes thead{display:block}
+table.boxes thead tr{display:flex;flex-wrap:wrap;gap:4px 18px;border:0;padding:0}
 table.boxes th{display:block;border:0;padding:4px 0}table.boxes th.plain{display:none}
 table.boxes tbody tr{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0 14px;padding:7px 0;border-bottom:1px solid var(--line)}
 table.boxes tbody tr.on{border:0}table.boxes tbody tr.in{display:block}
@@ -53,12 +55,6 @@ table.boxes td{display:block;width:auto;border:0;padding:1px 0;min-width:0;max-w
 .track h4{margin:0;font-size:var(--t-sm);color:var(--fg)}
 .says i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}
 .says b{color:var(--fg)}
-.plot{position:relative;height:84px;border-bottom:1px solid var(--line2)}
-.plot.spark{height:34px}
-.plot svg{display:block;position:relative;width:100%;height:100%;overflow:visible}
-.plot .fill{shape-rendering:crispEdges}
-.plot .line{fill:none;stroke-width:1.4;vector-effect:non-scaling-stroke}
-.plot .dash{stroke-dasharray:3 3}
 .plot .top{position:absolute;left:0;top:0;font-size:12px;line-height:1;font-weight:400;color:var(--mut);white-space:nowrap}
 .held{background:var(--line2);opacity:.35}
 .held.idle{background:repeating-linear-gradient(135deg,var(--bad) 0 1px,transparent 1px 5px);opacity:.8}
@@ -68,3 +64,11 @@ table.boxes td{display:block;width:auto;border:0;padding:1px 0;min-width:0;max-w
 .drag{position:absolute;top:0;bottom:0;background:var(--soft);pointer-events:none}
 @media (max-width:760px){.track{grid-template-columns:minmax(0,1fr)}.track .says{flex-direction:row;flex-wrap:wrap;gap:0 12px}.plot{height:66px}}
 .legend:has(+table.boxes){margin:4px 0}
+/* Climbs: cards side by side where there is room; the small curve opens the large one and gives it its place. */
+.climbs{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;align-items:start}
+.climbs .tile{gap:1px;padding:7px 12px;line-height:1.35}.climbs .sub{font-size:var(--t-xs)}.climbs .tile .plot.spark{height:22px}
+.climbs details{margin:2px 0}.climbs summary{list-style:none;font-weight:400}.climbs summary::-webkit-details-marker{display:none}
+.climbs .tile details[open] .plot.spark{height:66px}
+.climbs .track{grid-template-columns:minmax(0,1fr)}
+@media (min-width:900px){.climbs{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (min-width:1400px){.climbs{grid-template-columns:repeat(3,minmax(0,1fr))}}

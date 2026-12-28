@@ -5,8 +5,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -51,7 +51,7 @@ func (table *routeTable) nativeReadHelp(product string, args []string) bool {
 		return false
 	}
 	verb, _ := table.route(product, args)
-	if verb == "fab task standdown" || verb == "fab task place" {
+	if verb == "fab task standdown" || verb == "fab task place" || verb == "fab task mirror" {
 		// These leaves are served by the kept client, not by fabc's legacy task parser.
 		return false
 	}
@@ -304,6 +304,27 @@ func readCommand(table *routeTable, product string, words []string) string {
 	return ""
 }
 
+// readingWords are the words a caller types to ask for a read: show, get, cat, list, ls, history. The table says what
+// a group reads (readCommand); this says which of the caller's words is asking for it. A word outside it is a typo,
+// and takes the nearest served spelling as before.
+var readingWords = map[string]bool{"show": true, "get": true, "cat": true, "list": true, "ls": true, "history": true}
+
+func readNext(table *routeTable, product string, words []string) string {
+	read := readCommand(table, product, words)
+	if read == "" {
+		return ""
+	}
+	_, domain := table.domainOf(product, words)
+	// The group's own words are not the caller's: `fleet chat` is words ["chat", ...] here.
+	n := len(strings.Fields(domain.Prefix)) - 1
+	for _, word := range words[max(n, 0):] {
+		if readingWords[word] {
+			return read
+		}
+	}
+	return ""
+}
+
 // registeredLine is the refusal for a spelling the table names and this release does not serve.
 // It keeps movedNext's remedy and, when that remedy does not already name it, the domain's read command.
 func registeredLine(table *routeTable, release, product, verb string, words []string) string {
@@ -458,16 +479,81 @@ func nearestCommand(table *routeTable, release, product string, args []string) s
 			candidates = append(candidates, strings.TrimPrefix(prefix, parent))
 		}
 	}
-	if next := commandhelp.Nearest(strings.Join(words[known:], " "), candidates); next != "" {
+	word := strings.Join(words[known:], " ")
+	if placement := placementMatch(word, candidates); placement != "" {
+		return product + " " + parent + placement
+	}
+	if list := descriptionMatches(table, release, product, word); list != "" {
+		return list
+	}
+	if next := commandhelp.Nearest(word, candidates); next != "" {
 		return product + " " + parent + next
 	}
 	return ""
 }
 
-func nearestHint(next string) {
-	if next != "" {
-		fmt.Fprintf(os.Stderr, "Did you mean `%s`? Nothing changed; the suggested command was not run.\n", next)
+// placementMatch is the one served spelling the word is a suffix of, or the word itself when it is a served spelling;
+// "" when the word is no spelling's suffix or several are (ambiguous, so nothing is named). This is the unambiguous
+// placement leg of commandhelp.Nearest, read ahead of the description match so a word that IS a served spelling's
+// suffix keeps its near spelling (`fleet freeze` → `fleet seat freeze`) rather than a description list.
+func placementMatch(word string, candidates []string) string {
+	if word == "" {
+		return ""
 	}
+	placement := ""
+	for _, candidate := range candidates {
+		if candidate == word {
+			return candidate
+		}
+		if strings.HasSuffix(candidate, " "+word) {
+			if placement != "" && placement != candidate {
+				return ""
+			}
+			placement = candidate
+		}
+	}
+	return placement
+}
+
+// descriptionMatches lists the served verbs whose own one-line description holds `word`, for the unknown word no
+// near spelling reaches. It reads each served verb's domain doc (routes.json `domains[].doc`; the dispatch
+// projection strips it, so a build without the whole table simply lists none). Empty when no description holds the
+// word, so the refusal names nothing rather than a wrong command.
+func descriptionMatches(table *routeTable, release, product, word string) string {
+	if word == "" {
+		return ""
+	}
+	needle := strings.ToLower(word)
+	var hits []string
+	for verb, status := range catalog(table, release, product) {
+		if !strings.HasPrefix(status, "moved") {
+			continue
+		}
+		tail := strings.Fields(verb)
+		if len(tail) < 2 {
+			continue
+		}
+		_, domain := table.domainOf(product, tail[1:])
+		if doc := strings.ToLower(domain.Doc); doc != "" && strings.Contains(doc, needle) {
+			hits = append(hits, verb)
+		}
+	}
+	if len(hits) == 0 {
+		return ""
+	}
+	slices.Sort(hits)
+	return fmt.Sprintf("verbs whose description holds `%s`: %s", word, strings.Join(hits, ", "))
+}
+
+func nearestHint(next string) {
+	if next == "" {
+		return
+	}
+	if strings.HasPrefix(next, "verbs whose description holds `") {
+		fmt.Fprintf(os.Stderr, "%s. Nothing changed; the suggested commands were not run.\n", next)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "Did you mean `%s`? Nothing changed; the suggested command was not run.\n", next)
 }
 
 // diagnose answers a call no handler here takes: an unknown word, or a registered verb whose spelling has no handler. It
@@ -491,6 +577,13 @@ func diagnose(table *routeTable, release, product string, args []string) {
 	if group := groupHelpFor(table, release, product, words, verb); group != "" {
 		fmt.Print(group)
 		os.Exit(0)
+	}
+	// A group typed bare (`fleet store`) asks what it holds; it was answered "unknown command".
+	if verb == "" && len(words) == 1 {
+		if group := groupHelp(table, release, product+" "+words[0]); group != "" {
+			fmt.Print(group)
+			os.Exit(0)
+		}
 	}
 	next := nearestCommand(table, release, product, commandWords)
 	unknown := verb == "" || next != ""
@@ -530,10 +623,14 @@ func diagnose(table *routeTable, release, product string, args []string) {
 	if unknown && len(words) > 0 && (words[0] == "upgrade" || words[0] == "update") && product != "lab" {
 		fmt.Fprintf(os.Stderr, "%s: to update Fleet and Fab, run `fleet-upgrade`. Nothing changed.\n", product)
 	} else if theirs := otherProducts(table, product, commandWords); unknown && theirs != "" {
-		fmt.Fprintf(os.Stderr, "%s: unknown command %q: it is a %s command, so type `%s %s`. Nothing changed.\n", product, strings.Join(words, " "), theirs, theirs, strings.Join(words, " "))
+		fmt.Fprintf(os.Stderr, "%s: unknown command %q: it is a %s command, so type `%s %s`. Nothing changed.\n", product, strings.Join(words, " "), theirs, theirs, theirWords(table, theirs, words))
 	} else if unknown {
 		fmt.Fprintf(os.Stderr, "%s: unknown command %q (typo or unavailable in this build); %s --help lists its catalog. Nothing changed.\n", product, strings.Join(words, " "), product)
-		nearestHint(next)
+		if read := readNext(table, product, commandWords); read != "" {
+			nearestHint(read)
+		} else {
+			nearestHint(next)
+		}
 	} else {
 		text := registeredLine(table, release, product, verb, words)
 		if asksHelp(words) {
@@ -556,6 +653,21 @@ func otherProducts(table *routeTable, product string, words []string) string {
 		return ""
 	}
 	return other
+}
+
+// theirWords is what to type in the other program: the words as they stand, or the verb's --help where the word after
+// it names none of the commands its list holds under that verb (`fab release status` is refused).
+func theirWords(table *routeTable, other string, words []string) string {
+	verb, _ := table.route(other, words)
+	at := len(strings.Fields(verb)) - 1
+	if at < len(words) && !strings.HasPrefix(words[at], "-") {
+		for registered := range table.Routes {
+			if strings.HasPrefix(registered, verb+" ") {
+				return strings.TrimPrefix(verb, other+" ") + " --help"
+			}
+		}
+	}
+	return strings.Join(words, " ")
 }
 
 // helpless is words without their help flags: the group a `--help` was asked of.

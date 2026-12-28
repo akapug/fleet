@@ -3,7 +3,7 @@
 //!
 //! A RECORD IS KNOWN BY THE SETTING THAT NAMES IT. The worktree retirement intents (`work.gc_intent_dir`) lie under a folder
 //! called a cache, so a cache root declared there would have taken them. Every text setting of both catalogs whose name says
-//! a folder or file (`_dir`, `_path`, `_file`, `_ledger`...) and a record (`disk.durable_setting_words`: intent, journal,
+//! a folder or file (`_dir`, `_path`, `_file`, `_ledger`...) and a record ([`DURABLE_SETTING_WORDS`]: intent, journal,
 //! custody...) names one, so a setting added later is read without a word here. Its shipped value counts beside the one set
 //! now: moving a journal does not free the old one. An absolute value keeps that path, everything under it and every folder
 //! above it; a name or a relative path keeps wherever it is found, since the root it hangs from differs by user and by verb.
@@ -18,6 +18,10 @@ use crate::settings::Settings;
 
 /// How a setting that names a folder or a file ends.
 const PLACE_ENDS: [&str; 8] = ["dir", "path", "file", "root", "home", "store", "ledger", "journal"];
+/// Words that make a setting's name the name of a durable record.
+const DURABLE_SETTING_WORDS: [&str; 10] = [
+    "intent", "journal", "custody", "ledger", "receipt", "evidence", "record", "outcome", "history", "verdict",
+];
 /// The first bytes of a CACHEDIR.TAG (the Cache Directory Tagging Specification): the tool that made the folder says it is a cache.
 const CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
@@ -32,16 +36,12 @@ pub struct Records {
 impl Records {
     /// Err when a settings file will not read: a record nobody could name is never taken for a cache.
     pub fn read(settings: &Settings, global_dir: Option<&Path>) -> Result<Records, String> {
-        let words = settings.words("disk.durable_setting_words");
-        if words.iter().all(|w| w.trim().is_empty()) {
-            return Err("disk.durable_setting_words is empty, so no setting names a record".into());
-        }
         if let Some(why) = settings.broken() {
             return Err(format!("the fleet's settings.json {why}"));
         }
         let names = |key: &str| {
             let end = key.rsplit(['.', '_']).next().unwrap_or_default();
-            PLACE_ENDS.contains(&end) && words.iter().any(|w| !w.trim().is_empty() && key.contains(w.trim()))
+            PLACE_ENDS.contains(&end) && DURABLE_SETTING_WORDS.iter().any(|w| key.contains(w))
         };
         let mut out = Records::default();
         let fleet = Catalog::shipped_fleet_arc();
@@ -117,10 +117,13 @@ pub fn tool_cache(tools: &[String], unit: &Path) -> bool {
     named || fleetd_infra::fs::read_no_follow(&unit.join("CACHEDIR.TAG"), 4096, false).is_ok_and(|(b, _)| b.starts_with(CACHE_TAG))
 }
 
-/// Whether one node of old scratch is work: git data (the trash reap's own three names), or a file whose name ends as
-/// `disk.class.fleet_estate.work_files` lists.
-pub fn is_work(path: &Path, dir: bool, ends: &[String]) -> bool {
+/// Whether one node of old scratch is work: git data (the trash reap's own three names), or a file whose name ends in
+/// one of the fleet-estate work suffixes.
+pub fn is_work<S: AsRef<str>>(path: &Path, dir: bool, ends: &[S]) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     let lower = name.to_lowercase();
-    name == ".git" || (!dir && (name == "HEAD" || name == "packed-refs" || ends.iter().any(|e| !e.trim().is_empty() && lower.ends_with(&e.trim().to_lowercase()))))
+    name == ".git" || (!dir && (name == "HEAD" || name == "packed-refs" || ends.iter().any(|e| {
+        let s = e.as_ref().trim();
+        !s.is_empty() && lower.ends_with(&s.to_lowercase())
+    })))
 }

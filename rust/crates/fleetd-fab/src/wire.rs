@@ -47,7 +47,7 @@ impl Default for WireConfig {
     }
 }
 
-/// The frame is fleetd-infra's (one copy with the chat room relay's fabd client).
+/// The frame is shared with the fabd client.
 pub use fleetd_infra::frame::{read_frame, write_frame, WireFrameError};
 
 
@@ -107,9 +107,9 @@ pub struct SocketAuth {
 pub fn is_resend_safe(op: &str, has_idempotency_key: bool) -> bool {
     match op {
         "ping" | "whoami" | "config.get" | "records.list" | "source.check" | "input.have"
-        | "input.check" | "job.get" | "job.wait" | "job.list" | "job.log" | "job.top"
+        | "input.check" | "input.drop.preview" | "job.get" | "job.wait" | "job.list" | "job.log" | "job.top"
         | "job.artifacts" | "status.read" | "capacity.read" | "node.list" | "node.holds"
-        | "admin.stats" | "room.pull" | "witness.heads" | "land.log"
+        | "admin.stats" | "witness.heads" | "land.log"
         | "land.status" | "modules.list" | "select.inspect" | "patch.preview" => {
             true
         }

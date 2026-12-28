@@ -1,12 +1,14 @@
-//! 1. ASKED ([`open`]): from the ask on, a new helper of the seat is refused with the reason and the end time
-//!    ([`refusal`], the hooks' spawn gate).
+//! 1. ASKED ([`open`]): its one end is known and said ([`Door::end`]). A Claude Code seat works on till then and starts
+//!    helpers; only in the last `seats.restart_helpers_cut_s` is a new one refused ([`pauses`], [`refusal`], the hooks'
+//!    spawn gate). A counted vendor seat and a drain refuse from the ask on.
 //! 2. LISTED ([`living`]) from Claude Code's own files, never from the seat's word: `agent-<id>.meta.json` is on disk from a
 //!    helper's start, outlives a SIGKILL, and says `finished` once it ended by itself (taken back when a message continues
 //!    it). So a crash without the door leaves the same list. Its transcript gives the brief, the folder and lane it works
 //!    in, its last act, the call it was inside and the last fab job it named.
 //! 3. WAITED FOR, at most `seats.restart_helpers_wait_s`, for those that end by themselves ([`step`]).
 //! 4. TOLD at their next tool call to commit and leave a two-line note ([`tell`]), within
-//!    `seats.restart_helpers_cut_s`; then the process ends, and what still ran is cut with it.
+//!    `seats.restart_helpers_cut_s`; then a turn that still runs is ended between two tool calls
+//!    (crate::relaunchqueue `ENDS_TURN`), the process ends, and what still ran is cut with it.
 //! 5. CONTINUED: the seat's first turn carries one list with the exact calls ([`first_turn`]). A message to a cut helper's
 //!    own id continues it with its context after a resume, from another home, folder or model too: measured on Claude Code
 //!    2.1.357 and held by scripts/helper-resume-toy, which turns red on the version that changes it.
@@ -134,6 +136,9 @@ pub struct Helper {
     pub calls: Vec<String>,
     /// The last fab job its last acts name. It runs on its node whatever happens to the helper; the door never cancels it.
     pub job: Option<String>,
+    /// The fab jobs of its lane that ran or had just ended when it was stopped ([`name_jobs`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<String>,
     /// Its last words.
     pub note: Option<String>,
     pub told_at: Option<f64>,
@@ -223,6 +228,8 @@ impl Door {
         self.session == session || dirs.iter().any(|d| d.parent().and_then(Path::file_name).is_some_and(|left| left == self.session.as_str()))
     }
     pub fn coming(&self) -> bool { matches!(self.phase, Phase::Wait | Phase::Cut) }
+    /// When both bounds of a door that is coming have passed: the one end its restart has.
+    pub fn end(&self, knobs: Knobs) -> f64 { if self.phase == Phase::Wait { self.until + knobs.cut_s } else { self.until } }
     /// Whether the ask still stands: a relaunch that was dropped or refused has no queue and holds nothing.
     fn stands(&self, records_dir: &Path, now: f64) -> bool {
         self.coming() && (self.drain_at.is_some_and(|at| now - at <= DRAIN_ASK_S) || crate::relaunchqueue::promised(records_dir, &self.seat))
@@ -933,6 +940,7 @@ fn helper_with_detail(parts: &[PathBuf], id: &str, meta: &Value, detail: Detail,
             last_act: None,
             calls: Vec::new(),
             job: None,
+            jobs: Vec::new(),
             note: None,
             told_at: None,
             runs: Runs::Working,
@@ -973,6 +981,7 @@ fn helper_with_detail(parts: &[PathBuf], id: &str, meta: &Value, detail: Detail,
         last_act: tail.last_act,
         calls: tail.calls,
         job: tail.job,
+        jobs: Vec::new(),
         note: tail.note,
         told_at: None,
         runs: Runs::Working,
@@ -1337,12 +1346,14 @@ fn meta_finished_at(meta_path: &Path, transcript: &Path) -> bool {
     own_mtime.zip(meta_mtime).is_none_or(|(o, m)| o <= m + META_FINISH_SLACK_S)
 }
 
-/// Default `<status>` words on a `<task-notification>` that prove a subagent stopped (`subagent_cap.stop_statuses`).
+/// Default `<status>` words on a `<task-notification>` that prove a subagent stopped.
 pub const DEFAULT_STOP_STATUSES: [&str; 4] = ["completed", "failed", "killed", "stopped"];
-/// Default `<note>` substring meaning the agent only paused for its own background work (`subagent_cap.waiting_marker`).
+/// Default `<note>` substring meaning the agent only paused for its own background work.
 pub const DEFAULT_WAITING_MARKER: &str = "background work of its own still running";
-/// Default trailing bytes read from a child transcript (`subagent_cap.tail_bytes`).
+/// Default trailing bytes read from a child transcript.
 pub const DEFAULT_TAIL_BYTES: u64 = 65_536;
+/// Default max trailing bytes of the parent transcript searched for stop envelopes.
+pub const DEFAULT_NOTIFY_WINDOW_BYTES: u64 = 67_108_864;
 /// Default deadline budget in seconds for parent stop scans (`subagent_cap.count_budget_s`, the spawn door's budget).
 pub const DEFAULT_STOP_BUDGET_S: f64 = 0.7;
 /// Default `subagent_cap.live_max_age_s`.
@@ -1364,15 +1375,15 @@ const META_FINISH_SLACK_S: f64 = 2.0;
 /// Stop-reading settings matching `subagent_cap.*` (formerly read only by `fleetd_planner::census::Knobs`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StopSettings {
-    /// `subagent_cap.stop_statuses`: `<status>` words on a `<task-notification>` that prove a subagent stopped.
+    /// `<status>` words on a `<task-notification>` that prove a subagent stopped.
     pub stop_statuses: Vec<String>,
-    /// `subagent_cap.waiting_marker`: `<note>` substring meaning the agent only paused for its own background work (empty = off).
+    /// `<note>` substring meaning the agent only paused for its own background work (empty = off).
     pub waiting_marker: String,
     /// `subagent_cap.interrupt_marker`: leading text of an interrupted child's last `user` record (empty = off).
     pub interrupt_marker: String,
-    /// `subagent_cap.notify_window_bytes`: max trailing bytes of the parent transcript searched for stop envelopes.
+    /// Max trailing bytes of the parent transcript searched for stop envelopes.
     pub notify_window_bytes: u64,
-    /// `subagent_cap.tail_bytes`: trailing bytes read from a child transcript to judge liveness / parked background shells.
+    /// Trailing bytes read from a child transcript to judge liveness / parked background shells.
     pub tail_bytes: u64,
     /// `subagent_cap.count_budget_s`: deadline budget in seconds for parent stop scans (default 0.7 s, the spawn door's budget).
     pub count_budget_s: f64,
@@ -2801,9 +2812,8 @@ pub fn lookup_parent_stop(
 }
 
 /// Look up whether the parent session transcript beside `subagents_dir` proves that helper `id` was stopped at or
-/// after `since_epoch`, honoring `settings` (`subagent_cap.stop_statuses`, `subagent_cap.waiting_marker`,
-/// `subagent_cap.notify_window_bytes`) and `deadline` (returning [`StopLookup::TimedOut`] so callers fail safe as
-/// "holds" when time runs out).
+/// after `since_epoch`, honoring `settings` (`stop_statuses`, `waiting_marker`, `notify_window_bytes`) and `deadline`
+/// (returning [`StopLookup::TimedOut`] so callers fail safe as "holds" when time runs out).
 pub fn parent_stopped_at_with(
     subagents_dir: &Path,
     id: &str,
@@ -3007,7 +3017,7 @@ fn helper_files(dir: &Path) -> io::Result<BTreeSet<String>> {
     Ok(found)
 }
 
-fn stands_in(dir: &Path, name: &str) -> bool {
+pub fn stands_in(dir: &Path, name: &str) -> bool {
     std::fs::symlink_metadata(dir.join(name)).is_ok() || name.strip_suffix(".jsonl").is_some_and(|stem| in_folder(dir, stem).is_some())
 }
 
@@ -3124,6 +3134,7 @@ pub fn counted_reading(family: &str, count: Result<usize, String>) -> Reading {
                     last_act: None,
                     calls: Vec::new(),
                     job: None,
+                    jobs: Vec::new(),
                     note: None,
                     told_at: None,
                     runs: Runs::Working,
@@ -3134,6 +3145,21 @@ pub fn counted_reading(family: &str, count: Result<usize, String>) -> Reading {
         },
         Err(why) => Reading { helpers: Vec::new(), unread: vec![why] },
     }
+}
+
+/// [`counted_reading`] by the census's own lines of an agy seat (`fleetd_planner::census::helpers_of`): each running helper
+/// by the id agy knows it by, with its job, its folder and, in `brief`, the file its brief stands in.
+pub fn named_reading(family: &str, lines: Result<Vec<Value>, String>) -> Reading {
+    let lines = match lines { Ok(lines) => lines, Err(why) => return Reading { helpers: Vec::new(), unread: vec![why] } };
+    let mut reading = counted_reading(family, Ok(lines.len()));
+    for (helper, line) in reading.helpers.iter_mut().zip(&lines) {
+        let word = |key: &str| line.get(key).and_then(Value::as_str).filter(|w| !w.is_empty()).map(str::to_owned);
+        if let Some(id) = word("id") { helper.id = id; }
+        if let Some(label) = word("label") { helper.what = label; }
+        helper.brief = word("brief").unwrap_or_default();
+        helper.folder = word("folder");
+    }
+    reading
 }
 
 /// The restart of `seat` is asked: its record stands from here, and no new helper starts. Asking again keeps the first
@@ -3172,14 +3198,14 @@ fn open_with(records_dir: &Path, seat: &str, session: &str, dirs: &[PathBuf], ru
     })
 }
 
-/// A helper already starting when the door closed may appear only at the exit question.
-/// On retry it must not inherit the earlier helpers' expired deadline. `merge` keeps
-/// finished helpers too, so a repeated reading of the same ids never extends the wait.
+/// A helper already starting when the door closed may first appear just before or after the cut expires. Give it a full
+/// stretch to commit without reopening the door to new helpers. `merge_with` keeps finished helpers, so a repeated
+/// reading of the same ids never extends it.
 fn merge_waiting(door: &mut Door, dirs: &[PathBuf], running: Reading, knobs: Knobs, now: f64, summary_only: bool) {
     let known = door.helpers.len();
     merge_with(door, dirs, running, summary_only);
     if !door.counted && door.phase == Phase::Cut && door.drain_at.is_none() && door.helpers.len() > known {
-        (door.phase, door.until) = (Phase::Wait, now + knobs.wait_s);
+        door.until = door.until.max(now + knobs.cut_s);
     }
 }
 
@@ -3247,14 +3273,16 @@ fn step_with(records_dir: &Path, seat: &str, dirs: &[PathBuf], read_live: impl F
         merge_waiting(&mut door, dirs, running, knobs, now, true);
         let left = door.helpers.iter().filter(|h| h.fate == Fate::Running).count();
         if left > 0 && door.phase == Phase::Wait && now >= door.until {
-            (door.phase, door.until) = (Phase::Cut, now + knobs.cut_s);
+            // By the clock of the ask, so a look that comes late moves the end by half the stretch at most.
+            (door.phase, door.until) = (Phase::Cut, (door.until + knobs.cut_s).max(now + knobs.cut_s / 2.0));
         }
+        let end = if door.counted || door.drain_at.is_some() { String::new() } else { format!("; it restarts by {} at the latest", owner_clock(door.end(knobs))) };
         let (unread, quiet) = (unknown(&door.unread), silent(&door.helpers));
         let step = match door.phase {
-            _ if left == 0 && now < door.until && (unread.is_some() || busy && door.phase == Phase::Wait) => Step::Waits(format!("{}it is waited for until {} ({WAIT_S})", unread.map(|why| format!("{why}; ")).unwrap_or_default(), clock(door.until))),
+            _ if left == 0 && now < door.until && (unread.is_some() || busy && door.phase == Phase::Wait) => Step::Waits(format!("{}it is waited for until {} ({WAIT_S}){end}", unread.map(|why| format!("{why}; ")).unwrap_or_default(), clock(door.until))),
             _ if left == 0 && unread.is_none() => Step::Due,
             _ if left == 0 => Step::Unread(unread.unwrap_or_default()),
-            Phase::Wait => Step::Waits(format!("{left} helper(s) of it run{quiet}; they may end by themselves until {} ({WAIT_S})", clock(door.until))),
+            Phase::Wait => Step::Waits(format!("{left} helper(s) of it run{quiet}; they may end by themselves until {} ({WAIT_S}){end}", clock(door.until))),
             _ if now < door.until => Step::Waits(format!("{left} helper(s) of it run{quiet}; each is told to commit and note where it is, until {} ({CUT_S})", clock(door.until))),
             _ => unread.map_or(Step::Due, Step::Unread),
         };
@@ -3433,6 +3461,8 @@ pub fn count(records_dir: &Path, seat: &str, dirs: &[PathBuf], now: f64) -> Resu
     })
 }
 
+pub(crate) fn owner_clock(at: f64) -> String { format!("{} PT", fleetd_infra::stepins::owner_zone(None).1.clock_12h(at.ceil() as i64)) }
+
 pub(crate) fn clock(at: f64) -> String { crate::record::epoch_ts(at).unwrap_or_else(|| "UNKNOWN".to_owned()) }
 
 /// The door in one line, for `fleet seat where` and the relaunch log.
@@ -3463,11 +3493,19 @@ pub fn tally(door: &Door) -> String {
 
 // -- what a running seat meets ---------------------------------------------------------------------------------------
 
-/// Why this tool call of `seat` is refused, or None: a new helper while its restart is asked and still coming.
+/// Whether the seat's queued restart holds new work off it now. One of a Claude Code seat does so only in its door's last
+/// stretch and once its exit is typed; a fresh start, a vendor seat, a drain and a queue with no door from the ask on.
+pub fn pauses(records_dir: &Path, seat: &str) -> bool {
+    let Some(doc) = crate::relaunchqueue::read(records_dir, seat).filter(|d| !d.contains_key(crate::relaunchqueue::TAKEN_BACK)) else { return false };
+    if doc.contains_key(crate::relaunchqueue::TYPED_AT) && doc.get(crate::relaunchqueue::TURN_END).and_then(Value::as_bool) != Some(true) { return true; }
+    crate::relaunchqueue::is_fresh_start(&doc) || !read(records_dir, seat).is_some_and(|d| d.phase == Phase::Wait && !d.counted && d.drain_at.is_none())
+}
+
+/// Why this tool call of `seat` is refused, or None: a new helper while its restart is asked and holds them off ([`pauses`]).
 pub fn refusal(records_dir: &Path, seat: &str, tool: &str, now: f64, knobs: Knobs) -> Option<String> {
     if !SPAWNS.contains(&tool) || !path(records_dir, seat).exists() { return None; }
-    let door = read(records_dir, seat).filter(|d| d.stands(records_dir, now))?;
-    let end = if door.phase == Phase::Wait { door.until + knobs.cut_s } else { door.until }.max(now);
+    let door = read(records_dir, seat).filter(|d| d.stands(records_dir, now) && (d.drain_at.is_some() || pauses(records_dir, seat)))?;
+    let end = door.end(knobs).max(now);
     let last = unknown(&door.unread).map_or_else(|| format!("by {} at the latest waits on none", clock(end)), |why| format!("not before their files read ({why})"));
     let tail = if door.counted {
         "every helper that runs now is waited for within the door's bounds and told to commit before the restart fires."
@@ -3512,6 +3550,48 @@ pub fn tell(records_dir: &Path, seat: &str, agent: &str, now: f64) -> Option<Str
     Some(format!("Your seat {seat} restarts at {}. Commit what you have on your lane now, broken or not, then end your turn with a two-line note: what is done, and the very next step (name any fab job you wait for; it keeps running). You are continued with your context right after the restart.", clock(door.until)))
 }
 
+/// How long before its stop an ended fab job is still named to the helper that comes back.
+const JOBS_FRESH_S: f64 = 900.0;
+
+/// NAMES TO EACH CUT HELPER THE FAB JOBS OF ITS LANE that run, or ended within [`JOBS_FRESH_S`], from fab's own list (newest
+/// first, a page at a time) and in fab's words for them, never a job's argv. Err says why the list did not read.
+pub fn name_jobs(records_dir: &Path, door: &mut Door, path: &std::ffi::OsStr, now: f64) -> Result<(), String> {
+    let on_a_lane = |h: &Helper| h.fate == Fate::Cut && h.lane.as_deref().is_some_and(|l| l != "main");
+    let Some(folder) = door.helpers.iter().filter(|h| on_a_lane(h)).find_map(|h| h.folder.clone()) else { return Ok(()) };
+    let fab = std::env::split_paths(path).map(|dir| dir.join("fab")).find(|p| p.is_file()).ok_or("no fab on the PATH")?;
+    let (mut rows, mut before) = (Vec::<Value>::new(), None::<i64>);
+    // Four pages at most, back to the jobs made an hour ago.
+    for _ in 0..4 {
+        let mut list = std::process::Command::new(&fab);
+        list.args(["job", "list", "--limit", "200"]).current_dir(&folder);
+        if let Some(rid) = before { list.args(["--before", &rid.to_string()]); }
+        let got = fleetd_infra::child::capped(&mut list, None, std::time::Duration::from_secs(10), 16 << 20).map_err(|why| why.to_string())?;
+        if !got.finished() || got.code() != Some(0) { return Err("fab job list did not answer".into()); }
+        let page: Vec<Value> = serde_json::from_slice(&got.out).map_err(|why| why.to_string())?;
+        let oldest = page.last().map(|job| (job["rid"].as_i64(), job["created_ms"].as_f64()));
+        rows.extend(page);
+        match oldest {
+            Some((Some(rid), Some(made))) if made / 1000.0 >= now - 3600.0 => before = Some(rid),
+            _ => break,
+        }
+    }
+    let fresh = |job: &&Value| job["finished_ms"].as_f64().is_none_or(|ms| ms / 1000.0 >= now - JOBS_FRESH_S);
+    let line = |job: &Value| {
+        let word = |key: &str| job[key].as_str().unwrap_or_default();
+        format!("{} {} tree {:.12}: {}", word("id"), word("state"), word("tree"), job["tests_of"].as_str().unwrap_or_else(|| word("family")))
+    };
+    for h in door.helpers.iter_mut().filter(|h| on_a_lane(h)) {
+        h.jobs = rows.iter().filter(|job| job["serves"]["lane"].as_str() == h.lane.as_deref()).filter(fresh).take(8).map(line).collect();
+    }
+    change(records_dir, &door.seat, |was| {
+        let was = was.map(|mut d| {
+            for h in &mut d.helpers { if let Some(named) = door.helpers.iter().find(|n| n.id == h.id) { h.jobs.clone_from(&named.jobs); } }
+            d
+        });
+        (was, ())
+    })
+}
+
 /// The one list a seat's first turn carries after its restart, with the exact calls, and who finished before it; None when
 /// no helper ran at the ask.
 pub fn first_turn(door: &Door, records_dir: &Path) -> Option<String> {
@@ -3530,6 +3610,13 @@ pub fn first_turn(door: &Door, records_dir: &Path) -> Option<String> {
                 door.helpers.len(),
             ))
         };
+        // An agy helper outlives its parent's process: a message to its id wakes it in the same conversation. One with no
+        // brief on record (Devin's, by count alone) is not named.
+        let named = cut.iter().filter(|h| !h.brief.is_empty()).map(|h| format!(
+            "\n- {} [{}]{}: send_message with Recipient \"{}\" and a Message that says it was cut by your restart, to check git status and go on with its brief. In another conversation than {}, or if it does not answer, start it again with invoke_subagent; its brief is the [Message] near the start of {}.",
+            h.what, h.id, h.folder.as_ref().map(|f| format!(" in {f}")).unwrap_or_default(), h.id, door.session, h.brief,
+        )).collect::<String>();
+        let summary = summary.map(|s| if named.is_empty() { s } else { format!("{s} Do this once for each:{named}") });
         return match (summary, work) {
             (Some(s), Some(w)) => Some(format!("{s}\n{w}")),
             (s, w) => s.or(w),
@@ -3557,6 +3644,7 @@ pub fn first_turn(door: &Door, records_dir: &Path) -> Option<String> {
             message.push_str(" Your transcript did not read, so what you were running is not known: check what your last calls did before you run anything again.");
         }
         if let Some(job) = &h.job { message.push_str(&format!(" The restart did not cancel your fab job {job}: fab job get {job} says where it is.")); }
+        if !h.jobs.is_empty() { message.push_str(&format!(" Fab jobs of your lane that ran or had ended in the 15 minutes before the stop: {}. Do not start these again, read them: fab job get JOB, fab job log JOB.", h.jobs.join("; "))); }
         for child in door.helpers.iter().filter(|c| c.parent.as_deref() == Some(h.id.as_str()) && cut.iter().any(|o| o.id == c.id)) {
             message.push_str(&format!(" Your own helper {} ({}) was cut too: continue it the same way.", child.id, child.what));
         }
@@ -3644,11 +3732,15 @@ pub fn lead_ahead(records_dir: &Path, seat: &str, is_lead: &dyn Fn(&str) -> bool
     others.sort();
     Ok(others.into_iter().find(|other| read(records_dir, other).is_some_and(|d| match d.phase {
         Phase::Wait | Phase::Cut => d.stands(records_dir, now) && now - d.until < back_s,
-        Phase::Stopped => now - d.until < back_s,
+        // Only a restart is coming back: a stop, a close, a drain or an end nobody asked for holds nobody.
+        Phase::Stopped => !NO_RESTART.contains(&d.by.as_str()) && now - d.until < back_s,
         Phase::Started => now < d.until,
         Phase::Done => false,
     }) && is_lead(other)))
 }
+
+/// The [`Door::by`] of an end that no new process follows.
+const NO_RESTART: [&str; 4] = ["fleet seat stop", "fleet seat close", "fleet fleet drain", "the end of its process"];
 
 /// Held while a lead's door is looked at and opened, so that two never open at once.
 pub fn leads_lock(records_dir: &Path) -> Result<fleetd_infra::fs::LockGuard, String> {

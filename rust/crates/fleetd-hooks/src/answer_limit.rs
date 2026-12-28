@@ -33,9 +33,8 @@ const HELD_MAX_BYTES: u64 = 1024 * 1024;
 
 /// The notices that only explain what fleet did to a call, by name and opening. Each is one line, said once in a
 /// context and again after a compaction. A line with a fact of its own call (a job, a number, a refusal) is not listed.
-const EXPLAINS: [(&str, &str); 2] = [
+const EXPLAINS: [(&str, &str); 1] = [
     ("cv-frozen", "[fleet] `cv search` runs index-only on the hub "),
-    ("head-limit", "[fleet hub-cost] folded trailing `| head` into `--limit`"),
 ];
 /// The mark a compaction leaves: how many a context has is part of every said mark, so each notice is said anew.
 const COMPACTED: &str = "said.compacted.";

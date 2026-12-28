@@ -4,9 +4,11 @@ use super::*;
 use crate::claim_pool::ClaimPool;
 
 impl JobEngine {
-    /// What the jobs of one node are charged together (`CLAIM_POOLED`).
-    fn charged_together(&self, snap: &StoreSnapshot, pool: &ClaimPool) -> u64 {
-        if self.live_setting(snap, CLAIM_POOLED).and_then(Value::as_bool).unwrap_or(DEFAULT_CLAIM_POOLED) { pool.charged() } else { pool.sum }
+    /// What the jobs of one node are charged together. They do not all write all that each is charged: the largest
+    /// charge counts whole, the others as independent guesses do (the root of the sum of their squares), never more
+    /// than their sum, the whole of two.
+    fn charged_together(&self, pool: &ClaimPool) -> u64 {
+        if self.config.disk_claim_pooled { pool.charged() } else { pool.sum }
     }
 
     /// What a node keeps free for one of its jobs that still writes all it was placed on after quiet readings: the most
@@ -40,7 +42,7 @@ impl JobEngine {
                 reserve = reserve.saturating_add(whole);
             }
         }
-        (self.charged_together(snap, &total).saturating_add(self.kept_for_one(given_up)), reserve, claimers)
+        (self.charged_together(&total).saturating_add(self.kept_for_one(given_up)), reserve, claimers)
     }
 
     /// A refusal for disk with every figure it was judged on (`placement_disk`), and what its sentence says of the claims.
@@ -81,13 +83,13 @@ impl JobEngine {
         // Claims off (placement.disk_claims): admission charges none of them (disk_claims_summary), so neither does its
         // refusal, which still names every holder and what it claims.
         let for_one = if dp.disk_claims { self.kept_for_one(given_up) } else { 0 };
-        let unpaid = if dp.disk_claims { self.charged_together(snap, &pool).saturating_add(for_one) } else { 0 };
+        let unpaid = if dp.disk_claims { self.charged_together(&pool).saturating_add(for_one) } else { 0 };
         let mut src_note = if !dp.disk_claims || sources.is_empty() { String::new() } else {
             let s: Vec<String> = sources.iter().map(|(k, v)| format!("{v} {k}")).collect();
             format!("; claimed on {}", s.join(", "))
         };
         if dp.disk_claims && gross > unpaid {
-            src_note.push_str(&format!("; {} MB of those claims already written, past their kinds' p90 or not all to come at once, not charged (placement.disk_claim_credits_written, {CLAIM_POOLED})", (gross - unpaid) / compiler_use::MIB));
+            src_note.push_str(&format!("; {} MB of those claims already written, past their kinds' p90 or not all to come at once, not charged (placement.disk_claim_credits_written)", (gross - unpaid) / compiler_use::MIB));
         }
         let credit = self.live_setting(snap, CREDITS_WRITTEN).and_then(Value::as_bool).unwrap_or(DEFAULT_CREDITS_WRITTEN);
         // What must be free for the job to start here; the land reserve's refusal, whose bar is higher, writes its own.

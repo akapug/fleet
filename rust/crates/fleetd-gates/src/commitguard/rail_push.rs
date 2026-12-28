@@ -19,7 +19,8 @@ use crate::land::{push_land::push_land_verdict, shared::trunk_destination};
 const LANE_PREFIX: &str = "lane/";
 const SEAT_ENV: [&str; 3] = ["FLEET_CHAT_NAME", "FAB_CHAT_NAME", "MELD_CHAT_NAME"];
 const CLAIMS_KEY: &str = "push.lease_fence.claims_file";
-const RESCUE_KEY: &str = "work.lease_rescue_ref";
+/// Ref template for lease-fence rescue branches.
+const RESCUE_TEMPLATE: &str = "lane/{lane}-rescue-g{generation}-{short}";
 const UNREAD_OUT: &str = "way out: `git fetch origin main` so the trunk this push replaces is readable here, then push again";
 
 /// One pre-push ref line: (local ref, local sha, remote ref, remote sha).
@@ -130,7 +131,7 @@ pub fn push_land(args: &[String], repo: &Repo, global: &Path, stdin: &mut dyn Re
 
 const FENCE_RUNG: &str = "[fab lease-fence]";
 
-fn seat(repo: &Repo) -> Option<String> {
+pub(super) fn seat(repo: &Repo) -> Option<String> {
     let raw = SEAT_ENV.iter().find_map(|k| repo.var(k))?;
     (raw.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))).then_some(raw)
 }
@@ -260,7 +261,7 @@ fn builds_on(repo: &Repo, lane: &str, tip: &str, remote: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fence(repo: &Repo, top: &Path, common: &Path, lane: &str, who: &str, tip: &str, remote: &str, book: &Path, s: &Settings) -> (Option<String>, Option<String>) {
+fn fence(repo: &Repo, top: &Path, common: &Path, lane: &str, who: &str, tip: &str, remote: &str, book: &Path, _s: &Settings) -> (Option<String>, Option<String>) {
     let rec = lane_record(repo, common, lane);
     let resource = format!("worktree:{}:{lane}", project_token(common, top));
     let (live, last) = match ledger_grant(book, &resource) {
@@ -289,7 +290,7 @@ fn fence(repo: &Repo, top: &Path, common: &Path, lane: &str, who: &str, tip: &st
             return (None, Some(format!("lane {lane}'s lease record is UNKNOWN ({why}); its ledger names no holder, so the push was not fenced")));
         }
     };
-    let template = s.fab_value(RESCUE_KEY).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "lane/{lane}-rescue-g{generation}-{short}".into());
+    let template = RESCUE_TEMPLATE;
     let holder = word(live.as_ref(), "holder").or_else(|| rec.holder.clone());
     let branch = format!("{LANE_PREFIX}{lane}");
     let top_s = top.display();
@@ -300,7 +301,7 @@ fn fence(repo: &Repo, top: &Path, common: &Path, lane: &str, who: &str, tip: &st
                 let now_holder = word(last.as_ref(), "holder").unwrap_or_else(|| "None".into());
                 return (Some(format!(
                     "lane {lane} moved past your grant: this push carries fence {carried} (the grant this checkout's record holds, for {who}), and the lane's current grant is fence {current}, held by {now_holder}{}.\n  why: the fence counter is the one-writer token for {branch}: each grant mints the next one, and a grant the ledger has moved past may not write the lane, whatever the clock says.\n  nothing you made is lost — keep it on a fresh ref:\n    git push {remote} HEAD:{}\n  then continue from the lane's current tip in a new lane:\n    git fetch {remote} {branch} && fab work claim <new-lane> --repo {top_s}\n  or claim the lane again once nobody holds it: fab work claim {lane} --repo {top_s}\n",
-                    if live.is_some() { "" } else { " (its lease has lapsed)" }, rescue_ref(lane, current, tip, &template))), None);
+                    if live.is_some() { "" } else { " (its lease has lapsed)" }, rescue_ref(lane, current, tip, template))), None);
             }
         }
     }
@@ -331,7 +332,7 @@ fn fence(repo: &Repo, top: &Path, common: &Path, lane: &str, who: &str, tip: &st
     let now = if to.as_deref() == Some(holder.as_str()) && generation.as_i64() == Some(gen) { String::new() } else { format!("; it is now held by {holder} at generation {gen}") };
     (Some(format!(
         "lane {lane} moved from you ({who}, generation {}) {went} at {at}, reason: {reason}{now}.\n  why: the lease is the one-writer token for {branch}; writing it now would make two writers on one lane, and one of them would lose work without being told.\n  nothing you made is lost — keep it on a fresh ref:\n    git push {remote} HEAD:{}\n  then continue from the lane's current tip in a new lane:\n    git fetch {remote} {branch} && fab work claim <new-lane> --repo {top_s}\n  or ask {holder} to give the lane back (run by {holder}: fab work release {lane} --lease ID), then claim it: fab work claim {lane} --repo {top_s}\n  once nobody holds it, a tip built on its current one lands: git fetch {remote} {branch} && git merge FETCH_HEAD",
-        shown(&was), rescue_ref(lane, gen, tip, &template))), None)
+        shown(&was), rescue_ref(lane, gen, tip, template))), None)
 }
 
 pub fn lease_fence(args: &[String], repo: &Repo, global: &Path, custody_root: impl FnOnce() -> Result<PathBuf, String>, stdin: &mut dyn Read, err: &mut dyn Write) -> i32 {
@@ -348,16 +349,22 @@ pub fn lease_fence(args: &[String], repo: &Repo, global: &Path, custody_root: im
     }
     let top = repo.toplevel();
     let settings = top.as_deref().map(|t| Settings::at(global, t));
-    let rc = fence_rung(repo, custody_root, remote, &lines, top.as_deref(), settings.as_ref(), err);
+    // Three checks ride this one call, each under its own id, so one the owner turned down never hides the next.
+    let mut check = |id: &str, run: &mut dyn FnMut(&mut dyn Write) -> i32| super::turned::check(repo, global, id, &mut std::io::sink(), err, |_, err| run(err));
+    let mut custody_root = Some(custody_root);
+    let rc = check("lease-fence", &mut |err| {
+        let Some(root) = custody_root.take() else { return 2 };
+        fence_rung(repo, root, remote, &lines, top.as_deref(), settings.as_ref(), err)
+    });
     if rc != 0 {
         return rc;
     }
-    let (Some(top), Some(s)) = (top, settings) else { return 0 };
-    let rc = lane_base(repo, &top, remote, &lines, &s, err);
+    let (Some(top), Some(s)) = (&top, &settings) else { return 0 };
+    let rc = check("lane-base", &mut |err| lane_base(repo, top, remote, &lines, s, err));
     if rc != 0 {
         return rc;
     }
-    authorship(repo, &top, remote, &lines, &s, err)
+    check("authorship", &mut |err| authorship(repo, top, remote, &lines, s, err))
 }
 
 fn fence_rung(repo: &Repo, custody_root: impl FnOnce() -> Result<PathBuf, String>, remote: &str, lines: &[Push], top: Option<&Path>, s: Option<&Settings>, err: &mut dyn Write) -> i32 {
@@ -395,8 +402,10 @@ fn fence_rung(repo: &Repo, custody_root: impl FnOnce() -> Result<PathBuf, String
 
 const BASE_RUNG: &str = "[fab lane-base]";
 const BASE_ON_KEY: &str = "push.lane_base.enabled";
-const BASE_MAX_KEY: &str = "push.lane_base.max_behind";
-const BASE_TIMEOUT_KEY: &str = "push.lane_base.timeout_s";
+/// The commits of the trunk a lane may lack before the rung says so: fewer is a normal day's distance, and it only says.
+const BASE_MAX_BEHIND: i64 = 50;
+/// One network read of the rung: past it the push goes on unchecked, said.
+const BASE_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn is_rescue(rref: &str, template: &str) -> bool {
     let Some(name) = rref.strip_prefix("refs/heads/") else { return false };
@@ -424,9 +433,8 @@ fn is_rescue(rref: &str, template: &str) -> bool {
 }
 
 fn lane_base(repo: &Repo, top: &Path, remote: &str, lines: &[Push], s: &Settings, err: &mut dyn Write) -> i32 {
-    let template = s.fab_value(RESCUE_KEY).and_then(|v| v.as_str().map(str::to_owned));
     let lanes: Vec<(&str, &str)> = lines.iter()
-        .filter(|[_, new, rref, _]| rref.starts_with("refs/heads/lane/") && !is_zero(new) && !template.as_deref().is_some_and(|t| is_rescue(rref, t)))
+        .filter(|[_, new, rref, _]| rref.starts_with("refs/heads/lane/") && !is_zero(new) && !is_rescue(rref, RESCUE_TEMPLATE))
         .map(|[_, new, rref, _]| (rref.as_str(), new.as_str()))
         .collect();
     if lanes.is_empty() || s.fab_value(BASE_ON_KEY).and_then(|v| v.as_bool()) != Some(true) {
@@ -438,9 +446,7 @@ fn lane_base(repo: &Repo, top: &Path, remote: &str, lines: &[Push], s: &Settings
     };
     let repo = Repo { root: top.to_path_buf(), env: repo.env.clone() };
     let trunk = trunk_destination(top);
-    let allowed = s.fab_value(BASE_MAX_KEY).and_then(|v| v.as_i64()).unwrap_or(50);
-    let timeout = Duration::from_secs(s.fab_value(BASE_TIMEOUT_KEY).and_then(|v| v.as_u64()).unwrap_or(20));
-    let ls = repo.git_within(&["ls-remote", "--", remote, &trunk], timeout);
+    let ls = repo.git_within(&["ls-remote", "--", remote, &trunk], BASE_TIMEOUT);
     let tips: Vec<String> = if ls.ok() {
         ls.text().lines().filter_map(|row| {
             let f: Vec<&str> = row.split_whitespace().collect();
@@ -459,7 +465,7 @@ fn lane_base(repo: &Repo, top: &Path, remote: &str, lines: &[Push], s: &Settings
     let has = |sha: &str| repo.git(&["cat-file", "-e", &format!("{sha}^{{commit}}")]).ok();
     if !has(&tip) {
         let spec = tracking.as_ref().map_or_else(|| trunk.clone(), |t| format!("+{trunk}:{t}"));
-        let f = repo.git_within(&["fetch", "-q", "--no-tags", "--no-write-fetch-head", remote, &spec], timeout);
+        let f = repo.git_within(&["fetch", "-q", "--no-tags", "--no-write-fetch-head", remote, &spec], BASE_TIMEOUT);
         if !f.ok() || !has(&tip) {
             return warn(err, &format!("{remote}'s {branch} at {} did not fetch ({})", &tip[..12.min(tip.len())], if f.err_text().is_empty() { format!("rc {:?}", f.rc) } else { f.err_text() }));
         }
@@ -473,7 +479,7 @@ fn lane_base(repo: &Repo, top: &Path, remote: &str, lines: &[Push], s: &Settings
             Ok(n) if c.ok() => n,
             _ => return warn(err, &format!("the rung could not complete its reads (rev-list --count {}..{})", &new[..12.min(new.len())], &tip[..12.min(tip.len())])),
         };
-        if count > allowed {
+        if count > BASE_MAX_BEHIND {
             let source = tracking.as_deref().map_or("FETCH_HEAD".to_owned(), |t| t.trim_start_matches("refs/remotes/").to_owned());
             let (trunk_at, lane_at) = (&tip[..12.min(tip.len())], &new[..12.min(new.len())]);
             say(err, &format!(

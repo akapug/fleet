@@ -1,25 +1,24 @@
 //! [Class::Types]: a change refused because it does not compile. The compiler is a judge no patch can talk round.
-//! [Class::Row]: a list of a test names a function whose lines the change moved into another one of the same file.
-//! [Class::Program]: a small change of the program alone, for a test that reads no source.
+//! A patch for a red test never goes in by itself.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
     Types,
-    Row,
-    Program,
+    /// A patch for a red of main that a seat took with one word (cure_up.rs). fire.take_word opens it, not fire.land_classes.
+    Taken,
 }
 
 impl Class {
-    pub const ALL: [Self; 3] = [Self::Types, Self::Row, Self::Program];
+    /// Those that go in with no hand on them.
+    pub const ALL: [Self; 1] = [Self::Types];
 
     /// Its word in the setting fire.land_classes.
     pub fn word(self) -> &'static str {
         match self {
             Self::Types => "t",
-            Self::Row => "b",
-            Self::Program => "a",
+            Self::Taken => "w",
         }
     }
 
@@ -123,7 +122,9 @@ fn bare(line: &str) -> String {
     line.split_whitespace().collect()
 }
 
-fn times(text: &str, line: &str) -> usize {
+/// How often a line stands in a text, whatever its spaces.
+pub(crate) fn times(text: &str, line: &str) -> usize {
+    let line = bare(line);
     text.lines().filter(|l| bare(l) == line).count()
 }
 
@@ -142,23 +143,31 @@ pub fn never(path: &str) -> bool {
         || matches!(name, "Cargo.toml" | "Cargo.lock" | "routes.json" | "public_docs.rs" | "helperdoor_ends.rs" | "panetyped_doors.rs" | "lane_census.rs" | "helperplaces.rs" | "close.rs" | "selfclose.rs")
 }
 
-/// Whether the patch may go in as one of this class; Err is why it is told instead.
-pub fn may(class: Class, look: &Look<'_>) -> Result<(), String> {
+/// The landing door's own files and their tests: shut to every program.
+pub(crate) fn door(path: &str) -> bool {
+    ["rust/crates/fleetd-land/", "rust/crates/fleetd-gates/src/land/", "rust/crates/fleetd-gates/tests/land", "checks/", "scripts/land"].iter().any(|p| path.starts_with(p))
+}
+
+/// Whether the patch may go in for a change that did not compile; Err is why it is told instead.
+pub fn may(look: &Look<'_>) -> Result<(), String> {
     let all = places(look.patch);
-    puts_back(&all, look)?;
-    small(&all)?;
+    // The compiler names the line that has to change, and for_the_compiler asks for another in its place.
+    if let Some(what) = found(&all, look.before, look.at).into_iter().find(|f| !matches!(f, Against::Alters(..))) {
+        return Err(what.says());
+    }
+    let fields = only_missing_fields(&all, look);
+    if !fields {
+        small(&all)?;
+    }
     let paths: Vec<String> = all.iter().map(|p| p.path.to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
-    if let Some(path) = paths.iter().find(|p| never(p)).cloned().or_else(|| (look.danger)(&paths)) {
+    if let Some(path) = paths.iter().find(|p| if fields { door(p) } else { never(p) }).cloned().or_else(|| (look.danger)(&paths)) {
         return Err(format!("it touches {path}, which no program lands by itself"));
     }
-    if let Some(path) = (look.danger)(look.change) {
-        return Err(format!("the change it cures touches {path}, a danger, and its author hands that in"));
+    // The change was handed in with its danger by its author, and the door treats this entry as it treated his.
+    if let Some(path) = look.change.iter().find(|p| door(p)) {
+        return Err(format!("the change it cures touches {path}, a file of the landing door, and its author hands that in"));
     }
-    match class {
-        Class::Types => for_the_compiler(&all, look),
-        Class::Row => one_row(&all, look),
-        Class::Program => of_the_program(&all, look),
-    }
+    if fields { Ok(()) } else { for_the_compiler(&all, look) }
 }
 
 fn small(all: &[Place<'_>]) -> Result<(), String> {
@@ -174,23 +183,123 @@ fn small(all: &[Place<'_>]) -> Result<(), String> {
     Ok(())
 }
 
-fn puts_back(all: &[Place<'_>], look: &Look<'_>) -> Result<(), String> {
-    for place in all {
-        let Some(before) = (look.before)(place.path) else { continue };
-        let at = (look.at)(place.path).unwrap_or_default(); // fail-open-allow: a file the change removed is empty now, and each line of it that comes is put back
-        for line in &place.into {
-            let one = bare(line);
-            if !one.is_empty() && times(&before, &one) > times(&at, &one) {
-                return Err(format!("it puts back a line the change took out of {}: {}", place.path, line.trim()));
-            }
-        }
-        let whole = |text: &str| text.lines().map(bare).collect::<String>();
-        let piece: String = place.into.iter().map(|l| bare(l)).collect();
-        if piece.len() >= 12 && whole(&before).matches(&piece).count() > whole(&at).matches(&piece).count() {
-            return Err(format!("it puts back what the change took out of {}", place.path));
+/// What a green patch does to the change behind its red.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Against {
+    Back(String, String),
+    /// It takes out a line the change brought.
+    Out(String, String),
+    /// It puts one more condition into a line the change brought.
+    Narrows(String, String),
+    /// It writes a line the change brought in another way.
+    Alters(String, String),
+    /// It only adds a text to a list: that turns a test which reads the list, and says nothing about the text.
+    Longer(String, String),
+}
+
+impl Against {
+    pub(crate) fn says(&self) -> String {
+        match self {
+            Self::Back(path, line) => format!("it puts back a line the change took out of {path}: {line}"),
+            Self::Out(path, line) => format!("it takes out a line the change brought to {path}: {line}"),
+            Self::Narrows(path, line) => format!("it puts a condition more into a line the change brought to {path}: {line}"),
+            Self::Alters(path, line) => format!("it writes a line the change brought to {path} in another way: {line}"),
+            Self::Longer(path, line) => format!("it only makes a list in {path} longer: {line}"),
         }
     }
-    Ok(())
+
+    /// The file and the line of the change it is about; None where it takes nothing of it.
+    pub(crate) fn takes(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Back(path, line) | Self::Out(path, line) | Self::Narrows(path, line) | Self::Alters(path, line) => Some((path, line)),
+            Self::Longer(..) => None,
+        }
+    }
+}
+
+type Read<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// The first of what a patch does to its change, the plainest first. Of a red of the compiler a line in another way is the cure itself.
+pub(crate) fn against(patch: &str, compiler: bool, before: Read<'_>, at: Read<'_>) -> Option<Against> {
+    let mut all = found(&places(patch), before, at);
+    all.retain(|f| !(compiler && matches!(f, Against::Alters(..))));
+    all.sort();
+    all.into_iter().next()
+}
+
+fn found(all: &[Place<'_>], before: Read<'_>, at: Read<'_>) -> Vec<Against> {
+    let mut out = Vec::new();
+    let comes: BTreeSet<String> = all.iter().flat_map(|p| &p.into).map(|l| bare(l)).collect();
+    for place in all {
+        let of = |line: &str| (place.path.to_owned(), line.trim().to_owned());
+        // fail-open-allow: a file the change made had no line before, and one it removed has none now
+        let (was, is) = (before(place.path).unwrap_or_default(), at(place.path).unwrap_or_default());
+        out.extend(place.into.iter().find(|l| !bare(l).is_empty() && times(&was, l) > times(&is, l)).map(|l| of(l)).map(|(p, l)| Against::Back(p, l)));
+        // As one piece too, where its lines are broken in another way.
+        let whole = |text: &str| text.lines().map(bare).collect::<String>();
+        let piece: String = place.into.iter().map(|l| bare(l)).collect();
+        if piece.len() >= 12 && whole(&was).matches(&piece).count() > whole(&is).matches(&piece).count() {
+            let (p, l) = of(place.into.iter().find(|l| !bare(l).is_empty()).unwrap_or(&""));
+            out.push(Against::Back(p, l));
+        }
+        // A line that only moves, or whose spaces change, is not taken.
+        let brought: Vec<&str> = place.out.iter().copied().filter(|l| !bare(l).is_empty() && times(&is, l) > times(&was, l) && !comes.contains(&bare(l))).collect();
+        let Some(first) = brought.first().map(|l| of(l)) else { continue };
+        if piece.is_empty() {
+            out.push(Against::Out(first.0, first.1));
+        } else if is_code(place.path) && !crate::fire_cure::is_test_path(place.path) {
+            let (old, new) = (brought.join("\n"), place.into.join("\n"));
+            let (old, new) = (words(&old), words(&new));
+            let ands = |of: &[&str]| of.windows(2).filter(|w| *w == ["&", "&"]).count();
+            let mut rest = new.iter();
+            if ands(&new) > ands(&old) {
+                out.push(Against::Narrows(first.0, first.1));
+            } else if !old.iter().all(|w| rest.any(|n| n == w)) {
+                out.push(Against::Alters(first.0, first.1));
+            }
+        }
+    }
+    out.extend(longer(all));
+    out
+}
+
+/// Whether a line of this file is a line of a program: in a list or a guide one line is a whole text, and a word more changes it.
+fn is_code(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').is_none_or(|(_, end)| ["rs", "go", "sh", "py", "mjs", "js", "ts"].contains(&end))
+}
+
+/// The first text a patch adds to a list, where every word it had stays and nothing but texts comes.
+fn longer(all: &[Place<'_>]) -> Option<Against> {
+    let of = |lines: Vec<&str>| {
+        let (mut texts, mut code) = (Vec::new(), String::new());
+        for line in lines.into_iter().filter(|l| !bare(l).is_empty()) {
+            let mut inside = false;
+            let mut text = String::new();
+            let mut signs = line.chars();
+            while let Some(c) = signs.next() {
+                match c {
+                    '"' if inside => {
+                        texts.push(std::mem::take(&mut text));
+                        inside = false;
+                    }
+                    '"' => inside = true,
+                    '\\' if inside => text.extend(std::iter::once(c).chain(signs.next())),
+                    _ if inside => text.push(c),
+                    _ if c.is_whitespace() || ",()[]:".contains(c) => {}
+                    _ => code.push(c),
+                }
+            }
+        }
+        (texts, code)
+    };
+    let ((had, code), (mut has, same)) = (of(all.iter().flat_map(|p| p.out.iter().copied()).collect()), of(all.iter().flat_map(|p| p.into.iter().copied()).collect()));
+    for text in &had {
+        has.remove(has.iter().position(|t| t == text)?);
+    }
+    let first = has.first().filter(|_| code == same)?;
+    let place = all.iter().find(|p| p.into.iter().any(|l| l.contains(first.as_str())))?;
+    Some(Against::Longer(place.path.to_owned(), format!("\"{first}\"")))
 }
 
 /// The places the compiler's own errors name, as file and line.
@@ -236,6 +345,61 @@ fn for_the_compiler(all: &[Place<'_>], look: &Look<'_>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The one shape that size and most of the list do not hold: the change has a new field, and the patch adds it,
+/// empty, where the compiler misses it, in tests alone.
+fn only_missing_fields(all: &[Place<'_>], look: &Look<'_>) -> bool {
+    let errors: Vec<(String, usize, Vec<&str>)> = look.log.lines().filter_map(|l| {
+        let names = l.split_once("missing field")?.1.split(" in ").next()?.split('`').skip(1).step_by(2).collect();
+        named_by_the_compiler(l).into_iter().next().map(|(file, line)| (file, line, names))
+    }).collect();
+    let fits = |place: &Place<'_>| {
+        let (old, new) = (place.out.join("\n"), place.into.join("\n"));
+        let mut old = words(&old).into_iter().peekable();
+        let more: Vec<&str> = words(&new).into_iter().filter(|w| old.next_if_eq(w).is_none()).collect();
+        let text = (look.at)(place.path).unwrap_or_default(); // fail-open-allow: no text has no test in it, which is a no
+        let misses = |field: &str| errors.iter().any(|(file, line, names)| file == place.path && (*line..=line + LITERAL).contains(&place.line) && names.contains(&field));
+        old.next().is_none() && !more.is_empty() && fields_of(&more).is_some_and(|fields| fields.into_iter().all(misses)) && (place.path.contains("/tests/") || in_tests(&text, place.line))
+    };
+    !all.is_empty() && look.ids.iter().all(|id| id.starts_with("types:")) && all.iter().all(fits)
+}
+
+/// The names in "a: None, b: 0": each with a value that says nothing. None: something else stands there.
+fn fields_of<'a>(words: &[&'a str]) -> Option<Vec<&'a str>> {
+    const EMPTY: [&[&str]; 6] = [&["None"], &["false"], &["0"], &["vec", "!", "[", "]"], &["String", ":", ":", "new", "(", ")"], &["Default", ":", ":", "default", "(", ")"]];
+    let (mut rest, mut names) = (words, Vec::new());
+    loop {
+        while let [",", more @ ..] = rest {
+            rest = more;
+        }
+        let [name, ":", more @ ..] = rest else { return rest.is_empty().then_some(names) };
+        let value = EMPTY.iter().find(|v| more.starts_with(v))?;
+        rest = &more[value.len()..];
+        if !matches!(rest, [] | [",", ..]) {
+            return None;
+        }
+        names.push(*name);
+    }
+}
+
+/// Whether this line stands in a module of tests: from its #[cfg(test)] to the brace that ends it, both at the edge.
+fn in_tests(text: &str, line: usize) -> bool {
+    let (mut marked, mut inside) = (false, false);
+    for (n, l) in text.lines().enumerate() {
+        if n + 1 == line {
+            return inside;
+        }
+        if l.starts_with("#[cfg(test)]") {
+            marked = true;
+        } else if marked && !l.starts_with("#[") {
+            inside = (l.starts_with("mod ") || l.starts_with("pub mod ") || l.starts_with("pub(crate) mod ")) && l.ends_with('{');
+            marked = false;
+        } else if l == "}" {
+            inside = false;
+        }
+    }
+    false
 }
 
 /// So far below the first line of a literal its last field may stand.
@@ -302,71 +466,6 @@ fn silences(line: &str) -> bool {
     ["#[allow", "#![allow", "#[expect", "#[cfg", "#[ignore", "todo!(", "unimplemented!(", "unreachable!(", "unsafe{", "transmute"].iter().any(|w| one.contains(w))
 }
 
-/// "FILE::NAME" and all that stands behind it, of a row in a list.
-fn row(line: &str) -> Option<(&str, &str, &str)> {
-    let (named, rest) = line.trim().strip_prefix("(\"")?.split_once('"')?;
-    let (file, name) = named.rsplit_once("::")?;
-    let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    (plain && file.ends_with(".rs") && rest.starts_with(", \"") && rest.ends_with("\"),")).then_some((file, name, rest))
-}
-
-/// So many signs of a body in a row are the same code.
-const MOVED: usize = 24;
-
-/// The body of a function of this name without its first line, spaces and comments.
-fn body(text: &str, name: &str) -> String {
-    let mut lines = text.lines().skip_while(|l| !declares(l, name));
-    let Some(head) = lines.next() else { return String::new() };
-    let edge = &head[..head.len() - head.trim_start().len()];
-    let end = format!("{edge}}}");
-    let one = head.trim_end().ends_with('}');
-    lines.take_while(|l| !one && l.trim_end() != end).map(bare).collect()
-}
-
-fn declares(line: &str, name: &str) -> bool {
-    line.split_once("fn ").is_some_and(|(_, l)| l.strip_prefix(name).is_some_and(|l| l.starts_with(['(', '<'])))
-}
-
-/// One row of a list in a test: its name alone changes, from a function to another one of the same file. That the old one no longer
-/// matches the test's scan and the new one does, the runs say: red without the patch names the new one, and with the patch in the
-/// place of the old one it is green. Here is seen that the matching lines moved there with the change, and that no other file can call
-/// the new one: on the list a helper many use would be a way in for all of them. Who calls it in its own file the reader sees.
-fn one_row(all: &[Place<'_>], look: &Look<'_>) -> Result<(), String> {
-    let [Place { path, out, into, line }] = all else { return Err("it changes more than one place".into()) };
-    let ([out], [into]) = (&out[..], &into[..]) else { return Err("it adds or removes a row".into()) };
-    if !(path.contains("/tests/") && path.ends_with(".rs")) {
-        return Err(format!("{path} is no file of tests"));
-    }
-    let (Some((file, old, why)), Some((to, new, kept))) = (row(out), row(into)) else { return Err("what it changes is no row of a list that names a function".into()) };
-    if file != to || why != kept || old == new {
-        return Err("it changes more of the row than the function's name".into());
-    }
-    let list = (look.at)(path).unwrap_or_default(); // fail-open-allow: an empty text has no such list, which is a no
-    let in_list = list.lines().take(line.saturating_sub(1)).filter(|l| !l.is_empty() && !l.starts_with(char::is_whitespace) && !l.starts_with("//")).last();
-    if !in_list.is_some_and(|l| (l.contains("const ") || l.contains("static ")) && l.trim_end().ends_with('[')) {
-        return Err("the row is in no list".into());
-    }
-    let named = format!("{file}::{new}");
-    if list.contains(&format!("\"{named}\"")) {
-        return Err(format!("the list names {named} already"));
-    }
-    if !look.log.contains(&named) {
-        return Err(format!("the red run does not name {named}"));
-    }
-    let source = format!("rust/crates/{file}");
-    let (before, at) = ((look.before)(&source).unwrap_or_default(), (look.at)(&source).unwrap_or_default()); // fail-open-allow: no text has no moved line, which is a no
-    let (was, is, there) = (body(&before, old), body(&at, old), body(&at, new));
-    // As one text each, for a line that moves is often broken in another way there.
-    let moved = |k: usize| was.get(k..k + MOVED).is_some_and(|piece| piece.contains('(') && there.contains(piece) && !is.contains(piece));
-    if !(0..was.len()).any(moved) {
-        return Err(format!("nothing of {old} moved into {new} with the change"));
-    }
-    if let Some(head) = at.lines().find(|l| declares(l, new)).filter(|l| l.trim_start().starts_with("pub")) {
-        return Err(format!("{new} is open to other files, so the list would let them all in: {}", head.trim()));
-    }
-    Ok(())
-}
-
 /// The words and signs of a line; a string or a number is one word.
 fn words(line: &str) -> Vec<&str> {
     let (mut out, mut rest) = (Vec::new(), line.trim());
@@ -379,59 +478,4 @@ fn words(line: &str) -> Vec<&str> {
         rest = &rest[n..];
     }
     out
-}
-
-fn renames(all: &[Place<'_>]) -> Option<(String, String)> {
-    let of = |side: fn(&Place<'_>) -> String| all.iter().map(side).collect::<Vec<_>>().join("\n");
-    let (out, into) = (of(|p| p.out.join("\n")), of(|p| p.into.join("\n")));
-    let (out, into) = (words(&out), words(&into));
-    if out.len() != into.len() {
-        return None;
-    }
-    let (mut new, mut declared) = (BTreeMap::new(), None);
-    for (k, (a, b)) in out.iter().zip(&into).enumerate().filter(|(_, (a, b))| a != b) {
-        if !a.starts_with(|c: char| c.is_alphabetic() || c == '_') || *new.entry(*a).or_insert(*b) != *b {
-            return None;
-        }
-        if k > 0 && ["fn", "struct", "enum", "const", "static", "type", "trait", "mod", "let", "mut"].contains(&out[k - 1]) {
-            declared = Some(((*a).to_owned(), (*b).to_owned()));
-        }
-    }
-    declared
-}
-
-/// The file a test stands in, by its id, and its text.
-fn test_text(id: &str, at: &dyn Fn(&str) -> Option<String>) -> Option<(String, String)> {
-    let (file, name) = id.split_once(':')?.1.split_once("::")?;
-    let folder = file.rsplit_once('/')?.0;
-    let mods: Vec<&str> = name.split("::").collect();
-    let read = |path: String| at(&path).map(|text| (path, text));
-    (1..mods.len()).rev().flat_map(|n| [format!("{folder}/{}.rs", mods[..n].join("/")), format!("{folder}/{}/mod.rs", mods[..n].join("/"))]).find_map(read).or_else(|| read(file.to_owned()))
-}
-
-/// Whether a test looks at the program's text: then a patch can turn it by changing how a thing is written.
-fn reads_source(id: &str, text: &str) -> bool {
-    id.contains("fleetd-source-checks") || text.contains("CARGO_MANIFEST_DIR") || text.contains("read_dir(") || text.contains("/src/") || text.contains(".rs\")")
-}
-
-fn of_the_program(all: &[Place<'_>], look: &Look<'_>) -> Result<(), String> {
-    if let Some(why) = crate::fire_cure::read_first(look.patch, look.at) {
-        return Err(why);
-    }
-    if look.ids.is_empty() {
-        return Err("no test is named".into());
-    }
-    for id in look.ids {
-        let Some((path, text)) = test_text(id, look.at) else { return Err(format!("the text of its test is not found: {id}")) };
-        if reads_source(id, &text) {
-            return Err(format!("its test in {path} reads files, and may look at how the program is written"));
-        }
-    }
-    if let Some((old, new)) = renames(all) {
-        return Err(format!("it only gives {old} another name, {new}"));
-    }
-    if all.iter().all(|p| p.into.iter().all(|l| bare(l).is_empty())) {
-        return Err("it only takes lines away".into());
-    }
-    Ok(())
 }

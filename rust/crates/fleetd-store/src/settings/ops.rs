@@ -32,6 +32,22 @@ pub trait WriteGate {
     fn has_cap(&self, cap: &str) -> bool;
     fn scope(&self) -> Option<Scope>;
     fn admit_key(&self, product: &Product, key: &str) -> Result<(), String>;
+    fn admit_key_for(&self, product: &Product, key: &str, _project: Option<&str>) -> Result<(), String> {
+        self.admit_key(product, key)
+    }
+    fn admit_value(&self, _product: &Product, _key: &str, _old: &Value, _new: &Value) -> Result<(), String> {
+        Ok(())
+    }
+    fn admit_value_for(
+        &self,
+        product: &Product,
+        key: &str,
+        _project: Option<&str>,
+        old: &Value,
+        new: &Value,
+    ) -> Result<(), String> {
+        self.admit_value(product, key, old, new)
+    }
 }
 
 /// Both configured products (`fleet` and `fab`).
@@ -259,8 +275,11 @@ impl<'a> Server<'a> {
             replace: true,
             ends_elsewhere: false,
         };
-        let admit = |k: &str| gate.admit_key(product, k);
-        match product.set_key(key, value, self.who, &opts, &admit) {
+        let admit = |k: &str| gate.admit_key_for(product, k, project.as_deref());
+        let admit_value = |k: &str, old: &Value, new: &Value| {
+            gate.admit_value_for(product, k, project.as_deref(), old, new)
+        };
+        match product.set_key_gated(key, value, self.who, &opts, &admit, &admit_value) {
             WriteResult::Wrote {
                 out,
                 old_value,
@@ -308,6 +327,7 @@ impl<'a> Server<'a> {
         let (product, project) = self.resolve(request, None)?;
         let gate = self.require_gate("settings.revert")?;
         let scope = require_revert_scope(gate)?;
+        let set_as = may_set(gate);
         let because = req_because(request, "settings.revert")?;
         let has_key = request.get("key").is_some();
         let has_keys = request.get("keys").is_some();
@@ -329,10 +349,15 @@ impl<'a> Server<'a> {
             held_by: request.get("held_by").and_then(Value::as_str),
             accept_loss: request.get("accept_loss").and_then(Value::as_str),
             scope: scope.as_ref(),
+            to_default: request.get("default").and_then(val::as_bool).unwrap_or(false),
+            set_as: Some(set_as.as_ref().map(Option::as_ref).map_err(|&why| why)),
             ..RevertOpts::default()
         };
-        let admit = |k: &str| gate.admit_key(product, k);
-        match product.revert_keys(keys_vec.as_deref(), all, self.who, &opts, &admit) {
+        let admit = |k: &str| gate.admit_key_for(product, k, project.as_deref());
+        let admit_value = |k: &str, old: &Value, new: &Value| {
+            gate.admit_value_for(product, k, project.as_deref(), old, new)
+        };
+        match product.revert_keys_gated(keys_vec.as_deref(), all, self.who, &opts, &admit, &admit_value) {
             WriteResult::Wrote { out, .. } => ok_answer(product, vec![("lines", str_array(out))]),
             WriteResult::Unchanged(line) => ok_answer(
                 product,
@@ -354,8 +379,20 @@ impl<'a> Server<'a> {
         if let Some(answer) = fabd_answer(product, &argv, |_| Ok(())) {
             return answer;
         }
-        let (rc, out, err) = cli::cli_read(product, &argv, self.who);
+        let project = cli::project_flag(&argv);
+        let may = |key: &str, old: &Value, new: &Value| self.may_change(product, project.as_deref(), key, old, new);
+        let (rc, out, err) = cli::cli_choices(product, &argv, &may).unwrap_or_else(|| cli::cli_read(product, &argv, self.who));
         cli_answer(product, rc, out, err)
+    }
+
+    /// Whether a `set` of this caller would be admitted, asked of the judges the write asks, in its order.
+    fn may_change(&self, product: &Product, project: Option<&str>, key: &str, old: &Value, new: &Value) -> Result<(), String> {
+        let gate = self.gate.ok_or("no caller")?;
+        if let (Some(scope), Some(entry)) = (may_set(gate)?, product.cat.entry(key)) {
+            scope.preflight_entry((product.name, project, key, entry, product.cat.is_project_scoped(key)), new, None)?;
+        }
+        gate.admit_key_for(product, key, project)?;
+        gate.admit_value_for(product, key, project, old, new)
     }
 
     fn op_cli_write(&self, request: &Value) -> Result<Value, Value> {
@@ -381,18 +418,29 @@ impl<'a> Server<'a> {
                 );
             }
         };
-        let admit = |k: &str| gate.admit_key(product, k);
+        let cli_project = (product.name == "fab").then(|| cli::project_flag(&argv)).flatten();
+        let admit = |k: &str| gate.admit_key_for(product, k, cli_project.as_deref());
+        let admit_value = |k: &str, old: &Value, new: &Value| {
+            gate.admit_value_for(product, k, cli_project.as_deref(), old, new)
+        };
         if scope.is_none() {
             if let Some(answer) = fabd_answer(product, &argv, admit) {
                 return answer;
             }
         }
-        match cli::cli_write(product, &argv, self.who, &admit, scope.as_ref()) {
+        let set_as = may_set(gate);
+        let set_as = (sub == "revert").then(|| set_as.as_ref().map(Option::as_ref).map_err(|&why| why));
+        match cli::cli_write_gated(product, &argv, self.who, &admit, &admit_value, scope.as_ref(), set_as) {
             CliWriteOutcome::Wrote { rc, out, err } => cli_answer(product, rc, out, err),
             CliWriteOutcome::Unchanged(line) => cli_answer(product, 0, vec![line], vec![]),
             CliWriteOutcome::AdmitDenied(why) => Err(err_resp("capability_denied", Some(&why))),
         }
     }
+}
+
+/// What the caller of a revert may `set` with: putting an earlier value back is a set of it.
+fn may_set(gate: &dyn WriteGate) -> Result<Option<Scope>, &'static str> {
+    require_set_scope(gate).map_err(|_| "caller lacks settings.set")
 }
 
 fn require_set_scope(gate: &dyn WriteGate) -> Result<Option<Scope>, Value> {

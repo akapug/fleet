@@ -64,24 +64,33 @@ pub struct StallSettings {
     pub echo_hard_max_ms: f64,
 }
 
+/// Number of newest desktop-stall runs judged together (`stack.hub.stall_runs_judged`).
+const STALL_RUNS_JUDGED: usize = 4;
+/// Single-sample timer-wake hard ceiling in ms (`stack.hub.timer_wake_max_ms`).
+const TIMER_WAKE_MAX_MS: f64 = 16.7;
+/// Keystroke echo tail threshold in ms (`stack.hub.echo_tail_ms`).
+const ECHO_TAIL_MS: f64 = 100.0;
+/// Maximum keystroke echo tail trips per run (`stack.hub.echo_tail_trips_max`).
+const ECHO_TAIL_TRIPS_MAX: u64 = 10;
+/// Single-sample keystroke echo hard ceiling in ms (`stack.hub.echo_hard_max_ms`).
+const ECHO_HARD_MAX_MS: f64 = 250.0;
+
 impl StallSettings {
     pub(crate) fn read(values: &Map<String, Value>) -> Result<Self, String> {
-        let num = |k: &str| value(values, k).map(|v| v.as_f64().unwrap_or_default());
-        let cnt = |k: &str| value(values, k).map(|v| v.as_u64().unwrap_or_default());
         Ok(Self {
             receipt_file: value(values, "bones.goal.stall_receipt_file")?
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
-            run_max_age_s: num("stack.hub.stall_run_max_age_s")?,
-            runs_judged: cnt("stack.hub.stall_runs_judged")? as usize,
-            timer_wake_p99_ms: num("stack.hub.timer_wake_p99_ms")?,
-            timer_wake_max_ms: num("stack.hub.timer_wake_max_ms")?,
-            echo_p99_ms: num("stack.hub.echo_p99_ms")?,
-            echo_p99_runs: cnt("stack.hub.echo_p99_runs")? as usize,
-            echo_tail_ms: num("stack.hub.echo_tail_ms")?,
-            echo_tail_trips_max: cnt("stack.hub.echo_tail_trips_max")?,
-            echo_hard_max_ms: num("stack.hub.echo_hard_max_ms")?,
+            run_max_age_s: 604_800.0,
+            runs_judged: STALL_RUNS_JUDGED,
+            timer_wake_p99_ms: 2.0,
+            timer_wake_max_ms: TIMER_WAKE_MAX_MS,
+            echo_p99_ms: 50.0,
+            echo_p99_runs: 3,
+            echo_tail_ms: ECHO_TAIL_MS,
+            echo_tail_trips_max: ECHO_TAIL_TRIPS_MAX,
+            echo_hard_max_ms: ECHO_HARD_MAX_MS,
         })
     }
 }

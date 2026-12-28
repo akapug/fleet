@@ -109,9 +109,39 @@ pub struct LookSettings {
     pub andon: AndonConfig,
     /// Trigger names skipped by the dead-trigger guard (`hub.dead_trigger_ignore`).
     pub dead_trigger_ignore: Vec<String>,
-    /// Shared bounded read timeout for `systemctl --user` reads (`bones.units_read_timeout_s`).
-    pub units_read_timeout: Duration,
 }
+
+/// Named hub-look defaults replacing untouched `stack.hub.*` settings.
+/// Resident systemd service slice watched for CPU/IO readings.
+const RESIDENT_SLICE: &str = "fleet.slice";
+/// Rolling window in seconds for resident read-rate readings.
+const RESIDENT_READ_WINDOW_S: f64 = 600.0;
+/// Resident CPU cores threshold before flagging broken.
+const RESIDENT_CORES: f64 = 1.5;
+/// Minimum span in seconds before resident memory growth is judged.
+const RESIDENT_GROWTH_MIN_S: f64 = 900.0;
+/// Share of hub cores allowed to seat call scopes before flagging broken.
+const CALL_CORES_PCT: f64 = 50.0;
+/// Warm-up grace in seconds after front start before accept-queue backlog breaks.
+const ACCEPT_START_GRACE_S: f64 = 120.0;
+/// Rolling window in seconds for front deadline-exceeded share.
+const DEADLINE_WINDOW_S: f64 = 600.0;
+/// Share of front calls exceeding deadline that breaks the item.
+const DEADLINE_SHARE_PCT: f64 = 5.0;
+/// Minimum front calls in window before deadline share is judged.
+const DEADLINE_MIN_COUNT: f64 = 3.0;
+/// Open-steps share cap for store readings.
+const STORE_OPEN_STEPS_MAX_PCT: f64 = 50.0;
+/// Sustained seconds of discard I/O before discard guard trips.
+const DISCARD_SUSTAINED_S: f64 = 300.0;
+/// IO PSI percent bar for discard guard.
+const DISCARD_PSI_PCT: f64 = 30.0;
+/// Sustained seconds of fstrim before discard guard trips.
+const FSTRIM_SUSTAINED_S: f64 = 600.0;
+/// Probe timeout in seconds for discard/fstrim checks.
+const DISCARD_PROBE_TIMEOUT_S: u64 = 3;
+/// Default CPUWeight / IOWeight for a box_weight.units entry that names no `=N`.
+const DEFAULT_BOX_WEIGHT: u64 = 40;
 
 impl LookSettings {
     pub fn read(values: &Map<String, Value>) -> Result<LookSettings, String> {
@@ -126,15 +156,16 @@ impl LookSettings {
         Ok(LookSettings {
             look_s: num("stack.look_s")?,
             slice_cpu_weight: get("servicetier.slice_cpu_weight")?.as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("servicetier.slice_cpu_weight")),
-            resident_slice: get("stack.hub.resident_slice")?.as_str().unwrap_or_default().to_owned(),
+            resident_slice: RESIDENT_SLICE.to_owned(),
             resident_units: words("stack.hub.resident_units")?.unwrap_or_default(),
             residents: ResidentSettings {
-                read_window_s: num("stack.hub.resident_read_window_s")?,
+                read_window_s: RESIDENT_READ_WINDOW_S,
                 read_mbps: num("stack.hub.resident_read_mbps")?,
+                cores: RESIDENT_CORES,
                 read_warmup_s: num("stack.hub.hook_start_grace_s")?,
-                write_mbps: num("stack.hub.resident_write_mbps")?,
+                write_mbps: 2.0,
                 growth_window_s: num("stack.hub.resident_growth_window_s")?,
-                growth_min_s: num("stack.hub.resident_growth_min_s")?,
+                growth_min_s: RESIDENT_GROWTH_MIN_S,
                 growth_floor_s: num("stack.hub.resident_growth_floor_s")?,
                 growth_mb_h: num("stack.hub.resident_growth_mb_h")?,
                 growth_warmup_s: crate::settings::timed_value(
@@ -144,7 +175,7 @@ impl LookSettings {
                 )?
                 .as_f64()
                 .expect("checked as a count"),
-                call_cores_pct: num("stack.hub.call_cores_pct")?,
+                call_cores_pct: CALL_CORES_PCT,
                 children_cpu_window_s: num("stack.hub.children_cpu_window_s")?,
                 children_cpu_bars: words("stack.hub.children_cpu_bars")?
                     .unwrap_or_default()
@@ -154,7 +185,7 @@ impl LookSettings {
                     .collect(),
             },
             pane_slices: words("box_weight.pane_slices")?.unwrap_or_default(),
-            weight: get("box_weight.weight")?.as_u64().unwrap_or_default(),
+            weight: DEFAULT_BOX_WEIGHT,
             pane_high: Some(get("box_weight.pane_memory_high_gb")?.as_u64().unwrap_or_default() << 30)
                 .filter(|b| *b > 0),
             pane_watch: fleetd_infra::settings_read::off_if_unread(get("box_weight.pane_watch")?.as_bool()),
@@ -163,7 +194,7 @@ impl LookSettings {
             tool_memory_high_mb: get("box_weight.tool_memory_high_mb")?.as_u64().unwrap_or_default(),
             tool_io_weight: get("box_weight.tool_io_weight")?.as_u64().unwrap_or_default(),
             tool_watch: fleetd_infra::settings_read::off_if_unread(get("box_weight.tool_watch")?.as_bool()),
-            tool_pass_s: num("box_weight.tool_pass_s")?,
+            tool_pass_s: 5.0,
             tool_call: toolcall::CallSettings {
                 pct: num("box_weight.tool_stall_pct")?,
                 held_s: num("box_weight.tool_stall_s")?,
@@ -173,27 +204,34 @@ impl LookSettings {
             cost: CostSettings::read(values)?,
             births: BirthsSettings::read(values)?,
             accept_sockets: words("stack.hub.accept_sockets")?.unwrap_or_default(),
-            accept_queue_floor: num("stack.hub.accept_queue_floor")?,
+            accept_queue_floor: 100.0,
             accept_trend_s: num("stack.hub.accept_trend_s")?,
-            accept_start_grace_s: num("stack.hub.accept_start_grace_s")?,
+            accept_start_grace_s: ACCEPT_START_GRACE_S,
             attempt_age_max_s: num("front.attempt_age_max_s")?,
-            deadline_window_s: num("stack.hub.deadline_window_s")?,
-            deadline_share_pct: num("stack.hub.deadline_share_pct")?,
-            deadline_min_count: num("stack.hub.deadline_min_count")?,
-            store_open_steps_max_pct: num("stack.hub.store_open_steps_max_pct")?,
-            store_pages_max_pct: num("stack.hub.store_pages_max_pct")?,
+            deadline_window_s: DEADLINE_WINDOW_S,
+            deadline_share_pct: DEADLINE_SHARE_PCT,
+            deadline_min_count: DEADLINE_MIN_COUNT,
+            store_open_steps_max_pct: STORE_OPEN_STEPS_MAX_PCT,
+            store_pages_max_pct: {
+                const STORE_PAGES_MAX_PCT: f64 = 80.0;
+                STORE_PAGES_MAX_PCT
+            },
             hook_recent_window_s: num("stack.hook_recent_window_s")?,
             hook_recent_min_calls: get("stack.hook_recent_min_calls")?.as_u64().unwrap_or_default(),
             stall: super::stall::StallSettings::read(values)?,
             discard_guard_enabled: get("stack.hub.discard_guard_enabled")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.hub.discard_guard_enabled")),
             discard: crate::work_passes::checks::DiscardConfig {
-                sustained_s: num("stack.hub.discard_sustained_s")?,
-                psi_pct: num("stack.hub.discard_psi_pct")?,
-                fstrim_sustained_s: num("stack.hub.fstrim_sustained_s")?,
+                sustained_s: DISCARD_SUSTAINED_S,
+                psi_pct: DISCARD_PSI_PCT,
+                fstrim_sustained_s: FSTRIM_SUSTAINED_S,
             },
-            discard_probe_timeout_s: get("stack.hub.discard_probe_timeout_s")?.as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("stack.hub.discard_probe_timeout_s")),
+            discard_probe_timeout_s: DISCARD_PROBE_TIMEOUT_S,
             andon: AndonConfig {
-                enabled: fleetd_infra::settings_read::off_if_unread(get("stack.andon.enabled")?.as_bool()),
+                enabled: {
+                    /// Whether the stack hook-regression andon stop is enabled.
+                    const STACK_ANDON_ENABLED: bool = true;
+                    STACK_ANDON_ENABLED
+                },
                 readings: get("stack.andon.readings")?.as_u64().unwrap_or_default() as usize,
                 lift_s: num("stack.andon.lift_s")?,
                 look_s: num("stack.look_s")?,
@@ -209,7 +247,6 @@ impl LookSettings {
                 .to_owned(),
             },
             dead_trigger_ignore: words(crate::dead_trigger::DEAD_TRIGGER_IGNORE_KEY)?.unwrap_or_default(),
-            units_read_timeout: safe_duration_secs(num("bones.units_read_timeout_s")?),
         })
     }
 
@@ -311,16 +348,10 @@ fn pids(unit: &Path) -> Option<Vec<u32>> {
     Some(got)
 }
 
+/// Disk (read, written) bytes of one process from ONE read of its io file, each None where it does not read.
 fn io_counters(proc: &Path, pid: u32) -> (Option<u64>, Option<u64>) {
     let raw = text(&proc.join(pid.to_string()).join("io")).unwrap_or_default();
-    let field = |key: &str| {
-        raw.lines().find_map(|l| {
-            l.split_once(':')
-                .filter(|(k, _)| *k == key)
-                .and_then(|(_, v)| v.trim().parse().ok())
-        })
-    };
-    (field("rchar"), field("wchar"))
+    fleetd_infra::proc::disk_io(&raw)
 }
 
 fn kb(proc: &Path, pid: u32, leaf: &str, key: &str) -> Option<u64> {
@@ -339,7 +370,7 @@ fn start_ticks_of(proc: &Path, pid: u32) -> Option<u64> {
 }
 
 /// `(start ticks, utime+stime ticks)` of one process from the ONE `/proc/<pid>/stat` read: field 22 beside fields 14 and 15.
-fn stat_fields_of(proc: &Path, pid: u32) -> Option<(u64, Option<u64>)> {
+fn stat_fields_of(proc: &Path, pid: u32) -> Option<(u64, Option<u64>, Option<u64>)> {
     let raw = text(&proc.join(pid.to_string()).join("stat"))?;
     let fields = raw.rsplit_once(')')?.1.split_whitespace().collect::<Vec<_>>();
     let tick = |nth: usize| fields.get(nth).and_then(|v| v.parse::<u64>().ok());
@@ -348,7 +379,7 @@ fn stat_fields_of(proc: &Path, pid: u32) -> Option<(u64, Option<u64>)> {
         (Some(u), Some(s)) => Some(u.saturating_add(s)),
         _ => None,
     };
-    Some((start, cpu))
+    Some((start, cpu, tick(1)))
 }
 
 /// The script one process runs: argv[1] of `/proc/<pid>/cmdline` when the process is given a path, else its own program.
@@ -411,12 +442,13 @@ pub fn sample_residents(
                 name,
                 ResidentUnitSample {
                     identity: None,
-                    rchar: None,
+                    read_bytes: None,
                     rss_kb: None,
                     smaps_rss_kb: None,
-                    wchar: None,
+                    write_bytes: None,
                     procs: Some(BTreeMap::new()),
                     proc_io: Some(BTreeMap::new()),
+                    own_cpu: Some(BTreeMap::new()),
                     proc_cpu: Some(BTreeMap::new()),
                 },
             );
@@ -429,8 +461,9 @@ pub fn sample_residents(
         let mut procs = BTreeMap::new();
         let mut proc_io = BTreeMap::new();
         let mut proc_cpu = BTreeMap::new();
-        let mut rchar = Vec::with_capacity(ps.len());
-        let mut wchar = Vec::with_capacity(ps.len());
+        let mut own_cpu = BTreeMap::new();
+        let mut read_bytes = Vec::with_capacity(ps.len());
+        let mut write_bytes = Vec::with_capacity(ps.len());
         let mut rss = Vec::with_capacity(ps.len());
         let mut smaps = Vec::with_capacity(ps.len());
         for (idx, &p) in ps.iter().enumerate() {
@@ -445,8 +478,8 @@ pub fn sample_residents(
             let (rc, wc) = (rc.map(|v| v.saturating_sub(kids.0)), wc.map(|v| v.saturating_sub(kids.1)));
             let vmrss = kb(proc, p, "status", "VmRSS");
             let smaps_rss = kb(proc, p, "smaps_rollup", "Rss");
-            rchar.push(rc);
-            wchar.push(wc);
+            read_bytes.push(rc);
+            write_bytes.push(wc);
             rss.push(vmrss);
             smaps.push(smaps_rss);
             if let Some(start) = before {
@@ -454,6 +487,12 @@ pub fn sample_residents(
                 if seen.map(|f| f.0) == Some(start) {
                     procs.insert((p, start), (vmrss, smaps_rss));
                     proc_io.insert((p, start), (rc, wc));
+                    // A parent outside the unit: the resident itself, not one of its children.
+                    if let Some((_, cpu, Some(parent))) = seen {
+                        if !ps.iter().any(|&q| u64::from(q) == parent) {
+                            own_cpu.insert((p, start), (cpu, None));
+                        }
+                    }
                     // The process that takes this look is the front itself, never one of its own children.
                     if p != std::process::id() {
                         proc_cpu.insert((p, start), (script_of(proc, p), seen.and_then(|f| f.1)));
@@ -466,13 +505,14 @@ pub fn sample_residents(
             name,
             ResidentUnitSample {
                 identity: identity.filter(|_| stable),
-                rchar: sum(&rchar, stable),
+                read_bytes: sum(&read_bytes, stable),
                 rss_kb: sum(&rss, stable),
                 smaps_rss_kb: sum(&smaps, stable),
-                wchar: sum(&wchar, stable),
+                write_bytes: sum(&write_bytes, stable),
                 procs: Some(procs),
                 proc_io: Some(proc_io),
                 proc_cpu: Some(proc_cpu),
+                own_cpu: Some(own_cpu),
             },
         );
     }
@@ -486,7 +526,7 @@ pub fn sample_service_slice(manager: Option<&Path>, look: &LookSettings) -> Serv
             slice,
             cpu_idle: None,
             cpu_weight: None,
-            why: Some("stack.hub.resident_slice is not a valid relative cgroup path".into()),
+            why: Some("resident slice is not a valid relative cgroup path".into()),
         };
     }
     let Some(manager) = manager else {
@@ -668,10 +708,8 @@ pub struct SeatMark {
     pub since: f64,
     pub ask: bool,
     pub stop: bool,
-    pub would_stop: bool,
     pub asked_spawners: BTreeSet<(u64, u64)>,
     pub stopped_spawners: BTreeSet<(u64, u64)>,
-    pub would_stopped_spawners: BTreeSet<(u64, u64)>,
 }
 
 /// A seat cgroup's births ask that is not answered yet, over however many runs: when it was asked, its last look at or
@@ -733,9 +771,6 @@ pub struct Hub {
     pub seat_births: BTreeMap<String, SeatMark>,
     /// The seat bar's unanswered asks by seat cgroup. In memory only: a restart asks again and waits again.
     pub seat_asks: BTreeMap<String, SeatAsk>,
-    /// Count of parent-bar runs past `births_seat_stop_s` that would have been SIGSTOPped while
-    /// `stack.hub.births_parent_stop` is off (tell-only soak counter).
-    pub parent_would_stop: u64,
     last: Option<BTreeMap<String, ResidentUnitSample>>,
     onsets: BTreeMap<String, i64>,
     /// One look's remedy writes share `box_weight.pane_pass_s`: (the look, what its writes have left).
@@ -846,12 +881,7 @@ impl Hub {
             ));
             items.extend(self.residents.items(&look.residents));
             if let Some(b) = &self.births {
-                let mut born = births::items(&look.births, b, &items);
-                if self.parent_would_stop > 0 {
-                    if let Some(item) = born.first_mut() {
-                        item.reading.push_str(&format!("; parent bar would-stop: {}", self.parent_would_stop));
-                    }
-                }
+                let born = births::items(&look.births, b, &items);
                 items.extend(born);
             }
             let mut clock = hub::clock_items(self.clock.as_ref(), &look.cost);
@@ -1120,8 +1150,8 @@ pub fn andon_reading(reading: &HubReading, hook: Option<&HookCalls>, bars: &Bars
     out
 }
 
-/// Reads the dead-trigger guard's verdicts for the hub layer: given the look's `hub.dead_trigger_ignore` list and
-/// `bones.units_read_timeout_s`, returns `Ok(verdicts)` or `Err(why)` when the listing/show failed.
+/// Reads the dead-trigger guard's verdicts for the hub layer: given the look's `hub.dead_trigger_ignore` list and the
+/// bounded `systemctl --user` read timeout, returns `Ok(verdicts)` or `Err(why)` when the listing/show failed.
 pub type DeadTriggersRead = Arc<
     dyn Fn(&[String], Duration) -> Result<Vec<crate::dead_trigger::TriggerVerdict>, String> + Send + Sync,
 >;
@@ -1261,7 +1291,7 @@ impl Body for Look {
         let mut got = sample_in(&self.roots, &look, self.hook.as_ref(), release_root, global_dir, Some(&self.state_root));
         got.reading.disk_runways = global_dir.and_then(|g| super::runway::read(g, &look.bars.disk_paths, at));
         if let Some(read) = self.front.as_ref().and_then(|f| f.dead_triggers.as_ref()) {
-            got.reading.dead_triggers = Some(read(&look.dead_trigger_ignore, look.units_read_timeout));
+            got.reading.dead_triggers = Some(read(&look.dead_trigger_ignore, crate::settings::UNITS_READ_TIMEOUT));
         }
         got.reading.door_notes = self.front.as_ref().and_then(|f| f.door_notes.as_ref()).map(|read| read());
         got.reading.guard_facts_over = self.front.as_ref().and_then(|f| f.guard_facts_over.as_ref()).map(|read| read());
@@ -1640,33 +1670,19 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
             && spawner_id.is_some_and(|sp| !held.asked_spawners.contains(&sp));
         let ask = first_ask || new_spawner_ask;
         let seat_stop_due = s.seat_stop && run.spawner_held().is_some_and(|own| own >= s.seat_stop_s);
-        let parent_held_stop = run.parent_held().is_some_and(|own| own >= s.seat_stop_s);
-        let parent_stop_due = s.parent_stop && parent_held_stop;
-        let first_stop = (seat_stop_due || parent_stop_due) && !held.stop;
-        let new_spawner_stop = held.stop
-            && (seat_stop_due || parent_stop_due)
-            && spawner_id.is_some_and(|sp| !held.stopped_spawners.contains(&sp));
+        let parent_held_stop = s.seat_stop && run.parent_held().is_some_and(|own| own >= s.seat_stop_s);
+        let first_stop = (seat_stop_due || parent_held_stop) && !held.stop;
+        let new_spawner_stop =
+            held.stop && (seat_stop_due || parent_held_stop) && spawner_id.is_some_and(|sp| !held.stopped_spawners.contains(&sp));
         let stop = first_stop || new_spawner_stop;
-        let first_would = !stop && !held.stop && !s.parent_stop && parent_held_stop && !held.would_stop;
-        let new_spawner_would = !stop
-            && held.would_stop
-            && !s.parent_stop
-            && parent_held_stop
-            && spawner_id.is_some_and(|sp| !held.stopped_spawners.contains(&sp) && !held.would_stopped_spawners.contains(&sp));
-        let would_stop = first_would || new_spawner_would;
-        let stop_on = if parent_only { s.parent_stop } else { s.seat_stop };
         held.ask |= ask;
         held.stop |= stop;
-        held.would_stop |= would_stop;
         if let Some(sp) = spawner_id {
             if ask && spawner_ask_due {
                 held.asked_spawners.insert(sp);
             }
             if stop {
                 held.stopped_spawners.insert(sp);
-            }
-            if would_stop {
-                held.would_stopped_spawners.insert(sp);
             }
         }
         if ask {
@@ -1700,7 +1716,6 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
         let steps = [
             ("ask", ask.then_some((if new_spawner_ask { sp_since } else { run.since }, Value::Null, new_spawner_ask))),
             ("stop", stop.then_some((if new_spawner_stop { sp_since } else { run.since }, Value::Null, new_spawner_stop))),
-            ("would-stop", would_stop.then_some((if new_spawner_would { sp_since } else { run.since }, Value::Null, new_spawner_would))),
             ("lead", unanswered.map(|(at, lead)| (at, lead, false))),
         ];
         for (step, due) in steps {
@@ -1708,7 +1723,7 @@ pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obli
                 let since = at as i64;
                 let tag = if per_spawner { sp_tag.clone() } else { since.to_string() };
                 let bar_name = if parent_only { "births parent bar" } else { "births seat bar" };
-                let mut args = json!({"seat": seat, "seat_births": step, "run": run, "stop_on": stop_on, "lead": lead});
+                let mut args = json!({"seat": seat, "seat_births": step, "run": run, "lead": lead});
                 if per_spawner {
                     args["key_tag"] = json!(tag);
                 }

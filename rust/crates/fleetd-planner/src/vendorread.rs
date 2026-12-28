@@ -5,6 +5,7 @@
 use crate::settings::Settings;
 use crate::stated;
 use fleetd_bones::clock::{Body, Ctx, Outcome};
+use fleetd_infra::curlcfg::curl_quote;
 use fleetd_infra::json::truthy;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +43,7 @@ const REPLY_TOO_LARGE: &str = "the answer exceeds its byte bound";
 fn num(v: &Value) -> Option<f64> { v.as_f64().filter(|f| f.is_finite()) }
 
 // -- the record ------------------------------------------------------------------------------------------------------------
-pub fn record_path(root: &Path, s: &Settings) -> PathBuf { root.join(".state").join(s.text("vendorread.record_name")) }
+pub fn record_path(root: &Path, _s: &Settings) -> PathBuf { root.join(".state").join("vendor-usage.json") }
 
 pub fn load(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
     crate::meters::load_record(&record_path(root, s), "the vendor meter record", RECORD_V, |doc| {
@@ -254,32 +255,23 @@ impl<F: Fn(&Request<'_>) -> Result<(u16, Vec<u8>), String> + Send> Opener for F 
 /// choose another destination. HTTP error statuses still return their status; the reply is bounded by `REPLY_MAX_BYTES`.
 pub struct Curl;
 
-/// A curl config string: double-quoted with its backslash escapes.
-fn curl_quoted(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// The config `Curl` hands curl on stdin for one request. A header with an empty value is sent as `Name;` (curl's way to
-/// send it empty; `Name:` would drop it): the OpenCode Go edge needs the empty User-Agent itself.
+/// send it empty; `Name:` would drop it): the OpenCode Go edge needs the empty User-Agent itself. Every quoted value goes
+/// through the one encoder (`fleetd_infra::curlcfg::curl_quote`), so this crate's escapes cannot drift from the others'.
 fn curl_config(req: &Request<'_>) -> String {
-    let mut config = format!("url = {}\nmax-time = {}\nsilent\nwrite-out = \"\\n%{{http_code}}\"\n", curl_quoted(req.url), req.timeout_s.max(1.0));
+    let mut config = Vec::new();
+    config.extend_from_slice(b"url = ");
+    curl_quote(&mut config, req.url.as_bytes());
+    config.extend_from_slice(format!("\nmax-time = {}\nsilent\nwrite-out = \"\\n%{{http_code}}\"\n", req.timeout_s.max(1.0)).as_bytes());
     for (name, value) in &req.headers {
         let line = if value.is_empty() { format!("{name};") } else { format!("{name}: {value}") };
-        config.push_str(&format!("header = {}\n", curl_quoted(&line)));
+        config.extend_from_slice(b"header = ");
+        curl_quote(&mut config, line.as_bytes());
+        config.push(b'\n');
     }
-    config
+    // curl_quote only ever replaces ASCII bytes with ASCII escape sequences, so the bytes of a valid-UTF-8
+    // request stay valid UTF-8; this conversion cannot fail.
+    String::from_utf8(config).expect("curl_quote keeps the config valid UTF-8")
 }
 
 impl Opener for Curl {
@@ -383,9 +375,8 @@ pub fn probe(cred: &Cred, opener: &dyn Opener, timeout_s: f64) -> Result<Vec<Val
     }
 }
 
-pub fn read_once(creds: &[Cred], now: f64, opener: &dyn Opener, s: &Settings) -> Value {
-    let timeout_s = s.number("vendorread.timeout_s").filter(|t| *t > 0.0)
-        .or_else(|| Settings::empty().number("vendorread.timeout_s")).unwrap_or_default();
+pub fn read_once(creds: &[Cred], now: f64, opener: &dyn Opener, _s: &Settings) -> Value {
+    let timeout_s = 20.0_f64;
     let mut providers: Map<String, Value> = Map::new();
     let mut families: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut drawn_by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -596,9 +587,8 @@ impl Pass {
         Pass { root: root.to_path_buf(), opener: Arc::new(Mutex::new(opener)), golimits_opener: None, worker: None }
     }
 
-    pub fn first_in(root: &Path) -> Duration {
-        let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
-        fleetd_infra::time::safe_duration_secs(seconds(&s, "vendorread.first_s").max(1.0))
+    pub fn first_in(_root: &Path) -> Duration {
+        fleetd_infra::time::safe_duration_secs(90.0)
     }
 
     /// One pass at `now` on the calling thread: the record it wrote and what the walls stated, or why it could not run.
@@ -628,8 +618,8 @@ impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = ctx.now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let s = Settings::load(&self.root).unwrap_or_else(|_| Settings::empty());
-        let poll = fleetd_infra::time::safe_duration_secs(seconds(&s, "vendorread.poll_s").max(1.0));
-        let look = fleetd_infra::time::safe_duration_secs(seconds(&s, "vendorread.timeout_s").max(1.0)).min(poll);
+        let poll = fleetd_infra::time::safe_duration_secs(600.0);
+        let look = fleetd_infra::time::safe_duration_secs(20.0).min(poll);
         if let Some(w) = self.worker.as_ref().filter(|w| !w.thread.is_finished()) {
             ctx.wake_in(look);
             let (age, cap) = (w.started.elapsed().as_secs_f64(), seconds(&s, "vendorread.inflight_cap_s"));

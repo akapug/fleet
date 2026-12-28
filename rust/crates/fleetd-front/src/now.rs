@@ -16,7 +16,7 @@ const CAPTURE_FAILED: &str = "fleet now: capture failed (fail-open — nothing w
 pub(crate) fn answer(global: &Path, state_root: &Path, request: &Map<String, Value>, caller: Option<&str>, args: &[String]) -> CliAnswer {
     let text = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or("");
     match args.split_first() {
-        Some((verb, rest)) if verb == "show" && rest.is_empty() => show(global, state_root),
+        Some((verb, rest)) if verb == "show" && rest.is_empty() => show(global),
         Some((verb, rest)) if verb == "capture" => capture(global, state_root, text("session"), text("cwd"), rest),
         Some((verb, rest)) if verb == "carry" => carry(global, caller, rest),
         _ => usage(),
@@ -37,16 +37,12 @@ fn setting(global: &Path, state_root: &Path, key: &str) -> Result<Value, String>
     crate::server::FleetSettings::new(global, state_root).get(key)
 }
 
-fn show(global: &Path, state_root: &Path) -> CliAnswer {
-    let fresh_h = match setting(global, state_root, "handoff.fresh_h").map(|v| v.as_f64()) {
-        Ok(Some(h)) => h,
-        Ok(None) => return CliAnswer::refuse(1, "fleet now show: handoff.fresh_h is not a number".into()),
-        Err(why) => return CliAnswer::refuse(1, format!("fleet now show: {why}")),
-    };
+fn show(global: &Path) -> CliAnswer {
+    const HANDOFF_FRESH_H: f64 = 48.0;
     let path = global.join("now.md");
     let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else { return CliAnswer::out(0, Vec::new()) };
     let age = SystemTime::now().duration_since(mtime).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-    if age >= fresh_h * 3600.0 {
+    if age >= HANDOFF_FRESH_H * 3600.0 {
         return CliAnswer::out(0, Vec::new());
     }
     let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&path, MAX_READ_BYTES, false) else { return CliAnswer::out(0, Vec::new()) };

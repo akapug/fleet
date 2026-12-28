@@ -1,5 +1,5 @@
 
-use super::{booking_notice, JobEngine, SubmitRequest, LOCAL_MAX_CORES, REFUSE_UNPLACEABLE};
+use super::{booking_notice, JobEngine, SubmitRequest, LOCAL_MAX_CORES};
 use crate::grant_release::GrantReleasePolicy;
 use crate::requirements::{self, Evidence};
 use crate::store::{JobRecord, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
@@ -173,20 +173,20 @@ impl JobEngine {
         max_cores: u32,
         strict: bool,
     ) -> Option<(String, Value)> {
-        if !self.live_setting(snap, REFUSE_UNPLACEABLE).and_then(Value::as_bool).unwrap_or(true) {
+        if !self.config.refuse_unplaceable {
             return None;
         }
         if let Some(node) = req.pin_host.as_deref().filter(|_| strict).and_then(|h| snap.nodes.get(h)) {
             if Self::too_small(node, min_cores) {
                 let (host, threads) = (node.host.as_str(), node.total_cores);
-                let words = format!("{host} has {threads} threads, under this job's least {min_cores} cores (ask {min_cores}:{max_cores}): a strict pin to it can never start. Ask at most {threads} cores (--cores N, or MIN:MAX with MIN at most {threads}) or pin another node; {REFUSE_UNPLACEABLE} false queues it instead");
-                return Some((words, json!({ "host": host, "total_cores": threads, "min_cores": min_cores, "max_cores": max_cores, "setting": REFUSE_UNPLACEABLE })));
+                let words = format!("{host} has {threads} threads, under this job's least {min_cores} cores (ask {min_cores}:{max_cores}): a strict pin to it can never start. Ask at most {threads} cores (--cores N, or MIN:MAX with MIN at most {threads}) or pin another node");
+                return Some((words, json!({ "host": host, "total_cores": threads, "min_cores": min_cores, "max_cores": max_cores })));
             }
         }
         if self.is_local_only_installation(snap, req) {
             if let Some(threads) = self.installation_max_cores(snap, req).filter(|&c| c < min_cores) {
-                let words = format!("local has {threads} threads, under this job's least {min_cores} cores (ask {min_cores}:{max_cores}): this machine can never start it. Ask at most {threads} cores (--cores N, or MIN:MAX with MIN at most {threads}); {REFUSE_UNPLACEABLE} false queues it instead");
-                return Some((words, json!({ "host": "local", "total_cores": threads, "min_cores": min_cores, "max_cores": max_cores, "setting": REFUSE_UNPLACEABLE })));
+                let words = format!("local has {threads} threads, under this job's least {min_cores} cores (ask {min_cores}:{max_cores}): this machine can never start it. Ask at most {threads} cores (--cores N, or MIN:MAX with MIN at most {threads})");
+                return Some((words, json!({ "host": "local", "total_cores": threads, "min_cores": min_cores, "max_cores": max_cores })));
             }
         }
         None
@@ -261,33 +261,35 @@ impl JobEngine {
             || Self::node_overflow_total(n).map_or_else(|| crate::node_gc::memory_backed(n), |ov| ask <= ov)
     }
 
-    /// Whether `n` can statically ever take `req` by host selection, auto-place, and executor wiring
+    /// Whether `n` can statically ever take a job by host selection, auto-place, and executor wiring
     /// (ignoring transient availability such as holds, bookings, load, or offline/down status).
     /// `require_wired` checks `self.executor.handles_node(n)` (true for `preview_placement`, false for
     /// `unplaceable_submit` so runtime-unwired executor checks still surface `no_executor_for_host` / `QueueBlocked`).
     fn node_static_eligible(
         &self,
         n: &NodeRecord,
-        req: &SubmitRequest,
+        pin: Option<&str>,
+        excluded: &[String],
         hard: bool,
         req_exec: Option<&str>,
         require_wired: bool,
     ) -> bool {
-        !req.exclude_hosts.contains(&n.host)
-            && req.pin_host.as_deref().is_none_or(|p| !hard || p == n.host)
-            && (req.pin_host.as_deref() == Some(n.host.as_str()) || Self::node_auto_place(n))
-            && ((req.pin_host.as_deref() == Some(n.host.as_str()) && req_exec.is_none())
+        !excluded.contains(&n.host)
+            && pin.is_none_or(|p| !hard || p == n.host)
+            && (pin == Some(n.host.as_str()) || Self::node_auto_place(n))
+            && ((pin == Some(n.host.as_str()) && req_exec.is_none())
                 || Self::node_matches_executor(&self.config, n, req_exec))
             && (!require_wired || self.executor.handles_node(n))
     }
 
-    /// Whether `n` can statically ever satisfy `req`'s cores, RAM, scratch, and requirements ceilings
+    /// Whether `n` can statically ever satisfy the cores, RAM, scratch, and requirements ceilings
     /// (shared predicate for both `preview_placement` and `submit_job_with_gate_auth`).
     #[allow(clippy::too_many_arguments)]
     fn node_static_fits(
         &self,
         n: &NodeRecord,
-        req: &SubmitRequest,
+        pin: Option<&str>,
+        excluded: &[String],
         min_cores: u32,
         mem_need: u64,
         scratch_ask: u64,
@@ -296,11 +298,25 @@ impl JobEngine {
         req_exec: Option<&str>,
         require_wired: bool,
     ) -> bool {
-        self.node_static_eligible(n, req, hard, req_exec, require_wired)
+        self.node_static_eligible(n, pin, excluded, hard, req_exec, require_wired)
             && (n.total_cores == 0 || n.total_cores >= min_cores)
             && (n.memory_total_bytes == 0 || mem_need <= n.memory_total_bytes)
             && Self::scratch_may_fit(n, scratch_ask)
             && requires.iter().all(|r| requirements::evidence(n, r) != Evidence::Unsupported)
+    }
+
+    /// Only a choice of hosts can age a share alarm. Use preview's static ceilings and wiring,
+    /// not free cores, live bookings or holds. The caller already rules out binding pins.
+    pub(crate) fn has_share_options(&self, snap: &StoreSnapshot, job: &JobRecord) -> bool {
+        let exec = job.extra.get("executor").and_then(Value::as_str);
+        let requires = requirements::recorded(&job.extra);
+        let memory = Self::memory_need_of(job);
+        let below_floor = self.floor_kept_off(snap, job);
+        snap.nodes.values().filter(|n| {
+            !below_floor.contains(&n.host) && self.node_static_fits(
+                n, job.pin_host.as_deref(), &job.exclude_hosts, job.min_cores, memory, job.scratch_bytes, &requires, false, exec, true,
+            )
+        }).nth(1).is_some()
     }
 
     /// Shared `any_possible` predicate: true when at least one configured (or synthetic local) node
@@ -322,7 +338,7 @@ impl JobEngine {
         snap.nodes
             .values()
             .chain(local.iter())
-            .any(|n| self.node_static_fits(n, req, min_cores, mem_need, scratch_ask, requires, hard, req_exec, true))
+            .any(|n| self.node_static_fits(n, req.pin_host.as_deref(), &req.exclude_hosts, min_cores, mem_need, scratch_ask, requires, hard, req_exec, true))
     }
 
     /// Submit-time static unsatisfiability check built on the same `any_possible` rules as `preview_placement`.
@@ -341,37 +357,39 @@ impl JobEngine {
         requires: &[String],
         hard: bool,
     ) -> Option<(String, Value)> {
-        if !self.live_setting(snap, REFUSE_UNPLACEABLE).and_then(Value::as_bool).unwrap_or(true) {
+        if !self.config.refuse_unplaceable {
             return None;
         }
         let req_exec = req.extra.get("executor").and_then(Value::as_str).filter(|s| !s.is_empty());
+        // A wish for a node that is only full waits its patience and moves; a name no node has can never come, so waiting
+        // for it is for nothing, and a typo ran elsewhere after that wait. Before the first node is known, nothing is refused.
+        if let Some(host) = req.pin_host.as_deref().filter(|h| !snap.nodes.is_empty() && !snap.nodes.contains_key(*h) && !(hard && req.exclude_hosts.iter().any(|x| x == h))) {
+            let mut known: Vec<&str> = snap.nodes.keys().map(String::as_str).collect();
+            known.sort_unstable();
+            let listed = known.join(", ");
+            let words = format!(
+                "pinned_host_not_found: host '{host}' is not in fabd's node inventory (known: {listed}); pin a known node or drop --node"
+            );
+            return Some((words, json!({ "reason": "pinned_host_not_found", "host": host, "known": known })));
+        }
         if let Some(host) = req.pin_host.as_deref().filter(|_| hard) {
             if req.exclude_hosts.iter().any(|h| h == host) {
                 let words = format!(
-                    "pinned_host_excluded: host '{host}' is both pinned and in exclude_hosts; drop it from exclude_hosts or pin another node; {REFUSE_UNPLACEABLE} false queues it instead"
+                    "pinned_host_excluded: host '{host}' is both pinned and in exclude_hosts; drop it from exclude_hosts or pin another node"
                 );
-                return Some((words, json!({ "reason": "pinned_host_excluded", "host": host, "setting": REFUSE_UNPLACEABLE })));
+                return Some((words, json!({ "reason": "pinned_host_excluded", "host": host })));
             }
-            if !snap.nodes.is_empty() {
-                let Some(node) = snap.nodes.get(host) else {
-                    let mut known: Vec<&str> = snap.nodes.keys().map(String::as_str).collect();
-                    known.sort_unstable();
-                    let listed = known.join(", ");
-                    let words = format!(
-                        "pinned_host_not_found: host '{host}' is not in fabd's node inventory (known: {listed}); pin a known node or drop --node; {REFUSE_UNPLACEABLE} false queues it instead"
-                    );
-                    return Some((words, json!({ "reason": "pinned_host_not_found", "host": host, "known": known, "setting": REFUSE_UNPLACEABLE })));
-                };
+            if let Some(node) = snap.nodes.get(host) {
                 if let Some(exec_id) = req_exec {
                     if !Self::node_matches_executor(&self.config, node, Some(exec_id)) {
                         if let Some(os) = crate::visit::rows(&self.config).0.get(host).map(|v| v.os()) {
                             let words = format!("no node offers os={os}; the computer {host} is registered but refused: {}", crate::visit::another_kind(host));
-                            return Some((words, json!({ "reason": "visit_refused", "host": host, "setting": REFUSE_UNPLACEABLE })));
+                            return Some((words, json!({ "reason": "visit_refused", "host": host })));
                         }
                         let words = format!(
-                            "pinned_host_executor_mismatch: host '{host}' does not belong to executor '{exec_id}'; {REFUSE_UNPLACEABLE} false queues it instead"
+                            "pinned_host_executor_mismatch: host '{host}' does not belong to executor '{exec_id}'"
                         );
-                        return Some((words, json!({ "reason": "pinned_host_executor_mismatch", "host": host, "executor": exec_id, "setting": REFUSE_UNPLACEABLE })));
+                        return Some((words, json!({ "reason": "pinned_host_executor_mismatch", "host": host, "executor": exec_id })));
                     }
                 }
             }
@@ -389,7 +407,7 @@ impl JobEngine {
         let eligible: Vec<&NodeRecord> = snap
             .nodes
             .values()
-            .filter(|n| self.node_static_eligible(n, req, hard, req_exec, false))
+            .filter(|n| self.node_static_eligible(n, req.pin_host.as_deref(), &req.exclude_hosts, hard, req_exec, false))
             .collect();
         if eligible.is_empty() {
             let excluded = if req.exclude_hosts.is_empty() {
@@ -398,30 +416,30 @@ impl JobEngine {
                 format!(" (exclude_hosts: {})", req.exclude_hosts.join(", "))
             };
             let words = format!(
-                "no_eligible_nodes: no configured node can take this job{excluded}; drop an --exclude-host or adjust executor; {REFUSE_UNPLACEABLE} false queues it instead"
+                "no_eligible_nodes: no configured node can take this job{excluded}; drop an --exclude-host or adjust executor"
             );
-            return Some((words, json!({ "reason": "no_eligible_nodes", "exclude_hosts": req.exclude_hosts, "setting": REFUSE_UNPLACEABLE })));
+            return Some((words, json!({ "reason": "no_eligible_nodes", "exclude_hosts": req.exclude_hosts })));
         }
         let check_cores = hard || self.is_local_only_installation(snap, req);
         let core_min = if check_cores { min_cores } else { 0 };
-        if eligible.iter().any(|n| self.node_static_fits(n, req, core_min, mem_need, scratch_ask, requires, hard, req_exec, false)) {
+        if eligible.iter().any(|n| self.node_static_fits(n, req.pin_host.as_deref(), &req.exclude_hosts, core_min, mem_need, scratch_ask, requires, hard, req_exec, false)) {
             return None;
         }
         if check_cores && !eligible.iter().any(|n| n.total_cores == 0 || n.total_cores >= min_cores) {
             let widest = eligible.iter().map(|n| n.total_cores).max().unwrap_or(0);
             let words = format!(
-                "no eligible node has {min_cores} threads (ask {min_cores}:{max_cores}, largest eligible node has {widest} threads): this job can never start. Ask at most {widest} cores (--cores N, or MIN:MAX with MIN at most {widest}); {REFUSE_UNPLACEABLE} false queues it instead"
+                "no eligible node has {min_cores} threads (ask {min_cores}:{max_cores}, largest eligible node has {widest} threads): this job can never start. Ask at most {widest} cores (--cores N, or MIN:MAX with MIN at most {widest})"
             );
-            return Some((words, json!({ "reason": "insufficient_cores", "max_node_cores": widest, "min_cores": min_cores, "max_cores": max_cores, "setting": REFUSE_UNPLACEABLE })));
+            return Some((words, json!({ "reason": "insufficient_cores", "max_node_cores": widest, "min_cores": min_cores, "max_cores": max_cores })));
         }
         if mem_need > 0 && !eligible.iter().any(|n| n.memory_total_bytes == 0 || mem_need <= n.memory_total_bytes) {
             let max_mem = eligible.iter().map(|n| n.memory_total_bytes).max().unwrap_or(0);
             let need_gib = mem_need.div_ceil(crate::BYTES_PER_GIB);
             let max_gib = max_mem / crate::BYTES_PER_GIB;
             let words = format!(
-                "memory_bytes unsatisfiable: job needs {need_gib} GiB RAM, above every eligible node's total RAM (largest eligible node has {max_gib} GiB); lower --memory-gb or widen eligible nodes; {REFUSE_UNPLACEABLE} false queues it instead"
+                "memory_bytes unsatisfiable: job needs {need_gib} GiB RAM, above every eligible node's total RAM (largest eligible node has {max_gib} GiB); lower --memory-gb or widen eligible nodes"
             );
-            return Some((words, json!({ "reason": "memory_bytes", "memory_need_bytes": mem_need, "max_node_memory_bytes": max_mem, "setting": REFUSE_UNPLACEABLE })));
+            return Some((words, json!({ "reason": "memory_bytes", "memory_need_bytes": mem_need, "max_node_memory_bytes": max_mem })));
         }
         if scratch_ask > 0
             && !eligible.iter().any(|n| Self::scratch_may_fit(n, scratch_ask))
@@ -434,14 +452,14 @@ impl JobEngine {
             let ask_gib = scratch_ask.div_ceil(crate::BYTES_PER_GIB);
             let max_gib = max_disk / crate::BYTES_PER_GIB;
             let words = format!(
-                "scratch_bytes unsatisfiable: job asks for {ask_gib} GiB scratch, above every eligible node's total disk (largest eligible node has {max_gib} GiB); lower --scratch-gb or widen eligible nodes; {REFUSE_UNPLACEABLE} false queues it instead"
+                "scratch_bytes unsatisfiable: job asks for {ask_gib} GiB scratch, above every eligible node's total disk (largest eligible node has {max_gib} GiB); lower --scratch-gb or widen eligible nodes"
             );
-            return Some((words, json!({ "reason": "scratch_bytes", "scratch_ask_bytes": scratch_ask, "max_node_disk_bytes": max_disk, "setting": REFUSE_UNPLACEABLE })));
+            return Some((words, json!({ "reason": "scratch_bytes", "scratch_ask_bytes": scratch_ask, "max_node_disk_bytes": max_disk })));
         }
         let words = format!(
-            "no single eligible node satisfies all of this job's static resource and requirement ceilings together (cores {min_cores}:{max_cores}); relax one constraint or {REFUSE_UNPLACEABLE} false queues it instead"
+            "no single eligible node satisfies all of this job's static resource and requirement ceilings together (cores {min_cores}:{max_cores}); relax one constraint"
         );
-        Some((words, json!({ "reason": "no_eligible_nodes", "min_cores": min_cores, "max_cores": max_cores, "memory_need_bytes": mem_need, "scratch_ask_bytes": scratch_ask, "setting": REFUSE_UNPLACEABLE })))
+        Some((words, json!({ "reason": "no_eligible_nodes", "min_cores": min_cores, "max_cores": max_cores, "memory_need_bytes": mem_need, "scratch_ask_bytes": scratch_ask })))
     }
 
     /// One warning line for a queued strict pin targeting a known held or down/offline box: never refuses

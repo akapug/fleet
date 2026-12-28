@@ -9,6 +9,9 @@ description = "Current Duty 13: GC, health, diagnostics, watchers, and operation
 [dependencies]
 fleetd-bones = { path = "../fleetd-bones" }
 fleetd-chat = { path = "../fleetd-chat" }
+# The worktree-gc pass forgets a registered project whose folder is gone; that forget must say the one line about the
+# rights its first test gave at fabd (fleetd_fab::fabd_node::member_rights_took_back), the same line the front's forget says.
+fleetd-fab = { path = "../fleetd-fab" }
 fleetd-infra = { path = "../fleetd-infra" }
 fleetd-seats = { path = "../fleetd-seats" }
 # the store doctor and the sensor-bound rules check walk the store's own roots (fleetd_store::store_model::scoped_roots).
@@ -23,6 +26,6 @@ serde_json = "=1.0.154"
 toml = "=0.8.23"
 
 [dev-dependencies]
+# Match Fab integration tests in the shared test build, without enabling fixture APIs in releases.
+fleetd-fab = { path = "../fleetd-fab", features = ["test-support"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
-# The land-record fixture reader the work-gc tests bind (fleetd_tasks::workgc::land_doc_file_reader).
-fleetd-tasks = { path = "../fleetd-tasks", features = ["test-support"] }

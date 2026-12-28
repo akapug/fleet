@@ -99,9 +99,9 @@ func TestExactNativeReadRoutesRetainTheirNounsEnrollment(t *testing.T) {
 	home := freshFabEnv(t)
 	root := clientRoot(t)
 	enroll(t, home, map[string]fabEnrollment{
-		"a": {Remote: "github.com/akapug/project-a", ClientRoot: root, Verbs: []string{"fab gate", "fab ci", "fab cell"}}})
+		"a": {Remote: "github.com/akapug/project-a", ClientRoot: root, Verbs: []string{"fab ci", "fab cell"}}})
 	repo := checkout(t, "https://github.com/akapug/project-a.git")
-	for _, verb := range []string{"fab gate list", "fab gate show", "fab ci show", "fab cell status"} {
+	for _, verb := range []string{"fab ci show", "fab cell status"} {
 		os.Unsetenv("FABD_CLIENT_ROOT")
 		args := append(strings.Fields(verb)[1:], "--repo", repo)
 		bound, err := fabBinding("fab", verb, routeNew, args)

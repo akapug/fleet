@@ -26,6 +26,8 @@ Contract (ffe9106f0ef9, 43c14ea93d78):
   the fleet's (about 0.3 s when nothing changed).
 - Never writes outside <PROJECT>/.claude/.fleet-guest-state/.
 """
+# A member's computer may run Python 3.9 (a Mac ships it), which evaluates `str | None` at def time without this.
+from __future__ import annotations
 
 import json
 import math

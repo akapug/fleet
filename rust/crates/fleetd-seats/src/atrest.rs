@@ -34,6 +34,10 @@ pub enum HelperVerdict { Runs(crate::helperdoor::Runs), Ended, Unread }
 /// live process ids, and `/proc` (`fleetd_planner::census::helper_census`). `Err(why)` is UNKNOWN, never 0.
 pub type SeatHelpers = Arc<dyn Fn(&Map<String, Value>, &[i32], &Path) -> Result<usize, String> + Send + Sync>;
 
+/// One read of a seat's RUNNING helpers (`fleetd_planner::census::helpers_of`), given its register record, its live processes and the process table's root: `Ok(lines)`,
+/// one `{id, label, act, age_s, state}` per running child; `Err(why)` = the walk did not read, never an empty list.
+pub type HelperLines = Arc<dyn Fn(&Map<String, Value>, &[i32], &std::path::Path) -> Result<Vec<Value>, String> + Send + Sync>;
+
 /// The census's live Devin subagents by held session (`{session: count}` where `count > 0`) for one seat, given its
 /// register record, live process ids, and `/proc` (`fleetd_planner::census::helper_census`). `Err(why)` is UNKNOWN, never 0.
 pub type DevinSessions = Arc<dyn Fn(&Map<String, Value>, &[i32], &Path) -> Result<BTreeMap<String, u64>, String> + Send + Sync>;
@@ -143,11 +147,10 @@ pub fn turn_state(duty: &SeatsDuty, seat: &str, now: f64) -> (Option<&'static st
     (state, why)
 }
 
-/// Which of `seats` (name, record) are between two turns with no helper running, over one walk of the processes: Some(true)
-/// idle, Some(false) at work, None where that does not read, or where no process of the seat runs.
+/// Which of `seats` (name, record) are between two turns with no helper running, over one walk of the processes: Some(true) idle, Some(false) at work, None where that does not read, or where no process of the seat runs.
 pub(crate) fn idle_of<'a>(duty: &SeatsDuty, seats: &[(&'a str, &Map<String, Value>)], now: f64) -> BTreeMap<&'a str, Option<bool>> {
     if seats.is_empty() { return BTreeMap::new(); }
-    let census = duty.walk_census();
+    let census = duty.walk_census_cached();
     seats.iter().map(|&(seat, record)| {
         let idle = match turn_with(duty, seat, record, now, &census).0 {
             Some("IDLE" | "ERRORED") => {
@@ -155,7 +158,7 @@ pub(crate) fn idle_of<'a>(duty: &SeatsDuty, seats: &[(&'a str, &Map<String, Valu
                 let beside = census.rows.iter().any(|r| r.seat.as_deref() == Some(seat) && (r.child || r.headless));
                 match duty.helpers_running_with_census(record, &census) {
                     Some(n) => Some(n == 0 && !beside),
-                    None if crate::recipe::program_row(record).is_some_and(|f| matches!(f.name, "agy" | "devin")) => None,
+                    None if crate::recipe::program_row(record).is_some_and(|f| matches!(f.name, "agy" | "devin" | "pi")) => None,
                     None => Some(!beside),
                 }
             }

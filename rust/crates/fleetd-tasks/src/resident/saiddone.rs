@@ -28,15 +28,24 @@ struct Knobs {
     sentence_chars: usize,
 }
 
+/// Days of said-done ledger history folded by the resident tail (formerly `saiddone.window_days`).
+const WINDOW_DAYS: f64 = 7.0;
+/// Unstarted turns elapsed before a timed promise triggers a reminder (formerly `saiddone.remind_after_turns`).
+const REMIND_AFTER_TURNS: i64 = 3;
+/// Maximum age in seconds of a due row eligible for reminder delivery (formerly `saiddone.remind_fresh_s`).
+const REMIND_FRESH_S: f64 = 21_600.0;
+/// Maximum sentence characters quoted in a reminder DM (formerly `saiddone.sentence_chars`).
+const SENTENCE_CHARS: usize = 220;
+
 impl Knobs {
     fn of(v: &Map<String, Value>) -> Result<Knobs, String> {
-        use crate::settings::{number, switch};
+        use crate::settings::switch;
         Ok(Knobs {
             enabled: switch(v, "saiddone.enabled", true)?,
-            window_s: number(v, "saiddone.window_days", 7.0, 1.0, 60.0)? * 86_400.0,
-            remind_after_turns: number(v, "saiddone.remind_after_turns", 3.0, 0.0, 1000.0)? as i64,
-            remind_fresh_s: number(v, "saiddone.remind_fresh_s", 21_600.0, 60.0, 604_800.0)?,
-            sentence_chars: number(v, "saiddone.sentence_chars", 220.0, 40.0, 4000.0)? as usize,
+            window_s: WINDOW_DAYS * 86_400.0,
+            remind_after_turns: REMIND_AFTER_TURNS,
+            remind_fresh_s: REMIND_FRESH_S,
+            sentence_chars: SENTENCE_CHARS,
         })
     }
 }

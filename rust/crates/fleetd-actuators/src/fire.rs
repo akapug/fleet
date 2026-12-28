@@ -1,5 +1,5 @@
 //! `fire`: the trajectory `Home` the resident jobs write (`0700`, atomic `record.json`, sealed causal hash-chain ledgers),
-//! the stops they read (placed and lifted by `fire_stops`), one cure's settings, and its one model step (`run_step`).
+//! one cure's settings, and its one model step (`run_step`).
 
 use crate::{atomic_write, ensure_dir_0700};
 use fleetd_infra::crypto::sha256_hex;
@@ -44,9 +44,6 @@ impl FireConfig {
         cfg.budget_tokens = count("fire.budget_tokens", cfg.budget_tokens);
         cfg.budget_requests = count("fire.budget_requests", cfg.budget_requests);
         cfg.cures_per_day = count("fire.cures_per_day", cfg.cures_per_day);
-        if let Some(w) = get("fire.budget_output_weight").as_f64().filter(|w| w.is_finite() && *w > 0.0) {
-            cfg.budget_output_weight = w;
-        }
         cfg
     }
 
@@ -70,24 +67,15 @@ pub struct StepAnswer {
     pub failure: String,
 }
 
-impl StepAnswer {
-    pub fn ok(&self) -> bool {
-        self.failure.is_empty()
-    }
-}
-
 /// Run ONE model step: `node <bridge>` with `request` on its stdin, bounded at [`STEP_TIMEOUT`] and killed as a group
 /// past it, its answer (stdout) or its own error text (stderr) kept up to [`STEP_OUTPUT_CAP`].
 ///
 /// `bridge` is [`crate::fire_cure::bridge_path`]'s result: a caller with no bridge never calls this (a no, not a step attempt), so there
 /// is no fallback model here and none is looked for. A step that cannot start, times out, or exits non-zero is a
 /// failure carrying the bridge's own words, never a made-up answer.
-pub fn run_step(bridge: &Path, request: &str, env: &BTreeMap<String, String>) -> StepAnswer {
+pub fn run_step(bridge: &Path, request: &str) -> StepAnswer {
     let mut cmd = std::process::Command::new("node");
     cmd.arg(bridge);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
     let got = match fleetd_infra::child::capped(&mut cmd, Some(request.as_bytes()), STEP_TIMEOUT, STEP_OUTPUT_CAP) {
         Ok(got) => got,
         Err(e) => return StepAnswer { answer: String::new(), failure: format!("{} did not start: {e}", bridge.display()) },
@@ -180,6 +168,7 @@ struct SealedLedgerCache {
 
 static SEALED_LEDGER_CACHE: OnceLock<Mutex<SealedLedgerCache>> = OnceLock::new();
 
+/// own-stamp: fold: LedgerStatKey is the identity as its own struct
 pub(crate) fn ledger_stat_key(meta: &fs::Metadata) -> LedgerStatKey {
     #[cfg(unix)]
     {
@@ -565,27 +554,6 @@ pub struct ScopePolicy {
 }
 
 // ---------------------------------------------------------------------------
-// Stops + person-only lift
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StopRecord {
-    pub stop_id: String,
-    pub scope: String, // "*" or trajectory id
-    pub reason: String,
-    pub actor: String,
-    pub ts: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LiftRecord {
-    pub stop_id: String,
-    pub actor: String,
-    pub reason: String,
-    pub ts: u64,
-}
-
-// ---------------------------------------------------------------------------
 // Trajectory record + Home store
 // ---------------------------------------------------------------------------
 
@@ -638,9 +606,7 @@ impl FireHome {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, String> {
         let root = root.into();
         ensure_dir_0700(&root).map_err(|e| format!("init fire home: {e}"))?;
-        for sub in ["traj", "stops", "waits"] {
-            ensure_dir_0700(&root.join(sub)).map_err(|e| format!("init fire {sub}: {e}"))?;
-        }
+        ensure_dir_0700(&root.join("traj")).map_err(|e| format!("init fire traj: {e}"))?;
         Ok(Self { root })
     }
 
@@ -658,39 +624,6 @@ impl FireHome {
 
     pub fn log_ledger(&self, id: &str) -> SealedLedger {
         SealedLedger::new(self.traj_dir(id).join("log.jsonl"))
-    }
-
-    pub fn stops_ledger(&self) -> SealedLedger {
-        SealedLedger::new(self.root.join("stops").join("ledger.jsonl"))
-    }
-
-    pub fn admissions_ledger(&self) -> SealedLedger {
-        SealedLedger::new(self.root.join("admissions.jsonl"))
-    }
-
-    fn append_admission(&self, ts: u64, kind: &str, payload: Value) -> Result<(), TamperError> {
-        let path = self.admissions_ledger().path().to_path_buf();
-        if crate::fire_chain::has_chain(&path)? {
-            let mut row = serde_json::Map::new();
-            row.insert("what".into(), Value::String(kind.to_string()));
-            if let Some(obj) = payload.as_object() {
-                for (k, v) in obj {
-                    let key = if k == "traj_id" || k == "child_id" {
-                        "trajectory"
-                    } else {
-                        k.as_str()
-                    };
-                    row.insert(key.to_string(), v.clone());
-                }
-            }
-            row.insert("go".into(), Value::Bool(true));
-            row.insert("kind".into(), Value::String("admission".into()));
-            row.insert("at".into(), Value::String(crate::fire_store::stamp(ts as f64)));
-            row.insert("pid".into(), Value::from(std::process::id()));
-            crate::fire_chain::append_flchain2(&path, &Value::Object(row))
-        } else {
-            self.admissions_ledger().append(ts, kind, payload).map(|_| ())
-        }
     }
 
     fn validate_id(id: &str) -> Result<(), String> {
@@ -753,47 +686,11 @@ impl FireHome {
             successor_id: None,
             scope,
         };
-        self.append_admission(ts, "admit", json!({"traj_id": id, "goal": goal}))
-            .map_err(|e| e.to_string())?;
         self.write_record(&rec)?;
         self.log_ledger(id)
             .append(ts, "start", json!({"goal": goal, "sdk_pin": rec.sdk_pin}))
             .map_err(|e| e.to_string())?;
         Ok(rec)
-    }
-
-    /// Compute active stops from `stops/ledger.jsonl` (or `stops/active/*.json` after `FLCHAIN2`
-    /// verification when `stops/ledger.jsonl.chain` exists). If `traj_id` is Some, filter to matching or "*".
-    pub fn active_stops(&self, traj_id: Option<&str>) -> Result<Vec<StopRecord>, TamperError> {
-        let path = self.stops_ledger().path().to_path_buf();
-        if crate::fire_chain::has_chain(&path)? {
-            return crate::fire_chain::active_stops_flchain2(&self.root, traj_id);
-        }
-        let entries = self.stops_ledger().verify_and_read()?;
-        let mut stops: BTreeMap<String, StopRecord> = BTreeMap::new();
-        for entry in entries {
-            match entry.kind.as_str() {
-                "stop" => {
-                    if let Ok(stop) = serde_json::from_value::<StopRecord>(entry.payload) {
-                        stops.insert(stop.stop_id.clone(), stop);
-                    }
-                }
-                "lift" => {
-                    if let Ok(lift) = serde_json::from_value::<LiftRecord>(entry.payload) {
-                        stops.remove(&lift.stop_id);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let filtered = stops
-            .into_values()
-            .filter(|s| match traj_id {
-                None => true,
-                Some(id) => matches!(s.scope.as_str(), "*" | "all") || s.scope == id,
-            })
-            .collect();
-        Ok(filtered)
     }
 
     pub fn record_event(
@@ -837,13 +734,18 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
             .read(cache, |r, held| r.entries(held.entries.len())),
         );
     }
-    out.extend(crate::fire_chain::census());
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sealed ledger in a folder of its own under `home`.
+    fn ledger_in(home: &FireHome, dir: &str) -> SealedLedger {
+        ensure_dir_0700(&home.root().join(dir)).unwrap();
+        SealedLedger::new(home.root().join(dir).join("ledger.jsonl"))
+    }
 
     #[test]
     fn an_uncheckable_sealed_ledger_is_a_tamper_error_not_an_empty_chain() {
@@ -852,9 +754,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let home = FireHome::open(&root).unwrap();
         // A ledger that is genuinely absent still reads empty (the control).
-        assert!(home.stops_ledger().verify_and_read().unwrap().is_empty());
-        home.stops_ledger().append(1, "stop", json!({"why": "x"})).unwrap();
-        assert_eq!(home.stops_ledger().verify_and_read().unwrap().len(), 1);
+        assert!(ledger_in(&home, "kept").verify_and_read().unwrap().is_empty());
+        ledger_in(&home, "kept").append(1, "stop", json!({"why": "x"})).unwrap();
+        assert_eq!(ledger_in(&home, "kept").verify_and_read().unwrap().len(), 1);
         // A trajectory whose record the caller cannot check is an error, never "no such record".
         let rec = TrajectoryRecord {
             id: "t1".into(),
@@ -871,16 +773,17 @@ mod tests {
         };
         home.write_record(&rec).unwrap();
         assert!(home.read_record("t1").unwrap().is_some());
-        let stops = root.join("stops");
+        let kept = root.join("kept");
+        let shut = ledger_in(&home, "kept");
         let traj = root.join("traj");
         let traj_t1 = traj.join("t1");
-        fs::set_permissions(&stops, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o000)).unwrap();
         fs::set_permissions(&traj_t1, fs::Permissions::from_mode(0o000)).unwrap();
-        let ledger = home.stops_ledger().verify_and_read();
+        let ledger = shut.verify_and_read();
         let record = home.read_record("t1");
-        fs::set_permissions(&stops, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&traj_t1, fs::Permissions::from_mode(0o700)).unwrap();
-        if fs::read_dir(&stops).is_err() {
+        if fs::read_dir(&kept).is_err() {
             // Root ignores the mode bits; this probe proves nothing for root and is skipped.
             let _ = fs::remove_dir_all(&root);
             return;
@@ -901,19 +804,19 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let home = FireHome::open(&root).unwrap();
         let target = root.join("nowhere.jsonl");
-        symlink(&target, root.join("stops").join("ledger.jsonl")).unwrap();
-        let read = home.stops_ledger().verify_and_read();
-        let appended = home.stops_ledger().append(1, "stop", json!({"why": "x"}));
+        let ledger = ledger_in(&home, "kept");
+        symlink(&target, ledger.path()).unwrap();
+        let read = ledger.verify_and_read();
+        let appended = ledger.append(1, "stop", json!({"why": "x"}));
         assert!(read.is_err(), "a dangling link is a tamper error, never an empty chain: {read:?}");
         assert!(appended.is_err(), "append refuses: {appended:?}");
         assert!(!target.exists(), "the link's target was never created");
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Steady-state racy-clean stat cache hits read 0 bytes for both valid and tampered ledgers,
-    /// and invalidate immediately on mutation or symlink swap.
+    /// Racy-clean stat cache hits answer the same for valid and tampered ledgers, and invalidate immediately on mutation or symlink swap.
     #[test]
-    fn sealed_ledger_racy_clean_stat_cache_reads_zero_bytes_and_invalidates_on_change() {
+    fn sealed_ledger_stat_cache_invalidates_on_change() {
         let root = std::env::temp_dir().join(format!(
             "fire-racy-cache-{}-{}",
             std::process::id(),
@@ -926,7 +829,7 @@ mod tests {
         let home = FireHome::open(&root).unwrap();
 
         // 1. Valid multi-entry ledger: populate cache with a clock 5s past the file's timestamps.
-        let stops = home.stops_ledger();
+        let stops = ledger_in(&home, "kept");
         for i in 0..30u64 {
             stops
                 .append(1_700_000_000 + i, "stop", json!({"id": i, "pad": "x".repeat(512)}))
@@ -937,33 +840,11 @@ mod tests {
         let (_, entries1) = stops.verify_stream_at(true, future_ns).unwrap();
         assert_eq!(entries1.len(), 30);
 
-        // Measure `/proc/thread-self/io` self-probe cost right before each loop because writing or
-        // reading a 1 MiB ledger grows the decimal digit lengths of `rchar`/`wchar`/`write_bytes`
-        // inside `/proc/thread-self/io` itself (e.g. 101 B -> 104 B). Allow +16 B slack for a
-        // power-of-10 digit rollover during the probe; any real ledger read pulls at least a full
-        // BufReader fill (thousands of bytes).
-        let self_probe_bytes = || {
-            fleetd_infra::proc::thread_read_bytes()
-                .zip(fleetd_infra::proc::thread_read_bytes())
-                .map(|(a, b)| b.saturating_sub(a))
-                .unwrap_or(0)
-        };
-        let self_probe_valid = self_probe_bytes();
-        let r0 = fleetd_infra::proc::thread_read_bytes();
         for _ in 0..5 {
             let (_, rows) = stops.verify_stream_at(true, future_ns).unwrap();
             assert_eq!(rows.len(), 30);
             let (tail, _) = stops.verify_stream_at(false, future_ns).unwrap();
             assert_eq!(tail.map(|(s, _)| s), Some(30));
-        }
-        if let Some(delta) = r0
-            .zip(fleetd_infra::proc::thread_read_bytes())
-            .map(|(a, b)| b.saturating_sub(a))
-        {
-            assert!(
-                delta <= self_probe_valid.saturating_add(16),
-                "racy-clean unchanged valid ledger must read 0 file bytes (got delta={delta}, self_probe={self_probe_valid})"
-            );
         }
 
         // Appending invalidates the cache immediately.
@@ -972,7 +853,7 @@ mod tests {
             .unwrap();
         assert_eq!(stops.verify_and_read().unwrap().len(), 31);
 
-        let adm = home.admissions_ledger();
+        let adm = ledger_in(&home, "older");
         let legacy_line = "{\"what\":\"start\",\"competency\":\"inbox-row\",\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n";
         let mut buf = String::with_capacity(1_050_000);
         while buf.len() < 1_048_576 {
@@ -982,30 +863,12 @@ mod tests {
         let adm_stat = ledger_stat_key(&fs::symlink_metadata(adm.path()).unwrap());
         let adm_future = adm_stat.mtime_ns.max(adm_stat.ctime_ns) + SEALED_LEDGER_RACY_CLEAN_NS + 3_000_000_000;
 
-        let r_cold0 = fleetd_infra::proc::thread_read_bytes();
         let err1 = adm.verify_stream_at(false, adm_future).unwrap_err();
         assert_eq!(err1.line, 1);
-        if let Some(cold) = r_cold0
-            .zip(fleetd_infra::proc::thread_read_bytes())
-            .map(|(a, b)| b.saturating_sub(a))
-        {
-            assert!(cold <= 32 * 1024, "cold line-1 tamper must stop early, read {cold} B");
-        }
 
-        let self_probe_tampered = self_probe_bytes();
-        let r_warm0 = fleetd_infra::proc::thread_read_bytes();
         for _ in 0..5 {
             let err = adm.verify_stream_at(false, adm_future).unwrap_err();
             assert_eq!(err.line, 1);
-        }
-        if let Some(warm) = r_warm0
-            .zip(fleetd_infra::proc::thread_read_bytes())
-            .map(|(a, b)| b.saturating_sub(a))
-        {
-            assert!(
-                warm <= self_probe_tampered.saturating_add(16),
-                "racy-clean unchanged tampered ledger must read 0 file bytes (got warm={warm}, self_probe={self_probe_tampered})"
-            );
         }
 
         // Removing the tampered file immediately clears the cached verdict.

@@ -17,27 +17,26 @@ func TestEveryClientParsedVerbRefusesAMadeUpFlag(t *testing.T) {
 	cases := []struct {
 		verb  string
 		words []string
-		old   bool // the handler declines the spelling: it answers not-yet by its verb and flags
 	}{
-		{"fleet chat join", []string{"chat", "join"}, false},
-		{"fleet chat pending", []string{"chat", "pending"}, false},
-		{"fleet chat rooms", []string{"chat", "rooms"}, false},
-		{"fleet chat wait", []string{"chat", "wait"}, false},
-		{"fleet chat read", []string{"chat", "read", "--room", "r"}, false},
-		{"fleet chat seat rename", []string{"chat", "seat", "rename", "a"}, false},
-		{"fleet chat seat rename", []string{"chat", "seat", "rename"}, false},
-		{"fleet chat seat disown", []string{"chat", "seat", "disown", "a"}, false},
-		{"fleet chat search", []string{"chat", "search", "x"}, true},
-		{"fleet identity grant", []string{"identity", "grant"}, false},
-		{"fleet identity grant", append([]string{"identity", "grant"}, grantArgs()...), false},
-		{"fleet identity reconcile", []string{"identity", "reconcile"}, false},
-		{"fleet identity reconcile", []string{"identity", "reconcile", "--name", "legacy", "--public-key", strings.Repeat("a", 64), "--role", "integrator", "--key", "upgrade"}, false},
-		{"fleet chat verify", []string{"chat", "verify"}, false},
-		{"fleet chat verify", []string{"chat", "verify", "--room", "r"}, false},
-		{"fleet chat transport", []string{"chat", "transport"}, false},
-		{"fleet chat transport", []string{"chat", "transport", "status"}, false},
-		{"fleet help", []string{"help"}, false},
-		{"fleet help", []string{"help", "chat"}, false},
+		{"fleet chat join", []string{"chat", "join"}},
+		{"fleet chat pending", []string{"chat", "pending"}},
+		{"fleet chat rooms", []string{"chat", "rooms"}},
+		{"fleet chat wait", []string{"chat", "wait"}},
+		{"fleet chat read", []string{"chat", "read", "--room", "r"}},
+		{"fleet chat seat rename", []string{"chat", "seat", "rename", "a"}},
+		{"fleet chat seat rename", []string{"chat", "seat", "rename"}},
+		{"fleet chat seat disown", []string{"chat", "seat", "disown", "a"}},
+		{"fleet chat search", []string{"chat", "search", "x"}},
+		{"fleet identity grant", []string{"identity", "grant"}},
+		{"fleet identity grant", append([]string{"identity", "grant"}, grantArgs()...)},
+		{"fleet identity reconcile", []string{"identity", "reconcile"}},
+		{"fleet identity reconcile", []string{"identity", "reconcile", "--name", "legacy", "--public-key", strings.Repeat("a", 64), "--role", "integrator", "--key", "upgrade"}},
+		{"fleet chat verify", []string{"chat", "verify"}},
+		{"fleet chat verify", []string{"chat", "verify", "--room", "r"}},
+		{"fleet chat transport", []string{"chat", "transport"}},
+		{"fleet chat transport", []string{"chat", "transport", "status"}},
+		{"fleet help", []string{"help"}},
+		{"fleet help", []string{"help", "chat"}},
 	}
 	for _, c := range cases {
 		routes[c.verb] = routeNew
@@ -48,11 +47,7 @@ func TestEveryClientParsedVerbRefusesAMadeUpFlag(t *testing.T) {
 		for _, flag := range []string{madeUp, oneDash} {
 			args := append(append([]string{}, c.words...), flag)
 			out, stderr, code := runEntry(t, t.TempDir(), entry, key, args...)
-			if c.old && !answeredNotYet(out, stderr, code, c.verb+" "+flag) {
-				t.Errorf("%q: want not-yet naming %s, got code=%d out=%q err=%q", args, flag, code, out, stderr)
-				continue
-			}
-			if code != 2 || !strings.Contains(stderr, strings.TrimLeft(flag, "-")) {
+			if code != 2 || strings.Contains(stderr, "not in fleet 0.1") || !strings.Contains(stderr, strings.TrimLeft(flag, "-")) {
 				t.Errorf("%q: want exit 2 naming %s, got code=%d out=%q err=%q", args, flag, code, out, stderr)
 			}
 		}

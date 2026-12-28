@@ -4,7 +4,12 @@ What Fleet may do on your machine, what it writes, who can reach it and what it 
 
 ## What an agent may do
 
-**Agents start with permission prompts off.** Fleet starts Claude Code with `--permission-mode bypassPermissions`, and other agent programs with their own no-approval flags. To change it for Claude Code: `fleet settings set seat.launch_permission_mode manual --because "ask me first"`. Hook rules catch accidents. They are not a sandbox, so run Fleet only where you would run the agent itself.
+**Agents start with permission prompts off.** How a Claude Code agent starts depends on one thing: whether you have accepted Claude Code's own page about skipped permission prompts in that agent's settings folder. Fleet never accepts it for you.
+
+- **Not accepted**, as in every new folder: Fleet starts it with `--allowedTools`, the list in `seat.dont_ask_tools`, and `--permission-mode dontAsk`. It may read and edit files and run `fleet`, `fab`, everyday `git` and a few reading commands such as `ls` and `grep`. Claude Code refuses everything else and asks nobody. `fleet settings get seat.dont_ask_tools` prints the list. It is not a sandbox: `fab` runs any command as a job.
+- **Accepted**, or when Fleet cannot read the answer in that folder: Fleet starts it with `--permission-mode bypassPermissions`. It can run any command you can.
+
+Other agent programs start with their own no-approval flags and can run any command you can. To be asked first in Claude Code: `fleet settings set seat.launch_permission_mode manual --because "ask me first"`. A `--permission-mode MODE` in an agent's own start line replaces that setting, but not the rule above, and not a stricter mode that `seats.role_traits` gives the agent. Hook rules catch accidents. They are not a sandbox, so run Fleet only where you would run the agent itself.
 
 [Hook rules](../rules/README.md) are checks that Fleet runs before an agent acts. They stop a forced push to `main`, a hard reset that loses work, or a private key sent to a website, among others. The agent reads why, and what to do instead. Some are on by default and the rest are opt-in.
 

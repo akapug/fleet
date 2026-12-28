@@ -506,10 +506,10 @@ pub fn booked_mem_gb(row: &NodeHoldRow) -> Option<u32> { booked_u32(row, "mem_gb
 struct HoldFileState { holds: BTreeMap<String, NodeHoldRow> }
 
 fn hold_key(executor_id: &str, node_id: &str) -> String { format!("{executor_id}\0{node_id}") }
-fn active_maint_doc(row: &NodeHoldRow, now_s: i64) -> Option<MaintMetadata> { (row.book.is_none() && row.until > now_s).then(|| parse_maint_metadata(&row.reason)).flatten() }
 fn unbooked_hold_row(executor_id: &str, node_id: &str, until: i64, reason: String) -> NodeHoldRow {
     NodeHoldRow { executor_id: executor_id.to_owned(), node_id: node_id.to_owned(), until, reason, book: None }
 }
+fn active_maint_doc(row: &NodeHoldRow, now_s: i64) -> Option<MaintMetadata> { (row.book.is_none() && row.until > now_s).then(|| parse_maint_metadata(&row.reason)).flatten() }
 
 /// Durable, lock-guarded, fail-closed store for `node_holds`.
 ///
@@ -551,29 +551,24 @@ impl HoldStore {
 
     fn read_locked<R>(&self, f: impl FnOnce(&HoldFileState) -> R) -> Result<R, FabError> { let _guard = self.lock()?; Ok(f(&self.load_unlocked()?)) }
 
-    fn mutate_locked<R>(&self, f: impl FnOnce(&mut HoldFileState) -> Result<(R, bool), FabError>) -> Result<R, FabError> {
-        let _guard = self.lock()?;
-        let mut state = self.load_unlocked()?;
-        let (out, dirty) = f(&mut state)?;
-        if dirty { self.save_unlocked(&state)?; }
-        Ok(out)
-    }
-
     /// Check whether `(executor_id, node_id)` has an active hold at `now_s`.
     pub fn is_admission_held(&self, executor_id: &str, node_id: &str, now_s: i64) -> Result<bool, FabError> {
         let key = hold_key(executor_id, node_id);
         self.read_locked(|state| state.holds.get(&key).is_some_and(|r| r.until > now_s))
     }
 
+    /// Insert or replace a hold row (the lifecycle tests set one).
+    pub fn put_raw_hold(&self, row: NodeHoldRow) -> Result<(), FabError> {
+        let _guard = self.lock()?;
+        let mut state = self.load_unlocked()?;
+        state.holds.insert(hold_key(&row.executor_id, &row.node_id), row);
+        self.save_unlocked(&state)
+    }
+
     /// Read the current hold row (if any), regardless of expiry.
     pub fn get_hold(&self, executor_id: &str, node_id: &str) -> Result<Option<NodeHoldRow>, FabError> {
         let key = hold_key(executor_id, node_id);
         self.read_locked(|state| state.holds.get(&key).cloned())
-    }
-
-    /// Insert or replace a raw hold row (the lifecycle tests set one).
-    pub fn put_raw_hold(&self, row: NodeHoldRow) -> Result<(), FabError> {
-        self.mutate_locked(|state| { state.holds.insert(hold_key(&row.executor_id, &row.node_id), row); Ok(((), true)) })
     }
 
     fn with_power_state<R>(&self, f: impl FnOnce(&mut HoldFileState) -> Result<(R, bool), PowerUnsafe>) -> Result<R, PowerUnsafe> {

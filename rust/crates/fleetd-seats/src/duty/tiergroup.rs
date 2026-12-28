@@ -192,11 +192,20 @@ fn placed_tab(around: &Around, host: &dyn PaneHost, mut last: Option<Place>, had
         None => (plan.by_hand.then(|| "its tab stays in the group a hand put it in".to_owned()), None),
         Some(to) => match host.move_tab(key, &now, to) {
             Err(err) => return (last, Err(err)),
-            Ok(after) => (Some(match to {
-                _ if plan.by_hand => "its tab went into the group a hand had put it in".to_owned(),
-                GroupMove::Into(_) => format!("its tab went into the group of its tier, {tier}"),
-                GroupMove::Beside { .. } => format!("its tab opened a group for its tier, {tier}"),
-            }), Some(after)),
+            Ok(after) => {
+                let base_msg = match to {
+                    _ if plan.by_hand => "its tab went into the group a hand had put it in".to_owned(),
+                    GroupMove::Into(_) => format!("its tab went into the group of its tier, {tier}"),
+                    GroupMove::Beside { .. } => format!("its tab opened a group for its tier, {tier}"),
+                };
+                let mate_count = after.of(key).map(|at| mates(at, key).len()).unwrap_or(0);
+                let said = if mate_count == 0 {
+                    format!("{base_msg}. In the sidebar under: {tier}")
+                } else {
+                    base_msg
+                };
+                (Some(said), Some(after))
+            },
         },
     };
     let mates = after.as_ref().unwrap_or(&now).of(key).map(|at| mates(at, key)).unwrap_or_default();

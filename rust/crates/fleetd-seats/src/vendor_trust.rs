@@ -152,13 +152,49 @@ fn save_trust(
 
 pub fn launch_target(start: &recipe::Start) -> Result<PathBuf, Error> {
     let cwd = start.cwd.as_str();
-    let line = (1..start.argv.len().saturating_sub(1)).find_map(|i| {
-        (start.argv[i] == "-c"
-            && matches!(Path::new(&start.argv[i - 1]).file_name().and_then(|n| n.to_str()), Some("sh" | "bash" | "dash")))
-            .then_some(start.argv[i + 1].as_str())
-    });
     let mut folder: Option<PathBuf> = None;
-    if let Some(line) = line {
+    if start.argv.len() >= 11
+        && start.argv[1] == "-n"
+        && start.argv[2] == "-u"
+        && start.argv[4] == "--"
+        && start.argv[6] == "seat-exec"
+    {
+        let bad = "the launch line's cd is not one clean absolute folder; its launch folder is unknown";
+        let mut pos = 7;
+        while pos < start.argv.len() {
+            match start.argv[pos].as_str() {
+                "--" => break,
+                "--chdir" => {
+                    let Some(dir) = start.argv.get(pos + 1) else { return Err(Error::refused(bad)); };
+                    if !Path::new(dir).is_absolute() || dir.contains('\0') {
+                        return Err(Error::refused(bad));
+                    }
+                    folder = Some(real_or(Path::new(dir)));
+                    pos += 2;
+                }
+                "--uid" | "--env" => pos += 2,
+                _ => break,
+            }
+        }
+    }
+    for i in 1..start.argv.len().saturating_sub(1) {
+        if start.argv[i] != "-c"
+            || !matches!(Path::new(&start.argv[i - 1]).file_name().and_then(|n| n.to_str()), Some("sh" | "bash" | "dash"))
+        {
+            continue;
+        }
+        let line = start.argv[i + 1].as_str();
+        if line == recipe::ISOLATED_CHDIR_SH {
+            let bad = "the launch line's cd is not one clean absolute folder; its launch folder is unknown";
+            let Some(dir) = start.argv.get(i + 3).filter(|_| start.argv.get(i + 2).map(String::as_str) == Some("sh")) else {
+                return Err(Error::refused(bad));
+            };
+            if !Path::new(dir).is_absolute() || dir.contains('\0') {
+                return Err(Error::refused(bad));
+            }
+            folder = Some(real_or(Path::new(dir)));
+            continue;
+        }
         let words = recipe::split_words(line)
             .map_err(|e| Error::refused(format!("the launch line does not parse ({e}); its launch folder is unknown")))?;
         if words.first().map(String::as_str) == Some("cd") {
@@ -168,6 +204,7 @@ pub fn launch_target(start: &recipe::Start) -> Result<PathBuf, Error> {
             }
             folder = realpath(Path::new(&words[1]));
         }
+        break;
     }
     if !Path::new(cwd).is_absolute() {
         return folder.ok_or_else(|| Error::refused("the start names no absolute launch folder"));
@@ -376,7 +413,8 @@ pub fn opencode_config_dir(
     let seat = rstr(record, "seat").unwrap_or("");
     if !is_seat_word(seat) { return Err(Error::refused(format!("opencode config: {seat:?} is no seat name"))); }
     let root = fs::canonicalize(seats_root).map_err(|e| Error::refused(format!("opencode config seats root {} cannot be resolved: {e}", seats_root.display())))?;
-    let target = root.join(seat).join("opencode").join("config");
+    let global = seats_root.parent().unwrap_or(seats_root);
+    let target = crate::opencodestore::seat_folder(global, &root, seat).join("opencode").join("config");
     home::create_private_dir(&target).map_err(|e| Error::refused(format!("opencode config dir {} cannot be prepared inside the seat's own folder: {e}", target.display())))?;
     let real = fs::canonicalize(&target).map_err(|e| Error::refused(format!("opencode config dir {} cannot be resolved: {e}", target.display())))?;
     if real != target {

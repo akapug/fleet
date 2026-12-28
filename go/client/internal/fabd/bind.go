@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,9 +19,12 @@ import (
 // The returned error's text is what the caller prints before exit 1 — the
 // no-binding case carries client.py's own "fab: no fabd bound" line.
 func Bind(clientRoot string) (*Binding, error) {
-	root := clientRoot
+	return bind(clientRoot, os.Getenv)
+}
+
+func bind(root string, getenv func(string) string) (*Binding, error) {
 	if root == "" {
-		root = os.Getenv("FABD_CLIENT_ROOT")
+		root = getenv("FABD_CLIENT_ROOT")
 	}
 	var conf map[string]any
 	if root != "" {
@@ -36,23 +40,34 @@ func Bind(clientRoot string) (*Binding, error) {
 		if err := dec.Decode(&conf); err != nil {
 			return nil, err
 		}
-		if dec.More() {
+		if conf == nil {
+			return nil, errors.New("fabd-client.json must be a JSON object")
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
 			return nil, errors.New("fabd-client.json has trailing data")
 		}
 	}
-	socketPath := firstNonEmpty(os.Getenv("FABD_SOCKET"), confString(conf, "socket"))
-	tokenFile := firstNonEmpty(os.Getenv("FABD_TOKEN_FILE"), confString(conf, "token_file"))
-	project := firstNonEmpty(os.Getenv("FABD_PROJECT"), confString(conf, "project"))
-	repo := firstNonEmpty(os.Getenv("FABD_REPO"), confString(conf, "repo"))
+	socketPath := firstNonEmpty(getenv("FABD_SOCKET"), Str(conf["socket"]))
+	tokenFile := firstNonEmpty(getenv("FABD_TOKEN_FILE"), Str(conf["token_file"]))
+	project := firstNonEmpty(getenv("FABD_PROJECT"), Str(conf["project"]))
+	repo := firstNonEmpty(getenv("FABD_REPO"), Str(conf["repo"]))
 
 	if gw, ok := conf["gateway"].(map[string]any); ok && len(gw) > 0 && socketPath == "" {
+		if marked, _ := gw["fabd_place"].(bool); marked {
+			resolved, err := placeDoor(gw, filepath.Join(root, "fabd-client.json"), nil)
+			if err != nil {
+				return nil, err
+			}
+			gw = resolved
+		}
 		door, err := doorFromConf(gw, root)
 		if err != nil {
 			return nil, err
 		}
 		return &Binding{Project: project, Repo: repo, Gateway: door}, nil
 	}
-	if identity := confString(conf, "identity"); socketPath != "" && identity != "" && tokenFile == "" {
+	if identity := Str(conf["identity"]); socketPath != "" && identity != "" && tokenFile == "" {
 		return &Binding{Socket: socketPath, Identity: joinUnder(root, identity), Project: project, Repo: repo}, nil
 	}
 	if socketPath == "" || tokenFile == "" {
@@ -76,14 +91,6 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func confString(conf map[string]any, key string) string {
-	if conf == nil {
-		return ""
-	}
-	s, _ := conf[key].(string)
-	return s
 }
 
 // Door is the gateway half of a binding — client.py's conf["gateway"] plus
@@ -137,6 +144,12 @@ func doorFromConf(gw map[string]any, root string) (*Door, error) {
 	door.DoorRememberS = confSetting(gw, "door_remember_s", shippedDoorRememberS)
 	if door.User, err = need("user"); err != nil {
 		return nil, err
+	}
+	if strings.HasPrefix(door.User, "-") || strings.ContainsAny(door.User, " \t\r\n\x00") {
+		return nil, fmt.Errorf("fabd-client.json gateway has invalid user %q", door.User)
+	}
+	if strings.HasPrefix(door.Host, "-") || strings.ContainsAny(door.Host, " \t\r\n\x00") {
+		return nil, fmt.Errorf("fabd-client.json gateway has invalid host %q", door.Host)
 	}
 	// port arrives as a JSON number or a string; str() of either is the -p arg.
 	switch p := gw["port"].(type) {
@@ -196,22 +209,11 @@ func absJoinUnder(root, name string) string {
 // confInt reads a JSON number field as int, the way "%d" formatting and
 // truthiness checks in client.py consume it.
 func confInt(m map[string]any, key string) int64 {
-	switch v := m[key].(type) {
-	case json.Number:
-		if i, err := v.Int64(); err == nil {
-			return i
-		}
-		if f, err := v.Float64(); err == nil {
-			return int64(f)
-		}
-	case float64:
-		return int64(v)
-	case int:
-		return int64(v)
-	case int64:
-		return v
-	case string:
-		if i, err := strconv.ParseInt(v, 10, 64); err == nil {
+	if n, ok := NumIntOK(m[key]); ok {
+		return n
+	}
+	if s, ok := m[key].(string); ok {
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
 			return i
 		}
 	}

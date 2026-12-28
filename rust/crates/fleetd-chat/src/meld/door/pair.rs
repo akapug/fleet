@@ -93,7 +93,7 @@ impl Door<'_> {
         let cut = super::ahead(args).iter().position(|a| a == "--say").unwrap_or(args.len());
         let (peer, topic) = (args[0].clone(), super::text_of(&args[1..cut]));
         let said = if cut < args.len() {
-            let said = crate::postop::one_body(args[cut + 1..].join(" "), body, &format!("{} standing", self.via))?;
+            let said = crate::postop::one_body(args[cut + 1..].join(" "), body, &format!("{} standing", self.via), None, false)?;
             if said.trim_matches(py_space).is_empty() {
                 return Err(self.refuse("standing_say_empty", &[kv("via", &self.via), kv("peer", safe(&peer))]));
             }

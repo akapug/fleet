@@ -8,7 +8,7 @@ Examples:
 - [file_write.ts](file_write.ts) protects host files and stops git commands that destroy uncommitted work.
 - [credential_read.ts](credential_read.ts) refuses a command that sends a private key or secrets file over the network.
 - [stash_lane.ts](stash_lane.ts) stops an agent from taking another lane's stashed work.
-- [pkill_pattern.ts](pkill_pattern.ts) refuses a `pkill` pattern that would hit far more than intended.
+- [pkill_pattern.ts](pkill_pattern.ts) refuses a `pkill` pattern that would hit far more than intended, and a `kill` that would end every program of the account.
 
 ## How they run
 

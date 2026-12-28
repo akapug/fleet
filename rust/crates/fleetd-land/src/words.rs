@@ -69,7 +69,7 @@ pub const UNDO: &str = "usage: fleet land undo CHANGE|SHA [--read-first] WHY... 
 /// Printed under a successful undo when the take-out holds the lane read-first for its next entry.
 pub const UNDO_READ_FIRST: &str = "held read-first: its lane's next entry waits until another family runs fleet land read SHA on the new tip";
 
-pub const READ: &str = "usage: fleet land read SHA [--area FOLDER] [WORDS...] [--repo DIR]\n       fleet land read SHA --no [--hand SEAT] WHY... [--repo DIR]\n       fleet land read SHA --hand [--repo DIR]\nWith --no, a seat of another family than the author's holds exactly this commit, and one that is the same change after a merge of main: the door refuses it until there is a newer commit, or a later yes, or, where it is not read first anyway, its author enters it with --because. On a flagged change already on main, --no records a finding so it stays on console Work until KEEP or TAKE OUT (a cure still goes as a child commit, or fleet land unread fix). Every finding names its hand: the reader cures what it finds by default (or SEAT when --hand SEAT is given), unless another seat — such as the author — already claimed the hand first; a second seat starting on it is told in one line who has it.\nWith --hand alone, this seat claims the hand to cure findings on SHA (before a finding is posted, or on a landed change); if another seat already has it, it refuses with one line naming who has it.\nWith --area it says that this seat has read that area of the project whole, as it stands at that commit of main. Without, it says, here and with your words in the project's room, that this seat has read exactly this commit, whose failure would be silent or permanent. It counts from a seat of another family than the author's, both by their seat records. Where no record and no \"families\" of the project's row names the author's, two such seats of two different families read it. It may be said before the commit is handed in: then name all 40 signs. A change that was refused only for that then goes in by itself. Say what you opened, as FILE:LINE or \"nothing found in FILE\": words that name no file count all the same, and are recorded as BARE.";
+pub const READ: &str = "usage: fleet land read SHA [--area FOLDER] [WORDS...] [--repo DIR]\n       fleet land read SHA --no [--not-live] [--hand SEAT] WHY... [--repo DIR]\n       fleet land read SHA --hand [--repo DIR]\nWith --no, a seat of another family than the author's holds exactly this commit, and one that is the same change after a merge of main: the door refuses it until there is a newer commit, or a later yes, or, where it is not read first anyway, its author enters it with --because. On a flagged change already on main, --no records a finding so it stays on console Work until KEEP or TAKE OUT (a cure still goes as a child commit, or fleet land unread fix). Every finding names its hand: the reader cures what it finds by default (or SEAT when --hand SEAT is given), unless another seat — such as the author — already claimed the hand first; a second seat starting on it is told in one line who has it.\nWith --no --not-live, no version that holds SHA goes live either, whether it is flagged or not, and one still on trial goes back: for a fault that would do harm once it runs. Every other version goes. It ends by itself: with the cure (fleet land unread fix SHA COMMIT WHY names it), with SHA taken out of main, or after 6 hours. A --no without it holds no version back.\nWith --hand alone, this seat claims the hand to cure findings on SHA (before a finding is posted, or on a landed change); if another seat already has it, it refuses with one line naming who has it.\nWith --area it says that this seat has read that area of the project whole, as it stands at that commit of main. Without, it says, here and with your words in the project's room, that this seat has read exactly this commit, whose failure would be silent or permanent. It counts from a seat of another family than the author's, both by their seat records. Where no record and no \"families\" of the project's row names the author's, two such seats of two different families read it. It may be said before the commit is handed in: then name all 40 signs. A change that was refused only for that then goes in by itself. Say what you opened, as FILE:LINE or \"nothing found in FILE\": words that name no file count all the same, and are recorded as BARE.";
 
 pub const READ_BARE: &str = "it counts, and is recorded as BARE: say what you opened, as fleet land read SHA \"FILE:LINE what you saw\" or \"nothing found in FILE\"";
 
@@ -136,9 +136,9 @@ pub fn say(project: &Project, change: &Change, entered: &Entered, ms: u64, words
             return (true, vec![format!("in, through {by}: {who} is on {} of {} by {}, which has all of it", project.trunk, project.name, l.place.commit), format!("if {by} is taken out, {} goes with it and the log says so; it then enters again as it is", change.id.0)]);
         }
         Entered::Landed(l) => {
-            let mut out = vec![format!("landed {} on {} of {} in {ms} ms: {who}", l.place.commit, project.trunk, project.name)];
+            let mut out = vec![format!("landed {} on {} of {} in {ms} ms: {who} (later: fleet land where {})", l.place.commit, project.trunk, project.name, &l.place.commit.as_str()[..12])];
             if l.unread && !l.touched.dangers.is_empty() {
-                let dangers = l.touched.danger_labels();
+                let dangers = l.touched.human_labels();
                 out.push(format!("flagged unread ({}): stands in console Work \"Changes you can take out\"; another family is asked to read it first rank", dangers.join(", ")));
             }
             for w in &l.waited {
@@ -153,6 +153,10 @@ pub fn say(project: &Project, change: &Change, entered: &Entered, ms: u64, words
                 out.push(crate::behind::OWN.into());
             } else if !l.chosen.is_empty() {
                 out.push(format!("{} chosen tests run behind it", l.chosen_count()));
+                // The author ran it: the likeliest chosen test as one command he can type before main runs it.
+                if let Some(command) = chosen_command(project, &l.chosen) {
+                    out.push(format!("to see it before main does: {command}"));
+                }
             } else if !l.touched.dangers.is_empty() {
                 let why = if l.none_owed == Some(NoneOwed::TooCostly) { "each test that points to what it touches costs more than chosen_core_ms" } else { "no test points to what it touches, or none is listed yet" };
                 out.push(format!("!!!! 0 tests chosen for this danger: {why}"));
@@ -168,10 +172,52 @@ pub fn say(project: &Project, change: &Change, entered: &Entered, ms: u64, words
     let (what, next) = refusal(&project.trunk, why, &read_first, change.tip.as_str(), words);
     let mut said = vec![format!("not landed: {who}: {what}"), format!("next: {next}")];
     // One that waits for a read is on its way in. Only a lane has a folder that fab made.
-    if let (false, Some(lane)) = (matches!(why, Refusal::ReadFirst(_)), change.id.0.strip_prefix("lane/")) {
+    if let (false, Some(lane)) = (matches!(why, Refusal::ReadFirst(_)), crate::desk::branch_of(&change.id).strip_prefix("lane/")) {
         said.push(format!("not to land after all: fab work release {lane} --superseded=REASON takes its folder away; its commits stay on the branch"));
     }
     (false, said)
+}
+
+/// One shell word, quoted only when it needs it.
+fn shell_word(word: &str) -> String {
+    if !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./-_".contains(&b)) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// The one command that shows the author the likeliest of a landing's chosen tests before main does (the author ran
+/// it): for a Cargo test its name alone, for `fab test` to find in the tree; a Go or script test in front: its own
+/// `go test` command; None when nothing was chosen, or when it cannot be said truly. Words only: no git, no job, and never
+/// a condition.
+pub fn chosen_command(project: &Project, chosen: &[TestId]) -> Option<String> {
+    let first = chosen.first()?;
+    // Go and script tests: the part is the module's folder (`go`) and the program a package path (`./suites`, `./cmd/fleet`).
+    if first.part() == "go" && first.program().get(1).is_some_and(|p| p.starts_with("./")) && first.name() != "go vet" {
+        let program = &first.program()[1];
+        let name = first.name();
+        let pattern = if name.starts_with("TestSuites/") { name.to_owned() } else { format!("^{name}$") };
+        let inner = format!("cd go && go test {program} -run \"{pattern}\"");
+        return Some(format!("fab test -- sh -c {}", shell_word(&inner)));
+    }
+    // A project whose tests are not Cargo, and in a Cargo one a test of no crate (program "./pkg", "(root)" or "(all)"):
+    // the runner of the project's own `test` row, when it names one test.
+    let cargo = project.tests.iter().any(|w| w.contains("land-tests-cargo"));
+    let program = first.program().get(1).map(String::as_str).unwrap_or("");
+    if !cargo || program.starts_with("./") || program.starts_with('(') {
+        if project.test.is_empty() {
+            return None;
+        }
+        let [part, program, name] = <[String; 3]>::from(first.clone());
+        let words: Vec<String> = project.test.iter()
+            .map(|w| w.replace("{part}", &part).replace("{program}", &program).replace("{name}", &name))
+            .collect();
+        let run = words.iter().map(|w| shell_word(w)).collect::<Vec<_>>().join(" ");
+        return Some(if cargo { format!("fab test -- {run}") } else { run });
+    }
+    // Cargo: `fab test NAME` reads package and target from the Cargo.toml that declares the test (go/client/internal/byname).
+    // It takes no name with a blank in it (a doc test has some).
+    (!first.name().contains(' ')).then(|| format!("fab test {}", shell_word(first.name())))
 }
 
 fn read_first_next(change: &Change) -> String {
@@ -234,7 +280,7 @@ fn places(paths: &[String], words: &BTreeMap<String, String>) -> String {
 }
 
 /// Under the refusal of a type check or a test, the first lines that say why. Nothing else is quoted: what the look at what
-/// a change adds prints can hold a private name or a secret, so none of it is repeated ([kept_leg] takes a file's name).
+/// a change adds prints can hold a private name or a secret, so none of it is repeated ([source_checks_leg] takes the names of tests).
 fn reason(proof: &Proof, words: Words) -> String {
     let lines: Vec<String> = match &proof.check {
         Check::Types(_) => words(proof).map_or_else(Vec::new, |said| {
@@ -254,59 +300,152 @@ fn reason(proof: &Proof, words: Words) -> String {
     lines.iter().map(|l| format!("\n  {l}")).collect()
 }
 
-/// The leg of the secrets look that reads the kept client, when by its own words it is the one that refused: named with
-/// its file, and nothing else of what was said. None where that is in doubt.
-fn kept_leg(said: &str) -> Option<String> {
-    let marked = |leg: &str| said.lines().any(|l| l.starts_with(&format!("land-secrets-check: the {leg} leg refused")));
-    let failed = || said.lines().filter(|l| l.starts_with("failed checks:"));
-    // The patches are looked at only after the scan has passed, so a scan that failed something leaves this word unsaid.
-    if marked("kept-client patches") && failed().next().is_none() {
-        let named = |l: &str| {
-            let name = l.strip_prefix("build-kept-fleet: go/kept-client/")?.split([' ', ':']).next()?;
-            (name.ends_with(".patch") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))).then(|| name.to_owned())
-        };
-        let file = said.lines().find_map(named)?;
-        return Some(format!("the kept-client patches leg of the look refused, not the leak scan: go/kept-client/{file} does not go onto go/client"));
-    }
-    (marked("kept-client-source") && failed().next().is_some() && failed().all(|l| l == "failed checks: kept-client-source"))
-        .then(|| "the kept-client-source leg of the look refused, not the leak scan: this change edits a file under go/client".to_owned())
-}
+/// The legs of the secrets look whose findings hold no secret: they judge what the change adds by its own shape, so what
+/// they print names a test or a file and never a value read out of one. `leak` is not here and never can be: it reads
+/// the content itself. A leg joins this list by carrying no secret in its findings, and every other leg stays out.
+pub const SECRET_FREE_LEGS: [&str; 7] = ["test-size", "gofmt", "store-placement", "stub-census", "danger-tests", "export-decides", "settings-readers"];
 
 /// A file-reading test leg of the secrets look (`fleetd-source-checks` or `checks-go-tests`), when by its own words
 /// it is the one that refused: names only validated test names from `"  FAILED: "` lines plus the reproduce command,
-/// and never any panic text or arbitrary output. None where that is in doubt or when `failed checks:` is present.
+/// and never any panic text or arbitrary output. None where that is in doubt or when `failed checks:` names a check
+/// ([secret_free_leg] takes those).
 fn source_checks_leg(said: &str) -> Option<String> {
     if said.lines().any(|l| l.starts_with("failed checks:")) {
         return None;
     }
-    let (leg, allow_colon, repro) = if said.lines().any(|l| l.starts_with("land-secrets-check: the fleetd-source-checks leg refused")) {
-        ("fleetd-source-checks", true, "cargo test --manifest-path rust/Cargo.toml --offline --package fleetd-source-checks --test suite -- --exact ")
+    let leg = if said.lines().any(|l| l.starts_with("land-secrets-check: the fleetd-source-checks leg refused")) {
+        "fleetd-source-checks"
     } else if said.lines().any(|l| l.starts_with("land-secrets-check: the checks-go-tests leg refused")) {
-        ("checks-go-tests", false, "(cd checks && go test -count=1 -run '^")
+        "checks-go-tests"
     } else {
         return None;
     };
-    let tests: Vec<&str> = said
-        .lines()
-        .filter_map(|l| l.strip_prefix("  FAILED: "))
-        .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || (allow_colon && b == b':')))
-        .collect();
-    let first = *tests.first()?;
+    // Each refused test prints `  FAILED: name`, its finding lines, then its own `  reproduce: cmd`; pair them so the
+    // answer carries the command the leg itself names — a checks test, the fabclient flag table, or a script test —
+    // rather than one guessed from the name's shape (a flag-table test is no checks-module test).
+    let mut tests: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut wants_repro = false;
+    for line in said.lines() {
+        if let Some(name) = line.strip_prefix("  FAILED: ") {
+            wants_repro = false;
+            if !name.is_empty()
+                && name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || b == b'_'
+                        || (leg == "fleetd-source-checks" && b == b':')
+                        // the checks-go-tests leg also names a script test by its repo path (scripts/public-release-walk-test)
+                        || (leg == "checks-go-tests" && (b == b'/' || b == b'-' || b == b'.'))
+                })
+            {
+                tests.push((name, None));
+                wants_repro = true;
+            }
+            continue;
+        }
+        if wants_repro {
+            if let Some(cmd) = line.strip_prefix("  reproduce: ") {
+                // The leg's own command, bounded to what its printed shapes can hold; anything else is not carried.
+                if !cmd.is_empty() && cmd.bytes().all(|b| b.is_ascii_alphanumeric() || b" _&()/^.$'=-:".contains(&b)) {
+                    if let Some(last) = tests.last_mut() {
+                        last.1 = Some(cmd);
+                    }
+                }
+                wants_repro = false;
+            } else if !line.starts_with("    ") {
+                wants_repro = false;
+            }
+        }
+    }
+    let (first, first_repro) = *tests.first()?;
     let more = tests.len().saturating_sub(SHOWN);
     let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-    let listed = tests.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
-    let suffix = if allow_colon { "" } else { "$' .)" };
+    let listed = tests.iter().take(SHOWN).map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
+    let repro = match first_repro {
+        Some(cmd) => cmd.to_owned(),
+        // No reproduce line of the leg's own: the command its leg's shape implies, as before.
+        None if first.contains('/') => format!("python3 {first}"),
+        None if leg == "fleetd-source-checks" => {
+            format!("cargo test --manifest-path rust/Cargo.toml --offline --package fleetd-source-checks --test suite -- --exact {first}")
+        }
+        None => format!("(cd checks && go test -count=1 -run '^{first}$' .)"),
+    };
     Some(format!(
-        "the {leg} leg of the look refused, not the leak scan: {listed}{more}. Reproduce: {repro}{first}{suffix}"
+        "the {leg} leg of the look refused, not the leak scan: {listed}{more}. Reproduce: {repro}"
     ))
+}
+
+/// The lines of the look's output that are not a finding: the remedy a leg prints under its own findings, the notes it
+/// says without refusing, what it could not judge, the names it answers with ([secret_free_leg]) and its own words.
+const NOT_A_FINDING: [&str; 5] = ["remedy ", "note: ", "not checked: ", "land-secrets-check: ", "failed checks:"];
+
+/// What the look said, where EVERY check it names behind `failed checks:` is one of [SECRET_FREE_LEGS]: each of those
+/// names, and its own finding lines, at most [SHOWN] of [WIDE] characters each. Those findings are the look's own
+/// printed lines that are not one of [NOT_A_FINDING], which is exactly what the checks named there printed: a check
+/// whose findings are only notes never enters that line. None where any named check is not on the list (`leak` above
+/// all), or where the output holds no finding: then nothing of it is shown, as before.
+fn secret_free_leg(said: &str) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for line in said.lines().filter_map(|l| l.strip_prefix("failed checks:")) {
+        let named: Vec<&str> = line.split_whitespace().collect();
+        if named.is_empty() || !named.iter().all(|n| SECRET_FREE_LEGS.contains(n)) {
+            return None;
+        }
+        for name in named {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    // No `failed checks:` line at all names nothing, and so is no answer here: [source_checks_leg] has it, and its own
+    // validated test names are the only thing that may be shown of such an output.
+    if names.is_empty() {
+        return None;
+    }
+    let findings: Vec<&str> = said.lines().filter(|l| !NOT_A_FINDING.iter().any(|p| l.starts_with(p))).collect();
+    findings.first()?;
+    let more = findings.len().saturating_sub(SHOWN);
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    let shown = findings.iter().take(SHOWN).map(|l| format!("\n  {}", cut_to(l, WIDE_FINDING))).collect::<String>();
+    Some(format!("the {} leg{} of the look refused, not the leak scan:{shown}{more}", names.join(", "), if names.len() > 1 { "s" } else { "" }))
 }
 
 /// So many errors, each cut to so many characters.
 const SHOWN: usize = 3;
 const WIDE: usize = 200;
 
+/// A finding of a leg whose findings hold no secret ([SECRET_FREE_LEGS]) is cut wider than a compiler's error: test-size
+/// names the tests that may go at the END of its one line, about 400 characters in, and a cut of [WIDE] would give the
+/// author the refusal and not the way out.
+const WIDE_FINDING: usize = 1200;
+
+fn cut_to(line: &str, wide: usize) -> String {
+    line.chars().take(wide).collect()
+}
+
+/// The names behind `failed checks:` that are on [SECRET_FREE_LEGS], in the order they were first said, each once.
+/// None where any named check is not on the list (`leak` above all), or where no `failed checks:` line names any.
+/// Never a word of the output: only the names that stand on the list.
+pub fn legs(said: &str) -> Option<Vec<String>> {
+    let mut names: Vec<&str> = Vec::new();
+    for line in said.lines().filter_map(|l| l.strip_prefix("failed checks:")) {
+        let named: Vec<&str> = line.split_whitespace().collect();
+        if named.is_empty() || !named.iter().all(|n| SECRET_FREE_LEGS.contains(n)) {
+            return None;
+        }
+        for name in named {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    Some(names.into_iter().map(String::from).collect())
+}
+
 fn cut(line: &str) -> String {
-    line.chars().take(WIDE).collect()
+    cut_to(line, WIDE)
 }
 
 /// Said of a change that main has all of, and no commit of it.
@@ -315,6 +454,10 @@ pub const NOTHING: &str = "it brings nothing that main lacks, so nothing was lan
 /// How the refusal of a change starts that merged its own take-out.
 const TAKEN_BACK: &str = "main has none of it: ";
 
+/// The half of cargo's own line that says the lock file cannot be updated under `--locked`: "cannot update the lock file
+/// <path> because --locked was passed to prevent this". Read from what a type check printed, never quoted of it.
+const LOCK_FILE: &str = "cannot update the lock file";
+
 pub fn say_taken_back(out: &Oid) -> String {
     format!("{TAKEN_BACK}its landing was taken out by {out}, and your merge of main took it out of this branch again. Next: git revert --no-edit {out} on this branch, the cure on top, then fleet land enter")
 }
@@ -322,7 +465,7 @@ pub fn say_taken_back(out: &Oid) -> String {
 /// What is wrong, and the next step.
 fn refusal(trunk: &str, why: &Refusal, read_first: &str, tip: &str, words: Words) -> (String, String) {
     match why {
-        Refusal::NotAllowed(said) if is_no(why) => (said.clone(), format!("cure it in a newer commit and enter that one; or a seat of another family than yours, the one who said no too, says fleet land read {tip} WORDS after it, and it goes in (where no record names your family: the one who said no, or two seats of two families); or, only where it is not read first anyway, enter it again with --because REASON, which is logged and told to who said no")),
+        Refusal::NotAllowed(said) if is_no(why) => (said.clone(), format!("cure it in a newer commit and enter that one; or a seat of a family that wrote no part of it says fleet land read {tip} WORDS after it, and it goes in (where no record names your family: two seats of two families); or, only where it is not read first anyway, enter it again with --because REASON, which is logged and told to who said no")),
         Refusal::Conflict { with, paths, words } => {
             let with: Vec<&str> = with.iter().map(|c| c.0.as_str()).collect();
             let with = if with.is_empty() { String::new() } else { format!(" (changed there by {})", with.join(", ")) };
@@ -338,13 +481,11 @@ fn refusal(trunk: &str, why: &Refusal, read_first: &str, tip: &str, words: Words
             (format!("the project's test command is red when merged onto {trunk} at {}{failed}{lines}", proof.place.parent), format!("cure it, commit, and enter again. All that the command said: {all}"))
         }
         Refusal::Red(proof) => {
-            // Only the kept-client and fleetd-source-checks legs have their refusal named here: what the other legs print can hold a secret.
+            // Only a leg whose findings hold no secret has its refusal named here ([SECRET_FREE_LEGS]); what the
+            // other legs print can hold a secret, so of them nothing of the output is repeated.
             if let Some(said) = words(proof).filter(|_| proof.check == Check::Secrets) {
                 let all = if proof.job.starts_with('/') { proof.job.clone() } else { format!("{} job {}", proof.runner, proof.job) };
-                if let Some(leg) = kept_leg(&said) {
-                    return (format!("{leg}. go/client is a sealed copy: the change goes in as go/kept-client/NNN-name.patch, paths counted from the client's folder (a/cmd/...), last by name; check with scripts/build-kept-fleet --patches-only \"$PWD/go/client\""), format!("commit that, and enter again. All that was said: {all}"));
-                }
-                if let Some(leg) = source_checks_leg(&said) {
+                if let Some(leg) = source_checks_leg(&said).or_else(|| secret_free_leg(&said)) {
                     return (leg, format!("cure it, commit, and enter again. All that was said: {all}"));
                 }
             }
@@ -356,7 +497,11 @@ fn refusal(trunk: &str, why: &Refusal, read_first: &str, tip: &str, words: Words
             };
             // What the check said can hold a private name, so it is not repeated here.
             let own = if proof.job.starts_with('/') { proof.job.clone() } else { format!("{} job {}", proof.runner, proof.job) };
-            (format!("{check} is red when merged onto {trunk} at {}; its own words are in {own}{}", proof.place.parent, reason(proof, words)), format!("read {own}, cure it, commit, and enter again"))
+            // A check that ran --locked and could not update the lock file says so in its own words, and those words
+            // name what is missing but not the command to type. The command, and only that, is added here.
+            let lock = matches!(&proof.check, Check::Types(_)) && words(proof).is_some_and(|said| said.contains(LOCK_FILE));
+            let lock = if lock { " your lane changes a dependency: commit rust/Cargo.lock with it" } else { "" };
+            (format!("{check} is red when merged onto {trunk} at {}; its own words are in {own}{}", proof.place.parent, reason(proof, words)), format!("read {own}, cure it, commit, and enter again{lock}"))
         }
         Refusal::ReadFirst(dangers) => {
             if dangers.len() == 1 && dangers.contains(&crate::kinds::Danger::Asked) {
@@ -498,7 +643,7 @@ impl No {
 
     /// The words of the refusal where the no was said of an older commit than the one refused: it names that commit.
     pub fn refusal_before(&self) -> String {
-        format!("{} of family {} said no to {}, which this tip builds on: {}; a new read of the tip by that family lifts it", self.by, self.family, &self.tip.as_str()[..12], self.why)
+        format!("{} of family {} said no to {}, which this tip builds on: {}; a yes on this tip by a seat of a family that wrote no part of it lifts it", self.by, self.family, &self.tip.as_str()[..12], self.why)
     }
 
     /// Who holds the hand to cure this finding: `hand` when named, else the reader who said no.
@@ -653,16 +798,17 @@ pub fn past(did: &str) -> Option<(Oid, &str)> {
 
 const BACK: &str = "brings back: ";
 
-/// What a change brings back: each landing that went out, the commit that took it out, why, and whether its take-out holds it read-first.
-pub fn say_back<'a>(c: &Change, all: impl Iterator<Item = (&'a ChangeId, &'a Landed, &'a Because, bool)>) -> String {
-    let one = |(gone, out, because, read_first): (&ChangeId, &Landed, &Because, bool)| {
+/// What a change brings back: each landing that went out, the commit that took it out, why, whether its take-out holds it read-first, and the
+/// first file whose lines say so.
+pub fn say_back<'a>(c: &Change, all: impl Iterator<Item = (&'a ChangeId, &'a Landed, &'a Because, bool, &'a str)>) -> String {
+    let one = |(gone, out, because, read_first, file): (&ChangeId, &Landed, &Because, bool, &str)| {
         let at = UtcTimestamp::from_unix_parts((out.asked_at_ms / 1000) as i64, 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
         let why = match because {
             Because::Test(test) => format!("for the test {test}"),
             word => word.to_string(),
         };
         let hold = if read_first { "; held read-first until another family reads the new tip" } else { "" };
-        format!("this brings back {}, taken out at {at} by {} {why}{hold}", gone.0, out.place.commit)
+        format!("this brings back {}, taken out at {at} by {} {why} (seen in {file}){hold}", gone.0, out.place.commit)
     };
     format!("{BACK}{} ({}): {}", c.id.0, c.tip, all.map(one).collect::<Vec<_>>().join("; "))
 }
@@ -813,36 +959,6 @@ pub fn say_giveup(g: &GivenUp) -> String {
 /// What a row that [say_giveup] wrote says.
 pub fn giveup(did: &str) -> Option<GivenUp> {
     serde_json::from_str(did.strip_prefix(GIVEN_UP)?).ok()
-}
-
-pub const FAR_SLOWER: &str = "far slower: ";
-
-/// A test that passed alone and took far longer than it did, with who landed what since its last quicker pass.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Slower {
-    pub test: TestId,
-    pub was_ms: u64,
-    pub now_ms: u64,
-    pub job: String,
-    pub since: Vec<(ChangeId, String)>,
-    /// So many more landed before these, after that pass.
-    #[serde(default)]
-    pub earlier: usize,
-}
-
-/// The last ten of these, and how many stand before them.
-pub fn last_ten<T>(mut all: Vec<T>) -> (Vec<T>, usize) {
-    let before = all.len().saturating_sub(10);
-    (all.split_off(before), before)
-}
-
-pub fn say_slower(slow: &Slower) -> String {
-    format!("{FAR_SLOWER}{}", serde_json::to_string(slow).unwrap_or_default())
-}
-
-/// What a row that [say_slower] wrote says.
-pub fn slower(did: &str) -> Option<Slower> {
-    serde_json::from_str(did.strip_prefix(FAR_SLOWER)?).ok()
 }
 
 const PROOF_AGAIN: &str = "proof asked again: ";

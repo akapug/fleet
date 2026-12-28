@@ -1,12 +1,10 @@
-//! Who was named to go out and is still on main, since when and why; and which tests name a danger no more. Read from the log
-//! alone, so a restart finds the same. Whoever is named goes out by its own way: nothing here decides that.
+//! Who was named to go out and is still on main, since when and why. Read from the log alone, so a restart finds the same.
+//! Whoever is named goes out by its own way: nothing here decides that. The danger a test names is the door's own to refuse
+//! (scripts/land-secrets-check runs danger-tests on every change), so nothing is said of it here a second time.
 
-use crate::kinds::{ChangeId, Fault, Oid, TestId};
+use crate::kinds::{ChangeId, Fault, Oid};
 use crate::log::{Entry, Event, LandedRef, Log};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-
-/// So long it is said that a test names a danger no more: it may have been meant.
-const LEFT_MS: u64 = 86_400_000;
 
 /// A row that drops a named undo ([crate::desk::withdraw]): the landing system's own name, which every reader of a `Stays`
 /// row already leaves alone, an older process too, and this beginning of its words.
@@ -16,18 +14,11 @@ pub(crate) fn is_withdrawal(by: &str, why: &str) -> bool {
     by == crate::engine::FALL_WORD && why.starts_with(WITHDRAWN)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Bad {
     read_to: u64,
     seq: HashMap<Oid, u64>,
     landed: BTreeMap<u64, LandedRef>,
-    landed_ms: BTreeMap<u64, u64>,
-    /// Main's listed heads.
-    heads: BTreeSet<u64>,
-    /// From this listing on: whether the test names a danger.
-    guards: BTreeMap<TestId, BTreeMap<u64, bool>>,
-    /// Of those, the ones that the newest listing does not have.
-    no_test: BTreeSet<TestId>,
     /// Landings that are out of main.
     gone: BTreeSet<u64>,
     /// By whom, since when, and why; until the change is out, or has landed again with its repair.
@@ -69,7 +60,6 @@ impl Bad {
                         }
                     }
                     self.landed.insert(e.seq, LandedRef::from_entry(e).expect("Event::Landed"));
-                    self.landed_ms.insert(e.seq, e.at_ms);
                 }
                 Event::TakenOut { change, commit, .. } => {
                     let by = self.seq.get(commit).copied().unwrap_or(u64::MAX);
@@ -88,23 +78,6 @@ impl Bad {
                         }
                     }
                 }
-                Event::Listed { place, reads, guards, gone } => {
-                    let known = self.seq.get(&place.commit).copied();
-                    let head = known.or_else(|| self.landed.keys().next_back().copied()).unwrap_or_default();
-                    for (test, _) in reads {
-                        self.no_test.remove(test);
-                    }
-                    for (test, on) in guards {
-                        self.guards.entry(test.clone()).or_default().insert(head, *on);
-                    }
-                    for test in gone {
-                        if let Some(on) = self.guards.get_mut(test) {
-                            on.insert(head, false);
-                            self.no_test.insert(test.clone());
-                        }
-                    }
-                    self.heads.extend(known);
-                }
                 _ => {}
             }
         }
@@ -120,34 +93,6 @@ impl Bad {
     /// What somebody has to know of it, in words.
     pub fn say(&self, now_ms: u64) -> Vec<String> {
         let ago = |at_ms: u64| format!("{} min ago", now_ms.saturating_sub(at_ms) / 60_000);
-        let mut out: Vec<String> = self.named.iter().map(|(change, (by, since_ms, why))| format!("RED: {} was named by {by} {} and is still on main: {why}", change.0, ago(*since_ms))).collect();
-        let at_ms = |head: u64| self.landed_ms.get(&head).copied().unwrap_or_default();
-        // The changes that came between a listing and the one before it.
-        let with = |head: u64| {
-            let before = self.heads.range(..head).next_back().map_or(0, |h| h + 1);
-            self.landed.range(before..=head).map(|(_, l)| l.change.0.as_str()).collect::<Vec<_>>().join(" ")
-        };
-        let (mut none, mut last) = (vec![], 0);
-        for (test, on) in &self.guards {
-            let Some((head, false)) = on.iter().next_back() else { continue };
-            if !on.values().any(|on| *on) || now_ms.saturating_sub(at_ms(*head)) > LEFT_MS {
-                continue;
-            }
-            if self.no_test.contains(test) {
-                none.push(test.to_string());
-                last = last.max(*head);
-            } else {
-                out.push(format!("RED: {test} no longer names a danger, since {}, with one of {}", ago(at_ms(*head)), with(*head)));
-            }
-        }
-        // A test that is gone has no mark that anybody could set right: one line for all of them.
-        if !none.is_empty() {
-            const SHOWN: usize = 5;
-            let (tests, name) = if none.len() == 1 { ("test", "names") } else { ("tests", "name") };
-            let more = none.len().checked_sub(SHOWN).filter(|n| *n > 0).map_or(String::new(), |n| format!(" and {n} more"));
-            let (n, names) = (none.len(), none[..none.len().min(SHOWN)].join(", "));
-            out.push(format!("{n} {tests} no longer {name} a danger ({names}{more}), the last since {}, with one of {}: removed or renamed; look once whether that was meant", ago(at_ms(last)), with(last)));
-        }
-        out
+        self.named.iter().map(|(change, (by, since_ms, why))| format!("RED: {} was named by {by} {} and is still on main: {why}", change.0, ago(*since_ms))).collect()
     }
 }

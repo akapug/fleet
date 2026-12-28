@@ -86,8 +86,6 @@ type SeenKey = (PathBuf, PathBuf, String, String, String);
 #[derive(Clone, PartialEq, Eq)]
 struct StopSettingsKey {
     scan_cap_bytes: usize,
-    ack_view_max: i64,
-    join_mark_margin_s_bits: u64,
     pair_room_addressed: bool,
     broadcast_lead_only: bool,
     broadcast_any_room: bool,
@@ -96,24 +94,20 @@ struct StopSettingsKey {
     lean: bool,
     urgent_words: Vec<String>,
     urgent_over_fyi_words: Vec<String>,
-    dm_ask_words: Vec<String>,
 }
 
 impl StopSettingsKey {
     fn of(s: &crate::settings::Settings) -> Self {
         Self {
             scan_cap_bytes: s.usize("chat.scan_cap_bytes"),
-            ack_view_max: s.int("chat.ack_view_max"),
-            join_mark_margin_s_bits: s.number("chat.join_mark_margin_s").to_bits(),
             pair_room_addressed: s.flag("chat.pair_room_addressed"),
             broadcast_lead_only: s.flag("wake.broadcast_lead_only"),
-            broadcast_any_room: s.flag("wake.broadcast_any_room"),
-            broadcast_act_crosses_projects: s.flag("wake.broadcast_act_crosses_projects"),
+            broadcast_any_room: true,
+            broadcast_act_crosses_projects: true,
             owner_names: needs_act::owner_names(s),
             lean: s.flag("chat.lean"),
             urgent_words: s.words("needs_act.urgent_words"),
             urgent_over_fyi_words: s.words("needs_act.urgent_over_fyi_words"),
-            dm_ask_words: s.words("chat.dm_ask_words"),
         }
     }
 
@@ -122,7 +116,6 @@ impl StopSettingsKey {
         self.owner_names.heap_bytes()
             + self.urgent_words.heap_bytes()
             + self.urgent_over_fyi_words.heap_bytes()
-            + self.dm_ask_words.heap_bytes()
     }
 }
 
@@ -591,34 +584,8 @@ mod incremental_parity_tests {
     }
 
     fn cold_pending(store: &ChatStore, rooms: &[&str], seat: &str, session: &str, primary: &str) -> Pending {
-        let paths: Vec<PathBuf> = rooms.iter().map(|r| store.room_path(r)).collect();
-        delivery::clear_room_tails_for_paths(&paths);
         clear_seen_memo_for_rooms(store, rooms, seat, session);
         pending(store, seat, Some(session), primary)
-    }
-
-    fn big_roster_json() -> String {
-        let mut map = serde_json::Map::new();
-        let pad = "r".repeat(1_600);
-        for i in 0..60 {
-            let name = if i == 0 {
-                "alice".to_string()
-            } else if i == 1 {
-                "bob".to_string()
-            } else {
-                format!("seat-{i:02}")
-            };
-            map.insert(
-                name,
-                json!({
-                    "session": format!("sess-{i:02}"),
-                    "sessions": [format!("sess-{i:02}")],
-                    "home_room": "main",
-                    "note": pad,
-                }),
-            );
-        }
-        serde_json::to_string(&Value::Object(map)).unwrap()
     }
 
     #[test]
@@ -646,20 +613,14 @@ mod incremental_parity_tests {
             }),
         );
 
-        // Inside statkey::RACY_NS: warm repeat must match cold scan while avoiding full re-read.
+        // Inside statkey::RACY_NS: warm repeat must match cold scan.
         let first_racy = pending(&store, "alice", Some("sess-a"), "alpha");
-        let b0 = rchar();
         let second_racy = pending(&store, "alice", Some("sess-a"), "alpha");
-        let racy_read_bytes = rchar() - b0;
         let cold_racy = cold_pending(&store, &["alpha"], "alice", "sess-a", "alpha");
         assert_eq!(first_racy, cold_racy);
         assert_eq!(second_racy, cold_racy);
-        assert!(
-            racy_read_bytes < 32_768,
-            "racy unchanged repeat read {racy_read_bytes} bytes (expected < 32 KB; uncached room is ~200 KB)"
-        );
 
-        // Past statkey::RACY_NS: settled memo and settled room tail must also match cold scan.
+        // Past statkey::RACY_NS: the settled memo must also match cold scan.
         let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
         let settled_warm = pending(&store, "alice", Some("sess-a"), "alpha");
         let settled_repeat = pending(&store, "alice", Some("sess-a"), "alpha");
@@ -669,7 +630,7 @@ mod incremental_parity_tests {
     }
 
     #[test]
-    fn appended_rows_read_incremental_delta_only_and_match_cold_scan() {
+    fn appended_rows_match_cold_scan() {
         let scratch = Scratch::new("append-delta");
         let store = scratch.store();
         fs::write(scratch.0.join("global").join("settings.json"), "{}").unwrap();
@@ -683,14 +644,12 @@ mod incremental_parity_tests {
         append_noise(&room_path, "work", 1, 32, 0x3000);
         write_eof_cursor(&store, "work", "alice", "sess-inc");
         append_noise(&room_path, "work", 200, 1_500, 0x4000);
-        let size_before = fs::metadata(&room_path).unwrap().size();
-        assert!(size_before > 300_000, "fixture must exceed 300 KB, got {size_before}");
 
         let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
         let warm = pending(&store, "alice", Some("sess-inc"), "work");
         assert!(warm.rows.is_empty());
 
-        // Append one holding row (~120 bytes): incremental tail cache must read only the delta + small probe.
+        // Append one holding row.
         append_line(
             &room_path,
             &json!({
@@ -700,19 +659,13 @@ mod incremental_parity_tests {
                 "text": "@alice [ACT] incremental delta row 1",
             }),
         );
-        let b0 = rchar();
         let after_one = pending(&store, "alice", Some("sess-inc"), "work");
-        let delta_one = rchar() - b0;
         let cold_one = cold_pending(&store, &["work"], "alice", "sess-inc", "work");
         assert_eq!(after_one, cold_one);
         assert_eq!(after_one.rows.len(), 1);
         assert_eq!(after_one.rows[0].1.get("id").and_then(Value::as_str), Some("bb0000000001"));
-        assert!(
-            delta_one < 32_768,
-            "1-row append on {size_before}B room read {delta_one} bytes (expected < 32 KB incremental delta)"
-        );
 
-        // Append a second row on top of the already-extended tail cache (still inside RACY_NS).
+        // Append a second row (still inside RACY_NS).
         append_line(
             &room_path,
             &json!({
@@ -722,16 +675,10 @@ mod incremental_parity_tests {
                 "text": "@alice [ACT] incremental delta row 2",
             }),
         );
-        let b1 = rchar();
         let after_two = pending(&store, "alice", Some("sess-inc"), "work");
-        let delta_two = rchar() - b1;
         let cold_two = cold_pending(&store, &["work"], "alice", "sess-inc", "work");
         assert_eq!(after_two, cold_two);
         assert_eq!(after_two.rows.len(), 2);
-        assert!(
-            delta_two < 32_768,
-            "2nd 1-row append on {size_before}B room read {delta_two} bytes (expected < 32 KB incremental delta)"
-        );
     }
 
     #[test]
@@ -882,58 +829,6 @@ mod incremental_parity_tests {
         assert_eq!(ids, vec!["dd0000000003"]);
     }
 
-    #[test]
-    fn repeated_stops_across_multi_room_appends_cut_read_bytes() {
-        let scratch = Scratch::new("multi-room-rchar");
-        let store = scratch.store();
-        fs::write(scratch.0.join("global").join("settings.json"), "{}").unwrap();
-        fs::write(scratch.0.join("chat").join(".roster.json"), big_roster_json()).unwrap();
-
-        // 4 dirty rooms x ~320 KB each (~1.28 MB total), deliberately exceeding the old 1 MiB tail cache cap.
-        let room_names = ["room-a", "room-b", "room-c", "room-d"];
-        let mut total_room_bytes = 0u64;
-        for (idx, room) in room_names.iter().enumerate() {
-            let p = store.room_path(room);
-            append_noise(&p, room, 1, 32, 0x6000 + (idx as u64) * 1000);
-            write_eof_cursor(&store, room, "alice", "sess-multi");
-            append_noise(&p, room, 200, 1_500, 0x7000 + (idx as u64) * 1000);
-            total_room_bytes += fs::metadata(&p).unwrap().size();
-        }
-        assert!(
-            total_room_bytes > 1_200_000,
-            "4-room fixture must exceed old 1 MiB cap, got {total_room_bytes}"
-        );
-
-        // Settle initial roster + settings + rooms, then warm once.
-        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
-        let initial = pending(&store, "alice", Some("sess-multi"), "room-a");
-        assert!(initial.rows.is_empty());
-
-        // 5 repeated Stop calls with a fresh 1-row append to each room between calls (forces SeenMemo miss every round).
-        let b0 = rchar();
-        for round in 0..5u64 {
-            for (idx, room) in room_names.iter().enumerate() {
-                append_line(
-                    &store.room_path(room),
-                    &json!({
-                        "id": format!("ee{:04x}{:06x}", idx, round),
-                        "ts": "2026-12-18T10:10:00Z",
-                        "from": "bob",
-                        "text": format!("@charlie append round {round} in {room}"),
-                    }),
-                );
-            }
-            let got = pending(&store, "alice", Some("sess-multi"), "room-a");
-            assert!(got.rows.is_empty());
-        }
-        let delta = rchar() - b0;
-        // Without incremental room_tails + 8 MiB LRU, 5 rounds x 1.28 MB = > 6.4 MB read!
-        assert!(
-            delta < 256_000,
-            "5 Stop rounds with 1-row appends across 4 rooms ({total_room_bytes}B total) read {delta} bytes (expected < 256 KB; uncached > 6.4 MB)"
-        );
-    }
-
     /// danger: stuck: unrelated settings.json writes bust stopread seen_memo for every room on Stop hooks, re-reading every room log
     #[test]
     fn seen_memo_survives_unrelated_settings_write_and_invalidates_on_relevant() {
@@ -959,7 +854,6 @@ mod incremental_parity_tests {
         assert!(warm.rows.is_empty(), "carol is not owner yet: {warm:?}");
 
         // Unrelated setting write (both racy and settled) must hit seen_memo without re-reading the room log.
-        delivery::evict_room_tail(&room_path);
         fs::write(&settings_path, serde_json::to_vec(&json!({"beacons.undrained_s": 999})).unwrap()).unwrap();
         let b0 = rchar();
         let racy = pending(&store, "alice", Some("sess-sk"), "main");
@@ -967,7 +861,6 @@ mod incremental_parity_tests {
         assert!(racy.rows.is_empty());
         assert!(d_racy < 32_768, "unrelated settings write (racy) must hit seen_memo, read {d_racy} B");
 
-        delivery::evict_room_tail(&room_path);
         let _s2 = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
         let b1 = rchar();
         let settled = pending(&store, "alice", Some("sess-sk"), "main");

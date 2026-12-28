@@ -8,11 +8,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use fleetd_infra::filecache::{FileStamp, StatCache};
 use fleetd_infra::time::UtcTimestamp;
-use fleetd_store::store_jit::FileSig;
 use serde_json::{Map, Value};
 
-use super::git::file_sig;
 use super::read_json_opt;
 
 const REPLY_FILE_CACHE_CAP: usize = 8;
@@ -22,33 +21,6 @@ pub(crate) struct ParsedReplyFile {
     pub(crate) next_expiry: Option<f64>,
     pub(crate) entries: Vec<Value>,
     pub(crate) df: Map<String, Value>,
-}
-
-#[derive(PartialEq, Eq)]
-struct ReplyFileSig {
-    file: FileSig,
-    #[cfg(unix)]
-    dev_ctime: (u64, i64, i64),
-}
-
-impl ReplyFileSig {
-    fn at(path: &Path) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-
-        let meta = fs::metadata(path).ok()?;
-        Some(Self {
-            file: FileSig::of(path.to_path_buf(), &meta),
-            // Inodes are device-local, and chmod changes ctime without changing mtime.
-            #[cfg(unix)]
-            dev_ctime: (meta.dev(), meta.ctime(), meta.ctime_nsec()),
-        })
-    }
-}
-
-struct HeldReplyFile {
-    sig: ReplyFileSig,
-    doc: Option<Arc<ParsedReplyFile>>,
 }
 
 pub(crate) enum ParsedCensus {
@@ -61,12 +33,6 @@ pub(crate) enum ParsedCensus {
     Raw(Value),
 }
 
-struct HeldCensus {
-    path: PathBuf,
-    sig: FileSig,
-    val: Arc<ParsedCensus>,
-}
-
 pub(crate) fn empty_census_value() -> Value {
     let mut map = Map::with_capacity(2);
     map.insert("turns".into(), Value::from(0));
@@ -74,18 +40,17 @@ pub(crate) fn empty_census_value() -> Value {
     Value::Object(map)
 }
 
+fn path_stamp(path: &Path) -> Option<FileStamp> {
+    fs::metadata(path).ok().map(|m| FileStamp::from_meta(&m))
+}
+
 pub(crate) fn cached_stop_reply_file(global_dir: &Path, now_epoch: f64) -> Option<Arc<ParsedReplyFile>> {
-    static CACHE: OnceLock<Mutex<Vec<HeldReplyFile>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<StatCache<PathBuf, Option<Arc<ParsedReplyFile>>>>> = OnceLock::new();
     let path = global_dir.join(".state/rulehost/stop-reply-index.json");
-    let sig = ReplyFileSig::at(&path)?;
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|h| h.sig == sig) {
-            let doc = held[pos].doc.as_ref().map(Arc::clone);
-            fleetd_infra::filecache::touch(&mut held, pos);
-            return doc.filter(|d| d.next_expiry.is_none_or(|exp| exp > now_epoch));
-        }
+    let stamp = path_stamp(&path)?;
+    let cache = CACHE.get_or_init(|| Mutex::new(StatCache::new(REPLY_FILE_CACHE_CAP)));
+    if let Some(doc) = cache.lock().unwrap_or_else(|e| e.into_inner()).get_matching(&path, &stamp) {
+        return doc.as_ref().map(Arc::clone).filter(|d| d.next_expiry.is_none_or(|exp| exp > now_epoch));
     }
     let Ok(Some(doc)) = read_json_opt(&path) else {
         return None;
@@ -99,33 +64,21 @@ pub(crate) fn cached_stop_reply_file(global_dir: &Path, now_epoch: f64) -> Optio
     });
     let wall = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(now_epoch);
     let racy = fleetd_store::store_jit::racy_s(global_dir);
-    if wall - sig.file.changed_s() >= racy && ReplyFileSig::at(&path).as_ref() == Some(&sig) {
-        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|h| h.sig.file.path() != path.as_path());
-        fleetd_infra::filecache::hold_newest(
-            &mut held,
-            REPLY_FILE_CACHE_CAP,
-            HeldReplyFile { sig, doc: parsed.as_ref().map(Arc::clone) },
-            |_, _| false);
+    if wall - (stamp.mtime_ns() as f64 * 1e-9) >= racy && path_stamp(&path) == Some(stamp) {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).put(path, stamp, parsed.as_ref().map(Arc::clone), 0);
     }
     parsed.filter(|d| d.next_expiry.is_none_or(|exp| exp > now_epoch))
 }
 
 pub(crate) fn cached_prompt_census(global_dir: &Path, now_epoch: f64) -> Arc<ParsedCensus> {
-    static CACHE: OnceLock<Mutex<Vec<HeldCensus>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<StatCache<PathBuf, Arc<ParsedCensus>>>> = OnceLock::new();
     let path = global_dir.join(".state/prompt-census.json");
-    let sig = match fs::metadata(&path) {
-        Ok(m) => FileSig::of(path.clone(), &m),
-        Err(_) => return Arc::new(ParsedCensus::Raw(empty_census_value())),
+    let Some(stamp) = path_stamp(&path) else {
+        return Arc::new(ParsedCensus::Raw(empty_census_value()));
     };
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|h| h.path == path && h.sig == sig) {
-            let val = Arc::clone(&held[pos].val);
-            fleetd_infra::filecache::touch(&mut held, pos);
-            return val;
-        }
+    let cache = CACHE.get_or_init(|| Mutex::new(StatCache::new(CENSUS_CACHE_CAP)));
+    if let Some(val) = cache.lock().unwrap_or_else(|e| e.into_inner()).get_matching(&path, &stamp) {
+        return Arc::clone(val);
     }
     let Ok(Some(doc)) = read_json_opt(&path) else {
         return Arc::new(ParsedCensus::Raw(empty_census_value()));
@@ -143,10 +96,8 @@ pub(crate) fn cached_prompt_census(global_dir: &Path, now_epoch: f64) -> Arc<Par
     });
     let wall = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(now_epoch);
     let racy = fleetd_store::store_jit::racy_s(global_dir);
-    if wall - sig.changed_s() >= racy && file_sig(path.clone()).as_ref() == Some(&sig) {
-        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|h| h.path != path);
-        fleetd_infra::filecache::hold_newest(&mut held, CENSUS_CACHE_CAP, HeldCensus { path, sig, val: Arc::clone(&val) }, |_, _| false);
+    if wall - (stamp.mtime_ns() as f64 * 1e-9) >= racy && path_stamp(&path) == Some(stamp) {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).put(path, stamp, Arc::clone(&val), 0);
     }
     val
 }

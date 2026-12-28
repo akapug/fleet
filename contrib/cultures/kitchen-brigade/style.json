@@ -1,0 +1,32 @@
+{
+  "name": "kitchen-brigade",
+  "places": {
+    "person": "Restaurateur",
+    "chief": "Executive Chef",
+    "lead": "Chef de Cuisine",
+    "expert": "Sous Chef",
+    "reviewer": "Expediter",
+    "builder": "Chef de Partie",
+    "worker": "Line Cook",
+    "helper": "Commis",
+    "front door": "Maître d'"
+  },
+  "areas": {
+    "console": "Front of House",
+    "change to main": "Head Server",
+    "landing": "Head Server",
+    "accounts": "Cashier",
+    "rules": "Recipe Keeper",
+    "boxes": "Walk-in Keeper",
+    "local models": "Test Kitchen",
+    "memory": "Recipe Archivist",
+    "cv search": "Recipe Archivist",
+    "orca": "Equipment Tech",
+    "seat guides": "Station Trainer",
+    "chat": "Order Caller",
+    "voice": "Order Caller",
+    "tasks": "Ticket Rail",
+    "planning": "Menu Planner",
+    "review": "Taster"
+  }
+}

@@ -3,7 +3,7 @@
 //!
 //! On macOS, login shells default to a soft `RLIMIT_NOFILE` of 256 while `rlim_max` is `RLIM_INFINITY`
 //! (clamped by `kern.maxfilesperproc` / `OPEN_MAX`). Daemons (`fleetd`, `fabd`) raise their own soft limit
-//! at startup via their `fleetd.nofile` / `fabd.nofile` settings so socket listeners and directory watches
+//! at startup via their `fleetd.nofile` setting and fabd's constant so socket listeners and directory watches
 //! never run out of descriptors, while restoring the inherited limit in child processes so children never
 //! observe an unexpectedly raised soft limit (important for legacy `select(2)` callers and parity with the
 //! caller's environment).
@@ -16,11 +16,11 @@ use std::io;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Default soft `RLIMIT_NOFILE` target for `fleetd` and `fabd` (`fleetd.nofile` / `fabd.nofile`).
+/// Default soft `RLIMIT_NOFILE` target for `fleetd` and `fabd` (`fleetd.nofile`; fabd takes it as it is).
 /// Comfortably below macOS `OPEN_MAX` (10240) and high enough for active sockets, stores, and watches.
 pub const DEFAULT_TARGET: u64 = 8192;
 
-/// Catalog ceiling for `fleetd.nofile` / `fabd.nofile` (0 disables raising).
+/// Catalog ceiling for `fleetd.nofile` (0 disables raising).
 pub const MAX_TARGET: u64 = 1_048_576;
 
 /// Process-global record of the inherited `RLIMIT_NOFILE` captured before the first raise.
@@ -302,6 +302,6 @@ pub fn format_accept_emfile(listener_name: &str, err: &io::Error) -> String {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let watch_desc = String::new();
     format!(
-        "{listener_name}: accept: {cause} ({err}); RLIMIT_NOFILE {limits_desc}{watch_desc}; raise ulimit -n or fleetd.nofile / fabd.nofile ({code})"
+        "{listener_name}: accept: {cause} ({err}); RLIMIT_NOFILE {limits_desc}{watch_desc}; raise ulimit -n or fleetd.nofile ({code})"
     )
 }

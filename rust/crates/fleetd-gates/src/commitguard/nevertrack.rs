@@ -905,7 +905,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
             if !contains(&lower(rel.as_bytes()), &lower(needle.as_bytes())) {
                 continue;
             }
-            let own = own_names.get_or_insert_with(|| super::rail_private_name::own_names_at(repo, None, parents.first().map(String::as_str)));
+            let own = own_names.get_or_insert_with(|| super::rail_private_name::own_names_at(repo, parents.first().map(String::as_str)));
             match own.reason(&needle.to_lowercase()) {
                 Ok(why) => {
                     notes.push(format!("{rel} — its PATH carries private needle #{i} of {shown} — own name ({why}), allowed in this private repository"));
@@ -959,7 +959,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
                     notes.push(format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) at {} place(s): the e-mail this commit's own author or committer header carries, so the commit publishes it anyway and it is NOT blocked", wh.len()));
                     continue;
                 }
-                let own = own_names.get_or_insert_with(|| super::rail_private_name::own_names_at(repo, None, parents.first().map(String::as_str)));
+                let own = own_names.get_or_insert_with(|| super::rail_private_name::own_names_at(repo, parents.first().map(String::as_str)));
                 let not_own_why = match own.reason(&needle.to_lowercase()) {
                     Ok(why) => {
                         notes.push(format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) at {} place(s) — own name ({why}), allowed in this private repository", wh.len()));
@@ -1171,7 +1171,7 @@ mod tests {
                 std::fs::write(root.join("a.ts"), format!("{}\n", case["line"].as_str().unwrap())).unwrap();
                 assert!(repo.git(&["add", "a.ts"]).ok());
                 // never-track has no checks/settings.json policy of its own: a private repository with
-                // checks/settings.json still frees its own names here (unlike rail_private_name/pushed.go),
+                // checks/settings.json still frees its own names here (unlike checks/pushed.go),
                 // while WORLD, unknown audience, and public remotes remain refused.
                 let free = if state["settings"] == true {
                     case["own"].is_string()

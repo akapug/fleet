@@ -15,13 +15,19 @@ impl Drop for Estate {
 
 impl Estate {
     fn new(tag: &str, settings: &str) -> Self {
+        Self::with_chat(tag, settings, false)
+    }
+
+    fn with_chat(tag: &str, settings: &str, has_chat: bool) -> Self {
         let root = std::env::temp_dir().join(format!("fleetd-owner-name-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state = global.join("front");
+        let chat = has_chat.then(|| root.join("chat"));
         for dir in [state.join("seats"), root.join("proc"), root.join("tree")] { fs::create_dir_all(dir).unwrap(); }
+        if let Some(dir) = &chat { fs::create_dir_all(dir).unwrap(); }
         fs::write(global.join("settings.json"), settings).unwrap();
-        let duty = SeatsDuty::new(&global, &state, None)
+        let duty = SeatsDuty::new(&global, &state, chat)
             .with_runtime(root.join("proc"), Arc::new(|_| crate::census::Census::default()), Arc::new(|| Ok(vec![])));
         Estate { root, duty }
     }
@@ -60,6 +66,166 @@ const HIS: [&str; 5] = ["Robin", "robin", "ROBIN", "owner", "Owner"];
 const NOT_HIS: [&str; 4] = ["seat-a", "robin-2", "not-robin", "admin"];
 
 fn refused_as_his(said: &str, name: &str) -> bool { said.contains(&format!("{name} is a name of the owner, no agent can carry it; take another name")) }
+
+// danger: login: a new agent that takes a key file left under its name acts as the agent the file also belongs to
+#[test]
+fn an_add_never_takes_a_key_that_another_name_holds() {
+    let estate = Estate::new("shared-key", NAMED);
+    let global = estate.root.join("_global");
+    for (holds, left) in [("keys/seat-b.json", "keys/seat-a.json"), ("seats/seat-b/agent-mcp-key", "seats/seat-a/agent-mcp-key")] {
+        let (holds, left) = (global.join(holds), global.join(left));
+        for path in [&holds, &left] { fs::create_dir_all(path.parent().unwrap()).unwrap(); }
+        fs::write(&holds, "made up").unwrap();
+        fs::hard_link(&holds, &left).unwrap();
+        for plan in [true, false] {
+            let (rc, said) = estate.add("seat-a", plan);
+            assert!(rc == 1 && said.contains("another name's key"), "{rc} {said}");
+        }
+        assert_eq!(estate.records(), 0);
+        fs::remove_file(&left).unwrap();
+    }
+    assert_eq!(estate.add("seat-a", false).0, 0);
+}
+
+// danger: login: reusing a renamed agent's former name steals its live seats/<old>/claude home or collides with its active chat rename_alias / lineage / case-variant record
+#[test]
+fn an_add_refuses_a_renamed_seats_former_name_home_and_active_alias() {
+    // 1. Resting/unstarted rename whose keys were unlinked (old_links_go == true):
+    //    seats/seat-a/.renamed-to names seat-b, and seat-b still exists in the register.
+    let estate = Estate::new("renamed-mark", NAMED);
+    estate.hold("seat-b");
+    let old_dir = estate.root.join("_global/seats/seat-a");
+    fs::create_dir_all(old_dir.join("claude")).unwrap();
+    fs::write(old_dir.join(".renamed-to"), "seat-b\n").unwrap();
+    for candidate in ["seat-a", "Seat-A"] {
+        for plan in [true, false] {
+            let (rc, said) = estate.add(candidate, plan);
+            assert!(rc == 1, "{candidate} plan={plan} must refuse: {rc} {said}");
+        }
+    }
+    // Even claude-native (which would otherwise adopt seats/seat-a/claude) is refused.
+    let tree = estate.root.join("tree");
+    let (rc, said) = estate.seat(&["add", "seat-a", "--harness", "claude-native", "--family", "claude", "--pane-host", "headless", "--cwd", tree.to_str().unwrap()]);
+    assert!(rc == 1, "claude-native must not steal seats/seat-a/claude: {rc} {said}");
+    assert_eq!(estate.records(), 1, "only seat-b may exist");
+
+    // 2. Peer seat record's config_home or directory points under seats/<old> (no .renamed-to, no actors.json).
+    let estate = Estate::new("peer-home", NAMED);
+    let mut rec = json!({
+        "seat": "seat-b", "harness": "claude-native", "family": "claude",
+        "pane_host": "headless", "worktree": estate.root.join("tree"),
+        "config_home": estate.root.join("_global/seats/seat-a/claude"),
+    });
+    record::put_map(&estate.duty.register(), "seat-b", rec.as_object_mut().unwrap()).unwrap();
+    for candidate in ["seat-a", "Seat-A"] {
+        for plan in [true, false] {
+            let (rc, said) = estate.add(candidate, plan);
+            assert!(rc == 1, "peer config_home {candidate} plan={plan}: {rc} {said}");
+        }
+    }
+    let mut rec_dir = json!({
+        "seat": "seat-d", "harness": "vendor-cli", "family": "duck",
+        "agent_cmd": "/bin/true", "pane_host": "headless", "worktree": estate.root.join("tree"),
+        "directory": estate.root.join("_global/seats/seat-e"),
+    });
+    record::put_map(&estate.duty.register(), "seat-d", rec_dir.as_object_mut().unwrap()).unwrap();
+    for plan in [true, false] {
+        let (rc, said) = estate.add("seat-e", plan);
+        assert!(rc == 1, "peer directory seat-e plan={plan}: {rc} {said}");
+    }
+    assert_eq!(estate.records(), 2);
+
+    // 3. Active chat rename_alias in .roster.json (resting renamed seat, keys unlinked, no .renamed-to),
+    //    plus fail-closed on unreadable .roster.json.
+    let estate = Estate::with_chat("active-alias", NAMED, true);
+    estate.hold("seat-b");
+    let roster_doc = json!({
+        "seat-b": {
+            "session": "s-b",
+            "renamed": {"old": "seat-a", "at": "2026-12-28T00:00:00Z", "until": "2099-01-01T00:00:00Z", "prior": []}
+        }
+    });
+    fs::write(estate.root.join("chat/.roster.json"), roster_doc.to_string()).unwrap();
+    for candidate in ["seat-a", "Seat-A"] {
+        for plan in [true, false] {
+            let (rc, said) = estate.add(candidate, plan);
+            assert!(rc == 1, "active rename_alias {candidate} plan={plan}: {rc} {said}");
+        }
+    }
+    fs::write(estate.root.join("chat/.roster.json"), "{not-json").unwrap();
+    let (rc, said) = estate.add("seat-fresh", true);
+    assert!(rc == 1 && said.contains("active alias"), "unreadable roster must fail closed: {rc} {said}");
+    assert_eq!(estate.records(), 1);
+
+    // 4. Unstarted renamed seat recorded in actors.json lineage (no roster row, no .renamed-to, no shared key).
+    let estate = Estate::new("lineage-unstarted", NAMED);
+    estate.hold("seat-b");
+    let lineage = estate.root.join("_global/.state/actors.json");
+    fs::create_dir_all(lineage.parent().unwrap()).unwrap();
+    let doc = json!({
+        "v": 1,
+        "actors": {"a1": {"canonical_name": "seat-b", "aliases": ["seat-a"]}},
+        "by_name": {"seat-a": "a1", "seat-b": "a1"}
+    });
+    fs::write(&lineage, doc.to_string()).unwrap();
+    for candidate in ["seat-a", "Seat-A"] {
+        for plan in [true, false] {
+            let (rc, said) = estate.add(candidate, plan);
+            assert!(rc == 1, "actors.json lineage {candidate} plan={plan}: {rc} {said}");
+        }
+    }
+    assert_eq!(estate.records(), 1);
+
+    // 5. Case-insensitive collision against an existing seat in the register.
+    let estate = Estate::new("case-register", NAMED);
+    estate.hold("seat-a");
+    for plan in [true, false] {
+        let (rc, said) = estate.add("Seat-A", plan);
+        assert!(rc == 1, "case-variant register Seat-A plan={plan}: {rc} {said}");
+    }
+    assert_eq!(estate.records(), 1);
+    assert_eq!(estate.add("seat-c", false).0, 0, "unrelated fresh seat still adds");
+}
+
+// danger: login: shared_key must fail closed on invalid key settings/dirs and refuse case-variant key files
+#[test]
+fn shared_key_fails_closed_on_invalid_settings_and_refuses_case_variants() {
+    // 1. Invalid seats.key_dir (non-string) fails closed instead of silently returning Ok(None).
+    let estate = Estate::new("bad-keydir", r#"{"seats.pane_host": "headless", "seats.key_dir": 123}"#);
+    for plan in [true, false] {
+        let (rc, said) = estate.add("seat-a", plan);
+        assert!(rc == 1 && said.contains("whether a key file already holds the name is not known"), "bad key_dir plan={plan}: {rc} {said}");
+    }
+    assert_eq!(estate.records(), 0);
+
+    // 2. Invalid agentmint.key_file (path traversal) fails closed.
+    let estate = Estate::new("bad-agentkey", r#"{"seats.pane_host": "headless", "agentmint.key_file": "../bad"}"#);
+    for plan in [true, false] {
+        let (rc, said) = estate.add("seat-a", plan);
+        assert!(rc == 1 && said.contains("whether a key file already holds the name is not known"), "bad agentmint.key_file plan={plan}: {rc} {said}");
+    }
+    assert_eq!(estate.records(), 0);
+
+    // 3. Explicit empty seats.key_dir ("no key") is permitted.
+    let estate = Estate::new("empty-keydir", r#"{"seats.pane_host": "headless", "seats.key_dir": ""}"#);
+    assert_eq!(estate.add("seat-a", true).0, 0);
+
+    // 4. Case-variant key file (keys/Seat-A.json or seats/Seat-A/agent-mcp-key) refuses adding seat-a.
+    let estate = Estate::new("case-key", NAMED);
+    let global = estate.root.join("_global");
+    for other in ["keys/Seat-A.json", "seats/Seat-A/agent-mcp-key"] {
+        let path = global.join(other);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "made up").unwrap();
+        for plan in [true, false] {
+            let (rc, said) = estate.add("seat-a", plan);
+            assert!(rc == 1 && said.contains("another name's key"), "{other} plan={plan}: {rc} {said}");
+        }
+        assert_eq!(estate.records(), 0);
+        fs::remove_file(&path).unwrap();
+    }
+    assert_eq!(estate.add("seat-a", false).0, 0);
+}
 
 // danger: login: a relaunch takes an agent for the owner, or refuses him
 #[test]

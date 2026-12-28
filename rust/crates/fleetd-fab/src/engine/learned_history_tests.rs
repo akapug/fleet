@@ -9,7 +9,7 @@ type Store = Arc<Mutex<Box<dyn FabStore>>>;
 /// One 32-thread node read idle just now, and a kind placed within the p90 of its runs' use, no margin.
 fn engine_with(tag: &str, settings: &[(&str, Value)]) -> (JobEngine, Store) {
     let mut snap = StoreSnapshot::new("dom", 1, "inst".to_owned());
-    for (k, v) in [(LEARNED_CLAIMS, json!(true)), (LEARNED_CLAIM_MARGIN_CORES, json!(0)), (LEARNED_CLAIM_PRIOR_RUNS, json!(3)), ("job.grant_release_floor_cores", json!(1))]
+    for (k, v) in [(LEARNED_CLAIMS, json!(true)), (LEARNED_CLAIM_MARGIN_CORES, json!(0)), (LEARNED_CLAIM_PRIOR_RUNS, json!(3))]
         .iter().chain(settings) { snap.settings.insert((*k).to_owned(), v.clone()); }
     snap.nodes.insert("node-a".into(), NodeRecord { measured_idle_pct: Some(100.0), measured_at_ms: Some(now_ms()), ..make_node("node-a", 32) });
     let store: Store = Arc::new(Mutex::new(Box::new(MemStore::new(snap, Arc::new(AtomicBool::new(false))))));
@@ -27,7 +27,9 @@ fn ran(key: &KindKey, kind: &str, ago_ms: u64, used: f64) -> WallSample {
 #[test]
 fn a_job_that_never_started_says_what_it_waited_on_across_a_restart() {
     let (engine, store) = engine_with("waits", &[(crate::pass_overs::NOTE_S, json!(0))]);
-    for job in [make_job("full", "p", "root", JobState::Running, Some("node-a"), 32), make_job("waits", "p", "root", JobState::Accepted, None, 4)] {
+    let mut full = make_job("full", "p", "root", JobState::Running, Some("node-a"), 32);
+    full.extra.insert("cores_exact".into(), json!("it holds them"));
+    for job in [full, make_job("waits", "p", "root", JobState::Accepted, None, 4)] {
         store.lock().unwrap().snapshot_mut().jobs.insert(job.job_id.clone(), job);
     }
     engine.mark_active_jobs_dirty();

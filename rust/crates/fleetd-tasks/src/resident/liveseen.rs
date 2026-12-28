@@ -26,13 +26,12 @@ use super::lookrun;
 
 pub const TICK: &str = "timer:kernel:tick:liveseen";
 pub const ENABLED: &str = "tasks.liveseen.enabled";
-pub const LOOK_S: &str = "tasks.liveseen.look_s";
+/// Seconds between liveseen ticks (formerly `tasks.liveseen.look_s`).
 pub const LOOK_S_DEFAULT: f64 = 300.0;
-pub const HORIZON_H: &str = "tasks.liveseen.horizon_hours";
+/// Hours after trunk commit that a live row is still reported to its author (formerly `tasks.liveseen.horizon_hours`).
 pub const HORIZON_H_DEFAULT: f64 = 168.0;
-pub const GIT_MAX: &str = "tasks.liveseen.git_max";
-pub const GIT_MAX_DEFAULT: f64 = 5000.0;
-pub const TELL_GAP_S: &str = "tasks.liveseen.tell_gap_s";
+/// Max git commits walked per liveseen pass (formerly `tasks.liveseen.git_max`).
+pub const GIT_MAX_DEFAULT: usize = 5000;
 pub const TELL_GAP_S_DEFAULT: f64 = 3600.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,14 +47,13 @@ pub struct Knobs {
 
 impl Knobs {
     pub fn of(v: &Map<String, Value>) -> Self {
-        use crate::settings::{number, switch};
-        let num = |k: &str, d: f64| number(v, k, d, 0.0, 1_000_000.0).unwrap_or(d);
+        use crate::settings::switch;
         Self {
             enabled: switch(v, ENABLED, true).unwrap_or(true),
-            look_s: num(LOOK_S, LOOK_S_DEFAULT).max(1.0),
-            horizon_s: num(HORIZON_H, HORIZON_H_DEFAULT).max(0.0) * 3600.0,
-            git_max: num(GIT_MAX, GIT_MAX_DEFAULT).max(1.0) as usize,
-            tell_gap_s: num(TELL_GAP_S, TELL_GAP_S_DEFAULT),
+            look_s: LOOK_S_DEFAULT,
+            horizon_s: HORIZON_H_DEFAULT * 3600.0,
+            git_max: GIT_MAX_DEFAULT,
+            tell_gap_s: TELL_GAP_S_DEFAULT,
         }
     }
 }
@@ -103,24 +101,12 @@ pub enum Answer {
     Blocked,
 }
 
-/// The trunk commit an open row's own record names (the land meter's `measured` observation) and the checkout holding it.
-/// The one `landed_marks` reads (verbs.rs `trunk_commit`), reimplemented here so the resident does not reach into verbs.
-fn trunk_commit(row: &Map<String, Value>) -> Option<(&str, &str)> {
-    let observed = row.get("observed").and_then(Value::as_object)?;
-    if observed.get("rank").and_then(Value::as_str).unwrap_or("") != "measured" {
-        return None;
-    }
-    let commit = observed.get("commit").and_then(Value::as_object)?;
-    let sha = commit.get("sha").and_then(Value::as_str).unwrap_or("").trim();
-    fleetd_seats::record::is_release_commit(sha).then(|| (commit.get("repo").and_then(Value::as_str).unwrap_or(""), sha))
-}
-
 /// When the trunk commit was made, epoch seconds, in the checkout that holds it (the close door's own read,
 /// `verbs/selfclose.rs commit_time`). `None` when git cannot read it: then nothing is measured and the notice asks
 /// as it always has. The read goes through `revlist_cache::commit_time_opt` — a commit's time is immutable,
 /// so the per-(repo, sha) answer is kept and a pass over the same live rows starts no git (goal/12; the same
 /// cache `resident/lanefill.rs lane_tip` already reads its tip time through).
-fn commit_time(git: &crate::git::Git, repo: &Path, sha: &str) -> Option<f64> {
+pub(crate) fn commit_time(git: &crate::git::Git, repo: &Path, sha: &str) -> Option<f64> {
     fleetd_infra::revlist_cache::commit_time_opt(repo, sha, || {
         let ran = git.run(repo, &["show", "-s", "--format=%ct", sha]);
         ran.ok().then(|| ran.out.trim().parse::<i64>().ok()).flatten().ok_or(())
@@ -153,6 +139,9 @@ const SAME_WITHOUT_CHANGE_PHRASE: &str = "would have been the same";
 pub(crate) const BARE_SEEN_LACK: &str = "say what you did and what came back, in its own words";
 pub(crate) const TREE_TEST_LACK: &str = "that shows the tree; what did you type on the live version, and what came back?";
 pub(crate) const SAME_OUTPUT_LACK: &str = "a SEEN that says its output would have been the same without the change is no look; exercise the change itself and say what came back";
+pub(crate) const GIT_ONLY_LACK: &str = "no live command found: git shows that it is on main, not that it ran. Run it and say what came back; where the criterion is its tests: fab job log JOB and its result line";
+pub(crate) const NO_ANSWER_LACK: &str = "no quoted answer found: write what came back in double quotes";
+pub(crate) const NO_COMMAND_LACK: &str = "no command found: say what you typed, as you typed it";
 /// Trivial status-only words that prove no observed output on their own (in quotes or after `->`).
 const TRIVIAL_STATUS_WORDS: [&str; 39] = [
     "live", "done", "ok", "okay", "pass", "passed", "passing", "met", "green", "verified",
@@ -209,7 +198,7 @@ fn is_test_act(words: &[&str]) -> bool {
             && words[2..].windows(2).any(|w| matches!(w, ["fab" | "cargo" | "go", "test"])))
 }
 
-/// Whether the row's refs or criterion name the fab client or its crate: `rust/crates/fleetd-fab`, `go/fabclient` (the fab client), `fleetd-fab`, `fabclient`, or a path segment naming either.
+/// Whether the row's refs or criterion name the fab client or its crate: `rust/crates/fleetd-fab`, `go/client/internal/fabd`, `fleetd-fab`, `fabclient`, or a path segment naming either.
 pub(crate) fn row_names_fab_client(row: &Map<String, Value>) -> bool {
     let mut text = String::new();
     for key in ["refs", "criteria"] {
@@ -228,8 +217,7 @@ pub(crate) fn row_names_fab_client(row: &Map<String, Value>) -> bool {
     let low = text.to_lowercase();
     let spans = word_spans(&low);
     spans.iter().any(|w| matches!(w.2, "fleetd-fab" | "fabclient"))
-        || low.contains("rust/crates/fleetd-fab")
-        || low.contains("go/fabclient")
+        || ["rust/crates/fleetd-fab", "go/client/internal/fabd", "go/fabclient"].iter().any(|place| low.contains(place))
 }
 
 fn is_disallowed_act(words: &[&str], allow_test: bool, allow_fab_test: bool) -> bool {
@@ -424,14 +412,107 @@ fn seen_with_proof_for(text: &str, allow_test: bool, allow_fab_test: bool) -> bo
     if matches!(answer_of(text), Some(Answer::NotSeen(_))) {
         return false;
     }
-    let act = has_backtick_span(text, allow_test, allow_fab_test)
-        || has_command_word(&low, allow_test, allow_fab_test)
-        || has_act_phrase(&low, allow_test, allow_fab_test)
-        || has_inspected_record(text, &low, allow_test);
-    if !act {
-        return false;
+    has_act(text, &low, allow_test, allow_fab_test) && has_answer(text, &low)
+}
+
+fn has_act(text: &str, low: &str, allow_test: bool, allow_fab_test: bool) -> bool {
+    let act = |text: &str, low: &str| {
+        has_backtick_span(text, allow_test, allow_fab_test)
+            || has_command_word(low, allow_test, allow_fab_test)
+            || has_act_phrase(low, allow_test, allow_fab_test)
+            || has_inspected_record(text, low, allow_test)
+    };
+    if !has_tree_read(low) {
+        return act(text, low);
     }
-    has_quoted_span(text) || has_arrow_output(text) || has_phrase(&low, &ANSWER_MARKERS)
+
+    // A git pattern and its output can both name commands. Only a separate act with its own
+    // answer counts alongside the read. Never split a quoted pattern or answer into acts.
+    let separate = |part: &str| {
+        if has_tree_read(part) {
+            return false;
+        }
+        // Keep a quoted command with its act, never as its own answer. Conversely, do not
+        // scan a quoted answer for the command that supposedly produced it.
+        let mut end = 0;
+        if let Some((before, rest)) = part.split_once('"') {
+            if before.trim_end().ends_with("i ran") || before.trim().is_empty() || before.trim() == "seen:" {
+                let Some((_, tail)) = rest.split_once('"') else { return false };
+                end = part.len() - tail.len();
+            }
+        }
+        let tail = &part[end..];
+        let Some(offset) = ANSWER_MARKERS.iter().copied().chain(["->", "\""]).filter_map(|s| tail.find(s)).min() else {
+            return false;
+        };
+        let (command, answer) = part.split_at(end + offset);
+        act(command, command) && has_answer(answer, answer)
+    };
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, ch) in low.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+        } else if matches!(ch, '"' | '`') || (ch == '\'' && low[..i].ends_with(char::is_whitespace)) {
+            quote = Some(ch);
+        } else if matches!(ch, ';' | '\n')
+            || (ch == '.' && low[i + 1..].starts_with(char::is_whitespace))
+            || (ch == ' ' && low[i..].starts_with(" i ran "))
+        {
+            if separate(&low[start..i]) {
+                return true;
+            }
+            start = i + 1;
+        }
+    }
+    separate(&low[start..])
+}
+
+fn has_answer(text: &str, low: &str) -> bool {
+    has_quoted_span(text) || has_arrow_output(text) || has_phrase(low, &ANSWER_MARKERS)
+}
+
+fn criterion_names_tree(row: &Map<String, Value>) -> bool {
+    let entries = match row.get("criteria") {
+        Some(Value::Array(entries)) => entries.as_slice(),
+        None => &[],
+        _ => return false,
+    };
+    let source = |path: &str| {
+        path.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && matches!(ext, "rs" | "go" | "ts" | "py" | "sh" | "toml")
+        })
+    };
+    let mut criteria = entries.iter().chain(row.get("criterion")).peekable();
+    criteria.peek().is_some() && criteria.all(|entry| {
+        let Some(text) = entry.as_str() else { return false };
+        let low = text.trim().trim_end_matches('.').to_ascii_lowercase();
+        let words: Vec<_> = low.split_whitespace().map(|w| w.trim_matches('`')).collect();
+        match words.as_slice() {
+            [_, "stands", "in", path] | [_, "is", "gone", "from", path]
+            | [path, "holds" | "contains", "no", _] | [path, "contains", _] => source(path),
+            ["git", "grep", args @ .., "finds", "nothing"]
+            | ["git", "grep", args @ .., "finds", "no" | "zero" | "0", "matches" | "hits" | "lines"] => {
+                // Options, one pattern and an optional pathspec, not another clause before “finds”.
+                let pattern = args.iter().position(|arg| !arg.starts_with('-')).unwrap_or(args.len());
+                matches!(&args[pattern..], [_] | [_, "origin/main"] | [_, "--", _] | [_, "origin/main", "--", _])
+            }
+            ["git", "show" | "ls-tree", target] | ["git", "show" | "ls-tree", target, "--", _]
+            | ["git", "show" | "ls-tree", target, "contains" | "lists" | "shows", _] => !target.is_empty(),
+            _ => false,
+        }
+    })
+}
+
+fn has_tree_read(low: &str) -> bool {
+    has_phrase(low, &["git grep", "git show", "git ls-tree"])
 }
 
 /// [`seen_with_proof_for`] without a test-speaking criterion (`allow_test = false`).
@@ -448,16 +529,32 @@ pub(crate) fn seen_lack(row: &Map<String, Value>, text: &str) -> Option<&'static
     if text.to_lowercase().contains(SAME_WITHOUT_CHANGE_PHRASE) {
         return Some(SAME_OUTPUT_LACK);
     }
+    // A blank this program printed, run unfilled: what the door leaves for the closer to say is no look.
+    if text.contains("it said \"...\"") || text.contains("it said \"<what came back>\"") {
+        return Some(BARE_SEEN_LACK);
+    }
     let allow_test = criterion_speaks_of_test(row);
     let allow_fab_test = row_names_fab_client(row);
     if seen_with_proof_for(text, allow_test, allow_fab_test) {
         return None;
     }
-    if !allow_test && seen_with_proof_for(text, true, allow_fab_test) {
-        Some(TREE_TEST_LACK)
-    } else {
-        Some(BARE_SEEN_LACK)
+    let low = text.to_lowercase();
+    if has_phrase(&low, &DOOR_REFUSAL_PHRASES) {
+        return Some(BARE_SEEN_LACK);
     }
+    let answer = has_answer(text, &low);
+    if answer && has_tree_read(&low) && low.contains("origin/main") && criterion_names_tree(row) {
+        return None;
+    }
+    if !allow_test && seen_with_proof_for(text, true, allow_fab_test) {
+        return Some(TREE_TEST_LACK);
+    }
+    Some(match (has_act(text, &low, allow_test, allow_fab_test), answer) {
+        (true, false) => NO_ANSWER_LACK,
+        (false, true) if has_word_run(&low, &["git"]) => GIT_ONLY_LACK,
+        (false, true) => NO_COMMAND_LACK,
+        _ => BARE_SEEN_LACK,
+    })
 }
 
 fn proved_answer(row: &Map<String, Value>, text: &str) -> Option<Answer> {
@@ -749,6 +846,13 @@ fn reached_main(row: &Map<String, Value>) -> Option<f64> {
         .filter(|t| t.is_finite() && *t > 0.0)
 }
 
+/// Whether only the look at the live version is left of `row`: its commit is on main, inside the look's own horizon, and
+/// its owner has not answered that something is missing.
+pub fn awaits_look(row: &Map<String, Value>, now: f64) -> bool {
+    crate::finished::trunk_commit(row).is_some()
+        && reached_main(row).is_some_and(|at| now - at <= HORIZON_H_DEFAULT * 3600.0 && !matches!(answered(row, &author(row), at), Answer::NotSeen(_)))
+}
+
 /// Each live row owed a word at `now`, in row order. A row is live when git knows its measured trunk commit as an
 /// ancestor of `live` (the one `landed_marks` reads); a commit git cannot read is never called live.
 pub fn live_rows(
@@ -777,7 +881,7 @@ pub fn live_rows(
                 continue;
             }
         }
-        let Some((repo, sha)) = trunk_commit(row) else { continue };
+        let Some((repo, sha)) = crate::finished::trunk_commit(row) else { continue };
         if repo.is_empty() {
             continue;
         }
@@ -1025,7 +1129,8 @@ pub fn run_one_look(
     // Three outcomes, never two: could not run (an `Err`, no reading, or a non-zero `rc`) is NOT a run that missed.
     let text = match &ran {
         Err(why) => lookrun::could_not_run_text(look, why),
-        Ok(None) => lookrun::reason_text(look, &None, "the reading cannot be run as written"),
+        Ok(None) => lookrun::moment_look_not_run_text(look)
+            .unwrap_or_else(|| lookrun::reason_text(look, &None, "the reading cannot be run as written")),
         Ok(Some(r)) if r.rc != 0 => lookrun::failed_run_text(look, r),
         // A ledger that RAN and counted, and whose count is not what the row said: its own reason, with what it
         // counted named. Never "could not run" — the reading worked.
@@ -1097,7 +1202,7 @@ fn ask_done(rows: &BTreeMap<String, Arc<Map<String, Value>>>, author: &str, text
     let named = asked_rows(text);
     let done = |(id, sha): &(&str, &str)| {
         rows.get(*id).is_some_and(|row| {
-            row_ended(row) || !trunk_commit(row).is_some_and(|(_, full)| full.starts_with(sha)) || answered(row, author, sent) != Answer::None
+            row_ended(row) || !crate::finished::trunk_commit(row).is_some_and(|(_, full)| full.starts_with(sha)) || answered(row, author, sent) != Answer::None
         })
     };
     (!named.is_empty() && named.iter().all(done)).then(|| {
@@ -1139,8 +1244,7 @@ pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
             let Some(live) = fleetd_seats::duty::live_release_commit(&global) else {
                 return (k.look_s, Outcome::Unchanged);
             };
-            let lift_s = super::idleassigned::standdown_lift_s(&values(&global));
-            let shown_rows = live_rows(&global, &rows, &live, now, &k, lift_s);
+            let shown_rows = live_rows(&global, &rows, &live, now, &k, super::idleassigned::STANDDOWN_LIFT_S);
             let told_before = told.len();
             let mut changed = false;
             let mut faults = Vec::new();
@@ -1200,21 +1304,17 @@ mod tests {
         assert!(k.enabled, "default on");
         assert_eq!(k.look_s, LOOK_S_DEFAULT);
         assert_eq!(k.horizon_s, HORIZON_H_DEFAULT * 3600.0);
-        let k = Knobs::of(&Map::from_iter([
-            (ENABLED.to_owned(), json!(false)),
-            (LOOK_S.to_owned(), json!(60)),
-            (HORIZON_H.to_owned(), json!(24)),
-        ]));
+        let k = Knobs::of(&Map::from_iter([(ENABLED.to_owned(), json!(false))]));
         assert!(!k.enabled);
-        assert_eq!(k.look_s, 60.0);
-        assert_eq!(k.horizon_s, 24.0 * 3600.0);
+        assert_eq!(k.look_s, LOOK_S_DEFAULT);
+        assert_eq!(k.horizon_s, HORIZON_H_DEFAULT * 3600.0);
     }
 
-    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demodd-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demodd-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
-    const NOT_MET: &str = "NOT MET: helper of fleet-demorc-expert, one restart of test agent demodd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demodd-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demorc-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
+    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demond-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demond-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
+    const NOT_MET: &str = "NOT MET: helper of fleet-demoxc-expert, one restart of test agent demond-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demond-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demoxc-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
 
     const PART_SEEN_LINE: &str = "IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:0";
-    const NOT_MET_LINE: &str = "helper of fleet-demorc-expert, one restart of test agent demodd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
+    const NOT_MET_LINE: &str = "helper of fleet-demoxc-expert, one restart of test agent demond-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
 
     #[test]
     fn a_partial_look_and_a_seen_before_the_commit_are_no_answer() {
@@ -1360,6 +1460,90 @@ mod tests {
         assert!(row_names_fab_client(&fab_ref));
         assert!(row_names_fab_client(&fab_criterion));
         assert!(!row_names_fab_client(&plain));
+    }
+
+    #[test]
+    fn a_tree_criterion_takes_a_git_read_of_main_as_seen() {
+        let tree = Map::from_iter([("criteria".into(), json!(["git grep -n record_census -- rust/crates/fleetd-hooks finds nothing"]))]);
+        let live = Map::from_iter([("criteria".into(), json!(["fab task close in rust/crates/fleetd-tasks/src/verbs.rs answers in words"]))]);
+        for seen in [
+            r#"SEEN: I ran git grep -n record_census origin/main -- rust/crates/fleetd-hooks, it said nothing, rc=1"#,
+            r#"SEEN: I ran git show origin/main:scripts/a.py, it said "if hit.get(changed_main)""#,
+        ] {
+            assert_eq!(seen_lack(&tree, seen), None, "{seen}");
+            assert_eq!(seen_lack(&live, seen), Some(GIT_ONLY_LACK), "{seen}");
+        }
+    }
+
+    #[test]
+    fn a_tree_criterion_must_account_for_every_requirement() {
+        let git = r#"SEEN: I ran git show origin/main:queue.rs, it said "fn restore()""#;
+        let live = r#"SEEN: I ran fleet q queue, it said "3 pending after restart""#;
+        let restart = "After restart queue.rs restores pending work";
+        let tree = "restore stands in queue.rs";
+        for row in [
+            json!({"criterion": restart}),
+            json!({"criterion": "queue.rs:42"}),
+            json!({"refs": ["queue.rs"]}),
+            json!({"criteria": [tree, restart]}),
+            json!({"criteria": [tree], "criterion": restart}),
+            json!({"criteria": [tree, null]}),
+            json!({"criterion": "restore stands in queue.rs and pending work resumes"}),
+            json!({"criterion": "git grep old finds nothing; pending work resumes"}),
+            json!({"criterion": "git grep old finds nothing and cargo test passes"}),
+            json!({"criteria": ["git grep old finds nothing", "cargo test passes"]}),
+        ] {
+            let row = row.as_object().unwrap();
+            assert_eq!(seen_lack(row, git), Some(GIT_ONLY_LACK), "{row:?}");
+            assert_eq!(seen_lack(row, live), None, "{row:?}");
+        }
+        let mixed = json!({"criteria": ["git grep old finds nothing", "cargo test passes"]});
+        let tested = format!("{git}. I ran cargo test, it printed \"86 passed\"");
+        assert_eq!(seen_lack(mixed.as_object().unwrap(), &tested), None);
+        for row in [
+            json!({"criterion": tree}),
+            json!({"criteria": ["scripts/a.py holds no old_name", "OLD is gone from x.go."]}),
+            json!({"criterion": "git show origin/main:queue.rs contains restore"}),
+            json!({"criterion": "git ls-tree origin/main lists queue.rs"}),
+        ] {
+            assert_eq!(seen_lack(row.as_object().unwrap(), git), None, "{row}");
+        }
+    }
+
+    #[test]
+    fn a_tree_read_cannot_supply_a_second_act_or_its_answer() {
+        let row = |criteria| Map::from_iter([("criteria".into(), criteria)]);
+        let live = row(json!(["After restart queue.rs restores pending work"]));
+        let tree = row(json!(["git grep old finds nothing"]));
+        let both = row(json!(["git grep old finds nothing", "cargo test passes"]));
+        for git in [
+            r#"SEEN: I ran git grep 'fleet q queue' origin/main, it said "fleet q queue""#,
+            r#"SEEN: I ran git show origin/main:queue.rs, it said "fleet q queue""#,
+            r#"SEEN: `git grep 'fleet q queue' origin/main` -> queue.rs:32"#,
+            r#"SEEN: I ran git show origin/main:queue.rs, it said "a; I ran cargo test, it printed 86 passed""#,
+        ] {
+            assert_eq!(seen_lack(&live, git), Some(GIT_ONLY_LACK), "{git}");
+            assert_eq!(seen_lack(&tree, git), None, "{git}");
+            assert_eq!(seen_lack(&both, git), Some(GIT_ONLY_LACK), "{git}");
+            assert!(seen_lack(&live, &format!("{git}. I ran fleet q queue")).is_some());
+            assert!(seen_lack(&live, &format!(r#"{git}; I ran "fleet q queue""#)).is_some());
+            let run = r#"I ran "fleet q queue", it said "3 pending""#;
+            assert_eq!(seen_lack(&live, &format!("{git}, then {run}")), None);
+            assert_eq!(seen_lack(&live, &format!(r#"{git}; "fleet q queue" -> 3 pending"#)), None);
+            assert_eq!(seen_lack(&live, &format!("{git}. {run}")), None);
+            assert_eq!(seen_lack(&live, &format!("SEEN: {run}; {git}")), None);
+            assert_eq!(seen_lack(&both, &format!(r#"{git}; I ran "cargo test", it printed "86 passed""#)), None);
+        }
+    }
+
+    #[test]
+    fn a_refused_seen_names_the_part_it_could_not_read() {
+        let row = Map::new();
+        let git = r#"SEEN: I ran git for-each-ref, it said "warning: ignoring broken ref refs/heads/main" on stderr. Exit 0."#;
+        assert_eq!(seen_lack(&row, git), Some(GIT_ONLY_LACK));
+        assert_eq!(seen_lack(&row, "SEEN: I ran fleet status on it"), Some(NO_ANSWER_LACK));
+        assert_eq!(seen_lack(&row, r#"SEEN: the page read "seven rows""#), Some(NO_COMMAND_LACK));
+        assert_eq!(seen_lack(&row, "SEEN: live, criterion met"), Some(BARE_SEEN_LACK));
     }
 
     /// goal/12: the per-row commit-time read is the shared immutable `revlist_cache::commit_time_opt` — the same

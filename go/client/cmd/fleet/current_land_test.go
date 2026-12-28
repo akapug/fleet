@@ -112,7 +112,7 @@ func TestAnUndoWhoseFrontGoesAwayIsReadFromTheLogAndNeverSentAgain(t *testing.T)
 	lostFor := landLostFor
 	landLostFor = 0
 	t.Cleanup(func() { landLostFor = lostFor })
-	if err := os.WriteFile(log, []byte(row("it broke it", "lane/a") + row("it --read-first --repo here -- broke", "lane/b")), 0o600); err != nil {
+	if err := os.WriteFile(log, []byte(row("it broke it", "lane/a")+row("it --read-first --repo here -- broke", "lane/b")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
@@ -151,5 +151,68 @@ func TestALandNobodyAnswersIsNoRefusal(t *testing.T) {
 		if !strings.Contains(said, "no answer yet: ") || strings.Contains(said, "REFUSED") || strings.Contains(said, "land report") {
 			t.Fatalf("%v says %q", args, said)
 		}
+	}
+}
+
+func TestALandEnterWaitsOutNoAnswerYetAndKeepsBecause(t *testing.T) {
+	wait := landEnterWait
+	landEnterWait = 200 * time.Millisecond
+	t.Cleanup(func() { landEnterWait = wait })
+	t.Setenv("FLEETD_KEY_FILE", writeSeatKey(t))
+
+	notYet := map[string]any{"ok": true, "data": map[string]any{"lines": []string{}, "notes": []string{"fleet land enter: no answer yet: waiting on types"}, "rc": 3}}
+	landed := map[string]any{"ok": true, "data": map[string]any{"lines": []string{"landed 502d1b6db8 on main"}, "notes": []string{}, "rc": 0}}
+	path, requests := attemptFront(t, []map[string]any{notYet, notYet, landed})
+	t.Setenv("FLEETD_SOCK", path)
+
+	oldErr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	out := serveLandService([]string{"enter", "--because", "asked by fleet-demonc-qwen-2"}, routeCall{verb: "fleet land", socket: path})
+	w.Close()
+	os.Stderr = oldErr
+	var stderrBuf [4096]byte
+	n, _ := r.Read(stderrBuf[:])
+	r.Close()
+	stderr := string(stderrBuf[:n])
+
+	if out.exit != 0 {
+		t.Fatalf("exit %d, want 0 (stderr=%q)", out.exit, stderr)
+	}
+	if len(requests) != 3 {
+		t.Fatalf("asked %d times, want 3", len(requests))
+	}
+	if got := strings.Count(stderr, "still working, I wait up to 100 s"); got != 1 {
+		t.Fatalf("wait notice count %d, want 1 (stderr=%q)", got, stderr)
+	}
+	seenAttempts := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		req := <-requests
+		id, _ := req["attempt"].(string)
+		if len(id) != 32 || seenAttempts[id] {
+			t.Fatalf("try %d attempt %q not fresh (seen=%v)", i, id, seenAttempts)
+		}
+		seenAttempts[id] = true
+		words, _ := req["words"].([]any)
+		joined := ""
+		for _, word := range words {
+			joined += " " + word.(string)
+		}
+		if !strings.Contains(joined, "--because asked by fleet-demonc-qwen-2") {
+			t.Fatalf("try %d lost --because: %v", i, words)
+		}
+	}
+
+	// --dry never retries "no answer yet".
+	dryPath, dryReqs := attemptFront(t, []map[string]any{notYet, landed})
+	t.Setenv("FLEETD_SOCK", dryPath)
+	if dryOut := serveLandService([]string{"enter", "--dry"}, routeCall{verb: "fleet land", socket: dryPath}); dryOut.exit != 3 {
+		t.Fatalf("--dry exit %d, want 3", dryOut.exit)
+	}
+	if len(dryReqs) != 1 {
+		t.Fatalf("--dry asked %d times, want 1", len(dryReqs))
 	}
 }

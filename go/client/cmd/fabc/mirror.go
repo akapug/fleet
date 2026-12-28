@@ -2,7 +2,7 @@ package main
 
 // THE MIRROR. <fab.store.root>/<name>-<origin hash>.git, keyed by the origin URL so every checkout of one repo on the
 // host shares it. Its config keeps every object for ever (gc.pruneExpire=never), its pre-receive hook accepts pushes
-// only under fab.store.lane_prefix, and its refs are refreshed from origin. Prior art: minidregg
+// only under mirrorLanePrefix, and its refs are refreshed from origin. Prior art: minidregg
 // scripts/pipeline/shared-remote (one shared bare remote per box, a lane-only pre-receive, a timer syncing from GitHub).
 //
 // A REFRESH PRUNES REFS, NEVER OBJECTS. A head or tag origin stopped advertising is deleted only when the mirror's own
@@ -46,7 +46,6 @@ var (
 	mirrorURLTarget = regexp.MustCompile(`^(?:(?:https?|ssh|git|file)://|[^/\s]+@[^/:\s]+:)`)
 	mirrorGitTail   = regexp.MustCompile(`\.git$`)
 	mirrorNameBad   = regexp.MustCompile(`[^A-Za-z0-9._-]`)
-	mirrorRefPrefix = regexp.MustCompile(`^refs/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/$`)
 	mirrorShellSafe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
 	mirrorGitDrop = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
 		"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE"}
@@ -176,6 +175,15 @@ func mirrorTake(argv []string, flag string) (*string, []string, string) {
 // ------------------------------------------------------------------------------------------------------ places
 
 // mirrorPass is one ensure call's reads: fab's home and the settings it reads once.
+const (
+	// The only refs a push into a store mirror may write; main and origin's own refs come from origin alone.
+	mirrorLanePrefix = "refs/heads/lane/"
+	// Fifteen minutes for the network calls that make a new mirror: the first fetch copies the whole history.
+	mirrorNewTimeoutS = 900
+	// Seven days a ref neither origin nor the record owns stays after its last ship; a push under way is never near it.
+	mirrorRefMaxAgeS = 7 * 86400
+)
+
 type mirrorPass struct {
 	fabHome  string
 	settings *fabsettings.Reader
@@ -642,35 +650,19 @@ func mirrorShipTimes(path string, local map[string]string) map[string]int64 {
 }
 
 // aged is the refs origin no longer advertises, the record does not cover, and nobody shipped within
-// fab.store.ref_max_age_days, never one shipped inside fab.store.ship_grace_min.
-func (m *mirrorPass) aged(path string, covered *pyval.Obj, remote map[string]string, local map[string]string, now float64) ([]string, error) {
-	maxAge, isInt, err := m.whole("fab.store.ref_max_age_days")
-	if err != nil || !isInt || maxAge <= 0 {
-		return nil, err
-	}
-	grace, graceInt, err := m.whole("fab.store.ship_grace_min")
-	if err != nil {
-		return nil, err
-	}
-	graceS := 0.0
-	if graceInt && grace > 0 {
-		graceS = float64(grace * 60)
-	}
+// mirrorRefMaxAgeS.
+func (m *mirrorPass) aged(path string, covered *pyval.Obj, remote map[string]string, local map[string]string, now float64) []string {
 	times := mirrorShipTimes(path, local)
 	out := []string{}
 	for _, ref := range mirrorSorted(local) {
 		if _, ok := remote[ref]; ok || covered.Has(ref) {
 			continue
 		}
-		shipped, ok := times[ref]
-		if !ok || now-float64(shipped) < graceS {
-			continue
-		}
-		if now-float64(shipped) >= float64(maxAge*86400) {
+		if shipped, ok := times[ref]; ok && now-float64(shipped) >= mirrorRefMaxAgeS {
 			out = append(out, ref)
 		}
 	}
-	return out, nil
+	return out
 }
 
 func mirrorSorted(m map[string]string) []string {
@@ -692,32 +684,24 @@ type mirrorBudget struct {
 	config  []string
 }
 
-// budget is a new mirror's (fab.store.git_timeout_s: the first fetch copies the whole history) or an existing one's
+// budget is a new mirror's (mirrorNewTimeoutS: the first fetch copies the whole history) or an existing one's
 // (fab.store.refresh_timeout_s), each with fab.store.low_speed_limit_bytes/low_speed_time_s as http.lowSpeedLimit/Time
 // (0 in either turns git's abort off).
 func (m *mirrorPass) budget(made bool) (mirrorBudget, error) {
-	key := "fab.store.refresh_timeout_s"
-	if made {
-		key = "fab.store.git_timeout_s"
-	}
-	b := mirrorBudget{key: key}
+	b := mirrorBudget{key: "fab.store.refresh_timeout_s"}
 	defaults := map[string]int64{
 		"fab.store.refresh_timeout_s":     120,
 		"fab.store.low_speed_limit_bytes": 1000,
 		"fab.store.low_speed_time_s":      60,
 	}
 	values := map[string]int64{}
-	for _, k := range []string{key, "fab.store.low_speed_limit_bytes", "fab.store.low_speed_time_s"} {
+	for _, k := range []string{b.key, "fab.store.low_speed_limit_bytes", "fab.store.low_speed_time_s"} {
 		var (
 			v   int64
 			ok  bool
 			err error
 		)
-		if fallback, hasFallback := defaults[k]; hasFallback {
-			v, ok, err = m.wholeOrDefault(k, fallback)
-		} else {
-			v, ok, err = m.whole(k)
-		}
+		v, ok, err = m.wholeOrDefault(k, defaults[k])
 		if err != nil {
 			return b, err
 		}
@@ -726,7 +710,10 @@ func (m *mirrorPass) budget(made bool) (mirrorBudget, error) {
 		}
 		values[k] = v
 	}
-	b.seconds = values[key]
+	b.seconds = values[b.key]
+	if made {
+		b.key, b.seconds = "a new mirror's bound", mirrorNewTimeoutS
+	}
 	b.config = []string{"-c", fmt.Sprintf("http.lowSpeedLimit=%d", values["fab.store.low_speed_limit_bytes"]),
 		"-c", fmt.Sprintf("http.lowSpeedTime=%d", values["fab.store.low_speed_time_s"])}
 	return b, nil
@@ -801,10 +788,7 @@ func (m *mirrorPass) refresh(path string, made bool) (stats *mirrorStats, why st
 		}
 	}
 	now := float64(time.Now().UnixNano()) / 1e9
-	aged, err := m.aged(path, before, remote, local, now)
-	if err != nil {
-		return nil, "", false, err
-	}
+	aged := m.aged(path, before, remote, local, now)
 	if len(gone)+len(aged) > 0 {
 		var batch strings.Builder
 		for _, r := range append(append([]string{}, gone...), aged...) {
@@ -851,13 +835,6 @@ func (m *mirrorPass) ensure(target *string) (int, []string, *mirrorWhere, bool) 
 
 func (m *mirrorPass) ensureAt(where *mirrorWhere) (int, []string, bool) {
 	fail := func(err error) (int, []string, bool) { return 1, []string{"fab mirror: " + err.Error()}, false }
-	prefix, err := m.text("fab.store.lane_prefix")
-	if err != nil {
-		return fail(err)
-	}
-	if !mirrorRefPrefix.MatchString(prefix) {
-		return 1, []string{"fab mirror: fab.store.lane_prefix " + pyval.ReprString(prefix) + " is not a ref prefix like refs/heads/lane/"}, false
-	}
 	if where.url == "" {
 		return 1, []string{"fab mirror: " + where.path + " records no origin url; recreate it from a checkout: fab mirror ensure --repo PATH"}, false
 	}
@@ -891,7 +868,7 @@ func (m *mirrorPass) ensureAt(where *mirrorWhere) (int, []string, bool) {
 			return fail(err)
 		}
 	}
-	why := mirrorConfigure(work, where.url, prefix, path)
+	why := mirrorConfigure(work, where.url, mirrorLanePrefix, path)
 	var stats *mirrorStats
 	unreachable := false
 	if why == "" {

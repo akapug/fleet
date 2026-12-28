@@ -68,13 +68,6 @@ impl Campaigns {
         (self.lookup)(key).unwrap_or(default)
     }
 
-    fn bound(&self, key: &str, default: i64) -> Result<i64, Fail> {
-        match self.setting(key, Value::from(default)) {
-            Value::Number(n) if n.is_i64() && n.as_i64().is_some_and(|v| v > 0) => Ok(n.as_i64().unwrap_or(default)),
-            _ => Err(Fail::Exc("ValueError")),
-        }
-    }
-
     fn record(&self, campaign: &str) -> Result<Record, Fail> {
         if !plain_name(campaign) {
             return Err(Fail::Exc("ValueError"));
@@ -83,7 +76,7 @@ impl Campaigns {
         if relative.starts_with('/') || relative.split('/').any(|p| matches!(p, "" | "." | "..")) {
             return Err(Fail::Exc("ValueError"));
         }
-        let (bound, entries) = (self.bound("eval.status_max_bytes", MAX_BYTES)?, self.bound("eval.status_cache_entries", CACHE_ENTRIES)?);
+        let (bound, entries) = (MAX_BYTES, CACHE_ENTRIES);
         let path = self.home.join(&relative).join(campaign).join("seal.json");
         let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let file = open_regular(&path)?;
@@ -212,6 +205,7 @@ fn open_regular(path: &Path) -> Result<File, Fail> {
     Ok(file)
 }
 
+/// own-stamp: holds its own `bound` beside the identity
 fn sig(file: &File, bound: i64) -> Result<Sig, Fail> {
     let m = file.metadata().map_err(|e| io_fail(&e))?;
     let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);

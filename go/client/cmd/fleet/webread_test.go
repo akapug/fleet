@@ -42,8 +42,10 @@ func TestWebReadStartsTheReleasesReaderOnlyAsAllowed(t *testing.T) {
 		}
 	}
 
-	word("'ours'")
-	refused("no reader in the release", 69, "the web reader is not on this computer", call...)
+	for _, any := range []string{"'none' (default)", "'ours'"} {
+		word(any)
+		refused("no reader in the release, "+any, 69, "the web reader is not on this computer", call...)
+	}
 	if err := os.MkdirAll(filepath.Dir(reader), 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -20,26 +20,20 @@ pub const FLUSH_WHO: &str = "chat-durability";
 pub const ALERTS_ROOM_KEY: &str = "chat.alerts_room";
 pub const INTERVAL_KEY: &str = "chat.log_flush_interval_s";
 pub const FIRST_KEY: &str = "chat.log_flush_first_s";
-pub const BOOT_FIRST_KEY: &str = "chat.boot_restore_first_s";
-const SIGNING_LEASE_KEY: &str = "chatnode.signing_delivery_lease_ms";
+pub const AUTO_RESTORE_MAX_ATTEMPTS: i64 = 3;
+const BOOT_RESTORE_FIRST_S: f64 = 0.0;
 const SIGNING_LEASE_MAX_MS: u64 = 60_000;
 
-/// Bounded hold/alarm delivery reservation lease in ms (`chatnode.signing_delivery_lease_ms`).
-/// Positive catalog overrides may shorten, never extend, the 60 s default; finite positive
-/// `FLEET_CHAT_SIGNING_DELIVERY_LEASE_S` env takes precedence when provided.
-pub(crate) fn signing_delivery_lease_ms(settings: &Settings, env_override: Option<&str>) -> u64 {
+/// Bounded hold/alarm delivery reservation lease in ms.
+/// Finite positive `FLEET_CHAT_SIGNING_DELIVERY_LEASE_S` env takes precedence when provided.
+pub(crate) fn signing_delivery_lease_ms(_settings: &Settings, env_override: Option<&str>) -> u64 {
     if let Some(secs) = env_override
         .and_then(|raw| raw.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
     {
         return ((secs * 1000.0).round() as u64).max(1);
     }
-    let configured = settings.int(SIGNING_LEASE_KEY);
-    if configured > 0 {
-        (configured as u64).clamp(1, SIGNING_LEASE_MAX_MS)
-    } else {
-        SIGNING_LEASE_MAX_MS
-    }
+    SIGNING_LEASE_MAX_MS
 }
 pub const FLOOR_S: f64 = 60.0;
 const FLUSH_ALERT_STREAK: i64 = 2;
@@ -298,7 +292,10 @@ pub fn integrator_seat(store: &ChatStore, settings: &Settings) -> (Option<String
 }
 
 pub fn deliver(store: &ChatStore, settings: &Settings, wake: &WakePlane, text: &str, who: &str, key: Option<&str>) -> bool {
-    let (to, _why) = integrator_seat(store, settings);
+    let (to, _why) = match fleetd_seats::realms::keeper_of(store.fleet_global(), None, &[fleetd_seats::here!()]) {
+        Some(seat) => (Some(seat), String::new()),
+        None => integrator_seat(store, settings),
+    };
     let mut membership = "ABSENT".to_string();
     if let Some(ref seat) = to {
         let poster = Poster::new(store, settings, wake, Caller { name: who.to_string(), public_key_hex: String::new(), principal_id: None, project_id: None });
@@ -557,7 +554,7 @@ impl<'a> Pass<'a> {
 
         if self.restore_owed() {
             let attempt = self.restore_attempts + 1;
-            let max = self.settings.int("chat.auto_restore_max_attempts").max(1);
+            let max = AUTO_RESTORE_MAX_ATTEMPTS;
             let refused = match fleetd_bones::clock::note_spent("boot_restore", || rotate_flush::restore_journal(self.store)) {
                 Ok(r) if !r.rooms_lock_refused.is_empty() => Err(format!(
                     "room lock unavailable on {} — {} room{} NOT restored",
@@ -707,7 +704,10 @@ impl<'a> Pass<'a> {
     }
 
     pub fn first_delay_s(&self) -> f64 {
-        let v = self.settings.number(if self.restore_owed() { BOOT_FIRST_KEY } else { FIRST_KEY });
+        if self.restore_owed() {
+            return BOOT_RESTORE_FIRST_S;
+        }
+        let v = self.settings.number(FIRST_KEY);
         if v.is_finite() && v >= 0.0 { v } else { 0.0 }
     }
 }
@@ -1042,19 +1042,10 @@ mod tests {
         let settings = Settings::new(&dir);
 
         assert_eq!(signing_delivery_lease_ms(&settings, None), 60_000);
-
-        fs::write(dir.join("settings.json"), r#"{"chatnode.signing_delivery_lease_ms": 15000}"#).unwrap();
-        assert_eq!(signing_delivery_lease_ms(&settings, None), 15_000);
-
-        // Catalog override above 60s never extends the 60s ceiling.
-        fs::write(dir.join("settings.json"), r#"{"chatnode.signing_delivery_lease_ms": 120000}"#).unwrap();
-        assert_eq!(signing_delivery_lease_ms(&settings, None), 60_000);
-
         // Finite positive env override takes precedence, including fractions.
         assert_eq!(signing_delivery_lease_ms(&settings, Some("2.5")), 2_500);
-        // Invalid env falls back to catalog.
-        fs::write(dir.join("settings.json"), r#"{"chatnode.signing_delivery_lease_ms": 12000}"#).unwrap();
-        assert_eq!(signing_delivery_lease_ms(&settings, Some("nope")), 12_000);
+        // Invalid env falls back to default.
+        assert_eq!(signing_delivery_lease_ms(&settings, Some("nope")), 60_000);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1357,5 +1348,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(out2.rc, 0, "{:?}", out2.notes);
         assert_eq!(out2.rooms_cut, 1, "aged prefix >= size/16 must trigger rotation");
+    }
+
+    #[test]
+    fn deliver_pages_the_chat_areas_keeper_before_the_integrator() {
+        let dir = std::env::temp_dir().join(format!("flushwatch-keeper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = ChatStore::new(dir.join("chat"), dir.clone());
+        store.ensure_dirs().unwrap();
+        let settings = Settings::new(&dir);
+        let wake = WakePlane::new();
+        roster::join(&store, "capable-integrator", "alerts").unwrap();
+        roster::join(&store, "keeper-seat", "alerts").unwrap();
+        // The keeper's claim under the fleet global's front seats, covering this file's area.
+        let seats = dir.join("fleetd-front").join("seats");
+        fs::create_dir_all(&seats).unwrap();
+        fs::write(
+            seats.join("keeper-seat.json"),
+            json!({"v": 2, "seat": "keeper-seat", "area": "rust/crates/fleetd-chat/ | the chat crates"}).to_string(),
+        )
+        .unwrap();
+
+        assert!(deliver(&store, &settings, &wake, "MARKER-K-15576 first", FLUSH_WHO, Some("test/keeper/1")));
+        let dm = store.room_path(&dm_room("keeper-seat"));
+        let text = fleetd_infra::fs::read_regular(&dm).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        assert!(text.contains("MARKER-K-15576 first") && text.contains("keeper-seat"), "the keeper's DM holds the alert: {text}");
+        let integrator_dm = store.room_path(&dm_room("capable-integrator"));
+        assert!(!integrator_dm.exists() || !String::from_utf8_lossy(&fs::read(&integrator_dm).unwrap_or_default()).contains("MARKER-K-15576 first"), "the integrator was not paged");
+
+        // Nobody claims the area: the configured live integrator stands, as before.
+        fs::remove_file(seats.join("keeper-seat.json")).unwrap();
+        assert!(deliver(&store, &settings, &wake, "MARKER-I-15576 second", FLUSH_WHO, Some("test/keeper/2")));
+        let text = fleetd_infra::fs::read_regular(&store.room_path(&dm_room("capable-integrator"))).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        assert!(text.contains("MARKER-I-15576 second"), "with no keeper the integrator's DM holds the alert: {text}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

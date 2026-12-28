@@ -1,15 +1,3 @@
-// Ported by hand, line for line: every pattern, the field test, the order the settings are read in, the lines and their
-// text. The one helper of another module the rung asks is `angles.named` (the `angles.named` fact, one ask per ANGLES
-// line); `angles.ANGLES_MIN` and `angles.RULE` are constants, written here, and the fixture's texts hold them equal.
-//
-// NOT EXPRESSED: the angles note is counted in the friction ledger (`friction.record("argv-guard",
-// "note.angles", ...)`) before it is said. No `EffectTable` op says a friction row yet, so the fixture counts the
-// write as `unexpressed`; it waits on such an op.
-//
-// Python's `re` travels with the rule (RULES.md's table): `\b` and `\w` are Unicode word characters, `\s` and `.strip()`
-// are Python's whitespace, `(?m)^` is a line start after `\n` only, and under `re.I` a literal `i` also matches U+0130
-// and U+0131, which a JS `/iu` does not fold, so each is written `[iIİı]`. A value of the tool input that is not a string
-// reads as Python's `str()` of it: a residual is a float whose value is whole (JSON `1.0` reads as `1`).
 import type { Facts, Host, Json, MissingLine, RungDescriptor, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -29,9 +17,9 @@ const PY_BLANK = "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2
 const PY_STRIP = new RegExp("^" + PY_BLANK + "+|" + PY_BLANK + "+$", "g");
 const QUOTE_STRIP = /^[`'"]+|[`'"]+$/g;
 
-const CLASS = /(?<![A-Za-z0-9_-])CLASS(?![\p{L}\p{N}_])[ \t]*:?[ \t]*([^\n]*)/gu;
-const CURE = /(?<![A-Za-z0-9_-])CURE(?![\p{L}\p{N}_])[ \t:,|]*([^\n]*)/gu;
-const BRIDGE_LINE = /(?<![A-Za-z0-9_-])INSTANCE-BRIDGE:[ \t]*([^\n]*?)[ \t]*->[ \t]*([^\n]*)/gu;
+const CASE = /(?<![A-Za-z0-9_-])CASE`?[ \t]*:[ \t]*((?:(?!(?<=[ \t])(?!CASE)[A-Z][A-Z-]{2,}:)[^\n])*)/gu;
+const OUT = /(?<![A-Za-z0-9_-])OUT`?[ \t]*:[ \t]*((?:(?!(?<=[ \t])(?!OUT)[A-Z][A-Z-]{2,}:)[^\n])*)/gu;
+const BARE_NOTHING = /^(?:nothing|none)(?:[ \t]*[,.;:\u2014\u2013-]*[ \t]*because[ \t]*:?[ \t]*(?:<[^\n]*)?)?[ \t.,;:-]*$/iu;
 const PRIOR_ART = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?PR[iI\u0130\u0131]OR-ART`?[ \t]*:[ \t]*([^\n]*)/giu;
 /** The label inside a line, in capitals as CLASS and CURE are read: a one-line brief has no line starts, and its answer
  *  ends at the next label (`LAYER:`, `OPS:`). fleetd-hooks hosted/prior_art.rs reads the same forms. */
@@ -54,14 +42,13 @@ const COMMIT_ID = /(?<![A-Za-z0-9_./-])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a
 const COMMIT_ALONE = /(?<![A-Za-z0-9_./-])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}(?![A-Za-z0-9_:-])/u;
 const HISTORY_SEARCH = /(?<![\p{L}\p{N}_])g[iI\u0130\u0131]t(?![\p{L}\p{N}_])(?:[ \t]+-C[ \t]+[^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+)?[ \t]+(?:log|blame)(?![\p{L}\p{N}_])/iu;
 const SWEEP_PLACEHOLDER = /^(?:TODO|TBD|N\/?A|searched|pend[iI\u0130\u0131]ng|not[- ](?:run|searched)|\.{2,}|\u2026)(?:(?<=[\p{L}\p{N}_])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?=[\p{L}\p{N}_])|(?=\n?$))/iu;
-const RULES = ["second-bandaid-on-one-subsystem-means-the-design-failed", "a-diagnosis-of-one-instance-is-not-a-diagnosis-of-the-class"];
 const ANGLES_MIN = 3;
 const ANGLES_RULE = "heuristic:diagnosis-is-a-portfolio-of-angles-not-one-slow-instrument";
 
-const CLASS_LINE: MissingLine = {
+const CASE_LINE: MissingLine = {
   check: "class-brief",
-  paste: "CLASS: <name> | CURE: deletes <path or mechanism> | guard: <the test that covers it | new, danger: WORD | none, shown live by COMMAND>",
-  why: "CLASS names the class before an instance patch (store " + RULES[0] + "); `INSTANCE-BRIDGE: <why> -> <the class row>` also answers.",
+  paste: 'CASE: <the one thing that happened, with its place> | OUT: <what goes away, or "nothing, because"> | guard: <the test that covers it | new, danger: WORD | none, shown live by COMMAND>',
+  why: 'CASE: the one thing that happened, with its place; OUT: what goes away, or "nothing, because".',
 };
 const PRIOR_ART_LINE: MissingLine = {
   check: "prior-art",
@@ -94,8 +81,8 @@ const BENCH_LINE: MissingLine = {
     "(fleet ambition line from the Theo harvest B, DECISIONS 12-05; classbrief.mode=target). " +
     "The BENCH: label may stand anywhere in the brief, as its own word.",
 };
-const OPS_ALSO = "No repository edit (box setup, a measurement): `OPS: <which box> | <what changes> | rollback: <how it is undone>` " +
-  "replaces CLASS and PRIOR-ART; read, explore and review hand-offs owe neither.";
+const OPS_ALSO = "No repository edit: `OPS: <which box> | <what changes> | rollback: <how it is undone>` " +
+  "replaces CASE, OUT and PRIOR-ART; read, explore and review hand-offs owe none.";
 const GUARD = /(?<![A-Za-z0-9_-])guard:[ \t]*([^\n]*)/gu;
 const GUARD_NONE = /^[`'"]*none(?![\p{L}\p{N}_-])/iu;
 const SHOWN_LIVE = /(?<![\p{L}\p{N}_])shown live by(?![\p{L}\p{N}_])[ \t:]*([^|\n]*)/iu;
@@ -210,15 +197,13 @@ function sticky(pattern: RegExp, text: string): RegExpExecArray | null {
   return at.exec(text);
 }
 
-function namesItsClass(text: string): boolean {
-  if (all(BRIDGE_LINE, text).some((m) => field(m[1]) && field(m[2]))) return true;
-  for (const m of all(CLASS, text)) {
-    if (!field(m[1])) continue;
-    CURE.lastIndex = m.index + "CLASS".length;
-    const cure = CURE.exec(text);
-    if (cure && field(cure[1])) return true;
-  }
-  return false;
+function namesCaseOut(text: string): boolean {
+  const hasCase = all(CASE, text).some((m) => field(m[1].split("|")[0]));
+  const hasOut = all(OUT, text).some((m) => {
+    const answer = strip(strip(m[1].split("|")[0]).replace(QUOTE_STRIP, ""));
+    return field(answer) && !BARE_NOTHING.test(answer);
+  });
+  return hasCase && hasOut;
 }
 
 function namesOpsWork(text: string): boolean {
@@ -310,18 +295,16 @@ function priorLines(text: string, history: boolean): MissingLine[] {
 function classLines(host: Host, mode: string, inputs: Inputs, text: string): MissingLine[] {
   const prior = host.fact("setting", "classbrief.prior_art_mode") === "on";
   const history = prior && host.fact("setting", "classbrief.prior_art_history") === "on";
+  const lines: MissingLine[] = [];
   if (mode === "fields") {
-    const missing: MissingLine[] = [];
     for (const key of ["description", "prompt"]) {
       if (!field(inputs[key])) {
-        missing.push({ check: "brief-" + key, paste: key + ": <task text>", why: "Delegation needs a concrete " + key + "." });
+        lines.push({ check: "brief-" + key, paste: key + ": <task text>", why: "Delegation needs a concrete " + key + "." });
       }
     }
-    if (prior && !namesOpsWork(text)) missing.push(...priorLines(text, history));
-    return missing;
   }
-  if (namesOpsWork(text)) return [];
-  const lines = namesItsClass(text) ? [] : [CLASS_LINE];
+  if (namesOpsWork(text)) return lines;
+  if (!namesCaseOut(text)) lines.push(CASE_LINE);
   if (prior) lines.push(...priorLines(text, history));
   return lines;
 }
@@ -329,6 +312,7 @@ function classLines(host: Host, mode: string, inputs: Inputs, text: string): Mis
 function missingLines(host: Host, inputs: Inputs): Verdict | null {
   const mode = said(host.fact("setting", "classbrief.mode"));
   if (mode === "off") return null;
+  // `target` is `refuse` for CASE/OUT and PRIOR-ART; TARGET/BENCH ride beside it as a note (targetBenchNote).
   const kind = said(inputs["subagent_type"]);
   const text = said(inputs["description"]) + "\n" + said(inputs["prompt"]);
   const change = member(kind, host.fact("setting", "classbrief.agent_types"));

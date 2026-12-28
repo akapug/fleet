@@ -244,6 +244,9 @@ pub struct Descriptor {
     pub cost: String,
     pub facts: Vec<String>,
     pub effects: Vec<String>,
+    pub case: Option<String>,
+    pub ends: Option<String>,
+    pub mode: Option<String>,
 }
 
 impl Descriptor {

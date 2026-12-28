@@ -9,7 +9,7 @@ use super::select::{target_of, Unit, AUDIT};
 use super::super::git;
 use super::super::shared::{rung_queued, rung_running};
 use super::super::rung::{declare_rung_env, rung_expect, PlannedRungPart, RungMemoRow, RungPart, SplitStats};
-use super::{RungSettings, REPLACED_PREFIX};
+use super::{RungSettings, MEMO_AGE_S, REPLACED_PREFIX};
 use fleetd_infra::child::capped;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -246,6 +246,14 @@ fn unit_word(u: &Unit) -> String {
     format!("{}={}", u.name, if u.audit { u.path.clone() } else { u.args.clone().unwrap_or_default() })
 }
 
+/// The start of every rung job's fresh key: fabd knows a push's proof by it (dispatch.class_first's push-proof).
+const KEY_PREFIX: &str = "push-proof-";
+/// One short fab call (a detached submit, a stored job's record): past a minute it reads as no answer.
+const SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The time between two progress lines of a running module job on the push's stderr.
+const PROGRESS: Duration = Duration::from_secs(60);
+/// The look at a job's exit once its output has ended: short beside the job, long enough not to spin.
+const EXIT_POLL: Duration = Duration::from_millis(5);
 const PROOF_LOG_BYTES: usize = 64 * 1024 * 1024;
 
 /// Whether fab itself proves that `jobs` (a stored verdict's job ids, a space between two) ran every one of `units` green
@@ -259,7 +267,7 @@ pub(super) fn prove_green(root: &Path, base: &str, tree: &str, jobs: &str, units
         for name in git::SELECTION_ENV {
             cmd.env_remove(name);
         }
-        match capped(&mut cmd, None, Duration::from_secs(s.tests_submit_timeout_s), PROOF_LOG_BYTES) {
+        match capped(&mut cmd, None, SUBMIT_TIMEOUT, PROOF_LOG_BYTES) {
             Ok(got) if got.ok() && !got.out.is_empty() => Ok(got.out),
             _ => Err(format!("fab {} gave no answer", args[..3].join(" "))),
         }
@@ -355,7 +363,7 @@ pub fn warm_detached(
     let words = runner(s);
     let span = format!("{}:{cores}", s.cores_min.min(cores));
     let nonce = fleetd_infra::crypto::random_bytes::<12>().map_err(|e| format!("no nonce: {e}"))?;
-    let key = format!("{}{}", s.key_prefix, fleetd_infra::crypto::hex_encode(&nonce));
+    let key = format!("{}{}", KEY_PREFIX, fleetd_infra::crypto::hex_encode(&nonce));
     let repo = root.to_string_lossy();
     let cores_max = cores.to_string();
     let mut argv: Vec<String> = ["test", "--repo", repo.as_ref(), "--ref", head, "--tree", tree, "--cores", &span, "--cores-max", &cores_max, "--detach", "--isolated-home", "--key", &key].into_iter().map(str::to_owned).collect();
@@ -367,7 +375,7 @@ pub fn warm_detached(
     for name in git::SELECTION_ENV {
         cmd.env_remove(name);
     }
-    let got = capped(&mut cmd, None, Duration::from_secs(s.tests_submit_timeout_s), 64 * 1024).map_err(|e| format!("{}: {e}", s.fab))?;
+    let got = capped(&mut cmd, None, SUBMIT_TIMEOUT, 64 * 1024).map_err(|e| format!("{}: {e}", s.fab))?;
     let text = String::from_utf8_lossy(&got.out);
     if !got.finished() || got.code() != Some(0) {
         return Err(format!("the warm job was refused: {}", text.lines().last().unwrap_or("no answer").trim()));
@@ -397,15 +405,12 @@ pub(super) fn run_with_env(
         let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         n.to_le_bytes()[..12].try_into().unwrap_or([0; 12])
     });
-    let key = format!("{}{}", s.key_prefix, fleetd_infra::crypto::hex_encode(&nonce));
+    let key = format!("{}{}", KEY_PREFIX, fleetd_infra::crypto::hex_encode(&nonce));
     let mut argv: Vec<String> = ["test", "--repo"].iter().map(|w| (*w).to_owned()).collect();
     argv.push(root.to_string_lossy().into_owned());
     argv.extend(["--ref", head, "--tree", tree, "--cores", &span, "--cores-max", &cores.to_string(), "--isolated-home", "--cancel-on-exit", "--key", &key].map(str::to_owned));
     if let Some(prio) = s.run_priority.as_deref().filter(|p| !p.is_empty()) {
         argv.extend(["--priority".to_owned(), prio.to_owned()]);
-    }
-    if let Some(input) = &s.input {
-        argv.extend(["--input".to_owned(), input.clone()]);
     }
     if quiet_node {
         argv.push(QUIET_NODE_FLAG.to_owned());
@@ -428,9 +433,9 @@ pub(super) fn run_with_env(
         }
         cmd.envs(env_map);
     }
-    let progress = (mode == "each" && s.progress_s > 0).then(|| Progress::new(units, Duration::from_secs(s.progress_s)));
+    let progress = (mode == "each").then(|| Progress::new(units, PROGRESS));
     let unplaced = UnplacedProbe { fab: &s.fab, root, interval_s: s.tests_unplaced_s };
-    let (code, mut out, expired) = watched(cmd, wall, progress, &unplaced, relay, Duration::from_millis(s.tests_poll_ms));
+    let (code, mut out, expired) = watched(cmd, wall, progress, &unplaced, relay, EXIT_POLL);
     if expired {
         out.push_str(&format!("the push-tests job ran past its bound of {} s and was stopped\n", wall.as_secs()));
     }
@@ -562,7 +567,7 @@ fn part_env(
             base.insert(name.to_owned(), raw);
         }
     }
-    let expect = rung_expect(&part.modules, split, memo, s.memo_age_s as f64, cores, now);
+    let expect = rung_expect(&part.modules, split, memo, MEMO_AGE_S as f64, cores, now);
     declare_rung_env(&base, &s.exclude_hosts, &part.avoid, expect, s.replace_x)
 }
 

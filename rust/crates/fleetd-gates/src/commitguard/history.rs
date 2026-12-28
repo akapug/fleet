@@ -467,7 +467,7 @@ fn trailer_refusal(label: &str, evidence: Result<Option<String>, String>, visibi
         ("PRIVATE", _) => return None,
         ("PUBLIC", _) => "is PUBLIC".to_owned(),
         (_, cause) => {
-            let next = if cause.contains("gh repo view") {
+            let next = if cause.contains(hostpath::READ_FAILED) {
                 "; the read failed, not your commits: run the same `git push` again and rewrite nothing (if it stays so, `gh auth status`)"
             } else if cause == hostpath::NOT_GITHUB {
                 "; push the lane to its private GitHub origin, then on that box: `git fetch origin <branch>`"
@@ -540,11 +540,13 @@ fn catch_up(repo: &Repo, url: &str, tip: &str, timeout: u64) -> Result<Option<St
     Ok(None)
 }
 
-/// Destination visibility via the shared hostpath proof (public cache veto, then live `gh` / exact-slug REST fallback).
+/// Destination visibility via the shared hostpath proof (public cache veto, then live `gh` / exact-slug REST fallback);
+/// a kept PRIVATE serves only a push that sends nothing.
 fn destination_visibility(repo: &Repo, url: Option<&str>) -> (&'static str, String, String) {
-    let (state, why, origin) = hostpath::visibility_in_source(repo, url);
+    let (state, why, origin) = hostpath::before_refusing(repo, url, false);
     let source = match origin {
         hostpath::VisibilitySource::Cache => "source CACHE",
+        hostpath::VisibilitySource::Kept => "source KEPT; nothing is sent",
         hostpath::VisibilitySource::Live => "source LIVE",
         hostpath::VisibilitySource::None => {
             if why == hostpath::SSH_UNPROVEN {
@@ -697,7 +699,8 @@ fn write_push_probe(path: &str, url: Option<&str>, dest: &Destination, private_s
     let _ = std::fs::write(path, body); // fail-open-allow: downstream rungs fall back to live ls-remote if probe is absent
 }
 
-fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], catch_up_s: u64, argv: Option<&[String]>, probe_path: &str) -> Result<(bool, Vec<String>), String> {
+#[allow(clippy::too_many_arguments)]
+fn judge_push(global: Option<&Path>, repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], catch_up_s: u64, argv: Option<&[String]>, probe_path: &str) -> Result<(bool, Vec<String>), String> {
     let repo = &repo.original_objects();
     let (mut out, mut tips, mut bare) = (Vec::new(), Vec::<String>::new(), Vec::<String>::new());
     let mut seen = Vec::new();
@@ -721,11 +724,31 @@ fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], cat
     let label = remote_label(config.as_ref(), name);
     let dest = destination(repo, name, url, config.as_ref(), argv);
     let mut private_seen = false;
+    // History and trailers are separate checks. Resolve the first before the second's
+    // early return, including when the destination is unknown. Never infer an id from text.
+    let finish = |url: Option<&str>, held: &[String], mut verdict: (bool, Vec<String>), private_seen: &mut bool| {
+        if verdict.0 {
+            let notes = global.and_then(|root| super::turned::all_down(repo, root, &[("shared-history".into(), verdict.1.join("\n"))]));
+            let Some(notes) = notes else { return verdict };
+            verdict = (false, notes.lines().map(str::to_owned).collect());
+        }
+        let mut result = guard_trailers(repo, url, &label, &tips, held, verdict, private_seen);
+        if result.0 {
+            if let (Some(root), Some(line)) = (global, result.1.last()) {
+                if let Some(notes) = super::turned::all_down(repo, root, &[("public-trailers".into(), line.clone())]) {
+                    result.0 = false;
+                    result.1.pop();
+                    result.1.extend(notes.lines().map(str::to_owned));
+                }
+            }
+        }
+        result
+    };
     if release {
         // The owner's publication door exempts ancestry only; it never exempts private message content.
         let proven_url = url.filter(|_| dest.state != State::Unproven);
         let held = held_commits(repo, &dest.advertised)?;
-        let (refused, mut lines) = guard_trailers(repo, proven_url, &label, &tips, &held, (false, out), &mut private_seen);
+        let (refused, mut lines) = finish(proven_url, &held, (false, out), &mut private_seen);
         if !refused {
             lines.push(format!("{TAG} the release publish of {}: passed", short(&marker)));
             write_push_probe(probe_path, proven_url, &dest, private_seen);
@@ -734,7 +757,7 @@ fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], cat
     }
     if dest.state == State::Empty {
         let verdict = judge_empty(repo, url, &label, &tips, &bare, &mut private_seen)?;
-        let res = guard_trailers(repo, url, &label, &tips, &[], verdict, &mut private_seen);
+        let res = finish(url, &[], verdict, &mut private_seen);
         if !res.0 {
             write_push_probe(probe_path, url, &dest, private_seen);
         }
@@ -745,7 +768,7 @@ fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], cat
         out.push(format!("{TAG} REFUSED: {} carries no commit (a tag of a tree or a blob): its content has no history to judge by, and {label} does not hold it",
             leak.iter().map(|s| short(s)).collect::<Vec<_>>().join(", ")));
         out.push(format!("{TAG} {OWNER_DOOR}"));
-        return Ok((true, out));
+        return Ok(finish(None, &[], (true, out), &mut private_seen));
     }
     out.extend(bare.iter().map(|s| format!("{TAG} {} carries no commit: {label} already holds it", short(s))));
     if tips.is_empty() {
@@ -758,7 +781,7 @@ fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], cat
         if why.starts_with(&seat_head) {
             let cause = &why[NOT_PROVEN_HEAD.len()..why.len() - 1];
             out.push(format!("{TAG} REFUSED: {cause}; post the tip to the meld room for AGREED"));
-            return Ok((true, out));
+            return Ok(finish(None, &[], (true, out), &mut private_seen));
         }
         out.push(format!("{TAG} REFUSED: the default branch of {label} cannot be read ({why}), and this push carries {} new root commit(s) that {label} is not known to hold",
             new_roots(repo, &tips, &[])?.len()));
@@ -768,7 +791,7 @@ fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], cat
         });
         out.push(publishes(repo, &tips, &[], &label, "is not known to hold")?);
         out.push(format!("{TAG} {OWNER_DOOR}"));
-        return Ok((true, out));
+        return Ok(finish(None, &[], (true, out), &mut private_seen));
     }
     let mut held = held_commits(repo, &dest.advertised)?;
     let mut caught = None;
@@ -782,7 +805,7 @@ fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], cat
     }
     if dest.state == State::Read && held.contains(&tip) {
         let verdict = judge_default(repo, &label, dest.branch.as_deref(), &tip, &tips, &held, out, url, &mut private_seen)?;
-        let res = guard_trailers(repo, url, &label, &tips, &held, verdict, &mut private_seen);
+        let res = finish(url, &held, verdict, &mut private_seen);
         if !res.0 {
             write_push_probe(probe_path, url, &dest, private_seen);
         }
@@ -816,12 +839,16 @@ fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], cat
     }
     out.push(publishes(repo, &offenders, &held, &label, "is not known to hold")?);
     out.push(format!("{TAG} {OWNER_DOOR}"));
-    Ok((true, out))
+    Ok(finish(None, &held, (true, out), &mut private_seen))
 }
 
 /// `fleetd commit-guard shared-history [--catch-up-timeout=SECONDS] [remote [url]]`, the pre-push ref lines on stdin. `argv` reads
 /// the git push this runs under (`push_argv` in a hook; a test hands its own).
 pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Write, argv: &dyn Fn() -> Option<Vec<String>>) -> i32 {
+    with_modes(args, repo, stdin, err, argv, None)
+}
+
+pub(super) fn with_modes(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Write, argv: &dyn Fn() -> Option<Vec<String>>, global: Option<&Path>) -> i32 {
     let mut args = args.to_vec();
     let mut catch_up_s = Some(CATCH_UP_TIMEOUT_S);
     let mut probe_path = String::new();
@@ -857,7 +884,7 @@ pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Wr
         return 0;
     }
     let found = argv();
-    match judge_push(repo, args.first().map_or("", String::as_str), args.get(1).map(String::as_str), &pushes, catch_up_s, found.as_deref(), &probe_path) {
+    match judge_push(global, repo, args.first().map_or("", String::as_str), args.get(1).map(String::as_str), &pushes, catch_up_s, found.as_deref(), &probe_path) {
         Ok((refused, lines)) => {
             for l in lines {
                 let _ = writeln!(err, "{l}");

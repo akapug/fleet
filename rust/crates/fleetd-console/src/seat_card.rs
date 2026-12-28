@@ -15,8 +15,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The eleven traits, in the order a row draws them.
-pub const TRAITS: [&str; 11] = ["hooks", "rules", "skills", "mcps", "carry", "project", "face", "name", "cred_home", "waiter", "harness"];
+/// The twelve traits, in the order a row draws them.
+pub const TRAITS: [&str; 12] = ["hooks", "rules", "skills", "mcps", "carry", "project", "face", "name", "cred_home", "waiter", "harness", "isolation"];
 
 /// The writer the end-date archive names in the book (by and role).
 pub const AUTO_ARCHIVE_BY: (&str, &str) = ("fleet-console", "auto-archive");
@@ -43,11 +43,6 @@ fn said(path: &Path, max_bytes: usize, read: Result<Vec<u8>, ReadError>) -> Resu
 
 fn read_json_object(path: &Path, max_bytes: usize) -> Result<Option<Map<String, Value>>, String> {
     json_object(path, read_regular_bounded(path, max_bytes)?)
-}
-
-/// [`read_json_doc`] whose bytes nobody keeps: for a caller that keeps the few words it needs.
-pub(crate) fn read_json_unheld(path: &Path, max_bytes: usize) -> Result<Option<Map<String, Value>>, String> {
-    json_object(path, said(path, max_bytes, crate::backing::read_bounded_unheld(path, max_bytes))?)
 }
 
 fn json_object(path: &Path, bytes: Option<Vec<u8>>) -> Result<Option<Map<String, Value>>, String> {
@@ -132,12 +127,13 @@ fn eval_settings(config_home: Option<&str>, max_bytes: usize) -> SettingsRead {
     }
 }
 
-/// The ten badges for one seat (`{"hooks": {"color", "detail"}, ...}`). `stem` is the record's file stem, the carry key
+/// The badges for one seat (`{"hooks": {"color", "detail"}, ...}`). `stem` is the record's file stem, the carry key
 /// when the seat name is not a safe file name.
 pub fn traits(seat: &str, stem: &str, rec: &Map<String, Value>, state_root: &Path, global_dir: &Path, faces: &Faces, live: &crate::seat_culture::Live) -> Value {
-    traits_cached((seat, stem, rec), (state_root, global_dir), faces, live, None, None, None)
+    traits_cached((seat, stem, rec), (state_root, global_dir), faces, live, None, None, None, &HostIsolation::read(global_dir))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn traits_cached(
     who: (&str, &str, &Map<String, Value>),
     roots: (&Path, &Path),
@@ -146,6 +142,7 @@ pub(crate) fn traits_cached(
     hub_snap: Option<&crate::seat_culture::HubSnapshot>,
     carry_snap: Option<&CarrySnapshot>,
     state: Option<&str>,
+    host_isolation: &HostIsolation,
 ) -> Value {
     let ((seat, _stem, rec), (state_root, global_dir)) = (who, roots);
     let (waiter, culture, max_bytes) = (&live.waiter, &live.culture, live.max_bytes);
@@ -189,7 +186,58 @@ pub(crate) fn traits_cached(
         },
         "cred_home": eval_cred_home((seat, rec), cred_home, login_store, (state_root, global_dir), max_bytes),
         "waiter": crate::seat_culture::eval_waiter(waiter, rec, stated_state),
+        "isolation": eval_isolation_with(
+            seat,
+            &host_isolation.policy,
+            &host_isolation.support,
+            fleetd_infra::peer::effective_uid(),
+            &fleetd_infra::os_user::lookup_system_user,
+        ),
     })
+}
+
+pub(crate) struct HostIsolation {
+    support: fleetd_infra::os_user::HostSupport,
+    policy: Result<fleetd_infra::os_user::IsolationPolicy, String>,
+}
+
+impl HostIsolation {
+    pub(crate) fn read(global_dir: &Path) -> Self {
+        HostIsolation {
+            support: fleetd_infra::os_user::live_host_support(),
+            policy: fleetd_infra::os_user::IsolationPolicy::load_from_settings_file(&global_dir.join("settings.json")),
+        }
+    }
+}
+
+pub fn eval_isolation_with(
+    seat: &str,
+    policy: &Result<fleetd_infra::os_user::IsolationPolicy, String>,
+    support: &fleetd_infra::os_user::HostSupport,
+    served_uid: u32,
+    lookup: &dyn Fn(&str) -> io::Result<Option<fleetd_infra::account::PasswdEntry>>,
+) -> Value {
+    use fleetd_infra::os_user::SeatIsolationStatus;
+    match fleetd_infra::os_user::seat_isolation_status(seat, policy, support, served_uid, lookup) {
+        SeatIsolationStatus::NotEnrolledSupported => {
+            badge("green", "shared login (not enrolled in seats.isolated_seats)")
+        }
+        SeatIsolationStatus::NotEnrolledUnsupportedHost(why) => {
+            badge_standing(format!("unsupported host: {why}"))
+        }
+        SeatIsolationStatus::Unreadable(why) => {
+            badge("red", format!("isolation settings unreadable: {why}"))
+        }
+        SeatIsolationStatus::EnrolledUnsupportedHost(why) => {
+            badge("red", format!("isolation unsupported on this host: {why}"))
+        }
+        SeatIsolationStatus::Misconfigured(why) => {
+            badge("red", format!("isolation misconfigured: {why}"))
+        }
+        SeatIsolationStatus::Ready { user, uid } => {
+            badge("green", format!("isolated as OS user {user} (uid {uid})"))
+        }
+    }
 }
 
 /// The harness badge: the seat's last reading by the seat-harness pass, judged against the board's lag bound
@@ -621,10 +669,10 @@ mod tests {
         for tab in ["now", "all", "setup"] {
             let mut q = Map::new();
             q.insert("tab".into(), json!(tab));
-            let html = crate::pages_people_trace::draw("seats", &page, None, &q);
+            let html = crate::pages_people_trace::draw(&page, None, &q);
             assert!(html.contains(r#"<span class="wr"><span class="bad">needs to sign in</span>"#), "tab={tab}: red, in its row: {html}");
             q.insert("seat".into(), page.facts["records"][0]["seat"].clone());
-            let html = crate::pages_people_trace::draw("seats", &page, None, &q);
+            let html = crate::pages_people_trace::draw(&page, None, &q);
             assert!(html.contains("Sign its account in, under Capacity, Accounts."), "tab={tab}: and what to do: {html}");
         }
 
@@ -653,23 +701,23 @@ mod tests {
         let (base_ts, session) = (1_798_152_900.0, "sess-agy-1");
         let (counters, autoswitch) = (fleetd_seats::gather::counters_path(&root, session), root.join(".state/autoswitch.json"));
         let read = |started_at: f64, cfg: &Path, sess: Option<&str>| {
-            let mut m = json!({"seat": "fleet-demofc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
+            let mut m = json!({"seat": "fleet-demojc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
             if let Some(s) = sess { m["session"] = json!(s); }
-            traits("fleet-demofc", "fleet-demofc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
+            traits("fleet-demojc", "fleet-demojc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
         };
         let ended = base_ts + 200.0;
         let waiting = badge_standing("no turn yet on this login");
         put(&counters, &json!({"turn-ended-at": ended}).to_string());
-        put(&autoswitch, &json!({"agy": {"fleet-demofc": {"at": base_ts + 50.0}}}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demojc": {"at": base_ts + 50.0}}}).to_string());
         // Finished turn newer than both started_at and autoswitch.json agy.<seat>.at -> green "worked at <time>".
         assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), json!({"color": "green", "detail": format!("worked at {}", fleetd_infra::time::epoch_ts_f64(ended))}));
         // Account switched at or after last turn -> badge_standing (not green).
         for at in [ended, ended + 10.0] {
-            put(&autoswitch, &json!({"agy": {"fleet-demofc": {"at": at}}}).to_string());
+            put(&autoswitch, &json!({"agy": {"fleet-demojc": {"at": at}}}).to_string());
             assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), waiting);
         }
         // Restarted since last turn or no session known -> badge_standing.
-        put(&autoswitch, &json!({"agy": {"fleet-demofc": {"at": base_ts + 50.0}}}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demojc": {"at": base_ts + 50.0}}}).to_string());
         assert_eq!(read(ended + 5.0, &cred_dir, Some(session)), waiting);
         assert_eq!(read(base_ts + 100.0, &cred_dir, None), waiting);
         // Missing cred_home stays red even when a turn finished.
@@ -677,8 +725,83 @@ mod tests {
         // Non-agy harness stays unchanged.
         let claude_dir = root.join("claude-home");
         put(&claude_dir.join("settings.json"), "{}");
-        let claude_rec: Map<String, Value> = json!({"seat": "fleet-demosb-claude", "harness": "claude-native", "config_home": claude_dir}).as_object().cloned().unwrap();
-        assert_eq!(traits("fleet-demosb-claude", "fleet-demosb-claude", &claude_rec, &root, &root, &Faces::Absent, &live)["cred_home"], json!({"color": "green", "detail": "cred_home verified (settings.json)"}));
+        let claude_rec: Map<String, Value> = json!({"seat": "fleet-demotb-claude", "harness": "claude-native", "config_home": claude_dir}).as_object().cloned().unwrap();
+        assert_eq!(traits("fleet-demotb-claude", "fleet-demotb-claude", &claude_rec, &root, &root, &Faces::Absent, &live)["cred_home"], json!({"color": "green", "detail": "cred_home verified (settings.json)"}));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seat_card_reports_unsupported_host_and_isolation_status() {
+        let root = tmp("iso-card");
+        let settings_path = root.join("settings.json");
+        put(
+            &settings_path,
+            &json!({
+                fleetd_infra::os_user::ISOLATED_SEATS_KEY: ["seat-a", "seat-missing"],
+                fleetd_infra::os_user::OS_USER_MAP_KEY: ["seat-a=stage_a"],
+            })
+            .to_string(),
+        );
+        let supported = fleetd_infra::os_user::HostSupport::Supported { launcher: "/usr/bin/sudo".into() };
+        let unsupported = fleetd_infra::os_user::HostSupport::Unsupported(
+            "per-OS-user seat isolation requires Linux (host platform is macos)".into(),
+        );
+        let lookup = |name: &str| -> io::Result<Option<fleetd_infra::account::PasswdEntry>> {
+            Ok((name == "stage_a").then(|| fleetd_infra::account::PasswdEntry {
+                name: "stage_a".into(),
+                uid: 2001,
+                gid: 2001,
+                home: PathBuf::from("/tmp/stage_a"),
+            }))
+        };
+
+        let policy = fleetd_infra::os_user::IsolationPolicy::load_from_settings_file(&settings_path);
+
+        // Supported host: enrolled valid -> green, enrolled missing -> red, unenrolled -> green.
+        let ok_b = eval_isolation_with("seat-a", &policy, &supported, 1000, &lookup);
+        assert_eq!(ok_b["color"], json!("green"));
+        assert!(ok_b["detail"].as_str().unwrap().contains("stage_a") && ok_b["detail"].as_str().unwrap().contains("2001"));
+
+        let miss_b = eval_isolation_with("seat-missing", &policy, &supported, 1000, &lookup);
+        assert_eq!(miss_b["color"], json!("red"));
+        assert!(miss_b["detail"].as_str().unwrap().contains("misconfigured"));
+
+        let plain_b = eval_isolation_with("seat-plain", &policy, &supported, 1000, &lookup);
+        assert_eq!(plain_b["color"], json!("green"));
+
+        // Unsupported host: enrolled -> red fault, unenrolled -> standing yellow status on card.
+        let enr_un = eval_isolation_with("seat-a", &policy, &unsupported, 1000, &lookup);
+        assert_eq!(enr_un["color"], json!("red"));
+        assert!(enr_un["detail"].as_str().unwrap().contains("unsupported on this host"));
+
+        let plain_un = eval_isolation_with("seat-plain", &policy, &unsupported, 1000, &lookup);
+        assert_eq!(plain_un["color"], json!("yellow"));
+        assert_eq!(plain_un["standing"], json!(true));
+        assert!(plain_un["detail"].as_str().unwrap().contains("unsupported host"));
+
+        // Rendered HTML on `/seats` surfaces BOTH the enrolled red fault and the unenrolled unsupported-host notice.
+        let page = crate::backing::PageData {
+            state: "ok".into(),
+            sources: Vec::new(),
+            facts: json!({
+                "records": [
+                    {"seat": "seat-a", "state": "Listening", "traits": {"isolation": enr_un}},
+                    {"seat": "seat-plain", "state": "Listening", "traits": {"isolation": plain_un}}
+                ]
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        };
+        let q_a = json!({"seat": "seat-a"}).as_object().cloned().unwrap();
+        let html_a = crate::pages_people_trace::draw(&page, None, &q_a);
+        assert!(html_a.contains("OS-user isolation unavailable"), "{html_a}");
+
+        let q_p = json!({"seat": "seat-plain"}).as_object().cloned().unwrap();
+        let html_p = crate::pages_people_trace::draw(&page, None, &q_p);
+        assert!(html_p.contains("OS-user isolation"), "{html_p}");
+        assert!(!html_p.contains("OS-user isolation unavailable"), "{html_p}");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -17,6 +17,16 @@ pub(crate) const WHISPER: &str = "whisper";
 pub(crate) const STEER: &str = "steer";
 pub(crate) const BLOCK: &str = "block";
 pub(crate) const CLI_NAMES: [&str; 2] = ["fab", "fleet"];
+/// Calibration state directory template under the fleet global state root.
+const STATE_DIR_TEMPLATE: &str = "{global}/.state/calibrate";
+/// Default transcript lookback window (days) when `--days` is not passed on the CLI.
+pub(crate) const DEFAULT_DAYS: f64 = 7.0;
+/// Maximum proposals rehearsed per calibration run to bound hub CPU time.
+pub(crate) const MAX_REHEARSALS_PER_RUN: usize = 45;
+/// Maximum store/door tweaks applied per calibration run.
+pub(crate) const MAX_TWEAKS_PER_RUN: usize = 15;
+/// Default morning report path template (`%s` expands to local `YYYY-MM-DD`).
+const MORNING_FILE_TEMPLATE: &str = "{fleet}/arc/plans/rule-calibration-%s.md";
 
 const USAGE: &str = "usage: calibrate [-h] [--hours HOURS] [--compare END_A END_B] [--json] [--state-root STATE_ROOT] [--days DAYS] [--dry] [--out OUT] {scan,propose,run,undo,fires,relabel} [arg]";
 
@@ -45,15 +55,6 @@ impl Cfg {
     }
 
     pub(crate) fn bool(&self, key: &str, default: bool) -> bool { self.val(key).as_bool().unwrap_or(default) }
-    pub(crate) fn i64(&self, key: &str, default: i64) -> i64 {
-        let v = self.val(key);
-        v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).unwrap_or(default)
-    }
-    pub(crate) fn usize(&self, key: &str, default: usize) -> usize { self.i64(key, default as i64).max(0) as usize }
-    pub(crate) fn f64(&self, key: &str, default: f64) -> f64 {
-        let v = self.val(key);
-        v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)).unwrap_or(default)
-    }
     pub(crate) fn str(&self, key: &str, default: &str) -> String {
         self.val(key).as_str().map(str::to_string).unwrap_or_else(|| default.to_string())
     }
@@ -64,20 +65,9 @@ impl Cfg {
         }
     }
 
-    pub(crate) fn expand(&self, raw: &str) -> PathBuf {
-        let fleet = self.global.parent().unwrap_or(&self.global);
-        let text = raw
-            .replace("{global}", &self.global.to_string_lossy())
-            .replace("{fleet}", &fleet.to_string_lossy());
-        match (text.strip_prefix('~'), std::env::var_os("HOME")) {
-            (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-                PathBuf::from(format!("{}{rest}", home.to_string_lossy()))
-            }
-            _ => PathBuf::from(text),
-        }
-    }
+    pub(crate) fn expand(&self, raw: &str) -> PathBuf { fleetd_store::casebook::expand(&self.global, raw) }
 
-    pub(crate) fn state_dir(&self) -> PathBuf { self.expand(&self.str("calibrate.state_dir", "{global}/.state/calibrate")) }
+    pub(crate) fn state_dir(&self) -> PathBuf { self.expand(STATE_DIR_TEMPLATE) }
     pub(crate) fn state_path(&self, name: &str) -> PathBuf { self.state_dir().join(name) }
 }
 
@@ -316,7 +306,7 @@ where
         _ => {}
     }
 
-    let (days, t0) = (cli.days.unwrap_or_else(|| cfg.f64("calibrate.days", 7.0)), now_epoch_f64());
+    let (days, t0) = (cli.days.unwrap_or(DEFAULT_DAYS), now_epoch_f64());
     let new = if cli.verb == "scan" || cli.verb == "run" { scan::scan(&cfg, None, Some(days), Some(now), None) } else { Vec::new() };
     let rows = scan::read_labels(&cfg, now_epoch_f64() - days * 86400.0);
     let _ = writeln!(out, "calibrate: {} new labels, {} in the window, {:.1} s", new.len(), rows.len(), (now_epoch_f64() - t0).max(0.0));
@@ -334,6 +324,21 @@ where
     } else {
         let _ = writeln!(out, "corrections-census: INFERRED (keyword) 0 corrections in the ledger");
     }
+    // A reader that goes blind goes on and says nothing: what it labelled against what was sent, every pass, and once a
+    // day to the room when it is under a tenth. The last hour's hints may still be open, so the window ends before it.
+    let until = now - 3600.0;
+    let (labelled, sent) = scan::hints_seen(&cfg, until - 86400.0, until);
+    let _ = writeln!(out, "hints: the loop sees {labelled} of {sent} hints sent in the day to an hour ago");
+    let room = fleetd_infra::settings_read::off_if_unread(cfg.val("calibrate.room").as_str().map(str::to_string));
+    if cli.verb == "run" && !cli.dry && !room.is_empty() && labelled.saturating_mul(10) < sent {
+        let said_path = cfg.state_path("hints-said.json");
+        let day = local_date(now);
+        if jstr(&read_json_or(&said_path, json!({})), "day") != day
+            && post_room(&cfg.global, &room, &format!("[FYI] calibrate: the loop sees {labelled} of {sent} hints (labelled of sent, the last day); it can narrow nothing it does not see")).is_ok()
+        {
+            let _ = write_json_atomic(&said_path, &json!({"day": day}));
+        }
+    }
     if cli.verb == "scan" { return 0; }
 
     let (snap, doors) = (propose::StoreSnap::load(&cfg, now), propose::door_rules(&cfg));
@@ -341,9 +346,6 @@ where
     let mut receipts = Vec::new();
     if cli.verb == "run" && !cli.dry && cfg.bool("calibrate.apply", false) {
         if let Some(snap_ref) = snap.as_ref() {
-            let room = fleetd_infra::settings_read::off_if_unread(
-                cfg.val("calibrate.room").as_str().map(str::to_string),
-            );
             receipts = propose::apply(&cfg, &proposals, snap_ref, now, None, Some(&doors), |rec| {
                 if room.is_empty() { return; }
                 let text = if jstr(rec, "status") == "reverted" {
@@ -357,7 +359,7 @@ where
             });
         }
     } else if let Some(snap_ref) = snap.as_ref() {
-        let (cb, mut budget) = (read_json_or(&cfg.state_path("casebook.json"), json!({})), cfg.usize("calibrate.max_rehearsals_per_run", 45));
+        let (cb, mut budget) = (read_json_or(&cfg.state_path("casebook.json"), json!({})), MAX_REHEARSALS_PER_RUN);
         for p in proposals.iter().filter(|p| jbool(p, "applies") && (has_val(p, "tweak") || has_val(p, "door"))) {
             if budget == 0 { break; }
             let (mut last_cand, mut ok, mut detail) = (p.clone(), false, String::new());
@@ -379,7 +381,7 @@ where
     }
 
     let date_s = local_date(now);
-    let out_path = cli.out.unwrap_or_else(|| cfg.expand(&cfg.str("calibrate.morning_file", "{fleet}/arc/plans/rule-calibration-%s.md").replace("%s", &date_s)));
+    let out_path = cli.out.unwrap_or_else(|| cfg.expand(&MORNING_FILE_TEMPLATE.replace("%s", &date_s)));
     if let Some(parent) = out_path.parent() { let _ = std::fs::create_dir_all(parent); }
     let report_md = morning(&rows, &proposals, &receipts, days, now, 15);
     if let Err(e) = replace_atomic(&out_path, report_md.as_bytes(), ReplaceOptions { mode: 0o644 }) {
@@ -396,7 +398,7 @@ where
     let applied_n = receipts.iter().filter(|r| jstr(r, "status") == "applied").count();
     let refused_n = receipts.iter().filter(|r| matches!(jstr(r, "status"), "refused" | "reverted")).count();
     let _ = writeln!(out, "proposals {} ({}), applied {applied_n} (cap {}), refused {refused_n}; morning file {}",
-        proposals.len(), kind_summary.join(", "), cfg.usize("calibrate.max_tweaks_per_run", 15), out_path.display());
+        proposals.len(), kind_summary.join(", "), MAX_TWEAKS_PER_RUN, out_path.display());
     for r in receipts.iter().filter(|r| jstr(r, "status") == "applied") {
         let _ = writeln!(out, "applied {} {} {} receipt {}", jstr(r, "rule"), jstr(r, "kind"), said(r), r_id(r));
     }

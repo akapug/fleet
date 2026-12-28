@@ -42,8 +42,8 @@ impl Knobs {
             text(v, "owner.decisions_file", "owner-decisions.jsonl").unwrap_or_else(|_| "owner-decisions.jsonl".to_owned());
         let retry_s = count(v, "decide.push_retry_s", RETRY_DEFAULT_S, 1, 86_400).unwrap_or(RETRY_DEFAULT_S);
         let push_quiet_s = count(v, "decide.push_quiet_s", QUIET_DEFAULT_S, 0, 3_600).unwrap_or(QUIET_DEFAULT_S) as f64;
-        let push_max_wait_s = count(v, "decide.push_max_wait_s", MAX_WAIT_DEFAULT_S, 0, 86_400).unwrap_or(MAX_WAIT_DEFAULT_S) as f64;
-        let push_named = count(v, "decide.push_named", PUSH_NAMED_DEFAULT, 1, 100).unwrap_or(PUSH_NAMED_DEFAULT) as usize;
+        let push_max_wait_s = MAX_WAIT_DEFAULT_S as f64;
+        let push_named = PUSH_NAMED_DEFAULT as usize;
         // 0 is "a call never hangs up by itself": a forgotten one must still not count as open for ever.
         let call_min = count(v, "console.voice_quiet_end_min", CALL_QUIET_DEFAULT_MIN, 0, 240).ok().filter(|&m| m > 0);
         let call_quiet_s = call_min.unwrap_or(CALL_QUIET_DEFAULT_MIN) * 60;
@@ -209,7 +209,7 @@ impl Body for Tick {
         }
         let mut wait = ready_in(&due, now, knobs.push_quiet_s, knobs.push_max_wait_s);
         let left = oldest_epoch(&due, now) + knobs.push_max_wait_s - now;
-        if wait <= 0.0 && left > 0.0 && call_is_open(&self.front, now as u64, knobs.call_quiet_s) {
+        if wait <= 0.0 && left > 0.0 && call_is_open(&self.front, now as u64, knobs.call_quiet_s, 0) {
             wait = knobs.push_quiet_s.max(1.0).min(left);
         }
         if wait > 0.0 {

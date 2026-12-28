@@ -57,7 +57,7 @@ pub fn audit_of(root: &Path, base: &str, head: &str, configured: Option<&str>, b
 }
 
 fn holds(root: &Path, rev: &str, path: &str, bound: Duration) -> bool {
-    git::run(root, &["cat-file", "-e", &format!("{rev}:{path}")], bound, &crate::gate_reuse::PINNED_GIT).ok()
+    git::run(root, &["cat-file", "-e", &format!("{rev}:{path}")], bound, &crate::land::git::PINNED_GIT).ok()
 }
 
 /// What a quiet unit cut from a larger target adds to that target's name (`CRATE::suite@quiet`).
@@ -94,7 +94,7 @@ struct Crate {
 }
 
 fn git_ok(root: &Path, args: &[&str], bound: Duration, input: Option<&[u8]>) -> Result<String, String> {
-    let ran = git::run_input(root, args, bound, &crate::gate_reuse::PINNED_GIT, input);
+    let ran = git::run_input(root, args, bound, &crate::land::git::PINNED_GIT, input);
     if ran.ok() {
         Ok(ran.out)
     } else {
@@ -105,7 +105,7 @@ fn git_ok(root: &Path, args: &[&str], bound: Duration, input: Option<&[u8]>) -> 
 /// The blobs of `paths` at `rev`, read in one `git cat-file --batch`.
 fn texts(root: &Path, rev: &str, paths: &[&str], bound: Duration) -> Result<BTreeMap<String, String>, String> {
     let input: String = paths.iter().map(|p| format!("{rev}:{p}\n")).collect();
-    let (code, out, err) = git::run_bytes(root, &["cat-file", "--batch"], bound, &crate::gate_reuse::PINNED_GIT, Some(input.as_bytes()));
+    let (code, out, err) = git::run_bytes(root, &["cat-file", "--batch"], bound, &crate::land::git::PINNED_GIT, Some(input.as_bytes()));
     if code != 0 {
         return Err(format!("git cat-file: {err}"));
     }

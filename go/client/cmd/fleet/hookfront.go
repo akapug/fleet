@@ -53,14 +53,6 @@ func (h *hookSource) dialed(c *sock.Client) {
 	h.publish()
 }
 
-// lostOn records a socket the call reached and lost before any answer.
-func (h *hookSource) lostOn(socket string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.socket = socket
-	h.publish()
-}
-
 // handBack records that the native socket deferred, for reason, and the call goes to the primary; nothing is answered
 // yet.
 func (h *hookSource) handBack(reason string) {

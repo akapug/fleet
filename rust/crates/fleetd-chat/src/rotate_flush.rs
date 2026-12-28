@@ -5,14 +5,14 @@ use crate::settings::Settings;
 use crate::statkey::{self, Lru, Stamp};
 use fleetd_infra::duty::CliAnswer;
 use crate::store::{
-    atomic_write, blake2b_hex, canonical_json_bytes, dsan, now_ts, slug, today_utc_date, ChatStore, DM_PREFIX,
+    atomic_write, blake2b_hex, canonical_json_bytes, dm_room, dsan, now_ts, slug, today_utc_date, ChatStore, DM_PREFIX,
     ROWHOME_FAMILY,
 };
 use crate::types::{ChatRow, FlushMark, FlushReport, RestoreReport, RetentionReport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -239,8 +239,6 @@ pub const JCONT: &str = "\t";
 pub const JGAP_NOTE: &str =
     "rotation gap — some rows were dropped before this flush; re-logging the surviving room";
 pub const FLUSH_MARKS_FILE: &str = ".chat-flush.json";
-/// A flush's intent, beside the marks: written before the journal append, removed after the marks are saved.
-pub const FLUSH_PENDING_FILE: &str = ".chat-flush.pending.json";
 
 pub fn jrec_digest(record_bytes: &[u8]) -> String {
     blake2b_hex(record_bytes, 8)
@@ -401,16 +399,6 @@ pub fn load_flush_marks(store: &ChatStore) -> Result<BTreeMap<String, FlushMark>
 pub(crate) fn save_flush_marks(store: &ChatStore, marks: &BTreeMap<String, FlushMark>) -> Result<()> {
     fs::create_dir_all(store.journal_dir())?;
     atomic_write(&marks_path(store), &serde_json::to_vec(marks)?)
-}
-
-/// Whether an unsettled journal flush intent (`FLUSH_PENDING_FILE`) is present.
-/// Fails closed on any stat error other than `NotFound`.
-pub(crate) fn has_pending_flush(store: &ChatStore) -> Result<bool> {
-    match fs::symlink_metadata(pending_path(store)) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
 }
 
 /// Parsed room contents with exact byte spans of valid JSONL rows and any torn/undecodable lines.
@@ -606,77 +594,6 @@ pub(crate) fn rebase_flush_mark_after_cut(
     Ok(())
 }
 
-/// One flush's intent: the journal bytes it is about to append (file, offset, length, digest) and the marks they advance.
-#[derive(Serialize, Deserialize)]
-struct PendingFlush {
-    file: String,
-    start: u64,
-    len: u64,
-    digest: String,
-    marks: BTreeMap<String, FlushMark>,
-}
-
-fn pending_path(store: &ChatStore) -> PathBuf {
-    store.journal_dir().join(FLUSH_PENDING_FILE)
-}
-
-/// The bytes `[start, start + len)` of `path`, or None when the file does not reach that far.
-fn journal_span(path: &Path, start: u64, len: u64) -> Result<Option<Vec<u8>>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    let mut fh = match fleetd_infra::fs::open_no_follow(path, &mut opts, false) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    if fh.metadata()?.len() < start.saturating_add(len) {
-        return Ok(None);
-    }
-    fh.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; usize::try_from(len).map_err(|_| ChatError::FlushFault("pending flush span too large".into()))?];
-    fh.read_exact(&mut buf)?;
-    Ok(Some(buf))
-}
-
-/// Settle a flush that was killed between its journal append and its marks (`PendingFlush`): when its bytes are in the
-/// journal, its marks join `marks` and are saved; when they are not (killed before or during the append), the marks stay
-/// and the next flush writes those rows. Either way the intent is removed. Called under the flush-state lock.
-fn settle_pending(store: &ChatStore, marks: &mut BTreeMap<String, FlushMark>) -> Result<bool> {
-    let path = pending_path(store);
-    // No-follow, regular-file read: only an absent intent (no flush was killed) is the empty case; any other error fails
-    // the flush closed, so a pending intent that cannot be read never lets a flush run over it.
-    let bytes = match fleetd_infra::fs::read_regular(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(ChatError::FlushFault(format!("pending flush UNKNOWN, unreadable: {e}"))),
-    };
-    let landed = match serde_json::from_slice::<PendingFlush>(&bytes) {
-        Ok(p) if journal_file_day(Path::new(&p.file)).is_some() && !p.file.contains('/') => {
-            let span = journal_span(&store.journal_dir().join(&p.file), p.start, p.len)?;
-            if span.is_some_and(|b| jrec_digest(&b) == p.digest) {
-                marks.extend(p.marks);
-                save_flush_marks(store, marks)?;
-                true
-            } else {
-                false
-            }
-        }
-        _ => false,
-    };
-    fs::remove_file(&path)?;
-    Ok(landed)
-}
-
-/// The flush-state lock and the marks under it, with any killed flush settled first: every writer of the marks takes them
-/// here, so none reads a mark a journaled-but-unmarked flush has left behind.
-fn lock_marks(store: &ChatStore) -> Result<(fleetd_infra::fs::LockGuard, BTreeMap<String, FlushMark>)> {
-    let held = flush_state_lock(store)?;
-    let mut marks = load_flush_marks(store)?;
-    settle_pending(store, &mut marks)?;
-    Ok((held, marks))
-}
-
 fn valid_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
@@ -744,20 +661,6 @@ fn flush_one_room(
 /// their marks do not advance) to `<journal_dir>/chat-<date>.log` using `\x1e journal-frame 2` +
 /// `\x1e end <blake2b8>` framing, and update `.chat-flush.json`.
 pub fn log_flush(store: &ChatStore, date_override: Option<&str>, room: Option<&str>) -> Result<FlushReport> {
-    flush_until(store, date_override, room, Killed::Never)
-}
-
-/// Where a flush stops as a killed front would (the crash teeth); `Never` is every real flush.
-#[derive(Clone, Copy, PartialEq)]
-enum Killed {
-    Never,
-    #[cfg(test)]
-    BeforeAppend,
-    #[cfg(test)]
-    AfterAppend,
-}
-
-fn flush_until(store: &ChatStore, date_override: Option<&str>, room: Option<&str>, killed: Killed) -> Result<FlushReport> {
     if let Some(d) = date_override {
         if !valid_iso_date(d) {
             return Err(ChatError::InvalidInput(format!(
@@ -782,7 +685,10 @@ fn flush_until(store: &ChatStore, date_override: Option<&str>, room: Option<&str
         });
     }
     fs::create_dir_all(store.journal_dir())?;
-    let (_held, mut marks) = lock_marks(store)?;
+    let _held = flush_state_lock(store)?;
+    let mut marks = load_flush_marks(store)?;
+    // Where the journal ended before any room was read: what the next pass looks past for the rows their posts journaled.
+    let mut began = journal_end(&journal_file);
     let mut updates: BTreeMap<String, FlushMark> = BTreeMap::new();
     let mut rooms = list_room_names(store, false)?;
     let mut quarantined: BTreeMap<String, String> = BTreeMap::new();
@@ -807,10 +713,7 @@ fn flush_until(store: &ChatStore, date_override: Option<&str>, room: Option<&str
         rooms.retain(|r| r == filter);
     }
 
-    // Reserve the frame header in the same buffer instead of copying the entire batch.
-    let mut buffer = String::from(JFRAME_HEAD);
-    buffer.push('\n');
-    let header_len = buffer.len();
+    let mut buffer = String::new();
     let mut rooms_flushed = 0usize;
     let mut rooms_ok = 0usize;
     let mut rows_flushed = 0usize;
@@ -840,6 +743,23 @@ fn flush_until(store: &ChatStore, date_override: Option<&str>, room: Option<&str
                 rooms_ok += 1;
                 continue;
             }
+        }
+        // A post holds this lock from the room append through the journal append. Do not see the first
+        // without the second and copy the same row twice. A missed append is repaired in room order
+        // under that same lock, whether the pass or the next poster gets here first.
+        let _posting = match store.room_lock(&resolved) {
+            Ok(guard) => guard,
+            Err(e) => {
+                quarantined.insert(room, e.to_string());
+                continue;
+            }
+        };
+        let retry = journal_retry(store, &resolved);
+        if let Err(e) = retry.try_exists().map_err(ChatError::Io).and_then(|needed| {
+            if needed { repair_room(store, &resolved, &retry, &journal_file) } else { Ok(()) }
+        }) {
+            quarantined.insert(room, e.to_string());
+            continue;
         }
         // Fast path 2: when the room was cleanly cached on the same inode and only appended to,
         // verify the cached tail row's fingerprint and read/flush only the newly appended bytes.
@@ -1000,30 +920,12 @@ fn flush_until(store: &ChatStore, date_override: Option<&str>, room: Option<&str
         }
     }
 
-    if buffer.len() > header_len {
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        let mut fh = fleetd_infra::fs::open_no_follow(&journal_file, &mut opts, false)?;
-        let meta = fh.metadata()?;
-        if !meta.is_file() {
-            return Err(ChatError::InvalidInput("journal file must be a regular file".into()));
-        }
-        let bytes = if meta.len() == 0 { buffer.as_bytes() } else { &buffer.as_bytes()[header_len..] };
-        let file = journal_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let pending = PendingFlush { file, start: meta.len(), len: bytes.len() as u64, digest: jrec_digest(bytes), marks: updates };
-        atomic_write(&pending_path(store), &serde_json::to_vec(&pending)?)?;
-        #[cfg(test)]
-        if killed == Killed::BeforeAppend {
-            return Err(ChatError::FlushFault("killed before the append".into()));
-        }
-        fh.write_all(bytes)?;
-        fh.flush()?;
-        #[cfg(test)]
-        if killed == Killed::AfterAppend {
-            return Err(ChatError::FlushFault("killed after the append".into()));
-        }
+    if !buffer.is_empty() {
+        // A post journals its own row (`journal_posted`): the pass writes only the records the journal does not hold, which a
+        // failed append left out, and moves its marks over all of them.
+        let new = unheld(&buffer, &journaled_since(store, &journal_file)?);
+        append_records(&journal_file, new, Some(&mut began))?;
         save_flush_marks(store, &marks)?;
-        fs::remove_file(pending_path(store))?;
         if !pending_clean.is_empty() {
             let mut guard = flush_clean().lock().unwrap_or_else(|e| e.into_inner());
             for (path, clean) in pending_clean {
@@ -1031,7 +933,9 @@ fn flush_until(store: &ChatStore, date_override: Option<&str>, room: Option<&str
             }
         }
     }
-    let _ = killed;
+    if room.is_none() {
+        read_to().lock().unwrap_or_else(|e| e.into_inner()).insert(store.journal_dir(), began);
+    }
 
     Ok(FlushReport {
         journal_file: journal_file.display().to_string(),
@@ -1370,14 +1274,11 @@ pub(crate) fn flush_state_lock_until(
     store: &ChatStore,
     deadline: std::time::Instant,
 ) -> Result<fleetd_infra::fs::LockGuard> {
-    let settings = store.settings();
-    let mut name = settings.text("chat.flush_state_lock");
-    if name.is_empty() || name.contains('/') {
-        name = ".chat-flush.lock".into();
-    }
+    const FLUSH_STATE_LOCK: &str = ".chat-flush.lock";
+    let name = FLUSH_STATE_LOCK;
     fs::create_dir_all(store.journal_dir())?;
-    let poll = std::time::Duration::from_millis(settings.int("chat.lock_poll_ms").max(1) as u64);
-    fleetd_infra::fs::LockGuard::exclusive_until(&store.journal_dir().join(&name), deadline, poll)
+    let poll = crate::settings::LOCK_POLL;
+    fleetd_infra::fs::LockGuard::exclusive_until(&store.journal_dir().join(name), deadline, poll)
         .map_err(|e| ChatError::FlushFault(format!("flush-state lock {name} unavailable: {e}")))
 }
 
@@ -1385,6 +1286,131 @@ fn flush_state_lock(store: &ChatStore) -> Result<fleetd_infra::fs::LockGuard> {
     let settings = store.settings();
     let wait = fleetd_infra::time::safe_duration_secs(settings.number("chat.shared_lock_wait_s").max(0.0));
     flush_state_lock_until(store, std::time::Instant::now() + wait)
+}
+
+pub(crate) fn journal_posted(store: &ChatStore, room: &str, row: &ChatRow) {
+    if write_refusal(store).is_some() {
+        return;
+    }
+    let retry = journal_retry(store, room);
+    let append = || -> Result<()> {
+        fs::create_dir_all(store.journal_dir())?;
+        let path = store.journal_dir().join(format!("chat-{}.log", today_utc_date()));
+        if retry.try_exists()? {
+            // The room already includes this post. Do not put it ahead of the missed row, even within one second.
+            return repair_room(store, room, &retry, &path);
+        }
+        append_records(&path, format!("{}\n", framed_record(&row_line(row, room)?)), None)
+    };
+    if let Err(e) = append() {
+        if let Err(err) = crate::store::atomic_write(&retry, b"") {
+            eprintln!("fleet chat: could not mark the journal gap in {room}: {err}");
+        }
+        eprintln!("fleet chat: a row of {room} is posted but not yet journaled; the next post or flush pass takes it: {e}");
+    }
+}
+
+// Beside the room lock in RAM, not in the unavailable journal. Survives changing posters, not wiping the room bus.
+fn journal_retry(store: &ChatStore, room: &str) -> PathBuf {
+    store.lock_path(room).with_extension("journal-retry")
+}
+
+/// The room lock is held. Only read the last atomic marks here: never take the flush lock under a room lock.
+fn repair_room(store: &ChatStore, room: &str, retry: &Path, path: &Path) -> Result<()> {
+    let rows = read_checked_with_tail(&store.room_path(room))?.checked.rows;
+    let mut buffer = String::new();
+    flush_one_room(room, &rows, load_flush_marks(store)?.get(room), &mut buffer, &mut 0)?;
+    append_records(path, unheld(&buffer, &journaled_since(store, path)?), None)?;
+    fs::remove_file(retry)?;
+    Ok(())
+}
+
+fn append_records(path: &Path, mut records: String, began: Option<&mut Upto>) -> Result<()> {
+    if records.is_empty() { return Ok(()); }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    let mut fh = fleetd_infra::fs::open_no_follow(path, &mut opts, false)?;
+    let meta = fh.metadata()?;
+    if !meta.is_file() {
+        return Err(ChatError::InvalidInput("journal file must be a regular file".into()));
+    }
+    if meta.len() == 0 {
+        records.insert_str(0, &format!("{JFRAME_HEAD}\n"));
+    }
+    fh.write_all(records.as_bytes())?;
+    // Nothing but this write since the pass began: the next pass need not read its own records back.
+    if let Some(start) = began {
+        let end = meta.len() + records.len() as u64;
+        if meta.len() == start.2 && fh.metadata()?.len() == end {
+            start.1 = meta.ino();
+            start.2 = end;
+        }
+    }
+    Ok(())
+}
+
+/// A journal file and how far into it: its name, inode and length.
+type Upto = (std::ffi::OsString, u64, u64);
+
+/// Per journal folder, where it ended as the last pass over every room began.
+fn read_to() -> &'static Mutex<BTreeMap<PathBuf, Upto>> {
+    static READ_TO: OnceLock<Mutex<BTreeMap<PathBuf, Upto>>> = OnceLock::new();
+    READ_TO.get_or_init(Mutex::default)
+}
+
+fn journal_end(path: &Path) -> Upto {
+    let (ino, len) = fs::metadata(path).map_or((0, 0), |m| (m.ino(), m.len()));
+    (path.file_name().unwrap_or_default().to_os_string(), ino, len)
+}
+
+/// The close digests of the records the journal holds since the last pass began; a process's first pass reads from
+/// yesterday's file. A file rewritten since (a redaction) is read whole.
+fn journaled_since(store: &ChatStore, target: &Path) -> Result<BTreeSet<String>> {
+    let from = read_to().lock().unwrap_or_else(|e| e.into_inner()).get(&store.journal_dir()).cloned();
+    let yesterday = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    let yesterday = yesterday.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let oldest: std::ffi::OsString = match &from {
+        Some(f) => f.0.clone(),
+        None => format!("chat-{}.log", &crate::store::format_unix_ts(yesterday)[..10]).into(),
+    };
+    let oldest = target.file_name().map_or(oldest.clone(), |t| oldest.clone().min(t.to_os_string()));
+    let mut held = BTreeSet::new();
+    for path in journal_files(&store.journal_dir())? {
+        let Some(name) = path.file_name().filter(|n| *n >= oldest.as_os_str()) else { continue };
+        let mut fh = fleetd_infra::fs::open_no_follow(&path, OpenOptions::new().read(true), false)?;
+        let meta = fh.metadata()?;
+        if let Some((_, _, len)) = from.as_ref().filter(|f| f.0 == name && f.1 == meta.ino() && f.2 <= meta.len()) {
+            fh.seek(SeekFrom::Start(*len))?;
+        }
+        let mut reader = BufReader::new(fh);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? > 0 {
+            if let Some(digest) = std::str::from_utf8(&line).ok().and_then(|l| is_jend_line(l.trim_end_matches('\n'))) {
+                held.insert(digest.to_owned());
+            }
+            line.clear();
+        }
+    }
+    Ok(held)
+}
+
+/// The records of `buffer` whose close digest is not in `held`, gap notes kept.
+fn unheld(buffer: &str, held: &BTreeSet<String>) -> String {
+    let (mut out, mut record) = (String::new(), String::new());
+    for line in buffer.split_inclusive('\n') {
+        if record.is_empty() && is_gap_line(line.trim_end_matches('\n')) {
+            out.push_str(line);
+            continue;
+        }
+        record.push_str(line);
+        if let Some(digest) = is_jend_line(line.trim_end_matches('\n')) {
+            if !held.contains(digest) {
+                out.push_str(&record);
+            }
+            record.clear();
+        }
+    }
+    out
 }
 
 /// The journal file's day (`chat-YYYY-MM-DD.log`) as days since the epoch, else None.
@@ -1416,9 +1442,10 @@ fn journal_files(dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// `restorejournal.marker`: the provenance row that closes a restored region, dated by the newest row it closes. Its id is
 /// the one `wake::mark` finds, so a position minted from nothing never stands before it (no seat is flooded with the
-/// history the restore put back).
-fn restore_marker(room: &str, journal_dir: &Path, ts: &str) -> Result<ChatRow> {
-    Ok(serde_json::from_value(serde_json::json!({
+/// history the restore put back), except by the rows said since the positions were last kept: `start_after` names the row
+/// they follow ("" when they are all the room has), and is absent when there are none.
+fn restore_marker(room: &str, journal_dir: &Path, ts: &str, start_after: Option<&str>) -> Result<ChatRow> {
+    let mut row = serde_json::json!({
         "id": crate::wake::marker_id(&slug(room)),
         "ts": ts,
         "from": "journal",
@@ -1429,7 +1456,26 @@ fn restore_marker(room: &str, journal_dir: &Path, ts: &str) -> Result<ChatRow> {
              Originals: {}/chat-*.log --",
             journal_dir.display()
         ),
-    }))?)
+    });
+    if let Some(after) = start_after {
+        row["start_after"] = after.into();
+    }
+    Ok(serde_json::from_value(row)?)
+}
+
+/// The id of the last row of `rows` said before `kept`, when a row said since then follows it.
+fn last_before<'a>(rows: &[&'a ChatRow], kept: &str) -> Option<&'a str> {
+    let since = rows.iter().position(|r| is_rfc3339_ts(&r.ts) && r.ts.as_str() >= kept)?;
+    if since == 0 { Some("") } else { rows[..since].iter().rev().find_map(|r| r.id.as_deref()) }
+}
+
+/// `{room: through}` of the journal's retired-room index (`retired-rooms.json`, written by the retire pass before it takes a room and its cursors): a row of the room at or before `through` is in the archive and stays out.
+fn retired_through(journal_dir: &Path) -> BTreeMap<String, String> {
+    // fail-open-allow: an unreadable index restores a retired room as before; it never drops a row
+    let doc = fleetd_infra::fs::read_regular(&journal_dir.join("retired-rooms.json")).ok();
+    let doc = doc.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let rooms = doc.as_ref().and_then(|d| d.get("rooms")).and_then(serde_json::Value::as_object);
+    rooms.into_iter().flatten().filter_map(|(room, e)| Some((room.clone(), e.get("through")?.as_str()?.to_owned()))).collect()
 }
 
 /// One divergence, for the hub's RAM: only rows inside `chat.room_window_s` are put back (0 restores every row), which is
@@ -1466,12 +1512,14 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
     let mut seen_unsigned: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut torn_records = 0usize;
     let mut orphan_lines = 0usize;
-    let mut dm_records_skipped = 0usize;
     let mut outside_window = 0usize;
     let mut repeats = 0usize;
+    let retired = retired_through(&jdir);
+    // Each journaled lane and the lane its rows go to (`lane_now`).
+    let mut lanes: BTreeMap<String, String> = BTreeMap::new();
     let mut keep = |room: String, row: ChatRow| {
-        if room.starts_with(DM_PREFIX) {
-            dm_records_skipped += 1;
+        let room = if room.starts_with(DM_PREFIX) { lanes.entry(room).or_insert_with_key(|lane| lane_now(store, lane, now_s as i64)).clone() } else { room };
+        if retired.get(&room).is_some_and(|through| row.ts <= *through) {
             return;
         }
         if let Some(cut) = cutoff_ts.as_deref() {
@@ -1647,13 +1695,26 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
     let mut rooms_restored = 0usize;
     let mut rooms_skipped = 0usize;
     let mut rooms_lock_refused: Vec<String> = Vec::new();
+    // Restored lanes no seat held a position in.
+    let mut unplaced: Vec<String> = Vec::new();
     let mut updates: BTreeMap<String, FlushMark> = BTreeMap::new();
     let mut cursors = crate::rotate::Reanchored::default();
-    // One listing of the cursor directory for the rooms the wipe took; a room with a live file is listed again under its
-    // locks, so a cursor a reader minted on it meanwhile moves too.
+    // One listing of the cursor directory for the whole restore: a room written over a live file is listed again under its
+    // locks, so a cursor a reader minted on it meanwhile moves too; one minted for a room left as it stands is on its file
+    // already. A listing per skipped room made a repeated `--apply` read the whole directory once per room.
     let mut listed = crate::rotate::cursors_by_room(store)?;
     let mut unreadable: Vec<PathBuf> = Vec::new();
-    for (room, rows) in &by_room {
+    let since = crate::rotate::reach_since(store, now_s);
+    let kept = crate::positionkeep::kept_at(store).unwrap_or_else(|| {
+        let newest = by_room.values().flatten().filter_map(|r| crate::readop::parse_ts_epoch(&r.ts)).filter(|at| *at <= now_s as i64).max().unwrap_or(0);
+        crate::store::format_unix_ts((newest - store.settings().int("chat.positions_keep_every_s")).max(0) as u64)
+    });
+    for (room, rows) in &mut by_room {
+        // Rows of two names of one lane were journaled lane by lane: put them back in the order they were said.
+        let older: Vec<&String> = lanes.iter().filter(|(was, now)| *now == room && *was != room).map(|(was, _)| was).collect();
+        if !older.is_empty() {
+            rows.sort_by(|a, b| a.ts.cmp(&b.ts));
+        }
         let path = store.room_path(room);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -1672,19 +1733,24 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
         if live.iter().any(|r| r.id.as_deref() == Some(marker_id.as_str()) && r.from == "journal") {
             // A retried restore: the room came back, but a cursor put back since may still name the file the wipe took.
             rooms_skipped += 1;
-            cursors.add(settle_cursors(store, room, &path, &mut unreadable)?);
+            cursors.add(settle_cursors(store, listed.remove(&slug(room)).unwrap_or_default(), room, &path, &since, &mut unreadable)?);
             continue;
         }
-        let live_ids: BTreeSet<&str> = live.iter().filter_map(|r| r.id.as_deref()).collect();
+        // A row a lane under an older name still holds live is not said a second time.
+        let mut held = Vec::new();
+        for was in older {
+            held.extend(read_room_all(store, was)?);
+        }
+        let live_ids: BTreeSet<&str> = live.iter().chain(&held).filter_map(|r| r.id.as_deref()).collect();
         let fresh: Vec<&ChatRow> =
             rows.iter().filter(|r| r.id.as_deref().is_none_or(|id| !live_ids.contains(id))).collect();
         if fresh.is_empty() {
             rooms_skipped += 1;
-            cursors.add(settle_cursors(store, room, &path, &mut unreadable)?);
+            cursors.add(settle_cursors(store, listed.remove(&slug(room)).unwrap_or_default(), room, &path, &since, &mut unreadable)?);
             continue;
         }
         let newest = fresh.iter().map(|r| r.ts.as_str()).max().unwrap_or("1970-01-01T00:00:00Z");
-        let marker = restore_marker(room, &jdir, newest)?;
+        let marker = restore_marker(room, &jdir, newest, last_before(&fresh, &kept))?;
         let mut out = Vec::new();
         for row in &fresh {
             out.extend_from_slice(&serde_json::to_vec(row)?);
@@ -1706,7 +1772,10 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
         // The room's new file and every cursor of the room on it, in one cursor transaction: a cursor put back from the
         // durable copy names the inode the reboot took, and the live file's cursors stand above rows this write moves down.
         let names = if live_at.is_some() { crate::cursor::entries(store, room)? } else { listed.remove(&slug(room)).unwrap_or_default() };
-        let plan = crate::rotate::reanchor_plan(names, &out, None, shift.as_ref())?;
+        if names.is_empty() && room.starts_with(DM_PREFIX) {
+            unplaced.push(room.clone());
+        }
+        let plan = crate::rotate::reanchor_plan(names, &out, None, shift.as_ref(), &since)?;
         install_room(store, room, &path, &out, &plan, shift.as_ref())?;
         cursors.add(plan.counts);
         unreadable.extend(plan.unreadable);
@@ -1718,19 +1787,20 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
         rooms_restored += 1;
     }
 
+    // A lane its seat held no place in: rows younger than `chat.reach_max_age_s` are told once, older history is nobody's
+    // news. Outside the loop's locks, which the cursor commit takes itself.
+    for seat in crate::roster::roster_checked_shared(store).0.keys() {
+        let lane = dm_room(seat);
+        if unplaced.contains(&lane) {
+            crate::rotate::place_since(store, &lane, seat, &since)?;
+        }
+    }
+
     let isolated = write_refusal(store);
     if isolated.is_none() {
-        let (_held, mut marks) = lock_marks(store)?;
-        // A DM lane is not put back: a mark for a lane the wipe took would read as a rotation gap, so it restarts from zero.
-        let gone: Vec<String> = marks
-            .keys()
-            .filter(|room| room.starts_with(DM_PREFIX) && !store.room_path(room).exists())
-            .cloned()
-            .collect();
-        let changed = !updates.is_empty() || !gone.is_empty();
-        for room in gone {
-            marks.remove(&room);
-        }
+        let _held = flush_state_lock(store)?;
+        let mut marks = load_flush_marks(store)?;
+        let changed = !updates.is_empty();
         marks.extend(updates);
         if changed {
             save_flush_marks(store, &marks)?;
@@ -1750,7 +1820,6 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
         live_rows_kept,
         rooms_skipped,
         rooms_lock_refused,
-        dm_records_skipped,
         rows_outside_window: outside_window,
         repeated_records: repeats,
         torn_records,
@@ -1765,6 +1834,15 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
         cursors_unreadable: cursors.unreadable,
         cursors_unreadable_paths: unreadable.iter().take(UNREADABLE_NAMED).map(|p| p.display().to_string()).collect(),
     })
+}
+
+/// The lane a journaled lane's rows go back to: a redirect's target, else the lane of the live seat that a name the roster
+/// no longer holds was renamed to (`roster::resolve_live_seat`), else itself.
+fn lane_now(store: &ChatStore, lane: &str, now: i64) -> String {
+    let target = store.resolve_dm_target(lane).unwrap_or_else(|_| lane.to_owned());
+    let name = target.strip_prefix(DM_PREFIX).and_then(|rest| rest.rsplit_once('-')).map(|(name, _)| name);
+    let held = name.filter(|name| dm_room(name) == target).and_then(|name| crate::roster::resolve_live_seat(store, name, now));
+    held.map_or(target, |seat| dm_room(&seat))
 }
 
 /// How many unreadable cursor files a restore's report names (it counts them all).
@@ -1806,7 +1884,7 @@ fn install_room(store: &ChatStore, room: &str, path: &Path, body: &[u8], plan: &
 
 /// A room the restore did not rewrite: any cursor of it still naming another file (the one a reboot took) is put on the
 /// room's file by its row key, or at its start when the row is gone. The room's bytes are never written here.
-fn settle_cursors(store: &ChatStore, room: &str, path: &Path, unreadable: &mut Vec<PathBuf>) -> Result<crate::rotate::Reanchored> {
+fn settle_cursors(store: &ChatStore, names: Vec<crate::cursor::CursorName>, room: &str, path: &Path, since: &str, unreadable: &mut Vec<PathBuf>) -> Result<crate::rotate::Reanchored> {
     let body = match fleetd_infra::fs::read_regular(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
@@ -1814,7 +1892,7 @@ fn settle_cursors(store: &ChatStore, room: &str, path: &Path, unreadable: &mut V
     };
     let st = fs::metadata(path)?;
     let here = (st.dev(), st.ino());
-    let plan = crate::rotate::reanchor_plan(crate::cursor::entries(store, room)?, &body, Some(here), None)?;
+    let plan = crate::rotate::reanchor_plan(names, &body, Some(here), None, since)?;
     unreadable.extend(plan.unreadable.iter().cloned());
     if plan.is_empty() {
         return Ok(plan.counts);
@@ -1883,14 +1961,8 @@ fn window_retention_with(
     if let Some(why) = write_refusal(store) {
         return Err(ChatError::FlushFault(why));
     }
-    // Serialize the pending check and the room/mark rebase with the whole flush. Without this
-    // guard a flush can publish a new intent after the check, using the pre-cut room offsets.
+    // The room and its mark are rebased with no flush between the two.
     let _flush_lock = flush_state_lock(store)?;
-    if has_pending_flush(store)? {
-        return Err(ChatError::FlushFault(format!(
-            "cannot rotate {resolved}: a journal flush is unsettled ({FLUSH_PENDING_FILE})"
-        )));
-    }
     // The posters' own lock, from the read to the install: a row appended between the two would go to the file the rename
     // replaces and stand nowhere. Room lock, then cursor lock: `restore_journal`'s and redact's order.
     let _append_lock = store.room_lock(&resolved)?;
@@ -2102,11 +2174,6 @@ pub fn quarantine_room_torn_lines(store: &ChatStore, room: &str) -> Result<Reten
     }
     // Strict global lock order: `flush_state_lock` < `room_lock` < `cursor::lock_room`.
     let _flush_lock = flush_state_lock(store)?;
-    if has_pending_flush(store)? {
-        return Err(ChatError::FlushFault(format!(
-            "cannot quarantine torn lines in {resolved}: a journal flush is unsettled ({FLUSH_PENDING_FILE})"
-        )));
-    }
     let _append_lock = store.room_lock(&resolved)?;
     let _room_lock = crate::cursor::lock_room(store, &resolved)?;
     let path = store.room_path(&resolved);
@@ -2346,8 +2413,8 @@ mod ledger_stream_tooth {
 
 #[cfg(test)]
 mod flush_crash_tooth {
-    //! A front killed between a flush's journal append and its marks journals each row once on the next flush, and one
-    //! killed before its append loses none.
+    //! A front killed between a flush's journal append and its marks journals each row once on the next flush: the
+    //! journal itself says what it holds.
     use super::*;
 
     fn store(tag: &str) -> (PathBuf, ChatStore) {
@@ -2365,38 +2432,22 @@ mod flush_crash_tooth {
     }
 
     fn journal(store: &ChatStore) -> String {
-        fs::read_to_string(store.journal_dir().join("chat-2026-12-11.log")).unwrap_or_default()
+        fs::read_to_string(store.journal_dir().join(format!("chat-{}.log", today_utc_date()))).unwrap_or_default()
     }
 
     #[test]
-    fn a_flush_killed_after_its_append_is_journaled_once() {
-        let (d, store) = store("after");
+    fn a_flush_whose_marks_did_not_move_journals_no_row_twice() {
+        let (d, store) = store("unmarked");
         post(&store, "00000002a89b", "before the first start");
-        assert!(flush_until(&store, Some("2026-12-11"), None, Killed::AfterAppend).is_err());
-        assert!(journal(&store).contains("before the first start"));
-        assert!(!load_flush_marks(&store).unwrap().contains_key("ops"), "the kill left the mark unmoved");
+        log_flush(&store, None, None).unwrap();
+        fs::remove_file(marks_path(&store)).unwrap();
         post(&store, "000000020df0", "after the restart");
-        log_flush(&store, Some("2026-12-11"), None).unwrap();
-        let got = journal(&store);
-        assert_eq!(got.matches("before the first start").count(), 1, "a restart journals each row once: {got:?}");
-        assert_eq!(got.matches("after the restart").count(), 1, "{got:?}");
-        assert_eq!(load_flush_marks(&store).unwrap()["ops"].n, 2);
-        assert!(!pending_path(&store).exists());
-        fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn a_flush_killed_before_its_append_loses_no_row() {
-        let (d, store) = store("before");
-        post(&store, "00000002a89b", "before the first start");
-        assert!(flush_until(&store, Some("2026-12-11"), None, Killed::BeforeAppend).is_err());
-        assert!(pending_path(&store).exists());
-        assert!(window_retention(&store, "ops", 0).is_err(), "no cut while a flush is unsettled");
-        log_flush(&store, Some("2026-12-11"), None).unwrap();
+        read_to().lock().unwrap().remove(&store.journal_dir());
+        assert_eq!(log_flush(&store, None, None).unwrap().rows_flushed, 2);
         let got = journal(&store);
         assert_eq!(got.matches("before the first start").count(), 1, "{got:?}");
-        assert_eq!(load_flush_marks(&store).unwrap()["ops"].n, 1);
-        assert!(!pending_path(&store).exists());
+        assert_eq!(got.matches("after the restart").count(), 1, "{got:?}");
+        assert_eq!(load_flush_marks(&store).unwrap()["ops"].n, 2);
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -2802,10 +2853,7 @@ mod flush_crash_tooth {
         });
         crate::testwait::until("cutter reaches room_lock or finishes", || {
             cutter.is_finished()
-                || std::fs::File::open(&flush_lock_path)
-                    .ok()
-                    .and_then(|f| fleetd_infra::fs::exclusive_lock_is_held(&f).ok())
-                    .unwrap_or(false)
+                || fleetd_infra::fs::LockGuard::try_existing(&flush_lock_path).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
         });
         assert!(!cutter.is_finished(), "window_retention must wait on room_lock while an append is in flight");
         writeln!(fh, "{}", row_json("ee0000000002", "row two")).unwrap();

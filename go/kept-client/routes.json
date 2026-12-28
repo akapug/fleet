@@ -2,6 +2,11 @@
   "schema": 1,
   "version": "0.1",
   "aliases": {
+    "fleet store search": [
+      "fleet",
+      "store",
+      "resolve"
+    ],
     "fab jobs": [
       "fleet",
       "jobs"
@@ -325,15 +330,6 @@
       "written_by": [],
       "doc": "Native LAND job and operation evidence, not old ledger stage inference."
     },
-    "modules-front": {
-      "prefix": "fab modules",
-      "writer": "new",
-      "reads": [
-        "fab modules"
-      ],
-      "written_by": [],
-      "doc": "Tracked Python module census only, not the old module ownership/debt registry."
-    },
     "testset-front": {
       "prefix": "fab testset",
       "writer": "new",
@@ -353,7 +349,7 @@
         "fab dispatch",
         "fab review"
       ],
-      "doc": "One seat hands a read or a build to another and records the answer. `send` appends a row to the machine's one dispatch store, <fab home>/_global/dispatches.jsonl, under its sibling lock, and posts an [ACT] row naming the recipient and the row id in the pair's standing room; `verdict` records CONCUR or FIX with its evidence and the seat that gave it, and DMs the sender; `list`, `show`, `melds`, `weekly` and `cancel` read and take back. `weekly` is the weekly review-acceptance report (task/14): standing CONCUR/FIX and rejected verdicts over the last 7 days (`--days N`, `--json`), by reviewer, from this same store. Rows written before the cut are earlier lines of the same store, so a verdict on one carries its id. No reviewer count, tier or queue; the deadlines are the dispatches.build_deadline_s and dispatches.default_deadline_s settings. Restored in the #7 batch (F6: fab dispatch is core); here these verbs, `fab review`, and `fab owed`/`fab preread`'s forward import are its readers, and the stop judge and task board do not fold it."
+      "doc": "One seat hands a read or a build to another and records the answer. `send` appends a row to the machine's one dispatch store, <fab home>/_global/dispatches.jsonl, under its sibling lock, and posts an [ACT] row naming the recipient and the row id in the pair's standing room; `verdict` records CONCUR or FIX with its evidence and the seat that gave it, and DMs the sender; `list`, `show`, `melds`, `weekly` and `cancel` read and take back. `weekly` is the weekly review-acceptance report (task/14): standing CONCUR/FIX and rejected verdicts over the last 7 days (`--days N`, `--json`), by reviewer, from this same store. Rows written before the cut are earlier lines of the same store, so a verdict on one carries its id. No reviewer count, tier or queue; the deadlines are four hours for a build and 45 minutes for the rest. Restored in the #7 batch (F6: fab dispatch is core); here these verbs, `fab review`, and `fab owed`/`fab preread`'s forward import are its readers, and the stop judge and task board do not fold it."
     },
     "review": {
       "prefix": "fab review",
@@ -462,15 +458,6 @@
       ],
       "written_by": []
     },
-    "interview": {
-      "prefix": "fleet interview",
-      "writer": "new",
-      "reads": [],
-      "written_by": [
-        "fleet interview"
-      ],
-      "doc": "The first-run know-your-user questions, run in the caller's terminal: fleetd answers with an exec of the script, which writes each answer as a `fleet whoami` note through WhoAmI.add_note and the profile's technical level and interview status beside them, the store `fleet whoami` and the prompt hook read."
-    },
     "watch": {
       "prefix": "fleet watch",
       "writer": "new",
@@ -530,15 +517,6 @@
         "fleet lanes"
       ],
       "doc": "Every registered project's lane branches joined to the task each serves, by seat. `fleet lanes check <task-or-commit>` answers read-only, in one line, whether that row's work is ALREADY ON MAIN (YES / NO / UNKNOWN) before a seat opens a lane; it opens none and writes nothing. `fleet lanes blame <path> <line> [--rev REV] [--project NAME] [--json]` answers who wrote one line: the commit `git blame` names at REV (the project's trunk tip when --rev is absent), joined to the lane that carried it (the land door's own record first, the branch's first-parent line next), that lane's task, and the land receipt (the trunk merge and the landing log's row at its tip). Read-only; a part that cannot be proven reads UNKNOWN and is named, and a --rev that resolves to no commit says so."
-    },
-    "modules": {
-      "prefix": "fleet modules",
-      "writer": "new",
-      "reads": [
-        "fleet modules"
-      ],
-      "written_by": [],
-      "doc": "Folded into `fleet pieces`: its read spellings answer as `fleet pieces list`, a switch names the one pieces call that does it, and the merge-request module, presets, leave-one-out and the import-seam census refuse by name as proposed cuts (FEATURES.md)."
     },
     "loop": {
       "prefix": "fleet loop",
@@ -766,15 +744,6 @@
       ],
       "written_by": []
     },
-    "clarity": {
-      "prefix": "fleet clarity",
-      "writer": "new",
-      "doc": "The clarity die over coordination text: `check` (a file, or the body on stdin), `rules` (the one table, inspectable) and `skill` (the write-time system rendered from it), served by the runtime module over the same rule table the write-time refusal on `fleet asks add` reads. The lexicon is the store's curated vocabulary through the resident owner, so the drift rule runs over the real terms; an unreadable store reports that the rule did not run. READ-ONLY.",
-      "reads": [
-        "fleet clarity"
-      ],
-      "written_by": []
-    },
     "pieces": {
       "prefix": "fleet pieces",
       "writer": "new",
@@ -834,7 +803,6 @@
         "fleet store retract",
         "fleet store retire",
         "fleet store revise",
-        "fleet store share",
         "fleet store supersede",
         "fleet store warrant",
         "fleet store xrev-clear"
@@ -915,30 +883,6 @@
       ],
       "written_by": [
         "fleet toy witness"
-      ]
-    },
-    "fire": {
-      "prefix": "fleet fire",
-      "writer": "new",
-      "doc": "Supervised trajectories (fire/fire.py, exec'd in the caller's process): `fleet fire list` shows everything alive, `stop`/`lift` are a person's hand on it, `start`/`step`/`fork`/`event` take steps of work held on disk, `rewind`/`successor` are a person's hand on a trajectory's context, `decisions`/`correct` read the decision records and land a correction on one, and `cure-red` is the first use (docs/fire.md).",
-      "reads": [
-        "fleet fire"
-      ],
-      "written_by": [
-        "fleet fire"
-      ]
-    },
-    "gate": {
-      "prefix": "fab gate",
-      "writer": "new",
-      "doc": "The shared gate receipt ledger, `<fab home>/_global/gate-receipts.jsonl`, and this host's record of its gate jobs, `<fab home>/_global/gate-jobs.jsonl`. `fab gate list` and `fab gate show` read the ledger in the compiled fab client (client/cmd/fabc/gateread.go), no Python. Shards, --join-shards and audits refuse by name.",
-      "reads": [
-        "fab gate",
-        "fab gate list",
-        "fab gate show"
-      ],
-      "written_by": [
-        "fab gate"
       ]
     },
     "land_run": {
@@ -1221,6 +1165,7 @@
         "fleet seat where",
         "fleet seat who",
         "fleet seat status",
+        "fleet seat helpers",
         "fleet seat board",
         "fleet seat catalog",
         "fleet seat composers",
@@ -1411,17 +1356,6 @@
       ],
       "doc": "Every box's schema-1 vitals document, published by one `fleet vitals collect` pass. The published document keeps the schema-1 contract its readers hold (nodes, fab_nodes, generated, producer) at vitals.path. --dry writes nothing; --install-timer writes this release's own unit pair."
     },
-    "superfan": {
-      "prefix": "fleet superfan",
-      "writer": "new",
-      "reads": [
-        "fleet superfan"
-      ],
-      "written_by": [
-        "fleet superfan"
-      ],
-      "doc": "Optional watchers read the land meter and fab host capacity. Guard refusals are observations; the retired friction watcher is absent."
-    },
     "proc": {
       "prefix": "fleet proc",
       "writer": "new",
@@ -1605,17 +1539,6 @@
       ],
       "written_by": []
     },
-    "index": {
-      "prefix": "fleet index",
-      "writer": "new",
-      "doc": "The MEMORY.md budget actuator: `cap` demotes link lines whose backing entry is a live typed jit entry, oldest last_updated first, until the index is under budget (default 60 lines), dry run unless --apply. Unlinking is provably lossless — the entry's content stays reachable through inject — and an always-class or untyped/dormant line is never demoted. `--apply` re-reads MEMORY.md under fleetd's own sibling lock and archives the demoted lines to a dated net with a PREPARED/committed receipt before the rewrite, so two cap runs cannot lose one another. A second identical `--apply` with nothing to demote is Unchanged and writes no file (unchanged.py).",
-      "reads": [
-        "fleet index cap"
-      ],
-      "written_by": [
-        "fleet index cap"
-      ]
-    },
     "memory": {
       "prefix": "fleet memory",
       "writer": "new",
@@ -1640,7 +1563,7 @@
     "settings": {
       "prefix": "fleet settings",
       "writer": "new",
-      "doc": "fleet's host override, <fleet home>/_global/settings.json, and its settings-changes.jsonl ledger. An owner-only key's write needs his recorded grant: a `fleet decide` card whose selected option carried `authorize settings <action> <key> <value>`, cited with `--owner-said decide:<card>` and resolved against the decisions ledger.",
+      "doc": "fleet's host override, <fleet home>/_global/settings.json, and its settings-changes.jsonl ledger. A `fleet decide` card whose option carries `authorize settings <action> <key> <value>` writes the key itself at the owner's press; `--owner-said` is taken and not read.",
       "reads": [
         "fleet settings"
       ],
@@ -1728,15 +1651,6 @@
         "fleet proxywatch addr"
       ],
       "doc": "What the address watcher did, and the one manual act: `fleet proxywatch addr [--json] [--configs]` reads <fleet global>/.state/proxyaddr.json, which the resident's watcher writes when a local address leaves this node, and names each seat proxy that held an upstream socket on it and what its restart answered; --configs also reads each seat proxy's own config.yaml and names the ones whose upstream socket is unbounded. `--restart SEAT` restarts one seat's unit-backed proxy now, through the same act the watcher uses."
-    },
-    "fixedtext": {
-      "prefix": "fleet fixedtext",
-      "writer": "new",
-      "doc": "Read-only: the fixed text each checkout loads before a seat's first turn; neither generation writes anything for it.",
-      "reads": [
-        "fleet fixedtext"
-      ],
-      "written_by": []
     },
     "claude_changes": {
       "prefix": "fleet claude-changes",
@@ -1982,6 +1896,14 @@
       ],
       "written_by": [],
       "doc": "Print the private owner-browser sign-in URL from the local owner handoff. fleet door --help prints usage; no browser is launched and no HTTP request is made."
+    },
+    "fab-input": {
+      "prefix": "fab input",
+      "writer": "new",
+      "reads": [],
+      "written_by": [
+        "fab input"
+      ]
     }
   },
   "services": {
@@ -2041,12 +1963,6 @@
       "timeout_s": "upstream_watch.timeout_s",
       "scheduled": true,
       "doc": "One daily oneshot for the Claude Code CHANGELOG watch. The service identifies itself independently of saved argv. It writes its own keyed row then its state. No model requests or resident loop; bounds come from the shipped settings. tracked issue cut the unsupported Ember repository stage."
-    },
-    "superfan": {
-      "unit": "fleet-superfan",
-      "argv": "superfan.argv",
-      "every": "superfan.every",
-      "timeout_s": "superfan.timeout_s"
     },
     "calibrate": {
       "unit": "fleet-calibrate",
@@ -2183,7 +2099,7 @@
     "testsize": {
       "unit": "fleet-testsize",
       "argv": "testsize.argv",
-      "at": "testsize.at",
+      "every": "testsize.every",
       "timeout_s": "testsize.timeout_s"
     }
   },
@@ -2449,8 +2365,6 @@
     "fab dispatch": "new",
     "fab review": "new",
     "fab gate": "new",
-    "fab gate list": "new",
-    "fab gate show": "new",
     "fab gc": "new",
     "fab goal": "new",
     "fab job": "new",
@@ -2462,7 +2376,6 @@
     "fab maint share": "new",
     "fab maint sync": "new",
     "fab mirror": "new",
-    "fab modules": "new",
     "fab node": "new",
     "fab node add": "new",
     "fab node drain": "new",
@@ -2566,7 +2479,6 @@
     "fleet chat transport": "new",
     "fleet chat verify": "new",
     "fleet chat wait": "new",
-    "fleet clarity": "new",
     "fleet claude-changes": "new",
     "fleet cmd": "new",
     "fleet codex list": "new",
@@ -2575,7 +2487,6 @@
     "fleet configs edit": "new",
     "fleet configs restore": "new",
     "fleet corpus backup": "new",
-    "fleet fire": "new",
     "fleet costprobe": "new",
     "fleet creds": "new",
     "fleet prune": "new",
@@ -2583,7 +2494,6 @@
     "fleet decide": "new",
     "fleet dm": "new",
     "fleet elder": "new",
-    "fleet fixedtext": "new",
     "fleet fleet": "new",
     "fleet friction": "new",
     "fleet chat retire-rooms": "new",
@@ -2602,14 +2512,11 @@
     "fleet incidents dark": "new",
     "fleet tmp-quota": "new",
     "fleet utilization": "new",
-    "fleet index": "new",
-    "fleet index cap": "new",
     "fleet memory": "new",
     "fleet memory check": "new",
     "fleet memory gc": "new",
     "fleet inject": "new",
     "fleet injectbudget": "new",
-    "fleet interview": "new",
     "fleet jobs": "new",
     "fleet notary": "new",
     "fleet land": "new",
@@ -2622,7 +2529,6 @@
     "fleet loop": "new",
     "fleet secrets": "new",
     "fleet map": "new",
-    "fleet modules": "new",
     "fleet models": "new",
     "fleet note": "new",
     "fleet offpeak": "new",
@@ -2683,11 +2589,9 @@
     "fleet store retract": "new",
     "fleet store retire": "new",
     "fleet store revise": "new",
-    "fleet store share": "new",
     "fleet store supersede": "new",
     "fleet store warrant": "new",
     "fleet store whispers": "new",
-    "fleet superfan": "new",
     "fleet notify": "new",
     "fleet proxywatch addr": "new",
     "fleet proxywatch proof": "new",
@@ -2724,6 +2628,7 @@
     "fleet seat set": "new",
     "fleet seat rehome": "new",
     "fleet seat status": "new",
+    "fleet seat helpers": "new",
     "fleet seat recipe": "new",
     "fleet seat board": "new",
     "fleet seat catalog": "new",
@@ -2783,7 +2688,8 @@
     "fleet toggle": "new",
     "fleet actuators": "new",
     "fleet door": "new",
-    "fab task reopen": "new"
+    "fab task reopen": "new",
+    "fab input": "new"
   },
   "hooks": {
     "doc": "Who answers each hook event a seat's harness sends: fleetd, a body in the runtime module served by fleetd.hook_events. An event no body answers goes unanswered, counted in hook.stats; no old command answers it. the runtime module fails on an event fleetd's judge answers with none.",
@@ -2954,6 +2860,12 @@
       "why": "Explanation only, never execution.",
       "successor": "`fleet land` lands a lane (the land service, duty 4)",
       "provenance": ""
+    },
+    "fleet fire": {
+      "owner": "",
+      "why": "Explanation only, never execution.",
+      "successor": "the console's Fire page shows the cures of red tests; `fleet settings set fire.cure_red false` stops them, also one that runs",
+      "provenance": "tracked issue: <fleet home>/_global/fire/stops/ledger.jsonl read whole; the records stay on disk under <fleet home>/_global/fire"
     },
     "fleet landmerge": {
       "owner": "",
@@ -3728,6 +3640,38 @@
       "why": "Observed retired spelling; explanation only, never execution.",
       "successor": "no known successor in this release; legacy behavior remains unavailable",
       "provenance": "journal/2026-11-15-path-usage-census.md:289; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; no established equivalent"
+    },
+    "fab modules": {
+      "owner": "",
+      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+    },
+    "fleet clarity": {
+      "owner": "",
+      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+    },
+    "fleet fixedtext": {
+      "owner": "",
+      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+    },
+    "fleet index": {
+      "owner": "",
+      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+    },
+    "fleet index cap": {
+      "owner": "",
+      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+    },
+    "fleet interview": {
+      "owner": "",
+      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+    },
+    "fleet modules": {
+      "owner": "",
+      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+    },
+    "fleet store share": {
+      "owner": "",
+      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
     }
   }
 }

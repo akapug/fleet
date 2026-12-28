@@ -22,18 +22,13 @@ const MAX_CALLERS: usize = 4096;
 const BRIEF_FRESH_S: f64 = 900.0;
 /// The kinds of helper that change something; any other is told when its brief names a cure.
 const BUILDERS: [&str; 2] = ["builder", "fixer"];
-/// What a seat's own message asks for the search: it questions what was said, or says the work was done before.
-const QUESTIONS: [&str; 10] = ["didn't we", "didnt we", "did we", "wasn't this", "wasnt this", "wasn't that", "have we", "haven't we", "already", "done before"];
-/// What a seat's own command asks for the search: a new row, or a meld for a design.
-const FILES_A_ROW: [&str; 2] = ["task add", "task report"];
-const OPENS_A_MELD: [&str; 1] = ["chat meld"];
+/// How long an undelivered finding is kept across caller-map pruning before it is dropped.
 const CARRY_MAX_S: f64 = 86_400.0;
 
 #[derive(Default)]
 struct Caller {
     /// Its brief was read, or it has none.
     begun: bool,
-    moment: &'static str,
     ready: Option<Found>,
     /// The sessions it was told of and the shas, jobs and lanes of what they found, to see whether it uses one.
     told: Vec<(String, Vec<String>)>,
@@ -85,17 +80,13 @@ impl History {
         if !setting(settings, "assistant.start_history")?.as_bool()? {
             return None;
         }
-        let who = text(payload, "agent_id").map(str::to_owned).or_else(|| text(payload, "session_id").map(seat_own))?;
+        let who = text(payload, "agent_id")?.to_owned();
         let command = payload.get("tool_input").and_then(|i| i.get("command")).and_then(Value::as_str).unwrap_or_default();
         let (ask, found, opened) = {
             let mut callers = hold(&self.callers);
             prune_callers(&mut callers);
             let caller = callers.entry(who.clone()).or_default();
-            let ask = match std::mem::replace(&mut caller.begun, true) {
-                true => None,
-                false if text(payload, "agent_id").is_none() => text(payload, "prompt").map(|prompt| search::Ask::brief(prompt, cwd(payload))),
-                false => brief(payload, &who),
-            };
+            let ask = if std::mem::replace(&mut caller.begun, true) { None } else { brief(payload, &who) };
             let names = |(id, handles): &&(String, Vec<String>)| command.contains(&id[..search::SHORT_ID.min(id.len())]) || handles.iter().any(|h| command.contains(h.as_str()));
             let opened = caller.told.iter().find(names).map(|(id, _)| id.clone());
             if opened.is_some() {
@@ -111,12 +102,11 @@ impl History {
         if let Some(id) = opened {
             row("used", "", json!([id]));
         }
-        let moment = if text(payload, "agent_id").is_none() { hold(&self.callers).get(&who).map_or("start", |c| c.moment) } else { "start" };
         if let Some(ask) = ask {
-            self.search(global, settings, &who, seat(), ask, "start");
+            self.search(global, settings, &who, seat(), ask);
         }
         let found = found?;
-        row("told", moment, json!(found.ids));
+        row("told", "start", json!(found.ids));
         Some(found.note)
     }
 
@@ -137,62 +127,7 @@ impl History {
         }
     }
 
-    /// What is found is told by [`History::note`] at the next call, as a helper's is: a seat's own session has no
-    /// subagent transcript to read its brief from, so its first call after the search carries the prompt it answers.
-    /// A search that finishes after the seat's last call of that answer is carried here instead, to the seat's next
-    /// prompt: a finding must not die with the call that asked for it. It is said once, and dropped after
-    /// [`CARRY_MAX_S`]; a session that never speaks again is not told, and there is no hook left to say it to.
-    /// Returns what the seat hears at this moment.
-    pub(crate) fn seat_moment(&self, global: &Path, settings: &BTreeMap<String, Value>, payload: &Map<String, Value>, event: crate::Event, seat: Option<String>) -> Option<String> {
-        if !fleetd_infra::settings_read::off_if_unread(
-            setting(settings, "assistant.start_history").and_then(Value::as_bool),
-        ) {
-            return None;
-        }
-        // A helper is a machine stamp, and is told of its own brief by `note` alone.
-        if stamped_machine(payload) {
-            return None;
-        }
-        let ask = match event {
-            crate::Event::UserPromptSubmit => text(payload, "prompt")
-                .filter(|prompt| QUESTIONS.iter().any(|q| prompt.to_ascii_lowercase().contains(q)))
-                .map(|prompt| search::Ask::brief(prompt, cwd(payload))),
-            crate::Event::PreToolUse => {
-                let command = payload.get("tool_input").and_then(|i| i.get("command")).and_then(Value::as_str).unwrap_or_default();
-                let lower = command.to_ascii_lowercase();
-                let design = FILES_A_ROW.iter().copied().chain(OPENS_A_MELD).any(|w| lower.contains(w));
-                design.then(|| search::Ask::brief(&format!("{command}\n{}", payload.get("prompt").and_then(Value::as_str).unwrap_or("")), cwd(payload)))
-            }
-            _ => None,
-        };
-        let who = text(payload, "session_id").map(seat_own)?;
-        let mut callers = hold(&self.callers);
-        // One session is asked once: the next moment of the same session has already asked, and what its search found
-        // after the last call is carried to this one instead of being lost with it.
-        if callers.get(&who).is_some_and(|caller| caller.begun) {
-            // Notes are dropped where a call is refused (adapters.rs), so the carry is said at a prompt only.
-            if event != crate::Event::UserPromptSubmit {
-                return None;
-            }
-            let caller = callers.get_mut(&who)?;
-            let late = caller.ready.take().filter(|found| found.at.elapsed().as_secs_f64() <= CARRY_MAX_S)?;
-            caller.told.extend(late.ids.iter().enumerate().map(|(at, id)| (id.clone(), if at == 0 { late.handles.clone() } else { Vec::new() })));
-            let moment = caller.moment;
-            record(global, json!({"event": "told", "moment": moment, "who": who, "seat": seat, "ids": late.ids}));
-            return Some(late.note);
-        }
-        let ask = ask?;
-        // One session is asked once: this is its moment.
-        let moment = if event == crate::Event::UserPromptSubmit { "question" } else { "row" };
-        prune_callers(&mut callers);
-        let caller = callers.entry(who.clone()).or_default();
-        caller.begun = true;
-        caller.moment = moment;
-        self.search(global, settings, &who, seat, ask, moment);
-        None
-    }
-
-    fn search(&self, global: &Path, settings: &BTreeMap<String, Value>, who: &str, seat: Option<String>, ask: search::Ask, moment: &'static str) {
+    fn search(&self, global: &Path, settings: &BTreeMap<String, Value>, who: &str, seat: Option<String>, ask: search::Ask) {
         let place = search::Place::new(global, |key| setting(settings, key));
         if place.cv.is_err() {
             return;
@@ -209,7 +144,7 @@ impl History {
             let ids: Vec<String> = got.sessions.iter().map(|s| s.id.clone()).collect();
             record(&global, json!({
                 "event": if got.fault.is_some() { "failed" } else if ids.is_empty() { "cv gave nothing" } else { "found" },
-                "moment": moment, "who": who, "seat": seat, "ids": ids, "words": got.words, "why": got.fault,
+                "moment": "start", "who": who, "seat": seat, "ids": ids, "words": got.words, "why": got.fault,
                 "ms": began.elapsed().as_millis() as u64,
             }));
             if let Some(note) = search::render(&got) {
@@ -234,12 +169,7 @@ fn cwd(payload: &Map<String, Value>) -> String {
     text(payload, "cwd").unwrap_or_default().to_owned()
 }
 
-/// The key a seat's own session is asked and told under: its session id, marked so `note` never reads a helper's brief.
-fn seat_own(session: &str) -> String {
-    format!("seat-{session}")
-}
-
-/// A call that is not the seat's own: a subagent or helper (chains.rs's `is_stamped_machine`), told by [`History::note`].
+/// A call that is not the seat's own: a subagent or helper (chains.rs's `is_stamped_machine`).
 pub fn stamped_machine(payload: &Map<String, Value>) -> bool {
     crate::MACHINE_STAMPS.iter().any(|k| payload.get(*k).is_some_and(crate::facts::truthy))
 }
@@ -309,7 +239,7 @@ fn answered(global: &Path, who: &str) -> bool {
 }
 
 /// A helper's own transcript: beside its session's, or the one the call names itself.
-fn transcript(payload: &Map<String, Value>, agent: &str) -> Option<PathBuf> {
+pub(crate) fn transcript(payload: &Map<String, Value>, agent: &str) -> Option<PathBuf> {
     if let Some(own) = text(payload, "agent_transcript_path") {
         return Some(PathBuf::from(own));
     }

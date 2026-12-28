@@ -22,29 +22,11 @@ use super::{
 // Persisted state records (all carry flattened `extra` for unknown-field parity)
 // ---------------------------------------------------------------------------
 
-/// The sensor staging record's shipped byte cap: 4 MiB holds months of admitted readings at the live rate, and no
-/// reader folds the file — it is the record a sensor is reviewed on.
+/// The sensor staging record's byte cap: 4 MiB holds months of admitted readings at the live rate, and no reader
+/// folds the file — it is the record a sensor is reviewed on.
 const SENSOR_LOG_DEFAULT_MAX_BYTES: u64 = 4 << 20;
 /// The fewest whole lines a sensor-log trim keeps.
 const SENSOR_LOG_MIN_LINES: usize = 1024;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SeatJoinRecord {
-    pub seat: String,
-    pub session: String,
-    pub joined_at: String,
-    #[serde(default, flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionBindingRecord {
-    pub seat: String,
-    pub session: String,
-    pub bound_at: String,
-    #[serde(default, flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CounterFileRecord {
@@ -369,42 +351,6 @@ impl FleetEffectSink {
         }
     }
 
-    fn apply_join_seat(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
-        let seat = req_str(&effect.args, "seat")?;
-        let session = req_str(&effect.args, "session")?;
-        let path = self
-            .state_root
-            .join(".state")
-            .join("seat-joins")
-            .join(format!("{}.json", safe_segment(seat)));
-        let _guard = self
-            .config
-            .acquire_lock(&with_suffix(&path, ".lock"))
-            .map_err(SinkError::Transient)?;
-        match fleetd_infra::fs::read_regular(&path) {
-            Ok(bytes) => {
-                let existing: SeatJoinRecord = json::decode(&bytes).map_err(|e| {
-                    SinkError::Transient(format!("corrupt seat-join record {}: {e}", path.display()))
-                })?;
-                if existing.session != session {
-                    return Err(SinkError::Conflict(format!(
-                        "seat {seat:?} already joined session {:?}",
-                        existing.session
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(SinkError::Transient(io_err(err))),
-        }
-        let rec = SeatJoinRecord {
-            seat: seat.to_string(),
-            session: session.to_string(),
-            joined_at: now_rfc3339(),
-            extra: BTreeMap::new(),
-        };
-        write_json_atomic(&path, &rec, &self.config).map_err(SinkError::Transient)
-    }
-
     fn apply_record_event(
         &self,
         receipt: &Receipt,
@@ -426,27 +372,6 @@ impl FleetEffectSink {
         }
         row.insert("receipt".into(), Value::String(receipt.key()));
         append_jsonl_locked(&path, &Value::Object(row), &self.config).map_err(SinkError::Transient)
-    }
-
-    fn apply_bind_session(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
-        let seat = req_str(&effect.args, "seat")?;
-        let session = req_str(&effect.args, "session")?;
-        let path = self
-            .state_root
-            .join(".state")
-            .join("session-bindings")
-            .join(format!("{}.json", safe_segment(seat)));
-        let _guard = self
-            .config
-            .acquire_lock(&with_suffix(&path, ".lock"))
-            .map_err(SinkError::Transient)?;
-        let rec = SessionBindingRecord {
-            seat: seat.to_string(),
-            session: session.to_string(),
-            bound_at: now_rfc3339(),
-            extra: BTreeMap::new(),
-        };
-        write_json_atomic(&path, &rec, &self.config).map_err(SinkError::Transient)
     }
 
     fn apply_set_counter(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
@@ -878,7 +803,14 @@ impl FleetEffectSink {
         }
         fs::create_dir_all(&folder).map_err(|e| SinkError::Transient(e.to_string()))?;
         let digest = req_str(&effect.args, "digest")?;
-        replace_atomic(&path, digest.as_bytes(), ReplaceOptions { mode: 0o644 })
+        let trigger = effect.args.get("trigger").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let counted = effect.args.get("counted").and_then(Value::as_bool).unwrap_or(false);
+        let content = match (trigger, counted) {
+            (None, false) => digest.to_owned(),
+            (Some(t), false) => format!("{digest}\n{t}"),
+            (t, true) => format!("{digest}\n{}\ncounted", t.unwrap_or("")),
+        };
+        replace_atomic(&path, content.as_bytes(), ReplaceOptions { mode: 0o644 })
             .map_err(|e| SinkError::Transient(format!("{e:?}")))
     }
 
@@ -975,15 +907,9 @@ impl FleetEffectSink {
         let mut file = fleetd_infra::fs::open_no_follow(&path, OpenOptions::new().append(true).create(true).mode(0o600), false)
             .map_err(|e| SinkError::Transient(e.to_string()))?;
         file.write_all(line.as_bytes()).map_err(|e| SinkError::Transient(e.to_string()))?;
-        // Gate-2 memory: the staging record is a review log, not state a reader folds — past `sensors.log_max_bytes` it
-        // keeps its newest whole lines, never fewer than SENSOR_LOG_MIN_LINES.
-        let max_bytes = at
-            .settings
-            .get("sensors.log_max_bytes")
-            .or_else(|| crate::facts::catalog_default("sensors.log_max_bytes"))
-            .and_then(Value::as_u64)
-            .unwrap_or(SENSOR_LOG_DEFAULT_MAX_BYTES);
-        let _ = fleetd_infra::fs::trim_jsonl_tail(&path, max_bytes, SENSOR_LOG_MIN_LINES);
+        // Gate-2 memory: the staging record is a review log, not state a reader folds — past SENSOR_LOG_DEFAULT_MAX_BYTES
+        // it keeps its newest whole lines, never fewer than SENSOR_LOG_MIN_LINES.
+        let _ = fleetd_infra::fs::trim_jsonl_tail(&path, SENSOR_LOG_DEFAULT_MAX_BYTES, SENSOR_LOG_MIN_LINES);
         Ok(())
     }
 
@@ -1086,17 +1012,6 @@ impl FleetEffectSink {
         .map_err(SinkError::Transient)
     }
 
-    fn apply_directives_bind(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
-        let at = self.estate("directives_bind")?;
-        let seat = req_str(&effect.args, "seat")?;
-        let session = req_str(&effect.args, "session")?;
-        let home = opt_str(&effect.args, "home");
-        let home_ref = home.as_deref().or(at.daemon_home.as_deref());
-        crate::settle::directives::bind(&at.global_dir, &at.settings, seat, session, home_ref)
-            .map(|_| ())
-            .map_err(SinkError::Transient)
-    }
-
     fn apply_hooktext_teach(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
         let at = self.estate("hooktext_teach")?;
         let session = req_str(&effect.args, "session")?;
@@ -1152,9 +1067,7 @@ impl FleetEffectSink {
     fn dispatch(&self, receipt: &Receipt, effect: &ValidatedEffect) -> Result<(), SinkError> {
         match effect.op.as_str() {
             "consume_note" => self.apply_consume_note(effect)?,
-            "join_seat" => self.apply_join_seat(effect)?,
             "record_event" => self.apply_record_event(receipt, effect)?,
-            "bind_session" => self.apply_bind_session(effect)?,
             "set_counter" => self.apply_set_counter(effect)?,
             "reset_counter" => self.apply_reset_counter(effect)?,
             "mark_scope_note" => self.apply_mark_scope_note(effect)?,
@@ -1172,7 +1085,6 @@ impl FleetEffectSink {
             "sessionstart_boundary" => self.apply_sessionstart_boundary(effect)?,
             "memory_stamp_write" => self.apply_memory_stamp_write(effect)?,
             "stopreply_latch" => self.apply_stopreply_latch(effect)?,
-            "directives_bind" => self.apply_directives_bind(effect)?,
             "hooktext_teach" => self.apply_hooktext_teach(effect)?,
             "keeper_nag_mark" => self.apply_keeper_nag_mark(effect)?,
             "beacon_latch" => self.apply_beacon_latch(effect)?,
@@ -1213,7 +1125,6 @@ impl FleetEffectSink {
                 effect.args.get("now").unwrap_or(&Value::Null),
             )
             .map_err(SinkError::Transient)?,
-            "prompt_census_record" => crate::settle::prompt::record_prompt_census(&self.state_root, req_str(&effect.args, "text")?),
             "turn_door" => {
                 let at = self.estate("turn_door")?;
                 crate::settle::turn_door::apply(&at.global_dir, &at.settings, effect).map_err(SinkError::Transient)?
@@ -1305,17 +1216,6 @@ fn req_str_list(args: &Map<String, Value>, key: &str) -> Result<Vec<String>, Sin
         out.push(s.to_string());
     }
     Ok(out)
-}
-
-fn write_json_atomic<T: Serialize>(
-    path: &Path,
-    value: &T,
-    config: &EffectsConfig,
-) -> Result<(), String> {
-    ensure_parent(path)?;
-    let mut bytes = serde_json::to_vec_pretty(value).map_err(io_err)?;
-    bytes.push(b'\n');
-    replace_atomic(path, &bytes, config.replace_options()).map_err(io_err)
 }
 
 fn write_json_unsynced<T: Serialize>(
@@ -1436,39 +1336,6 @@ mod failopen_wave4_tests {
             sink.read_counter("s-dangling", "turns").is_err(),
             "read_counter must refuse dangling symlink instead of returning 0"
         );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn join_seat_refuses_symlink_dangling_and_corrupt_record() {
-        let root = scratch_dir("join-seat");
-        let sink = FleetEffectSink::new(&root, EffectsConfig::default());
-        let joins_dir = root.join(".state").join("seat-joins");
-        fs::create_dir_all(&joins_dir).unwrap();
-
-        let decoy = root.join("decoy-join.json");
-        fs::write(
-            &decoy,
-            serde_json::to_vec(&json!({"seat": "s1", "session": "other", "joined_at": "2026-01-01T00:00:00Z"})).unwrap(),
-        )
-        .unwrap();
-        symlink(&decoy, joins_dir.join("s1.json")).unwrap();
-        let err = sink
-            .apply(&rcpt("c-sym"), &fx(json!({"op": "join_seat", "args": {"seat": "s1", "session": "mine"}})))
-            .expect_err("join_seat must refuse symlinked join record");
-        assert!(matches!(err, SinkError::Transient(_)), "expected Transient on symlink, got {err:?}");
-
-        symlink(root.join("no-such-join.json"), joins_dir.join("s2.json")).unwrap();
-        let err = sink
-            .apply(&rcpt("c-dang"), &fx(json!({"op": "join_seat", "args": {"seat": "s2", "session": "mine"}})))
-            .expect_err("join_seat must refuse dangling symlink instead of failing open");
-        assert!(matches!(err, SinkError::Transient(_)), "expected Transient on dangling symlink, got {err:?}");
-
-        fs::write(joins_dir.join("s3.json"), b"{corrupt").unwrap();
-        let err = sink
-            .apply(&rcpt("c-bad"), &fx(json!({"op": "join_seat", "args": {"seat": "s3", "session": "mine"}})))
-            .expect_err("join_seat must refuse corrupt JSON instead of overwriting");
-        assert!(matches!(err, SinkError::Transient(_)), "expected Transient on corrupt JSON, got {err:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

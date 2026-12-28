@@ -15,14 +15,38 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const CORRECTION_OPENERS: [&str; 7] = ["no", "nope", "stop", "never", "wrong", "don't", "dont"];
+/// Command pass-flag regexes that mark a retried block as overridden legitimately.
 const DEFAULT_PASS_PATTERNS: [&str; 5] = [
     r"\bFLEET_[A-Z0-9_]*(?:SKIP|BYPASS|ALLOW|FORCE|OK)[A-Z0-9_]*=",
     r"--force\b", r"--no-verify\b", r"--reason\b", r"--i-know\b",
 ];
+/// Prompt openers and phrases that mark an inferred owner correction.
 const DEFAULT_CORRECTION_WORDS: [&str; 13] = [
     "no", "nope", "why did you", "why are you", "stop", "again",
     "i told you", "i said", "wrong", "don't", "dont", "not what i", "never",
 ];
+/// Transcript root templates scanned by calibration.
+const ROOTS: [&str; 1] = ["{fleet}/fleet-claude-home/projects"];
+/// Number of subsequent tool calls observed after a firing to label its outcome.
+const WINDOW_CALLS: usize = 5;
+/// Token Jaccard overlap threshold for judging a retried command as the same words.
+const SAME_WORDS_OVERLAP: f64 = 0.6;
+/// Character cap on prompt excerpts stored for replay cases.
+const CASE_CHARS: usize = 40;
+/// Maximum bag-of-words entries retained per transcript turn for similarity matching.
+const BAG_WORDS: usize = 2000;
+/// Turns looked back from a correction to attribute missed rules.
+const MISS_LOOKBACK_TURNS: usize = 3;
+/// Maximum missed rules attributed to a single owner correction.
+const MISS_RULES_PER_CORRECTION: usize = 2;
+/// Whether owner corrections are appended to the corrections census ledger.
+const CORRECTIONS_CENSUS: bool = true;
+/// Trailing seconds of a live transcript held open before finalising pending labels.
+const OPEN_WINDOW_S: f64 = 1800.0;
+/// Seconds scanned before a label's timestamp when relabelling block outcomes.
+const RELABEL_LEAD_S: f64 = 120.0;
+/// Seconds scanned after a label's timestamp when relabelling block outcomes.
+const RELABEL_TAIL_S: f64 = 1800.0;
 /// What this pass drops beyond the shared masker: any 32-character run, short keys, and a secret said in words.
 const SECRETISH_RE: &str = r#"(sk-[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{8,}|[A-Za-z0-9+/=_-]{32,}|(?i:password|passwd|passphrase|secret|token|api[ _-]?key|bearer)["'\\]*\s*(?:[:=]|(?:is|was)\b))"#;
 
@@ -33,13 +57,12 @@ struct Patterns {
 }
 
 impl Patterns {
-    fn new(cfg: &Cfg) -> Self {
-        let pass_pats = cfg.words("calibrate.pass_patterns", &DEFAULT_PASS_PATTERNS);
+    fn new() -> Self {
         Self {
-            store_line: py_regex(r"^(PREMISE|PRIOR|HEURISTIC|LEXICON|REFERENCE|CAPABILITY)(?: [0-9.]+)? ([a-z0-9][a-z0-9._-]{5,}):").expect("re"),
+            store_line: py_regex(r"^(PREMISE|PRIOR|MOVE|HEURISTIC|TERM|LEXICON|REF|REFERENCE|CAPABILITY)(?: [0-9.]+)? ([a-z0-9][a-z0-9._-]{5,}):").expect("re"),
             debug_head: py_regex(r"^\[fleet whisper.debug\]").expect("re"),
             debug_fired: py_regex(r"^\+ (?:[a-z]+:)?([a-z0-9][a-z0-9._:-]{3,})\s+(?:word:([^\s]+)|(\S+))").expect("re"),
-            store_in_note: py_regex(r"\b(PREMISE|PRIOR|HEURISTIC|LEXICON|REFERENCE|CAPABILITY)(?: [0-9.]+)? ([a-z0-9][a-z0-9._-]{5,}):").expect("re"),
+            store_in_note: py_regex(r"\b(PREMISE|PRIOR|MOVE|HEURISTIC|TERM|LEXICON|REF|REFERENCE|CAPABILITY)(?: [0-9.]+)? ([a-z0-9][a-z0-9._-]{5,}):").expect("re"),
             note: py_regex(r"^\[fleet(?: ([a-z0-9-]+))?\]\s*(.*)").expect("re"),
             refusal: py_regex(r"(?s)\[fleet ([a-z0-9-]+)\][^A-Za-z]*(BLOCKED|REFUSED|refused)?:?\s*(.*)").expect("re"),
             word: py_regex(r"[a-z][a-z0-9_-]*").expect("re"),
@@ -47,7 +70,7 @@ impl Patterns {
             quoted: py_regex(r"`([^`\n]{1,240})`").expect("re"),
             hole: py_regex(r"<[^<>\n]*>").expect("re"),
             store_get: py_regex(r"\bstore\s+get\b").expect("re"),
-            pass: (!pass_pats.is_empty()).then(|| py_regex(&pass_pats.join("|")).ok()).flatten(),
+            pass: py_regex(&DEFAULT_PASS_PATTERNS.join("|")).ok(),
         }
     }
 }
@@ -172,6 +195,9 @@ fn slug_text(text: &str, n: usize, pat: &Patterns) -> String {
     let words: Vec<&str> = pat.word.find_iter(&norm).take(n).map(|m| m.as_str()).collect();
     if words.is_empty() { "note".into() } else { words.join("-") }
 }
+
+/// How far a transcript's hook record and the fire log's line for the same prompt may lie apart, in seconds.
+const SENT_JOIN_S: f64 = 30.0;
 
 const MAX_SCAN_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WALK_DEPTH: usize = 32;
@@ -334,8 +360,8 @@ fn walk_jsonl_depth(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 
 fn transcript_files(cfg: &Cfg) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for raw in cfg.words("calibrate.roots", &["{fleet}/fleet-claude-home/projects"]) {
-        walk_jsonl(&cfg.expand(&raw), &mut out);
+    for raw in ROOTS {
+        walk_jsonl(&cfg.expand(raw), &mut out);
     }
     out.sort();
     out
@@ -471,24 +497,35 @@ fn text_of(content: Option<&Value>, require_text_type: bool) -> String {
     }
 }
 
+/// A hook record's text: a string, or the strings of a list.
+fn joined_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::Array(arr)) => arr.iter().map(|c| c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string())).collect::<Vec<_>>().join("\n"),
+        Some(Value::String(st)) => st.clone(),
+        _ => String::new(),
+    }
+}
+
 struct Scanner<'a> {
     window: usize, overlap: f64, case_chars: usize, bag_words: usize,
     miss_lookback: i64, miss_rules_per_corr: usize, corr_words: Vec<String>,
     pat: Patterns, store: Option<&'a StoreSnap>, rows: Vec<Value>, corrections: Vec<Value>, census: bool,
+    sent: HashMap<String, Vec<(f64, Vec<String>)>>, joined: HashSet<(String, u64)>,
 }
 
 impl<'a> Scanner<'a> {
     fn new(cfg: &Cfg, store: Option<&'a StoreSnap>) -> Self {
         Self {
-            window: cfg.usize("calibrate.window_calls", 5).max(1),
-            overlap: cfg.f64("calibrate.same_words_overlap", 0.6),
-            case_chars: cfg.usize("calibrate.case_chars", 40).max(10),
-            bag_words: cfg.usize("calibrate.bag_words", 2000),
-            miss_lookback: cfg.i64("calibrate.miss_lookback_turns", 3).max(1),
-            miss_rules_per_corr: cfg.usize("calibrate.miss_rules_per_correction", 2).max(1),
-            corr_words: cfg.words("calibrate.correction_words", &DEFAULT_CORRECTION_WORDS).into_iter().map(|w| w.to_lowercase()).collect(),
-            pat: Patterns::new(cfg), store, rows: Vec::new(), corrections: Vec::new(),
-            census: cfg.bool("calibrate.corrections_census", true),
+            window: WINDOW_CALLS,
+            overlap: SAME_WORDS_OVERLAP,
+            case_chars: CASE_CHARS,
+            bag_words: BAG_WORDS,
+            miss_lookback: MISS_LOOKBACK_TURNS as i64,
+            miss_rules_per_corr: MISS_RULES_PER_CORRECTION,
+            corr_words: DEFAULT_CORRECTION_WORDS.iter().map(|w| w.to_lowercase()).collect(),
+            pat: Patterns::new(), store, rows: Vec::new(), corrections: Vec::new(),
+            census: CORRECTIONS_CENSUS,
+            sent: super::fires::sent_hints(cfg), joined: HashSet::new(),
         }
     }
 
@@ -509,19 +546,29 @@ impl<'a> Scanner<'a> {
         let at = line_time(raw);
         let event = a.get("hookEvent").and_then(Value::as_str).unwrap_or("");
         let kind = a.get("type").and_then(Value::as_str).unwrap_or("");
-        if event == "UserPromptSubmit" && kind == "hook_success" {
-            self.on_whispers(s, a.get("stdout").and_then(Value::as_str).unwrap_or(""), at);
+        if event == "UserPromptSubmit" && matches!(kind, "hook_success" | "hook_additional_context") {
+            let text = if kind == "hook_success" { a.get("stdout") } else { a.get("content") };
+            self.on_whispers(s, &joined_text(text), at, kind == "hook_success");
         } else if kind == "hook_additional_context" && matches!(event, "PreToolUse" | "PostToolUse") {
-            let text = match a.get("content") {
-                Some(Value::Array(arr)) => arr.iter().map(|c| c.as_str().map(str::to_string).unwrap_or_else(|| c.to_string())).collect::<Vec<_>>().join("\n"),
-                Some(Value::String(st)) => st.clone(),
-                _ => String::new(),
-            };
+            let text = joined_text(a.get("content"));
             self.on_steers(s, &text, a.get("toolUseID").and_then(Value::as_str), at, event);
         }
     }
 
-    fn on_whispers(&mut self, s: &mut Session, out: &str, at: Option<i64>) {
+    /// The fire log's line for the prompt this record answers: the nearest within [`SENT_JOIN_S`], and whether an
+    /// earlier record already took it (several hooks answer one prompt).
+    fn sent_at(&mut self, session: &str, at: Option<i64>) -> Option<(Vec<String>, bool)> {
+        let at = at? as f64;
+        let (t, ids) = self.sent.get(session)?.iter()
+            .filter(|(t, _)| (t - at).abs() <= SENT_JOIN_S)
+            .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()))?;
+        let (t, ids) = (t.to_bits(), ids.clone());
+        Some((ids, !self.joined.insert((session.to_string(), t))))
+    }
+
+    fn on_whispers(&mut self, s: &mut Session, out: &str, at: Option<i64>, plain_hook: bool) {
+        let sent = self.sent_at(&s.session, at);
+        if sent.as_ref().is_some_and(|(_, taken)| *taken) { return; }
         let (mut fired, mut cells, mut in_debug, mut past_pinned) = (Vec::<String>::new(), HashMap::<String, Vec<String>>::new(), false, false);
         for line in out.lines() {
             let t = line.trim();
@@ -547,6 +594,9 @@ impl<'a> Scanner<'a> {
                 }
             }
         }
+        // The fire log says which hints were sent; the text above answers only where no line of it does.
+        if let Some((ids, _)) = sent { fired = ids; }
+        if fired.is_empty() && !plain_hook { return; }
         s.push_fired_turn(s.turn, fired.iter().cloned().collect());
         for ident in fired {
             let mut cell = cells.remove(&ident).unwrap_or_default();
@@ -848,13 +898,13 @@ impl<'a> Scanner<'a> {
 
 pub(crate) fn scan(cfg: &Cfg, files: Option<&[PathBuf]>, days: Option<f64>, now: Option<f64>, store: Option<&StoreSnap>) -> Vec<Value> {
     let now = now.unwrap_or_else(now_epoch_f64);
-    let since = now - days.unwrap_or_else(|| cfg.f64("calibrate.days", 7.0)) * 86400.0;
+    let since = now - days.unwrap_or(super::DEFAULT_DAYS) * 86400.0;
     let cursor = read_json_or(&cfg.state_path("cursor.json"), json!({}));
     let cursor_map = cursor.as_object();
     let owned_store = if store.is_none() { StoreSnap::load(cfg, now) } else { None };
-    let lookback = cfg.usize("calibrate.miss_lookback_turns", 3);
+    let lookback = MISS_LOOKBACK_TURNS;
     let mut sc = Scanner::new(cfg, store.or(owned_store.as_ref()));
-    let live_after = now - cfg.f64("calibrate.open_window_s", 1800.0);
+    let live_after = now - OPEN_WINDOW_S;
     let mut out_cursor = Map::new();
     let owned_files;
     let list = match files { Some(f) => f, None => { owned_files = transcript_files(cfg); &owned_files } };
@@ -921,7 +971,7 @@ pub(crate) fn scan(cfg: &Cfg, files: Option<&[PathBuf]>, days: Option<f64>, now:
 
 pub(crate) fn relabel(cfg: &Cfg, days: Option<f64>, now: Option<f64>, files: Option<&[PathBuf]>, write: bool) -> Value {
     let now = now.unwrap_or_else(now_epoch_f64);
-    let since = now - days.unwrap_or_else(|| cfg.f64("calibrate.days", 7.0)) * 86400.0;
+    let since = now - days.unwrap_or(super::DEFAULT_DAYS) * 86400.0;
     let path = cfg.state_path("labels.jsonl");
     let raw = match read_regular(&path) { Ok(b) => b, Err(_) => return json!({ "checked": 0, "moved": 0 }) };
     let mut lines: Vec<Vec<u8>> = raw.split_inclusive(|&b| b == b'\n').map(|s| s.to_vec()).collect();
@@ -939,7 +989,7 @@ pub(crate) fn relabel(cfg: &Cfg, days: Option<f64>, now: Option<f64>, files: Opt
             by_session.entry(stem.to_string()).or_insert(f);
         }
     }
-    let (lead, tail, lookback) = (cfg.f64("calibrate.relabel_lead_s", 120.0), cfg.f64("calibrate.relabel_tail_s", 1800.0), cfg.usize("calibrate.miss_lookback_turns", 3));
+    let (lead, tail, lookback) = (RELABEL_LEAD_S, RELABEL_TAIL_S, MISS_LOOKBACK_TURNS);
     let (mut moved, mut report) = (0usize, Map::new());
     for (i, mut r) in targets.iter().cloned() {
         let Some(&f) = by_session.get(jstr(&r, "session")) else { continue; };
@@ -1028,6 +1078,16 @@ pub(crate) fn read_corrections(cfg: &Cfg) -> Vec<Value> {
         .collect();
     rows.sort_by(|a, b| jf64(a, "t").unwrap_or(0.0).partial_cmp(&jf64(b, "t").unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
     rows
+}
+
+/// `(labelled, sent)`: the hints the fire logs say were sent between `since` and `until`, and those of them this
+/// scan's ledger holds a label for. Both are counted so a reader that stops seeing its input says so.
+pub(crate) fn hints_seen(cfg: &Cfg, since: f64, until: f64) -> (usize, usize) {
+    let inside = |t: f64| t >= since && t < until;
+    let sent = super::fires::sent_hints(cfg).values().flatten().filter(|(t, _)| inside(*t)).map(|(_, ids)| ids.len()).sum();
+    let labelled = read_labels(cfg, since).iter()
+        .filter(|r| jstr(r, "force") == WHISPER && jf64(r, "t").is_some_and(inside)).count();
+    (labelled, sent)
 }
 
 /// Corrections per UTC day over the whole correction ledger: `[{"day": "YYYY-MM-DD", "count": N}, ...]`, oldest day
@@ -1134,7 +1194,7 @@ mod hardening_tests {
         walk_jsonl(&root.join("projects"), &mut found);
         assert_eq!(found, vec![packed.clone()], "walk_jsonl must list packed .jsonl.zst: {found:?}");
 
-        let pat = Patterns::new(&cfg);
+        let pat = Patterns::new();
         let sess = Session::new(&packed, None, 3, &pat);
         assert_eq!(sess.session, "sess-packed", "Session::new must strip .jsonl.zst");
 

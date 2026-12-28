@@ -26,32 +26,16 @@ pub const STATE_NAME: &str = "proxy-fork-watch.json";
 pub const SENDER: &str = "proxy-fork-watch";
 
 const ENABLED_KEY: &str = "bones.proxyfork.enabled";
-const LOOK_S_KEY: &str = "bones.proxyfork.look_s";
-const EVERY_S_KEY: &str = "bones.proxyfork.every_s";
-const MAX_SKIP_S_KEY: &str = "bones.proxyfork.max_skip_s";
-const CHECK_TIMEOUT_S_KEY: &str = "bones.proxyfork.check_timeout_s";
-const GIT_TIMEOUT_S_KEY: &str = "bones.proxyfork.git_timeout_s";
-const CLONE_DIR_KEY: &str = "bones.proxyfork.clone_dir";
-const CHECKER_KEY: &str = "bones.proxyfork.checker";
-const UNIT_KEY: &str = "bones.proxyfork.unit";
-const FAB_KEY: &str = "bones.proxyfork.fab";
-const HUB_FALLBACK_KEY: &str = "bones.proxyfork.hub_fallback";
 const ALERTS_ROOM_KEY: &str = "chat.alerts_room";
 
 const DEFAULT_LOOK_S: f64 = 600.0;
-const MIN_LOOK_S: f64 = 60.0;
-const MAX_LOOK_S: f64 = 86_400.0;
 const DEFAULT_EVERY_S: f64 = 86_400.0;
-const MIN_EVERY_S: f64 = 3_600.0;
-const MAX_EVERY_S: f64 = 2_592_000.0;
-const DEFAULT_MAX_SKIP_S: f64 = 259_200.0;
-const MAX_MAX_SKIP_S: f64 = 2_592_000.0;
-const DEFAULT_CHECK_TIMEOUT_S: u64 = 2_400;
-const MIN_CHECK_TIMEOUT_S: u64 = 60;
-const MAX_CHECK_TIMEOUT_S: u64 = 14_400;
-const DEFAULT_GIT_TIMEOUT_S: u64 = 30;
-const MIN_GIT_TIMEOUT_S: u64 = 5;
-const MAX_GIT_TIMEOUT_S: u64 = 600;
+/// Maximum seconds an unchanged upstream check may skip re-running.
+const PROXYFORK_MAX_SKIP_S: f64 = 259_200.0;
+/// Timeout in seconds for one proxy-fork checker run.
+const PROXYFORK_CHECK_TIMEOUT_S: u64 = 2_400;
+/// Timeout in seconds for individual git fetches in proxy-fork watch.
+const PROXYFORK_GIT_TIMEOUT_S: u64 = 30;
 const DEFAULT_ALERTS_ROOM: &str = "#alerts";
 
 const CHECKER_SUFFIX: &str = "-upstream-check";
@@ -176,60 +160,25 @@ pub struct ProxyForkConfig {
 impl ProxyForkConfig {
     pub fn from_setting(setting: &Setting) -> Self {
         let bool_of = |key: &str, def: bool| setting(key).as_bool().unwrap_or(def);
-        let num_of = |key: &str, def: f64| {
-            setting(key).as_f64().filter(|v| v.is_finite()).unwrap_or(def)
-        };
-        let u64_of = |key: &str, def: u64, min: u64, max: u64| -> u64 {
-            let v = setting(key);
-            let n = v
-                .as_u64()
-                .or_else(|| v.as_i64().and_then(|x| u64::try_from(x).ok()))
-                .or_else(|| {
-                    v.as_f64()
-                        .filter(|x| x.is_finite() && *x >= 0.0)
-                        .map(|x| x as u64)
-                })
-                .unwrap_or(def);
-            n.clamp(min, max)
-        };
         let text_of = |key: &str, def: &str| {
             setting(key)
                 .as_str()
                 .map(|s| s.trim().to_owned())
                 .unwrap_or_else(|| def.to_owned())
         };
-        let words_of = |key: &str, def: &[&str]| -> Vec<String> {
-            match setting(key) {
-                Value::Array(arr) => arr
-                    .into_iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect(),
-                _ => def.iter().map(|s| (*s).to_owned()).collect(),
-            }
-        };
         let alerts = text_of(ALERTS_ROOM_KEY, DEFAULT_ALERTS_ROOM);
         Self {
             enabled: bool_of(ENABLED_KEY, true) && fleetd_infra::parts::own_proxy(setting(fleetd_infra::parts::PROXY).as_str()),
-            look_s: num_of(LOOK_S_KEY, DEFAULT_LOOK_S).clamp(MIN_LOOK_S, MAX_LOOK_S),
-            every_s: num_of(EVERY_S_KEY, DEFAULT_EVERY_S).clamp(MIN_EVERY_S, MAX_EVERY_S),
-            max_skip_s: num_of(MAX_SKIP_S_KEY, DEFAULT_MAX_SKIP_S).clamp(0.0, MAX_MAX_SKIP_S),
-            check_timeout_s: u64_of(
-                CHECK_TIMEOUT_S_KEY,
-                DEFAULT_CHECK_TIMEOUT_S,
-                MIN_CHECK_TIMEOUT_S,
-                MAX_CHECK_TIMEOUT_S,
-            ),
-            git_timeout_s: u64_of(
-                GIT_TIMEOUT_S_KEY,
-                DEFAULT_GIT_TIMEOUT_S,
-                MIN_GIT_TIMEOUT_S,
-                MAX_GIT_TIMEOUT_S,
-            ),
-            clone_dir: text_of(CLONE_DIR_KEY, ""),
-            checker: text_of(CHECKER_KEY, ""),
-            unit: words_of(UNIT_KEY, DEFAULT_UNIT),
-            fab: words_of(FAB_KEY, DEFAULT_FAB),
-            hub_fallback: bool_of(HUB_FALLBACK_KEY, true),
+            look_s: DEFAULT_LOOK_S,
+            every_s: DEFAULT_EVERY_S,
+            max_skip_s: PROXYFORK_MAX_SKIP_S,
+            check_timeout_s: PROXYFORK_CHECK_TIMEOUT_S,
+            git_timeout_s: PROXYFORK_GIT_TIMEOUT_S,
+            clone_dir: String::new(),
+            checker: String::new(),
+            unit: DEFAULT_UNIT.iter().map(|s| (*s).to_owned()).collect(),
+            fab: DEFAULT_FAB.iter().map(|s| (*s).to_owned()).collect(),
+            hub_fallback: true,
             alerts_room: if alerts.is_empty() {
                 DEFAULT_ALERTS_ROOM.to_owned()
             } else {
@@ -1065,20 +1014,15 @@ impl ForkWatch {
 
 struct ProxyForkTick {
     watch: ForkWatch,
-    setting: Setting,
 }
 
-fn look_duration(setting: &Setting) -> Duration {
-    let raw = setting(LOOK_S_KEY)
-        .as_f64()
-        .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_LOOK_S);
-    safe_duration_secs(raw.clamp(MIN_LOOK_S, MAX_LOOK_S))
+fn look_duration() -> Duration {
+    safe_duration_secs(DEFAULT_LOOK_S)
 }
 
 impl Body for ProxyForkTick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        ctx.wake_in(look_duration(&self.setting));
+        ctx.wake_in(look_duration());
         let now = UtcTimestamp::from_system_time(ctx.now)
             .map(UtcTimestamp::as_unix_f64)
             .unwrap_or(0.0);
@@ -1116,8 +1060,8 @@ pub fn mount_with(
     run: RunFn,
     git: GitFn,
 ) -> Result<(), String> {
-    let due_in = Some(look_duration(&setting));
-    let watch = ForkWatch::new(global, Arc::clone(&setting), post, run, git);
+    let due_in = Some(look_duration());
+    let watch = ForkWatch::new(global, setting, post, run, git);
     bones
         .mount(
             TICK,
@@ -1126,7 +1070,7 @@ pub fn mount_with(
                 due_in,
                 at_start: false,
                 doc: "proxy fork upstream-debt check on its own worker thread (fleetd/bones/proxyfork.py)".into(),
-                body: Box::new(ProxyForkTick { watch, setting }),
+                body: Box::new(ProxyForkTick { watch }),
             },
         )
         .map_err(|e| format!("duty 13 proxyfork: {e}"))
@@ -1206,38 +1150,34 @@ mod tests {
         watch(&fresh, settings_map(vec![])).check_once(1_700_000_000.0).unwrap();
         assert!(posts.lock().unwrap().is_empty(), "no proxy set up, nothing to say");
 
-        let named = tmp_dir("named");
-        let s = settings_map(vec![(CLONE_DIR_KEY, json!(named.join("gone").to_string_lossy()))]);
-        let st = watch(&named, s).check_once(1_700_000_000.0).unwrap();
-        assert_eq!(st["last_run"]["error_category"], json!("missing-clone"));
-        assert_eq!(posts.lock().unwrap().len(), 1);
-
         let lost = tmp_dir("lost");
         std::fs::create_dir_all(lost.join("proxy-fork/CLIProxyAPI/cmd/helm-upstream-check")).unwrap();
-        let w = watch(&lost, settings_map(vec![(FAB_KEY, json!(["/bin/fake-fab"]))]));
+        let w = watch(&lost, settings_map(vec![]));
         w.check_once(1_700_000_000.0).unwrap();
+        posts.lock().unwrap().clear();
         std::fs::remove_dir_all(lost.join("proxy-fork")).unwrap();
         let st = w.check_once(1_700_100_000.0).unwrap();
         assert_eq!(st["last_run"]["error_category"], json!("missing-clone"));
-        for root in [fresh, named, lost] {
+        assert_eq!(posts.lock().unwrap().len(), 1);
+        for root in [fresh, lost] {
             let _ = std::fs::remove_dir_all(root);
         }
     }
 
     #[test]
-    fn hub_fallback_uses_unit_when_fab_refuses_and_errors_when_hub_fallback_off() {
+    fn hub_fallback_uses_unit_when_fab_refuses() {
         let root = tmp_dir("fallback");
         let clone = root.join("proxy-fork/CLIProxyAPI");
         std::fs::create_dir_all(clone.join("cmd/helm-upstream-check")).unwrap();
         let git = stub_git_for("helm/upstream-tracking", "dddd3333dddd3333");
         let post: Post = Arc::new(|_, _, _| Ok(()));
 
-        // Fab fails to start; hub_fallback=false records checker-launch error.
+        // Fab fails to start; hub fallback runs systemd-run and succeeds.
         let run_fail_fab: RunFn = Arc::new(|argv, _, _| {
-            if argv[0].contains("fake-fab") {
+            if argv[0] == "fab" {
                 Err("fab missing".into())
             } else {
-                assert_eq!(argv[0], "/bin/hub-unit");
+                assert_eq!(argv[0], "systemd-run");
                 Ok(RunResult {
                     rc: Some(0),
                     out: clean_framed_output(),
@@ -1247,23 +1187,7 @@ mod tests {
                 })
             }
         });
-        let s_no_fb = settings_map(vec![
-            (FAB_KEY, json!(["/bin/fake-fab"])),
-            (UNIT_KEY, json!(["/bin/hub-unit", "{timeout}", "{dir}"])),
-            (HUB_FALLBACK_KEY, json!(false)),
-        ]);
-        let w_no_fb = ForkWatch::new(root.clone(), s_no_fb, Arc::clone(&post), Arc::clone(&run_fail_fab), Arc::clone(&git));
-        let st = w_no_fb.check_once(1_700_000_000.0).unwrap();
-        assert_eq!(st["last_run"]["overall"], json!("ERROR"));
-        assert_eq!(st["last_run"]["error_category"], json!("checker-launch"));
-
-        // hub_fallback=true falls back to bones.proxyfork.unit and succeeds.
-        let s_fb = settings_map(vec![
-            (FAB_KEY, json!(["/bin/fake-fab"])),
-            (UNIT_KEY, json!(["/bin/hub-unit", "{timeout}", "{dir}"])),
-            (HUB_FALLBACK_KEY, json!(true)),
-        ]);
-        let w_fb = ForkWatch::new(root.clone(), s_fb, post, run_fail_fab, git);
+        let w_fb = ForkWatch::new(root.clone(), settings_map(vec![]), post, run_fail_fab, git);
         let st_ok = w_fb.check_once(1_700_010_000.0).unwrap();
         assert_eq!(st_ok["last_run"]["overall"], json!("CLEAN"));
         assert_eq!(st_ok["last_run"]["runner"]["where"], json!("hub"));

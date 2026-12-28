@@ -180,6 +180,10 @@ pub fn asked_by_setter(hold: &NodeHold, from: &Value) -> bool {
     ["seat", "session"].iter().any(|k| from.get(*k).and_then(Value::as_str).is_some_and(|v| !v.is_empty() && made.and_then(|m| m.get(*k)).and_then(Value::as_str) == Some(v)))
 }
 
+pub fn person(from: &Value) -> bool {
+    ["seat", "session"].iter().all(|k| from.get(*k).and_then(Value::as_str).is_none_or(|v| v.is_empty()))
+}
+
 /// `hold` is tagged for a person (`owner:`): a clear with no prefix ends it early only for the seat that set it.
 pub fn owner_tagged(hold: &NodeHold) -> bool {
     crate::node_lifecycle::display_maint_reason(&hold.reason).starts_with(OWNER_PREFIX)
@@ -293,15 +297,23 @@ fn stale(node: &str, msg: String, kind: &str) -> FabError {
     FabError::with_details(crate::ErrorCode::Conflict, msg, json!({ "error_kind": kind, "node": node, "host": node }))
 }
 
+/// Refuse a name no node has, with the names there are.
+pub fn known(snap: &StoreSnapshot, node: &str) -> Result<(), FabError> {
+    if snap.nodes.contains_key(node) {
+        return Ok(());
+    }
+    let mut names: Vec<&str> = snap.nodes.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    Err(FabError::not_found(format!("node '{node}' not found (known: {})", names.join(", "))))
+}
+
 /// The hold a drain of `node` by `actor` sets now, or why none: a live plain hold of another's is never replaced (its
 /// setter clears it first), save a desk user's reserve, which stands on under the drain; a drain hold, anyone's, is replaced by a new generation, so the older generation's return
 /// is stale. `red`: the request asked for a RED hold by its action (never read from the reason, so a full drain whose
 /// reason happens to start with node-red: stays a full drain).
 #[allow(clippy::too_many_arguments)]
 pub fn drain_hold(snap: &StoreSnapshot, config: &FabConfig, node: &str, actor: &str, reason: &str, maintain: bool, red: bool, now: u64) -> Result<NodeHold, FabError> {
-    if !snap.nodes.contains_key(node) {
-        return Err(FabError::not_found(format!("node '{node}' not found")));
-    }
+    known(snap, node)?;
     // `plain`, not `node_holds`: a hold under one that ran out is in force before a dispatch pass has moved it up.
     if let Some(h) = plain(snap, node, now).filter(|h| !red && gen_of(h).is_none() && h.holder != actor && !is_reserve(snap, config, h)) {
         return Err(stale(node, format!("HELD: {node} is held by {} ({}); a drain never replaces another's hold: its setter clears it (fab maint {node} clear) first", h.holder, crate::node_lifecycle::display_maint_reason(&h.reason)), "HELD"));
@@ -339,6 +351,11 @@ pub fn set_end(hold: &mut NodeHold, kind: &str, expires_ms: Option<u64>) {
 
 /// Why a return of `node` under `gen`, proven by `canary_job`, may not clear its hold now; None: it may.
 pub fn refuse_return(snap: &StoreSnapshot, node: &str, gen: &str, canary_job: &str, now: u64) -> Option<FabError> {
+    let dormant = snap.node_holds.get(node).is_some_and(|top| live(top, now) && gen_of(top) != Some(gen))
+        && snap.under_holds.get(node).is_some_and(|under| under.iter().any(|h| live(h, now) && gen_of(h) == Some(gen)));
+    if dormant {
+        return None;
+    }
     let Some(hold) = returnable(snap, node, now) else {
         return Some(stale(node, format!("NOT_DRAINED: {node} is under no hold; nothing to return"), "NOT_DRAINED"));
     };

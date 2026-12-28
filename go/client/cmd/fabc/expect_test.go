@@ -46,3 +46,16 @@ func TestExpectReachesNativeSubmit(t *testing.T) {
 	}
 	t.Fatal("no native submit")
 }
+
+// A detached submit's id is all its caller has of the job.
+func TestADetachedSubmitSaysItsJobAloneOnStdout(t *testing.T) {
+	repo := makeGitRepo(t)
+	c := &canned{t: t, jobID: "job_detached", project: "proj_env"}
+	setupEnv(t, c.handle)
+	for _, flags := range [][]string{{"--quiet", "--detach"}, {"--detach"}} {
+		argv := append(append([]string{"test", "--repo", repo}, flags...), "--", "true")
+		if code, out, errs := captureLogCommand(t, argv...); code != 0 || out != "job_detached\n" {
+			t.Fatalf("%v: exit %d, stdout %q, stderr %q", flags, code, out, errs)
+		}
+	}
+}

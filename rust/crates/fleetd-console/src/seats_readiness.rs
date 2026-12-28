@@ -140,7 +140,7 @@ impl<'a> SettingsView<'a> {
 
 const NO_VERDICT_YET: &str = "proxywatch has recorded no upstream verdict yet";
 
-fn families_signal(global_dir: &Path, cfg: &SettingsView<'_>, now: f64) -> (&'static str, String) {
+fn families_signal(global_dir: &Path, _cfg: &SettingsView<'_>, now: f64) -> (&'static str, String) {
     let pw_path = global_dir.join(".state").join("proxywatch.json");
     let watched = Watched::read(&pw_path);
     let doc = match watched.doc {
@@ -158,14 +158,7 @@ fn families_signal(global_dir: &Path, cfg: &SettingsView<'_>, now: f64) -> (&'st
     else {
         return ("UNKNOWN", "proxywatch state carries no readable timestamp".into());
     };
-    let fresh_s = match cfg.get("seats.upstream_fresh_s") {
-        Ok(Some(v)) if !v.is_boolean() => v
-            .as_f64()
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .unwrap_or(DEFAULT_UPSTREAM_FRESH_S),
-        Ok(_) => DEFAULT_UPSTREAM_FRESH_S,
-        Err(why) => return ("UNKNOWN", format!("seats.upstream_fresh_s unreadable: {why}")),
-    };
+    let fresh_s = DEFAULT_UPSTREAM_FRESH_S;
     let age_s = now - written;
     if age_s < -FUTURE_CLOCK_SLACK_S {
         return ("UNKNOWN", "proxywatch state timestamp is in the future".into());
@@ -565,15 +558,7 @@ fn shared_checkout_signal(global_dir: &Path, cfg: &SettingsView<'_>) -> (&'stati
         },
         Err(why) => return ("UNKNOWN", format!("shared checkout settings unreadable: {why}")),
     };
-    let remote = match cfg.get("shared_ff.remote") {
-        Ok(Some(v)) => v
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("origin")
-            .to_owned(),
-        Ok(None) => "origin".to_owned(),
-        Err(why) => return ("UNKNOWN", format!("shared_ff.remote unreadable: {why}")),
-    };
+    let remote = "origin";
     let branch = match cfg.get("shared_ff.branch") {
         Ok(Some(v)) => v
             .as_str()
@@ -588,7 +573,7 @@ fn shared_checkout_signal(global_dir: &Path, cfg: &SettingsView<'_>) -> (&'stati
         Ok(None) => true,
         Err(why) => return ("UNKNOWN", format!("shared_ff.follow_detached unreadable: {why}")),
     };
-    if !valid_git_token(&remote) || !valid_ref_name(&branch) {
+    if !valid_git_token(remote) || !valid_ref_name(&branch) {
         return ("UNKNOWN", format!("invalid shared_ff remote or branch ({remote}/{branch})"));
     }
     if !repo.is_dir() {
@@ -667,7 +652,7 @@ fn shared_checkout_signal(global_dir: &Path, cfg: &SettingsView<'_>) -> (&'stati
         Ok(oid) => oid,
         // A checkout that never named that remote is a local one, not an install with a fault: there is nothing to
         // compare it to, so it says so. An existing remote whose ref will not read is still UNKNOWN.
-        Err(_why) if !names_remote(&gitdir, &remote) => {
+        Err(_why) if !names_remote(&gitdir, remote) => {
             return ("GREEN", format!("shared checkout {} has no {remote} remote to compare (a local checkout)", repo.display()));
         }
         Err(why) => {

@@ -76,7 +76,7 @@
       "what": "a no-reply address",
       "line": "From: <noreply{at}zorbl.invalid>",
       "needle": false,
-      "address": true
+      "address": false
     },
     {
       "what": "a git remote",

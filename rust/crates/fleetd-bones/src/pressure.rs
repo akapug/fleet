@@ -60,28 +60,45 @@ pub struct PressureSettings {
     pub memory_ring_trim_to_pct: u64,
 }
 
+/// Whether CPU core-pressure watch is enabled.
+const CORES_ENABLED: bool = true;
+/// CPU utilization percent above which cores read busy.
+const CORES_BUSY_PCT: f64 = 95.0;
+/// Seconds CPU must stay busy before firing core-pressure alarm.
+const CORES_SUSTAIN_S: f64 = 30.0;
+/// CPU utilization percent below which core-pressure alarm clears.
+const CORES_CLEAR_PCT: f64 = 80.0;
+/// Seconds CPU must stay below clear threshold before clearing alarm.
+const CORES_CLEAR_S: f64 = 30.0;
+/// Hours of samples kept in the memory ring.
+const MEMORY_RING_H: f64 = 6.0;
+/// Maximum byte size of the memory ring JSONL file before trimming.
+const MEMORY_RING_MAX_BYTES: u64 = 2_097_152;
+/// Target percent of max bytes kept when trimming the memory ring.
+const MEMORY_RING_TRIM_TO_PCT: u64 = 75;
+
 impl PressureSettings {
     pub fn read(values: &Map<String, Value>) -> Result<PressureSettings, String> {
         let get = |key: &str| value(values, key);
         let num = |key: &str| get(key).map(|v| v.as_f64().unwrap_or_default());
         let flag = |key: &str| get(key).map(|v| v.as_bool().unwrap_or_default());
         let count = |key: &str| get(key).map(|v| v.as_u64().unwrap_or_default());
-        let busy = num("pressurewatch.cores_busy_pct")?;
+        let busy = CORES_BUSY_PCT;
         Ok(PressureSettings {
             enabled: flag("bones.pressure.enabled")?,
             cores: Knobs {
-                enabled: flag("pressurewatch.cores_enabled")?,
+                enabled: CORES_ENABLED,
                 busy,
-                sustain_s: num("pressurewatch.cores_sustain_s")?,
-                clear: num("pressurewatch.cores_clear_pct")?.min(busy),
-                clear_s: num("pressurewatch.cores_clear_s")?,
+                sustain_s: CORES_SUSTAIN_S,
+                clear: CORES_CLEAR_PCT.min(busy),
+                clear_s: CORES_CLEAR_S,
             },
             cores_sample_s: num("pressurewatch.cores_sample_s")?,
             memory_sample_s: num("bones.pressure.memory_sample_s")?,
             memory_top: count("bones.pressure.memory_top")? as usize,
-            memory_ring_h: num("bones.pressure.memory_ring_h")?,
-            memory_ring_max_bytes: count("bones.pressure.memory_ring_max_bytes")?,
-            memory_ring_trim_to_pct: count("bones.pressure.memory_ring_trim_to_pct")?,
+            memory_ring_h: MEMORY_RING_H,
+            memory_ring_max_bytes: MEMORY_RING_MAX_BYTES,
+            memory_ring_trim_to_pct: MEMORY_RING_TRIM_TO_PCT,
         })
     }
 

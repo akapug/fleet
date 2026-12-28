@@ -213,6 +213,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     }]
 }
 
+/// own-stamp: a saturating ns fold, settled on the account's own clock reading
 fn account_stat(path: &std::path::Path) -> Option<(AccountStat, bool)> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::symlink_metadata(path).ok()?;

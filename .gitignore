@@ -2,5 +2,3 @@
 __pycache__/
 *.pyc
 /.land-likeliest-reds.*
-# What ledger/classify/census.py measures when it runs from the root: an output, not source.
-/off-census.json

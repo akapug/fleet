@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Minimum cores a module job may ask: 1 when `push.tests_cores_follow_seconds` is on, else `cores_min`.
+/// Minimum cores a module job may ask: 1 when `follow_seconds`, else `cores_min`.
 pub fn rung_least(cores_min: u32, follow_seconds: bool) -> u32 {
     if follow_seconds { 1 } else { cores_min }
 }

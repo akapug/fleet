@@ -1,4 +1,6 @@
 
+use fleetd_bones::lanecap_sample::SeatWaiting;
+use crate::board::{Back, Begin};
 use crate::settings::Settings;
 use fleetd_bones::clock::{Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::kernel::{secs, Answer, Breach, Obligation};
@@ -90,6 +92,9 @@ pub struct Reading {
     pub lead: Option<String>,
     pub why: Option<String>,
     pub ready: Option<i64>,
+    /// The held rows that could start now, by the board's own count ([`crate::board::could_start`]): 0 for a seat that
+    /// is asked for none (resting, bursting, its helpers mostly waiting), None where the rows did not read.
+    pub could: Option<i64>,
     /// The ready rows behind `ready`, the first to take first ([`ROOM_ROWS`] at most): priority, then the oldest filed.
     pub ready_rows: Vec<String>,
     pub ready_urgent: Vec<String>,
@@ -227,25 +232,35 @@ impl<'a> Holds<'a> {
     pub(crate) fn new(root: &'a Path, project: &'a str, seat_aliases: Arc<BTreeMap<String, String>>, settings: &'a Settings,
                       now: f64) -> Self {
         let standdown = settings.flag("capacity.width_hold_standdown")
-            .then(|| settings.number("tasks.standdown.principal_lift_max_h").unwrap_or_default() * 3600.0);
+            .then_some(fleetd_tasks::resident::idleassigned::STANDDOWN_LIFT_S);
         Holds { root, project, seat_aliases, settings, states: settings.words("capacity.width_hold_states"), umbrellas: BTreeSet::new(), standdown, now }
     }
 
     pub(crate) fn reason(&self, id: &str, row: &Row, seat: &str) -> Option<(String, bool)> {
         reason_in(row, seat, Some(self.root))
             .or_else(|| {
-                fleetd_bones::seat_passes::awaiting_close_confirmation(
-                    row,
-                    seat,
-                    &self.seat_aliases,
-                    |p| {
-                        p == self.project
-                            || fleetd_tasks::custodyserve::project_key(self.root, Some(p)).as_deref()
-                                == Some(self.project)
-                    },
-                )
+                (fleetd_tasks::close_proposal::proposal_unanswered(row, Some(self.root), &self.seat_aliases)
+                    || fleetd_bones::seat_passes::awaiting_close_confirmation(
+                        row,
+                        seat,
+                        &self.seat_aliases,
+                        |p| {
+                            p == self.project
+                                || fleetd_tasks::custodyserve::project_key(self.root, Some(p)).as_deref()
+                                    == Some(self.project)
+                        },
+                        |by| {
+                            fleetd_tasks::actuator::is_project_lead_with_aliases(
+                                self.root,
+                                Some(self.project),
+                                by,
+                                &self.seat_aliases,
+                            )
+                        },
+                    ))
                 .then(|| ("waiting for the project lead to confirm closure".to_owned(), false))
             })
+            .or_else(|| fleetd_tasks::resident::offer::is_waiting(row, self.now).map(|why| (why, false)))
             .or_else(|| {
                 let placed = row.get("placed").and_then(Value::as_object)?;
                 let state = placed.get("state").and_then(Value::as_str).filter(|st| self.states.iter().any(|w| w == st))?;
@@ -390,6 +405,7 @@ impl Reader {
         // and nothing is paged to its lead in its name.
         if let Some(how) = rests(&self.root, s, seat, now) {
             doc.why = Some(format!("{seat} rests ({how}); its lanes are no capacity"));
+            doc.could = Some(0);
             return doc;
         }
         let memo_s = s.number("stopguard.slots_memo_s").unwrap_or_default();
@@ -434,7 +450,7 @@ impl Reader {
                     Ok(l) => l,
                     Err(why) => {
                         doc.why = Some(why.clone());
-                        return deficit(doc, s, Err(format!("held rows unread ({why})")));
+                        return deficit(doc, s, Err(format!("held rows unread ({why})")), Back::default());
                     }
                 }
             }
@@ -443,13 +459,13 @@ impl Reader {
         (doc.project, doc.lead) = (project.clone(), lead.clone());
         let Some(project) = project else {
             doc.why = Some("seat has no placed project".into());
-            return deficit(doc, s, Err("held rows unread (no placed project)".into()));
+            return deficit(doc, s, Err("held rows unread (no placed project)".into()), Back::default());
         };
         let union = match union {
             Ok(u) => u,
             Err(why) => {
                 doc.why = Some(why.clone());
-                return deficit(doc, s, Err(format!("held rows unread ({why})")));
+                return deficit(doc, s, Err(format!("held rows unread ({why})")), Back::default());
             }
         };
         let (mine, umbrellas) = {
@@ -468,22 +484,35 @@ impl Reader {
         // A seat whose helpers mostly wait owes no lane and is under no width: every line that asks for one more is silent.
         if let Some(said) = crate::board::finish_first(doc.running, doc.helpers_waiting, s) {
             (doc.load, doc.load_why, doc.deficit, doc.under) = (Some("OK".into()), Some(said.clone()), Some(said), Some(false));
+            doc.could = Some(0);
             return doc;
         }
         doc.nowork = if doc.bursts { None } else { nowork(&doc, &held, seat, &holds) };
-        let claimed = lane_claims(&self.root, now);
-        let lived = lived_on(&self.root, seat);
-        // One answer for the deficit's count, the owed row and `ready_rows`: the board's `may_begin`, and on top of it
-        // the three things only this reader reads, an umbrella, a lane claim and a living helper's row.
         let may_begin = |pass: &mut crate::board::StartablePass<'_>, id: &String, row: &Row| {
-            let worked = fleetd_tasks::record::normalize_id(id).unwrap_or_else(|| id.clone());
-            !holds.umbrellas.contains(id)
-                && !claimed.contains(&worked)
-                && !lived.contains(&worked)
-                && pass.may_begin(row, seat, &project, family, s, now)
+            if holds.umbrellas.contains(id) || pass.carried(row, seat, now) {
+                return Begin::No;
+            }
+            pass.may_begin(row, seat, &project, family, s, now)
         };
-        let startable: Vec<(&String, &Row)> = held.iter().copied().filter(|(id, row)| may_begin(pass, id, row)).collect();
-        let mut doc = deficit(doc, s, Ok(startable.len() as i64));
+        let mut back = Back::default();
+        let mut startable: Vec<(&String, &Row)> = Vec::new();
+        let mut ready = 0i64;
+        for &(id, row) in &held {
+            let begin = may_begin(pass, id, row);
+            ready += i64::from(begin != Begin::No);
+            back.add(begin);
+            if begin == Begin::Free {
+                startable.push((id, row));
+            }
+        }
+        let mut doc = deficit(doc, s, Ok(ready), back);
+        // A lead's queue is no load of its own, and its rows still wait for a free place: the sample counts them.
+        if is_lead {
+            let all = held_row_list(pass, &union.routed.homes, &rows, seat, &project, false, &queue);
+            let free = all.iter().filter(|(id, row)| may_begin(pass, id, row) == Begin::Free).count() as i64;
+            let own = if doc.bursts { crate::board::burst_thresholds(s) } else { crate::board::thresholds(s) }.own;
+            doc.could = own.zip(doc.running).map(|(own, running)| crate::board::could_start(free, all.len() as i64, own, running));
+        }
         (doc.owing, doc.owing_valid_until) = owing(&doc, &memo, &startable, is_lead, s);
         if doc.running.is_none() {
             return doc;
@@ -492,7 +521,7 @@ impl Reader {
         let mut ready_rows: Vec<(String, f64, String)> = Vec::new();
         for (id, row) in &rows {
             let status = fleetd_tasks::record::work_status(row).unwrap_or_default();
-            if skip.iter().any(|w| w == status) || !may_begin(pass, id, row) {
+            if skip.iter().any(|w| w == status) || may_begin(pass, id, row) != Begin::Free {
                 continue;
             }
             let priority = row.get("priority").map(py).filter(|p| !p.is_empty()).unwrap_or_else(|| "~".into());
@@ -558,7 +587,7 @@ impl Reader {
                 if int(&memo["running"]) != Some(0) {
                     return none("model lanes already consume the binding credit resource");
                 }
-                let lifetime = s.number("capacity.width_resource_fresh_s").unwrap_or_default();
+                let lifetime = 300.0_f64;
                 let record = s.path(&self.root, "planner.pace_record");
                 let name = record.file_name().and_then(|n| n.to_str()).unwrap_or_default();
                 let (pools, why) = fleetd_tasks::custodyserve::pools_reading(&self.root, now, name);
@@ -607,7 +636,7 @@ impl Reader {
         let none = |why: &str| (None, None, Some(why.to_owned()));
         let (kind, pattern) = source.split_once(':').unwrap_or((source, ""));
         let path = crate::meters::expand(&s.text("capacity.width_hardware_snapshot"));
-        let bound = s.number("capacity.width_resource_max_bytes").unwrap_or_default() as u64;
+        let bound = 1_048_576_u64;
         let held: Option<Value> = fleetd_infra::filecache::read_bounded(&path, bound).ok()
             .and_then(|bytes| fleetd_infra::json::decode(&bytes).ok());
         let Some(plan) = held.as_ref().and_then(|h| h.get("plan")).filter(|p| p.is_object()) else {
@@ -616,7 +645,7 @@ impl Reader {
         let Some(at) = plan["generated"].as_str().and_then(plan_instant) else {
             return none("hardware plan timestamp unread");
         };
-        let lifetime = s.number("capacity.width_hardware_fresh_s").unwrap_or_default();
+        let lifetime = 2100.0_f64;
         if !(0.0..lifetime).contains(&(now - at)) {
             return none("hardware plan stale or future");
         }
@@ -687,7 +716,7 @@ fn held_row_list<'a>(
 }
 
 /// The task ids a LIVE lane claim serves, one read of the claims book per reading.
-fn lane_claims(root: &Path, now: f64) -> BTreeSet<String> {
+pub(crate) fn lane_claims(root: &Path, now: f64) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     let Ok(book) = fleetd_infra::claimsbook::path(root) else { return ids };
     let Ok(raw) = fleetd_infra::filecache::read_bounded(&book, 16 << 20) else { return ids };
@@ -710,7 +739,7 @@ fn lane_claims(root: &Path, now: f64) -> BTreeSet<String> {
 /// A host that did not read, or a record that names no row, holds nothing: the owed set is then exactly what the
 /// claims book said, never less. Every id a title names is taken (`fleetd_infra::taskid::extract_task_ids`), so a
 /// helper brief that names two rows is not owed either one.
-fn lived_on(root: &Path, seat: &str) -> BTreeSet<String> {
+pub(crate) fn lived_on(root: &Path, seat: &str) -> BTreeSet<String> {
     let state = root.join("fleetd-front");
     let Ok(found) = fleetd_seats::duty::headless_helpers(root, &state, Some(seat)) else { return BTreeSet::new() };
     let mut ids = BTreeSet::new();
@@ -799,10 +828,13 @@ fn nowork(doc: &Reading, held: &[(&String, &Row)], seat: &str, holds: &Holds) ->
     (!reasons.is_empty()).then_some(NoWork::Proven(reasons))
 }
 
-fn deficit(mut doc: Reading, s: &Settings, startable: Result<i64, String>) -> Reading {
+fn deficit(mut doc: Reading, s: &Settings, startable: Result<i64, String>, back: Back) -> Reading {
     let th = if doc.bursts { crate::board::burst_thresholds(s) } else { crate::board::thresholds(s) };
     let ready = startable.as_ref().ok().copied();
-    let (load, said, _more) = crate::board::load_verdict_ready(doc.running, doc.available, doc.held, &th, doc.effective.is_none(), doc.effective, ready, doc.posture);
+    let free = ready.map(|r| r - back.in_hand - back.look);
+    doc.could = free.and_then(|r| Some(crate::board::could_start(r, doc.held?, th.own?, doc.running?)));
+    let (load, said, _more) = crate::board::load_verdict_ready(doc.running, doc.available, doc.held, &th, doc.effective.is_none(), doc.effective, ready, (free, back), doc.posture, false,
+                                                              crate::board::HeldCounts::default());
     let owed = !doc.bursts && (load == "IDLE LANES" || (load == "UNKNOWN" && doc.running.is_some() && doc.available != Some(0)));
     doc.deficit = owed.then(|| startable.err().unwrap_or_else(|| said.clone()));
     (doc.load, doc.load_why) = (Some(load), Some(said));
@@ -894,13 +926,21 @@ pub struct Width {
     /// When the pass last asked for the old lanes, and what it heard; a turn reads only this.
     old: Mutex<(f64, BTreeMap<String, String>)>,
     once: Option<Once>,
+    /// Each seat's waiting work as the last pass read it, with the moment it goes stale.
+    waiting: Mutex<Option<(f64, BTreeMap<String, SeatWaiting>)>>,
 }
 
 impl Width {
     pub fn new(root: &Path, tasks: Option<Tasks>, poster: Option<Poster>, tell: Option<fleetd_bones::bnw::Tell>) -> Width {
         Width { root: root.to_path_buf(), reader: Reader::new(root, tasks), state: Mutex::new(WidthState::default()),
                 posted: Mutex::new(BTreeSet::new()), told: Mutex::new(BTreeMap::new()), said: Mutex::new(BTreeMap::new()), poster,
-                tell, asks: None, old_lanes: None, old: Mutex::default(), once: None }
+                tell, asks: None, old_lanes: None, old: Mutex::default(), once: None, waiting: Mutex::default() }
+    }
+
+    /// Each seat's waiting work at `now`, from the width's own last pass: nothing is read here. None before a first pass
+    /// and once its reading is stale.
+    pub fn waiting(&self, now: f64) -> Option<BTreeMap<String, SeatWaiting>> {
+        hold(&self.waiting).as_ref().filter(|(until, _)| now < *until).map(|(_, seats)| seats.clone())
     }
 
     /// Wire the reader of a seat's open asks, which `room` names before the ready rows.
@@ -1037,14 +1077,19 @@ impl Width {
     /// A seat lane-fill already serves ([`lanefill_serves`]) is not DM'd its `[ACT]` line: lane-fill tells that seat once a
     /// window to start its owned rows, so a second `[ACT]` DM here would be two surfaces telling one seat the same thing
     /// (the journal's Map #12 fast cure). The lead `[FYI]` line and `WidthState::owing_facts` stay either way.
-    fn deliver_once(&self, key: &str, seat: &str, lead: Option<&str>, now: f64, render: &dyn Fn(&str) -> String) -> (String, bool) {
+    fn deliver_once(&self, key: &str, seat: &str, row: &lanes::WidthRow, now: f64, render: &dyn Fn(&str) -> String) -> (String, bool) {
         if !may_page(&self.root, seat, now) {
             return (format!("{seat} rests; nobody is paged for its work"), false);
         }
         let served = lanefill_serves(&self.root, seat);
         let mut recipients = if served { Vec::new() } else { vec![seat.to_owned()] };
+        // Keep the width calculation on the authored role; resolve its FYI at delivery, not at sampling.
+        let lead = match (&row.project, &row.lead) {
+            (Some(project), Some(lead)) => Some(fleetd_seats::team::instead(&self.root, project, lead.clone(), now)),
+            _ => row.lead.clone(),
+        };
         if let Some(l) = lead.filter(|l| !l.is_empty() && fold(l) != fold(seat) && may_page(&self.root, l, now)) {
-            recipients.push(l.to_owned());
+            recipients.push(l);
         }
         let (mut errors, mut sent) = (Vec::new(), Vec::new());
         for recipient in &recipients {
@@ -1105,7 +1150,7 @@ impl Width {
         if let Some(receipt) = previous {
             hold(&self.posted).extend(receipt.recipients.into_iter().map(|r| (key.clone(), r)));
         }
-        let (said, _whole) = self.deliver_once(&key, seat, row.lead.as_deref(), now, &|r| lanes::owing_action_text(r, seat, row, oid));
+        let (said, _whole) = self.deliver_once(&key, seat, row, now, &|r| lanes::owing_action_text(r, seat, row, oid));
         let recipients: BTreeSet<String> = hold(&self.posted).range((key.clone(), String::new())..)
             .take_while(|(k, _)| k == &key).map(|(_, r)| r.clone()).collect();
         if !recipients.is_empty() {
@@ -1122,7 +1167,7 @@ impl Width {
         let row = hold(&self.state).seats.get(seat).cloned();
         match (kind, row) {
             (Kind::Under, Some(row)) if now < row.valid_until => {
-                self.deliver_once(oid, seat, row.lead.as_deref(), now, &|r| lanes::width_action_text(r, seat, &row, oid)).0
+                self.deliver_once(oid, seat, &row, now, &|r| lanes::width_action_text(r, seat, &row, oid)).0
             }
             (Kind::Under, _) => "idle resource evidence expired".into(),
             (Kind::Owing, Some(row)) if row.owing_fresh(now) => self.owe(oid, seat, &row, now),
@@ -1228,7 +1273,7 @@ fn rests(root: &Path, s: &Settings, seat: &str, now: f64) -> Option<String> {
     match fleetd_seats::relaunchqueue::fresh_start_drain(&front_seats, seat, now, drain_h) {
         Some(fleetd_seats::relaunchqueue::FreshStartDrain::Draining { why, .. }) => return Some(why),
         Some(fleetd_seats::relaunchqueue::FreshStartDrain::Expired { .. }) => {}
-        None if fleetd_seats::relaunchqueue::promised(&front_seats, seat) => return Some("a promised restart".to_owned()),
+        None if fleetd_seats::helperdoor::pauses(&front_seats, seat) => return Some("a promised restart".to_owned()),
         None => {}
     }
     let record = crate::capacity::register_record(root, s, seat)?;
@@ -1288,8 +1333,10 @@ pub fn produce(w: &Width, ctx: &mut Ctx) -> Outcome {
         let ceilings = (s.get(crate::capacity::MEASURED_BINDS_KEY) != Value::Bool(false))
             .then(|| crate::usagefold::published_ceilings(&w.root, now));
         let mut moved = false;
+        let mut waiting = BTreeMap::new();
         for seat in &names {
             let doc = w.reader.reading_in_pass(seat, now, &s, &union, &mut pass, &mut leads, ceilings.as_ref());
+            waiting.insert(seat.clone(), SeatWaiting { project: doc.project.clone().unwrap_or_else(|| "-".into()), rows: doc.could });
             w.tell_asked(seat, &doc.asked);
             let data = doc.event();
             if w.news(seat, &data) {
@@ -1298,6 +1345,7 @@ pub fn produce(w: &Width, ctx: &mut Ctx) -> Outcome {
             }
         }
         hold(&w.said).retain(|seat, _| names.contains(seat));
+        *hold(&w.waiting) = Some((now + s.number("stopguard.slots_memo_s").unwrap_or_default(), waiting));
         if moved { Outcome::Changed } else { Outcome::Unchanged }
 }
 
@@ -1458,6 +1506,7 @@ fn wall() -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleetd_bones::lanecap_sample::{beside, free_beside_hours, sample, SampleInput, SampleSeat};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1470,8 +1519,38 @@ mod tests {
         ceiling_and_cut(tag, ceiling, words, None)
     }
 
+    // danger: reached-people: waiting work beside a free place reads 0, and nobody matches the free agent to it.
+    #[test]
+    fn three_waiting_rows_beside_one_free_place_are_three_in_the_sample_and_an_unread_one_is_unknown_never_0() {
+        let (root, doc) = ceiling_holding("waiting", Some(2), &["claude=2"], None, 5);
+        assert_eq!((doc.available, doc.could), (Some(1), Some(3)), "{doc:?}");
+        let s = Settings::load(&root).unwrap();
+        let failed = Reader::new(&root, Some(Arc::new(|| Err("the ledger did not read".into()))));
+        let unread = failed.reading("seat-a", 1_796_000_000.0, &s, &failed.union());
+        assert_eq!(unread.could, None, "{unread:?}");
+        let seats = [SampleSeat { seat: "seat-a".into(), project: "p".into(), family: "claude".into(), subs: Some(1), effective: Some(2), at: 3_600.0 }];
+        let row = |rows: Option<i64>| {
+            let waiting = BTreeMap::from([("seat-a".to_owned(), SeatWaiting { project: "p".into(), rows })]);
+            sample(&SampleInput { now: 3_600.0, seats: &seats, verdict: &|_: &str| None, families: &[],
+                                  memo_s: 300.0, gone_after_s: None, waiting: Some(&waiting) })
+        };
+        let (read, lost) = (row(doc.could), row(unread.could));
+        assert_eq!((&read["waiting"], &read["waiting_seats"]), (&json!({"p": 3}), &json!({"seat-a": 3})), "{read}");
+        assert_eq!(lost["waiting"], json!({"p": null}), "{lost}");
+        let hour = |row: &Value| free_beside_hours(&row.to_string(), 0.0).remove(0);
+        assert_eq!((hour(&read).ready_beside_free_min, hour(&read).peak_ready, hour(&read).unknown), (1, 3, 0));
+        assert_eq!((hour(&lost).ready_beside_free_min, hour(&lost).unknown), (0, 1));
+        assert_eq!((beside(lost.get("seats"), lost.get("waiting"), None), beside(read.get("seats"), read.get("waiting"), Some("p"))), (None, Some(true)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The fixture with the main-seat pace's lane cut `cut` = (lanes, seconds from now) standing in the pass's state file.
     fn ceiling_and_cut(tag: &str, ceiling: Option<u64>, words: &[&str], cut: Option<(u64, f64)>) -> (PathBuf, Reading) {
+        ceiling_holding(tag, ceiling, words, cut, 3)
+    }
+
+    /// The same fixture with `held` open rows of the seat's own.
+    fn ceiling_holding(tag: &str, ceiling: Option<u64>, words: &[&str], cut: Option<(u64, f64)>, held: u32) -> (PathBuf, Reading) {
         let root = std::env::temp_dir().join(format!("g5-width-ceil-{tag}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&root);
         let (state, proj) = (root.join(".state"), root.join("proj-p"));
@@ -1488,7 +1567,7 @@ mod tests {
         let seat = json!({"lanes_cap": 2, "lanes_used": 1, "lanes_ceiling": ceiling, "ceiling_source": "mode claude SIP: 1 lane for 7 seats"});
         std::fs::write(state.join("rulehost/seat-facts.json"), json!({"v": 1, "at": now - 5.0, "max_age_s": 900.0, "seats": {"seat-a": seat}}).to_string()).unwrap();
         let mut rows = BTreeMap::new();
-        for n in 1..=3 {
+        for n in 1..=held {
             let id = format!("task/{n}");
             rows.insert(id.clone(), Arc::new(json!({"id": id, "owner": "seat-a", "status": "open", "project": "p", "ts": 1_795_000_000.0}).as_object().unwrap().clone()));
         }

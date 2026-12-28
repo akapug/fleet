@@ -21,6 +21,8 @@ const TAIL_PROBE_BYTES: usize = 64;
 /// The words a NO ANSWER row's `detail` carries when the kept client's socket read or write gave up.
 pub const SOCKET_TIMEOUT: &str = "i/o timeout";
 
+pub const CLIENT_REFUSED: &str = "client_refused";
+
 fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
@@ -506,7 +508,7 @@ fn read_unanswered(path: &Path, now: f64) -> Value {
             for r in cached.lines.iter().chain(cached.trailing.iter()) {
                 let t = r.ts_ms / 1000.0;
                 first = Some(first.map_or(t, |f| f.min(t)));
-                if t >= cutoff {
+                if t >= cutoff && r.why != CLIENT_REFUSED {
                     rows.push(r.clone());
                 }
             }
@@ -595,6 +597,26 @@ mod never_written_tests {
         assert_eq!(read_unanswered(&dir.join("l.jsonl"), now)["state"], "UNKNOWN", "it was written once");
         std::fs::create_dir_all(dir.join("m.jsonl")).unwrap();
         assert_eq!(read_unanswered(&dir.join("m.jsonl"), now)["state"], "UNKNOWN", "it does not read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_refused_rows_are_excluded_while_real_no_answers_still_count() {
+        let dir = std::env::temp_dir().join(format!("fleetd-unanswered-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hooks-unanswered.jsonl");
+        let (now, ts) = (1_798_342_000.0, 1_798_341_990_000.0);
+        let r1 = json!({"event": "fleet chat search", "ts": ts, "why": "client_refused", "detail": "no seat key", "waited_ms": 0});
+        let r2 = json!({"event": "PreToolUse", "ts": ts, "why": "client_refused", "seat": "alpha", "waited_ms": 0});
+        std::fs::write(&path, format!("{r1}\n{r2}\n")).unwrap();
+        let z = read_unanswered(&path, now);
+        assert_eq!((&z["windows"]["m60"]["all"], &z["windows"]["m60"]["verbs"], &z["windows"]["m60"]["hooks"]), (&json!(0), &json!(0), &json!(0)), "{z}");
+        let v = json!({"event": "fleet chat search", "ts": ts + 1000.0, "why": "route_no_answer", "detail": "read: EOF"});
+        let h = json!({"event": "PreToolUse", "ts": ts + 2000.0, "why": "hook_unavailable", "seat": "alpha"});
+        std::fs::write(&path, format!("{r1}\n{r2}\n{v}\n{h}\n")).unwrap();
+        let m = read_unanswered(&path, now);
+        assert_eq!((&m["windows"]["m60"]["all"], &m["windows"]["m60"]["verbs"], &m["windows"]["m60"]["hooks"]), (&json!(2), &json!(1), &json!(1)), "{m}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

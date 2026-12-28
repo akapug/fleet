@@ -14,25 +14,25 @@ use crate::owner_writes::{
     plain_text as prose_arg, read_json_obj_or_empty, set_setting, settings_product, trim_s as trim_str, verb_refused,
     write_atomic_bytes, write_json_atomic, WriteRes,
 };
-use crate::settings::{WINDOW_LENGTHS, WINDOW_TTL};
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_seats::lifecycle::parse_until;
 use fleetd_seats::wake::rest;
 use fleetd_store::registry_bindings::registry_paths;
 use fleetd_store::settings::products::Product;
 use fleetd_store::settings::products_write::SetOpts;
-use fleetd_store::settings::rungs::{is_shipped, rungs_after, RUNGS_KEY};
 use fleetd_store::settings::{cli::parse_cli_value, shipmode, val};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_ALLOW_KEYS: &[&str] = &["models.rank_gap"];
+pub(crate) const DEFAULT_ALLOW_KEYS: &[&str] = &["models.rank_gap"];
 const OWNER_REST_LABEL: &str = "the owner door's rest";
 
 pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<String, Value>) -> Option<(u16, Value)> {
     let res = match path {
+        "/api/owner/guard" => crate::guards_page::post(store, payload),
+        "/api/owner/outward" => crate::outward::post(store, payload),
         "/api/owner/break-glass" => store.break_glass("press", payload.clone()).map_err(|why| e400(format!("Not done: {why}."))),
         "/api/owner/land/keep" => crate::veto::post_keep(store, payload),
         "/api/owner/land/take-out" => crate::veto::post_take_out(store, payload),
@@ -78,15 +78,18 @@ fn lock_rel(store: &DecisionStore, rel: &str) -> Result<fleetd_infra::fs::LockGu
 /// The seat domain a hand-ender acts through, over this door's roots, with the machine DM door the wall door's
 /// take-back posts its one row through (the front binds the same door to its seats duty).
 fn seat_duty(store: &DecisionStore) -> fleetd_seats::SeatsDuty {
-    let chat = fleetd_chat::store::ChatStore::new(store.chat_dir(), store.state_root());
-    let door = chat.clone();
+    let door = fleetd_chat::store::ChatStore::new(store.chat_dir(), store.state_root());
     let tell = move |to: &str, text: &str, key: &str| -> Result<(), String> {
-        let seed = fleetd_chat::agreement::load_machine_seed(&door).map_err(|e| format!("the machine key does not read: {e}"))?;
         let lane = door.resolve_dm_target(&fleetd_chat::store::dm_room(to)).map_err(|e| e.to_string())?;
-        fleetd_chat::post::machine_row(&door, &lane, "bones", text, seed.as_ref(), Some(key)).map(|_| ()).map_err(|e| e.to_string())
+        post_room(&door, &lane, text, key)
     };
     fleetd_seats::SeatsDuty::new(store.global_dir(), store.state_root(), Some(store.chat_dir().to_path_buf()))
         .with_seat_tell(std::sync::Arc::new(tell))
+}
+/// One keyed machine row into a room.
+fn post_room(door: &fleetd_chat::store::ChatStore, room: &str, text: &str, key: &str) -> Result<(), String> {
+    let seed = fleetd_chat::agreement::load_machine_seed(door).map_err(|e| format!("the machine key does not read: {e}"))?;
+    fleetd_chat::post::machine_row(door, room, "bones", text, seed.as_ref(), Some(key)).map(|_| ()).map_err(|e| e.to_string())
 }
 fn base_state(baseline: &Map<String, Value>, p: &str) -> &'static str { if baseline.get(p).and_then(Value::as_str) == Some("off") { "off" } else { "on" } }
 fn save_loo(store: &DecisionStore, doc: &Value, row: &Value) -> Result<(), (u16, Value)> {
@@ -362,19 +365,46 @@ fn post_projects_team(store: &DecisionStore, payload: &Map<String, Value>) -> Wr
     };
     if !valid_name_word(name) { return Err(e400("name, expect (the version the card showed) and a reason are required")); }
     let (add, remove, role) = (parse_word_list(payload, "add")?, parse_word_list(payload, "remove")?, parse_word_list(payload, "role")?);
-    if add.is_empty() && remove.is_empty() && role.is_empty() { return Err(e400("nothing to change: add, remove or role")); }
+    let stand_ins = match payload.get("stand_ins").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let places = v.as_object().ok_or_else(|| e400("stand_ins holds a name for each place"))?;
+            let mut names: Vec<&str> = places.values().filter_map(Value::as_str).filter(|n| !n.is_empty()).collect();
+            names.dedup();
+            Some(if names.is_empty() { "none".to_owned() } else { names.join(",") })
+        }
+    };
+    let take_back = opt_bool(payload, "take_back", "take_back must be true or false")?.unwrap_or(false);
+    if add.is_empty() && remove.is_empty() && role.is_empty() && stand_ins.is_none() && !take_back { return Err(e400("nothing to change: add, remove, role or stand_ins")); }
     let roles: Vec<String> = parse_seat_role_pairs(&role, "role")?.into_iter().map(|(s, r)| format!("{s}:{r}")).collect();
     let no_lead = match payload.get("no_lead") { None | Some(Value::Null) => false, Some(Value::Bool(b)) => *b, Some(_) => return Err(e400("no_lead must be true or false")) };
     let global = store.global_dir();
     let policy = team::home_policy(global).map_err(e503)?;
     // A team the reader cannot read (malformed) is replaced from no members; the writer checks the version it carries.
-    let base = team::team_of(global, name, &policy).ok().flatten().map(|t| t.members).unwrap_or_default();
-    let members = team::edit(&base, &add, &remove, &roles).map_err(e400)?;
-    let write = TeamWrite { key: name, expect: i64::try_from(expect).unwrap_or(i64::MAX), members: &members, by: store.owner_name(), reason: &reason, no_lead, apply: true, lock_wait: std::time::Duration::from_secs(2) };
+    let now = team::team_of(global, name, &policy).ok().flatten();
+    let before = now.as_ref().and_then(|t| t.said.get("before")).and_then(Value::as_array).cloned();
+    let base = now.map(|t| t.members).unwrap_or_default();
+    let (members, no_lead) = if take_back {
+        let before = before.ok_or_else(|| e400("There is no earlier team to go back to."))?;
+        let none = !before.iter().any(|m| m["role"] == "lead");
+        (before, none)
+    } else {
+        let mut members = team::edit(&base, &add, &remove, &roles).map_err(e400)?;
+        stand_ins.map_or(Ok(()), |names| team::name_stand_ins(global, name, &mut members, &names)).map_err(e400)?;
+        (members, no_lead)
+    };
+    let write = TeamWrite { key: name, expect: i64::try_from(expect).unwrap_or(i64::MAX), members: &members, by: store.owner_name(), reason: &reason, no_lead, wish: None, apply: true, lock_wait: std::time::Duration::from_secs(2) };
     match team::write_team(global, &write, &policy) {
         Ok(done) => {
-            let v = done.team.v;
-            Ok(json!({"ok": true, "name": name, "team_v": v, "team": {"v": v, "members": done.team.members}, "lines": team::diff(&base, &done.team.members), "said": format!("Updated team for {name} to v{v}.")}))
+            let (v, did) = (done.team.v, crate::pages_people_trace::team_press::did(&base, &done.team.members));
+            // Named in it, each agent of the team, and each taken off it, reads it at its next step, past the bundle of notices.
+            let named: BTreeSet<&str> = base.iter().chain(&done.team.members).filter_map(|m| m["seat"].as_str()).collect();
+            let named = named.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" ");
+            let text = format!("[FYI] [TEAM] {} {did} in {name}. fleet team {name} shows the team. {named}", store.owner_name());
+            let chat = fleetd_chat::store::ChatStore::new(store.chat_dir(), store.state_root());
+            let told = post_room(&chat, &team::room_of(global, name), &text, &format!("team/{name}@{v}"));
+            let untold = told.err().map_or_else(String::new, |why| format!(" The agents were not told: {why}."));
+            Ok(json!({"ok": true, "name": name, "team_v": v, "team": {"v": v, "members": done.team.members}, "lines": team::diff(&base, &done.team.members), "said": format!("You {did}.{untold}")}))
         }
         Err(WriteRefusal::Stale { now, said }) => Err((409, json!({"error": format!("team version conflict: {said}"), "code": "stale", "team_v": now}))),
         Err(WriteRefusal::Invalid(why)) => Err(e400(why)),
@@ -521,8 +551,13 @@ fn press_start(store: &DecisionStore, guard: fleetd_infra::fs::LockGuard, seat: 
     };
     match ask_seat_verb(store, &["seat", action, seat], "Not done") {
         Ok((0, words)) if action == "relaunch" && [": queued", ": already queued"].iter().any(|w| words.contains(w)) => took(queued_said(store, seat)),
-        Ok((0, _)) => {
+        Ok((0, words)) => {
             store.note_started(seat);
+            // An expert whose time had ended: his press opened it again, to a new end.
+            if let Some((_, end)) = words.split_once(fleetd_seats::duty::OPEN_UNTIL) {
+                let end = store.owner_time(end.lines().next().unwrap_or_default());
+                return took(format!("{seat} is open again until {end}, with the goal it had. It is starting where it left off."));
+            }
             took(if action == "resume" { format!("{seat} is starting where it left off. Its state here changes once it is up.") } else { format!("{seat} is restarting: a new process, the same conversation. Its state here changes once it is up.") })
         }
         Ok((_, words)) if action == "resume" && words.contains(&format!("{seat} {}", fleetd_seats::duty::ALREADY_LIVE)) => {
@@ -563,27 +598,30 @@ fn rest_words(rec: &rest::RestRecord, owners: &[String]) -> String {
 /// its own words when it is not proven that the turn ended, which the page folds under Details.
 fn rested(seat: &str, at: &Value) -> (String, Option<String>) {
     let (did, sure) = match str_f(at, "outcome").unwrap_or_default() {
-        "stopped" => ("Its program was not running.", true),
-        "idle" => ("It was between turns. Its program stays open.", true),
-        "interrupted" => ("Its turn was ended. Its program stays open.", true),
-        "held" => ("It was already frozen, and stays so.", true),
-        "frozen" => ("Its turn could not be ended, so its program is frozen.", true),
+        "stopped" => ("Its program was not running; Resume starts it.", true),
+        "idle" => ("It was between turns. Its program stays open, and you can still talk to it.", true),
+        "interrupted" => ("Its turn was ended. Its program stays open, and you can still talk to it.", true),
+        "held" => ("Its program was already frozen and stays so: it cannot answer.", true),
+        "frozen" => ("Its turn could not be ended, so its program is frozen: it cannot answer.", true),
         _ => ("It is not known that its turn has ended, so it may still be burning. Details says why.", false),
     };
     let label = format!("{OWNER_REST_LABEL}: ");
     let why = arr_clone(at.get("notes")).iter().filter_map(Value::as_str).chain(str_f(at, "sentence")).chain(str_f(at, "said"))
         .map(|w| w.strip_prefix(&label).unwrap_or(w)).collect::<Vec<_>>().join("\n");
-    (format!("{seat} is at rest, and nothing wakes it until its rest ends. {did}"), (!sure && !why.is_empty()).then_some(why))
+    (format!("{seat} is at rest: messages of agents do not wake it until its rest ends. {did}"), (!sure && !why.is_empty()).then_some(why))
 }
 
-/// A verb's refusal for the page. Words it does not show are kept in [`crate::seat_refusal::KEPT_IN`], which it then names.
+/// A verb's refusal for the page. One it does not know is kept whole in [`crate::seat_refusal::KEPT_IN`], and the page's keeper is told.
 fn said_refused(store: &DecisionStore, words: &[&str], (not_done, own): (&str, bool), said: &str) -> (u16, Value) {
     let (why, keep) = crate::seat_refusal::plain(said, own);
     let kept = if keep {
         let row = json!({"ts": now_ts(), "verb": words, "said": said});
-        match append_jsonl(&store.state_root().join(crate::seat_refusal::KEPT_IN), &row) {
-            Ok(()) => format!(". Its full words are the last line of {} on the hub: ask an agent to read them", crate::seat_refusal::KEPT_IN),
-            Err(_) => ", and its full words could not be kept. Ask an agent to run the same command".to_owned(),
+        let filed = append_jsonl(&store.state_root().join(crate::seat_refusal::KEPT_IN), &row).is_ok();
+        let whole = if filed { format!("its whole words are among the last lines of {} in the front's state folder", crate::seat_refusal::KEPT_IN) } else { "its whole words could not be kept".to_owned() };
+        match store.tell_keeper(&format!("the owner pressed `{}` on the console and was refused: {why}. {whole}. Cure what stopped him, and give this refusal its sentence in seat_refusal.rs.", words.join(" "))) {
+            Some(keeper) => format!(". {keeper}, who keeps this page, has been told"),
+            None if filed => ". The whole answer is kept on the hub".to_owned(),
+            None => ". The whole answer could not be kept".to_owned(),
         }
     } else { String::new() };
     verb_refused(format!("{not_done}: {why}{kept}."))
@@ -710,7 +748,9 @@ fn rename_said(seat: &str, new: &str, apply: bool, words: &str) -> String {
 
 fn post_seat_rename(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (seat, new) = (trim_str(payload.get("seat")), trim_str(payload.get("new")));
-    if !valid_word_token(seat) || !valid_word_token(new) { return Err(e400("seat and new must be valid seat names")); }
+    if !valid_word_token(seat) || !valid_word_token(new) {
+        return Err(e400("Each name must start with an English letter or digit. Use 1 to 64 letters, digits, dots, underscores or hyphens, with no two dots together."));
+    }
     let apply = opt_bool(payload, "apply", "apply is true or false")?.unwrap_or(false);
     let mut words = vec!["seat", "rename", seat, new];
     if apply { words.push("--apply"); }
@@ -742,6 +782,9 @@ pub(crate) fn broken_list(raw: &str) -> bool {
 }
 
 fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+    if payload.contains_key("member") { return crate::spend::press(store, payload); }
+    // A press of the Choices page names the version he saw.
+    if payload.contains_key("expected") { return crate::choices_page::press(store, &settings_product(store)?, payload); }
     let (key, because) = (trim_str(payload.get("key")), prose_arg(payload.get("because"), 2000).ok_or_else(|| e400("key, value (as the verb takes it) and because are required"))?);
     if !valid_word_token(key) { return Err(e400("key, value (as the verb takes it) and because are required")); }
     let raw = match payload.get("value") {
@@ -755,12 +798,18 @@ fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
         Some(Value::String(p)) if valid_word_token(p.trim()) => Some(p.trim()),
         _ => return Err(e400("project is a project name")),
     };
+    // A mistyped name would keep a value that no project ever reads. A computer that lists no projects is not asked.
+    if let Some(name) = project {
+        let listed = read_json_opt(&store.global_dir().join("registry.json"), store.max_bytes()).map_err(e503)?;
+        if listed.as_ref().and_then(|(doc, _)| doc["projects"].as_object()).is_some_and(|all| !all.contains_key(name)) {
+            return Err(e400(format!("No project here is named {name}. Nothing was changed.")));
+        }
+    }
     let mut product = settings_product(store)?;
     product.projects_root = Some(fleet_home_root(store).unwrap_or(store.state_root()).to_path_buf());
     let held = product.cat.resolve_key(key).and_then(|k| product.cat.entry(k));
     let grant = held.and_then(|e| e.get("authority")).and_then(|a| a.get("write")).and_then(val::Value::as_str);
-    let window = key == WINDOW_TTL && project.is_none() && WINDOW_LENGTHS.iter().any(|n| n.to_string() == raw);
-    if let Some(grant) = grant.filter(|_| !window) {
+    if let Some(grant) = grant {
         return Err((400, json!({"error": format!("{key} steers who may do what ({grant}): set it with `fleet settings set`"), "code": "not_at_this_door"})));
     }
     if held.is_none() && !allowed_door_settings_keys(store)?.contains(key) {
@@ -781,11 +830,8 @@ fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
     let canon = product.cat.resolve_key(key).unwrap_or(key);
     let prior = fleetd_store::settings::swings::changes_of(&product.changes_path(), product.name, canon, project);
     let (value, unchanged) = set_setting(store, &product, key, &value, &opts)?;
-    if window {
-        let span = match value.as_u64() { Some(0) => crate::render::window_span(0), n => format!("for {}", crate::render::window_span(n.unwrap_or_default())) };
-        return Ok(json!({"ok": true, "key": key, "value": value, "said": format!("The next window you approve can write {span}. Windows approved before keep the end they have.")}));
-    }
-    let said = unchanged.unwrap_or_else(|| format!("Set {key}.{}", if kind == "words" { left_the_list(&before, &reads()) } else { String::new() }));
+    // The verb's own line speaks of its options; he pressed a button.
+    let said = unchanged.map(|_| format!("{key} already had this value{}. Nothing was changed.", project.map_or_else(String::new, |p| format!(" for {p}")))).unwrap_or_else(|| format!("Set {key}{}.{}", project.map_or_else(String::new, |p| format!(" for {p} only")), if kind == "words" { left_the_list(&before, &reads()) } else { String::new() }));
     let gone = if ended && !ends() { " Its end time is gone: it stays until somebody changes it." } else { "" };
     let default = product.cat.entry(canon).and_then(|e| e.get("default")).map_or(Value::Null, val::to_serde);
     let same = |held: &Value| match (held.as_f64(), value.as_f64()) { (Some(a), Some(b)) => a == b, _ => *held == value };
@@ -936,8 +982,9 @@ fn post_node(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     };
     match action {
         "down" => node_down(verb, node),
+        "up" => node_up(verb, node),
         "free" => node_free(verb, node, trim_str(payload.get("reason"))),
-        _ => Err(e400("action is free or down")),
+        _ => Err(e400("action is free, down or up")),
     }
 }
 
@@ -960,12 +1007,23 @@ fn verb_line(answer: &Option<(i64, String)>) -> String {
     }
 }
 
-/// `fab down NODE`: the box is powered off and reads down until `fab up` brings it back.
+/// `fab down NODE`: the box is powered off and reads down until `up` brings it back.
 fn node_down(verb: &crate::live::OwnerVerb, node: &str) -> WriteRes {
     match verb(&["down", node]) {
         None => Err((503, json!({"error": format!("Outcome UNKNOWN: `fab down {node}` did not answer in time. Read the Nodes page again before pressing twice."), "code": "unknown"}))),
         Some((0, _)) => Ok(json!({"ok": true, "said": format!("{node} is down.")})),
         Some((_, said)) => Err(verb_refused(format!("Not done: {}", first_line(&said)))),
+    }
+}
+
+/// `up`: the way back from `down`. `fab up` ends the hold only on a box that is on and ready, so `fab wake` powers it on first;
+/// a box that was kept on, or that has no wake to send, is judged by `fab up` alone.
+fn node_up(verb: &crate::live::OwnerVerb, node: &str) -> WriteRes {
+    let woken = verb(&["wake", node]);
+    match (&woken, verb(&["up", node])) {
+        (_, Some((0, _))) => Ok(json!({"ok": true, "said": format!("{node} is on and takes work again.")})),
+        (None, _) | (_, None) => Err((503, json!({"error": format!("Outcome UNKNOWN: fab did not answer in time for {node}. Read the Machines page again before pressing twice."), "code": "unknown"}))),
+        (_, up) => Err(verb_refused(format!("Not done: {node} still takes no work — wake: {}; up: {}", verb_line(&woken), verb_line(&up)))),
     }
 }
 
@@ -988,7 +1046,9 @@ fn node_free(verb: &crate::live::OwnerVerb, node: &str, reason: &str) -> WriteRe
         || cleared.as_ref().is_some_and(|c| c.as_ref().is_some_and(|(rc, _)| *rc == 0));
     let said = answers.iter().map(|(door, said)| format!("{door}: {said}")).collect::<Vec<_>>().join("; ");
     if took {
-        return Ok(json!({"ok": true, "said": format!("{node}: {said}")}));
+        // The door that had nothing to end is no news once the other ended the hold.
+        let did = [Some(&returned), cleared.as_ref()].into_iter().flatten().filter(|a| a.as_ref().is_some_and(|(rc, _)| *rc == 0)).map(verb_line).collect::<Vec<_>>().join("; ");
+        return Ok(json!({"ok": true, "said": format!("{node}: {did}")}));
     }
     if returned.is_none() || matches!(cleared, Some(None)) {
         return Err((503, json!({"error": format!("Outcome UNKNOWN: no node verb answered a way to free {node}. Read the Nodes page again before pressing twice."), "code": "unknown"})));
@@ -1000,9 +1060,7 @@ fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
     let (name, action) = (trim_str(payload.get("name")), trim_str(payload.get("action")));
     if !matches!(action, "on" | "off") { return Err(e400("name (an optional control) and action on|off are required")); }
     let expected = opt_bool(payload, "expected", "expected must be true or false")?;
-    let spec = TOGGLES.iter().find(|t| t.name == name);
-    let hook_member = name.strip_prefix("hook.").filter(|r| !r.is_empty() && valid_word_token(r));
-    if spec.is_none() && hook_member.is_none() { return Err(e400(format!("{name} is not an optional control"))); }
+    let Some(spec) = TOGGLES.iter().find(|t| t.name == name) else { return Err(e400(format!("{name} is not an optional control"))) };
     // The writer takes the file's lock; the version refuses a write another settings write came before.
     let product = settings_product(store)?;
     let version = product.version().map_err(e503)?;
@@ -1013,15 +1071,9 @@ fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
         return Err(e409(format!("{name} changed since the page read it; nothing was set"), "stale"));
     }
     let on = action == "on";
-    let (key, value) = match (spec, hook_member) {
-        (Some(spec), _) => (spec.key, spec.on_str.map_or(json!(on), |word| json!(if on { word } else { "off" }))),
-        (None, member) => {
-            let member = member.filter(|m| is_shipped(&product.cat, m)).ok_or_else(|| verb_refused("unknown toggle".into()))?;
-            (RUNGS_KEY, rungs_after(&product.cat, &cur["value"], member, on).map_err(verb_refused)?)
-        }
-    };
+    let value = spec.on_str.map_or(json!(on), |word| json!(if on { word } else { "off" }));
     let because = prose_arg(payload.get("because"), 2000).unwrap_or_else(|| "owner switch at his door".into());
-    set_setting(store, &product, key, &value, &SetOpts { because: &because, expected_version: Some(version), ends_elsewhere: true, ..SetOpts::default() })?;
+    set_setting(store, &product, spec.key, &value, &SetOpts { because: &because, expected_version: Some(version), ends_elsewhere: true, ..SetOpts::default() })?;
     let after = read_toggle(store, name).map_err(|(_, why)| e503(why))?;
     let enabled = after["toggles"][name]["enabled"].as_bool().unwrap_or(on);
     Ok(json!({"ok": true, "said": format!("{name} is {}.", if enabled { "on" } else { "off" }), "toggles": after["toggles"]}))

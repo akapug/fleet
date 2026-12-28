@@ -1,8 +1,9 @@
 //! Seat references in raw overrides, not effective defaults, paths or recorded authors.
-//! Reuse the settings writer for both directions. Never recreate a timer or overwrite a later edit.
+//! Reuse the settings writer for both directions. Never recreate a timer or overwrite a later edit. A timed word moves with
+//! its end: the value and what stands after it are relabelled in one write, and the end stays.
 //! identity.add, the write grant on a key that names a reader or route, is asked only when the write would add one: a
 //! write that only relabels the renamed seat ([`relabels`]) passes on settings.set alone. Every other key grant
-//! (tool_secrets.grant, seats.manage) is asked, relabel or not.
+//! (tool_secrets.grant, seats.manage) is asked, relabel or not. The owner's press on his own page is not asked for settings.set.
 //! The plan answers each grant ([`SeatSetting::grants`]) with the check the write itself makes, and refuses none: the
 //! rename's dry run says what is and is not held, and its apply refuses before the first write while one is not.
 use super::{catalog, products, timed, val, wordgrammar, Expected, Product, SetOpts, Value, WriteErr, WriteResult};
@@ -14,12 +15,22 @@ pub struct SeatSetting {
     before: Value,
     after: Value,
     count: usize,
+    /// The end this key's timed write holds, when it holds one.
+    end: Option<End>,
     caller: serde_json::Value,
     /// The relabel this write is, `old` to `new`; the undo's are swapped.
     old: String,
     new: String,
     /// Every grant this write asks of the planning caller, as [`SeatSetting::ask`] answered it.
     grants: Vec<Grant>,
+}
+
+/// A timed key's record as it stands, and what it falls back to before and after this write.
+struct End {
+    record: Value,
+    prior: Option<Value>,
+    after: Option<Value>,
+    until: String,
 }
 
 /// One grant a seat-rename write asks of its caller, answered by the check the write itself makes ([`SeatSetting::apply`]).
@@ -36,6 +47,8 @@ pub enum GrantAnswer {
     Held,
     /// Not held, and not asked: the write only relabels the renamed seat ([`relabels`]).
     Relabel,
+    /// Not held, and not asked: the renaming is a press on the owner's signed-in page.
+    OwnerPress,
     /// Not held: the write refuses with these words.
     Missing(String),
 }
@@ -96,11 +109,18 @@ fn change(value: &mut Value, old: &str, new: &str) -> usize {
     }
 }
 
+/// What a seat rename found in the two products' files: the writes it would make ([`SeatSetting`]), and the plan lines for keys it leaves as they are.
+pub struct RenamePlan {
+    pub changes: Vec<SeatSetting>,
+    pub retired: Vec<String>,
+}
+
 impl SettingsDuty {
-    pub fn plan_seat_rename(&self, old: &str, new: &str, caller: &serde_json::Value) -> Result<Vec<SeatSetting>, String> {
+    pub fn plan_seat_rename(&self, old: &str, new: &str, caller: &serde_json::Value) -> Result<RenamePlan, String> {
         if old.is_empty() || new.is_empty() { return Err("seat rename needs both names".into()); }
         let gate = CallerGate::from_caller(caller, self.fold());
         let mut changes = Vec::new();
+        let mut retired = Vec::new();
         for name in ["fleet", "fab"] {
             let Some(product) = self.fold().get(name) else { continue };
             let (doc, why) = products::read_file_fresh(&product.own_path);
@@ -117,36 +137,65 @@ impl SettingsDuty {
                 }
             }
             let timers = doc.get(timed::RECORDS);
+            // What a timed write names with no value in the file has nothing to move with its end.
             if let Some(timers) = timers {
                 let Value::Object(records) = timers else { return Err(format!("{name} settings: invalid {}", timed::RECORDS)) };
                 for (key, rec) in records {
-                    if change(&mut rec.clone(), old, new) != 0 { return Err(format!("{name} settings {key} is timed; resolve its timer before renaming")); }
+                    if doc.get(key).is_none() && change(&mut rec.clone(), old, new) != 0 { return Err(format!("{name} settings {key} is timed; resolve its timer before renaming")); }
                 }
             }
+            let now = Product::now_secs();
             for (key, before) in fields {
                 if key == timed::RECORDS || key == "set_by" { continue; }
                 let mut after = before.clone();
-                let count = change(&mut after, old, new);
+                let mut count = change(&mut after, old, new);
+                let mut end = None;
+                if let Some(record) = timers.and_then(|t| t.get(key)) {
+                    let prior = timed::restore_prior_pyjson(record);
+                    let mut renamed = prior.clone();
+                    count += renamed.as_mut().map_or(0, |value| change(value, old, new));
+                    if count == 0 && change(&mut record.clone(), old, new) == 0 { continue; }
+                    // Only an end that reads and belongs to this value moves with it: any other is a person's to write.
+                    let view = timed::view(&doc, key, now);
+                    let Some(until) = view.until.or(view.ended).filter(|_| count > 0) else {
+                        return Err(format!(
+                            "{name} settings {key} is timed; resolve its timer before renaming: its end does not read as this \
+                             value's. Run `{name} settings set {key} '{}' --because TEXT`, then `fleet seat rename {old} {new} --apply`",
+                            val::repr_py(&after)
+                        ));
+                    };
+                    end = Some(End { record: record.clone(), prior, after: renamed, until });
+                }
                 if count == 0 { continue; }
-                if timers.is_some_and(|t| t.get(key).is_some()) { return Err(format!("{name} settings {key} is timed; resolve its timer before renaming")); }
-                let entry = product.cat.entry(key).ok_or_else(|| format!("{name} settings {key} is not a canonical key"))?;
+                let Some(entry) = product.cat.entry(key) else {
+                    if let Some(why) = product.cat.retired_why(key) {
+                        retired.push(format!("{name} settings {key}: IGNORED (retired: {why}); `{name} settings revert {key} --because TEXT` ends it"));
+                        continue;
+                    }
+                    return Err(format!("{name} settings {key} is not a canonical key"));
+                };
                 if let Some(why) = catalog::value_error(key, &after, entry, Some(&product.state_root))
                     .or_else(|| catalog::write_error_against(key, Some(before), &after, entry))
                     .or_else(|| wordgrammar::refusal(key, Some(entry), before, &after)) {
                     return Err(format!("{name} settings {key}: {why}"));
                 }
-                let mut setting = SeatSetting { product: product.clone(), key: key.clone(), before: before.clone(), after, count, caller: caller.clone(), old: old.into(), new: new.into(), grants: Vec::new() };
+                let mut setting = SeatSetting { product: product.clone(), key: key.clone(), before: before.clone(), after, count, end, caller: caller.clone(), old: old.into(), new: new.into(), grants: Vec::new() };
                 setting.grants = setting.ask(&gate);
                 changes.push(setting);
             }
         }
-        Ok(changes)
+        Ok(RenamePlan { changes, retired })
     }
 }
 
 impl SeatSetting {
     pub fn product_name(&self) -> &'static str { self.product.name }
-    pub fn count_line(&self) -> String { format!("{} settings {}: {}", self.product.name, self.key, self.count) }
+    pub fn count_line(&self) -> String {
+        let line = format!("{} settings {}: {}", self.product.name, self.key, self.count);
+        let Some(end) = &self.end else { return line };
+        let back = end.after.as_ref().map_or_else(|| "its default".to_owned(), val::repr_py);
+        format!("{line}; its end {} stays, and it falls back then to {back}", end.until)
+    }
 
     /// The grants this write asked of the planning caller, each answered by the check [`Self::apply`] makes.
     pub fn grants(&self) -> &[Grant] { &self.grants }
@@ -156,13 +205,14 @@ impl SeatSetting {
     fn ask(&self, gate: &CallerGate<'_>) -> Vec<Grant> {
         let (name, key) = (self.product.name, self.key.as_str());
         let what = format!("{name} settings {key}");
-        let set = if gate.has_cap("settings.set") { GrantAnswer::Held } else { GrantAnswer::Missing(format!("{name} {key} requires settings.set")) };
+        let set = if gate.has_cap("settings.set") { GrantAnswer::Held } else if fleetd_infra::duty::is_owner_press(&self.caller) { GrantAnswer::OwnerPress } else { GrantAnswer::Missing(format!("{name} {key} requires settings.set")) };
         let mut grants = vec![Grant { capability: "settings.set".to_owned(), what: what.clone(), answer: set }];
         let own = self.product.cat.authority_of(key).and_then(|auth| auth.get("write")).and_then(Value::as_str).filter(|cap| !cap.is_empty());
         if let Some(cap) = own {
             let answer = match gate.admit_key(&self.product, key) {
                 Ok(()) => GrantAnswer::Held,
-                Err(_) if cap == RELABEL_GRANT && relabels(&self.before, &self.after, &self.old, &self.new) => GrantAnswer::Relabel,
+                // A timed write whose value stands still moves only what stands after its end.
+                Err(_) if cap == RELABEL_GRANT && (relabels(&self.before, &self.after, &self.old, &self.new) || self.before == self.after) => GrantAnswer::Relabel,
                 Err(why) => GrantAnswer::Missing(format!("{name} {why}")),
             };
             grants.push(Grant { capability: cap.to_owned(), what, answer });
@@ -182,11 +232,22 @@ impl SeatSetting {
     /// Return the exact inverse, with the same grant checks and raw-value comparison as the move.
     pub fn apply(mut self, settings: &SettingsDuty) -> Result<Self, String> {
         let gate = CallerGate::from_caller(&self.caller, settings.fold());
-        let because = format!("relabel {} -> {} by seat rename", self.old, self.new);
-        let opts = SetOpts { because: &because, pin: true, ..Default::default() };
+        let mut because = format!("relabel {} -> {} by seat rename", self.old, self.new);
+        // The newest reason is the one a reader shows beside the end, so the timed write's own stays in it.
+        if self.end.is_some() {
+            let (_, why) = self.product.last_set(&self.key, None);
+            if !why.is_empty() { because = format!("{because}; it stands: {why}"); }
+        }
+        let opts = SetOpts { because: &because, pin: true, ends_elsewhere: self.end.is_some(), ..Default::default() };
         let admit = |key: &str| self.admit(&gate, key);
-        match self.product.set_key_inner(&self.key, self.after.clone(), &gate.seat, &opts, &admit, Some(Expected::RawOverride(&self.before))) {
+        match self.product.set_key_inner(&self.key, self.after.clone(), &gate.seat, &opts, super::WriteAdmit { key: &admit, value: None }, Some(self.end.as_ref().map_or(Expected::RawOverride(&self.before), |end| Expected::Timed { before: &self.before, record: &end.record, after: end.after.as_ref() }))) {
             Ok(WriteResult::Wrote { .. }) => {
+                if let Some(end) = &mut self.end {
+                    // The record as this write left it, so the undo compares what stands now.
+                    let (doc, _) = products::read_file_fresh(&self.product.own_path);
+                    end.record = doc.as_ref().and_then(|d| d.get(timed::RECORDS)).and_then(|r| r.get(&self.key)).cloned().unwrap_or(Value::Null);
+                    std::mem::swap(&mut end.prior, &mut end.after);
+                }
                 std::mem::swap(&mut self.before, &mut self.after);
                 std::mem::swap(&mut self.old, &mut self.new);
                 Ok(self)
@@ -210,11 +271,11 @@ mod tests {
         let path = root.join("settings.json");
         let duty = SettingsDuty::with_homes(&root, None);
         let caller = json!({"name":"keeper","capabilities":["seats.manage","settings.set"]});
-        let plan = || duty.plan_seat_rename("old-seat", "new-seat", &caller);
+        let plan = || duty.plan_seat_rename("old-seat", "new-seat", &caller).map(|p| p.changes);
         let seed = |doc: serde_json::Value| fs::write(&path, doc.to_string()).unwrap();
         seed(json!({"mood.lead_seat":"old-seat"}));
         // A caller without settings.set gets a plan that says so, and its write refuses with the same words.
-        let unheld = duty.plan_seat_rename("old-seat", "new-seat", &json!({"capabilities":["seats.manage"]})).unwrap().pop().unwrap();
+        let unheld = duty.plan_seat_rename("old-seat", "new-seat", &json!({"capabilities":["seats.manage"]})).unwrap().changes.pop().unwrap();
         let missing = GrantAnswer::Missing("fleet mood.lead_seat requires settings.set".to_owned());
         assert_eq!(unheld.grants(), [Grant { capability: "settings.set".to_owned(), what: "fleet settings mood.lead_seat".to_owned(), answer: missing }]);
         assert!(unheld.apply(&duty).err().unwrap_or_default().contains("mood.lead_seat requires settings.set"));
@@ -233,6 +294,36 @@ mod tests {
         assert!(fs::read_to_string(&path).unwrap().contains("another-seat"));
         seed(json!({"mood.lead_seat":"different",(timed::RECORDS):{"mood.lead_seat":{"prior":"old-seat"}}}));
         assert!(plan().err().unwrap().contains("mood.lead_seat is timed"));
+        // A timed word moves with its end: the value and what stands after it take the new name, the end stays, and the
+        // undo puts both back.
+        let (key, far) = ("pa_hint.grep_hint_seats", "2099-01-01T00:00:00Z");
+        let held = json!({(key):["old-seat","third"],(timed::RECORDS):{(key):{"value":["old-seat","third"],"until":far,"prior":["old-seat"],"prior_present":true}}});
+        seed(held.clone());
+        let change = plan().unwrap().pop().unwrap();
+        assert!(change.count_line().contains(far) && change.count_line().contains("new-seat"), "{}", change.count_line());
+        let undo = change.apply(&duty).unwrap();
+        let file = || -> serde_json::Value { serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap() };
+        let now = file();
+        assert_eq!(now[key], json!(["new-seat","third"]));
+        assert_eq!(now[timed::RECORDS][key], json!({"value":["new-seat","third"],"until":far,"prior":["new-seat"],"prior_present":true}));
+        undo.apply(&duty).unwrap();
+        assert_eq!((&file()[key], &file()[timed::RECORDS]), (&held[key], &held[timed::RECORDS]));
+        let row = json!({"ts":"2026-12-01T00:00:00Z","product":"fleet","op":"set","key":key,"change":[["old-seat","third"],["old-seat","third"]],"who":"keeper","why":"trial run for a day"});
+        fs::write(root.join("settings-changes.jsonl"), format!("{}\n", row)).unwrap();
+        seed(held.clone());
+        plan().unwrap().pop().unwrap().apply(&duty).unwrap();
+        let now = file();
+        assert_eq!(now[key], json!(["new-seat","third"]), "the relabel stands");
+        assert_eq!(now[timed::RECORDS][key]["until"], json!(far), "the end stays");
+        seed(json!({"land.red_minutes_cap_per_day":"old-seat"}));
+        let left = duty.plan_seat_rename("old-seat", "new-seat", &caller).unwrap();
+        assert!(left.changes.is_empty(), "the retired key is left as it is: {} changes", left.changes.len());
+        assert_eq!(left.retired.len(), 1, "{}", left.retired.join(" "));
+        assert!(left.retired[0].contains("land.red_minutes_cap_per_day") && left.retired[0].contains("retired:"), "{}", left.retired[0]);
+        assert!(left.retired[0].contains("settings revert land.red_minutes_cap_per_day --because"), "{}", left.retired[0]);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap()["land.red_minutes_cap_per_day"], json!("old-seat"), "nothing was written");
+        seed(json!({"made.up.key.without.catalog":"old-seat"}));
+        assert!(plan().err().unwrap().contains("made.up.key.without.catalog is not a canonical key"));
         seed(json!({"seats.name_families":["old-seat=duck"]}));
         assert!(plan().err().unwrap().contains("family or provider"));
         fs::remove_dir_all(root).unwrap();
@@ -267,14 +358,14 @@ mod tests {
         assert_eq!(read(), held);
         // A relabel that also adds a word, or that swaps in a third name, is refused.
         for forged in [&["codex", "seat:new-seat:local-model", "router"][..], &["codex", "seat:third-seat:local-model"]] {
-            let mut change = duty.plan_seat_rename("old-seat", "new-seat", &caller).unwrap().pop().unwrap();
+            let mut change = duty.plan_seat_rename("old-seat", "new-seat", &caller).unwrap().changes.pop().unwrap();
             change.after = words(forged);
             let refusal = change.apply(&duty).err().unwrap();
             assert!(refusal.contains("identity.add"), "{refusal}");
             assert_eq!(read(), held);
         }
         // The pure relabel moves without identity.add, its undo moves it back, and the ledger names each as a relabel.
-        let undo = duty.plan_seat_rename("old-seat", "new-seat", &caller).unwrap().pop().unwrap().apply(&duty).unwrap();
+        let undo = duty.plan_seat_rename("old-seat", "new-seat", &caller).unwrap().changes.pop().unwrap().apply(&duty).unwrap();
         assert_eq!(read(), words(&["codex", "seat:new-seat:local-model"]));
         undo.apply(&duty).unwrap();
         assert_eq!(read(), held);
@@ -301,7 +392,7 @@ mod tests {
         let duty = SettingsDuty::with_homes(&root, None);
         let caller = json!({"name":"keeper","capabilities":["seats.manage","settings.set"]});
         fs::write(&path, json!({"tool_secrets.age_recipients":["old-seat"]}).to_string()).unwrap();
-        let change = duty.plan_seat_rename("old-seat", "new-seat", &caller).unwrap().pop().unwrap();
+        let change = duty.plan_seat_rename("old-seat", "new-seat", &caller).unwrap().changes.pop().unwrap();
         let grant = change.grants().iter().find(|g| g.capability == "tool_secrets.grant").cloned();
         assert!(matches!(grant.as_ref().map(|g| &g.answer), Some(GrantAnswer::Missing(why)) if why.contains("tool_secrets.age_recipients")), "{grant:?}");
         let refusal = change.apply(&duty).err().unwrap_or_default();

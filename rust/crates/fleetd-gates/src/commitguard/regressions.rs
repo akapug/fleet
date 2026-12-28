@@ -78,7 +78,7 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
         if unconditional.contains(&install::canon(path)) {
             continue;
         }
-        if no_repository(path) {
+        if guardhooks::no_repository(path) {
             gone += 1;
         } else if expected(path, &recorded) {
             todo.insert(install::canon(path));
@@ -110,14 +110,6 @@ pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, 
 
 fn process_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
-}
-
-/// Whether `path` holds no repository: neither a HEAD nor an object store in its `.git` (or in itself, for a bare one).
-/// The guard record keeps a link for every clone ever armed, scratch ones too, and nobody can commit or push in a folder
-/// that is gone or whose `.git` was emptied. A worktree's `.git` file is another read error than "not found".
-fn no_repository(path: &Path) -> bool {
-    [".git/HEAD", ".git/objects", "HEAD"].iter()
-        .all(|name| matches!(std::fs::metadata(path.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
 }
 
 /// Whether the repository at `path` is one the guard is expected in: on the installer's record (by canonical top),

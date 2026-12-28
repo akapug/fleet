@@ -1,0 +1,38 @@
+● The last step is done. Ending.
+9 background updates waiting while this panel is open
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Background work is running
+  The following will stop when you exit:
+  subagent · background item 1
+  subagent · background item 2
+  subagent · background item 3
+  subagent · background item 4
+  subagent · background item 5
+  subagent · background item 6
+  subagent · background item 7
+  subagent · background item 8
+  subagent · background item 9
+  shell · background item 10
+  shell · background item 11
+  shell · background item 12
+  monitor · background item 13
+  shell · background item 14
+  shell · background item 15
+  shell · background item 16
+  shell · background item 17
+  monitor · background item 18
+  monitor · background item 19
+  shell · background item 20
+  shell · background item 21
+  shell · background item 22
+  shell · background item 23
+  shell · background item 24
+  shell · background item 25
+  scheduled task · runs once in 15h · scheduled item 26: read the same
+                measureme…
+  scheduled task · runs once in 15h · scheduled item 27: read the same
+                …
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+  enter to confirm · esc to cancel

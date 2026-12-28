@@ -11,6 +11,8 @@ const CLK_TCK: f64 = 100.0;
 pub struct ResidentSettings {
     pub read_window_s: f64,
     pub read_mbps: f64,
+    /// `stack.hub.resident_cores`: the bar on the processor time of the resident itself, in cores.
+    pub cores: f64,
     /// `stack.hub.hook_start_grace_s` (default 420): kernel age of a resident unit's oldest live process before
     /// `resident read rate` is judged, keeping post-start warm-up bursts out of the window (0 = from start).
     pub read_warmup_s: f64,
@@ -35,22 +37,23 @@ impl Default for ResidentSettings {
 
 /// One process's paired `(status VmRSS kB, smaps_rollup Rss kB)` read between two reads of its own start ticks.
 type ResidentProcMem = (Option<u64>, Option<u64>);
-/// One process's paired `(rchar, wchar)` from `/proc/<pid>/io` read between two reads of its own start ticks.
+/// One process's paired disk `(read, written)` bytes from `/proc/<pid>/io` read between two reads of its own start ticks.
 type ResidentProcIo = (Option<u64>, Option<u64>);
-/// Per-process `(pid, start_ticks) -> (rchar, wchar)` map for one resident unit look.
+/// Per-process `(pid, start_ticks) -> (read, written)` map for one resident unit look.
 type ResidentProcIoMap = BTreeMap<(u32, u64), ResidentProcIo>;
 type ChildrenCpuLook = BTreeMap<(u32, u64), (String, Option<u64>)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidentUnitSample {
     pub identity: Option<Vec<(u32, u64)>>,
-    pub rchar: Option<u64>,
+    pub read_bytes: Option<u64>,
     pub rss_kb: Option<u64>,
     pub smaps_rss_kb: Option<u64>,
-    pub wchar: Option<u64>,
+    /// The resident's processes' summed disk writes, from the same /proc/<pid>/io read as `read_bytes`; None where it did not read, never a zero. The `resident write rate` item's counter.
+    pub write_bytes: Option<u64>,
     #[allow(clippy::type_complexity)]
     pub procs: Option<BTreeMap<(u32, u64), (Option<u64>, Option<u64>)>>,
-    /// Per-process `(pid, start_ticks) -> (rchar, wchar)` read between two reads of that process's own start ticks so a
+    /// Per-process `(pid, start_ticks) -> (read, written)` bytes read between two reads of that process's own start ticks so a
     /// short-lived helper churning in the unit never drops or resets a stable resident's IO counter series. `None` only
     /// for legacy struct literals.
     #[allow(clippy::type_complexity)]
@@ -58,6 +61,9 @@ pub struct ResidentUnitSample {
     /// Per-process `(pid, start_ticks) -> (script, cpu ticks so far)` of every process of the unit's cgroup but the front itself: the utime+stime of the ONE `/proc/<pid>/stat` read the identity already takes, beside the script from `/proc/<pid>/cmdline`.
     #[allow(clippy::type_complexity)]
     pub proc_cpu: Option<BTreeMap<(u32, u64), (String, Option<u64>)>>,
+    /// `(pid, start_ticks) -> (cpu ticks so far, None)` of the unit's processes whose parent is outside it.
+    #[allow(clippy::type_complexity)]
+    pub own_cpu: Option<BTreeMap<(u32, u64), (Option<u64>, Option<u64>)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,12 +93,12 @@ pub struct ResidentGrowth {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckChildrenSample {
     pub runs: u64,
-    pub rchar: u64,
-    pub wchar: u64,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
     pub unknown_io: u64,
     pub fallback_runs: u64,
     pub by_label: BTreeMap<String, u64>,
-    /// (rchar, wchar) of the commands this process itself ran to their end (`fleetd_infra::child::reaped_io`).
+    /// Disk (read, written) bytes of the commands this process itself ran to their end (`fleetd_infra::child::reaped_io`).
     pub own: (u64, u64),
 }
 
@@ -101,8 +107,8 @@ impl CheckChildrenSample {
         let mut out = Self::default();
         for row in rows {
             out.runs = out.runs.saturating_add(row.runs);
-            out.rchar = out.rchar.saturating_add(row.rchar);
-            out.wchar = out.wchar.saturating_add(row.wchar);
+            out.read_bytes = out.read_bytes.saturating_add(row.read_bytes);
+            out.write_bytes = out.write_bytes.saturating_add(row.write_bytes);
             out.unknown_io = out.unknown_io.saturating_add(row.unknown_io);
             out.fallback_runs = out.fallback_runs.saturating_add(row.fallback_runs);
             if row.runs > 0 {
@@ -146,6 +152,7 @@ pub struct ResidentState {
     pub last_call_usec: Option<BTreeMap<String, u64>>,
     pub resident_read: Option<ResidentRateMap>,
     pub resident_write: Option<ResidentRateMap>,
+    pub resident_cpu: Option<ResidentRateMap>,
     pub resident_growth: Option<BTreeMap<String, ResidentGrowth>>,
     pub call_cores: Option<(f64, Option<f64>, usize, Option<usize>)>,
     pub cores: usize,
@@ -321,6 +328,34 @@ fn rate_of_procs(
     (Some(total_bytes / span), max_proc_span)
 }
 
+/// Unbroken per-unit episode of a per-process map (`proc_io` or `own_cpu`): resets on missing/empty looks or a full
+/// process-set turnover so a restarted or temporarily unreadable resident never inherits a dead or stale PID's rate.
+fn unbroken_proc_series<'a>(
+    ring: &'a [(f64, BTreeMap<String, ResidentUnitSample>)],
+    unit: &str,
+    pick: fn(&ResidentUnitSample) -> Option<&ResidentProcIoMap>,
+) -> Vec<(f64, &'a ResidentProcIoMap)> {
+    let mut series: Vec<(f64, &ResidentProcIoMap)> = Vec::new();
+    for (at, map) in ring {
+        let Some(got) = map.get(unit).and_then(pick) else {
+            series.clear();
+            continue;
+        };
+        if got.is_empty() {
+            series.clear();
+            continue;
+        }
+        if series
+            .last()
+            .is_some_and(|(_, prev)| !prev.keys().any(|k| got.contains_key(k)))
+        {
+            series.clear();
+        }
+        series.push((*at, got));
+    }
+    series
+}
+
 fn mbps_of_procs(
     rows: &[(f64, &ResidentProcIoMap)],
     since: f64,
@@ -403,6 +438,7 @@ impl ResidentState {
             let mut read = BTreeMap::new();
             let mut write = BTreeMap::new();
             let mut growth = BTreeMap::new();
+            let mut cpu = BTreeMap::new();
             for (unit, cur_sample) in res {
                 let since = now - settings.read_window_s;
                 let read_since = since.max(unit_read_warm_from(
@@ -412,24 +448,7 @@ impl ResidentState {
                     settings.read_warmup_s,
                 ));
                 if cur_sample.proc_io.is_some() {
-                    let mut series: Vec<(f64, &ResidentProcIoMap)> = Vec::new();
-                    for (at, map) in &self.ring {
-                        let Some(got) = map.get(unit).and_then(|s| s.proc_io.as_ref()) else {
-                            series.clear();
-                            continue;
-                        };
-                        if got.is_empty() {
-                            series.clear();
-                            continue;
-                        }
-                        if series
-                            .last()
-                            .is_some_and(|(_, prev)| !prev.keys().any(|k| got.contains_key(k)))
-                        {
-                            series.clear();
-                        }
-                        series.push((*at, got));
-                    }
+                    let series = unbroken_proc_series(&self.ring, unit, |s| s.proc_io.as_ref());
                     read.insert(unit.clone(), mbps_of_procs(&series, read_since, |(r, _)| r));
                     let current = series.last().is_some_and(|(_, cur)| {
                         if !cur.values().any(|&(_, w)| w.is_some()) {
@@ -468,13 +487,19 @@ impl ResidentState {
                     let column = |f: fn(&ResidentUnitSample) -> Option<u64>| -> Vec<(f64, Option<u64>)> {
                         series.iter().map(|(at, s)| (*at, f(s))).collect()
                     };
-                    read.insert(unit.clone(), mbps_of(&column(|s| s.rchar), read_since));
-                    let wchar_rows = column(|s| s.wchar);
-                    let current = wchar_rows.last().is_some_and(|(_, w)| w.is_some());
+                    read.insert(unit.clone(), mbps_of(&column(|s| s.read_bytes), read_since));
+                    let write_rows = column(|s| s.write_bytes);
+                    let current = write_rows.last().is_some_and(|(_, w)| w.is_some());
                     write.insert(
                         unit.clone(),
-                        if current { mbps_of(&wchar_rows, since) } else { (None, None, 0.0) },
+                        if current { mbps_of(&write_rows, since) } else { (None, None, 0.0) },
                     );
+                }
+
+                if cur_sample.own_cpu.is_some() {
+                    let own = unbroken_proc_series(&self.ring, unit, |s| s.own_cpu.as_ref());
+                    let (ticks, span) = rate_of_procs(&own, read_since, |(t, _)| t);
+                    cpu.insert(unit.clone(), (ticks.map(|t| t / CLK_TCK), None, span));
                 }
 
                 let cur_procs = sample_procs(cur_sample);
@@ -591,11 +616,13 @@ impl ResidentState {
             }
             self.resident_read = Some(read);
             self.resident_write = Some(write);
+            self.resident_cpu = (!cpu.is_empty()).then_some(cpu);
             self.resident_growth = Some(growth);
             self.derive_children_cpu(snap.at, res, settings);
         } else {
             self.resident_read = None;
             self.resident_write = None;
+            self.resident_cpu = None;
             self.resident_growth = None;
             self.children_cpu = None;
         }
@@ -736,8 +763,8 @@ impl ResidentState {
         const MIN_RATE_SAMPLES: usize = 2;
         let span_s = last_at - first_at;
         if self.check_ring.len() >= MIN_RATE_SAMPLES && span_s > 0.0 && span_s.is_finite() {
-            let delta_r = last.rchar.saturating_sub(first.rchar);
-            let delta_w = last.wchar.saturating_sub(first.wchar);
+            let delta_r = last.read_bytes.saturating_sub(first.read_bytes);
+            let delta_w = last.write_bytes.saturating_sub(first.write_bytes);
             let window_runs = last.runs.saturating_sub(first.runs);
             let window_unknown_io = last.unknown_io.saturating_sub(first.unknown_io);
             let window_fallback_runs = last.fallback_runs.saturating_sub(first.fallback_runs);
@@ -779,16 +806,17 @@ impl ResidentState {
         let mut out = Vec::new();
         let need = settings.read_window_s / 2.0;
         let io_items = [
-            ("resident read rate", &self.resident_read, settings.read_mbps, false),
-            ("resident write rate", &self.resident_write, settings.write_mbps, true),
+            ("resident read rate", &self.resident_read, settings.read_mbps, false, "MB/s"),
+            ("resident write rate", &self.resident_write, settings.write_mbps, true, "MB/s"),
+            ("resident processor time", &self.resident_cpu, settings.cores, false, "cores"),
         ];
-        for (name, table, bar_mbps, write) in io_items {
+        for (name, table, bar_mbps, write, of) in io_items {
             let Some(table) = table else { continue };
             let measured: Vec<(&String, f64, f64)> = table
                 .iter()
                 .filter_map(|(u, (mbps, _, span))| (*span >= need).then_some((u, (*mbps)?, *span)))
                 .collect();
-            let bar = format!("< {} MB/s", fmt_g(bar_mbps));
+            let bar = format!("< {} {of}", fmt_g(bar_mbps));
             let worst = measured.iter().copied().reduce(|best, row| if row.1 > best.1 { row } else { best });
             let Some((unit, mbps, span)) = worst else {
                 let msg = if !write && settings.read_warmup_s > 0.0 {
@@ -820,7 +848,7 @@ impl ResidentState {
             out.push(StackItem::new(
                 name,
                 state,
-                format!("{unit} {mbps:.1} MB/s over {}m ({coverage})", (span / 60.0) as i64),
+                format!("{unit} {mbps:.1} {of} over {}m ({coverage})", (span / 60.0) as i64),
                 bar,
             ));
         }
@@ -922,7 +950,7 @@ impl ResidentState {
             };
             out.push(
                 StackItem::new("children cpu", state, reading, bar).from_source(
-                    "stack.hub.resident_slice cgroup.procs; /proc/<pid>/stat utime+stime; /proc/<pid>/cmdline",
+                    "fleet.slice cgroup.procs; /proc/<pid>/stat utime+stime; /proc/<pid>/cmdline",
                 ),
             );
         }
@@ -1107,13 +1135,14 @@ mod resident_growth_tests {
                 unit.to_string(),
                 ResidentUnitSample {
                     identity: Some(ids),
-                    rchar: Some(0),
+                    read_bytes: Some(0),
                     rss_kb,
                     smaps_rss_kb,
-                    wchar: Some(0),
+                    write_bytes: Some(0),
                     procs: Some(procs),
                     proc_io: None,
                     proc_cpu: None,
+                    own_cpu: None,
                 },
             );
         }
@@ -1185,7 +1214,7 @@ mod resident_growth_tests {
             .unwrap();
             std::fs::write(pdir.join("status"), format!("VmRSS:\t{kb} kB\n")).unwrap();
             std::fs::write(pdir.join("smaps_rollup"), format!("Rss:\t{kb} kB\n")).unwrap();
-            std::fs::write(pdir.join("io"), "rchar: 100\nwchar: 50\n").unwrap();
+            std::fs::write(pdir.join("io"), "read_bytes: 100\nwchar: 50\n").unwrap();
         }
         std::fs::write(proc_root.join("uptime"), "12345.67 999.00\n").unwrap();
         let sampled = look::sample_residents(&manager, &proc_root, &LookSettings::defaults()).unwrap();
@@ -1524,6 +1553,7 @@ mod resident_growth_tests {
         let settings = ResidentSettings {
             read_window_s: 600.0,
             read_mbps: 2.0,
+            cores: 1.5,
             read_warmup_s: 0.0,
             write_mbps: 2.0,
             growth_window_s: 3600.0,
@@ -1543,13 +1573,14 @@ mod resident_growth_tests {
                 FRONT.to_string(),
                 ResidentUnitSample {
                     identity: Some(vec![(10, 100)]),
-                    rchar: Some(rchar),
-                    wchar: Some(wchar),
+                    read_bytes: Some(rchar),
+                    write_bytes: Some(wchar),
                     rss_kb: Some(100_000),
                     smaps_rss_kb: Some(100_000),
                     procs: Some(BTreeMap::from([((10, 100), (Some(100_000), Some(100_000)))])),
                     proc_io: Some(BTreeMap::from([((10, 100), (Some(rchar), Some(wchar)))])),
                     proc_cpu: None,
+                    own_cpu: None,
                 },
             )])),
             call_usec: None,
@@ -1572,8 +1603,8 @@ mod resident_growth_tests {
             1600.0,
             CheckChildrenSample {
                 runs: 5,
-                rchar: 1800 * mb,
-                wchar: 600 * mb,
+                read_bytes: 1800 * mb,
+                write_bytes: 600 * mb,
                 unknown_io: 1,
                 fallback_runs: 0,
                 by_label: BTreeMap::from([
@@ -1606,6 +1637,7 @@ mod resident_growth_tests {
         let settings = ResidentSettings {
             read_window_s: 600.0,
             read_mbps: 2.0,
+            cores: 1.5,
             read_warmup_s: 0.0,
             write_mbps: 2.0,
             growth_window_s: 3600.0,
@@ -1627,8 +1659,8 @@ mod resident_growth_tests {
             CheckChildrenSample::from_rows(&[fleetd_infra::child::CheckChildIo {
                 label: "editcheck".into(),
                 runs: 0,
-                rchar: 0,
-                wchar: 0,
+                read_bytes: 0,
+                write_bytes: 0,
                 unknown_io: 0,
                 fallback_runs: 3,
                 last_fallback_reason: Some("no_user_bus"),
@@ -1653,8 +1685,8 @@ mod resident_growth_tests {
             CheckChildrenSample::from_rows(&[fleetd_infra::child::CheckChildIo {
                 label: "editcheck".into(),
                 runs: 2,
-                rchar: 600 * mb,
-                wchar: 120 * mb,
+                read_bytes: 600 * mb,
+                write_bytes: 120 * mb,
                 unknown_io: 0,
                 fallback_runs: 4,
                 last_fallback_reason: Some("unit_not_started"),

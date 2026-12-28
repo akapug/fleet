@@ -1,12 +1,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use fleetd_infra::filecache::{AppendProbe, FileStamp, StatCache};
 use fleetd_infra::fs::{open_no_follow, replace_unsynced, LockGuard, ReplaceOptions};
 use fleetd_infra::pyjson;
 use fleetd_infra::time::UtcTimestamp;
@@ -33,15 +34,14 @@ pub const HARNESS_WORDS: &[&str] = &[
     "FLEET_MODEL_FAMILY",
 ];
 
-const LEDGER_MAX_KEY: &str = "inject.ledger_max_bytes";
+const INJECT_LEDGER_MAX_BYTES: u64 = 5_242_880;
+const ARRIVAL_CAP_PEER: i64 = 5500;
 const INJECT_ENABLED_KEY: &str = "inject.enabled";
 const SEEN_TTL: Duration = Duration::from_secs(7 * 86400);
 const REPEAT_WINDOW_TURNS: i64 = 8;
 const SUBS_KEEP: usize = 16;
 const REPLAY_AGE_S: f64 = 3600.0;
-/// The moment ledger's rotation point is a setting: `moment.ledger_max_bytes`, shipped default
-/// [`MOMENT_LEDGER_DEFAULT_MAX`], rotating to `.1` as the inject ledger does.
-const MOMENT_LEDGER_MAX_KEY: &str = "moment.ledger_max_bytes";
+/// The moment ledger's rotation point: 5 MiB, rotating to `.1` as the inject ledger does.
 const MOMENT_LEDGER_DEFAULT_MAX: u64 = 5 * 1024 * 1024;
 const LEDGER_PROTOCOL: i64 = 1;
 const LEDGER_WRITER: &str = "fleetd";
@@ -1163,6 +1163,15 @@ pub(crate) fn heard_state_owes(seen_dir: &Path, session: &str) -> Option<String>
     text(d.get("state_owes")).filter(|d| !d.is_empty())
 }
 
+/// The digest of what this context last heard in the owner notice's place; None at a context's start.
+pub(crate) fn posture_notice_digest(seen_dir: &Path, session: &str) -> Option<String> {
+    let path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)));
+    if session.is_empty() || crate::sessionstart::reset_pending(&path) {
+        return None;
+    }
+    said_at(read_doc(&path)?.get("posture_notice")).map(|(digest, _)| digest)
+}
+
 pub(crate) fn heard_posture_notice(
     seen_dir: &Path,
     session: &str,
@@ -1760,123 +1769,46 @@ fn census_read(path: &Path) -> (i64, BTreeMap<String, i64>) {
 }
 
 const PROMPT_CENSUS_CACHE_CAP: usize = 16;
-const PROMPT_CENSUS_PROBE: usize = 64;
-/// Nanoseconds per second for comparing POSIX `(sec, nsec)` timestamps in `i128` against
-/// `unix_now_ns()` without truncation or overflow.
-const NANOS_PER_SEC: i128 = 1_000_000_000;
-type PromptCensusStamp = (u64, u64, u64, i128, i128);
 
-struct PromptCensusEntry {
-    stamp: PromptCensusStamp,
-    head_probe: [u8; PROMPT_CENSUS_PROBE],
-    head_len: u8,
-    tail_probe: [u8; PROMPT_CENSUS_PROBE],
-    tail_len: u8,
+struct PromptCensusVal {
+    probe: AppendProbe,
     turns: i64,
     df: BTreeMap<String, i64>,
-    approx_bytes: usize,
 }
 
-static PROMPT_CENSUS_CACHE: OnceLock<Mutex<Vec<(PathBuf, PromptCensusEntry)>>> = OnceLock::new();
+static PROMPT_CENSUS_CACHE: OnceLock<Mutex<StatCache<PathBuf, PromptCensusVal>>> = OnceLock::new();
 
-fn prompt_census_cache() -> &'static Mutex<Vec<(PathBuf, PromptCensusEntry)>> {
-    PROMPT_CENSUS_CACHE.get_or_init(Default::default)
-}
-
-fn prompt_census_stamp(meta: &fs::Metadata) -> Option<PromptCensusStamp> {
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let mtime_ns = i128::from(meta.mtime())
-        .checked_mul(NANOS_PER_SEC)?
-        .checked_add(i128::from(meta.mtime_nsec()))?;
-    let ctime_ns = i128::from(meta.ctime())
-        .checked_mul(NANOS_PER_SEC)?
-        .checked_add(i128::from(meta.ctime_nsec()))?;
-    Some((meta.dev(), meta.ino(), meta.size(), mtime_ns, ctime_ns))
-}
-
-fn prompt_census_probes(bytes: &[u8]) -> ([u8; PROMPT_CENSUS_PROBE], u8, [u8; PROMPT_CENSUS_PROBE], u8) {
-    let mut head = [0u8; PROMPT_CENSUS_PROBE];
-    let head_len = bytes.len().min(PROMPT_CENSUS_PROBE);
-    head[..head_len].copy_from_slice(&bytes[..head_len]);
-    let mut tail = [0u8; PROMPT_CENSUS_PROBE];
-    let tail_len = bytes.len().min(PROMPT_CENSUS_PROBE);
-    tail[..tail_len].copy_from_slice(&bytes[bytes.len() - tail_len..]);
-    (head, head_len as u8, tail, tail_len as u8)
-}
-
-fn verify_prompt_census_probes(
-    path: &Path,
-    expected_stamp: PromptCensusStamp,
-    head: &[u8],
-    tail: &[u8],
-) -> std::io::Result<bool> {
-    let mut f = open_no_follow(path, OpenOptions::new().read(true), true)?;
-    let meta = f.metadata()?;
-    if prompt_census_stamp(&meta) != Some(expected_stamp) {
-        return Ok(false);
-    }
-    let size = meta.len();
-    if (head.len() as u64) > size || (tail.len() as u64) > size {
-        return Ok(false);
-    }
-    let mut got_head = [0u8; PROMPT_CENSUS_PROBE];
-    if !head.is_empty() {
-        f.read_exact(&mut got_head[..head.len()])?;
-        if &got_head[..head.len()] != head {
-            return Ok(false);
-        }
-    }
-    if !tail.is_empty() {
-        let start = size - tail.len() as u64;
-        f.seek(SeekFrom::Start(start))?;
-        let mut got_tail = [0u8; PROMPT_CENSUS_PROBE];
-        f.read_exact(&mut got_tail[..tail.len()])?;
-        if &got_tail[..tail.len()] != tail {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+fn prompt_census_cache() -> &'static Mutex<StatCache<PathBuf, PromptCensusVal>> {
+    PROMPT_CENSUS_CACHE.get_or_init(|| Mutex::new(StatCache::new(PROMPT_CENSUS_CACHE_CAP)))
 }
 
 fn evict_prompt_census_cache(path: &Path) {
     if let Some(cache) = PROMPT_CENSUS_CACHE.get() {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
     }
 }
 
 fn put_prompt_census_cache(
     path: PathBuf,
-    stamp: PromptCensusStamp,
+    stamp: FileStamp,
     bytes: &[u8],
     turns: i64,
     df: BTreeMap<String, i64>,
 ) {
-    let (head_probe, head_len, tail_probe, tail_len) = prompt_census_probes(bytes);
+    let probe = AppendProbe::from_bytes(stamp, bytes);
     let df_bytes: usize = df
         .keys()
         .map(|k| k.capacity().saturating_add(std::mem::size_of::<(String, i64)>()))
         .sum();
-    let approx_bytes = path
+    let cost = path
         .as_os_str()
         .len()
         .saturating_add(df_bytes)
-        .saturating_add(std::mem::size_of::<PromptCensusEntry>());
-    let mut held = prompt_census_cache().lock().unwrap_or_else(|e| e.into_inner());
-    fleetd_infra::filecache::hold_newest(&mut held, PROMPT_CENSUS_CACHE_CAP, (
-        path,
-        PromptCensusEntry {
-            stamp,
-            head_probe,
-            head_len,
-            tail_probe,
-            tail_len,
-            turns,
-            df,
-            approx_bytes,
-        },
-    ), |a, b| a.0 == b.0);
+        .saturating_add(std::mem::size_of::<PromptCensusVal>());
+    prompt_census_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(path, stamp, PromptCensusVal { probe, turns, df }, cost);
 }
 
 /// Process-wide heap census reading for the bounded stat-keyed `prompt-census.json` cache.
@@ -1890,11 +1822,8 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     .bound(PROMPT_CENSUS_CACHE_CAP);
     match PROMPT_CENSUS_CACHE.get() {
         Some(m) => vec![base.read(m, |r, held| {
-            let bytes: usize = held
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(PathBuf, PromptCensusEntry)>())
-                .saturating_add(held.iter().map(|(_, e)| e.approx_bytes).sum::<usize>());
-            r.entries(held.len()).bytes(bytes as u64)
+            r.entries(held.len())
+                .bytes(held.shallow_bytes().saturating_add(held.total_bytes()) as u64)
         })],
         None => vec![base.entries(0).bytes(0)],
     }
@@ -1909,38 +1838,22 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
 /// truer (`fleetd_infra::filecache`, `Census::load_cached` and `reply_cache` trust only a stamp that
 /// was already settled when they read it).
 fn census_read_cached(path: &Path) -> (i64, BTreeMap<String, i64>) {
-    let Some(stamp) = fs::symlink_metadata(path).ok().and_then(|m| prompt_census_stamp(&m)) else {
+    let Some(stamp) = FileStamp::of_file(path) else {
         evict_prompt_census_cache(path);
         return census_read(path);
     };
     let candidate = {
         let mut held = prompt_census_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, _)| p == path) {
-            if held[pos].1.stamp == stamp {
-                let entry = held.remove(pos);
-                let out = (
-                    entry.1.head_probe,
-                    entry.1.head_len,
-                    entry.1.tail_probe,
-                    entry.1.tail_len,
-                    entry.1.turns,
-                    entry.1.df.clone(),
-                );
-                held.push(entry);
-                Some(out)
-            } else {
-                held.remove(pos);
+        match held.get_matching(path, &stamp) {
+            Some(entry) => Some((entry.probe.clone(), entry.turns, entry.df.clone())),
+            None => {
+                held.remove(path);
                 None
             }
-        } else {
-            None
         }
     };
-    if let Some((head, head_len, tail, tail_len, turns, df)) = candidate {
-        if matches!(
-            verify_prompt_census_probes(path, stamp, &head[..head_len as usize], &tail[..tail_len as usize]),
-            Ok(true)
-        ) {
+    if let Some((probe, turns, df)) = candidate {
+        if probe.matches_exact(path, stamp) {
             return (turns, df);
         }
         evict_prompt_census_cache(path);
@@ -1982,8 +1895,8 @@ fn record_census(state_dir: &Path, substance: &str) {
     let out = json!({"v": 1, "turns": turns, "df": df});
     let text = format!("{}\n", pyjson::dumps_indented(&pyjson::PyJson::from(&out), 2));
     if replace_unsynced(&path, text.as_bytes(), ReplaceOptions { mode: 0o644 }).is_ok() {
-        match fs::symlink_metadata(&path).ok().and_then(|m| prompt_census_stamp(&m)) {
-            Some(stamp) if stamp.2 == text.len() as u64 => {
+        match FileStamp::of_file(&path) {
+            Some(stamp) if stamp.len == text.len() as u64 => {
                 put_prompt_census_cache(path, stamp, text.as_bytes(), turns, df);
             }
             _ => evict_prompt_census_cache(&path),
@@ -2158,9 +2071,8 @@ pub(crate) fn record_observed(
 
     let state_dir = env.global_dir.join(".state");
     let ledger = state_dir.join("inject-ledger.jsonl");
-    let max = setting(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
     let line = format!("{}\n", Value::Object(row));
-    append_rotating(&ledger, line.as_bytes(), max, Some(&state_dir.join("inject-ledger.jsonl.lock")));
+    append_rotating(&ledger, line.as_bytes(), INJECT_LEDGER_MAX_BYTES, Some(&state_dir.join("inject-ledger.jsonl.lock")));
 
     // 2. The seen file, with the pinned lane's identity and delivered JIT entries this turn delivered.
     if let Some(mut seen) = seen {
@@ -2242,14 +2154,7 @@ pub(crate) fn record_observed(
         data.push('\n');
     }
     if !data.is_empty() {
-        let max = env
-            .settings
-            .get(MOMENT_LEDGER_MAX_KEY)
-            .or_else(|| crate::facts::catalog_default(MOMENT_LEDGER_MAX_KEY))
-            .and_then(Value::as_u64)
-            .filter(|n| *n > 0)
-            .unwrap_or(MOMENT_LEDGER_DEFAULT_MAX);
-        append_rotating(&env.global_dir.join(".state").join("moment-ledger.jsonl"), data.as_bytes(), max, None);
+        append_rotating(&env.global_dir.join(".state").join("moment-ledger.jsonl"), data.as_bytes(), MOMENT_LEDGER_DEFAULT_MAX, None);
     }
 
     if !fast_path {
@@ -2275,15 +2180,11 @@ pub(crate) fn record_observed(
     observe_ticket
 }
 
-pub(crate) fn record_prompt_census(state_dir: &Path, text: &str) {
-    record_census(state_dir, text);
-}
-
 fn arrival_cap<'a>(kind: &str, setting: &dyn Fn(&str) -> Option<&'a Value>) -> i64 {
     let dial = |key: &str| setting(key).and_then(Value::as_i64).unwrap_or(5500);
     match kind {
         TYPED => dial("inject.arrival_cap"),
-        PEER | AGENT_MSG | HANDBACK => dial("inject.arrival_cap_peer"),
+        PEER | AGENT_MSG | HANDBACK => ARRIVAL_CAP_PEER,
         BG_RESULT | EXPIRED => 200,
         MACHINE => 150,
         _ => 0,
@@ -2352,8 +2253,7 @@ pub(crate) fn record_agy_wake(
         "writer": LEDGER_WRITER, "_fleet_inject_ledger": {"protocol": LEDGER_PROTOCOL, "attempt": attempt_hex()},
     });
     let ledger = rec.global_dir.join(".state/inject-ledger.jsonl");
-    let max = rec.settings.get(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
-    append_rotating(&ledger, format!("{row}\n").as_bytes(), max, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
+    append_rotating(&ledger, format!("{row}\n").as_bytes(), INJECT_LEDGER_MAX_BYTES, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
     if !rec.session.is_empty() && !digest.is_empty() {
         let seen_dir = super::inject_seen_dir(rec.global_dir, rec.settings, rec.home);
         let mut seen = if reset_seen {
@@ -2403,8 +2303,7 @@ pub(crate) fn record_agy_wake_static_quieted(
         "writer": LEDGER_WRITER, "_fleet_inject_ledger": {"protocol": LEDGER_PROTOCOL, "attempt": attempt_hex()},
     });
     let ledger = rec.global_dir.join(".state/inject-ledger.jsonl");
-    let max = rec.settings.get(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
-    append_rotating(&ledger, format!("{row}\n").as_bytes(), max, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
+    append_rotating(&ledger, format!("{row}\n").as_bytes(), INJECT_LEDGER_MAX_BYTES, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
 }
 
 /// Record a suppressed opening `agy:PreInvocation` wake: append a zero-byte `arrival: "agy-wake"` audit
@@ -2424,8 +2323,7 @@ pub(crate) fn record_agy_wake_suppressed(rec: &AgyWakeRecord<'_>, advance_turn: 
         "writer": LEDGER_WRITER, "_fleet_inject_ledger": {"protocol": LEDGER_PROTOCOL, "attempt": attempt_hex()},
     });
     let ledger = rec.global_dir.join(".state/inject-ledger.jsonl");
-    let max = rec.settings.get(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
-    append_rotating(&ledger, format!("{row}\n").as_bytes(), max, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
+    append_rotating(&ledger, format!("{row}\n").as_bytes(), INJECT_LEDGER_MAX_BYTES, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
     if advance_turn && !rec.session.is_empty() {
         let seen_dir = super::inject_seen_dir(rec.global_dir, rec.settings, rec.home);
         let mut seen = seen_load(&seen_dir, rec.session);
@@ -2439,10 +2337,7 @@ pub(crate) fn precompact_reset(env: &Env<'_>, s: &Settlement) {
     let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
     let family = s.payload.get("family").or_else(|| s.payload.get("harness")).or_else(|| s.payload.get("_fleet_harness")).and_then(Value::as_str).map(str::trim).unwrap_or("");
     if session.is_empty() || family.is_empty() { return; }
-    let listed = env.settings.get("inject.precompact_boundary_harnesses")
-        .or_else(|| crate::facts::catalog_default("inject.precompact_boundary_harnesses"))
-        .and_then(Value::as_array)
-        .is_some_and(|arr| arr.iter().any(|h| h.as_str().is_some_and(|h| h.trim().eq_ignore_ascii_case(family))));
+    let listed = family.eq_ignore_ascii_case("devin");
     if listed { crate::sessionstart::precompact_boundary(env.global_dir, env.settings, env.home, None, session); }
 }
 
@@ -2480,7 +2375,7 @@ mod hardening_w4_tests {
         let new = "{\"v\": 1, \"turns\": 8, \"df\": {\"newword\": 4}}\n";
         assert_eq!(old.len(), new.len());
         fs::write(&path, new).unwrap();
-        let stamp = prompt_census_stamp(&fs::symlink_metadata(&path).unwrap()).unwrap();
+        let stamp = FileStamp::of_file(&path).unwrap();
         put_prompt_census_cache(path.clone(), stamp, old.as_bytes(), 7, BTreeMap::from([("oldword".to_owned(), 3)]));
         let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
         let (turns, df) = census_read_cached(&path);
@@ -2570,6 +2465,7 @@ mod hardening_w4_tests {
         let mut rw = OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
         append_rotating(&fifo, b"LEAKED\n", 1024, None);
         rw.write_all(b"END").unwrap();
+        use std::io::Read as _;
         let mut buf = [0u8; 32];
         let n = rw.read(&mut buf).unwrap();
         let _ = fs::remove_dir_all(&dir);

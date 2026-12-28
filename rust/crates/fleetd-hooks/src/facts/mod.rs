@@ -189,13 +189,12 @@ impl Default for FactCaps {
             ("interrupts.take", 32 << 10), ("lane.rows", 64 << 10), ("lane.dirty", 16 << 10), ("hosts.sends", 16 << 10),
             ("store.gloss", 8 << 10), ("state.session", 32 << 10), ("owedasks.due", 256 << 10),
             ("owedasks.reviews", 256 << 10), ("owedasks.invites", 256 << 10), ("chatdelivery.entry", 16 << 10), ("chatdelivery.heads", 1 << 10),
-            ("chatdelivery.rest", 1 << 10), ("saecho.pending", 1 << 10), ("door.store_routes", 64 << 10), ("door.store_entries", 64 << 10),
+            ("chatdelivery.rest", 1 << 10), ("saecho.pending", 1 << 10), ("chatdelivery.helper_line", 1 << 10), ("door.store_routes", 64 << 10), ("door.store_entries", 64 << 10),
             ("door.said", 4 << 10), ("door.unread_routes", 4 << 10), ("door.sensor_admit", 4 << 10), ("fab.node", 1 << 10),
             ("subagents.resumes", 1 << 10), ("subagents.full", 1 << 10), ("subagents.live", 8 << 10), ("subagent_cap.qualification", 16 << 10), ("subagent_cap.limit", 4 << 10),
             ("familylanes.share", 4 << 10), ("capacity.sendable", 16 << 10), ("friction.bypass_prefix", 1 << 10), ("friction.passes", 4 << 10), ("clock.owner_tomorrow", 1 << 10), ("clock.time", 64),
-            ("saiddone.turn", 8 << 20), ("saiddone.state", 1 << 20), ("saiddone.clock_due_at", 64), ("planpace.pace", 16 << 10), ("proxy.qualified_width_bound", 64),
-            ("planpace.reading", 256 << 10), ("planpace.line", 8 << 10), ("planpace.summary", 16 << 10), ("planpace.tokens", 8 << 10),
-            ("planpace.error_pressure", 1 << 10), ("transcript.inside", 1 << 10), ("transcript.model", 4 << 10), ("pkill.matches_empty", 1 << 10), ("pkill.euid", 64),
+            ("saiddone.turn", 8 << 20), ("saiddone.state", 1 << 20), ("saiddone.clock_due_at", 64), ("proxy.qualified_width_bound", 64),
+            ("transcript.inside", 1 << 10), ("transcript.model", 4 << 10), ("pkill.matches_empty", 1 << 10), ("pkill.euid", 64),
             ("pkill.reach", 64), ("ownerwords.find", 16 << 10), ("ownerwords.nearest", 16 << 10), ("ownerwords.asked", 16 << 10), ("ownerwords.names", 4 << 10), ("quote.key", 64),
             ("angles.named", 1 << 10), ("pane.tables", 16 << 10), ("pane.target", 4 << 20), ("pane.agent", 1 << 10),
             ("pane.composer", 64 << 10), ("pane.present", 4 << 10), ("pane.custody", 64), ("caller.cwd", 4 << 10), ("caller.lineage", 1 << 10), ("disk.held", 4 << 10), ("git.lock_held", 1 << 10),
@@ -256,6 +255,8 @@ pub struct LiveFactContext {
     pub(crate) state_read_first: std::sync::Mutex<Option<std::time::Instant>>,
     /// The hook client's kernel-attested pid ([`crate::Call`]), the `caller.lineage` fact's root; none: an empty tree.
     pub(crate) caller_pid: Option<i32>,
+    /// Whether the answer may change what the call runs ([`crate::adapters::may_change_input`]).
+    pub(crate) may_change_input: bool,
     /// The host's store-backed pinned lane ([`crate::pinnedlane::PinnedSource`]), which the power-compact rules
     /// restore reads; none (tests, an unwired host): the restore is empty.
     pub(crate) lane: Option<Arc<crate::pinnedlane::PinnedSource>>,
@@ -270,7 +271,7 @@ pub struct LiveFactContext {
     /// Per-call stat-validated memo of parsed git configs (including unsettled configs) so multiple rungs
     /// inside one hook call (`shared.top`, `git.remote_slugs`, `git.push_to`, `git.ignored`, `lane.lease_record`)
     /// read `.git/config` once without caching unsettled files across calls.
-    pub(in crate::facts) git_configs: std::sync::Mutex<HashMap<PathBuf, (git::GitConfigStamp, Arc<git::CachedGitConfig>)>>,
+    pub(in crate::facts) git_configs: std::sync::Mutex<HashMap<PathBuf, (fleetd_infra::filecache::FileStamp, Arc<git::CachedGitConfig>)>>,
     /// Per-call memo of `sessionstart.answer` so `compaction.carry` reuses the answer already built by `session-start`.
     pub(crate) sessionstart_answer: OnceLock<Value>,
     /// The credit `git.scan_commits` read in this call, which a later scan that cannot run answers with.
@@ -329,6 +330,7 @@ impl LiveFactContext {
             deadline: None,
             state_read_first: std::sync::Mutex::new(None),
             caller_pid: None,
+            may_change_input: true,
             lane: None,
             fallback_root: Arc::new(OnceLock::new()),
             tasks: Arc::new(OnceLock::new()),
@@ -537,8 +539,42 @@ fn load_effective_settings_resolved_at(
             cat.merge_from(&extra);
         }
     }
-    let product = Product::fleet(global_dir, None, std::sync::Arc::new(cat)).with_release_root(release_root);
-    product.resolved_all(None, now)
+    let mut cat = hooks_catalog().clone();
+    let defaults_dir = global_dir.join("defaults.d");
+    if defaults_dir.is_dir() {
+        if let Ok(extra) = Catalog::from_dir(&defaults_dir) {
+            cat.merge_from(&extra);
+        }
+    }
+    let product = Product::fleet(global_dir, None, std::sync::Arc::new(cat.clone())).with_release_root(release_root);
+    let mut resolved = product.resolved_all(None, now);
+    if let Some(root) = release_root {
+        let name = cat.default_of("fleet.culture").and_then(|v| v.as_str()).unwrap_or("plain").to_owned();
+        // The named root holds no culture of its own: ask it, and no other's. What the running release's culture
+        // answered is taken back to the shipped default, the one layer a root of its own is entitled to.
+        if !root.join("culture").is_dir() {
+            let carried_by_culture: Vec<(String, Resolved)> = resolved
+                .iter()
+                .filter(|(_, row)| row.layer == fleetd_store::settings::products::Layer::Culture)
+                .map(|(k, row)| (k.clone(), row.clone()))
+                .collect();
+            for (key, row) in carried_by_culture {
+                let canon = cat.resolve_key(&key).unwrap_or(key.as_str()).to_owned();
+                let shipped = cat.default_of(&canon).cloned();
+                resolved.insert(
+                    key,
+                    Resolved {
+                        value: shipped.map(|s| fleetd_store::settings::val::to_serde(&s)).unwrap_or(Value::Null),
+                        layer: fleetd_store::settings::products::Layer::Default,
+                        source: format!("default (the release named {name} holds no culture of its own)"),
+                        until: None,
+                        key: row.key.clone(),
+                    },
+                );
+            }
+        }
+    }
+    resolved
 }
 
 /// The value-only view of [`load_effective_settings_resolved_at`]: the map every pre-layer reader used.
@@ -959,6 +995,7 @@ impl FactBase {
         .with_fallback_root(Arc::clone(&self.fallback_root))
         .with_tasks(Arc::clone(&self.tasks));
         ctx.git_bin = self.git_bin.clone();
+        ctx.may_change_input = crate::adapters::may_change_input(call.adapter(), &ctx.environ, call.payload());
         if let Some(at) = call.asked_at() {
             ctx.now_epoch = at;
         }
@@ -1030,9 +1067,6 @@ impl CallFactHost {
             || BUILTIN_FACT_NAMES.contains(&name)
     }
 
-    pub fn scalars(&self) -> &Scalars {
-        &self.ctx.scalars
-    }
 
     /// Check whether `declared` permits asking `(name, args)`.
     pub fn is_declared(declared: &[String], name: &str, args: &Value) -> bool {
@@ -1686,10 +1720,8 @@ const DEFAULT_SCRIPT_CACHE_ENTRIES: usize = 256;
 const MIN_SCRIPT_CACHE_ENTRIES: usize = 1;
 const MAX_SCRIPT_CACHE_ENTRIES: usize = 65_536;
 
-type ScriptTextStamp = (u64, u64, u64, i64, i64, i64, i64);
-
 struct CachedScriptText {
-    stamp: ScriptTextStamp,
+    stamp: fleetd_infra::filecache::FileStamp,
     text: Arc<str>,
     bytes: usize,
 }
@@ -1702,7 +1734,7 @@ struct ScriptTextCache {
 }
 
 impl ScriptTextCache {
-    fn get(&self, path: &Path, stamp: ScriptTextStamp, max_bytes: u64) -> Option<(Arc<str>, usize)> {
+    fn get(&self, path: &Path, stamp: fleetd_infra::filecache::FileStamp, max_bytes: u64) -> Option<(Arc<str>, usize)> {
         let (_, entry) = self.entries.get(path)?;
         if entry.stamp == stamp && entry.bytes as u64 <= max_bytes {
             Some((Arc::clone(&entry.text), entry.bytes))
@@ -1745,35 +1777,6 @@ static SCRIPT_TEXT_CACHE: OnceLock<Mutex<ScriptTextCache>> = OnceLock::new();
 
 fn script_text_cache() -> &'static Mutex<ScriptTextCache> {
     SCRIPT_TEXT_CACHE.get_or_init(|| Mutex::new(ScriptTextCache::default()))
-}
-
-fn script_stamp_of_meta(meta: &std::fs::Metadata) -> Option<ScriptTextStamp> {
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((
-            meta.dev(),
-            meta.ino(),
-            meta.size(),
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-        ))
-    }
-    #[cfg(not(unix))]
-    {
-        let t = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-        Some((0, 0, meta.len(), t.as_secs() as i64, t.subsec_nanos() as i64, 0, 0))
-    }
-}
-
-fn script_file_stamp(path: &Path) -> Option<ScriptTextStamp> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    script_stamp_of_meta(&meta)
 }
 
 fn script_cache_entries(settings: &BTreeMap<String, Value>) -> usize {
@@ -1853,9 +1856,9 @@ fn read_text_with_cache_cap(
             Err(_) => Ok(serde_json::json!({ "error": "decode" })),
         };
     }
-    let before_stamp = script_file_stamp(&target);
+    let before_stamp = fleetd_infra::filecache::FileStamp::of_file(&target);
     if let Some(stamp) = before_stamp {
-        if stamp.2 <= max_bytes {
+        if stamp.len <= max_bytes {
             let mut cache = script_text_cache().lock().unwrap_or_else(|e| e.into_inner());
             cache.trim(cache_entries);
             if let Some((text, bytes)) = cache.get(&target, stamp, max_bytes) {
@@ -1896,8 +1899,8 @@ fn read_text_with_cache_cap(
     }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let byte_len = bytes.len();
-    let fd_stamp = script_stamp_of_meta(&meta);
-    let after_stamp = script_file_stamp(&target);
+    let fd_stamp = meta.is_file().then(|| fleetd_infra::filecache::FileStamp::from_meta(&meta));
+    let after_stamp = fleetd_infra::filecache::FileStamp::of_file(&target);
     if let Some(stamp) = before_stamp.filter(|b| fd_stamp == Some(*b) && after_stamp == Some(*b)) {
         let mut cache = script_text_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(

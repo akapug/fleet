@@ -38,15 +38,17 @@ const MIN_TAIL_BOUND: usize = 1;
 /// Minimum number of wake legs before spawning a concurrent worker pool.
 const MIN_POOL_LEGS: usize = 2;
 
-/// Settings keys read by whole-fleet drain and wake (`shipped_fleet.json`).
-pub const KEY_BUSY_WAIT_S: &str = "fleet_drain.busy_wait_s";
+/// Settings keys read by whole-fleet drain (`shipped_fleet.json`).
 pub const KEY_EXIT_WAIT_S: &str = "fleet_drain.exit_wait_s";
 pub const KEY_DRAIN_POLL_S: &str = "fleet_drain.poll_s";
-pub const KEY_VERIFY_WAIT_S: &str = "fleet_wake.verify_wait_s";
-pub const KEY_WAKE_POLL_S: &str = "fleet_wake.poll_s";
-pub const KEY_RESUME_CONCURRENCY: &str = "fleet_wake.resume_concurrency";
-pub const KEY_HELD_WHY_LINES: &str = "fleet_wake.held_why_lines";
-pub const KEY_HELD_WHY_CHARS: &str = "fleet_wake.held_why_chars";
+
+/// Shipped defaults for whole-fleet drain and wake.
+pub const DEFAULT_BUSY_WAIT_S: f64 = 45.0;
+pub const DEFAULT_VERIFY_WAIT_S: f64 = 300.0;
+pub const DEFAULT_WAKE_POLL_S: f64 = 3.0;
+pub const DEFAULT_RESUME_CONCURRENCY: usize = 8;
+pub const DEFAULT_HELD_WHY_LINES: usize = 3;
+pub const DEFAULT_HELD_WHY_CHARS: usize = 300;
 
 /// Extra field stamped onto rest records written by `fleet fleet drain` (`{"epoch": ...}`).
 pub const DRAIN_REST_FIELD: &str = "fleet_drain";
@@ -60,10 +62,10 @@ pub struct DrainConfig {
 }
 
 impl DrainConfig {
-    /// Read and strictly validate all three `fleet_drain.*` settings (fail-closed on UNKNOWN).
+    /// Read and strictly validate `fleet_drain.*` settings (fail-closed on UNKNOWN).
     pub fn read(settings: &dyn Settings) -> Result<Self, String> {
         Ok(Self {
-            busy_wait_s: read_seconds(settings, KEY_BUSY_WAIT_S, false)?,
+            busy_wait_s: DEFAULT_BUSY_WAIT_S,
             exit_wait_s: read_seconds(settings, KEY_EXIT_WAIT_S, false)?,
             poll_s: read_seconds(settings, KEY_DRAIN_POLL_S, true)?,
         })
@@ -81,14 +83,14 @@ pub struct WakeConfig {
 }
 
 impl WakeConfig {
-    /// Read and strictly validate all five `fleet_wake.*` settings (fail-closed on UNKNOWN).
-    pub fn read(settings: &dyn Settings) -> Result<Self, String> {
+    /// Shipped defaults for `fleet fleet wake`.
+    pub fn read(_settings: &dyn Settings) -> Result<Self, String> {
         Ok(Self {
-            verify_wait_s: read_seconds(settings, KEY_VERIFY_WAIT_S, false)?,
-            poll_s: read_seconds(settings, KEY_WAKE_POLL_S, true)?,
-            resume_concurrency: read_positive_int(settings, KEY_RESUME_CONCURRENCY)?,
-            held_why_lines: read_positive_int(settings, KEY_HELD_WHY_LINES)?,
-            held_why_chars: read_positive_int(settings, KEY_HELD_WHY_CHARS)?,
+            verify_wait_s: DEFAULT_VERIFY_WAIT_S,
+            poll_s: DEFAULT_WAKE_POLL_S,
+            resume_concurrency: DEFAULT_RESUME_CONCURRENCY,
+            held_why_lines: DEFAULT_HELD_WHY_LINES,
+            held_why_chars: DEFAULT_HELD_WHY_CHARS,
         })
     }
 }
@@ -102,17 +104,6 @@ fn read_seconds(settings: &dyn Settings, key: &str, positive: bool) -> Result<f6
         return Err(format!("{key} is UNKNOWN"));
     }
     Ok(n)
-}
-
-fn read_positive_int(settings: &dyn Settings, key: &str) -> Result<usize, String> {
-    let val = settings.get(key).map_err(|_| format!("{key} is UNKNOWN"))?;
-    if !(val.is_i64() || val.is_u64()) {
-        return Err(format!("{key} is UNKNOWN"));
-    }
-    let Some(n) = val.as_i64().filter(|&x| x >= 1) else {
-        return Err(format!("{key} is UNKNOWN"));
-    };
-    usize::try_from(n).map_err(|_| format!("{key} is UNKNOWN"))
 }
 
 /// Scope filter for `--seat` or `--family` on `fleet fleet drain` / `fleet fleet wake`.
@@ -682,6 +673,7 @@ pub trait DrainPorts {
     fn cut_helpers(&self, _seat: &str) -> Vec<String> {
         Vec::new()
     }
+    fn tell_cut(&self, _seat: &str, _record: &Map<String, Value>, _left: &[String]) {}
     fn boot_id(&self) -> Option<String>;
     fn now(&self) -> f64;
     fn sleep(&self, seconds: f64);
@@ -1111,6 +1103,7 @@ fn drain_step(ports: &dyn DrainPorts, global: &Path, req: &DrainRequest, cfg: &D
         if gone {
             members[idx].exit = Some("exited".to_owned());
             members[idx].cut = ports.cut_helpers(&seat);
+            ports.tell_cut(&seat, record, &members[idx].cut);
         } else {
             members[idx].exit = Some("unverified".to_owned());
             held.push(HeldEntry {
@@ -1500,7 +1493,7 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
             let now = ports.now();
             if now >= deadline {
                 for (idx, _) in still {
-                    let why = last_err.remove(&idx).unwrap_or_else(|| format!("unverified past {}", KEY_VERIFY_WAIT_S));
+                    let why = last_err.remove(&idx).unwrap_or_else(|| "unverified past verify_wait_s".to_owned());
                     m.members[idx].wake = Some("held".to_owned());
                     m.members[idx].wake_why = Some(why.clone());
                     held.push(HeldEntry { seat: Some(m.members[idx].seat.clone()), why });

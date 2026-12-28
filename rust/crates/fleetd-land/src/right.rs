@@ -12,6 +12,7 @@
 use crate::kinds::Readers;
 use fleetd_infra::child::{bounded, QUIET_GIT};
 use fleetd_infra::routeread::common_gitdir;
+use fleetd_seats::record::{current_names, valid_name, Register};
 use fleetd_store::registry_publish::visibility;
 use fleetd_store::registry_read::{to_json, Registry};
 use fleetd_store::settings::{catalog::Catalog, products::Product, scoped, val};
@@ -22,6 +23,22 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+/// The projects whose authored team names `seat`, or the name the rename lineage says it has now: a change handed in and
+/// a lane claimed before a rename still say the old name. A name a record still holds is its own seat — a renamed seat's
+/// stub keeps `<seat>.json` on disk but is no seat ([`Register::renamed_stub`]), so the file's existence alone cannot
+/// say it; the register's own-record read can.
+fn teams_of(registry: &Registry, settings: &Product, global: &Path, seat: &str) -> BTreeSet<String> {
+    let of = |name: &str| scoped::memberships(Some(registry), name, &|k| scoped::lookup_from_product(settings, k));
+    let mut teams = of(seat);
+    // `fleetd-front/seats` is the folder family_of reads too. A record that will not read keeps the name its own seat,
+    // as the file's existence did: widening to the lineage's name is the answer that must not come by mistake.
+    let own = || valid_name(seat) && Register::new(global.join("fleetd-front/seats"), global.join("seats")).with_global_dir(global).own_seat(seat).unwrap_or(true);
+    if let Some(now) = current_names(global).get(&seat.to_lowercase()).filter(|_| !own()) {
+        teams.extend(of(now));
+    }
+    teams
+}
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -98,7 +115,8 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
     let lands = own.as_ref().map_or("no checkout".into(), |p| p.display().to_string());
     let no = |whose: &str, why: String| format!("{}'s key lands in {lands}; {} is {whose}: {why}", who.name, folder.display());
     let lane = canonicalize(folder).map_err(|e| no("not readable", format!("{e}. Next: name a folder that is there")))?;
-    let unowned = || no("in no Git checkout", "nothing to land. Next: fab work claim LANE in the project, and land from there".into());
+    // Readers and undos come by here too, so it never says "nothing to land".
+    let unowned = || no("in no Git checkout", "so it names no project. Next: ask from a checkout of the project, or name one with --repo DIR; to land, fab work claim LANE there first".into());
     let top = lane.ancestors().find(|p| p.join(".git").exists()).ok_or_else(unowned)?;
     let common = repository(top).ok_or_else(unowned)?;
     let whose = format!("in the repository {}", common.display());
@@ -125,7 +143,7 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
         (None, Some((keys, root))) => {
             // A list or a team that does not read names nobody.
             let reads = to == To::Read(Readers::Fleet) || owner_undo;
-            let member = scoped::memberships(Some(&registry), who.name, &|k| scoped::lookup_from_product(&settings, k));
+            let member = teams_of(&registry, &settings, facts.global, who.name);
             // Every name of the claim must name the seat: a name one writes for oneself lets into nothing.
             if let Some(key) = keys.iter().find(|key| !reads && !member.contains(*key)) {
                 return Err(no(format!("the team of {key} does not name {}. Next: fleet team {key} shows who leads it and the line that adds the seat, or hand its sha to that lead", who.name)));
@@ -165,7 +183,7 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
         .unwrap_or_else(|| "owner/repo".to_owned());
     let refuse_public = || {
         Err(no(format!(
-            "{url} is public and a public push is the owner's yes. Next: fleet settings set judge.outward_allowed --add {target} --because TEXT"
+            "{url} is public and a public push is the owner's yes. Next: ask the owner, whose yes is written with: fleet settings set judge.outward_allowed --add {target} --because TEXT"
         )))
     };
     let refuse_unread = || {
@@ -173,7 +191,7 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
             return Err(no(format!("{path} is a folder of this machine that has a remote of its own (as a copy made by git clone --bare has), so what goes there may go on. Next: git -C {path} remote, and take that one out if nothing is to go on: git -C {path} remote remove NAME")));
         }
         Err(no(format!(
-            "nothing fresh says {url} is private. Next: wait for the registry pass, or allow it with: fleet settings set judge.outward_allowed --add {target} --because TEXT"
+            "nothing fresh says {url} is private. Next: wait for the registry pass, or ask the owner, whose yes is written with: fleet settings set judge.outward_allowed --add {target} --because TEXT"
         )))
     };
     match reach(url, facts, &settings) {
@@ -189,7 +207,7 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
                     AnonProbe::Public => return refuse_public(),
                     AnonProbe::NoAnswer(why) => {
                         return Err(no(format!(
-                            "could not reach {url} to check whether it is public ({why}). Next: retry once reachable, or allow it with: fleet settings set judge.outward_allowed --add {target} --because TEXT"
+                            "could not reach {url} to check whether it is public ({why}). Next: retry once reachable, or ask the owner, whose yes is written with: fleet settings set judge.outward_allowed --add {target} --because TEXT"
                         )));
                     }
                 }
@@ -215,7 +233,7 @@ pub fn member_of(who: &Caller, project: &str, global: &Path, fab_home: &Path) ->
         return Err(format!("no registered project is named {project}. Next: fleet projects add CHECKOUT --apply"));
     }
     let settings = Product::fleet(global, Some(fab_home), Catalog::shipped_fleet_arc());
-    if !scoped::memberships(Some(&registry), who.name, &|k| scoped::lookup_from_product(&settings, k)).contains(project) {
+    if !teams_of(&registry, &settings, global, who.name).contains(project) {
         return Err(format!("the team of {project} does not name {}. Next: fleet team {project} shows who leads it and the line that adds the seat, or a seat of that team runs the first test", who.name));
     }
     Ok(())

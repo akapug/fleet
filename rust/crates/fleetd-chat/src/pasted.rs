@@ -1,5 +1,5 @@
 //! Does what a seat writes to the owner hand him a command to paste? Read by `fleet asks add` and by the card writers of
-//! owner_cards.rs, under `asks.refuse_pasted_command`. The words are `asks.needs_command_words`.
+//! owner_cards.rs, under `asks.refuse_pasted_command`. The words are [`COMMAND_WORDS`].
 //!
 //! Two things must meet: a cue that asks a PERSON to run, paste or type something, and a command it points to, further on in
 //! the line, on a later line, or before it ("cp -p a b: please run that"). What an agent did or will do is no cue, so a card
@@ -56,7 +56,12 @@ const REPORTED: [&str; 24] = [
 ];
 
 /// The words that name a runnable command.
-pub struct Reader<'a>(pub &'a [String]);
+pub const COMMAND_WORDS: [&str; 20] = [
+    "git", "fleet", "systemctl", "ssh", "rm", "fab", "python", "python3", "sudo", "docker", "curl", "kill", "cd", "bash", "sh", "cp", "mv",
+    "ln", "chmod", "chown",
+];
+/// Reads a text for a command handed to a person.
+pub struct Reader;
 
 /// Who a cue asks: a person named or addressed, or whoever reads a bare order.
 #[derive(Clone, Copy, PartialEq)]
@@ -65,7 +70,7 @@ enum Asks {
     Reader,
 }
 
-impl Reader<'_> {
+impl Reader {
     /// An errand is an act, so any command line in it is one for him to run. The text is prose, where a command word may
     /// stand alone ("after the fleet restart"), so only a word used as one counts: a leading "! ", what a "type:" or
     /// "run" hands over, a backticked line, or a command word with its path, its flag or its own command after it.
@@ -214,7 +219,7 @@ impl Reader<'_> {
     }
 
     fn known(&self, word: &str) -> bool {
-        self.0.contains(&bare(word))
+        COMMAND_WORDS.contains(&bare(word).as_str())
     }
 
     fn is_one(&self, words: &[&str]) -> bool {
@@ -435,11 +440,6 @@ fn shell_path(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const WORDS: [&str; 20] = [
-        "git", "fleet", "systemctl", "ssh", "rm", "fab", "python", "python3", "sudo", "docker", "curl", "kill", "cd", "bash", "sh", "cp",
-        "mv", "ln", "chmod", "chown",
-    ];
 
     /// Ways a seat asks a person to run something. Options are written as in a card, `* label :: consequence`.
     const ASKED: [&str; 130] = [
@@ -689,10 +689,9 @@ mod tests {
     ];
 
     fn hands(text: &str) -> bool {
-        let words = WORDS.map(str::to_owned);
         let (options, context): (Vec<&str>, Vec<&str>) = text.lines().partition(|l| l.starts_with("* "));
         let options: Vec<(&str, &str)> = options.iter().map(|l| l[2..].split_once(" :: ").unwrap()).collect();
-        Reader(&words).card("The file on the big box", &context.join("\n"), &options)
+        Reader.card("The file on the big box", &context.join("\n"), &options)
     }
 
     #[test]
@@ -710,8 +709,7 @@ mod tests {
     /// An errand is held to more, never to less: whatever a card may not say, an errand may not either.
     #[test]
     fn an_errand_is_read_by_the_same_reader() {
-        let words = WORDS.map(str::to_owned);
-        let missed: Vec<&str> = ASKED.iter().copied().filter(|t| !t.contains(" :: ") && !Reader(&words).pastes(t)).collect();
+        let missed: Vec<&str> = ASKED.iter().copied().filter(|t| !t.contains(" :: ") && !Reader.pastes(t)).collect();
         assert!(missed.is_empty(), "read as honest: {missed:#?}");
     }
 }

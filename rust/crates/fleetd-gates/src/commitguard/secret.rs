@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use fleetd_infra::regex::Regex;
+pub use fleetd_infra::shell::quote as shell_quote;
 
 use super::git::{self, show, Repo, GITLINK};
 
@@ -343,14 +344,6 @@ pub fn refuse(repo: &Repo, pats: &[(String, Regex)], admit_file: &str, err: &mut
         let _ = writeln!(err, "{TAG} WARN: {note}");
     }
     1
-}
-
-/// Python's `shlex.quote`.
-pub fn shell_quote(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c)) {
-        return s.to_owned();
-    }
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
 /// `fleetd commit-guard secret --staged --patterns JSON [--admit-file PATH]`.

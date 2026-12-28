@@ -55,7 +55,7 @@ fn row(case: &str, s: &mut [f64], detail: &str) -> Value {
     json!({"n": s.len(), "p50_ms": p50, "p95_ms": p95, "max_ms": max, "detail": detail})
 }
 fn proof(check: Check, place: &Place, inputs: Option<String>, at: u64, core_ms: u64) -> Proof {
-    Proof { check, place: place.clone(), answer: Answer::Passed, inputs, runner: "toy".into(), job: "j".into(), started_ms: at, ended_ms: at, core_ms }
+    Proof { check, place: place.clone(), answer: Answer::Passed, inputs: inputs.map(Into::into), runner: "toy".into(), job: "j".into(), started_ms: at, ended_ms: at, core_ms, tests_ms: 0 }
 }
 fn landed_ev(id: String, place: &Place, touched: Touched, chosen: Vec<TestId>, at: u64) -> Event {
     Event::Landed(Landed { change: ChangeId(id), author: "toy".into(), place: place.clone(), touched, chosen, asked_at_ms: at, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })
@@ -162,7 +162,7 @@ fn seed_entries(ws: &ScaleRepo, base_w: &[String], at: u64) -> Vec<Entry> {
     let mut push = |ev: Event| { seq += 1; rows.push(Entry::new(seq, at, ev)); };
     push(landed_ev("seed".into(), &ws.seed, Touched { parts: ws.all_parts.clone(), ..Touched::default() }, vec![], at));
     push(Event::Answered(proof(Check::Types(ws.all_parts.clone()), &ws.seed, None, at, 1000)));
-    push(Event::Listed { place: ws.seed.clone(), reads: ws.tests.iter().map(|t| (t.id.clone(), Some(base_w[t.crate_idx].clone()))).collect(), guards: ws.tests.iter().filter(|t| t.danger).map(|t| (t.id.clone(), true)).collect(), gone: vec![] });
+    push(Event::Listed { place: ws.seed.clone(), reads: ws.tests.iter().map(|t| (t.id.clone(), Some(base_w[t.crate_idx].clone().into()))).collect(), guards: ws.tests.iter().filter(|t| t.danger).map(|t| (t.id.clone(), true)).collect(), gone: vec![] });
     for t in &ws.tests { push(Event::Answered(proof(Check::Test(t.id.clone()), &ws.seed, Some(base_w[t.crate_idx].clone()), at, t.core_ms))); }
     rows
 }
@@ -291,7 +291,7 @@ fn case_log(ws: &ScaleRepo, work: &Path, fs_ty: &str, base_w: &[String], nc_w: &
     let mut land_ms: Vec<f64> = (0..80).map(|i| { let t0 = Instant::now(); rows.append(1_700_000_000_000 + i, landed_ev(format!("c{i:04}"), &ws.seed, touched.clone(), ws.tests.iter().take(10).map(|t| t.id.clone()).collect(), 1_700_000_000_000)).unwrap(); t0.elapsed().as_secs_f64() * 1000.0 }).collect();
     let mut ans_ms: Vec<f64> = (0..160).map(|i| { let t = &ws.tests[i % ws.tests.len()]; let t0 = Instant::now(); rows.append(1_700_000_000_200 + i as u64, Event::Answered(proof(Check::Test(t.id.clone()), &ws.seed, Some(base_w[t.crate_idx].clone()), 1, t.core_ms))).unwrap(); t0.elapsed().as_secs_f64() * 1000.0 }).collect();
     let append_listed = |count: usize, base_at: u64| -> (Vec<f64>, f64) {
-        let reads: Vec<_> = ws.tests.iter().take(count).map(|t| (t.id.clone(), Some(nc_w[t.crate_idx].clone()))).collect();
+        let reads: Vec<_> = ws.tests.iter().take(count).map(|t| (t.id.clone(), Some(nc_w[t.crate_idx].clone().into()))).collect();
         let mut bytes = 0u64;
         let ms = (0..6).map(|i| {
             let b0 = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -351,7 +351,7 @@ fn case_clocks(ws: &ScaleRepo, base_w: &[String]) -> Value {
             push(at + 10, Event::Answered(proof(Check::Types(ws.all_parts.clone()), &place, None, at, 1000)));
             if c % (cut / listed).max(1) == 0 {
                 let d = sha256_hex(format!("cut_{cut}_{c}").as_bytes());
-                push(at + 20, Event::Listed { place: place.clone(), reads: ws.tests.iter().map(|t| (t.id.clone(), Some(d.clone()))).collect(), guards: vec![], gone: vec![] });
+                push(at + 20, Event::Listed { place: place.clone(), reads: ws.tests.iter().map(|t| (t.id.clone(), Some(d.clone().into()))).collect(), guards: vec![], gone: vec![] });
                 for t in ws.tests.iter().filter(|t| t.danger) { push(at + 30, Event::Answered(proof(Check::Test(t.id.clone()), &place, Some(d.clone()), at + 25, t.core_ms))); }
             }
         }

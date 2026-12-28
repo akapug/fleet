@@ -376,9 +376,14 @@ fn s(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+/// Days a meld room sits idle before `retire-rooms` archives it.
+pub(crate) const ROOM_IDLE_DAYS: f64 = 7.0;
+/// Days a finished meld room sits quiet before `retire-rooms` archives it.
+pub(crate) const FINISHED_MELD_IDLE_DAYS: f64 = 1.0;
+
 pub fn run(ctx: &Ctx, trash: &mut Trash, apply: bool, locks: &Locks, idle_days: Option<f64>) -> RunOut {
-    let idle_days = idle_days.unwrap_or_else(|| ctx.number("gcloop.room_idle_days"));
-    let closed_days = ctx.number("gcloop.finished_meld_idle_days");
+    let idle_days = idle_days.unwrap_or(ROOM_IDLE_DAYS);
+    let closed_days = FINISHED_MELD_IDLE_DAYS;
     let (rooms, due) = retirable(ctx, idle_days, closed_days);
     let mut out = RunOut { due, ..RunOut::default() };
     if rooms.is_empty() {

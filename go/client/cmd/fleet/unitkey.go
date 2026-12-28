@@ -20,51 +20,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/ownkey"
 )
 
 const unitIdentities = "unit-identities.json"
 
 // selfCgroup is where the kernel says which cgroup, and so which unit, this process runs in. A var only so a test's helper
 // process can read a unit's cgroup text from a file; nothing outside the test binary sets it.
-var selfCgroup = "/proc/self/cgroup"
+var selfCgroup = ownkey.Cgroup
 
 type unitRecord struct {
 	Name string `json:"name"`
 	Key  string `json:"key"`
-}
-
-// userManager is a user's own systemd manager, a .service every pane, shell and user unit of that login lives below.
-var userManager = regexp.MustCompile(`\Auser@[0-9]+\.service\z`)
-
-// unitOf is the systemd service whose cgroup holds this process, from /proc/self/cgroup's text: the outermost .service of the
-// path, below the user manager when the path goes through one. A unit may make cgroups of its own below itself (Delegate=), under
-// any name, so an element further in is the unit's word, not systemd's. "" when only the user manager is above the process: a
-// shell's or a seat's scope must never read as it. A process in a scope beside the unit is no longer in the unit's cgroup and
-// reads as none.
-func unitOf(cgroup string) string {
-	for _, line := range strings.Split(strings.TrimSpace(cgroup), "\n") {
-		parts := strings.SplitN(line, ":", 3)
-		if len(parts) != 3 || parts[0] != "0" {
-			continue
-		}
-		elems := strings.Split(strings.Trim(parts[2], "/"), "/")
-		belowManager := false
-		for i, elem := range elems {
-			if !strings.HasSuffix(elem, ".service") || elem == ".service" {
-				continue
-			}
-			if !belowManager && i < len(elems)-1 && userManager.MatchString(elem) {
-				belowManager = true
-				continue
-			}
-			return elem
-		}
-	}
-	return ""
 }
 
 // unitKey is the key file this process proves as a unit, or "". getenv reads the caller's environment. why is said on stderr: it is
@@ -73,7 +43,7 @@ func unitKey(cgroup, record string, getenv func(string) string) (key, name, why 
 	if getenv("FLEETD_KEY_FILE") != "" {
 		return "", "", ""
 	}
-	unit := unitOf(cgroup)
+	unit := ownkey.UnitOf(cgroup)
 	if unit == "" {
 		return "", "", ""
 	}

@@ -11,8 +11,7 @@
 //!     fleetd commit-guard lane-discipline --staged             the commit's venue: no origination on the shared trunk (rail_venue.rs)
 //!     fleetd commit-guard in-flight-gate                       no commit while this room's gate runs (rail_venue.rs)
 //!     fleetd commit-guard private-name --staged [--audience A] [--admit-file PATH] [--admit-id-len N]   (rail_private_name.rs)
-//!     fleetd commit-guard private-name --change [--pass WORD]          the same lists over the lines this commit adds
-//!     fleetd commit-guard private-name-range BASE TIP [--pass WORD]    the same over a lane's range, before the queue
+//!     fleetd commit-guard private-name --change                        the same lists over the lines this commit adds
 //!     fleetd commit-guard retired-word --staged [--ledger PATH] [--binding-enabled 0|1]   ratchet participation (rail_scope.rs)
 //!     fleetd commit-guard hardcode --staged                    hardcode-rung participation (rail_scope.rs)
 //!     fleetd commit-guard hostpath --pre-push [remote [url]]   host paths in a push to a remote not proven private (hostpath.rs)
@@ -22,13 +21,13 @@
 //!     fleetd commit-guard lease-fence [remote [url]]   a lane push by a seat whose lease moved; lane-base and authorship ride it
 //!     fleetd commit-guard push-tests [remote [url]]    a trunk push whose selected tests show a NEW red (land::pushtests)
 //!     fleetd commit-guard authorship --base BASE TIP...   a land member whose commits not on BASE credit a model (rail_push.rs)
+//!     fleetd commit-guard turned-down RUNG < REFUSAL   exit 9 when the owner turned down every check it names (turned.rs)
 //!     fleetd commit-guard trailer PATH                         no AI authoring line in the message (trailer.rs)
 //!     fleetd commit-guard commit-message PATH                  Fleet-* provenance trailers, by policy (provenance.rs)
 //!     fleetd commit-guard commit-note [--ref R] [--carry C]    the commit -> session note (commit_note.rs; post-commit)
 //!     fleetd commit-guard record-provenance                    an opted-out commit's identity beside its sha (post-commit)
 //!     fleetd commit-guard install [--repo DIR]... [--registered] [--repos-from FILE] [--apply] [--profile leak|rail]
 //!     fleetd commit-guard regressions [--repo DIR]... [--repos-from FILE] [--registered]   the guard census
-//!     fleetd commit-guard remove-clone PATH [--dry-run] [--apply [--losing CODE]]   remove a clean standalone clone with its frozen hooks
 //! ```
 //!
 //! Rail conversion requires review of both existing hook bodies. The repo operator records their exact lowercase SHA-256
@@ -61,12 +60,13 @@ pub mod regressions;
 pub mod remove_clone;
 pub mod secret;
 pub mod trailer;
+mod turned;
 pub mod upstream;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "usage: fleetd commit-guard identity|verify-carry|conflict-marker|secret|never-track|runner-manifest|seam-declare|change-note|help-companion|lane-discipline|in-flight-gate|private-name|private-name-range|retired-word|hardcode|hostpath|upstream-tips|shared-history|push-land|lease-fence|push-tests|authorship|trailer|commit-message|commit-note|record-provenance|install ARGS...|regressions ARGS...|remove-clone PATH [--dry-run] [--apply [--losing CODE]]";
+pub const USAGE: &str = "usage: fleetd commit-guard identity|verify-carry|conflict-marker|secret|never-track|runner-manifest|seam-declare|change-note|help-companion|lane-discipline|in-flight-gate|private-name|retired-word|hardcode|hostpath|upstream-tips|shared-history|push-land|lease-fence|push-tests|authorship|turned-down|trailer|commit-message|commit-note|record-provenance|install ARGS...|regressions ARGS...";
 
 struct Roots<'a> {
     estate: &'a Path,
@@ -106,38 +106,39 @@ fn dispatch(repo: &git::Repo, args: &[String], Roots { estate, global }: Roots<'
     if matches!(args.first().map(String::as_str), Some("identity" | "shared-history")) {
         record_guarded(&repo, estate);
     }
+    // Each check under the id its refusals are counted by; what goes out is what `judge.guard_modes` leaves of its refusal.
+    let mut check = |id: &str, run: &mut dyn FnMut(&mut dyn Write, &mut dyn Write) -> i32| turned::check(&repo, global, id, out, err, run);
     match args.first().map(String::as_str) {
-        Some("identity") => identity::main(rest, &repo, err),
-        Some("verify-carry") if rest.is_empty() => conflict::verify_carry(&repo, err),
-        Some("conflict-marker") => conflict::main(rest, &repo, err),
-        Some("secret") => secret::main(rest, &repo, err),
-        Some("never-track") => nevertrack::main(rest, &repo, err),
-        Some("runner-manifest") => rail_staged::Rung::Runner.run(rest, repo, out, err),
-        Some("seam-declare") => rail_staged::Rung::Seam.run(rest, repo, out, err),
-        Some("change-note") => rail_staged::Rung::Note.run(rest, repo, out, err),
-        Some("help-companion") => rail_staged::Rung::Help.run(rest, repo, out, err),
-        Some("lane-discipline") => rail_venue::lane_discipline(rest, &repo, err),
-        Some("in-flight-gate") => rail_venue::in_flight_gate(rest, &repo, err),
-        Some("private-name") => rail_private_name::main(rest, &repo, err),
-        Some("private-name-range") if !rest.is_empty() => {
-            let argv: Vec<String> = std::iter::once("--range".to_owned()).chain(rest.iter().cloned()).collect();
-            rail_private_name::main(&argv, &repo, err)
-        }
-        Some("retired-word") => rail_scope::retired_word(rest, &repo, err),
-        Some("hardcode") => rail_scope::hardcode(rest, &repo, err),
-        Some("hostpath") => hostpath::main(rest, &repo, global, stdin, err),
+        Some("identity") => check("identity", &mut |_, err| identity::main(rest, &repo, err)),
+        Some("verify-carry") if rest.is_empty() => check("extraction-carry", &mut |_, err| conflict::verify_carry(&repo, err)),
+        Some("conflict-marker") => check("conflict-marker", &mut |_, err| conflict::main(rest, &repo, err)),
+        Some("secret") => check("secret", &mut |_, err| secret::main(rest, &repo, err)),
+        Some("never-track") => check("never-track", &mut |_, err| nevertrack::main(rest, &repo, err)),
+        Some("runner-manifest") => check("runner-manifest", &mut |out, err| rail_staged::Rung::Runner.run(rest, repo.clone(), out, err)),
+        Some("seam-declare") => check("seam-declare", &mut |out, err| rail_staged::Rung::Seam.run(rest, repo.clone(), out, err)),
+        Some("change-note") => check("change-note", &mut |out, err| rail_staged::Rung::Note.run(rest, repo.clone(), out, err)),
+        Some("help-companion") => check("help-companion", &mut |out, err| rail_staged::Rung::Help.run(rest, repo.clone(), out, err)),
+        Some("lane-discipline") => check("lane-discipline", &mut |_, err| rail_venue::lane_discipline(rest, &repo, err)),
+        Some("in-flight-gate") => check("in-flight-gate", &mut |_, err| rail_venue::in_flight_gate(rest, &repo, err)),
+        Some("private-name") => check("private-name", &mut |_, err| rail_private_name::main(rest, &repo, err)),
+        Some("retired-word") => check("retired-word", &mut |_, err| rail_scope::retired_word(rest, &repo, err)),
+        Some("hardcode") => check("hardcode", &mut |_, err| rail_scope::hardcode(rest, &repo, err)),
+        // `--readers` is a question, not a check: its answer is never turned.
+        Some("hostpath") if rest.first().is_some_and(|mode| mode == "--readers") => hostpath::main(rest, &repo, global, stdin, err),
+        Some("hostpath") => check("hostpath", &mut |_, err| hostpath::main(rest, &repo, global, stdin, err)),
         Some("upstream-tips") => upstream::main(rest, &repo, global, err),
-        Some("shared-history") => history::main(rest, &repo, stdin, err, &history::push_argv),
-        Some("push-land") => rail_push::push_land(rest, &repo, global, stdin, err),
+        Some("shared-history") => history::with_modes(rest, &repo, stdin, err, &history::push_argv, Some(global)),
+        Some("push-land") => check("push-land", &mut |_, err| rail_push::push_land(rest, &repo, global, stdin, err)),
         Some("lease-fence") => rail_push::lease_fence(rest, &repo, global, custody_root, stdin, err),
-        Some("push-tests") => rail_push::push_tests(rest, &repo, global, stdin, err),
-        Some("authorship") => rail_push::land_authorship(rest, &repo, global, out, err),
-        Some("trailer") => trailer::main(rest, &repo, global, err),
+        Some("push-tests") => check("push-tests", &mut |_, err| rail_push::push_tests(rest, &repo, global, stdin, err)),
+        Some("authorship") => check("authorship", &mut |out, err| rail_push::land_authorship(rest, &repo, global, out, err)),
+        Some("turned-down") => turned::main(rest, &repo, global, stdin, err),
+        Some("trailer") => check("trailer", &mut |_, err| trailer::main(rest, &repo, global, err)),
+        Some("commit-message") => check("commit-message", &mut |_, err| provenance::main("commit-message", rest, &repo, global, err)),
+        Some("record-provenance") => provenance::main("record-provenance", rest, &repo, global, err),
         Some("commit-note") => commit_note::main(rest, &repo, out, err),
-        Some(w @ ("commit-message" | "record-provenance")) => provenance::main(w, rest, &repo, global, err),
         Some("install") => install::main(rest, estate, global, out, err),
         Some("regressions") => regressions::main(rest, estate, global, out, err),
-        Some("remove-clone") => remove_clone::main(rest, estate, global, out, err),
         Some("-h" | "--help") => {
             let _ = writeln!(out, "{USAGE}");
             0

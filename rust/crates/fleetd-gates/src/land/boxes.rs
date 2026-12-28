@@ -49,8 +49,6 @@ pub struct Boxes {
     round_wait_ms: u64,
     /// How often each job's answer is in the log from the process before: a red told twice would pass for two.
     logged: Mutex<HashMap<(String, Check), usize>>,
-    /// The answers whose time is their test's alone, by job: see [Shop::timed_alone].
-    alone: Mutex<HashSet<(String, TestId)>>,
     list_wall_ms: u64,
     tests_a_job: usize,
     /// So long a job has for its first answer.
@@ -60,8 +58,6 @@ pub struct Boxes {
 
 /// How often a job that waits for a box is looked at.
 const LOOK_AGAIN_MS: u64 = 60_000;
-/// So many answers timed alone are held before all are dropped: a round takes its own as soon as it ends.
-const ALONE_KEPT: usize = 65_536;
 /// How often a job that runs is asked for what it has printed since.
 const READ_MS: u64 = 15_000;
 /// So long the part jobs of the process before are held for the first round.
@@ -73,17 +69,18 @@ const CARRIED: &str = "carried.tsv";
 const CARRIED_HEADER: &str = "land-carried-v1";
 const ROUND: &str = "round.json";
 
-/// Whether a part command invokes our own `scripts/land-tests` or `scripts/land-tests-cargo`, which read `$FAB_INPUT_DIR/carried.tsv`.
-/// Foreign runners see no carried file and no changed input path.
+/// Whether a part's command reads `$FAB_INPUT_DIR/carried.tsv`: our own `scripts/land-tests` and `scripts/land-tests-cargo`, and
+/// a project's program whose words say `--carried`. Any other sees no carried file and no changed input path.
 fn supports_carried(part_cmd: &[String]) -> bool {
-    part_cmd
-        .iter()
-        .flat_map(|w| w.split(|c: char| c.is_whitespace() || "\"';&|()".contains(c)))
-        .any(|w| {
-            ["scripts/land-tests", "scripts/land-tests-cargo"]
-                .iter()
-                .any(|s| w.strip_suffix(s).is_some_and(|before| before.is_empty() || before.ends_with('/')))
-        })
+    part_cmd.iter().any(|w| w == "--carried")
+        || part_cmd
+            .iter()
+            .flat_map(|w| w.split(|c: char| c.is_whitespace() || "\"';&|()".contains(c)))
+            .any(|w| {
+                ["scripts/land-tests", "scripts/land-tests-cargo"]
+                    .iter()
+                    .any(|s| w.strip_suffix(s).is_some_and(|before| before.is_empty() || before.ends_with('/')))
+            })
 }
 
 /// Encodes carried green passes in compact `land-carried-v1` TSV form (header + `C`/`P`/`T` rows).
@@ -243,7 +240,7 @@ impl Drop for PrimaryHold<'_> {
 
 impl Boxes {
     pub fn new(jobs: ByFab, warm: Warm, list_wall_ms: u64, tests_a_job: usize, first_ms: Option<u64>) -> Self {
-        Self { jobs, warm, red_since: Mutex::default(), heard_of: Mutex::default(), apart_ms: u64::MAX, estate: None, red_on: Mutex::default(), listed_on: Mutex::default(), primary_active: Mutex::default(), left_of: Mutex::default(), taken: Mutex::default(), round_came: Default::default(), round_wait_ms: ROUND_WAIT_MS, logged: Mutex::default(), alone: Mutex::default(), list_wall_ms, tests_a_job, first_ms, read_ms: READ_MS }
+        Self { jobs, warm, red_since: Mutex::default(), heard_of: Mutex::default(), apart_ms: u64::MAX, estate: None, red_on: Mutex::default(), listed_on: Mutex::default(), primary_active: Mutex::default(), left_of: Mutex::default(), taken: Mutex::default(), round_came: Default::default(), round_wait_ms: ROUND_WAIT_MS, logged: Mutex::default(), list_wall_ms, tests_a_job, first_ms, read_ms: READ_MS }
     }
 
     fn primary_holds(&self, tree: &Oid) -> bool {
@@ -268,18 +265,6 @@ impl Boxes {
             return None;
         }
         Some(host)
-    }
-
-    /// The words for any box: for what is asked again, and for so few tests that nearly all of the job is one build.
-    fn note_alone(&self, measured: bool, proof: &Proof) {
-        let Check::Test(test) = &proof.check else { return };
-        if measured {
-            let mut alone = lock(&self.alone);
-            if alone.len() >= ALONE_KEPT {
-                alone.clear();
-            }
-            alone.insert((proof.job.clone(), test.clone()));
-        }
     }
 
     fn any(&self) -> Vec<String> {
@@ -451,9 +436,11 @@ impl Boxes {
             }
             self.jobs.sent_with(&ask, &names, &mut said).map_err(of_cut)?;
         }
+        let job = said.job.clone();
         let read = |from: u64| {
-            let out = self.jobs.output_from(&said.job, from)?;
-            project::rows::<Row>(&format!("job {}", said.job), &String::from_utf8_lossy(&out))
+            let out = self.jobs.output_from(&job, from)?;
+            let text = String::from_utf8_lossy(&out);
+            project::rows::<Row>(&format!("job {job}"), &text)
         };
         let (to, mut skip) = if of == said.job { (to, twice) } else { (0, told.clone()) };
         // The row it was cut in is none, and its test is asked again.
@@ -483,7 +470,7 @@ impl Boxes {
         let mut meta: Option<(String, Proof, u64, u64)> = None;
         // Of a whole part: what it has listed, each with what it reads, and until its whole-line the answers that came before
         // their own listing row.
-        let (mut listed, mut listing, mut pending) = (HashMap::<TestId, Option<String>>::new(), going.whole_part, Vec::<Row>::new());
+        let (mut listed, mut listing, mut pending) = (HashMap::<TestId, Option<_>>::new(), going.whole_part, Vec::<Row>::new());
         let mut held: Option<(String, HeldLog)> = None;
         // What was told of a job that began again: it answers these once more.
         let mut twice = HashMap::<TestId, usize>::new();
@@ -563,6 +550,8 @@ impl Boxes {
                 // A red test's own output is there too, and can hold a row of a test that nobody listed.
                 rows.retain(|r| r.is_answer() && listed.contains_key(&r.test));
             }
+            // Gone rows count only once the job ends SUCCEEDED (never while still running or if cut/unbuilt).
+            rows.retain(|r| !r.gone);
             rows.retain(|r| twice.get_mut(&r.test).filter(|n| **n > 0).map(|n| *n -= 1).is_none());
             if !rows.is_empty() {
                 let now = Wall.now_ms();
@@ -760,9 +749,7 @@ impl Boxes {
         let answers = |said: &Proof, rows: Vec<Row>, of: usize| -> Vec<(usize, Proof)> {
             let mut open = lock(&open);
             rows.into_iter().filter_map(|row| open.get_mut(&row.test)?.pop().map(|(n, ask)| {
-                let measured = row.core_ms.is_some() || asks.len() == 1;
                 let proof = told(said, ask.check.clone(), place, Some(row), of);
-                self.note_alone(measured, &proof);
                 (n, proof)
             })).collect()
         };
@@ -808,6 +795,7 @@ fn told(said: &Proof, check: Check, place: &Place, row: Option<Row>, of: usize) 
         Some(true) => Answer::Passed,
         Some(false) => Answer::Failed,
         None if let Some(why) = row.as_ref().and_then(|r| r.skipped.as_deref()) => Answer::skipped(why),
+        None if row.as_ref().is_some_and(|r| r.gone) && said.answer == Answer::Passed => Answer::NotAnswered(project::NO_SUCH_TEST.into()),
         None => match &said.answer {
             Answer::NotAnswered(why) => Answer::NotAnswered(format!("job {} was cut before it: {why}", said.job)),
             _ => Answer::NotAnswered(format!("job {} did not answer it", said.job)),
@@ -816,6 +804,7 @@ fn told(said: &Proof, check: Check, place: &Place, row: Option<Row>, of: usize) 
     let core_ms = row.as_ref().and_then(|r| r.core_ms).unwrap_or(said.core_ms / of.max(1) as u64);
     Proof { check, place: place.clone(), answer, core_ms, inputs: row.and_then(|r| r.reads), ..said.clone() }
 }
+
 
 /// Tests of one commit that go in one job, and the other half of their repeats, which goes in a second one after it.
 /// `(hard_not_on, prior_red_on, halves)`: caller exclusions stay hard; boxes left out only because they answered before
@@ -1087,9 +1076,6 @@ impl Run for Boxes {
 }
 
 impl Shop for Boxes {
-    fn timed_alone(&self, proof: &Proof) -> bool {
-        matches!(&proof.check, Check::Test(t) if lock(&self.alone).contains(&(proof.job.clone(), t.clone())))
-    }
     fn each(&self, asks: &[Ask], said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) {
         self.go(asks, &BTreeSet::new(), &NEVER, &|some| said(some.into_iter().map(|(_, proof)| proof).collect()));
     }
@@ -1176,9 +1162,7 @@ impl Shop for Boxes {
                     if !row.is_answer() || !seen.insert(row.test.clone()) {
                         continue;
                     }
-                    let measured = row.core_ms.is_some();
                     let p = told(job_said, Check::Test(row.test.clone()), place, Some(row), of);
-                    self.note_alone(measured, &p);
                     if let (Check::Test(t), Answer::Passed | Answer::Failed) = (&p.check, &p.answer) {
                         lock(&self.heard_of).insert(p.runner.clone());
                         if p.answer == Answer::Failed {
@@ -1547,35 +1531,22 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
             r#"   Compiling x v0.1.0{"test":["p","s","b"],"passed":true}warning: unused import"#,
             r#"{"test":["p","s","c"],"passed":true}{"test":["p","s","d"],"passed":true}"#,
             r#"{"test":["p","s","f"],"skipped":"no image here"}"#,
+            r#"{"test":["p","s","g"],"gone":true}"#,
             r#"{"test":["p","s","e"],"pas   Compiling y v0.1.0"#,
         ];
         said("said-job_1", &glued);
         said("said-job_2", &glued);
-        said("said-job_3", &glued[4..]);
-        let said: Vec<Answer> = boxes.run(&["a", "b", "c", "d", "e", "f"].map(ask)).into_iter().map(|p| p.answer).collect();
-        assert_eq!(said.iter().map(|a| *a == Answer::Passed).collect::<Vec<_>>(), [true, true, true, true, false, false]);
+        said("said-job_3", &glued[5..]);
+        let said: Vec<Answer> = boxes.run(&["a", "b", "c", "d", "e", "f", "g"].map(ask)).into_iter().map(|p| p.answer).collect();
+        assert_eq!(said.iter().map(|a| *a == Answer::Passed).collect::<Vec<_>>(), [true, true, true, true, false, false, false]);
+        assert!(matches!(&said[4], Answer::NotAnswered(w) if w.contains("did not answer it")));
         assert_eq!(said[5], Answer::skipped("no image here"));
-        assert_eq!(boxes.list(&there()).unwrap().len(), 5);
+        assert_eq!(said[6], Answer::NotAnswered(project::NO_SUCH_TEST.into()));
+        let gone_row = || serde_json::from_str::<Row>(r#"{"test":["p","s","g"],"gone":true}"#).ok();
+        assert!(matches!(told(&proof(&ask("g"), Answer::Failed), ask("g").check, &there(), gone_row(), 1).answer, Answer::NotAnswered(w) if w.contains("did not answer it")));
+        assert!(matches!(told(&proof(&ask("g"), Answer::NotAnswered("cut".into())), ask("g").check, &there(), gone_row(), 1).answer, Answer::NotAnswered(w) if w.contains("was cut before it")));
+        assert_eq!(boxes.list(&there()).unwrap().len(), 6);
         assert!(boxes.list(&there()).unwrap_err().0.contains("job_3"));
-        std::fs::remove_dir_all(&home).unwrap();
-    }
-
-    /// danger: reached-people: a job of 23 scripts gave one of them the time of all, and its author was told it was 12 times slower
-    #[test]
-    fn a_time_is_a_tests_own_only_when_measured_for_it_or_its_job_asked_no_other() {
-        let (home, mut boxes) = by("alone", &CUT.replace("[ $job = job_1 ] && exec tail -f /dev/null\n", ""));
-        (boxes.read_ms, boxes.tests_a_job) = (60_000, 30);
-        let names: Vec<String> = (0..23).map(|n| format!("t{n}")).collect();
-        // The first says its own time, the rest none.
-        // A row is read only where it begins with its test.
-        let row = |(n, t): (usize, &String)| [r#"{"test":["p","s",""#, t, r#""],"passed":true"#, if n == 0 { r#","core_ms":32100}"# } else { "}" }].concat();
-        let rows: Vec<String> = names.iter().enumerate().map(row).collect();
-        std::fs::write(home.join("said-job_1"), rows.join("\n")).unwrap();
-        std::fs::write(home.join("said-job_2"), r#"{"test":["p","s","one"],"passed":true}"#).unwrap();
-        let many = boxes.run(&names.iter().map(|n| ask(n)).collect::<Vec<_>>());
-        assert!(many.iter().all(|p| p.answer == Answer::Passed), "{many:?}");
-        assert_eq!(many.iter().map(|p| boxes.timed_alone(p)).collect::<Vec<_>>(), (0..23).map(|n| n == 0).collect::<Vec<_>>());
-        assert!(boxes.timed_alone(&boxes.run(&[ask("one")])[0]));
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -1880,7 +1851,7 @@ cat "$at/rec-$key"
     fn boxes_words_delegates_to_fab_job_log() {
         let (home, boxes) = by("words", CLIENT);
         std::fs::write(home.join("said"), "fabd-node: starting\ncmd/fabc/read.go: patch does not apply\nfab: exit=1\n").unwrap();
-        let p = Proof { check: Check::Secrets, place: there(), answer: Answer::Failed, inputs: None, runner: "one".into(), job: "job_42".into(), started_ms: 0, ended_ms: 0, core_ms: 1 };
+        let p = Proof { check: Check::Secrets, place: there(), answer: Answer::Failed, inputs: None, runner: "one".into(), job: "job_42".into(), started_ms: 0, ended_ms: 0, core_ms: 1 , tests_ms: 0};
         assert_eq!(Run::words(&boxes, &p).as_deref(), Some("cmd/fabc/read.go: patch does not apply"));
         std::fs::remove_dir_all(&home).unwrap();
     }
@@ -2281,7 +2252,7 @@ exit 1
 "#;
         let (home, boxes) = by("deadparts-head", LOGS);
         let estate = home.join("estate");
-        let proof = Proof { check: Check::Lints, place: there(), answer: Answer::Passed, inputs: None, runner: "fab".into(), job: "job_1".into(), started_ms: 0, ended_ms: 0, core_ms: 0 };
+        let proof = Proof { check: Check::Lints, place: there(), answer: Answer::Passed, inputs: None, runner: "fab".into(), job: "job_1".into(), started_ms: 0, ended_ms: 0, core_ms: 0 , tests_ms: 0};
         persist_dead_parts_reading(&boxes.jobs, &proof, &estate);
         let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(estate.join("dead-parts.json")).unwrap()).unwrap();
         assert_eq!(doc["head"], there().commit.as_str(), "the head is the tree the engine judged, not the box's own HEAD");
@@ -2306,7 +2277,7 @@ exit 1
 "#;
         let (home, boxes) = by("deadparts-malformed", LOGS);
         let estate = home.join("estate");
-        let mk = |job: &str| Proof { check: Check::Lints, place: there(), answer: Answer::Passed, inputs: None, runner: "fab".into(), job: job.into(), started_ms: 0, ended_ms: 0, core_ms: 0 };
+        let mk = |job: &str| Proof { check: Check::Lints, place: there(), answer: Answer::Passed, inputs: None, runner: "fab".into(), job: job.into(), started_ms: 0, ended_ms: 0, core_ms: 0 , tests_ms: 0};
         persist_dead_parts_reading(&boxes.jobs, &mk("job_good"), &estate);
         let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(estate.join("dead-parts.json")).unwrap()).unwrap();
         assert_eq!(doc["head"], there().commit.as_str());
@@ -2404,7 +2375,7 @@ exit 1
             started_ms: 0,
             ended_ms: 0,
             core_ms: 0,
-        };
+        tests_ms: 0 };
         persist_dead_parts_reading(&boxes.jobs, &mk("job_new", &c2), &estate);
         persist_dead_parts_reading(&boxes.jobs, &mk("job_old", &c1), &estate);
 
@@ -2476,6 +2447,13 @@ if [ -e "$at/fail-before-job-$part" ]; then
 fi
 echo "fab: job $job ACCEPTED" >&2
 while [ -e "$at/held" ]; do sleep 0.02; done
+# A test's pacing gate: print the first `paced`-file many lines, wait for `go`, then print the rest.
+if [ -e "$at/paced" ]; then
+  n=$(cat "$at/paced")
+  head -n "$n" "$at/log-$job" 2>/dev/null
+  while [ ! -e "$at/go" ]; do sleep 0.02; done
+  tail -n +"$((n + 1))" "$at/log-$job" 2>/dev/null
+fi
 rc=0
 [ -e "$at/fail-$part" ] && rc=1
 printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_code":%d,"node":"box-%s"}\n' "$job" "$key" "$tree" "$rc" "$part"
@@ -3280,31 +3258,33 @@ printf '{"job_id":"%s","idempotency_key":"%s","terminal":true,"tree":"%s","exit_
         let content = std::fs::read_to_string(home.join("input-copy-land")).unwrap();
         assert_eq!(content, "land-carried-v1\nC\tgo\t1\nP\tgo\t./pkg\t1\nT\tgo\t./pkg\tTestA\td1\n");
 
-        // Foreign runner sees names.json and unchanged argv even when carried is non-empty.
-        let foreign: Project = serde_json::from_value(serde_json::json!({
-            "name": "other", "url": "/x", "trunk": "main",
-            "secrets": ["x"], "types": ["x"], "test": ["x"], "tests": ["list"],
-            "tests_parts": [["./custom-runner", "--all", "unit"]],
-            "parts": [], "dangers": {}, "job": ["--small"],
-            "door_core_ms": 1, "chosen_core_ms": 1
-        }))
-        .unwrap();
-        let foreign_boxes = Boxes::new(
-            ByFab { fab: home.join("client"), repo: home.clone(), project: project::fixed(foreign), over: Arc::default(), lost: Arc::default(), fleet_home: PathBuf::new(), fab_home: PathBuf::new(), places: Arc::default() },
-            Box::new(Vec::new),
-            9000,
-            9,
-            None,
-        );
-        std::fs::write(
-            home.join("log-job_foreign"),
-            "{\"test\":[\"unit\",\"s\",\"t\"],\"reads\":\"d1\"}\n{\"listed\":1}\n{\"test\":[\"unit\",\"s\",\"t\"],\"passed\":true,\"reads\":\"d1\"}\n",
-        )
-        .unwrap();
-        let listed = foreign_boxes.round_parts(&there(), 60_000, 60_000, &carried, &|_| true).unwrap().unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(std::fs::read_to_string(home.join("input-name-foreign")).unwrap().trim(), "names.json");
-        assert_eq!(std::fs::read_to_string(home.join("argv-foreign")).unwrap().trim(), "./custom-runner --all unit");
+        // Foreign runner sees names.json and unchanged argv even when carried is non-empty, unless its words ask for the file.
+        for (words, input) in [(vec!["./custom-runner", "--all", "unit"], "names.json"), (vec!["./custom-runner", "--all", "unit", "--carried"], "carried.tsv")] {
+            let foreign: Project = serde_json::from_value(serde_json::json!({
+                "name": "other", "url": "/x", "trunk": "main",
+                "secrets": ["x"], "types": ["x"], "test": ["x"], "tests": ["list"],
+                "tests_parts": [words],
+                "parts": [], "dangers": {}, "job": ["--small"],
+                "door_core_ms": 1, "chosen_core_ms": 1
+            }))
+            .unwrap();
+            let foreign_boxes = Boxes::new(
+                ByFab { fab: home.join("client"), repo: home.clone(), project: project::fixed(foreign), over: Arc::default(), lost: Arc::default(), fleet_home: PathBuf::new(), fab_home: PathBuf::new(), places: Arc::default() },
+                Box::new(Vec::new),
+                9000,
+                9,
+                None,
+            );
+            std::fs::write(
+                home.join("log-job_foreign"),
+                "{\"test\":[\"unit\",\"s\",\"t\"],\"reads\":\"d1\"}\n{\"listed\":1}\n{\"test\":[\"unit\",\"s\",\"t\"],\"passed\":true,\"reads\":\"d1\"}\n",
+            )
+            .unwrap();
+            let listed = foreign_boxes.round_parts(&there(), 60_000, 60_000, &carried, &|_| true).unwrap().unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(std::fs::read_to_string(home.join("input-name-foreign")).unwrap().trim(), input);
+            assert_eq!(std::fs::read_to_string(home.join("argv-foreign")).unwrap().trim(), words.join(" "));
+        }
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

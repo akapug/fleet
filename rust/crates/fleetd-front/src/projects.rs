@@ -1,17 +1,15 @@
 
 use crate::verbs::asks_help;
+use fleetd_console::said::Led;
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_store::registry_read::{authored_entry, merge};
 use fleetd_infra::duty::Refusal;
 use fleetd_infra::time::now_epoch as now;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: fleet projects [--all] | list | move | add | state | residency | credhome | forget | restore | forgotten | repoint | remove-clone | onboard\n  fleet projects [--all]                 the activity board, newest first: light, last seen, sessions, folder\n  fleet projects list                    every registered project: its name and its folder\n  fleet projects add PATH [--name NAME] [--reason TEXT] [--apply]       register one owned Git checkout, and find, try and set what `fleet land enter` asks of a change there\n  fleet projects state [NAME (green|yellow|orange|red|clear) --reason TEXT [--apply]]   the authored light\n  fleet projects residency [NAME (lan-only|may-leave-lan|clear) --reason TEXT [--apply]] may turn text leave the LAN\n  fleet projects credhome [NAME (HOME|PROVIDER:HOME|clear) --reason TEXT [--apply]]     the home a project's lead spends\n  fleet projects forget NAME [--keep-log] [--apply] | restore NAME [--apply] | forgotten             registry membership\n  fleet projects repoint NAME --from PATH (--to PATH | --undo) [--apply]               a folder someone else moved\n  fleet projects remove-clone PATH [--apply [--losing CODE]]                                    delete a second copy of a repository whose commits its remote holds now; the preview names all else it would lose\n  fleet projects onboard NAME [--apply]  the first fab test of a registered project asks this: a member of its team adds it at the build machines\n  fleet projects publish                 rebuild the projection and every per-project mirror; writes no authority\n  fleet projects gate                    still the old release's (routes.json keeps_old)\n  fleet projects move NAME TO            a preview: every record naming NAME's folder and what it becomes; changes nothing\n  fleet projects move NAME TO --apply    moves the folder and every one of those records, journaled (needs seats.manage)\n  fleet projects move --rollback RUN     a preview of undoing run RUN; add --apply to undo it (newest run first)\n  fleet projects move --records          who records a project path, and why each record moves or is kept\nLeaving off --apply is always a preview. TO is an absolute path that doesn't exist yet.";
-
-/// The folders `fleet projects move --apply` may write under: the example line names a project inside one of them.
-const WRITE_ROOTS: &str = "project_move.write_roots";
-
+const USAGE: &str = "usage: fleet projects [--all] | list | add | state | say | credhome | forget | restore | forgotten | repoint | remove-clone | onboard\n  fleet projects [--all]                 the activity board, newest first: light, last seen, sessions, folder\n  fleet projects list [WORD] [--all]      the projects worked on: their name and folder, then one line for the rest; WORD keeps the names holding it\n  fleet projects add PATH [--name NAME] [--reason TEXT] [--apply]       register one owned Git checkout, and find, try and set what `fleet land enter` asks of a change there\n  fleet projects state [NAME (green|yellow|orange|red|clear) --reason TEXT [--apply]]   the authored light\n  fleet projects say [--json] | NAME SENTENCE [--stuck]                 how a project is, one plain sentence by its lead, read to the owner; --stuck: something is in its way\n  fleet projects credhome                 every merged project and the credential home its authored binding names (*), else -\n  fleet projects forget NAME [--keep-log] [--apply] | restore NAME [--apply] | forgotten             registry membership\n  fleet projects repoint NAME --from PATH (--to PATH | --undo) [--apply]               a folder someone else moved\n  fleet projects remove-clone PATH [--apply [--losing CODE]]                                    delete a second copy of a repository whose commits its remote holds now; the preview names all else it would lose\n  fleet projects onboard NAME [--apply]  the first fab test of a registered project asks this: a member of its team adds it at the build machines\n  fleet projects rename OLD NEW --at-fab [--apply]                      a renamed project's new name at the build machines, asked with your own fab login\nLeaving off --apply is always a preview.";
 
 /// The two registry layers `fleet projects list` reads.
 struct Layers {
@@ -27,8 +25,8 @@ impl Layers {
     }
 }
 
-const SUBVERBS: [&str; 14] = [
-    "state", "residency", "credhome", "add", "forget", "restore", "forgotten", "repoint", "remove-clone", "publish", "gate", "list", "move", "onboard",
+const SUBVERBS: [&str; 15] = [
+    "state", "say", "residency", "credhome", "add", "forget", "restore", "forgotten", "repoint", "remove-clone", "publish", "gate", "list", "move", "onboard",
 ];
 
 /// `cli.run`'s data for `words` (`projects ...`): the router hands duty 1 every word of the noun, and this answers the
@@ -40,30 +38,53 @@ pub(crate) fn answer(state_root: &Path, global: &Path, words: &[String], cwd: Op
     if asks_help(args) {
         return Ok(json!({"lines": layers.usage(global), "notes": [], "rc": 0}));
     }
-    match args.first().map(String::as_str) {
-        None => Ok(board(&layers, args, now())),
-        Some(word) if word.starts_with('-') => Ok(board(&layers, args, now())),
-        Some("list") => Ok(list(&layers, global, args)),
+    let answered = match args.first().map(String::as_str) {
+        None => Ok(board(&layers, state_root, global, args, now())),
+        Some(word) if word.starts_with('-') => Ok(board(&layers, state_root, global, args, now())),
+        Some("list") => Ok(list(&layers, state_root, global, args)),
         Some("add") => Ok(set_up(&layers, global, &args[1..], cwd).unwrap_or_else(|| add(&layers, global, &args[1..], cwd, caller).to_value())),
-        Some("state") => Ok(state(&layers, global, &args[1..], by)),
+        Some("state") => Ok(state(&layers, global, &args[1..], by, caller)),
+        Some("say") => Ok(say(&layers, state_root, global, &args[1..], by, caller)),
         Some("repoint") => Ok(repoint(&layers, global, args)),
         Some("remove-clone") => Ok(remove_clone(&layers, global, &args[1..], cwd, by)),
         Some("onboard") => Ok(onboard(state_root, global, &args[1..], caller)),
-        Some("forget") => Ok(forget(&layers, global, args)),
+        Some("forget") => Ok(forget(&layers, global, args, by)),
         Some("restore") => Ok(membership_by_name("restore", &layers, global, args, fleetd_store::registry_write::restore)),
         Some("credhome") if args.len() == 1 => Ok(credhomes(&layers)),
-        Some("move" | "residency" | "credhome" | "forgotten" | "publish" | "gate") => {
+        Some("forgotten") => Ok(forgotten(&layers, args)),
+        Some("move" | "residency" | "credhome" | "publish" | "gate") => {
             let (verb, owner) = crate::words::Verbs::ledger().owner(words).unwrap_or_else(|| ("projects".to_owned(), 1));
             Err(crate::duty::unbuilt(&verb, owner))
         }
         Some(word) => {
             let hint = fleetd_infra::argv::suggest(word, &SUBVERBS);
             let note = format!(
-                "fleet projects: unknown subverb {}{hint} (projects [--all]|list|move|add|state|residency|credhome|gate|forget|restore|forgotten|repoint|remove-clone|publish|onboard)",
+                "fleet projects: unknown subverb {}{hint} (projects [--all]|list|add|state|say|credhome|forget|restore|forgotten|repoint|remove-clone|onboard)",
                 crate::settings::py_str(word),
             );
             Ok(json!({"lines": [], "notes": [note], "rc": 2}))
         }
+    };
+    match answered {
+        Err(mut refusal) => {
+            if let (Some(today), Some(detail)) = (unbuilt_today(args.first().map(String::as_str).unwrap_or("")), refusal.detail.as_mut()) {
+                if let Some(at) = detail.rfind("; nothing ran") {
+                    detail.insert_str(at, &format!("; today: {today}"));
+                }
+            }
+            Err(refusal)
+        }
+        other => other,
+    }
+}
+
+fn unbuilt_today(word: &str) -> Option<&'static str> {
+    match word {
+        "move" => Some("move the directory and update its records with `fleet projects repoint`"),
+        "publish" => Some("the fleet-registry-publish timer rebuilds the projection automatically"),
+        "gate" => Some("no known successor in this release; legacy behavior remains unavailable"),
+        "credhome" => Some("`fleet projects credhome` lists each project's binding; nothing sets one"),
+        _ => None,
     }
 }
 
@@ -83,7 +104,7 @@ fn onboard(state_root: &Path, global: &Path, args: &[String], caller: Option<&Va
     let (fleet_home, fab_home) = fleetd_gates::land::duty::homes(global);
     let who = fleetd_land::right::Caller { name: seat, own: None, teams };
     let done = fleetd_land::right::member_of(&who, name, global, &fab_home).and_then(|()| {
-        let (box_root, prefix) = member_onboard_root(&fab_home, name).map_err(|why| format!(
+        let (box_root, prefix) = fleetd_housekeeping::member_rights::member_onboard_root(&fab_home, name).map_err(|why| format!(
             "{why}. Next: ask a fabd admin to verify the box's project mapping and enroll the project by hand if needed"
         ))?;
         if !apply {
@@ -101,88 +122,64 @@ fn onboard(state_root: &Path, global: &Path, args: &[String], caller: Option<&Va
     }
 }
 
-/// The identity-only subset of Go's `fabdName`/`boxName`. Records can veto, never select the name to grant.
-fn member_onboard_root(fab_home: &Path, name: &str) -> Result<(PathBuf, String), String> {
-    use fleetd_fab::route_read::{is_fabd_atom, literal_project};
-    use fleetd_store::settings::catalog::Catalog;
-    use fleetd_store::settings::products::{read_file_shared, Product, CONFIG};
-    use std::{fs, io::ErrorKind, path::Component};
-
-    const PREFIX: &str = "fabd.reserved_project_prefix";
-    const BOX_ROOT: &str = "fabd.box_client_root";
-    let catalog = Catalog::shipped_fab();
-    let settings = fab_home.join("_global").join(CONFIG);
-    let (doc, fault) = read_file_shared(&settings);
-    if let Some(why) = fault {
-        return Err(format!("{} {why}", settings.display()));
-    }
-    let now = Product::now_secs();
-    let host_text = |key: &str| -> Result<String, String> {
-        let seen = doc.as_deref().map(|d| fleetd_store::settings::timed::view(d, key, now));
-        if seen.as_ref().is_some_and(|s| s.malformed) {
-            return Err(format!("{key} has a malformed timed override"));
-        }
-        seen.and_then(|s| s.value).as_ref().or_else(|| catalog.default_of(key)).and_then(PyJson::as_str).map(str::to_owned)
-            .ok_or_else(|| format!("{key} must be text in {}", settings.display()))
-    };
-    let prefix = host_text(PREFIX)?;
-    if !literal_project(name, &prefix) {
-        return Err(format!("routing must preserve {name:?}: use a raw fabd atom outside the reserved prefix {prefix:?}, and set {PREFIX} to a valid fabd atom of at most 12 bytes"));
-    }
-    let configured = host_text(BOX_ROOT)?;
-    let box_root = if configured.is_empty() {
-        fab_home.join("_global/fabd-client")
-    } else {
-        fleetd_infra::fs::configwrite::expand_path(&configured, None)
-    };
-    if !box_root.is_absolute() || box_root.components().any(|c| c == Component::ParentDir) || configured.starts_with("~//") {
-        return Err(format!("{BOX_ROOT} must name an absolute path without '..' for member onboarding"));
-    }
-    let box_root = match fs::canonicalize(&box_root) {
-        Ok(real) => real,
-        Err(e) if e.kind() == ErrorKind::NotFound => box_root,
-        Err(e) => return Err(format!("{} does not resolve ({e})", box_root.display())),
-    };
-    let root = box_root.to_str().ok_or("the box root is not UTF-8")?;
-
-    for entry in fs::read_dir(fab_home).map_err(|e| format!("{} does not list ({e})", fab_home.display()))? {
-        let entry = entry.map_err(|e| format!("{} does not list ({e})", fab_home.display()))?;
-        let record = entry.path().join("fabd-onboarded.json");
-        let bytes = match fleetd_infra::fs::read_no_follow(&record, 1 << 20, false) {
-            Ok((bytes, false)) => bytes,
-            Ok((_, true)) => return Err(format!("{} is too large to verify", record.display())),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
-            Err(e) => return Err(format!("{} does not read ({e})", record.display())),
-        };
-        let held: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("{} does not read ({e})", record.display()))?;
-        if held.get("root").and_then(Value::as_str) != Some(root) {
-            continue;
-        }
-        let target = held.get("project").and_then(Value::as_str).filter(|s| is_fabd_atom(s))
-            .ok_or_else(|| format!("{} holds no valid fabd project", record.display()))?;
-        if (entry.file_name() == std::ffi::OsStr::new(name)) != (target == name) {
-            return Err(format!("{} records a conflicting mapping to {target:?} for this box", record.display()));
-        }
-    }
-    Ok((box_root, prefix))
-}
-
-fn list(layers: &Layers, global: &Path, args: &[String]) -> Value {
+fn list(layers: &Layers, state_root: &Path, global: &Path, args: &[String]) -> Value {
     let rest = args.get(1..).unwrap_or_default();
-    if let Some(flag) = rest.iter().find(|w| w.starts_with("--") && w.as_str() != "--json") {
+    let known = |w: &str| matches!(w, "--json" | "--git-only" | "--all");
+    if let Some(flag) = rest.iter().find(|w| w.starts_with("--") && !known(w.as_str())) {
         return json!({"lines": [], "notes": [format!("{flag} is not served here")], "rc": 2, "not_moved": true});
     }
-    if args.first().map(String::as_str) != Some("list") || rest.iter().any(|w| w != "--json") {
+    let words: Vec<&str> = rest.iter().filter(|w| !w.starts_with('-')).map(String::as_str).collect();
+    // A WORD is the filter (at most one); an unknown flag is the usage. A `--` word never reaches here: the check above
+    // answers it as not served.
+    if args.first().map(String::as_str) != Some("list") || words.len() > 1 || rest.iter().any(|w| w.starts_with('-') && !known(w.as_str())) {
         return json!({"lines": [], "notes": layers.usage(global), "rc": 2});
     }
-    match layers.rows() {
-        Ok(rows) => json!({"lines": listing(&rows, rest.iter().any(|w| w == "--json")), "notes": [], "rc": 0}),
+    let as_json = rest.iter().any(|w| w == "--json");
+    let git_only = rest.iter().any(|w| w == "--git-only");
+    // The bare list is the one that decides what is worked on, so it is the one that reads the strict merge.
+    if !git_only && !as_json && words.is_empty() && !rest.iter().any(|w| w == "--all") {
+        let (reg, auth) = match layers.merged() {
+            Ok(read) => read,
+            Err(why) => return json!({"lines": [], "notes": [format!("fleet projects list: the registry did not read ({why})")], "rc": 2}),
+        };
+        let rows = layers.worked_rows(&reg, &auth, state_root, global);
+        let (worked, shelf): (Vec<_>, Vec<_>) = rows.iter().partition(|r| worked_on(r.2, r.3));
+        let mut lines = listing(&worked.iter().map(|r| (r.0.clone(), r.1.clone())).collect::<Vec<_>>(), false);
+        if !shelf.is_empty() {
+            lines.push(format!("{} more on the shelf: `fleet projects list --all`", shelf.len()));
+        }
+        return json!({"lines": lines, "notes": [], "rc": 0});
+    }
+    let rows = if git_only { layers.git_rows() } else { layers.rows() };
+    match rows {
+        Ok(rows) => {
+            let rows: Vec<(String, String)> = match words.first().copied() {
+                // A WORD keeps the names holding it, over every row.
+                Some(word) => rows.into_iter().filter(|(name, _)| name.contains(word)).collect(),
+                None => rows,
+            };
+            json!({"lines": listing(&rows, as_json), "notes": [], "rc": 0})
+        }
         Err(why) => json!({"lines": [], "notes": [format!("fleet projects list: the registry did not read ({why})")], "rc": 2}),
     }
 }
 
-fn board(layers: &Layers, args: &[String], now: f64) -> Value {
+/// The one rule of what is worked on: a project the board shows is one not shelved and not retired. The board and the
+/// plain list read this one rule, so the two never disagree about what is worked on.
+fn worked_on(shelf: bool, retired: bool) -> bool {
+    !(shelf || retired)
+}
+
+/// Whether a merged record sits on the shelf: its team names no lead, and no seat of this state root works on it.
+fn shelved(teams: Option<&serde_json::Map<String, Value>>, policy: &fleetd_seats::team::Policy, named: &Option<BTreeSet<String>>, key: &str, path: &str) -> bool {
+    fleetd_seats::team::shelved(
+        teams.is_some_and(|doc| fleetd_seats::team::team_in(doc, key, path, policy).map_or(true, |t| t.and_then(|t| t.lead()).is_some())),
+        key,
+        named,
+    )
+}
+
+fn board(layers: &Layers, state_root: &Path, global: &Path, args: &[String], now: f64) -> Value {
     let refuse = |rc: i32, note: String| json!({"lines": [], "notes": [note], "rc": rc});
     if let Some(junk) = args.iter().find(|a| a.as_str() != "--all") {
         let hint = fleetd_infra::argv::suggest(junk, &["--all"]);
@@ -196,6 +193,14 @@ fn board(layers: &Layers, args: &[String], now: f64) -> Value {
         Some(PyJson::Object(records)) => records.as_slice(),
         _ => &[],
     };
+    let teams = fleetd_store::settings::val::to_serde(&auth);
+    let policy = match fleetd_seats::team::home_policy(global) {
+        Ok(policy) => policy,
+        Err(why) => return refuse(1, format!("fleet projects: team policy UNKNOWN: {why}")),
+    };
+    // The shelf asks the seats of this home's own state root, as Home, Projects, the voice and the lead words do
+    // (fleetd-console `projects::Standing`); the launch tree beside the settings answers for nobody who works today.
+    let named = fleetd_seats::record::seat_projects_at(state_root, global);
     let (mut projects, mut malformed) = (Vec::new(), 0usize);
     for (key, rec) in records {
         if !matches!(rec, PyJson::Object(_)) {
@@ -208,14 +213,14 @@ fn board(layers: &Layers, args: &[String], now: f64) -> Value {
             Err(why) => return refuse(1, format!("fleet projects: registry UNKNOWN: {why}{}", layers.named())),
         };
         let authored = said.and_then(|s| s.get("colour")).and_then(PyJson::as_str).filter(|c| STATE_COLOURS.contains(c));
-        let colour = authored.or(text("status")).unwrap_or("dormant");
+        let colour = authored.unwrap_or("-");
         projects.push(Row {
             name: text("name").unwrap_or(key).to_owned(),
             light: format!("{colour}{}", if authored.is_some() { "*" } else { "" }),
             last_seen: number(rec.get("last_seen")),
             sessions: rec.get("sessions"),
             path: text("path").unwrap_or("").to_owned(),
-            shelf: text("status") == Some("shelf"),
+            shelf: shelved(teams.as_object(), &policy, &named, key, text("path").unwrap_or("")),
             retired: rec.get("retired").is_some_and(|r| !falsy(r)),
         });
     }
@@ -228,7 +233,7 @@ fn board(layers: &Layers, args: &[String], now: f64) -> Value {
     }
     let show_all = args.iter().any(|a| a == "--all");
     projects.sort_by(|a, b| b.last_seen.unwrap_or(0.0).total_cmp(&a.last_seen.unwrap_or(0.0)));
-    let shelf = projects.iter().filter(|p| p.shelf).count();
+    let shelf = projects.iter().filter(|p| p.shelf && !p.retired).count();
     let rows: Vec<[String; 6]> = projects
         .iter()
         .filter(|p| show_all || !(p.retired || p.shelf))
@@ -249,11 +254,11 @@ fn board(layers: &Layers, args: &[String], now: f64) -> Value {
         })
         .collect();
     if rows.iter().any(|r| r[1].ends_with('*')) {
-        lines.push("  (* an AUTHORED light — somebody decided it; the rest is what the scan saw. A project's light outranks any \
+        lines.push("  (* an AUTHORED light — somebody decided it. A project's light outranks any \
                     credential flag: a green cred is capacity, never permission.)".to_owned());
     }
     if shelf > 0 && !show_all {
-        lines.push(format!("  (+{shelf} shelf repos on disk with no agent activity — `fleet projects --all`)"));
+        lines.push(format!("  (+{shelf} shelf repos on disk with no lead and no agent — `fleet projects --all`)"));
     }
     json!({"lines": lines, "notes": [], "rc": 0})
 }
@@ -328,15 +333,56 @@ fn listing(rows: &[(String, String)], as_json: bool) -> Vec<String> {
 impl Layers {
     fn merged(&self) -> Result<(PyJson, PyJson), String> {
         let auth = layer_strict(&self.authored)?;
-        Ok((merge(&layer_strict(&self.projection)?, &auth)?, auth))
+        let projection = layer_strict(&self.projection)?;
+        Ok((merge(&projection, &auth).map_err(|e| format!("ValueError: {e}"))?, auth))
+    }
+
+    /// Every record of the merged layers [`Layers::merged`] read, sorted, each with whether it is on the shelf or
+    /// retired: the plain list reads this, and the board reads the same records with its own lights.
+    fn worked_rows(&self, reg: &PyJson, auth: &PyJson, state_root: &Path, global: &Path) -> Vec<(String, String, bool, bool)> {
+        let teams = fleetd_store::settings::val::to_serde(auth).as_object().cloned();
+        let policy = fleetd_seats::team::home_policy(global).ok();
+        let named = fleetd_seats::record::seat_projects_at(state_root, global);
+        let mut rows: Vec<(String, String, bool, bool)> = match reg.get("projects") {
+            Some(PyJson::Object(projects)) => projects
+                .iter()
+                .map(|(key, rec)| {
+                    let text = |field| rec.get(field).and_then(PyJson::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+                    let path = text("path").unwrap_or_default();
+                    let shelved = policy.as_ref().is_some_and(|policy| shelved(teams.as_ref(), policy, &named, key, &path));
+                    (text("name").unwrap_or_else(|| key.clone()), path, shelved, rec.get("retired").is_some_and(|r| !falsy(r)))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        rows.sort();
+        rows
     }
 
     /// Each merged record's name (its `name`, else its key) and folder (its `path`, else empty), sorted.
     fn rows(&self) -> Result<Vec<(String, String)>, String> {
+        self.rows_filtered(false)
+    }
+
+    fn git_rows(&self) -> Result<Vec<(String, String)>, String> {
+        self.rows_filtered(true)
+    }
+
+    /// Every merged record, sorted: its name (its `name`, else its key), its folder (its `path`, else empty), and
+    /// whether it is retired. `git_only` keeps only the active git ones, as [`Layers::git_rows`] asks.
+    fn rows_filtered(&self, git_only: bool) -> Result<Vec<(String, String)>, String> {
         let merged = merge(&layer(&self.projection)?, &layer(&self.authored)?).map_err(|e| format!("ValueError: {e}"))?;
         let mut rows: Vec<(String, String)> = match merged.get("projects") {
             Some(PyJson::Object(projects)) => projects
                 .iter()
+                .filter(|(_, rec)| {
+                    if !git_only {
+                        return true;
+                    }
+                    let is_git = rec.get("kind").and_then(PyJson::as_str) == Some("git");
+                    let retired = rec.get("retired").is_some_and(|r| !falsy(r));
+                    is_git && !retired
+                })
                 .map(|(key, rec)| {
                     let text = |field| rec.get(field).and_then(PyJson::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
                     (text("name").unwrap_or_else(|| key.clone()), text("path").unwrap_or_default())
@@ -348,27 +394,10 @@ impl Layers {
         Ok(rows)
     }
 
-    fn usage(&self, global: &Path) -> Vec<String> {
-        let mut lines: Vec<String> = USAGE.lines().map(str::to_owned).collect();
-        lines.extend(self.example(global));
-        lines
+    fn usage(&self, _global: &Path) -> Vec<String> {
+        USAGE.lines().map(str::to_owned).collect()
     }
 
-    fn example(&self, global: &Path) -> Option<String> {
-        let roots: Vec<String> = match crate::tick::setting(global, WRITE_ROOTS) {
-            Value::Array(roots) => roots.iter().filter_map(Value::as_str).filter(|r| r.starts_with('/')).map(str::to_owned).collect(),
-            _ => Vec::new(),
-        };
-        let (name, path) = self.rows().ok()?.into_iter().find(|(_, path)| {
-            path.starts_with('/') && Path::new(path).is_dir() && (roots.is_empty() || roots.iter().any(|root| under(path, root)))
-        })?;
-        Some(format!("example (a preview): fleet projects move {name} {path}-moved"))
-    }
-}
-
-fn under(path: &str, root: &str) -> bool {
-    let trimmed = root.trim_end_matches('/');
-    path == root || path.strip_prefix(trimmed).is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn layer(path: &Path) -> Result<PyJson, String> {
@@ -426,16 +455,21 @@ fn os_error(e: &std::io::Error, path: &Path) -> String {
 // ---------------------------------------------------------------- the writes
 
 fn lock_wait(global: &Path) -> std::time::Duration {
+    let [secs] = settings_numbers(global, [("projects.lock_wait_s", 10.0)]);
+    fleetd_infra::time::safe_duration_secs(secs)
+}
+
+/// These numbers of the fleet settings, each with the default it has where none reads.
+fn settings_numbers<const N: usize>(global: &Path, keys: [(&str, f64); N]) -> [f64; N] {
     let settings = fleetd_store::SettingsDuty::new(global);
     let fold = settings.fold();
-    let secs = fold
-        .get("fleet")
-        .and_then(|p| p.lookup("projects.lock_wait_s", None))
-        .map(|(v, _)| fleetd_store::settings::val::to_serde(&v))
-        .and_then(|v| v.as_f64())
-        .filter(|s| s.is_finite() && *s >= 0.0)
-        .unwrap_or(10.0);
-    fleetd_infra::time::safe_duration_secs(secs)
+    keys.map(|(key, default)| {
+        fold.get("fleet")
+            .and_then(|p| p.lookup(key, None))
+            .and_then(|(v, _)| fleetd_store::settings::val::to_serde(&v).as_f64())
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .unwrap_or(default)
+    })
 }
 
 /// The token after `flag` (the guard already refused a flag with no value).
@@ -902,7 +936,22 @@ fn declare_trunk_line(root: &Path, name: &str, apply: bool) -> String {
     }
 }
 
-fn state(layers: &Layers, global: &Path, args: &[String], by: &str) -> Value {
+/// The owner's names from `<global>/settings.json` (`chat.owner_names`, login fallback when unset, and always `"owner"`).
+/// Fails closed if `settings.json` is present but cannot be read or decoded.
+fn owner_names_of(global: &Path) -> Result<Vec<String>, String> {
+    let path = global.join("settings.json");
+    let map = match fleetd_infra::filecache::read_bounded(&path, MAX_LAYER_BYTES) {
+        Ok(bytes) => match fleetd_infra::json::decode_strict(&bytes).map_err(|e| format!("{} does not decode ({e})", path.display()))? {
+            Value::Object(map) => map,
+            _ => return Err(format!("{} is not a JSON object", path.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(format!("{} does not read ({e})", path.display())),
+    };
+    Ok(fleetd_infra::owner_wait::owner_names(map.get("chat.owner_names")))
+}
+
+fn state(layers: &Layers, global: &Path, args: &[String], by: &str, caller: Option<&Value>) -> Value {
     use fleetd_store::registry_write::{set_state, Refusal as RegRefusal, StateRequest, STATE_COLOURS};
     const STATE_USAGE: &str = "projects state [<name> (green|yellow|orange|red|clear) [--reason TEXT] [--apply]]";
     let refuse = |rc: i32, note: String| json!({"lines": [], "notes": [note], "rc": rc});
@@ -927,7 +976,50 @@ fn state(layers: &Layers, global: &Path, args: &[String], by: &str) -> Value {
     if colour != "clear" && !STATE_COLOURS.contains(&colour) {
         return refuse(1, format!("fleet projects state: colour must be one of {} (or 'clear' to hand the light back to the scan)", STATE_COLOURS.join(", ")));
     }
-    let req = StateRequest { name, colour, reason: reason.unwrap_or(""), by, apply };
+    let unknown = |why: String| refuse(1, format!("fleet projects state: UNKNOWN: {why}; nothing was written"));
+    let caller_name = if apply {
+        let Some(who) = caller.and_then(|c| c.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+            return refuse(1, "fleet projects state: no seat identity on this call; a light change records who made it, so nothing was written".into());
+        };
+        let owners = match owner_names_of(global) {
+            Ok(o) => o,
+            Err(why) => return unknown(why),
+        };
+        let by_owner = owners.iter().any(|o| o.trim().eq_ignore_ascii_case(who));
+        let policy = match fleetd_seats::team::home_policy(global) {
+            Ok(p) => p,
+            Err(why) => return unknown(why),
+        };
+        let (reg, auth) = match layers.merged() {
+            Ok(read) => read,
+            Err(why) => return unknown(why),
+        };
+        let Some(rec) = reg.get("projects").and_then(|p| p.get(name)).filter(|r| matches!(r, PyJson::Object(_))) else {
+            return refuse(1, format!("fleet projects state: unknown project '{name}'"));
+        };
+        let rec_path = rec.get("path").and_then(PyJson::as_str).unwrap_or("");
+        let auth_val = fleetd_store::settings::val::to_serde(&auth);
+        let Some(auth_doc) = auth_val.as_object() else {
+            return unknown("the authored layer is malformed".into());
+        };
+        let lead = match fleetd_seats::team::team_in(auth_doc, name, rec_path, &policy) {
+            Ok(team) => team.and_then(|t| t.lead()),
+            Err(_) if by_owner || fleetd_seats::team::may_author(caller, None).is_ok() => None,
+            Err(why) => return unknown(why),
+        };
+        if !by_owner {
+            if let Err(led) = fleetd_seats::team::may_author(caller, lead.as_deref()) {
+                return refuse(1, format!(
+                    "fleet projects state: {who} may not change {name}'s light ({led}): only the project's lead, the owner's door (Projects page), or a seat holding {} may; nothing was written",
+                    fleetd_seats::team::TEAM_GRANT,
+                ));
+            }
+        }
+        who
+    } else {
+        by
+    };
+    let req = StateRequest { name, colour, reason: reason.unwrap_or(""), by: caller_name, apply };
     match set_state(&layers.projection, &layers.authored, &req, lock_wait(global)) {
         Ok(change) => {
             let col = |s: &Option<PyJson>| s.as_ref().and_then(|s| s.get("colour")).and_then(PyJson::as_str).unwrap_or("(the scan's)").to_string();
@@ -991,6 +1083,135 @@ fn authored_lights(layers: &Layers) -> Value {
             if r[4].is_empty() { head } else { format!("{head}  {}", r[4]) }
         })
         .collect();
+    json!({"lines": lines, "notes": [], "rc": 0})
+}
+
+/// Maximum words allowed in a `fleet projects say` status sentence.
+const PROJECTS_SAID_MAX_WORDS: usize = 25;
+/// Hours a project lead's status sentence stays fresh.
+const PROJECTS_SAID_FRESH_H: f64 = 24.0;
+
+const SAY_USAGE: &str = "projects say [--json] | projects say NAME SENTENCE [--stuck]";
+
+fn say(layers: &Layers, state_root: &Path, global: &Path, args: &[String], by: &str, caller: Option<&Value>) -> Value {
+    use fleetd_store::registry_write::{set_said, Refusal as RegRefusal};
+    let refuse = |rc: i32, note: String| json!({"lines": [], "notes": [format!("fleet projects say: {note}")], "rc": rc});
+    let (flags, words): (Vec<&str>, Vec<&str>) = args.iter().map(String::as_str).partition(|w| w.starts_with("--"));
+    let (max_words, fresh_h) = (PROJECTS_SAID_MAX_WORDS, PROJECTS_SAID_FRESH_H);
+    let (name, text) = match words.split_first() {
+        None if flags.iter().all(|f| *f == "--json") => return said_list(layers, state_root, global, fresh_h, !flags.is_empty()),
+        Some((name, rest)) if !rest.is_empty() && flags.iter().all(|f| *f == "--stuck") => (*name, rest.join(" ")),
+        _ => return refuse(2, format!("usage: {SAY_USAGE}")),
+    };
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let found = led(layers, state_root, global).and_then(|(all, _)| all.into_iter().find(|p| p.name == name && !p.retired).ok_or_else(|| format!("unknown project '{name}'")));
+    let lead = match found.and_then(|p| p.lead) {
+        Ok(Some(lead)) => lead,
+        Ok(None) => return refuse(1, format!("nobody leads {name}, so nobody can speak for it. Next: fleet team {name}")),
+        Err(why) => return refuse(1, why),
+    };
+    if let Err(led) = fleetd_seats::team::may_author(caller, Some(&lead)) {
+        return refuse(1, format!("{by} may not say how {name} is ({led}): only its lead or a seat holding {} may; nothing was written", fleetd_seats::team::TEAM_GRANT));
+    }
+    if let Some(why) = said_fault(&text, max_words, &unspoken_names(state_root, global)) {
+        return refuse(1, format!("{why}; nothing was written. One plain sentence for somebody on a walk: what works now that did not, and what is in the way"));
+    }
+    let stuck = !flags.is_empty();
+    let low = text.to_lowercase();
+    let waits = !low.contains("nothing is in the way") && !low.contains("nothing in the way") && ["in the way", "waits for", "wait for", "waiting for"].iter().any(|w| low.contains(w));
+    match set_said(&layers.projection, &layers.authored, name, &text, stuck, by, lock_wait(global)) {
+        Ok(()) => json!({"lines": [format!("fleet projects say: {name}: {text}"),
+            match (stuck, waits) {
+                (true, _) => "  read out first: something is in its way".to_owned(),
+                (false, true) => format!("  your sentence names something in its way, and he hears those first: say it once more with --stuck (fleet projects say {name} '...' --stuck)"),
+                (false, false) => "  nothing in its way (--stuck says that something is)".to_owned(),
+            }], "notes": [], "rc": 0}),
+        Err(RegRefusal::Unchanged(e) | RegRefusal::ValueError(e)) => refuse(1, e),
+    }
+}
+
+/// Every project, and the authored layer they were read from.
+fn led(layers: &Layers, state_root: &Path, global: &Path) -> Result<(Vec<Led>, PyJson), String> {
+    let (reg, auth) = layers.merged()?;
+    Ok((fleetd_console::said::led(&reg, &auth, state_root, global)?, auth))
+}
+
+/// The names nobody outside knows: every agent's and every machine's. A list that does not read names nobody.
+fn unspoken_names(state_root: &Path, global: &Path) -> std::collections::BTreeSet<String> {
+    let seats = fleetd_seats::record::Register::new(state_root.join("seats"), global.join("seats")).with_global_dir(global.to_path_buf());
+    let (_, fab_home) = fleetd_gates::land::duty::homes(global);
+    // fail-open-allow: the names only better a sentence; the lead's right to write it was asked before
+    let machines = std::fs::read_to_string(fab_home.join("nodes.toml")).ok().and_then(|text| toml::from_str::<toml::Table>(&text).ok());
+    let machines = machines.as_ref().and_then(|doc| doc.get("node")).and_then(toml::Value::as_array).into_iter().flatten();
+    let machines = machines.filter_map(|node| node.get("host").and_then(toml::Value::as_str));
+    seats.names().unwrap_or_default().iter().map(String::as_str).chain(machines).map(str::to_lowercase).collect()
+}
+
+/// Why this sentence is not for the ear, or None: too long, or a word of it is an id, a path or a name of ours.
+fn said_fault(text: &str, max_words: usize, names: &std::collections::BTreeSet<String>) -> Option<String> {
+    let count = text.split(' ').count();
+    if count > max_words {
+        return Some(format!("{count} words, and at most {max_words} are read out"));
+    }
+    text.split(' ').find_map(|word| {
+        let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let bare = bare.strip_suffix("'s").unwrap_or(bare);
+        if names.contains(&bare.to_lowercase()) {
+            return Some(format!("{bare} is the name of an agent or a machine"));
+        }
+        let hex = bare.len() >= 7 && bare.bytes().all(|b| b.is_ascii_hexdigit()) && bare.bytes().any(|b| b.is_ascii_digit()) && bare.bytes().any(|b| b.is_ascii_alphabetic());
+        (hex || bare.contains(['/', '_', '`', '=']) || bare.contains("::")).then(|| format!("{bare} is an id, a path or a name out of the code"))
+    })
+}
+
+/// Bare `fleet projects say`: every project that is not retired and has a lead, those with something in the way
+/// first, then by name; what its lead said, and whether that is too old to be read as news.
+fn said_list(layers: &Layers, state_root: &Path, global: &Path, fresh_h: f64, as_json: bool) -> Value {
+    let refuse = |why: String| json!({"lines": [], "notes": [format!("fleet projects say: registry UNKNOWN: {why}")], "rc": 1});
+    let said = match layers.merged().and_then(|(reg, auth)| fleetd_console::said::list(&reg, &auth, state_root, global, fresh_h)) {
+        Ok(said) => said,
+        Err(why) => return refuse(why),
+    };
+    let (rows, notes): (Vec<Value>, Vec<String>) = (said.rows, said.notes.iter().map(|note| format!("fleet projects say: {note}")).collect());
+    if as_json {
+        return json!({"lines": [Value::Array(rows).to_string()], "notes": notes, "rc": 0});
+    }
+    let lines: Vec<String> = rows.iter().map(|r| {
+        let (project, lead) = (r["project"].as_str().unwrap_or(""), r["lead"].as_str().unwrap_or(""));
+        let Some(text) = r["text"].as_str() else { return format!("{project}: no word from its lead yet ({lead})") };
+        let ago = fleetd_infra::time::ago_words(now() - r["ts"].as_f64().unwrap_or(0.0));
+        let marks = format!("{}{}", if r["stuck"] == true { ", stuck" } else { "" }, if r["old"] == true { ", old" } else { "" });
+        format!("{project} ({ago} ago, {lead}{marks}): {text}")
+    }).collect();
+    json!({"lines": if lines.is_empty() { vec!["fleet projects say: no project has a lead".to_owned()] } else { lines }, "notes": notes, "rc": 0})
+}
+
+fn forgotten(layers: &Layers, args: &[String]) -> Value {
+    if let Some(flag) = args.iter().skip(1).find(|a| a.starts_with("--")) {
+        return json!({"lines": [], "notes": [format!("{flag} is not served here")], "rc": 2, "not_moved": true});
+    }
+    if let Some(extra) = args.iter().skip(1).find(|a| !a.starts_with("--")) {
+        return json!({"lines": [], "notes": [format!("fleet projects forgotten: unexpected {} (fleet projects forgotten takes no words)", crate::settings::py_str(extra))], "rc": 2});
+    }
+    let auth = match layer_strict(&layers.authored) {
+        Ok(a) => a,
+        Err(why) => return json!({"lines": [], "notes": [format!("fleet projects forgotten: registry UNKNOWN: {why}{}", layers.named())], "rc": 1}),
+    };
+    let mut rows: Vec<(String, String, String)> = auth.get("forgotten_projects")
+        .and_then(|f| match f { PyJson::Object(entries) => Some(entries), _ => None })
+        .map(|entries| entries.iter().filter_map(|(name, entry)| {
+            let rec = entry.get("record")?;
+            let folder = rec.get("path").and_then(PyJson::as_str).filter(|p| !p.is_empty()).unwrap_or("-").to_owned();
+            let when = entry.get("forgotten_at").and_then(PyJson::as_str).filter(|w| !w.is_empty()).unwrap_or("-").to_owned();
+            Some((name.clone(), folder, when))
+        }).collect())
+        .unwrap_or_default();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    if rows.is_empty() {
+        return json!({"lines": ["no forgotten projects; `fleet projects forget NAME --apply` forgets a gone one"], "notes": [], "rc": 0});
+    }
+    let mut lines: Vec<String> = rows.iter().map(|(name, folder, when)| format!("{name}  {folder}  {when}")).collect();
+    lines.push(format!("{} forgotten; `fleet projects restore NAME` brings one back", rows.len()));
     json!({"lines": lines, "notes": [], "rc": 0})
 }
 
@@ -1073,7 +1294,7 @@ fn membership_by_name(
     membership_answer(verb, name, apply, door(&layers.projection, &layers.authored, name, apply, lock_wait(global)))
 }
 
-fn forget(layers: &Layers, global: &Path, args: &[String]) -> Value {
+fn forget(layers: &Layers, global: &Path, args: &[String], by: &str) -> Value {
     use fleetd_store::registry_write as registry;
     if args.iter().any(|a| a == "--list-only") {
         let words: Vec<String> = args.iter().filter(|a| *a != "--list-only").cloned().collect();
@@ -1082,7 +1303,17 @@ fn forget(layers: &Layers, global: &Path, args: &[String]) -> Value {
     let name = args.get(1).map_or("", String::as_str);
     let listed = layers.rows().ok().and_then(|rows| rows.into_iter().find(|(n, _)| n == name)); // fail-open-allow: the list's own refusal is said below
     let Some((_, path)) = listed.filter(|(_, path)| Path::new(path).exists()) else {
-        return membership_by_name("forget", layers, global, args, registry::forget);
+        let answer = membership_by_name("forget", layers, global, args, registry::forget);
+        let applied = args.iter().any(|a| a == "--apply") && answer.get("rc").and_then(Value::as_i64) == Some(0);
+        if !applied {
+            return answer;
+        }
+        let (fleet_home, fab_home) = fleetd_gates::land::duty::homes(global);
+        let mut said = answer.as_object().cloned().unwrap_or_default();
+        let mut lines = said.get("lines").and_then(Value::as_array).cloned().unwrap_or_default();
+        lines.push(json!(format!("  {}", fleetd_housekeeping::member_rights::member_rights_took_back(&fleet_home, &fab_home, name, by))));
+        said.insert("lines".to_owned(), json!(lines));
+        return Value::Object(said);
     };
     if let Some(answer) = guarded("fleet projects forget", &args[2..], &["--apply", "--keep-log"], &[], MEMBERSHIP_USAGE) {
         return answer.to_value();
@@ -1096,6 +1327,7 @@ fn forget(layers: &Layers, global: &Path, args: &[String]) -> Value {
 /// were frozen read-only by the leak guard.
 fn remove_clone(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>, by: &str) -> Value {
     let estate = fleetd_release::release_follower::estate_root(global);
+    let used = |name: &str, at: &Path, homes: &[String]| fleetd_seats::census::who_works_on(name, at, global, homes);
     let ctx = fleetd_gates::commitguard::remove_clone::Context {
         estate: &estate,
         global,
@@ -1103,8 +1335,9 @@ fn remove_clone(layers: &Layers, global: &Path, args: &[String], cwd: Option<&st
         authored: &layers.authored,
         cwd: cwd.map(Path::new),
         by,
+        used: &used,
     };
-    let (rc, lines, notes) = fleetd_gates::commitguard::remove_clone::run_for_projects(&ctx, args);
+    let (rc, lines, notes) = fleetd_gates::commitguard::remove_clone::run(&ctx, args);
     json!({"lines": lines, "notes": notes, "rc": rc})
 }
 
@@ -1131,6 +1364,28 @@ fn repoint(layers: &Layers, global: &Path, args: &[String]) -> Value {
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+
+    #[test]
+    fn the_board_shelves_by_the_seats_of_the_state_root_it_is_given() {
+        let root = std::env::temp_dir().join(format!("g5-board-root-{}", std::process::id()));
+        let global = root.join("_global");
+        let state = root.join("other-state");
+        std::fs::create_dir_all(global.join("seats")).unwrap();
+        std::fs::create_dir_all(state.join("seats")).unwrap();
+        std::fs::write(global.join("seats/old-lead.json"), json!({"seat": "old-lead", "project": "gone-name"}).to_string()).unwrap();
+        std::fs::write(state.join("seats/builder.json"), json!({"seat": "builder", "project": "worked"}).to_string()).unwrap();
+        std::fs::write(global.join("registry.json"), json!({"projects": {"worked": {"name": "worked"}}}).to_string()).unwrap();
+        let (projection, authored) = fleetd_store::registry_bindings::registry_paths(&state, &global);
+        let layers = Layers { projection, authored };
+        let board = |root: &Path| board(&layers, root, &global, &[], now()).to_string();
+        // A seat of the state root names `worked`, so the board shows it and says no shelf.
+        let shown = board(&state);
+        assert!(shown.contains("worked") && !shown.contains("shelf repos only"), "{shown}");
+        // The same board over the launch tree alone, where no seat of today names it: shelved there.
+        let shelved = board(&global);
+        assert!(shelved.contains("1 shelf repos only") && !shelved.contains("worked"), "{shelved}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn sessions_handles_i128_overflow_without_panic() {
@@ -1348,5 +1603,40 @@ mod add_realm_read_tests {
             .collect();
         assert_eq!(set_up(&layers, &global, &bad_args, None), None, "set_up must still refuse malformed --trunk");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn projects_list_git_only_excludes_non_git_and_retired_while_default_stays_unchanged() {
+        let dir = std::env::temp_dir().join(format!("projects-list-git-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj = dir.join("registry.json");
+        let auth = dir.join("projects.json");
+        std::fs::write(
+            &proj,
+            r#"{"projects":{
+                "active-repo":{"name":"active-repo","path":"/srv/active-repo","kind":"git"},
+                "notes-folder":{"name":"notes-folder","path":"/srv/notes","kind":"folder"},
+                "retired-repo":{"name":"retired-repo","path":"/srv/retired-repo","kind":"git","retired":true}
+            }}"#,
+        )
+        .unwrap();
+        std::fs::write(&auth, r#"{"projects":{}}"#).unwrap();
+        let layers = Layers { projection: proj, authored: auth };
+
+        let all = list(&layers, &dir, &dir, &["list".into(), "--json".into()]);
+        assert_eq!(all["rc"], json!(0));
+        let all_rows: Vec<Value> = serde_json::from_str(all["lines"][0].as_str().unwrap()).unwrap();
+        assert_eq!(all_rows.len(), 3, "default projects list --json must remain unchanged: {all_rows:?}");
+
+        let git_only = list(&layers, &dir, &dir, &["list".into(), "--git-only".into(), "--json".into()]);
+        assert_eq!(git_only["rc"], json!(0));
+        let git_rows: Vec<Value> = serde_json::from_str(git_only["lines"][0].as_str().unwrap()).unwrap();
+        assert_eq!(
+            git_rows,
+            vec![json!({"name": "active-repo", "path": "/srv/active-repo"})],
+            "--git-only must exclude non-git and retired rows"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

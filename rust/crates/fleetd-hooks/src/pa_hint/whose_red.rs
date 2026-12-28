@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::shell;
@@ -18,7 +19,7 @@ use fleetd_infra::time::ago_words;
 use serde_json::{Map, Value};
 
 use super::{heard, red};
-use crate::facts::git::{run_git_bounded_ex, GitRun};
+use crate::facts::git::{is_full_oid, run_git_bounded_ex, GitRun};
 
 /// The trunk the landing pushes, as a checkout last fetched it (facts/owed_by.rs MAIN_REF).
 const MAIN: &str = "refs/remotes/origin/main";
@@ -41,6 +42,79 @@ const MAIN_LOG_EXCERPT_CAP: usize = 128 * 1024;
 const MAIN_LOG_BUDGET: Duration = Duration::from_millis(250);
 const MAIN_LOG_BEFORE_LINES: usize = 24;
 const MAIN_LOG_AFTER_LINES: usize = 80;
+// Bounded cache for `sources()` results on immutable full commit/tree OIDs.
+const MAX_SOURCE_ENTRIES: usize = 1024;
+const MAX_SOURCE_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SourceKey {
+    repo: PathBuf,
+    tree: String,
+    test: String,
+}
+
+struct SourceEntry {
+    file: Option<String>,
+    used: u64,
+}
+
+#[derive(Default)]
+struct SourcesCache {
+    entries: HashMap<SourceKey, SourceEntry>,
+    clock: u64,
+    bytes: usize,
+}
+
+fn source_entry_bytes(key: &SourceKey, file: &Option<String>) -> usize {
+    key.repo.as_os_str().len()
+        + key.tree.len()
+        + key.test.len()
+        + file.as_deref().map_or(0, str::len)
+        + std::mem::size_of::<SourceKey>()
+        + std::mem::size_of::<SourceEntry>()
+}
+
+impl SourcesCache {
+    fn get(&mut self, key: &SourceKey) -> Option<Option<String>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.used = self.clock;
+        Some(entry.file.clone())
+    }
+
+    fn insert(&mut self, key: SourceKey, file: Option<String>) {
+        let added = source_entry_bytes(&key, &file);
+        self.clock = self.clock.wrapping_add(1);
+        let used = self.clock;
+        if let Some(prev) = self.entries.insert(key.clone(), SourceEntry { file, used }) {
+            self.bytes = self.bytes.saturating_sub(source_entry_bytes(&key, &prev.file));
+        }
+        self.bytes = self.bytes.saturating_add(added);
+        while self.entries.len() > MAX_SOURCE_ENTRIES || self.bytes > MAX_SOURCE_BYTES {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(source_entry_bytes(&oldest, &removed.file));
+            }
+        }
+    }
+}
+
+static SOURCES_CACHE: LazyLock<Mutex<SourcesCache>> = LazyLock::new(|| Mutex::new(SourcesCache::default()));
+
+pub(super) fn census() -> fleetd_infra::heap::Reading {
+    fleetd_infra::heap::Reading::new(
+        "hooks.pa_hint.whose_red_sources",
+        "pa_hint/whose_red.rs:SOURCES_CACHE",
+        "MAX_SOURCE_ENTRIES / MAX_SOURCE_BYTES",
+    )
+    .bound(MAX_SOURCE_ENTRIES)
+    .bound_bytes(MAX_SOURCE_BYTES as u64)
+    .read(&SOURCES_CACHE, |r, cache| {
+        r.entries(cache.entries.len()).bytes(cache.bytes as u64)
+    })
+}
 
 /// What the records say, and whether they say that main holds the cure of the one test the note tells of.
 pub(super) struct Whose {
@@ -729,29 +803,208 @@ fn is_home(file: &str, test: &str) -> bool {
 }
 
 /// The source file of each test, by `homes`. A test found in two places is left out: no sentence may rest on the wrong one.
+/// Results on an immutable 40/64-hex commit or tree OID are cached per `(canonical_repo, oid, test)` in `SOURCES_CACHE`;
+/// floating refs (such as `HEAD` or `origin/main`) and transient git failures bypass the cache.
 fn sources<'a>(git: &Git, tests: &[&'a str], tree: Option<&str>) -> BTreeMap<&'a str, String> {
     let mut found = BTreeMap::new();
     let Some(tree) = tree else { return found };
-    let mut paths: Vec<String> = tests.iter().flat_map(|t| homes(t)).collect();
+    let cache_scope = is_full_oid(tree).then(|| {
+        let repo = std::fs::canonicalize(&git.at).unwrap_or_else(|_| PathBuf::from(&git.at));
+        (repo, tree.to_ascii_lowercase())
+    });
+    let mut missing: Vec<&'a str> = Vec::new();
+    if let Some((repo, sha)) = &cache_scope {
+        let mut cache = SOURCES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for test in tests {
+            let key = SourceKey { repo: repo.clone(), tree: sha.clone(), test: (*test).to_owned() };
+            match cache.get(&key) {
+                Some(Some(file)) => {
+                    found.insert(*test, file);
+                }
+                Some(None) => {}
+                None => {
+                    if !missing.contains(test) {
+                        missing.push(*test);
+                    }
+                }
+            }
+        }
+    } else {
+        for test in tests {
+            if !missing.contains(test) {
+                missing.push(*test);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return found;
+    }
+    let mut paths: Vec<String> = missing.iter().flat_map(|t| homes(t)).collect();
     paths.sort_unstable();
     paths.dedup();
     if paths.is_empty() {
         return found;
     }
-    let names = tests.iter().map(|t| leaf(t)).collect::<Vec<_>>().join("|");
+    let left = git.until.saturating_duration_since(Instant::now());
+    if left == Duration::ZERO {
+        return found;
+    }
+    let names = missing.iter().map(|t| leaf(t)).collect::<Vec<_>>().join("|");
     let pattern = format!("^[ \t]*(pub(\\([a-z]+\\))? +)?(async +)?(fn|func) +({names}) *\\(");
     let mut args = vec!["grep", "--full-name", "-E", &pattern, tree, "--"];
     args.extend(paths.iter().map(String::as_str));
-    let out = git.run(&args).unwrap_or_default();
+    let (definitive, out) = match run_git_bounded_ex(&git.at, &args, left.as_secs_f64()) {
+        GitRun::Exited(0, out) => (true, out),
+        GitRun::Exited(1, _) => (true, String::new()),
+        _ => (false, String::new()),
+    };
     let hits: Vec<(&str, &str)> = out.lines().filter_map(|l| {
         let (file, line) = l.split_once(':')?.1.split_once(':')?;
         let name = line.split_once("fn ").or_else(|| line.split_once("func "))?.1.trim_start().split(|c: char| !c.is_alphanumeric() && c != '_').next()?;
         Some((file, name))
     }).collect();
-    for test in tests {
-        if let [(file, _)] = hits.iter().filter(|(file, name)| *name == leaf(test) && is_home(file, test)).collect::<Vec<_>>()[..] {
-            found.insert(*test, (*file).to_owned());
+    let mut resolved: Vec<(&'a str, Option<String>)> = Vec::with_capacity(missing.len());
+    for test in &missing {
+        let matched = match hits.iter().filter(|(file, name)| *name == leaf(test) && is_home(file, test)).collect::<Vec<_>>()[..] {
+            [(file, _)] => {
+                found.insert(*test, (*file).to_owned());
+                Some((*file).to_owned())
+            }
+            _ => None,
+        };
+        resolved.push((*test, matched));
+    }
+    if definitive {
+        if let Some((repo, sha)) = cache_scope {
+            let mut cache = SOURCES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            for (test, matched) in resolved {
+                cache.insert(SourceKey { repo: repo.clone(), tree: sha.clone(), test: test.to_owned() }, matched);
+            }
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facts::git::count_bounded_git_spawns;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn make_two_commit_repo(tag: &str) -> (PathBuf, String, String) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("fleet-whose-red-{tag}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                .env("GIT_COMMITTER_NAME", "tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("src/alpha.rs"), "fn test_alpha() {}\n").unwrap();
+        std::fs::write(dir.join("src/beta.rs"), "fn test_beta() {}\n").unwrap();
+        run(&["add", "src/alpha.rs", "src/beta.rs"]);
+        run(&["commit", "-q", "-m", "c1"]);
+        let sha1 = run(&["rev-parse", "HEAD"]);
+
+        std::fs::write(dir.join("src/gamma.rs"), "fn test_gamma() {}\n").unwrap();
+        run(&["add", "src/gamma.rs"]);
+        run(&["commit", "-q", "-m", "c2"]);
+        let sha2 = run(&["rev-parse", "HEAD"]);
+        (dir, sha1, sha2)
+    }
+
+    // danger: release: prevents repeated git grep spawns in whose_red::sources on immutable commit SHAs
+    #[test]
+    fn sources_caches_immutable_sha_and_bypasses_floating_refs_and_transient_errors() {
+        let (dir, sha1, sha2) = make_two_commit_repo("sources-cache");
+        let at = dir.to_str().unwrap().to_owned();
+        let fresh_git = || Git { at: at.clone(), until: Instant::now() + Duration::from_secs(5) };
+
+        // 1. Transient failure (expired budget) must NOT poison the cache.
+        let expired = Git { at: at.clone(), until: Instant::now() };
+        let (empty, expired_spawns) = count_bounded_git_spawns(|| sources(&expired, &["alpha::test_alpha"], Some(&sha1)));
+        assert!(empty.is_empty());
+        assert_eq!(expired_spawns, 0);
+
+        // 2. Cold call on immutable sha1 spawns git once and finds both tests (and records miss for test_absent).
+        let (cold, cold_spawns) = count_bounded_git_spawns(|| {
+            sources(&fresh_git(), &["alpha::test_alpha", "beta::test_beta", "alpha::test_absent"], Some(&sha1))
+        });
+        assert_eq!(cold_spawns, 1, "cold immutable sha1 must spawn git grep once");
+        assert_eq!(cold.get("alpha::test_alpha").map(String::as_str), Some("src/alpha.rs"));
+        assert_eq!(cold.get("beta::test_beta").map(String::as_str), Some("src/beta.rs"));
+        assert!(!cold.contains_key("alpha::test_absent"));
+
+        // 3. Warm repeat calls (same set, subset, reversed order, cached miss) spawn 0 git processes.
+        let (warm, warm_spawns) = count_bounded_git_spawns(|| {
+            sources(&fresh_git(), &["beta::test_beta", "alpha::test_alpha", "alpha::test_absent"], Some(&sha1))
+        });
+        assert_eq!(warm_spawns, 0, "warm immutable sha1 must spawn 0 git processes");
+        assert_eq!(warm, cold);
+
+        let (sub, sub_spawns) = count_bounded_git_spawns(|| sources(&fresh_git(), &["alpha::test_alpha"], Some(&sha1)));
+        assert_eq!(sub_spawns, 0, "subset on warm immutable sha1 must spawn 0 git processes");
+        assert_eq!(sub.get("alpha::test_alpha").map(String::as_str), Some("src/alpha.rs"));
+
+        // 4. Different immutable commit SHA (sha2) still queries git and sees gamma.rs.
+        let (c2_found, c2_spawns) = count_bounded_git_spawns(|| {
+            sources(&fresh_git(), &["alpha::test_alpha", "gamma::test_gamma"], Some(&sha2))
+        });
+        assert_eq!(c2_spawns, 1, "different immutable commit sha2 must query git once");
+        assert_eq!(c2_found.get("alpha::test_alpha").map(String::as_str), Some("src/alpha.rs"));
+        assert_eq!(c2_found.get("gamma::test_gamma").map(String::as_str), Some("src/gamma.rs"));
+
+        // 5. Floating ref ("HEAD") must NEVER be cached — every call queries git.
+        let (head1, head1_spawns) = count_bounded_git_spawns(|| sources(&fresh_git(), &["alpha::test_alpha"], Some("HEAD")));
+        let (head2, head2_spawns) = count_bounded_git_spawns(|| sources(&fresh_git(), &["alpha::test_alpha"], Some("HEAD")));
+        assert_eq!(head1_spawns, 1, "first HEAD call must query git");
+        assert_eq!(head2_spawns, 1, "second HEAD call must NOT be cached");
+        assert_eq!(head1, head2);
+
+        // 6. Heap census reports hooks.pa_hint.whose_red_sources with finite bounds and live entries/bytes.
+        let reading = crate::census_row::of("hooks.pa_hint.whose_red_sources", crate::heap_census);
+        assert_eq!(reading.bound, Some(MAX_SOURCE_ENTRIES));
+        assert_eq!(reading.bound_bytes, Some(MAX_SOURCE_BYTES as u64));
+        assert!(reading.entries >= 5, "expected cached entries in census: {reading:?}");
+        assert!(reading.bytes.is_some_and(|b| b > 0), "expected non-zero cached bytes: {reading:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: release: prevents unbounded hooks.pa_hint.whose_red_sources growth past heap caps
+    #[test]
+    fn sources_cache_enforces_entry_and_byte_bounds_with_lru_eviction() {
+        let mut cache = SourcesCache::default();
+        let repo = PathBuf::from("/tmp/repo-a");
+        let sha = "a".repeat(40);
+        let pinned = SourceKey { repo: repo.clone(), tree: sha.clone(), test: "mod_a::test_0".into() };
+        for i in 0..(MAX_SOURCE_ENTRIES + 64) {
+            let key = SourceKey { repo: repo.clone(), tree: sha.clone(), test: format!("mod_a::test_{i}") };
+            cache.insert(key, Some(format!("src/mod_{i}.rs")));
+            if i == MAX_SOURCE_ENTRIES / 2 {
+                // Touch test_0 so LRU keeps it while evicting test_1..
+                assert!(cache.get(&pinned).is_some());
+            }
+        }
+        assert!(cache.entries.len() <= MAX_SOURCE_ENTRIES, "entry cap exceeded: {}", cache.entries.len());
+        assert!(cache.bytes <= MAX_SOURCE_BYTES, "byte cap exceeded: {}", cache.bytes);
+        assert!(cache.entries.contains_key(&pinned), "recently used entry should survive LRU eviction");
+        let evicted = SourceKey { repo, tree: sha, test: "mod_a::test_1".into() };
+        assert!(!cache.entries.contains_key(&evicted), "oldest unused entry should be evicted");
+        let exact_bytes: usize = cache.entries.iter().map(|(k, v)| source_entry_bytes(k, &v.file)).sum();
+        assert_eq!(cache.bytes, exact_bytes, "tracked bytes must stay exact across evictions");
+    }
 }

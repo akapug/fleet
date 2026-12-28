@@ -44,14 +44,16 @@ impl Seat {
 impl Drop for Seat { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); } }
 
 #[test]
-fn from_the_ask_on_no_new_helper_starts_and_the_refusal_names_the_end() {
+fn in_the_last_stretch_no_new_helper_starts_and_the_refusal_names_the_end() {
     let s = Seat::new();
     s.running(HELPER);
-    let ask = |tool: &str| refusal(&s.root, "s", tool, T0 + 5.0, KNOBS);
+    let ask = |tool: &str| refusal(&s.root, "s", tool, T0 + 905.0, KNOBS);
     assert_eq!(ask("Agent"), None, "no restart is asked");
     s.open(T0);
     assert_eq!(ask("Agent"), None, "an ask that queued nothing holds nothing");
     s.queue();
+    assert_eq!(ask("Agent"), None, "it works on inside the wait");
+    step(&s.root, "s", &s.dirs(), true, KNOBS, T0 + 900.0, None).unwrap();
     let why = ask("Agent").expect("refused");
     assert!(why.contains("restarted (asked by lead") && why.contains(&clock(T0 + 1020.0)), "{why}");
     assert!(ask("Task").is_some() && ask("Workflow").is_some());
@@ -68,6 +70,23 @@ fn inside_a_call() -> Seat {
     s.open(T0);
     s.queue();
     s
+}
+
+// danger: lost-data: a helper first seen just before another's cut expires gets no time to commit.
+#[test]
+fn late_helper_gets_one_full_cut_before_expiry() {
+    let s = inside_a_call();
+    let look = |now| step(&s.root, "s", &s.dirs(), false, KNOBS, now, None).unwrap();
+    let cut = T0 + KNOBS.wait_s;
+    assert!(matches!(look(cut), Step::Waits(_)));
+    let seen = cut + KNOBS.cut_s - 1.0;
+    s.running("a6666666666666666");
+    assert!(matches!(look(seen), Step::Waits(_)));
+    let door = read(&s.root, "s").unwrap();
+    assert_eq!(door.phase, Phase::Cut, "do not reopen the spawn gate");
+    assert_eq!(door.until, seen + KNOBS.cut_s);
+    assert!(matches!(look(door.until - 1.0), Step::Waits(_)));
+    assert_eq!(look(door.until), Step::Due, "same IDs must not slide the deadline");
 }
 
 #[test]
@@ -318,7 +337,7 @@ fn finished_workflow_child_from_earlier_stop_is_let_go() {
     d.helpers.push(Helper {
         id: child_id.into(), what: "wf child".into(), kind: "builder".into(), model: "m-1".into(),
         parent: None, brief: "WF BRIEF".into(), folder: None, lane: None, last_act: None,
-        calls: Vec::new(), job: None, note: None, told_at: None, runs: Runs::Working, fate: Fate::Cut,
+        calls: Vec::new(), job: None, jobs: Vec::new(), note: None, told_at: None, runs: Runs::Working, fate: Fate::Cut,
     });
     crate::wake::write_atomic_json(&path(&s.root, "s"), &serde_json::to_value(&d).unwrap()).unwrap();
 
@@ -990,4 +1009,20 @@ fn a_finished_flag_at_a_pause_holds_until_the_parent_hears_the_end() {
     std::io::Write::write_all(&mut parent_file, note("waits", "", -2.0).as_bytes()).unwrap();
     assert_eq!(runs("waits", &stop), Some(false), "the parent heard the end");
     assert!(living(&stop).is_empty());
+}
+
+#[test]
+fn a_seat_that_was_stopped_holds_no_restart_and_one_stopped_by_a_restart_does() {
+    let s = Seat::new();
+    let write = |seat: &str, by: &str| {
+        let mut d = Door::asked(None, seat, "sid", &[], by, T0 - 100.0, T0, false);
+        (d.phase, d.until) = (Phase::Stopped, T0);
+        crate::wake::write_atomic_json(&path(&s.root, seat), &serde_json::to_value(&d).unwrap()).unwrap();
+    };
+    write("a-rested", "fleet seat stop");
+    write("b-ended", "the end of its process");
+    let ahead = || lead_ahead(&s.root, "me", &|_| true, 1800.0, T0 + 60.0).unwrap();
+    assert_eq!(ahead(), None);
+    write("c-relaunched", "fleet-lead");
+    assert_eq!(ahead().as_deref(), Some("c-relaunched"));
 }

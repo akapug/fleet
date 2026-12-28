@@ -329,15 +329,37 @@ pub fn merge_saved_plugin_dirs(ours: &[String], saved: &str) -> String {
     dirs.join(":")
 }
 
-pub fn carry_selected(selection: &PluginDirs, global: &std::path::Path, settings: &Map<String, Value>) -> bool {
+#[cfg(test)]
+fn carry_selected(selection: &PluginDirs, global: &std::path::Path, settings: &Map<String, Value>) -> bool {
+    carry_selected_for(selection, global, global, settings)
+}
+
+/// Whether the selected plugin list contains the carry folder, resolving a sealed carry plugin's
+/// writable copy under `copy_global` (e.g. an isolated OS user's own `~/.cache/fleet`).
+pub fn carry_selected_for(
+    selection: &PluginDirs,
+    source_global: &std::path::Path,
+    copy_global: &std::path::Path,
+    settings: &Map<String, Value>,
+) -> bool {
     let PluginDirs::Set(dirs) = selection else { return false; };
-    carry_in_dirs(dirs, global, settings)
+    carry_in_dirs_for(dirs, source_global, copy_global, settings)
 }
 
 /// Exact membership in a colon-separated plugin list, not a path prefix. The carry folder resolves through
 /// [`carry_folder`] (named setting, else the shipped fallback), so a seat loading the shipped plugin counts.
 pub fn carry_in_dirs(dirs: &str, global: &std::path::Path, settings: &Map<String, Value>) -> bool {
-    let carry = carry_folder(global, settings);
+    carry_in_dirs_for(dirs, global, global, settings)
+}
+
+/// [`carry_in_dirs`] resolving sealed-release copies under `copy_global`.
+pub fn carry_in_dirs_for(
+    dirs: &str,
+    source_global: &std::path::Path,
+    copy_global: &std::path::Path,
+    settings: &Map<String, Value>,
+) -> bool {
+    let carry = out_of_seal(copy_global, carry_source(source_global, settings));
     !carry.is_empty() && dirs.split(':').any(|dir| dir == carry)
 }
 

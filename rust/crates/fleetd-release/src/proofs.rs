@@ -15,7 +15,7 @@ use fleetd_infra::child;
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{read_regular, replace_atomic, ReplaceOptions};
 use fleetd_infra::settings_until::until_view;
-use fleetd_infra::time::UtcTimestamp;
+use fleetd_infra::time::{ago_words, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,7 +121,9 @@ pub(crate) fn load_fleet_settings(global: &Path, now_secs: u64) -> Result<BTreeM
     };
     let doc: Value = serde_json::from_slice(&raw).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
     let Some(obj) = doc.as_object() else { return Err(format!("{} is not a JSON object", path.display())) };
-    Ok(until_view(obj, now_secs as f64).into_iter().collect())
+    let mut view = until_view(obj, now_secs as f64);
+    fleetd_infra::settings_keyed::merge_shipped(&mut view, fleetd_infra::settings_read::shipped_fleet_json());
+    Ok(view.into_iter().collect())
 }
 
 fn is_hex40(s: &str) -> bool { s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
@@ -546,7 +548,7 @@ fn boots(global: &Path) -> Result<Option<Boots>, String> {
     Ok(ends.into_iter().next().map(|(_, newest, why)| Boots { newest, why, reds }))
 }
 
-fn boot_why(doc: &Value) -> String {
+pub(crate) fn boot_why(doc: &Value) -> String {
     let not_back = doc["starts"].as_array().into_iter().flatten().filter(|s| s["back"] != json!(true))
         .map(|s| format!("after {} it did not come back: {}", s["start"].as_str().unwrap_or("a start"), s["errors"]));
     let said = doc["error"].as_str().map(str::to_owned).into_iter().chain(not_back).collect::<Vec<_>>().join("; ");
@@ -579,10 +581,53 @@ impl Found {
     }
 }
 
-const BOOT: &str = "the release comes back after a reboot and after a power cut";
-const HARM1: &str = "HARM-1: nothing is allowed that was refused before";
+pub(crate) const BOOT: &str = "the release comes back after a reboot and after a power cut";
+pub(crate) const HARM1: &str = "HARM-1: nothing is allowed that was refused before";
 
-/// The pass. `settings.launch` is there only in its own unit: without it nothing is started.
+/// What the last pass of fleet-release-proofs found, kept beside its own runs ([`Last::keep`]). So it says what the
+/// last pass found, and how old it is.
+#[derive(Default, Serialize, Deserialize)]
+struct Last {
+    /// The second the pass ran.
+    at: u64,
+    /// The release that was live when it ran.
+    live: String,
+    /// What the pass ended with: not 0 when a proof failed.
+    ended: i32,
+    said: Vec<String>,
+    failed: BTreeMap<String, Vec<String>>,
+    may_go_out: Option<String>,
+    passed_over: BTreeMap<String, String>,
+}
+
+impl Last {
+    fn path(global: &Path) -> PathBuf {
+        global.join(STATE_DIR).join("last.json")
+    }
+
+    /// One that does not read names no pass.
+    fn read(global: &Path) -> Option<Self> {
+        read_regular(&Self::path(global)).ok().and_then(|raw| serde_json::from_slice(&raw).ok())
+    }
+
+    fn keep(&self, global: &Path) -> Result<(), String> {
+        let (to, raw) = (Self::path(global), serde_json::to_vec(self).map_err(|e| e.to_string())?);
+        replace_atomic(&to, &raw, ReplaceOptions { mode: 0o600 }).map(drop).map_err(|e| format!("{}: {e}", to.display()))
+    }
+
+    /// What it found, in the words the pass says: each thing said, then the proof that failed last, which the unit's own line
+    /// carries.
+    fn words(&self) -> Vec<String> {
+        let failed = self.failed.iter().map(|(proof, whys)| format!("{proof}: {}", whys.join("; "))).collect::<Vec<_>>().join("; ");
+        let last = (!failed.is_empty()).then(|| format!("a proof FAILED. {failed}"));
+        self.said.iter().cloned().chain(last).map(|l| format!("fab release proofs: {l}")).collect()
+    }
+}
+
+
+/// The pass. `settings.launch` is there only in its own unit: without it nothing is started. The read of `fab release proofs`
+/// says what the last pass kept instead of working it out again; `fleetd tick release proofs` typed by hand still sees the box
+/// as it is now (fleetd-front/tests/tick_release_proofs.rs).
 pub(crate) fn serve(settings: &ReleaseSettings, as_json: bool, now_secs: u64) -> CliAnswer {
     let global = settings.global_root.as_deref().unwrap_or(&settings.estate_root);
     let launch = settings.launch.as_ref();
@@ -594,8 +639,30 @@ pub(crate) fn serve(settings: &ReleaseSettings, as_json: bool, now_secs: u64) ->
     let follower = resolve_follower_estate(&cfg, global, estate, door);
     let live = resolve_live_release(estate, follower.as_deref(), door);
     let dir = live.as_ref().and_then(|sha| resolve_release_dir(estate, follower.as_deref(), door, sha));
+    if launch.is_none() {
+        // The read says what the last pass found of THIS release, with its age; one of another is not this answer.
+        let kept = Last::read(global).filter(|last| last.live == live.clone().unwrap_or_default());
+        let Some(last) = kept else {
+            return match live {
+                Some(live) => CliAnswer::out(0, vec![format!("fab release proofs: no pass of fleet-release-proofs has kept what {live} found yet")]),
+                None => CliAnswer::out(0, vec!["fab release proofs: no release runs live here, so none is owed a proof".to_owned()]),
+            };
+        };
+        let age = now_secs.saturating_sub(last.at);
+        return if as_json {
+            CliAnswer::out(last.ended, vec![json!({"at": last.at, "age_s": age, "live": last.live, "ended": last.ended, "failed": last.failed,
+                "said": last.said, "may_go_out": last.may_go_out, "passed_over": last.passed_over}).to_string()])
+        } else {
+            let head = format!("fab release proofs: what the pass of fleet-release-proofs found {} ago:", ago_words(age));
+            CliAnswer::out(0, std::iter::once(head).chain(last.words()).collect())
+        };
+    }
     let (Some(follower), Some(live), Some(dir)) = (follower, live, dir) else {
-        return CliAnswer::out(0, vec!["fab release proofs: no release runs live here, so none is owed a proof".to_owned()]);
+        // The read says this too, with its age: a pass that found nothing live has still answered.
+        let last = Last { at: now_secs, live: String::new(), ended: 0, said: vec!["no release runs live here, so none is owed a proof".to_owned()],
+            failed: BTreeMap::new(), may_go_out: None, passed_over: BTreeMap::new() };
+        let _ = last.keep(global);
+        return CliAnswer::out(0, last.words());
     };
     let state_dir = global.join(STATE_DIR);
     let mut found = Found::default();
@@ -656,10 +723,16 @@ pub(crate) fn serve(settings: &ReleaseSettings, as_json: bool, now_secs: u64) ->
         }
     }
     let rc = i32::from(!found.failed.is_empty());
+    // What the read says at the next call, with its age: it works nothing out of its own.
+    let mut last = Last { at: now_secs, live: live.clone(), ended: rc, said: found.said,
+        failed: found.failed.iter().map(|(proof, whys)| ((*proof).to_owned(), whys.clone())).collect(),
+        may_go_out: may_go_out.clone(), passed_over: passed_over.clone() };
+    let kept = last.keep(global);
     if as_json {
-        return CliAnswer::out(rc, vec![json!({"live": live, "failed": found.failed, "said": found.said, "may_go_out": may_go_out, "passed_over": passed_over}).to_string()]);
+        return CliAnswer::out(rc, vec![json!({"live": live, "failed": found.failed, "said": last.said, "may_go_out": may_go_out, "passed_over": passed_over}).to_string()]);
     }
-    let failed = found.failed.iter().map(|(proof, whys)| format!("{proof}: {}", whys.join("; "))).collect::<Vec<_>>().join("; ");
-    let last = (rc != 0).then(|| format!("a proof FAILED. {failed}"));
-    CliAnswer::out(rc, found.said.iter().cloned().chain(last).map(|l| format!("fab release proofs: {l}")).collect())
+    if let Err(why) = kept {
+        last.said.push(format!("what the last pass found is not kept: {why}"));
+    }
+    CliAnswer::out(rc, last.words())
 }

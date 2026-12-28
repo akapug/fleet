@@ -30,310 +30,34 @@ use std::fs::OpenOptions;
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::heap::Reading;
+use fleetd_infra::transcript::{
+    put_warm_tail, read_full_tail, read_tail_if_warm_with, read_warm_suffix_with, tail_cache_census,
+    MAX_HOLD_BYTES, MAX_TAIL_ENTRIES as MAX_ENTRIES,
+};
+pub use fleetd_infra::transcript::{
+    read_tail_with, TailRead, DEFAULT_HOLD_BYTES, DEFAULT_VERIFY_BYTES,
+};
 use serde_json::Value;
 
 pub const K_TAIL_HOLD_BYTES: &str = "punt.tail_hold_bytes";
-pub const K_TAIL_HOLD_VERIFY_BYTES: &str = "punt.tail_hold_verify_bytes";
-pub const K_TAIL_HOLD_IDLE_S: &str = "punt.tail_hold_idle_s";
-
-/// Catalog default for `punt.tail_hold_bytes` (64 MiB: 8 full 8 MiB windows; the seats past them keep their last 256 KiB).
-pub const DEFAULT_HOLD_BYTES: usize = 64 * 1024 * 1024;
-/// Hard ceiling on cache budget so heap census always carries a finite upper bound.
-const MAX_HOLD_BYTES: usize = 512 * 1024 * 1024;
-/// Catalog default for `punt.tail_hold_verify_bytes` (4 KiB overlap check).
-pub const DEFAULT_VERIFY_BYTES: usize = 4096;
-/// Catalog max for `punt.tail_hold_verify_bytes` (1 MiB).
-const MAX_VERIFY_BYTES: usize = 1024 * 1024;
-/// Secondary entry count bound alongside the byte budget.
-const MAX_ENTRIES: usize = 256;
-/// Catalog default for `punt.tail_hold_idle_s` (3 min): finished subagents and idle seats evict soon, while active
-/// seats firing hooks every few seconds stay hot.
+/// Default overlap bytes verified on transcript tail reuse.
+const DEFAULT_VERIFY_BYTES_CONST: usize = 4096;
+/// Idle TTL in seconds before an unused transcript tail cache entry is evicted.
 pub const DEFAULT_IDLE_S: u64 = 180;
-/// [`DEFAULT_IDLE_S`] as the TTL [`read_tail_with`] takes.
 pub const DEFAULT_IDLE: Option<Duration> = Some(Duration::from_secs(DEFAULT_IDLE_S));
-/// Catalog max for `punt.tail_hold_idle_s` (1 day).
-const MAX_IDLE_S: u64 = 86_400;
+
 const RACY_NS: i64 = 2_000_000_000;
 
-/// One bounded transcript tail read.
-#[derive(Clone, Debug)]
-pub struct TailRead {
-    bytes: Arc<Vec<u8>>,
-    slice_start: usize,
-    /// Byte offset in the file where `as_slice()[0]` begins.
-    pub file_start: u64,
-    /// True when the file was longer than the requested tail window (`file_start > 0`).
-    pub truncated: bool,
-    pub dev: u64,
-    pub ino: u64,
-    pub size: u64,
-}
-
-impl TailRead {
-    /// The requested tail bytes (`&self.bytes[self.slice_start..]`).
-    pub fn as_slice(&self) -> &[u8] {
-        &self.bytes[self.slice_start..]
-    }
-}
-
-#[derive(Clone)]
-struct Entry {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    file_start: u64,
-    mtime_ns: i64,
-    ctime_ns: i64,
-    settled_proof: bool,
-    last_access: Instant,
-    bytes: Arc<Vec<u8>>,
-}
-
-impl Entry {
-    fn heap_bytes(&self) -> usize {
-        self.bytes.capacity()
-    }
-}
-
-/// Per-entry ceiling: half the hold budget. One oversized read can evict at most half the held
-/// windows, and any window the operator sized `punt.prompt_tail_bytes` to is cached as long as
-/// `punt.tail_hold_bytes` holds two of them (the default holds 8 shipped windows).
-fn max_entry(budget: usize) -> usize {
-    budget / 2
-}
-
-#[derive(Default)]
-struct TailCache {
-    tick: u64,
-    total_bytes: usize,
-    last_budget: usize,
-    /// The `punt.tail_hold_idle_s` the last read carried (`None`: no idle eviction), so the census
-    /// sweep prunes by the configured TTL without settings of its own.
-    last_idle: Option<Duration>,
-    entries: HashMap<PathBuf, (u64, Entry)>,
-    order: BTreeMap<u64, PathBuf>,
-}
-
-/// Suffix size retained when trimming oversized multi-MiB entries under `punt.tail_hold_bytes`
-/// pressure before evicting active seats to 0 bytes (29 seats x 256 KiB = 7.4 MiB << 64 MiB cap).
-const TRIM_SUFFIX_BYTES: usize = 256 << 10;
-
-impl TailCache {
-    fn prune_idle(&mut self, now: Instant, idle: Option<Duration>) {
-        self.last_idle = idle;
-        let Some(ttl) = idle else { return };
-        while let Some((&oldest_tick, oldest_path)) = self.order.first_key_value() {
-            let expired = self
-                .entries
-                .get(oldest_path)
-                .is_none_or(|(_, e)| now.saturating_duration_since(e.last_access) >= ttl);
-            if !expired {
-                break;
-            }
-            if let Some(path) = self.order.remove(&oldest_tick) {
-                if let Some((_, entry)) = self.entries.remove(&path) {
-                    self.total_bytes = self.total_bytes.saturating_sub(entry.heap_bytes());
-                }
-            }
-        }
-    }
-
-    fn touch_and_clone(
-        &mut self,
-        path: &Path,
-        budget: usize,
-        idle: Option<Duration>,
-        now: Instant,
-    ) -> Option<Entry> {
-        self.prune_idle(now, idle);
-        self.last_budget = budget;
-        if self.total_bytes > budget || self.entries.len() > MAX_ENTRIES {
-            self.evict_to(budget);
-        }
-        let old_tick = self.entries.get(path)?.0;
-        self.tick = self.tick.wrapping_add(1);
-        if let Some(k) = self.order.remove(&old_tick) {
-            self.order.insert(self.tick, k);
-        }
-        let slot = self.entries.get_mut(path)?;
-        slot.0 = self.tick;
-        slot.1.last_access = now;
-        Some(slot.1.clone())
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some((old_tick, entry)) = self.entries.remove(path) {
-            self.order.remove(&old_tick);
-            self.total_bytes = self.total_bytes.saturating_sub(entry.heap_bytes());
-        }
-    }
-
-    /// Shrink oldest oversized entries (`> TRIM_SUFFIX_BYTES`) down to their trailing 256 KiB
-    /// suffix before evicting whole seats to 0 bytes, keeping 29+ active seats warm inside the
-    /// `punt.tail_hold_bytes` cap while preserving full 8 MiB windows when headroom exists.
-    fn trim_oversized_to(&mut self, target_bytes: usize) {
-        if target_bytes == 0 || self.total_bytes <= target_bytes {
-            return;
-        }
-        for path in self.order.values() {
-            if self.total_bytes <= target_bytes {
-                break;
-            }
-            let Some((_, entry)) = self.entries.get_mut(path) else {
-                continue;
-            };
-            let old_cap = entry.heap_bytes();
-            if old_cap <= TRIM_SUFFIX_BYTES {
-                continue;
-            }
-            let keep = TRIM_SUFFIX_BYTES.min(entry.bytes.len());
-            let cut = entry.bytes.len() - keep;
-            let mut trimmed = Vec::with_capacity(keep);
-            trimmed.extend_from_slice(&entry.bytes[cut..]);
-            let new_cap = trimmed.capacity();
-            entry.bytes = Arc::new(trimmed);
-            entry.file_start = entry.file_start.saturating_add(cut as u64);
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(old_cap)
-                .saturating_add(new_cap);
-        }
-    }
-
-    fn evict_to(&mut self, budget: usize) {
-        self.trim_oversized_to(budget);
-        while self.total_bytes > budget || self.entries.len() > MAX_ENTRIES {
-            let Some((_, oldest_path)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some((_, entry)) = self.entries.remove(&oldest_path) {
-                self.total_bytes = self.total_bytes.saturating_sub(entry.heap_bytes());
-            }
-        }
-    }
-
-    fn put(&mut self, path: PathBuf, entry: Entry, budget: usize, idle: Option<Duration>, now: Instant) {
-        self.prune_idle(now, idle);
-        self.last_budget = budget;
-        self.remove(&path);
-        let cap = entry.heap_bytes();
-        if budget == 0 || cap > max_entry(budget) {
-            self.evict_to(budget);
-            return;
-        }
-        if self.total_bytes.saturating_add(cap) > budget {
-            self.trim_oversized_to(budget.saturating_sub(cap));
-        }
-        while self.total_bytes.saturating_add(cap) > budget || self.entries.len() >= MAX_ENTRIES {
-            let Some((_, oldest_path)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some((_, old)) = self.entries.remove(&oldest_path) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.heap_bytes());
-            }
-        }
-        self.tick = self.tick.wrapping_add(1);
-        self.order.insert(self.tick, path.clone());
-        self.entries.insert(path, (self.tick, entry));
-        self.total_bytes = self.total_bytes.saturating_add(cap);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn slide_in_place(
-        &mut self,
-        path: &Path,
-        drop_front: usize,
-        kept_len: usize,
-        appended: &[u8],
-        size: u64,
-        mtime_ns: i64,
-        ctime_ns: i64,
-        settled_proof: bool,
-        budget: usize,
-        idle: Option<Duration>,
-        now: Instant,
-    ) -> Arc<Vec<u8>> {
-        self.last_budget = budget;
-        let old_tick = self.entries.get(path).expect("verified present").0;
-        self.tick = self.tick.wrapping_add(1);
-        if let Some(k) = self.order.remove(&old_tick) {
-            self.order.insert(self.tick, k);
-        }
-        let slot = self.entries.get_mut(path).expect("verified present");
-        slot.0 = self.tick;
-        let old_cap = slot.1.heap_bytes();
-        let buf = Arc::get_mut(&mut slot.1.bytes).expect("exclusive cache buffer");
-        if drop_front > 0 {
-            if kept_len > 0 {
-                buf.copy_within(drop_front.., 0);
-            }
-            buf.truncate(kept_len);
-        }
-        buf.extend_from_slice(appended);
-        let new_cap = buf.capacity();
-        if new_cap != old_cap {
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(old_cap)
-                .saturating_add(new_cap);
-        }
-        slot.1.size = size;
-        slot.1.file_start = size - buf.len() as u64;
-        slot.1.mtime_ns = mtime_ns;
-        slot.1.ctime_ns = ctime_ns;
-        slot.1.settled_proof = settled_proof;
-        slot.1.last_access = now;
-        let out = Arc::clone(&slot.1.bytes);
-        self.prune_idle(now, idle);
-        if self.total_bytes > budget || self.entries.len() > MAX_ENTRIES {
-            self.evict_to(budget);
-        }
-        out
-    }
-}
-
-static CACHE: OnceLock<Mutex<TailCache>> = OnceLock::new();
-
-fn cache() -> &'static Mutex<TailCache> {
-    CACHE.get_or_init(Default::default)
-}
-
-/// Process-wide heap census reading for the held transcript tail windows, prompt offset index,
+/// Process-wide heap census reading for the unified transcript tail windows, prompt offset index,
 /// and turn-door prompt memo.
 pub(crate) fn census() -> Vec<Reading> {
     let mut out = crate::settle::turn_door::census();
-    if let Some(c) = CACHE.get() {
-        let reading = Reading::new(
-            "hooks.transcript_tail.windows",
-            "transcript_tail.rs:CACHE",
-            "punt.tail_hold_bytes LRU transcript tails (punt.tail_hold_idle_s idle TTL)",
-        )
-        .bound(MAX_ENTRIES)
-        .bound_bytes(MAX_HOLD_BYTES as u64);
-        let reading = match fleetd_infra::heap::peek(c) {
-            Ok(mut held) => {
-                let idle = held.last_idle;
-                held.prune_idle(Instant::now(), idle);
-                let bound = if held.last_budget > 0 {
-                    held.last_budget.min(MAX_HOLD_BYTES) as u64
-                } else {
-                    DEFAULT_HOLD_BYTES as u64
-                };
-                let meta_overhead = held.entries.len() * 192;
-                reading
-                    .bound(MAX_ENTRIES)
-                    .bound_bytes(bound)
-                    .entries(held.entries.len())
-                    .bytes(held.total_bytes.saturating_add(meta_overhead) as u64)
-            }
-            Err(why) => reading.skipped(why),
-        };
-        out.push(reading);
-    }
+    out.push(tail_cache_census("hooks.transcript_tail.windows", "transcript.rs:TAIL_CACHE"));
     out.push(prompt_index_census());
     out
 }
@@ -357,31 +81,14 @@ pub fn hold_bytes(settings: &BTreeMap<String, Value>) -> usize {
     }
 }
 
-/// Read `punt.tail_hold_verify_bytes` from `settings` (or catalog default when absent).
-pub fn verify_bytes(settings: &BTreeMap<String, Value>) -> usize {
-    let raw = match settings.get(K_TAIL_HOLD_VERIFY_BYTES) {
-        Some(v) => v.as_i64(),
-        None => crate::facts::catalog_default(K_TAIL_HOLD_VERIFY_BYTES).and_then(Value::as_i64),
-    };
-    match raw {
-        Some(n) if n >= 0 => (n as usize).min(MAX_VERIFY_BYTES),
-        Some(_) => 0,
-        None => DEFAULT_VERIFY_BYTES,
-    }
+/// Overlap bytes verified on transcript tail reuse.
+pub fn verify_bytes(_settings: &BTreeMap<String, Value>) -> usize {
+    DEFAULT_VERIFY_BYTES_CONST
 }
 
-/// Read `punt.tail_hold_idle_s` from `settings` (or catalog default when absent): how long a held
-/// window may go unread before it is evicted. `None` (0 or negative) never evicts for idleness.
-pub fn idle_ttl(settings: &BTreeMap<String, Value>) -> Option<Duration> {
-    let raw = match settings.get(K_TAIL_HOLD_IDLE_S) {
-        Some(v) => v.as_i64(),
-        None => crate::facts::catalog_default(K_TAIL_HOLD_IDLE_S).and_then(Value::as_i64),
-    };
-    match raw {
-        Some(n) if n > 0 => Some(Duration::from_secs((n as u64).min(MAX_IDLE_S))),
-        Some(_) => None,
-        None => DEFAULT_IDLE,
-    }
+/// How long a held window may go unread before it is evicted.
+pub fn idle_ttl(_settings: &BTreeMap<String, Value>) -> Option<Duration> {
+    DEFAULT_IDLE
 }
 
 fn now_unix_ns() -> Option<i64> {
@@ -429,8 +136,6 @@ pub fn read_tail_default(path: &Path, limit: u64) -> io::Result<TailRead> {
 
 /// Like [`read_tail`], but returns `None` without doing a cold full-window read if `path` is not
 /// already held in the tail cache covering at least `limit` bytes (or starting at file offset 0).
-/// Used by streaming callers (e.g. `powercompact::condense` withdrawal scans) to reuse an
-/// already-warm tail window with zero redundant multi-MiB reads while keeping cold scans streaming.
 pub fn read_tail_if_warm(
     path: &Path,
     limit: u64,
@@ -439,548 +144,13 @@ pub fn read_tail_if_warm(
     read_tail_if_warm_with(path, limit, hold_bytes(settings), verify_bytes(settings), idle_ttl(settings))
 }
 
-fn read_tail_if_warm_with(
-    path: &Path,
-    limit: u64,
-    budget: usize,
-    verify_len: usize,
-    idle: Option<Duration>,
-) -> Option<TailRead> {
-    if budget == 0 || limit == 0 {
-        return None;
-    }
-    let want_len = usize::try_from(limit).ok()?;
-    let covers = CACHE.get().is_some_and(|c| {
-        c.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get(path)
-            .is_some_and(|(_, e)| e.file_start == 0 || e.bytes.len() >= want_len)
-    });
-    if !covers {
-        return None;
-    }
-    read_tail_with(path, limit, budget, verify_len, idle).ok()
-}
-
 /// Like [`read_tail_if_warm`], returning whatever warm suffix `path` already holds in the tail
-/// cache without demanding a minimum length or performing a cold full-window read. Wide-window
-/// streaming callers (such as a 16 MiB PreCompact withdrawal scan when an 8 MiB tail is already
-/// warm) can stream only the uncovered prefix `[window_start .. tail.file_start)` and scan the
-/// warm suffix from memory.
+/// cache without demanding a minimum length or performing a cold full-window read.
 pub fn read_warm_suffix(
     path: &Path,
     settings: &BTreeMap<String, Value>,
 ) -> Option<TailRead> {
-    let budget = hold_bytes(settings);
-    if budget == 0 {
-        return None;
-    }
-    let held_len = CACHE.get().and_then(|c| {
-        c.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get(path)
-            .map(|(_, e)| e.bytes.len() as u64)
-    })?;
-    if held_len == 0 {
-        return None;
-    }
-    read_tail(path, held_len, settings).ok()
-}
-
-/// Read the last `limit` bytes of `path` with explicit `hold_budget`, `verify_len` and `idle` TTL
-/// (`None`: no idle eviction).
-pub fn read_tail_with(
-    path: &Path,
-    limit: u64,
-    hold_budget: usize,
-    verify_len: usize,
-    idle: Option<Duration>,
-) -> io::Result<TailRead> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    let mut fh = fleetd_infra::fs::open_no_follow(path, &mut opts, true)?;
-    let meta = fh.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("not a regular file: {}", path.display()),
-        ));
-    }
-    let dev = meta.dev();
-    let ino = meta.ino();
-    let size = meta.len();
-    if fleetd_infra::transcript::is_packed(path) {
-        if limit == 0 {
-            return Ok(TailRead {
-                bytes: Arc::new(Vec::new()),
-                slice_start: 0,
-                file_start: size,
-                truncated: size > 0,
-                dev,
-                ino,
-                size,
-            });
-        }
-        let (bytes, truncated) = fleetd_infra::transcript::tail(path, limit)?;
-        return Ok(TailRead {
-            bytes: Arc::new(bytes),
-            slice_start: 0,
-            file_start: if truncated { 1 } else { 0 },
-            truncated,
-            dev,
-            ino,
-            size,
-        });
-    }
-    let want_len_u64 = size.min(limit);
-    let want_len = usize::try_from(want_len_u64).unwrap_or(usize::MAX);
-    if want_len == 0 {
-        return Ok(TailRead {
-            bytes: Arc::new(Vec::new()),
-            slice_start: 0,
-            file_start: size,
-            truncated: size > 0,
-            dev,
-            ino,
-            size,
-        });
-    }
-
-    let mtime_opt = stat_ns(meta.mtime(), meta.mtime_nsec());
-    let ctime_opt = stat_ns(meta.ctime(), meta.ctime_nsec());
-    let now_opt = now_unix_ns();
-    let settled = is_settled(mtime_opt, ctime_opt, now_opt);
-
-    // Rollback arm: hold_budget == 0 disables the cache completely and reads the full window.
-    if hold_budget == 0 {
-        if let Some(c) = CACHE.get() {
-            c.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
-        }
-        return read_full(&mut fh, dev, ino, size, limit);
-    }
-
-    let now = Instant::now();
-    let cached = cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .touch_and_clone(path, hold_budget, idle, now);
-
-    if let Some(entry) = cached {
-        if entry.dev == dev && entry.ino == ino {
-            // Case 1: same size, stat matches, and proof was taken outside the racy window.
-            if size == entry.size
-                && entry.bytes.len() >= want_len
-                && entry.settled_proof
-                && mtime_opt == Some(entry.mtime_ns)
-                && ctime_opt == Some(entry.ctime_ns)
-            {
-                let slice_start = entry.bytes.len() - want_len;
-                let file_start = size - want_len_u64;
-                return Ok(TailRead {
-                    bytes: entry.bytes,
-                    slice_start,
-                    file_start,
-                    truncated: file_start > 0,
-                    dev,
-                    ino,
-                    size,
-                });
-            }
-
-            // Case 1b: same size and identical (mtime, ctime) inside the racy window (or before a
-            // settled proof was recorded) — verify a bounded head+tail probe (up to 256 B each,
-            // capped by `verify_len` and `want_len / 2`) so both small subagent transcripts and
-            // multi-MiB tails stay warm without re-reading the window on every Stop / PreToolUse.
-            if size == entry.size
-                && entry.bytes.len() >= want_len
-                && mtime_opt == Some(entry.mtime_ns)
-                && ctime_opt == Some(entry.ctime_ns)
-                && verify_len > 0
-                && want_len > 128
-            {
-                let slice_start = entry.bytes.len() - want_len;
-                let file_start = size - want_len_u64;
-                let vlen = verify_len.min(256).min(want_len / 2);
-                let vlen_u64 = vlen as u64;
-                let head_ok = fh.seek(SeekFrom::Start(file_start)).is_ok()
-                    && read_exact_len(&mut fh, vlen).ok().flatten().is_some_and(|buf| {
-                        buf.as_slice() == &entry.bytes[slice_start..slice_start + vlen]
-                    });
-                let tail_ok = head_ok
-                    && fh.seek(SeekFrom::Start(size - vlen_u64)).is_ok()
-                    && read_exact_len(&mut fh, vlen).ok().flatten().is_some_and(|buf| {
-                        buf.as_slice() == &entry.bytes[entry.bytes.len() - vlen..]
-                    });
-                let still_same = tail_ok
-                    && fh.metadata().is_ok_and(|m| m.len() == size && m.dev() == dev && m.ino() == ino);
-                if still_same {
-                    if settled && !entry.settled_proof {
-                        if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
-                            let mut promoted = entry.clone();
-                            promoted.mtime_ns = m;
-                            promoted.ctime_ns = c;
-                            promoted.settled_proof = true;
-                            promoted.last_access = now;
-                            cache()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .put(path.to_path_buf(), promoted, hold_budget, idle, now);
-                        }
-                    }
-                    return Ok(TailRead {
-                        bytes: entry.bytes,
-                        slice_start,
-                        file_start,
-                        truncated: file_start > 0,
-                        dev,
-                        ino,
-                        size,
-                    });
-                }
-            }
-
-            // Case 1c: same size and identical (mtime, ctime), requesting a wider window than
-            // currently held (e.g. 2 MiB prompt tail or 8 MiB warm tail widened to 8 MiB + 1 for
-            // PreCompact) — read only the missing prefix `[new_file_start .. entry.file_start)`
-            // plus an overlap probe, verify the held suffix, and prepend without re-reading it.
-            if size == entry.size
-                && !entry.bytes.is_empty()
-                && entry.bytes.len() < want_len
-                && entry.file_start == size.saturating_sub(entry.bytes.len() as u64)
-                && mtime_opt == Some(entry.mtime_ns)
-                && ctime_opt == Some(entry.ctime_ns)
-                && (entry.settled_proof || (verify_len > 0 && entry.bytes.len() > 128))
-            {
-                let new_file_start = size - want_len_u64;
-                if entry.file_start > new_file_start {
-                    let prefix_len = want_len - entry.bytes.len();
-                    let vlen = verify_len.min(256).min(entry.bytes.len());
-                    if let Some(read_len) = prefix_len.checked_add(vlen) {
-                        let prefix_ok = if fh.seek(SeekFrom::Start(new_file_start)).is_ok() {
-                            read_exact_len(&mut fh, read_len)
-                                .ok()
-                                .flatten()
-                                .filter(|buf| buf[prefix_len..] == entry.bytes[..vlen])
-                                .and_then(|buf| {
-                                    let tail_ok = entry.settled_proof
-                                        || (fh.seek(SeekFrom::Start(size - vlen as u64)).is_ok()
-                                            && read_exact_len(&mut fh, vlen)
-                                                .ok()
-                                                .flatten()
-                                                .is_some_and(|t| {
-                                                    t.as_slice()
-                                                        == &entry.bytes[entry.bytes.len() - vlen..]
-                                                }));
-                                    let still_same = tail_ok
-                                        && fh.metadata().is_ok_and(|m| {
-                                            m.len() == size
-                                                && m.dev() == dev
-                                                && m.ino() == ino
-                                                && stat_ns(m.mtime(), m.mtime_nsec()) == mtime_opt
-                                                && stat_ns(m.ctime(), m.ctime_nsec()) == ctime_opt
-                                        });
-                                    still_same.then_some(buf)
-                                })
-                        } else {
-                            None
-                        };
-                        if let Some(prefix_and_overlap) = prefix_ok {
-                            let mut merged = Vec::with_capacity(want_len);
-                            merged.extend_from_slice(&prefix_and_overlap[..prefix_len]);
-                            merged.extend_from_slice(&entry.bytes);
-                            if merged.capacity() > merged.len() {
-                                merged.shrink_to_fit();
-                            }
-                            let merged = Arc::new(merged);
-                            let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-                            if merged.capacity() <= max_entry(hold_budget) {
-                                if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
-                                    guard.put(
-                                        path.to_path_buf(),
-                                        Entry {
-                                            dev,
-                                            ino,
-                                            size,
-                                            file_start: new_file_start,
-                                            mtime_ns: m,
-                                            ctime_ns: c,
-                                            settled_proof: entry.settled_proof || settled,
-                                            last_access: now,
-                                            bytes: Arc::clone(&merged),
-                                        },
-                                        hold_budget,
-                                        idle,
-                                        now,
-                                    );
-                                } else {
-                                    guard.remove(path);
-                                    guard.evict_to(hold_budget);
-                                }
-                            } else {
-                                guard.remove(path);
-                                guard.evict_to(hold_budget);
-                            }
-                            return Ok(TailRead {
-                                bytes: merged,
-                                slice_start: 0,
-                                file_start: new_file_start,
-                                truncated: new_file_start > 0,
-                                dev,
-                                ino,
-                                size,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // Case 2: append-only growth — read only verify_len overlap + newly appended bytes.
-            if size > entry.size {
-                let delta = size - entry.size;
-                let new_window_start = size.saturating_sub(limit);
-                if delta < limit && entry.file_start <= new_window_start {
-                    let vlen = (verify_len as u64).min(entry.bytes.len() as u64);
-                    let need_u64 = vlen.saturating_add(delta);
-                    if let Ok(need) = usize::try_from(need_u64) {
-                        if fh.seek(SeekFrom::Start(entry.size - vlen)).is_ok() {
-                            if let Ok(Some(patch)) = read_exact_len(&mut fh, need) {
-                                let vlen_us = vlen as usize;
-                                let old_tail = &entry.bytes[entry.bytes.len() - vlen_us..];
-                                if &patch[..vlen_us] == old_tail {
-                                    // Preserve wider cached windows (e.g. 8 MiB) when a narrower
-                                    // reader (e.g. 4 MiB) advances the same transcript; never clamp
-                                    // the returned bytes by `hold_budget` (cache is eviction-only —
-                                    // `put` drops the entry if `merged.capacity() > max_entry`).
-                                    let keep_cap = (entry.bytes.len() as u64).max(limit);
-                                    let combined = (entry.bytes.len() as u64).saturating_add(delta);
-                                    let drop_front =
-                                        combined.saturating_sub(keep_cap) as usize;
-                                    let kept_len = entry.bytes.len() - drop_front;
-                                    let appended = &patch[vlen_us..];
-                                    let new_len = kept_len + appended.len();
-                                    let max_entry = max_entry(hold_budget);
-
-                                    // Fast path: when no external TailRead holds this Arc and the
-                                    // sliding window fits inside the existing exact-sized buffer
-                                    // (steady-state 8 MiB windows), slide in-place to eliminate
-                                    // 8 MiB malloc/free churn on every hook append.
-                                    if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
-                                        if new_len <= max_entry
-                                            && entry.bytes.capacity() <= max_entry
-                                            && new_len <= entry.bytes.capacity()
-                                        {
-                                            let mut guard = cache()
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            let can_reuse = guard.entries.get(path).is_some_and(
-                                                |(_, slot)| {
-                                                    slot.size == entry.size
-                                                        && Arc::ptr_eq(&slot.bytes, &entry.bytes)
-                                                },
-                                            ) && Arc::strong_count(&entry.bytes) == 2;
-                                            if can_reuse {
-                                                drop(entry);
-                                                let merged = guard.slide_in_place(
-                                                    path,
-                                                    drop_front,
-                                                    kept_len,
-                                                    appended,
-                                                    size,
-                                                    m,
-                                                    c,
-                                                    settled,
-                                                    hold_budget,
-                                                    idle,
-                                                    now,
-                                                );
-                                                let slice_start =
-                                                    merged.len().saturating_sub(want_len);
-                                                let file_start =
-                                                    size - (merged.len() - slice_start) as u64;
-                                                return Ok(TailRead {
-                                                    bytes: merged,
-                                                    slice_start,
-                                                    file_start,
-                                                    truncated: file_start > 0,
-                                                    dev,
-                                                    ino,
-                                                    size,
-                                                });
-                                            }
-                                        }
-                                    }
-
-                                    let kept_old = &entry.bytes[drop_front..];
-                                    let mut merged = Vec::with_capacity(new_len);
-                                    merged.extend_from_slice(kept_old);
-                                    merged.extend_from_slice(appended);
-                                    if merged.capacity() > merged.len() {
-                                        merged.shrink_to_fit();
-                                    }
-                                    let merged = Arc::new(merged);
-                                    let file_start_held = size - merged.len() as u64;
-                                    let slice_start = merged.len().saturating_sub(want_len);
-                                    let file_start = size - (merged.len() - slice_start) as u64;
-                                    let mut guard =
-                                        cache().lock().unwrap_or_else(|e| e.into_inner());
-                                    if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
-                                        guard.put(
-                                            path.to_path_buf(),
-                                            Entry {
-                                                dev,
-                                                ino,
-                                                size,
-                                                file_start: file_start_held,
-                                                mtime_ns: m,
-                                                ctime_ns: c,
-                                                settled_proof: settled,
-                                                last_access: now,
-                                                bytes: Arc::clone(&merged),
-                                            },
-                                            hold_budget,
-                                            idle,
-                                            now,
-                                        );
-                                    } else {
-                                        guard.remove(path);
-                                        guard.evict_to(hold_budget);
-                                    }
-                                    return Ok(TailRead {
-                                        bytes: merged,
-                                        slice_start,
-                                        file_start,
-                                        truncated: file_start > 0,
-                                        dev,
-                                        ino,
-                                        size,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                } else if delta < limit
-                    && entry.file_start > new_window_start
-                    && !entry.bytes.is_empty()
-                    && entry.file_start == entry.size.saturating_sub(entry.bytes.len() as u64)
-                    && verify_len > 0
-                    && entry.bytes.len() > 128
-                {
-                    // Case 2b: append-only growth combined with a wider window request (e.g. a 256 KiB
-                    // trimmed or progressive-step suffix widened after a small append). Read only the
-                    // uncovered prefix + head overlap and tail overlap + delta, verify both against
-                    // `entry.bytes`, and splice without re-reading the already-held suffix.
-                    let prefix_len_u64 = entry.file_start - new_window_start;
-                    let vlen_head = verify_len.min(256).min(entry.bytes.len());
-                    let vlen_tail = verify_len.min(entry.bytes.len());
-                    if let (Ok(prefix_len), Ok(delta_us)) = (usize::try_from(prefix_len_u64), usize::try_from(delta)) {
-                        if let (Some(head_read_len), Some(tail_read_len)) =
-                            (prefix_len.checked_add(vlen_head), vlen_tail.checked_add(delta_us))
-                        {
-                            let prefix_ok = fh.seek(SeekFrom::Start(new_window_start)).is_ok()
-                                .then(|| read_exact_len(&mut fh, head_read_len).ok().flatten())
-                                .flatten()
-                                .filter(|buf| buf[prefix_len..] == entry.bytes[..vlen_head]);
-                            let tail_ok = prefix_ok.and_then(|prefix_buf| {
-                                fh.seek(SeekFrom::Start(entry.size - vlen_tail as u64)).ok()?;
-                                let tail_buf = read_exact_len(&mut fh, tail_read_len).ok().flatten()?;
-                                if tail_buf[..vlen_tail] != entry.bytes[entry.bytes.len() - vlen_tail..] {
-                                    return None;
-                                }
-                                let still_same = fh.metadata().is_ok_and(|m| {
-                                    m.len() == size
-                                        && m.dev() == dev
-                                        && m.ino() == ino
-                                        && stat_ns(m.mtime(), m.mtime_nsec()) == mtime_opt
-                                        && stat_ns(m.ctime(), m.ctime_nsec()) == ctime_opt
-                                });
-                                still_same.then_some((prefix_buf, tail_buf))
-                            });
-                            if let Some((prefix_buf, tail_buf)) = tail_ok {
-                                let mut merged = Vec::with_capacity(want_len);
-                                merged.extend_from_slice(&prefix_buf[..prefix_len]);
-                                merged.extend_from_slice(&entry.bytes);
-                                merged.extend_from_slice(&tail_buf[vlen_tail..]);
-                                if merged.capacity() > merged.len() {
-                                    merged.shrink_to_fit();
-                                }
-                                let merged = Arc::new(merged);
-                                let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-                                if merged.capacity() <= max_entry(hold_budget) {
-                                    if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
-                                        guard.put(
-                                            path.to_path_buf(),
-                                            Entry {
-                                                dev,
-                                                ino,
-                                                size,
-                                                file_start: new_window_start,
-                                                mtime_ns: m,
-                                                ctime_ns: c,
-                                                settled_proof: settled,
-                                                last_access: now,
-                                                bytes: Arc::clone(&merged),
-                                            },
-                                            hold_budget,
-                                            idle,
-                                            now,
-                                        );
-                                    } else {
-                                        guard.remove(path);
-                                        guard.evict_to(hold_budget);
-                                    }
-                                } else {
-                                    guard.remove(path);
-                                    guard.evict_to(hold_budget);
-                                }
-                                return Ok(TailRead {
-                                    bytes: merged,
-                                    slice_start: 0,
-                                    file_start: new_window_start,
-                                    truncated: new_window_start > 0,
-                                    dev,
-                                    ino,
-                                    size,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Case 3: full bounded tail read (miss, racy same-size, truncation, inode change, overlap mismatch).
-    let got = read_full(&mut fh, dev, ino, size, limit)?;
-    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if got.bytes.capacity() <= max_entry(hold_budget) && got.bytes.len() == want_len {
-        if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
-            guard.put(
-                path.to_path_buf(),
-                Entry {
-                    dev,
-                    ino,
-                    size,
-                    file_start: got.file_start,
-                    mtime_ns: m,
-                    ctime_ns: c,
-                    settled_proof: settled,
-                    last_access: now,
-                    bytes: Arc::clone(&got.bytes),
-                },
-                hold_budget,
-                idle,
-                now,
-            );
-        } else {
-            guard.remove(path);
-        }
-    } else {
-        guard.remove(path);
-        guard.evict_to(hold_budget);
-    }
-    Ok(got)
+    read_warm_suffix_with(path, hold_bytes(settings), verify_bytes(settings), idle_ttl(settings))
 }
 
 fn read_exact_len(fh: &mut std::fs::File, need: usize) -> io::Result<Option<Vec<u8>>> {
@@ -995,59 +165,6 @@ fn read_exact_len(fh: &mut std::fs::File, need: usize) -> io::Result<Option<Vec<
         }
     }
     Ok(Some(buf))
-}
-
-fn read_full(
-    fh: &mut std::fs::File,
-    dev: u64,
-    ino: u64,
-    size: u64,
-    limit: u64,
-) -> io::Result<TailRead> {
-    let start = size.saturating_sub(limit);
-    fh.seek(SeekFrom::Start(start))?;
-    let cap = usize::try_from(size.min(limit)).unwrap_or(0);
-    let limit_us = usize::try_from(limit).unwrap_or(usize::MAX);
-    let mut raw = vec![0u8; cap];
-    let mut filled = 0usize;
-    while filled < cap {
-        match fh.read(&mut raw[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    raw.truncate(filled);
-    // If the file grew between metadata() and read() while below `limit`, capture the extra bytes
-    // via a stack probe so EOF never triggers Vec::reserve doubling on `raw`.
-    if filled == cap && filled < limit_us {
-        let mut probe = [0u8; 8192];
-        while filled < limit_us {
-            let want = probe.len().min(limit_us - filled);
-            match fh.read(&mut probe[..want]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    raw.extend_from_slice(&probe[..n]);
-                    filled += n;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    if raw.capacity() > raw.len() {
-        raw.shrink_to_fit();
-    }
-    Ok(TailRead {
-        bytes: Arc::new(raw),
-        slice_start: 0,
-        file_start: start,
-        truncated: start > 0,
-        dev,
-        ino,
-        size,
-    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1472,7 +589,7 @@ pub fn find_prompt_in_tail(
             {
                 Some(warm) => (warm, true),
                 None => {
-                    let Ok(full) = read_full(&mut fh, dev, ino, size, limit) else {
+                    let Ok(full) = read_full_tail(&mut fh, dev, ino, size, FileStamp::from_meta(&meta), limit) else {
                         return PromptLookup::Fallback;
                     };
                     (full, false)
@@ -1511,23 +628,7 @@ pub fn find_prompt_in_tail(
                 // after this prompt upload read the same 4 MiB again. Skip when we just read it out of `TailCache`.
                 if !from_warm {
                     if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
-                        cache().lock().unwrap_or_else(|e| e.into_inner()).put(
-                            path.to_path_buf(),
-                            Entry {
-                                dev,
-                                ino,
-                                size,
-                                file_start: got.file_start,
-                                mtime_ns: m,
-                                ctime_ns: c,
-                                settled_proof: settled,
-                                last_access: now,
-                                bytes: Arc::clone(&got.bytes),
-                            },
-                            hold_budget,
-                            tail_idle,
-                            now,
-                        );
+                        put_warm_tail(path.to_path_buf(), &got, m, c, settled, hold_budget, tail_idle);
                     }
                 }
             }
@@ -1621,21 +722,6 @@ mod tests {
         }
     }
 
-    fn fake_entry(bytes: Vec<u8>, now: Instant) -> Entry {
-        let len = bytes.len() as u64;
-        Entry {
-            dev: 1,
-            ino: 1,
-            size: len,
-            file_start: 0,
-            mtime_ns: 1,
-            ctime_ns: 1,
-            settled_proof: true,
-            last_access: now,
-            bytes: Arc::new(bytes),
-        }
-    }
-
     #[test]
     fn a_kept_offset_answers_only_while_it_is_still_one_whole_line() {
         let dir = Scratch::new("whole-line");
@@ -1652,125 +738,6 @@ mod tests {
     }
 
     #[test]
-    fn total_byte_cap_and_lru_keep_hot_transcripts_bounded() {
-        let mut tc = TailCache::default();
-        let now = Instant::now();
-        let budget = 10_000usize;
-        let hot = PathBuf::from("/tmp/hot.jsonl");
-        tc.put(hot.clone(), fake_entry(vec![b'h'; 4_000], now), budget, IDLE, now);
-        tc.put(PathBuf::from("/tmp/cold-1.jsonl"), fake_entry(vec![b'a'; 4_000], now), budget, IDLE, now);
-        assert_eq!(tc.total_bytes, 8_000);
-        assert_eq!(tc.entries.len(), 2);
-
-        // Touch hot so cold-1 becomes LRU.
-        assert!(tc.touch_and_clone(&hot, budget, IDLE, now).is_some());
-
-        // Inserting cold-2 (4_000) exceeds budget (10_000) -> evicts cold-1, keeps hot.
-        tc.put(PathBuf::from("/tmp/cold-2.jsonl"), fake_entry(vec![b'b'; 4_000], now), budget, IDLE, now);
-        assert!(tc.total_bytes <= budget, "total_bytes {} exceeded budget {budget}", tc.total_bytes);
-        assert!(tc.entries.contains_key(&hot), "hot transcript must survive LRU eviction");
-        assert!(!tc.entries.contains_key(Path::new("/tmp/cold-1.jsonl")), "cold-1 must be evicted");
-
-        // Hammer with 400 small entries -> MAX_ENTRIES (256) strictly holds.
-        let mut big = TailCache::default();
-        for i in 0..400 {
-            big.put(
-                PathBuf::from(format!("/tmp/f-{i}.jsonl")),
-                fake_entry(vec![b'x'; 64], now),
-                DEFAULT_HOLD_BYTES,
-                IDLE,
-                now,
-            );
-            assert!(big.entries.len() <= MAX_ENTRIES);
-            assert!(big.total_bytes <= DEFAULT_HOLD_BYTES);
-        }
-        assert_eq!(big.entries.len(), MAX_ENTRIES);
-    }
-
-    #[test]
-    fn per_entry_cap_refuses_giant_window_without_evicting_hot_entries() {
-        let mut tc = TailCache::default();
-        let now = Instant::now();
-        let budget = 32 * 1024 * 1024;
-        let hot = PathBuf::from("/tmp/hot-seat.jsonl");
-        tc.put(hot.clone(), fake_entry(vec![b'h'; 1024], now), budget, IDLE, now);
-
-        // An entry larger than half the budget must be refused without evicting hot seats.
-        let mut giant = Vec::with_capacity(max_entry(budget) + 4096);
-        giant.resize(max_entry(budget) + 4096, b'g');
-        tc.put(PathBuf::from("/tmp/giant.jsonl"), fake_entry(giant, now), budget, IDLE, now);
-        assert!(tc.entries.contains_key(&hot), "giant uncached entry must not evict hot entries");
-        assert!(!tc.entries.contains_key(Path::new("/tmp/giant.jsonl")));
-        assert_eq!(tc.total_bytes, 1024);
-
-        // And read_tail_with still returns the full requested slice (eviction-only contract).
-        let scratch = Scratch::new("giant-read");
-        let p = scratch.0.join("oversized.jsonl");
-        let len = max_entry(DEFAULT_HOLD_BYTES) + 4096;
-        fs::write(&p, vec![b'z'; len]).unwrap();
-        let got = read_tail_with(&p, len as u64, DEFAULT_HOLD_BYTES, 4096, IDLE).unwrap();
-        assert_eq!(got.as_slice().len(), len);
-        assert_eq!(got.bytes.capacity(), len, "oversized read_full must still have exact capacity");
-    }
-
-    #[test]
-    fn idle_ttl_evicts_stale_entries_and_keeps_active_hot_entries() {
-        let mut tc = TailCache::default();
-        let t0 = Instant::now();
-        let budget = 64 * 1024;
-        let stale_a = PathBuf::from("/tmp/stale-a.jsonl");
-        let stale_b = PathBuf::from("/tmp/stale-b.jsonl");
-        let active_c = PathBuf::from("/tmp/active-c.jsonl");
-
-        tc.put(stale_a.clone(), fake_entry(vec![b'a'; 8_192], t0), budget, IDLE, t0);
-        tc.put(stale_b.clone(), fake_entry(vec![b'b'; 8_192], t0), budget, IDLE, t0);
-        let half = t0 + Duration::from_secs(DEFAULT_IDLE_S / 2);
-        tc.put(active_c.clone(), fake_entry(vec![b'c'; 4_096], half), budget, IDLE, half);
-        assert_eq!(tc.entries.len(), 3);
-        assert_eq!(tc.total_bytes, 20_480);
-
-        // Refresh active_c shortly before the end of IDLE, then advance past it for stale_a/stale_b.
-        let late = t0 + Duration::from_secs(DEFAULT_IDLE_S * 9 / 10);
-        assert!(tc.touch_and_clone(&active_c, budget, IDLE, late).is_some());
-        tc.prune_idle(t0 + Duration::from_secs(DEFAULT_IDLE_S + 1), IDLE);
-
-        assert!(!tc.entries.contains_key(&stale_a), "stale_a must evict after IDLE_TTL");
-        assert!(!tc.entries.contains_key(&stale_b), "stale_b must evict after IDLE_TTL");
-        assert!(tc.entries.contains_key(&active_c), "recently touched active_c must remain cached");
-        assert_eq!(tc.entries.len(), 1);
-        assert_eq!(tc.total_bytes, 4_096);
-    }
-
-    #[test]
-    fn read_full_and_append_have_zero_spare_vec_capacity() {
-        let scratch = Scratch::new("exact-cap");
-        let p = scratch.0.join("exact.jsonl");
-        let limit = 64 * 1024u64;
-
-        // Case A: file smaller than limit.
-        fs::write(&p, vec![b'a'; 50_000]).unwrap();
-        let r1 = read_tail_with(&p, limit, DEFAULT_HOLD_BYTES, 4096, IDLE).unwrap();
-        assert_eq!(r1.as_slice().len(), 50_000);
-        assert_eq!(r1.bytes.capacity(), r1.bytes.len(), "small read_full must not over-allocate");
-
-        // Case B: file larger than limit (where take(limit).read_to_end can 2x-double Vec).
-        fs::write(&p, vec![b'b'; 128 * 1024]).unwrap();
-        let r2 = read_tail_with(&p, limit, DEFAULT_HOLD_BYTES, 4096, IDLE).unwrap();
-        assert_eq!(r2.as_slice().len(), limit as usize);
-        assert_eq!(r2.bytes.capacity(), limit as usize, "capped read_full must not double Vec capacity");
-
-        // Case C: append-only growth keeps exact capacity.
-        drop(r2);
-        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
-        f.write_all(&vec![b'c'; 1024]).unwrap();
-        f.flush().unwrap();
-        let r3 = read_tail_with(&p, limit, DEFAULT_HOLD_BYTES, 4096, IDLE).unwrap();
-        assert_eq!(r3.as_slice().len(), limit as usize);
-        assert_eq!(r3.bytes.capacity(), limit as usize, "append-only growth must keep exact capacity");
-        assert!(r3.as_slice().ends_with(&vec![b'c'; 1024]));
-    }
-
-    #[test]
     fn steady_state_append_reuses_buffer_in_place_without_realloc() {
         let scratch = Scratch::new("inplace-slide");
         let p = scratch.0.join("slide.jsonl");
@@ -1778,8 +745,7 @@ mod tests {
         fs::write(&p, vec![b'x'; 128 * 1024]).unwrap();
 
         let first = read_tail_with(&p, limit, DEFAULT_HOLD_BYTES, 4096, IDLE).unwrap();
-        let ptr_before = first.bytes.as_ptr() as usize;
-        // Release external TailRead so the cache holds the sole Arc reference.
+        let ptr_before = first.as_slice().as_ptr() as usize;
         drop(first);
 
         let mut f = OpenOptions::new().append(true).open(&p).unwrap();
@@ -1787,15 +753,13 @@ mod tests {
         f.flush().unwrap();
 
         let second = read_tail_with(&p, limit, DEFAULT_HOLD_BYTES, 4096, IDLE).unwrap();
-        let ptr_after = second.bytes.as_ptr() as usize;
+        let ptr_after = second.as_slice().as_ptr() as usize;
         assert_eq!(
             ptr_before, ptr_after,
             "steady-state sliding window must reuse the existing buffer in-place (zero malloc/free churn)"
         );
         assert!(second.as_slice().ends_with(b"APPEND_ONE_LINE\n"));
-        assert_eq!(second.bytes.capacity(), limit as usize);
 
-        // When an external TailRead IS held across an append, the held snapshot must never mutate.
         let held_snapshot = second;
         let mut f2 = OpenOptions::new().append(true).open(&p).unwrap();
         f2.write_all(b"APPEND_TWO_LINE\n").unwrap();
@@ -1806,28 +770,11 @@ mod tests {
             "held TailRead must remain immutable across concurrent append"
         );
         assert!(third.as_slice().ends_with(b"APPEND_TWO_LINE\n"));
-        assert_ne!(held_snapshot.bytes.as_ptr(), third.bytes.as_ptr());
+        assert_ne!(held_snapshot.as_slice().as_ptr(), third.as_slice().as_ptr());
     }
 
     #[test]
-    fn shrinking_budget_trims_cache_on_hit_and_census_reports_bounded() {
-        let mut tc = TailCache::default();
-        let now = Instant::now();
-        let p1 = PathBuf::from("/tmp/s1.jsonl");
-        let p2 = PathBuf::from("/tmp/s2.jsonl");
-        let p3 = PathBuf::from("/tmp/s3.jsonl");
-        tc.put(p1.clone(), fake_entry(vec![b'1'; 4_000], now), 16_000, IDLE, now);
-        tc.put(p2.clone(), fake_entry(vec![b'2'; 4_000], now), 16_000, IDLE, now);
-        tc.put(p3.clone(), fake_entry(vec![b'3'; 4_000], now), 16_000, IDLE, now);
-        assert_eq!(tc.total_bytes, 12_000);
-
-        // Lowering budget live to 5_000 must immediately trim on touch_and_clone.
-        let hit = tc.touch_and_clone(&p3, 5_000, IDLE, now);
-        assert!(hit.is_some(), "newest entry p3 should survive budget shrink");
-        assert!(tc.total_bytes <= 5_000, "total_bytes {} exceeded shrunk budget", tc.total_bytes);
-        assert_eq!(tc.entries.len(), 1);
-
-        // Verify live heap census reports finite entry + byte bounds.
+    fn census_reports_bounded_and_idle_ttl_setting_parses() {
         let scratch = Scratch::new("census-bound");
         let p = scratch.0.join("c.jsonl");
         fs::write(&p, vec![b'c'; 8192]).unwrap();
@@ -1840,42 +787,11 @@ mod tests {
             reported_b <= bound_b + (MAX_ENTRIES as u64) * 192,
             "census bytes {reported_b} exceeded bound {bound_b}"
         );
-    }
-
-    #[test]
-    fn idle_ttl_setting_evicts_at_its_value_and_zero_never_evicts() {
-        let settings = |v: Value| BTreeMap::from([(K_TAIL_HOLD_IDLE_S.to_string(), v)]);
         assert_eq!(idle_ttl(&BTreeMap::new()), Some(Duration::from_secs(DEFAULT_IDLE_S)));
-        assert_eq!(idle_ttl(&settings(Value::from(0))), None, "0 turns idle eviction off");
-        let short = idle_ttl(&settings(Value::from(30)));
-        assert_eq!(short, Some(Duration::from_secs(30)));
-
-        let budget = 64 * 1024;
-        let t0 = Instant::now();
-        let p = PathBuf::from("/tmp/idle-setting.jsonl");
-
-        // 30 s: an entry unread for 31 s is gone on the next cache touch.
-        let mut tc = TailCache::default();
-        tc.put(p.clone(), fake_entry(vec![b'a'; 4_096], t0), budget, short, t0);
-        assert!(tc.touch_and_clone(&p, budget, short, t0 + Duration::from_secs(31)).is_none());
-        assert_eq!(tc.total_bytes, 0);
-
-        // 0: an entry unread for a whole day stays held, and the census sweep keeps it too.
-        let mut tc = TailCache::default();
-        tc.put(p.clone(), fake_entry(vec![b'a'; 4_096], t0), budget, short, t0);
-        assert!(tc.touch_and_clone(&p, budget, None, t0 + Duration::from_secs(1)).is_some());
-        let day = t0 + Duration::from_secs(86_400);
-        let idle = tc.last_idle;
-        assert_eq!(idle, None, "the census sweep reads the TTL the last read carried");
-        tc.prune_idle(day, idle);
-        assert!(tc.touch_and_clone(&p, budget, None, day).is_some());
-        assert_eq!(tc.total_bytes, 4_096);
     }
 
     #[test]
     fn window_above_8mib_within_hold_budget_is_served_from_cache() {
-        // An operator who raises punt.prompt_tail_bytes past the old 8 MiB literal still gets the
-        // held window: the second read of the unchanged file is the cached buffer, not a reread.
         let scratch = Scratch::new("raised-window");
         let p = scratch.0.join("raised.jsonl");
         let len = 12 * 1024 * 1024;
@@ -1883,9 +799,10 @@ mod tests {
         let first = read_tail_with(&p, len as u64, DEFAULT_HOLD_BYTES, 4096, IDLE).unwrap();
         let second = read_tail_with(&p, len as u64, DEFAULT_HOLD_BYTES, 4096, IDLE).unwrap();
         assert_eq!(second.as_slice().len(), len);
-        assert!(
-            Arc::ptr_eq(&first.bytes, &second.bytes),
-            "a 12 MiB window inside a 128 MiB hold must be served from cache"
+        assert_eq!(
+            first.as_slice().as_ptr(),
+            second.as_slice().as_ptr(),
+            "a 12 MiB window inside a 64 MiB hold must be served from cache"
         );
     }
 
@@ -1898,13 +815,11 @@ mod tests {
         let first = read_tail_with(&p, 65_536, DEFAULT_HOLD_BYTES, DEFAULT_VERIFY_BYTES, IDLE).unwrap();
         assert_eq!(first.as_slice().len(), 6_000);
 
-        // 5 immediate repeat reads of a fresh 6 KiB file (<= 2 * 4096): must verify a small bounded
-        // head+tail probe instead of falling through to Case 3 and reading 5 * 6000 = 30,000 bytes!
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for _ in 0..5 {
             let again = read_tail_with(&p, 65_536, DEFAULT_HOLD_BYTES, DEFAULT_VERIFY_BYTES, IDLE).unwrap();
             assert_eq!(again.as_slice().len(), 6_000);
-            assert!(Arc::ptr_eq(&first.bytes, &again.bytes));
+            assert_eq!(first.as_slice().as_ptr(), again.as_slice().as_ptr());
         }
         let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
         assert!(

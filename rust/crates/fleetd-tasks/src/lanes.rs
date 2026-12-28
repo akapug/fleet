@@ -4,7 +4,7 @@ use crate::kept::Kept;
 use crate::record::{self, RankKey};
 use crate::settings::Settings;
 use crate::text;
-use crate::vcs::{trunk_ref_full, Caps, Repo};
+use crate::vcs::{trunk_ref_full, Repo};
 use crate::Tasks;
 use fleetd_infra::duty::CliAnswer;
 use serde_json::{json, Map, Value};
@@ -143,7 +143,7 @@ impl Source<'_> {
 
     fn repo<'b>(&'b mut self, git: &'b Git, root: &Path, common: &Path) -> Repo<'b> {
         let b = &self.st.board;
-        let caps = Caps { sequence: b.sequence_cap, twin_window: b.twin_window, cherry: b.cherry_cap };
+        let caps = crate::vcs::CAPS;
         Repo::new(self.kept, git, git, root.to_path_buf(), common.to_path_buf(), caps, b.watch_max)
     }
 
@@ -235,7 +235,10 @@ pub fn lead_of(root: &Path, project: &str, population: &Map<String, Value>, lane
 
 // ---- retirement and locations --------------------------------------------------------------------------------------
 
-fn object_alternates(objects: &Path, cap: usize) -> Result<Vec<PathBuf>, String> {
+/// The most of one objects/info/alternates file the retirement read takes: a few paths, never 64 KiB of them.
+const BORROW_READ_BYTES: usize = 65_536;
+
+fn object_alternates(objects: &Path) -> Result<Vec<PathBuf>, String> {
     let path = objects.join("info").join("alternates");
     let file = match fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true) {
         Ok(f) => f,
@@ -247,9 +250,9 @@ fn object_alternates(objects: &Path, cap: usize) -> Result<Vec<PathBuf>, String>
     }
     let mut blob = Vec::new();
     use std::io::Read;
-    file.take(cap as u64 + 1).read_to_end(&mut blob).map_err(|_| format!("{} cannot be read", path.display()))?;
-    if blob.len() > cap {
-        return Err(format!("{} is longer than the {cap}-byte read cap (vcs.borrow_read_bytes)", path.display()));
+    file.take(BORROW_READ_BYTES as u64 + 1).read_to_end(&mut blob).map_err(|_| format!("{} cannot be read", path.display()))?;
+    if blob.len() > BORROW_READ_BYTES {
+        return Err(format!("{} is longer than the {BORROW_READ_BYTES}-byte read cap", path.display()));
     }
     let mut out = Vec::new();
     for line in String::from_utf8_lossy(&blob).split('\n') {
@@ -309,7 +312,7 @@ fn unquote(entry: &str) -> Option<String> {
     None
 }
 
-fn retired_names(projects: &Map<String, Value>, lens: &fleetd_store::ProjectLens, cap: usize) -> BTreeSet<String> {
+fn retired_names(projects: &Map<String, Value>, lens: &fleetd_store::ProjectLens) -> BTreeSet<String> {
     let name_of = |k: &String, r: &Value| r.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| k.clone());
     let mut retired: BTreeSet<String> = BTreeSet::new();
     for (key, rec) in projects {
@@ -327,7 +330,7 @@ fn retired_names(projects: &Map<String, Value>, lens: &fleetd_store::ProjectLens
         if !objects.is_dir() {
             continue;
         }
-        let Ok(alternates) = object_alternates(&objects, cap) else { continue };
+        let Ok(alternates) = object_alternates(&objects) else { continue };
         for alternate in alternates {
             let inherited = match std::fs::metadata(&alternate) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -765,7 +768,7 @@ impl Source<'_> {
                 row.task_project = task.get("project").cloned();
                 row.title = task.get("title").cloned().unwrap_or(Value::Null);
                 row.order_source = "task-priority";
-                row.rank = Some(record::rank_key(task, &self.st.priorities, &self.st.rank));
+                row.rank = Some(record::rank_key(task, &self.st.labels));
                 let project = record::s(task, "project");
                 if !project.is_empty() && project != key {
                     reason = Some(format!("task belongs to another registered project: {project}"));
@@ -877,7 +880,7 @@ impl Source<'_> {
                 (Known::default(), Some(why))
             }
         };
-        let retired = retired_names(&population, &self.lens, self.st.lanes.borrow_read_bytes);
+        let retired = retired_names(&population, &self.lens);
         let locations = Locations::new(&population);
         let mut grouped: HashMap<Option<String>, Vec<Lane>> = names.values().map(|n| (Some(n.clone()), Vec::new())).collect();
         grouped.insert(None, Vec::new());
@@ -1061,12 +1064,8 @@ fn order_problem(row: &Value, actors: &Value) -> Option<&'static str> {
 }
 
 impl Source<'_> {
-    fn order_path(&self) -> Result<PathBuf, String> {
-        let name = &self.st.lanes.order_ledger;
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-            return Err("lanes.order_ledger must be a file name, not a path".into());
-        }
-        Ok(self.root().join(name))
+    fn order_path(&self) -> PathBuf {
+        self.root().join("lanes-order.jsonl")
     }
 
     fn latest(&self, path: &Path) -> (Option<Value>, Option<String>, Value) {
@@ -1112,10 +1111,7 @@ impl Source<'_> {
     }
 
     fn apply_orders(&self, board: &mut Board) {
-        let order = match self.order_path() {
-            Ok(path) => self.order(&path),
-            Err(why) => Order { record: None, why: Some(why), observation: Value::Null, actors: None },
-        };
+        let order = self.order(&self.order_path());
         let revision = match (&order.record, &order.why) {
             (Some(r), _) => r["revision"].clone(),
             (None, Some(_)) => Value::Null,
@@ -1187,7 +1183,7 @@ impl Source<'_> {
     }
 
     fn set_order(&mut self, caller: &str, target: &str, tokens: &[String]) -> Result<Set, String> {
-        let path = self.order_path()?;
+        let path = self.order_path();
         let bounds = crate::ledger::Bounds { lock_wait: self.st.lanes.order_lock_timeout, ..self.st.ledger };
         let mut ledger = crate::ledger::Ledger::open(path.clone(), bounds).map_err(|f| fault(&path, f))?;
         let _held = ledger.lock().map_err(|f| match f {
@@ -2109,9 +2105,9 @@ fn command_inner(tasks: &Tasks, st: &Settings, args: &[String], caller: Option<&
     if crate::argv::asks_help(args) {
         return CliAnswer::out(0, USAGE.split('\n').map(str::to_owned).collect());
     }
-    let mut held = match tasks.board.hold_within(st.board.warm_wait, &format!("fleet lanes for {}", caller.unwrap_or("a caller no seat holds"))) {
+    let mut held = match tasks.board.hold_within(crate::settings::BOARD_WARM_WAIT, &format!("fleet lanes for {}", caller.unwrap_or("a caller no seat holds"))) {
         Ok(held) => held,
-        Err(held_by) => return CliAnswer::refuse(1, crate::board::warming(st.board.warm_wait, &held_by, Duration::ZERO)),
+        Err(held_by) => return CliAnswer::refuse(1, crate::board::warming(crate::settings::BOARD_WARM_WAIT, &held_by, Duration::ZERO)),
     };
     let resident = held.get_or_insert_with(|| crate::board::Resident::new(st));
     let mut source = Source { tasks, st, kept: resident.kept(st), lens: fleetd_store::ProjectLens::new(tasks.root()) };

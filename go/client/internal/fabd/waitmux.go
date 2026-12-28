@@ -1,3 +1,4 @@
+// One channel of a door carries every job this process waits for: job.wait_mux, its reconnect, and the followers that share it.
 package fabd
 
 import (
@@ -20,14 +21,25 @@ const WaitMuxFeature = "job-wait-mux/1"
 
 const WaitMuxFollowFeature = "job-wait-mux-follow/1"
 
+// WaitMuxHeldFeature is the hello capability of a fabd that holds a stream's waits side by side and cancels them one by
+// one; without it a second wait on a stream lies unread until the first is answered.
+const WaitMuxHeldFeature = "job-wait-mux-held/1"
+
 const waitMuxOp = "job.wait.mux"
+
+// LogWaitFeature is the hello capability of a fabd whose streams follow logs too.
+const LogWaitFeature = "job-log-wait/1"
+
+// errNoLogWait: the stream's fabd holds no log reads, so a follow pages the log between waits as before.
+var errNoLogWait = errors.New("this fabd holds no log reads")
 
 // A post-hello wire refusal is an answer, not connection admission. In
 // particular it cannot trigger another negotiation that might select legacy.
 // The one exception is fabd refusing the read as full (connectionsFull: its
 // wait pool at the opener, the principal's count at a member wait), which
 // admitted nothing: followAnswered reads it as no answer within
-// client.follow_patience_s, as it does a full hello, and asks again.
+// client.follow_patience_s, as it does a full hello, and asks again after
+// reconnectDelay's jittered draw.
 type waitMuxAnswer struct{ *Refused }
 
 // EnableWaitMux opts a gateway Binding into one read-only wait stream for
@@ -89,12 +101,13 @@ func FollowScope(b *Binding, project string) (*Binding, func()) {
 }
 
 type waitMuxBinding struct {
-	binding Binding // authentication, host policy, and project snapshotted at opt-in
-	ctx     context.Context
-	cancel  context.CancelFunc
-	opening chan struct{}  // serializes connection negotiation, never a legacy or mux wait
-	need    string         // a hello capability the stream needs besides WaitMuxFeature; "" for none
-	stream  *waitMuxStream // guarded by opening
+	binding   Binding // authentication, host policy, and project snapshotted at opt-in
+	ctx       context.Context
+	cancel    context.CancelFunc
+	opening   chan struct{}  // serializes connection negotiation, never a legacy or mux wait
+	need      string         // a hello capability the stream needs besides WaitMuxFeature; "" for none
+	isCarrier bool           // this is the carrier's own stream: it asks fabd, never a carrier
+	stream    *waitMuxStream // guarded by opening
 }
 
 func waitMuxClosed() *Refused {
@@ -105,7 +118,11 @@ func waitMuxProtocol(detail string) *Refused {
 	return &Refused{Code: "INVALID", Detail: waitMuxOp + ": " + detail}
 }
 
-func (m *waitMuxBinding) follow(ctx context.Context, request proto.Request) (map[string]any, error) {
+// logWaitFields are what a held job.log may say: from which byte (offset) of which attempt's log it reads, for how long
+// (wait_ms), and whether its caller knows already that the log cannot be read (unread).
+var logWaitFields = []string{"project", "job", "offset", "attempt", "unread", "wait_ms"}
+
+func (m *waitMuxBinding) follow(ctx context.Context, request proto.Request, lead bool) (map[string]any, error) {
 	if m.ctx.Err() != nil {
 		return nil, waitMuxClosed()
 	}
@@ -115,19 +132,21 @@ func (m *waitMuxBinding) follow(ctx context.Context, request proto.Request) (map
 	if Str(request.Fields["job"]) == "" || request.Auth != nil || request.Event != "" || len(request.Payload) != 0 {
 		return nil, waitMuxProtocol("job.wait must name a job and carry no extra protocol fields")
 	}
+	fields := []string{"project", "job", "seen_revision", "timeout_ms"}
+	if request.Op == "job.log" {
+		fields = logWaitFields
+	}
 	for k := range request.Fields {
-		switch k {
-		case "project", "job", "seen_revision", "timeout_ms":
-		default:
-			return nil, waitMuxProtocol(fmt.Sprintf("unsupported job.wait field %q", k))
+		if !slices.Contains(fields, k) {
+			return nil, waitMuxProtocol(fmt.Sprintf("unsupported %s field %q", request.Op, k))
 		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(m.ctx, cancel)
 	defer stop()
 	defer cancel()
-	reply, err := followAnswered(ctx, &m.binding, request, func(ctx context.Context) (map[string]any, error) {
-		return m.once(ctx, request)
+	reply, err := followAnswered(ctx, &m.binding, lead, request, func(ctx context.Context, reached func()) (map[string]any, error) {
+		return m.once(ctx, request, reached)
 	})
 	if m.ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return nil, waitMuxClosed()
@@ -135,16 +154,22 @@ func (m *waitMuxBinding) follow(ctx context.Context, request proto.Request) (map
 	return reply, err
 }
 
-func (m *waitMuxBinding) once(ctx context.Context, request proto.Request) (map[string]any, error) {
+func (m *waitMuxBinding) once(ctx context.Context, request proto.Request, reached func()) (map[string]any, error) {
 	s, legacy, host, err := m.acquire(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if legacy != nil || s.host != "" { // a carrier that answers says nothing yet of its fabd
+		reached()
 	}
 	if legacy != nil {
 		// Use the very channel whose successful hello lacked the capability.
 		// A second dial might reach a different peer; never infer its capabilities.
 		defer legacy.close()
-		reply, err := legacy.exchange(ctx, &m.binding, request, "", 0, -1, sinkTo{}, callTimeout)
+		if request.Op == "job.log" {
+			return nil, errNoLogWait
+		}
+		reply, err := legacy.exchange(ctx, &m.binding, request, nil, sinkTo{}, callTimeout)
 		m.forgetOnLoss(host, err)
 		return reply, err
 	}
@@ -162,6 +187,7 @@ type waitNegotiation struct {
 	conn    *callConn
 	host    string
 	maxJobs int64 // zero only when a successful hello did not advertise mux
+	logs    bool  // the hello names LogWaitFeature
 }
 
 func (m *waitMuxBinding) acquire(ctx context.Context) (*waitMuxStream, *callConn, string, error) {
@@ -210,7 +236,7 @@ func (m *waitMuxBinding) acquire(ctx context.Context) (*waitMuxStream, *callConn
 		return nil, nil, "", unreachable(waitMuxOp, err)
 	}
 	s := &waitMuxStream{
-		conn: c, host: negotiated.host, scope: m, maxJobs: negotiated.maxJobs, done: make(chan struct{}),
+		conn: c, host: negotiated.host, scope: m, maxJobs: negotiated.maxJobs, logs: negotiated.logs, done: make(chan struct{}),
 		pending: make(map[int64]waitMember), jobs: make(map[string]bool),
 	}
 	m.stream = s
@@ -233,7 +259,7 @@ func negotiateWait(ctx context.Context, b *Binding, need string, timeout time.Du
 			c.close()
 		}
 	}()
-	named, needed := false, need == ""
+	named, needed, logs := false, need == "", false
 	if features, ok := c.ack["features"]; ok {
 		list, ok := features.([]any)
 		if !ok {
@@ -246,13 +272,14 @@ func negotiateWait(ctx context.Context, b *Binding, need string, timeout time.Du
 			}
 			named = named || feature == WaitMuxFeature
 			needed = needed || feature == need
+			logs = logs || feature == LogWaitFeature
 		}
 	}
 	if !named || !needed {
 		take = true
 		return &waitNegotiation{conn: c, host: host}, nil
 	}
-	reply, err := c.exchange(ctx, b, proto.Request{Op: waitMuxOp, Fields: map[string]any{"project": b.Project}}, "", 0, -1, sinkTo{}, timeout)
+	reply, err := c.exchange(ctx, b, proto.Request{Op: waitMuxOp, Fields: map[string]any{"project": b.Project}}, nil, sinkTo{}, timeout)
 	var refused *Refused
 	var unchanged *Unchanged
 	switch {
@@ -268,7 +295,7 @@ func negotiateWait(ctx context.Context, b *Binding, need string, timeout time.Du
 		return nil, waitMuxProtocol("opener did not return a positive max_jobs")
 	}
 	take = true
-	return &waitNegotiation{conn: c, host: host, maxJobs: maxJobs}, nil
+	return &waitNegotiation{conn: c, host: host, maxJobs: maxJobs, logs: logs}, nil
 }
 
 func positiveWireInt(v any) (int64, bool) {
@@ -285,6 +312,7 @@ type waitMuxStream struct {
 	host    string
 	scope   *waitMuxBinding
 	maxJobs int64
+	logs    bool          // it carries log reads
 	done    chan struct{} // closed only after the failed or closed channel is reaped
 
 	writeMu     sync.Mutex // frames must be whole, and a cancel precedes reuse of its job slot
@@ -352,24 +380,38 @@ func (s *waitMuxStream) sendWait(ctx context.Context, request proto.Request) (in
 		s.mu.Unlock()
 		return 0, nil, err
 	}
-	job := Str(request.Fields["job"])
-	if s.jobs[job] || int64(len(s.pending)) >= s.maxJobs {
+	job, log := Str(request.Fields["job"]), request.Op == "job.log"
+	if log && !s.logs {
+		s.mu.Unlock()
+		return 0, nil, errNoLogWait
+	}
+	if !log && s.jobs[job] || int64(len(s.pending)) >= s.maxJobs {
 		s.mu.Unlock()
 		return 0, nil, &Refused{Code: "BACKPRESSURE", Detail: "job.wait.mux already holds this job or its maximum number of waits"}
 	}
 	id := s.next + 1
 	// Pre-encode before publishing an ID. Caller data that cannot be encoded
 	// must not damage the stream or leave a member waiting for a reply.
-	frame, err := json.Marshal(map[string]any{"op": "wait", "id": id, "job": job,
-		"seen_revision": request.Fields["seen_revision"], "timeout_ms": request.Fields["timeout_ms"]})
+	words := map[string]any{"op": "wait", "id": id, "job": job,
+		"seen_revision": request.Fields["seen_revision"], "timeout_ms": request.Fields["timeout_ms"]}
+	if log {
+		words = maps.Clone(request.Fields)
+		delete(words, "project")
+		words["op"], words["id"] = "log", id
+	}
+	frame, err := json.Marshal(words)
 	if err != nil || len(frame) > proto.MaxFrameBytes {
 		s.mu.Unlock()
 		return 0, nil, waitMuxProtocol("job.wait is not an encodable frame within the size limit")
 	}
 	s.next = id
 	reply := make(chan waitResult, 1)
-	s.pending[id] = waitMember{job: job, reply: reply}
-	s.jobs[job] = true
+	if log {
+		s.pending[id] = waitMember{reply: reply} // readers of one log stand side by side, each at its own byte
+	} else {
+		s.pending[id] = waitMember{job: job, reply: reply}
+		s.jobs[job] = true
+	}
 	s.mu.Unlock()
 	s.writeFrame(json.RawMessage(frame))
 	return id, reply, nil

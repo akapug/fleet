@@ -1,6 +1,6 @@
-//! The file is `<root>/<seat_tools.dir>/<key>.json` (`key` the seat lowercased when it is a seat token, as the mood
+//! The file is `<root>/.state/seat-tools/<key>.json` (`key` the seat lowercased when it is a seat token, as the mood
 //! files key it): `{"v": 1, "seat", "bucket_s", "buckets": [[start, tools, pa, grep, auto], ...]}`, one row per
-//! `seat_tools.bucket_s` that has a call, none older than `seat_tools.window_s`. `auto` counts fleet's OWN
+//! `BUCKET_DEFAULT` (1h) that has a call, none older than `seat_tools.window_s`. `auto` counts fleet's OWN
 //! edit_check runs (edit_check.command executions, `note_check`) — never the seat's choice, so they sit in their
 //! own column apart from `pa`. Rows written before the column existed carry four numbers and still read (auto 0);
 //! readers that know only four ignore the fifth, so both directions stay compatible at `v` 1. [`note`] is the writer (fleetd-hooks
@@ -9,144 +9,47 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::mood::seat_key;
-use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::fs::{read_no_follow, replace_unsynced, LockGuard, ReplaceOptions};
 use serde_json::{json, Value};
 
 /// Where the files live, under the state root (the hooks' global dir).
-pub const DIR_KEY: &str = "seat_tools.dir";
 pub const DIR_DEFAULT: &str = ".state/seat-tools";
-pub const WINDOW_KEY: &str = "seat_tools.window_s";
 pub const WINDOW_DEFAULT: f64 = 86_400.0;
 /// One row's span: an hour, so a day is 24 rows and the window's edge is at most an hour coarse.
-pub const BUCKET_KEY: &str = "seat_tools.bucket_s";
 pub const BUCKET_DEFAULT: f64 = 3_600.0;
 /// The most rows a file keeps whatever the settings say, and the bound one read holds the file to.
 const ROWS_MAX: usize = 4_096;
 const FILE_MAX: u64 = 256 << 10;
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 const LOCK_STEP: Duration = Duration::from_millis(5);
-const TOOLMIX_CACHE_CAP: usize = 256;
-
-struct ToolmixCacheEntry {
-    stamp: FileStamp,
-    self_written: bool,
-    bucket_s: f64,
-    rows: Vec<Row>,
-}
-
-static TOOLMIX_CACHE: OnceLock<Mutex<Vec<(PathBuf, ToolmixCacheEntry)>>> = OnceLock::new();
-
-fn toolmix_cache() -> &'static Mutex<Vec<(PathBuf, ToolmixCacheEntry)>> {
-    TOOLMIX_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| Some(vec![toolmix_cache_census()]));
-        Mutex::new(Vec::new())
-    })
-}
-
-fn toolmix_cache_census() -> fleetd_infra::heap::Reading {
-    use fleetd_infra::heap::Reading;
-    let r = Reading::new(
-        "seats.toolmix.cache",
-        "toolmix.rs:TOOLMIX_CACHE",
-        "TOOLMIX_CACHE_CAP (256) stat-keyed seat-tools cache",
-    )
-    .bound(TOOLMIX_CACHE_CAP);
-    let Some(cache) = TOOLMIX_CACHE.get() else {
-        return r.entries(0).bytes(0);
-    };
-    r.read(cache, |r, held| {
-        let bytes: usize = held
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(PathBuf, ToolmixCacheEntry)>())
-            .saturating_add(
-                held.iter()
-                    .map(|(p, e)| p.as_os_str().len().saturating_add(e.rows.capacity() * std::mem::size_of::<Row>()))
-                    .sum::<usize>(),
-            );
-        r.entries(held.len()).bytes(bytes as u64)
-    })
-}
-
-fn toolmix_cache_evict(path: &Path) {
-    if let Some(cache) = TOOLMIX_CACHE.get() {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
-    }
-}
-
-fn toolmix_cache_put(path: PathBuf, entry: ToolmixCacheEntry) {
-    let mut held = toolmix_cache().lock().unwrap_or_else(|e| e.into_inner());
-    fleetd_infra::filecache::hold_newest(&mut held, TOOLMIX_CACHE_CAP, (path, entry), |a, b| a.0 == b.0);
-}
-
-enum CachedLoad {
+enum Load {
     Absent,
     Loaded(f64, Vec<Row>),
     Unread(String),
 }
 
-fn load_cached(path: &Path, default_bucket_s: f64) -> CachedLoad {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            toolmix_cache_evict(path);
-            return CachedLoad::Absent;
-        }
-        Err(e) => {
-            toolmix_cache_evict(path);
-            return CachedLoad::Unread(format!("{} did not read: {e}", path.display()));
-        }
-    };
-    if !meta.file_type().is_file() {
-        toolmix_cache_evict(path);
-        return CachedLoad::Unread(format!("{} did not read: not a regular file", path.display()));
-    }
-    let stamp = FileStamp::from_meta(&meta);
-    {
-        let mut held = toolmix_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, _)| p == path) {
-            if held[pos].1.stamp == stamp && (held[pos].1.self_written || stamp.settled()) {
-                let bucket_s = held[pos].1.bucket_s;
-                let rows = held[pos].1.rows.clone();
-                fleetd_infra::filecache::touch(&mut held, pos);
-                return CachedLoad::Loaded(bucket_s, rows);
-            }
-            held.remove(pos);
-        }
+/// One bounded read of the seat's file.
+fn load(path: &Path, default_bucket_s: f64) -> Load {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => return Load::Unread(format!("{} did not read: not a regular file", path.display())),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Load::Absent,
+        Err(e) => return Load::Unread(format!("{} did not read: {e}", path.display())),
     }
     let bytes = match read_no_follow(path, FILE_MAX, false) {
         Ok((bytes, _)) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            toolmix_cache_evict(path);
-            return CachedLoad::Absent;
-        }
-        Err(e) => {
-            toolmix_cache_evict(path);
-            return CachedLoad::Unread(format!("{} did not read: {e}", path.display()));
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Load::Absent,
+        Err(e) => return Load::Unread(format!("{} did not read: {e}", path.display())),
     };
     let doc = match fleetd_infra::json::decode::<Value>(&bytes) {
         Ok(doc) => doc,
-        Err(e) => {
-            toolmix_cache_evict(path);
-            return CachedLoad::Unread(format!("{} is no JSON: {e}", path.display()));
-        }
+        Err(e) => return Load::Unread(format!("{} is no JSON: {e}", path.display())),
     };
     let bucket_s = doc["bucket_s"].as_f64().filter(|b| *b > 0.0).unwrap_or(default_bucket_s);
-    let rows = rows_of(&doc);
-    if FileStamp::of_file(path) == Some(stamp) {
-        toolmix_cache_put(
-            path.to_path_buf(),
-            ToolmixCacheEntry { stamp, self_written: false, bucket_s, rows: rows.clone() },
-        );
-    } else {
-        toolmix_cache_evict(path);
-    }
-    CachedLoad::Loaded(bucket_s, rows)
+    Load::Loaded(bucket_s, rows_of(&doc))
 }
 
 /// The three settings, each at its named default when unset or out of range.
@@ -216,9 +119,9 @@ fn bump(root: &Path, knobs: &Knobs, seat: &str, at: f64, delta: [f64; 4]) -> Res
     let _held = LockGuard::exclusive_until(&dir.join(format!("{key}.lock")), Instant::now() + LOCK_WAIT, LOCK_STEP)
         .map_err(|e| format!("seat_tools: {key}.lock: {e}"))?;
     let path = dir.join(format!("{key}.json"));
-    let mut rows = match load_cached(&path, knobs.bucket_s) {
-        CachedLoad::Loaded(_, rows) => rows,
-        CachedLoad::Absent | CachedLoad::Unread(_) => Vec::new(),
+    let mut rows = match load(&path, knobs.bucket_s) {
+        Load::Loaded(_, rows) => rows,
+        Load::Absent | Load::Unread(_) => Vec::new(),
     };
     let start = (at / knobs.bucket_s).floor() * knobs.bucket_s;
     rows.retain(|r| r[0] + knobs.bucket_s > at - knobs.window_s);
@@ -239,17 +142,6 @@ fn bump(root: &Path, knobs: &Knobs, seat: &str, at: f64, delta: [f64; 4]) -> Res
     let text = format!("{doc}\n");
     replace_unsynced(&path, text.as_bytes(), ReplaceOptions { mode: 0o644 })
         .map_err(|e| format!("seat_tools: {}: {e:?}", path.display()))?;
-    match FileStamp::of_file(&path) {
-        Some(stamp) => {
-            let bucket_s = int(knobs.bucket_s) as f64;
-            let stored: Vec<Row> = rows
-                .iter()
-                .map(|r| [int(r[0]) as f64, int(r[1]) as f64, int(r[2]) as f64, int(r[3]) as f64, int(r[4]) as f64])
-                .collect();
-            toolmix_cache_put(path, ToolmixCacheEntry { stamp, self_written: true, bucket_s, rows: stored });
-        }
-        None => toolmix_cache_evict(&path),
-    }
     Ok(())
 }
 
@@ -262,12 +154,12 @@ pub fn read(root: &Path, knobs: &Knobs, seat: &str, now: f64) -> Value {
     let Some(path) = path(root, knobs, seat) else {
         return json!({"state": "unread", "window_s": window, "why": format!("{seat:?} is no seat token")});
     };
-    let (bucket, rows) = match load_cached(&path, knobs.bucket_s) {
-        CachedLoad::Absent => {
+    let (bucket, rows) = match load(&path, knobs.bucket_s) {
+        Load::Absent => {
             return json!({"state": "none", "window_s": window, "why": format!("no settled tool call recorded ({})", path.display())});
         }
-        CachedLoad::Unread(why) => return json!({"state": "unread", "window_s": window, "why": why}),
-        CachedLoad::Loaded(bucket, rows) => (bucket, rows),
+        Load::Unread(why) => return json!({"state": "unread", "window_s": window, "why": why}),
+        Load::Loaded(bucket, rows) => (bucket, rows),
     };
     let (mut tools, mut pa, mut grep, mut auto) = (0i64, 0i64, 0i64, 0i64);
     for r in rows.iter().filter(|r| r[0] + bucket > now - knobs.window_s && r[0] <= now) {
@@ -293,10 +185,10 @@ pub fn window(root: &Path, knobs: &Knobs, now: f64) -> BTreeMap<String, Value> {
             continue;
         };
         let file = dir.join(format!("{name}.json"));
-        let got = match load_cached(&file, knobs.bucket_s) {
-            CachedLoad::Absent => json!({"state": "none", "window_s": knobs.window_s as i64}),
-            CachedLoad::Unread(why) => json!({"state": "unread", "window_s": knobs.window_s as i64, "why": why}),
-            CachedLoad::Loaded(bucket, rows) => sum_rows(&rows, bucket, knobs, now),
+        let got = match load(&file, knobs.bucket_s) {
+            Load::Absent => json!({"state": "none", "window_s": knobs.window_s as i64}),
+            Load::Unread(why) => json!({"state": "unread", "window_s": knobs.window_s as i64, "why": why}),
+            Load::Loaded(bucket, rows) => sum_rows(&rows, bucket, knobs, now),
         };
         // A file whose rows all fell out of the window is no seat over the window, exactly as a missing file is `none`.
         if got["state"] != "none" {
@@ -359,35 +251,5 @@ pub fn words(knobs: &Knobs, got: &Value, assistant: &[String]) -> String {
         }
         Some("none") => format!("tools {window}: none recorded"),
         _ => format!("tools {window}: UNKNOWN ({})", got["why"].as_str().unwrap_or("no reading")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rapid_toolmix_note_and_read_avoid_disk_reread() {
-        let dir = std::env::temp_dir().join(format!("g5-toolmix-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let knobs = Knobs::new(None, None, None);
-        let base = 1_800_000_000.0;
-        for h in 0..24 {
-            note(&dir, &knobs, "seat-a", base - (23 - h) as f64 * 3600.0, h % 3 == 0, h % 2 == 0).unwrap();
-        }
-        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        for i in 0..30 {
-            note(&dir, &knobs, "seat-a", base + i as f64, i % 5 == 0, false).unwrap();
-            assert_eq!(read(&dir, &knobs, "seat-a", base + i as f64)["state"], "measured");
-            assert!(window(&dir, &knobs, base + i as f64).contains_key("seat-a"));
-        }
-        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        assert!(warm_rchar < 4_096, "30 rapid toolmix note+read+window cycles read {warm_rchar} B (expected < 4 KiB)");
-        assert_eq!(read(&dir, &knobs, "seat-a", base + 30.0)["tools"], 54);
-        let target = path(&dir, &knobs, "seat-a").unwrap();
-        let ext = json!({"v": 1, "seat": "seat-a", "bucket_s": 3600, "buckets": [[(base / 3600.0).floor() as i64 * 3600, 99, 1, 2, 0]]});
-        replace_unsynced(&target, format!("{ext}\n").as_bytes(), ReplaceOptions { mode: 0o644 }).unwrap();
-        assert_eq!(read(&dir, &knobs, "seat-a", base + 30.0)["tools"], 99);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

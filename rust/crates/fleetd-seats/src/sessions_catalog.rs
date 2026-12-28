@@ -145,8 +145,7 @@ fn cv_rows(settings: &dyn Settings, global: &Path, whole: bool) -> Rows {
         _ => return Rows::Defer("cli.run.cmd.setting_value"),
     };
     let mut cmd = Command::new(&exe);
-    let (key, fallback) = if whole { ("console.sessions_all", 20_000) } else { ("console.sessions_shown", 60) };
-    let limit = settings.get(key).ok().and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok()).unwrap_or(fallback);
+    let limit = if whole { 20_000 } else { 60 };
     cmd.args(crate::sessions::cv_list_argv(limit, whole));
     apply_cv_env(&mut cmd, global, &tmpdir_text(settings));
 

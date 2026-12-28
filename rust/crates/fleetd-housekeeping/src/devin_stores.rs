@@ -1,22 +1,23 @@
-//! 1. Past the bar (`devin.stores.alarm_gb` or `devin.stores.dead_alarm`) ONE line goes to the store's seat lead
-//!    once per episode. `devin.stores.notify` off keeps the count and drops the lead line.
+//! 1. Past the bar (10 GB or 8 dead conversations) ONE line goes to the store's seat lead once per episode.
+//!    `devin.stores.notify` off keeps the count and drops the lead line.
 //! 2. **Monthly clean with verified copy** (`devin.stores.clean_every_days`, default 30; `0` = off): once a month
 //!    per store, list conversations that are BOTH unnamed by any live or archived seat record AND untouched for at
-//!    least `devin.stores.clean_idle_days` (default 30) days; if any exist, copy the store to a non-overwriting
-//!    dated folder under `/work/<uid>/backups/devin-sessions`, verify the copy byte-for-byte and via SQLite
-//!    integrity + full row snapshot, verify no writer has the store open (deferring cleanly if busy — never
-//!    stopping any agent), re-list inside `BEGIN IMMEDIATE` (must match exactly), delete in one transaction,
-//!    compare every kept row against the checked copy before `COMMIT`, run `PRAGMA quick_check`, and `VACUUM` + WAL
-//!    truncate to give space back. Only when something was deleted, push one path-free line to the owner through
+//!    least 30 days; if any exist, copy the store to a non-overwriting dated folder under
+//!    `/work/<uid>/backups/devin-sessions`, verify the copy byte-for-byte and via SQLite integrity + full row
+//!    snapshot, verify no writer has the store open (deferring cleanly if busy — never stopping any agent), re-list
+//!    inside `BEGIN IMMEDIATE` (must match exactly), delete in one transaction, compare every kept row against the
+//!    checked copy before `COMMIT`, run `PRAGMA quick_check`, and `VACUUM` + WAL truncate to give space back. Only
+//!    when something was deleted, push one path-free line to the owner through
 //!    `fleetd_actuators::notify_cli::owner_push` (handed in by the front, [`OwnerPushDoor`]). - At the start of
-//!    each `apply` pass, any `PAUSED` state left by a dead `fleetd` PID is auto-recovered if the store passes
-//!    `quick_check`, every kept row matches the checked copy, and either all dead IDs remain (rolled back) or all
-//!    are gone (committed); anything else stays shut (`0400`) and alerts both seats loudly. - After an unfinished
-//!    run that made a backup copy, retries back off 24h and cap at 3 unfinished copies in 30d. - On any failed
-//!    check, alerts `fleet-devin-demowb` and `fleet-demorc-expert` truthfully (distinguishing pre-COMMIT from
-//!    post-COMMIT and whether the store remains shut). No backup copy is ever removed.
+//!    each `apply` pass, any store left write-protected (`0400`) by a crashed clean is released when the newest
+//!    checked copy verifies (every kept row matches, foreign keys hold, dead set derived as backup-minus-live
+//!    sessions); anything else stays shut and alerts both seats loudly. - A dry look (`apply` off) names every
+//!    conversation the next real clean would take, store by store. - After an unfinished run that made a backup
+//!    copy, retries back off 24h and cap at 3 unfinished copies in 30d. - On any failed check, alerts
+//!    `demobc` and `fleet-demoxc-expert` truthfully (distinguishing pre-COMMIT from post-COMMIT and
+//!    whether the store remains shut). No backup copy is ever removed.
 
-use crate::devin_clean::{self, CleanFailure, CleanOutcome, RecoveryOutcome};
+use crate::devin_clean::{self, CleanFailure, CleanOutcome};
 pub use crate::devin_clean::{CleanEnv, OwnerPushDoor};
 use crate::settings::Settings;
 use fleetd_seats::devincensus::{self, StoreCount};
@@ -26,22 +27,22 @@ use std::path::{Path, PathBuf};
 
 pub const STEP: &str = "devin-stores";
 /// Days a session may sit unnamed before the daily count calls it dead (the recheck's `IDLE_DAYS = 7.0`).
-pub const IDLE_DAYS: &str = "devin.stores.idle_days";
+const IDLE_DAYS: f64 = 7.0;
 /// Seconds between daily counts; a pass inside the window reports the last count's numbers.
-pub const COUNT_EVERY_S: &str = "devin.stores.count_every_s";
+const COUNT_EVERY_S: f64 = 86_400.0;
 /// The size bar, decimal GB of `sessions.db` + `-wal` + `-shm`, that makes a store "time to clean".
-pub const ALARM_GB: &str = "devin.stores.alarm_gb";
+const ALARM_GB: f64 = 10.0;
 /// The dead-conversation bar that makes a store "time to clean".
-pub const DEAD_ALARM: &str = "devin.stores.dead_alarm";
+const DEAD_ALARM: i64 = 8;
 /// Off, the count runs and reports but no lead line is posted.
 pub const NOTIFY: &str = "devin.stores.notify";
 /// Days untouched (and unnamed by any live or archived seat record) before the monthly clean deletes a conversation.
-pub const CLEAN_IDLE_DAYS: &str = "devin.stores.clean_idle_days";
+const CLEAN_IDLE_DAYS: f64 = 30.0;
 /// Days between monthly cleans of each Devin store (`0` turns monthly clean off while keeping the daily count).
 pub const CLEAN_EVERY_DAYS: &str = "devin.stores.clean_every_days";
 
 /// Seats paged when any check fails during the monthly clean.
-const FAIL_TELL_SEATS: [&str; 2] = ["fleet-devin-demowb", "fleet-demorc-expert"];
+const FAIL_TELL_SEATS: [&str; 2] = ["demobc", "fleet-demoxc-expert"];
 /// Decimal bytes in the GB the bar and the lines read.
 const GB: f64 = 1_000_000_000.0;
 /// Seconds in a day.
@@ -220,18 +221,6 @@ fn record_unfinished_copy(clean_map: &mut Map<String, Value>, key: &str, now: f6
     count
 }
 
-fn known_store_paths_from_prev(prev: Option<&Value>) -> BTreeMap<String, PathBuf> {
-    let mut out = BTreeMap::new();
-    if let Some(stores) = prev.and_then(|d| d.get("stores")).and_then(Value::as_object) {
-        for (key, doc) in stores {
-            if let Some(p) = doc.get("path").and_then(Value::as_str) {
-                out.insert(key.clone(), PathBuf::from(p));
-            }
-        }
-    }
-    out
-}
-
 /// One step run with explicit monthly-clean environment (`CleanEnv::live` in `gc_loop`, temp fixture env in tests).
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -247,21 +236,14 @@ pub fn run(
     clean_env: &CleanEnv,
 ) -> Got {
     let mut got = Got::default();
-    let idle_days = settings.number(IDLE_DAYS);
-    let every_s = settings.int(COUNT_EVERY_S).max(60) as f64;
-    let alarm_gb = settings.number(ALARM_GB);
-    let dead_alarm = settings.int(DEAD_ALARM).max(0);
+    let idle_days = IDLE_DAYS;
+    let every_s = COUNT_EVERY_S;
+    let alarm_gb = ALARM_GB;
+    let dead_alarm = DEAD_ALARM;
     let notify = settings.bool(NOTIFY);
     let clean_every_days = settings.int(CLEAN_EVERY_DAYS);
     let clean_every_s = if clean_every_days > 0 { clean_every_days as f64 * DAY_S } else { 0.0 };
-    let clean_idle_days = settings.number(CLEAN_IDLE_DAYS);
-
-    if !idle_days.is_finite() || idle_days <= 0.0 {
-        got.errors += 1;
-        got.lines.push(format!("{STEP}: {IDLE_DAYS} = {idle_days} is not a positive number of days; nothing counted"));
-        got.doc = prev.cloned().unwrap_or(Value::Null);
-        return got;
-    }
+    let clean_idle_days = CLEAN_IDLE_DAYS;
 
     let mut clean_map = prev_clean_map(prev);
 
@@ -277,10 +259,6 @@ pub fn run(
         }
         got.lines.push(format!("{STEP}: next count in {:.1}h", (every_s - (now - counted_at)) / 3600.0));
 
-        // Recover any dead-PID PAUSED store left by a prior restart even inside the daily count window.
-        let prev_paths = known_store_paths_from_prev(prev);
-        let recovered = recover_all_paused(&prev_paths, settings, clean_idle_days, now, post, clean_env, &mut clean_map, &mut got);
-
         if clean_every_s > 0.0 && any_store_clean_due(prev, now, clean_every_s) {
             match devincensus::census(seats_dir, archive_dir, idle_days, now) {
                 Ok(counts) => {
@@ -288,7 +266,6 @@ pub fn run(
                         .iter()
                         .map(|c| (fleetd_seats::pytext::abs_normpath(&c.path.to_string_lossy()), c.path.clone()))
                         .collect();
-                    recover_all_paused(&store_paths, settings, clean_idle_days, now, post, clean_env, &mut clean_map, &mut got);
                     run_monthly_clean(
                         &store_paths,
                         seats_dir,
@@ -311,7 +288,7 @@ pub fn run(
                 }
             }
         }
-        if (recovered || !clean_map.is_empty()) && carried.is_object() {
+        if !clean_map.is_empty() && carried.is_object() {
             carried.as_object_mut().unwrap().insert("clean".into(), Value::Object(clean_map));
         }
         got.doc = carried;
@@ -366,12 +343,9 @@ pub fn run(
         dead_alarm,
     ));
 
-    // At the start of every `apply` pass, auto-recover any PAUSED state left by a dead fleetd PID (even if clean_every_days == 0).
-    let mut changed_any = if apply {
-        recover_all_paused(&store_paths, settings, clean_idle_days, now, post, clean_env, &mut clean_map, &mut got)
-    } else {
-        false
-    };
+    // A crashed clean leaves no shut state to recover: the delete is one SQLite transaction, so the store is
+    // either fully rolled back or fully committed-plus-verified, and the checked copy stays under backup_root.
+    let mut changed_any = false;
 
     if apply && clean_every_s > 0.0 {
         let cleaned_any = run_monthly_clean(
@@ -403,6 +377,50 @@ pub fn run(
         }
     }
 
+    // A look (`!apply`) names every conversation the next real clean would take, store by store, when one is due.
+    // It copies nothing, deletes nothing, and writes no cadence mark — the next apply pass still sees the store due.
+    let mut plans = Map::new();
+    if !apply && clean_every_s > 0.0 {
+        for (key, store_path) in &store_paths {
+            if !store_clean_due(&clean_map, key, now, clean_every_s) {
+                continue;
+            }
+            match devin_clean::plan_clean(store_path, seats_dir, archive_dir, clean_idle_days, now) {
+                Ok(plan) => {
+                    let ids: Vec<&str> = plan.dead.iter().map(String::as_str).collect();
+                    let shut_note = if plan.shut { "; store is write-protected — a real pass recovers it first" } else { "" };
+                    got.lines.push(format!(
+                        "{STEP}: dry run {}: would take {} conversation{} (unnamed, idle >= {:.0}d) of {} total{shut_note}: {}",
+                        store_path.display(),
+                        plan.dead.len(),
+                        if plan.dead.len() == 1 { "" } else { "s" },
+                        clean_idle_days,
+                        plan.total_sessions,
+                        ids.join(", "),
+                    ));
+                    plans.insert(
+                        key.clone(),
+                        json!({
+                            "would_take": ids,
+                            "conversations": plan.total_sessions,
+                            "named": plan.named_sessions,
+                            "store_shut": plan.shut,
+                        }),
+                    );
+                }
+                Err(fail) => {
+                    got.errors += 1;
+                    got.lines.push(format!(
+                        "{STEP}: dry run {} failed at {}: {}",
+                        store_path.display(),
+                        fail.stage,
+                        fail.why
+                    ));
+                }
+            }
+        }
+    }
+
     let mut doc = json!({
         "v": 1,
         "at": now,
@@ -413,83 +431,11 @@ pub fn run(
     if !clean_map.is_empty() {
         doc.as_object_mut().unwrap().insert("clean".into(), Value::Object(clean_map));
     }
+    if !plans.is_empty() {
+        doc.as_object_mut().unwrap().insert("clean_plan".into(), Value::Object(plans));
+    }
     got.doc = doc;
     got
-}
-
-/// Auto-recover any dead-PID `PAUSED` state for every known store at the start of a pass.
-#[allow(clippy::too_many_arguments)]
-fn recover_all_paused(
-    store_paths: &BTreeMap<String, PathBuf>,
-    settings: &Settings,
-    clean_idle_days: f64,
-    now: f64,
-    post: &dyn Fn(&str, &str) -> Result<(), String>,
-    clean_env: &CleanEnv,
-    clean_map: &mut Map<String, Value>,
-    got: &mut Got,
-) -> bool {
-    let mut changed = false;
-    for (key, store_path) in store_paths {
-        match devin_clean::recover_paused(store_path, now, clean_env) {
-            Ok(RecoveryOutcome::None) => {}
-            Ok(RecoveryOutcome::RecoveredRolledBack { backup_dir, line }) => {
-                record_unfinished_copy(clean_map, key, now);
-                got.lines.push(line);
-                got.acts.push((
-                    store_path.to_string_lossy().into_owned(),
-                    format!("recovered dead-PID PAUSED state (rolled back; backup in {})", backup_dir.display()),
-                ));
-            }
-            Ok(RecoveryOutcome::RecoveredCommitted {
-                backup_dir,
-                deleted,
-                kept,
-                before_bytes,
-                after_bytes,
-                line,
-            }) => {
-                changed = true;
-                let owner_line = format_owner_push(deleted, before_bytes, after_bytes);
-                let pushed = if deleted > 0 {
-                    (clean_env.owner_push)(&owner_line, "Devin store cleaned", &store_path.to_string_lossy())
-                } else {
-                    false
-                };
-                clean_map.insert(
-                    key.clone(),
-                    json!({
-                        "at": now,
-                        "status": "cleaned",
-                        "deleted": deleted,
-                        "kept": kept,
-                        "before_bytes": before_bytes,
-                        "after_bytes": after_bytes,
-                        "backup": backup_dir.to_string_lossy(),
-                        "owner_pushed": pushed,
-                        "idle_days": clean_idle_days,
-                    }),
-                );
-                got.lines.push(line);
-                got.acts.push((
-                    store_path.to_string_lossy().into_owned(),
-                    format!("recovered dead-PID PAUSED state (committed: {deleted} deleted)"),
-                ));
-            }
-            Err(fail) => {
-                got.errors += 1;
-                got.lines.push(format!(
-                    "{STEP}: dead-PID recovery for {} FAILED at {}: {} (store shut: {})",
-                    store_path.display(),
-                    fail.stage,
-                    fail.why,
-                    fail.store_shut
-                ));
-                tell_clean_failure(settings, key, &fail, now, post, clean_map, got);
-            }
-        }
-    }
-    changed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,14 +456,6 @@ fn run_monthly_clean(
         let detail = format!("settings.json is broken ({why})");
         got.errors += 1;
         got.lines.push(format!("{STEP}: monthly clean refused (UNKNOWN): {detail}; nothing deleted"));
-        let fail = CleanFailure::pre_copy("settings", detail);
-        tell_clean_failure(settings, "estate", &fail, now, post, clean_map, got);
-        return false;
-    }
-    if !clean_idle_days.is_finite() || clean_idle_days <= 0.0 {
-        let detail = format!("{CLEAN_IDLE_DAYS} = {clean_idle_days} is not a positive number of days");
-        got.errors += 1;
-        got.lines.push(format!("{STEP}: monthly clean refused: {detail}; nothing deleted"));
         let fail = CleanFailure::pre_copy("settings", detail);
         tell_clean_failure(settings, "estate", &fail, now, post, clean_map, got);
         return false;
@@ -720,7 +658,7 @@ fn fail_mentions() -> String {
     FAIL_TELL_SEATS.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" ")
 }
 
-/// Tell both `fleet-devin-demowb` and `fleet-demorc-expert` truthfully on any failed monthly-clean check
+/// Tell both `demobc` and `fleet-demoxc-expert` truthfully on any failed monthly-clean check
 /// (distinguishing pre-COMMIT vs post-COMMIT and whether the store remains shut).
 #[allow(clippy::too_many_arguments)]
 fn tell_clean_failure(

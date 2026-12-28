@@ -30,9 +30,11 @@ pub(crate) fn reopen(t: &Tasks, args: &[String], caller: &Caller, cwd: Option<&s
         return Ok(say.fail(2, &format!("fab task reopen: use a full canonical task id, not a goal id: {id} is a goal, and reopen \
             takes a task/N row (fab task list shows them; fab task show {id} reads the goal)")));
     }
+    let state = t.state_root();
+    let asker = crate::verbs::Asker { root: t.root(), state: &state, seat: caller.name, cwd };
     let id = match t.with_record(|r| {
         r.refresh()?;
-        Ok(crate::verbs::resolve_task_id(&id, r, t.root(), cwd))
+        Ok(crate::verbs::resolve_task_id(&id, r, &asker))
     }) {
         Ok(Ok(rid)) => rid,
         Ok(Err(why)) => return Ok(say.fail(2, &format!("fab task reopen: {why}"))),

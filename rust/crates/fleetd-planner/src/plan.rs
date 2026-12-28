@@ -121,9 +121,8 @@ impl Plan {
     }
 }
 
-fn far_dates(items: &Value, s: &Settings, now: f64) -> Value {
-    let words: Vec<String> = s.get("tasks.due_max_h").as_array().into_iter().flatten()
-        .filter_map(Value::as_str).map(str::to_owned).collect();
+fn far_dates(items: &Value, _s: &Settings, now: f64) -> Value {
+    let words: Vec<String> = fleetd_tasks::settings::DUE_MAX_H_WORDS.iter().map(|w| (*w).to_owned()).collect();
     let limits = fleetd_tasks::resident::rowclock::parse_hours(&words);
     let limit = |row: &Value| {
         let priority = row.get("priority").and_then(Value::as_str)?.trim().to_ascii_uppercase();
@@ -157,7 +156,7 @@ pub fn read(root: &Path, sources: &Sources, s: &Settings, project: Option<&str>,
         ("gates", json!({"state": "UNKNOWN", "why": GOAL_UNREAD, "items": [], "source": null})),
         ("custody", custody),
         ("feedback", feedback(s)),
-        ("reliability", reliability(s)),
+        ("reliability", reliability()),
         ("observed", Value::Null),
         ("observed_state", json!({"states": false, "why": "no observed-states reader is bound in fleet 0.1 yet"})),
         ("resurfaced", json!({"state": "UNKNOWN", "why": "custody is not bound", "items": null})),
@@ -192,10 +191,8 @@ fn feedback(s: &Settings) -> Value {
     json!({"state": "UNKNOWN", "why": "no resident feedback projection is mounted here", "slugs": null})
 }
 
-fn reliability(s: &Settings) -> Value {
-    let window = s.number("plan.reliability_window_s").filter(|w| w.is_finite() && *w > 0.0).unwrap_or(3600.0);
-    let low = s.number("plan.reliability_low").filter(|l| l.is_finite()).unwrap_or(0.75);
-    json!({"state": "UNKNOWN", "why": "no reliability reader is bound", "window_s": window, "low": low, "seats": {}})
+fn reliability() -> Value {
+    json!({"state": "UNKNOWN", "why": "no reliability reader is bound", "window_s": 3600.0, "low": 0.75, "seats": {}})
 }
 
 /// What [`crate::reading::fresh_headroom`] answers: the fresh memos and each seat's headroom, or why none read.

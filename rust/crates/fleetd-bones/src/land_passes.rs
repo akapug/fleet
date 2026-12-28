@@ -244,14 +244,12 @@ pub fn query_pushes(state: &PushesState, row_acted: &RowActed, args: &[String], 
 /// `kept_h` is the review window the start read: the fold drops what is older, so a wider one waits for the next start.
 pub struct PushesProjection { pub state: PushesState, pub row_acted: RowActed, pub kept_h: f64, pub live: crate::settings::Live }
 
-/// The review window and the act-attribution window in hours (`notify.review_window_h` 168, `notify.acted_within_h` 24).
-pub fn review_windows(s: &crate::settings::Settings) -> (f64, f64) {
-    let num = |key: &str| {
-        s.raw(key)
-            .and_then(Value::as_f64)
-            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64(key))
-    };
-    (num("notify.review_window_h"), num("notify.acted_within_h"))
+/// Act-attribution window in hours for push review.
+const NOTIFY_ACTED_WITHIN_H: f64 = 24.0;
+
+/// The review window and the act-attribution window in hours (168h review, 24h act).
+pub fn review_windows(_s: &crate::settings::Settings) -> (f64, f64) {
+    (168.0, NOTIFY_ACTED_WITHIN_H)
 }
 
 impl Body for PushesProjection {

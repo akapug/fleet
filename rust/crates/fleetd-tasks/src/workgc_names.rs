@@ -1,9 +1,12 @@
 //! The names a landed lane leaves: its local branch and its branch on the trunk's remote go in the pass that took its room.
 //!
-//! OFF UNTIL A HOST SAYS FROM WHEN. `work.gc_names_since` (an ISO time) is the switch and the floor: empty keeps every name.
-//! A name goes when its room went in this pass, or when no room has it and it was made at or after that time (its branch's
-//! first reflog line; a name with no reflog has no age and stays) and unmoved past `work.gc_landed_idle_s`, so a claim
-//! that has cut its branch and not yet its room loses nothing. Names older than the floor are somebody's to go through.
+//! OFF UNTIL A HOST SAYS FROM WHEN. `work.gc_names_since` (an ISO time) is the switch: empty keeps every name.
+//! A name goes when its room went in this pass, or when the trunk holds its tip whole — which is the proof, and on by
+//! default: `work.gc_names_any_age` (true) retires it whatever its age, because the trunk already carries every commit in
+//! it. With `work.gc_names_any_age` off the floor is a second test as well: the name must then have been made at or after
+//! `work.gc_names_since` (its branch's first reflog line; a name with no reflog has no age and stays) and unmoved past
+//! `work.gc_landed_idle_s`, so a claim that has cut its branch and not yet its room loses nothing. Names older than the
+//! floor are somebody's to go through.
 //! Remote names go only from a remote whose URL `work.gc_names_remotes` lists, so a shared or public repository's never do.
 //!
 //! WHAT MUST HOLD, EACH TIME: the name is `lane/*`; the trunk holds its tip, here and on the remote (one side ahead is a
@@ -273,8 +276,11 @@ pub(super) struct Names {
 /// One name's reflog: when it was made, when it last moved, and every commit it names. None when it has none or it does not
 /// read.
 fn reflog(common: &Path, name: &str, cap: u64) -> Option<(i64, i64, BTreeSet<String>)> {
-    let bytes = crate::retire::read_small(&common.join("logs").join(name), cap, true).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_reflog(&crate::retire::read_small(&common.join("logs").join(name), cap, true).ok()?)
+}
+
+fn parse_reflog(bytes: &[u8]) -> Option<(i64, i64, BTreeSet<String>)> {
+    let text = std::str::from_utf8(bytes).ok()?;
     if text.is_empty() || !text.ends_with('\n') { return None; }
     let (mut made, mut moved) = (None, 0);
     let mut tips = BTreeSet::new();
@@ -287,6 +293,17 @@ fn reflog(common: &Path, name: &str, cap: u64) -> Option<(i64, i64, BTreeSet<Str
         tips.extend([old, new].into_iter().filter(|o| o.bytes().any(|b| b != b'0')));
     }
     Some((made?, moved, tips))
+}
+
+/// Every commit a local lane's reflog names. Only an absent or an empty reflog names none (git empties the file when its
+/// lines expire); any unreadable one is an error. The bytes read decide, never a second look at the file.
+fn own_commits(common: &Path, lane: &str, cap: u64) -> Result<BTreeSet<String>, String> {
+    match crate::retire::read_small(&common.join("logs/refs/heads").join(lane), cap, true) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e.to_string()),
+        Ok(bytes) if bytes.is_empty() => Ok(BTreeSet::new()),
+        Ok(bytes) => parse_reflog(&bytes).map(|(_, _, tips)| tips).ok_or_else(|| "not a reflog".to_owned()),
+    }
 }
 
 /// `{name: tip}` of every ref under `prefix`; None when git did not answer.
@@ -346,6 +363,15 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         }
         Some(busy)
     };
+    // A checkout that holds none of the names a trunk goes by has nothing to judge. Git must have answered to say so.
+    if trunk.is_none() {
+        let asked = gc.call(root, &["for-each-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master"], None);
+        // A broken trunk ref is only a warning to git, so silence is part of the answer.
+        if asked.ok() && asked.err.trim().is_empty() && asked.out.trim().is_empty() {
+            out.lines.push("fab work gc: names skipped: no trunk (no origin/HEAD, main or master)".into());
+            return out;
+        }
+    }
     let (Some(common), Some(trunk), Some(busy)) = (common, trunk, look()) else {
         keep(&mut out, "the common store, the trunk, the lease book or the worktrees did not read");
         return out;
@@ -363,13 +389,16 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         return out;
     };
     let cap = settings.retire.output_bytes;
-    let young = |name: &str| reflog(common, name, cap)
+    // The floor and the idle bound say when a name MADE HERE is old enough to judge. A name the trunk holds whole is on
+    // main whatever its age: `landed` below proves it, so the floor is no second test on it.
+    let aged = |name: &str| reflog(common, name, cap)
         .is_some_and(|(made, moved, _)| made as f64 >= since && now_s - moved >= settings.gc_landed_idle_s);
+    let any_age = settings.gc_names_any_age;
     let here: Vec<(String, String)> = local.iter().filter_map(|(n, tip)| Some((n.strip_prefix("refs/heads/")?.to_owned(), tip.clone())))
-        .filter(|(lane, _)| busy.free(lane) && (ended.contains(lane) || young(&format!("refs/heads/{lane}")))).collect();
+        .filter(|(lane, _)| busy.free(lane) && (ended.contains(lane) || any_age || aged(&format!("refs/heads/{lane}")))).collect();
     let listed = listed(gc, root, remote, settings);
     let there: Vec<(String, String)> = far.iter().filter(|_| listed).filter_map(|(n, tip)| Some((n.strip_prefix(&tracked)?.to_owned(), tip.clone())))
-        .filter(|(lane, _)| busy.free(lane) && (ended.contains(lane) || here.iter().any(|(l, _)| l == lane) || young(&format!("{tracked}{lane}")))).collect();
+        .filter(|(lane, _)| busy.free(lane) && (ended.contains(lane) || here.iter().any(|(l, _)| l == lane) || any_age || aged(&format!("{tracked}{lane}")))).collect();
     if here.is_empty() && there.is_empty() { return out; }
     // Both sides of each lane, whichever is up for it.
     let sides = |lane: &str| [local.get(&format!("refs/heads/{lane}")), far.get(&format!("{tracked}{lane}"))].into_iter().flatten().cloned();
@@ -378,8 +407,18 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         keep(&mut out, "whether the trunk holds their tips is UNKNOWN");
         return out;
     };
-    let landed = |mut v: Vec<(String, String)>| { v.retain(|(lane, _)| sides(lane).all(|tip| !off.contains(&tip))); v.truncate(PER_PASS); v };
-    let (here, mut there) = (landed(here), landed(there));
+    let landed = |mut v: Vec<(String, String)>| { v.retain(|(lane, _)| sides(lane).all(|tip| !off.contains(&tip))); v };
+    let (mut here, mut there) = (landed(here), landed(there));
+    // A name whose reflog does not read stays, is said, and takes none of the PER_PASS places from the names behind it.
+    let mut unread = Vec::new();
+    here.retain(|(lane, _)| own_commits(common, lane, cap).map_err(|why| unread.push(format!("{lane} ({why})"))).is_ok());
+    here.truncate(PER_PASS);
+    there.truncate(PER_PASS);
+    if !unread.is_empty() {
+        let why = format!("{} name(s) kept, their reflog did not read: {}", unread.len(), unread.join(", "));
+        out.lines.push(format!("fab work gc: {why}"));
+        out.failed.push(why);
+    }
     // Whether the trunk holds them took a while to say; who is on them is asked again before the push.
     if apply && !there.is_empty() {
         let Some(busy) = look() else {
@@ -481,14 +520,8 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
 fn take_local(root: &Path, common: &Path, trunk: &str, settings: &Settings, gc: &GcGit, mut going: Vec<&(String, String)>, look: &dyn Fn() -> Option<Busy>) -> Result<Vec<String>, String> {
     let mut own: Vec<(String, BTreeSet<String>)> = Vec::new();
     for (lane, _) in &going {
-        let name = format!("refs/heads/{lane}");
-        // Only a provably absent reflog names no commit; any unreadable one fails closed.
-        match common.join("logs").join(&name).symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("the reflog of {lane} did not read ({e})")),
-            Ok(_) => {}
-        }
-        let (_, _, tips) = reflog(common, &name, settings.retire.output_bytes).ok_or_else(|| format!("the reflog of {lane} did not read"))?;
+        // Read again here, right before the deletion: one that stopped reading since the look above fails closed.
+        let tips = own_commits(common, lane, settings.retire.output_bytes).map_err(|why| format!("the reflog of {lane} did not read ({why})"))?;
         own.push((lane.clone(), tips));
     }
     let all: BTreeSet<String> = own.iter().flat_map(|(_, t)| t.iter().cloned()).collect();

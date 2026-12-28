@@ -105,11 +105,7 @@ fn quiet_observe_key(
 ) -> Option<QuietObserveKey> {
     let pattern = crate::recipe::wall_regex(record, settings).ok()?;
     let zone = crate::recipe::wall_zone(record, settings).ok()?;
-    let tail_lines = match settings.setting("seats.wall_tail_lines") {
-        crate::recipe::Lookup::Value(v) => v.as_i64(),
-        crate::recipe::Lookup::Absent => None,
-        crate::recipe::Lookup::Unreadable(_) => return None,
-    };
+    let tail_lines = Some(crate::health::WALL_TAIL_LINES_DEFAULT as i64);
     Some(QuietObserveKey {
         screen_len: screen.len(),
         screen_sha256: fleetd_infra::crypto::sha256_hex(screen.as_bytes()),
@@ -181,7 +177,7 @@ struct QuotaReset {
 /// `wall` is one whatever its words. Bare `"limit"` is NOT matched so ordinary owner pauses (`"limit concurrency"`,
 /// `"memory limit"`) stand; `"wall"` / `"walled"` require word boundaries and no preceding negation (`"firewall"`,
 /// `"not a wall"`, `"no wall"` stand); `"429"` requires word boundaries.
-const WALL_REST_WORDS: [&str; 11] = [
+const WALL_REST_WORDS: [&str; 14] = [
     "rate limit",
     "usage limit",
     "weekly limit",
@@ -190,7 +186,10 @@ const WALL_REST_WORDS: [&str; 11] = [
     "spending limit",
     "free usage limit",
     "limit reached",
-    "quota",
+    "quota exhausted",
+    "quota has been",
+    "quota reached",
+    "out of quota",
     "free message",
     "used up",
 ];
@@ -258,18 +257,26 @@ fn wall_reason_word(because: &str) -> Option<&'static str> {
 pub(crate) const WALL_BACK_TIERS_KEY: &str = "seats.wall_back_tiers";
 const WALL_BACK_TIERS_DEFAULT: [&str; 2] = ["scheduled", "always-on"];
 /// Seconds an open-ended rest whose reason names a wall but no date rests before the wall door reads its seat again.
-pub(crate) const WALL_UNDATED_KEY: &str = "seats.wall_rest_undated_s";
 const WALL_UNDATED_DEFAULT: f64 = 21_600.0;
 
 impl SeatsDuty {
     pub(crate) fn wall_rest_for(&self, seat: &str, because: &str, now: f64) -> Option<(f64, String)> {
+        self.wall_rest_date(seat, because, now, false)
+    }
+
+    pub(crate) fn wall_rest_for_old(&self, seat: &str, because: &str, now: f64) -> Option<(f64, String)> {
+        self.wall_rest_date(seat, because, now, true)
+    }
+
+    fn wall_rest_date(&self, seat: &str, because: &str, now: f64, from_words: bool) -> Option<(f64, String)> {
         use crate::wake::{read, rest, Reader};
         let tiers: Vec<String> = match read_setting(&self.global_dir, WALL_BACK_TIERS_KEY) {
             Some(Value::Array(words)) => words.iter().filter_map(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).map(str::to_owned).collect(),
             _ => WALL_BACK_TIERS_DEFAULT.iter().map(|w| (*w).to_owned()).collect(),
         };
-        let named = wall_reason_word(because);
-        if tiers.is_empty() || !now.is_finite() || (named.is_none() && because != rest::UNSAID) {
+        // A reason that says no reason ([`crate::wake::rest::UNSAID`]) takes the wall it is set over; one that names a
+        // wall only matters to the reading of an OLD record without a kind (`from_words`).
+        if tiers.is_empty() || !now.is_finite() || (wall_reason_word(because).is_none() && because != rest::UNSAID) {
             return None;
         }
         let tier_path = self.global_dir.join("token-board").join("tier-table.json");
@@ -287,22 +294,27 @@ impl SeatsDuty {
             return Some((end, format!("the wall door holds it walled until {}", rest::epoch_ts(end))));
         }
         if let Reader::Read(standing) = read::rest_record(&self.global_dir, seat) {
-            if let Some(end) = standing.until.filter(|end| *end > now && standing.ended.is_none() && wall_rest(&standing)) {
+            if let Some(end) = standing.until.filter(|end| *end > now && standing.ended.is_none() && wall_hint(&standing)) {
                 return Some((end, format!("its wall rest by {} runs until {}", standing.by, rest::epoch_ts(end))));
             }
         }
-        let named = named?;
-        let undated = match read_setting(&self.global_dir, WALL_UNDATED_KEY) {
-            Some(Value::Number(n)) => n.as_f64().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(WALL_UNDATED_DEFAULT),
-            _ => WALL_UNDATED_DEFAULT,
-        };
-        let at = now + undated;
-        Some((at, format!("its reason names a wall (\"{named}\") and no date, so it is read again at {} ({WALL_UNDATED_KEY})", rest::epoch_ts(at))))
+        if !from_words {
+            return None;
+        }
+        let named = wall_reason_word(because)?;
+        let at = now + WALL_UNDATED_DEFAULT;
+        Some((at, format!("its reason names a wall (\"{named}\") and no date, so it is read again at {}", rest::epoch_ts(at))))
     }
 }
 
-fn wall_rest(rested: &crate::wake::rest::RestRecord) -> bool {
-    rested.kind.as_deref() == Some("wall") || wall_reason_word(&rested.because).is_some()
+/// A recorded wall, not a guess from a human's prose. Only this can exempt a rest from owner checks.
+pub(crate) fn wall_rest(rested: &crate::wake::rest::RestRecord) -> bool {
+    rested.kind.as_deref() == Some("wall")
+}
+
+/// The wall door also recovers historical wall rests that had no explicit kind.
+fn wall_hint(rested: &crate::wake::rest::RestRecord) -> bool {
+    wall_rest(rested) || wall_reason_word(&rested.because).is_some()
 }
 
 /// The wall memory keeps only the seats the register still names. A seat the register no longer names has no turn
@@ -472,14 +484,17 @@ impl SeatsDuty {
         let seats_root = self.global_dir.join("seats");
         let data_home = record.get("agent_cmd").and_then(Value::as_str)
             .and_then(|cmd| crate::recipe::launch_env(cmd).into_iter().rev().find(|(name, _)| name == "XDG_DATA_HOME").map(|(_, v)| PathBuf::from(v)))
-            .unwrap_or_else(|| seats_root.join(seat).join("devin-cli"));
+            .unwrap_or_else(|| crate::record::kept_dir(&self.global_dir, &seats_root, seat, "devin-cli").join("devin-cli"));
         if !data_home.is_absolute() { return None; }
         let home = std::fs::canonicalize(data_home).ok()?;
         let relative = home.strip_prefix(std::fs::canonicalize(seats_root).ok()?).ok()?;
         let entry = relative.components().next()?.as_os_str().to_str()?;
         if relative != Path::new(entry).join("devin-cli") { return None; }
-        let owner = self.register().get_map(entry).ok()?;
-        let family = owner.as_ref().and_then(|r| r.get("family")).and_then(Value::as_str).filter(|f| !f.is_empty()).unwrap_or(entry);
+        // The folder keeps the name it was made under; its record has the seat's name today.
+        let renamed = crate::record::current_names(&self.global_dir);
+        let holder = renamed.get(&entry.to_lowercase()).map_or(entry, String::as_str);
+        let owner = self.register().get_map(holder).ok()?;
+        let family = owner.as_ref().and_then(|r| r.get("family")).and_then(Value::as_str).filter(|f| !f.is_empty()).unwrap_or(holder);
         let snapshot = match settings.setting("planner.money_record") {
             Lookup::Value(Value::String(rel)) if !rel.trim().is_empty() => rel,
             Lookup::Absent => ".state/money-readers.json".to_owned(),
@@ -489,7 +504,7 @@ impl SeatsDuty {
         let names = |list: &Value, name: &str| list.as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)));
         let mut candidates = snap.get("readings")?.as_array()?.iter().filter(|r| {
             r["reader"] == "devin-user-status" && names(&r["families"], family)
-                && r.get("seats").is_none_or(|seats| names(seats, entry))
+                && r.get("seats").is_none_or(|seats| names(seats, entry) || names(seats, holder))
         });
         let row = candidates.next()?;
         if candidates.next().is_some() || row["status"] != "ok" { return None; }
@@ -1091,15 +1106,11 @@ impl SeatsDuty {
     }
 
     fn walls_run_past(&self, door: &crate::walldoor::Door, register: &Register, now: f64) -> Vec<String> {
-        use crate::recipe::{Lookup, Settings};
         use crate::wake::{read, rest, Reader};
-        use crate::walldoor::{wall_state, Records, WallState, RAN_PAST_GRACE_DEFAULT_S, RAN_PAST_GRACE_KEY};
+        use crate::walldoor::{wall_state, Records, WallState, RAN_PAST_GRACE_DEFAULT_S};
         let Ok(names) = register.names() else { return Vec::new() };
         let held_entries = door.held().unwrap_or_default();
-        let grace = match (DutyRecipeSettings { global: &self.global_dir }).setting(RAN_PAST_GRACE_KEY) {
-            Lookup::Value(v) => v.as_f64().filter(|g| g.is_finite() && *g >= 0.0).unwrap_or(RAN_PAST_GRACE_DEFAULT_S),
-            _ => RAN_PAST_GRACE_DEFAULT_S,
-        };
+        let grace = RAN_PAST_GRACE_DEFAULT_S;
         let mut lines = Vec::new();
         for seat in names {
             if let Some(ended) = register.get_map(&seat).ok().flatten().and_then(|record| crate::served::end_by_served_turn(&self.global_dir, &seat, &record, now)) {
@@ -1133,7 +1144,7 @@ impl SeatsDuty {
             }
             // The rest record alone first: only a lapsed wall rest reads the seat's record and hooks.
             let Ok(WallState::Due { confirmed: false, rest: lapsed }) = wall_state(&Records::global(&self.global_dir), &seat, now) else { continue };
-            let of_wall = (wall_rest(&lapsed) || (lapsed.role.as_deref() == Some(crate::walldoor::ROLE) && lapsed.by == crate::walldoor::BY))
+            let of_wall = (wall_hint(&lapsed) || (lapsed.role.as_deref() == Some(crate::walldoor::ROLE) && lapsed.by == crate::walldoor::BY))
                 && !lapsed.rest.contains_key(crate::nodedrain::MAINTENANCE);
             let Some(until) = lapsed.until.filter(|_| of_wall) else { continue };
             let Ok(Some(record)) = register.get_map(&seat) else { continue };
@@ -1154,9 +1165,15 @@ impl SeatsDuty {
         let mut lines = Vec::new();
         for seat in names {
             let Reader::Read(standing) = read::rest_record(&self.global_dir, &seat) else { continue };
-            if standing.ended.is_some() || !wall_rest(&standing) || crate::reservepark::ours(&standing)
+            if standing.ended.is_some() || !wall_hint(&standing) || crate::reservepark::ours(&standing)
                 || standing.rest.contains_key(crate::nodedrain::MAINTENANCE)
             {
+                continue;
+            }
+            // item 209's read-after: a rest written over no recorded wall says its end was decided when it was written
+            // (ENDED_AT_WRITE); the words reading is for an OLD record without that field, so this one is passed by, with
+            // a date a hand added later too, unless its kind says wall. A rest written WITH a date carries no such field.
+            if standing.rest.contains_key(rest::ENDED_AT_WRITE) && !wall_rest(&standing) {
                 continue;
             }
             // A hand's close cannot date the owner's pause underneath it (seat_close). A wall the owner named still ends.
@@ -1177,7 +1194,7 @@ impl SeatsDuty {
                 });
                 continue;
             }
-            let Some((until, why)) = self.wall_rest_for(&seat, &standing.because, standing.at) else { continue };
+            let Some((until, why)) = self.wall_rest_for_old(&seat, &standing.because, standing.at) else { continue };
             lines.push(match rest::date_over(&self.global_dir, &seat, &standing, Some(until), Default::default()) {
                 Ok(dated) => match door.adopt(&seat, &dated) {
                     Ok(()) => format!("{seat}: wall door took its open-ended wall rest by {}: {why}", dated.by),
@@ -1216,7 +1233,7 @@ impl SeatsDuty {
                 Some(Reset::Undated { .. }) => Some(now + look_s),
                 _ => None,
             };
-            if until.is_none() && !wall_rest(&lapsed) {
+            if until.is_none() && !wall_hint(&lapsed) {
                 continue;
             }
             let census = census.get_or_insert_with(|| self.walk_census());

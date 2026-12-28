@@ -5,9 +5,12 @@ use super::window::{now, Door};
 use super::*;
 use fleetd_infra::phoneline::{listen_on_device, readable, start_child};
 use fleetd_infra::proc::signal_group;
+use fleetd_infra::time::UtcTimestamp;
 use serde_json::json;
+use std::fs::{File, OpenOptions};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::process::Child;
 
@@ -15,10 +18,11 @@ use std::process::Child;
 const TAILNET_DEVICE: &str = "tailscale0";
 /// Connections that wait while the phone's is looked up; the system turns away the rest. As many are taken at one wake.
 const WAITING: i32 = 64;
-/// The longest call, in seconds. The child ends it; the console does when the child has not.
-const MOST_S: u64 = 600;
+const MOST_S: u64 = 7200;
 /// How long a child has to hang up once told.
 const HANG_UP: Duration = Duration::from_secs(2);
+/// Over this many bytes the log of the calls is set aside before the next one.
+const LOG_MOST: u64 = 256 * 1024;
 /// How often the window is looked at, unasked, with a call up and with none.
 const LOOK_CALL: Duration = Duration::from_secs(5);
 const LOOK_IDLE: Duration = Duration::from_secs(30);
@@ -80,6 +84,13 @@ struct Call {
     window: String,
     began: Instant,
     at: u64,
+    log: Option<File>,
+}
+
+fn note_in(log: Option<&mut File>, what: &str) {
+    if let (Some(log), Some(time)) = (log, UtcTimestamp::now()) {
+        let _ = writeln!(log, "{} console: {what}", time.format_utc_seconds());
+    }
 }
 
 struct Line {
@@ -261,10 +272,23 @@ impl Line {
         // Far less than a pipe holds, so this waits for nobody; closed right after, so the child sees the end.
         writeln!(words, "{said}")?;
         drop(words);
-        let child = start_child(&self.program, &self.home, OwnedFd::from(line.try_clone()?), OwnedFd::from(note))?;
-        self.call = Some(Call { child, line, window, began: Instant::now(), at });
+        let mut log = self.open_log().ok();
+        note_in(log.as_mut(), "a call begins");
+        let kept = log.as_ref().and_then(|log| log.try_clone().ok());
+        let child = start_child(&self.program, &self.home, OwnedFd::from(line.try_clone()?), OwnedFd::from(note), kept)?;
+        self.call = Some(Call { child, line, window, began: Instant::now(), at, log });
         self.calls.tell(|t| t.up_since = Some(at));
         Ok(())
+    }
+
+    /// What the calls' programs write on standard error, beside their folder, which each call empties. One old file is kept.
+    fn open_log(&self) -> io::Result<File> {
+        let log = self.home.with_file_name("calls.log");
+        if std::fs::metadata(&log).is_ok_and(|m| m.len() > LOG_MOST) {
+            let _ = std::fs::rename(&log, log.with_extension("log.1"));
+        }
+        // fail-open-allow: opened to write, not to read; the error goes to the caller, which then keeps no log
+        OpenOptions::new().append(true).create(true).mode(0o600).open(log)
     }
 
     fn watch_call(&mut self) {
@@ -295,6 +319,7 @@ impl Line {
         }
         signal_group(group, 9);
         let _ = call.child.wait();
+        note_in(call.log.as_mut(), &format!("the call ended after {} s", call.began.elapsed().as_secs()));
         let _ = call.line.shutdown(Shutdown::Both);
         self.end_key();
         self.calls.tell(|t| {

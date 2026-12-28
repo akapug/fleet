@@ -277,19 +277,19 @@ fn week_of(assumed: f64, used: Option<f64>, reset: Option<f64>, now: f64) -> Opt
     }
 }
 
-fn week_reading(cfg: &Cfg, s: &Settings, points: &[Point], now: f64, breaks: &[f64]) -> Map<String, Value> {
+fn week_reading(cfg: &Cfg, _s: &Settings, points: &[Point], now: f64, breaks: &[f64]) -> Map<String, Value> {
     let mut rec: Map<String, Value> = ["weekly_pct", "weekly_reset_at", "weekly_at", "weekly_spent_pct", "weekly_spent_from", "weekly_basis",
                                        "weekly_refilled_at"].iter().map(|k| (k.to_string(), Value::Null)).collect();
     let Some(&(at, used, reset)) = points.last() else { return rec };
-    let Some((pct, reset_at, spent)) = week_of(s.number("switchrule.reset_assumed_pct").unwrap_or_default(), Some(used), reset, now) else { return rec };
+    let Some((pct, reset_at, spent)) = week_of(0.0, Some(used), reset, now) else { return rec };
     rec.insert("weekly_pct".into(), json!(pct));
     rec.insert("weekly_reset_at".into(), json!(reset_at));
     rec.insert("weekly_at".into(), json!(at));
     rec.insert("weekly_basis".into(), json!(if spent { "measured" } else { "reset-since" }));
     rec.insert("weekly_refilled_at".into(), if spent { Value::Null } else { json!(reset) });
     if spent {
-        let burn_s = s.number("claudepace.burn_window_s").unwrap_or_default();
-        let window: Vec<Point> = segment(cfg, points).into_iter().filter(|p| p.0 >= now - burn_s && kernel::same_reset(cfg, p.2, reset)).collect();
+        const BURN_WINDOW_S: f64 = 21_600.0;
+        let window: Vec<Point> = segment(cfg, points).into_iter().filter(|p| p.0 >= now - BURN_WINDOW_S && kernel::same_reset(cfg, p.2, reset)).collect();
         if let Some(first) = window.first() {
             let delta = if super::fold::straddles_break(first.0, at, breaks) {
                 window.windows(2)
@@ -408,22 +408,17 @@ pub struct Observed {
 }
 
 fn observed_words(words: &[String], family: &str) -> Vec<Observed> {
+    let want = crate::stated::family_word(family);
     words.iter().filter_map(|word| {
         let word = word.trim();
         let (head, stamp) = word.rsplit_once('@')?;
         let at = (stamp.len() == 20 && stamp.ends_with('Z')).then(|| fleetd_infra::time::UtcTimestamp::parse_iso_utc(stamp)).flatten()?.as_unix_f64();
         let (fam, rest) = head.split_once(':').unwrap_or((head, ""));
         let (account, meters) = rest.rsplit_once(':').unwrap_or(("", rest));
-        if fam != family || account.is_empty() || meters.is_empty() {
+        if crate::stated::family_word(fam) != want || account.is_empty() || meters.is_empty() {
             return None;
         }
-        let mut pcts = BTreeMap::new();
-        for part in meters.split(',') {
-            let (name, value) = part.split_once('=')?;
-            let pct: f64 = value.trim().parse().ok().filter(|p: &f64| p.is_finite() && (0.0..=100.0).contains(p))?;
-            (!name.trim().is_empty()).then_some(())?;
-            pcts.insert(name.trim().to_lowercase(), pct);
-        }
+        let mut pcts = switch::meter_pcts(meters)?;
         let week_pct = pcts.remove("week")?;
         Some(Observed { account: account.trim().to_owned(), week_pct, at, word: word.to_owned(),
                         subs: pcts.into_iter().map(|(k, v)| (format!("7d-{k}"), v)).collect() })
@@ -996,11 +991,12 @@ fn read(cfg: &Cfg, rule: &Rule, s: &Settings, rows: &[Value], now: f64, prior: &
 }
 
 
-fn dormant_carry(cfg: &Cfg, s: &Settings, rule: &Rule, rec: &Value, now: f64) -> Option<(Map<String, Value>, f64, String)> {
+fn dormant_carry(cfg: &Cfg, rule: &Rule, rec: &Value, now: f64) -> Option<(Map<String, Value>, f64, String)> {
+    const DORMANT_GAP_S: f64 = 1200.0;
     let held = rec["dormant"].as_object()?;
     let at = n(&rec["weekly_at"])?;
     let (until, attempt) = (n(&held["token_until"])?, n(&held["attempt_at"])?);
-    if until - at > s.number("usageread.dormant_gap_s").unwrap_or_default() || !(0.0..=rule.sw.max_age_s).contains(&(now - at)) {
+    if until - at > DORMANT_GAP_S || !(0.0..=rule.sw.max_age_s).contains(&(now - at)) {
         return None;
     }
     let mut fields = Map::new();
@@ -1045,7 +1041,7 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
     let Some(data) = facts.claude.as_ref() else { return (vec![], Some("native watch-pass facts absent".into())) };
     let s = &cfg.settings;
     let rule = Rule::of(s);
-    let assumed = s.number("switchrule.reset_assumed_pct").unwrap_or_default();
+    let assumed = 0.0;
     let orca_max = s.number("orcaread.max_age_s").unwrap_or_default();
     let mut out: Vec<Value> = Vec::new();
     let mut series: Vec<(String, Vec<Point>)> = Vec::new();
@@ -1093,7 +1089,7 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
         let unopened = live["session_unopened"] == true && has_week;
         let weekly_at = n(&rec["weekly_at"]);
         let idle_bound = rule.idle_fresh_s.max(orca_max);
-        let asked = s.number("orcaread.refresh_max_s").unwrap_or(3600.0).max(orca_max);
+        let asked = 3600.0_f64.max(orca_max);
         let host_fresh = facts.orca.as_ref().and_then(|o| n(&o["at"])).is_some_and(|at| (0.0..=asked).contains(&(now - at)));
         let idle_stale = host_fresh && crate::orcaread::reading_stale(live.get("why"))
             && n(&live["age_s"]).is_some_and(|a| (0.0..=idle_bound).contains(&a));
@@ -1152,7 +1148,7 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
         series.push((key.clone(), history.clone()));
         let breaks = crate::modes::multiplier_ends(s, FAMILY, Some(key), rec["label"].as_str(), None);
         let (mut rate, mut why) = super::adapters::window_rate(cfg, &history, now, &breaks);
-        let carry = dormant_carry(cfg, s, &rule, &rec, now);
+        let carry = dormant_carry(cfg, &rule, &rec, now);
         if let Some((fields, _, carry_why)) = &carry {
             for (k, v) in fields { rec[k] = v.clone(); }
             (rate, why) = (Some(0.0), Some(carry_why.clone()));

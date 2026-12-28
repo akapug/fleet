@@ -49,7 +49,8 @@ brings. That is where you rest it, not where you declare the top.
 largest part of the gap -> levers -> best whole bundle + forecast -> cheapest probe -> measure sum (ablate only on shortfall) -> keep or drop -> camp -> again
 ```
 
-- **Levers, wide first.** If the parts already name the lever, take it. Otherwise find three of different kinds. How
+- **Levers, wide first: every lever is fair game, always (ELFGA).** "No quick lever left" means a slow one: write the kernel, fork the
+  engine, change the model, do less, deal the work out anew. If the parts already name the lever, take it. Otherwise find three of different kinds. How
   could the largest part cost nothing: not done, done once, already known, done elsewhere, done behind? Look for a factor of
   ten before three percent: at what others published, what you own that stands idle, what worked on a neighbouring hill, a
   tool you write or fork yourself.

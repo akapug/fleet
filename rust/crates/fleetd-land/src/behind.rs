@@ -13,7 +13,7 @@
 
 use crate::clocks::Clocks;
 use crate::joined::Builds;
-use crate::kinds::{Answer, Because, Check, Fault, Landed, Oid, Place, Proof, TestId, Touched};
+use crate::kinds::{Answer, Because, Check, Digest, Fault, Landed, Oid, Place, Proof, TestId, Touched};
 use crate::log::{Ended, Entry, Event, LandedRef, Log};
 use crate::words;
 use crate::seams::{Ask, Carried, For, Listed, Red, Shop, Time};
@@ -58,8 +58,9 @@ pub struct Conf {
     #[serde(default)]
     pub apart_ms: u64,
     /// So long a pass stands although what the test reads has changed, where no landing since it changed a file of the
-    /// test's crate: the runner is sent [UNTOUCHED] for it. A test that reads the tree, one that ever took a change out,
-    /// and every test after a take-out are asked as without this. Absent or 0 = as without it.
+    /// test's crate: the runner is sent [UNTOUCHED] for it. A test that reads the tree stands so for `guard_ms` at most. One
+    /// that ever took a change out and every test of a part a take-out names are asked as without this, and one that guards
+    /// a named danger stands for `guard_ms` at most, whichever danger it is. Absent or 0 = as without it.
     /// Changes to dependencies or external includes may wait too. Expiry makes a test due, not necessarily finished.
     #[serde(default)]
     pub whole_ms: u64,
@@ -69,11 +70,22 @@ pub struct Conf {
 /// left out so: nothing is known of it at that head, so its last green stays where it was.
 pub const UNTOUCHED: &str = "*";
 
+/// The same of a pass younger than [Conf::guard_ms]: the runner leaves out a test that reads the tree for it too. One that
+/// does not know the word runs the test. In the log it is [UNTOUCHED].
+pub const UNTOUCHED_YOUNG: &str = "*young";
+
 /// Whether a change of this file is a change to the crate in this folder: a file of it, or one of the workspace that holds
 /// the crates and is in none of them (its manifest, its lock).
 fn changes(path: &str, folder: &str) -> bool {
-    let under = |top: &str| path.strip_prefix(top).is_some_and(|rest| rest.starts_with('/'));
-    under(folder) || folder.split_once('/').zip(folder.rsplit_once('/')).is_some_and(|((root, _), (crates, _))| under(root) && !under(crates))
+    under(path, folder) || folder.split_once('/').zip(folder.rsplit_once('/')).is_some_and(|((root, _), (crates, _))| under(path, root) && !under(path, crates))
+}
+
+fn under(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_workspace_lock(path: &str, folder: &str) -> bool {
+    folder.split_once('/').is_some_and(|(root, _)| path.strip_prefix(root) == Some("/Cargo.lock"))
 }
 
 /// A due test that nobody has answered for longer than allowed.
@@ -110,8 +122,6 @@ pub struct Round {
     pub no_answer: Vec<TestId>,
     /// Those whose job said nothing of them for the second round in a row: told like a red, once.
     pub twice: Option<words::NoAnswer>,
-    /// Those that passed alone and took far longer than before: told like a red, once. Nothing goes out for them.
-    pub slower: Vec<words::Slower>,
     /// When the runner waits out `apart_ms` before beginning the next full round: the earliest start time (ms).
     pub waiting_until: Option<u64>,
     /// Whether this round listed a new head, and it was the newest landing: an older one is not the head that an ask named.
@@ -157,7 +167,7 @@ const UNBUILT: &str = "; landed after it and not built: ";
 /// on and the counts it ended with. None for a beat that is no ended round's word — a step still at it
 /// ("still ..."), a round that could not be ("no round: ..."), one that got no answer ("NO ANSWER: ..."),
 /// or a round of no head ("head none: ...").
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Tally {
     pub head: Oid,
     pub passed: u64,
@@ -239,7 +249,7 @@ pub fn tally(did: &str) -> Option<Tally> {
 struct PassMark {
     commit: Oid,
     tree: Oid,
-    inputs: Option<String>,
+    inputs: Option<Digest>,
     ended_ms: u64,
 }
 
@@ -249,13 +259,15 @@ struct Past {
     /// The last pass that stands.
     pass: Option<PassMark>,
     /// Where the last red that counts was seen, and what the test read there when it first failed.
-    red: Option<(Option<String>, Oid)>,
-    failed: Option<(Option<String>, Oid)>,
+    red: Option<(Option<Digest>, Oid)>,
+    failed: Option<(Option<Digest>, Oid)>,
     /// Consecutive clean passes on the failed digest since the last failure (matches `answered::History` needing 2 greens after red).
     greens_after_fail: Option<u32>,
     /// Distinct commits on main where this test had a confirmed non-unsteady red.
     confirmed_reds: HashSet<Oid>,
     core_ms: u64,
+    /// What the tests themselves took on that pass: the runner's own time, 0 when it did not say one.
+    tests_ms: u64,
     /// How far down main the last answer stood that was read here. One of an older head comes from a hunt and changes nothing.
     at: usize,
     /// Answers in a row on one commit: the commit, passes, reds, and no answers.
@@ -272,22 +284,20 @@ struct Due {
     by_clock: bool,
     /// Its place in the order of the change that chose it, the best one if there are several.
     chosen: Option<usize>,
+    /// What the listing says it reads there: written beside a pass whose own program does not say it.
+    reads: Option<Digest>,
     /// The listing before had no such test, and a landing since touched its part: asked before all others, so that one that
     /// was never green is known at once.
     born: bool,
 }
 
-/// A test is told as far slower when it takes over SLOWER_MS alone and over SLOWER_TIMES what it took.
-const SLOWER_MS: u64 = 60_000;
-const SLOWER_TIMES: u64 = 10;
-
-/// What a test last took alone. One slow run can be a box that was full or built cold: it is told when the next is slow too.
-enum Timed {
-    /// And the landing it passed on.
-    Quick { ms: u64, at: usize },
-    /// What it took before, and the landing of its last quicker pass.
-    Once { was_ms: u64, from: usize },
-    Told,
+/// A crate, with indexes in `landed`.
+struct Crate {
+    folder: String,
+    /// The newest landing that changed it.
+    changed: Option<usize>,
+    /// The newest take-out that named it among its parts: that changed it, or a crate it builds against.
+    out: Option<usize>,
 }
 
 /// Cap on unlanded commits whose pre-land test proofs are retained in case they land shortly after.
@@ -301,6 +311,8 @@ struct State {
     landed_at: HashMap<Oid, usize>,
     /// Index in `landed` of the newest take-out commit, if any.
     last_out: Option<usize>,
+    /// The newest one with a file in no crate, or that does not say its parts: for the tests that are of no crate.
+    last_out_beside: Option<usize>,
     /// Index in `landed` of the newest cure landing (re-landing of a taken-out/guilty branch, or an `Ending::Cured` hunt).
     last_cure: Option<usize>,
     /// Branches of changes taken out or named guilty by a hunt; their next landing is a cure.
@@ -310,8 +322,8 @@ struct State {
     past: HashMap<TestId, Past>,
     /// Tests that a change was ever taken out for: they are never left unread.
     caught: HashSet<TestId>,
-    /// By name, each crate the landings' parts named: its folder, and the newest landing that changed it.
-    crates: HashMap<String, (String, Option<usize>)>,
+    /// By name, each crate the landings' parts named.
+    crates: HashMap<String, Crate>,
     /// Single-test answers that came before the row of their commit, keyed by commit for O(1) drain.
     early: HashMap<Oid, Vec<Proof>>,
     early_order: VecDeque<Oid>,
@@ -321,15 +333,13 @@ struct State {
     /// The tests of the listed head. One that is gone from main is red no more.
     names: HashSet<TestId>,
     /// The passes that count on the listed head: until when, and whether the test guards a danger.
-    kept: HashMap<TestId, (u64, bool)>,
+    kept: HashMap<TestId, (u64, bool, u64)>,
     /// The head the listing is of.
     listed: Option<Oid>,
     /// The head of the last listing in the log, whoever made it.
     was_listed: Option<Oid>,
     /// By test: in how many rounds in a row that asked it its job said nothing of it.
     missed: HashMap<TestId, u32>,
-    /// Of the answers timed alone, as this process heard them: the log does not say which those were.
-    timed: HashMap<TestId, Timed>,
 }
 
 /// The name in its beats.
@@ -345,6 +355,8 @@ pub(crate) const OWN_BEFORE: &str = "tests: the project's own";
 pub const NO_ROUND: &str = "no round";
 /// How a beat begins while the runner waits out `apart_ms` between full rounds.
 pub const WAIT: &str = "next round at the earliest ";
+/// How the beat of a round whose parts listing did not come whole begins, before the commit it ran on.
+pub const INCOMPLETE: &str = "parts listing incomplete on ";
 
 /// Formats the beat for waiting out `apart_ms` until `earliest_ms`.
 pub fn say_wait(earliest_ms: u64) -> String {
@@ -371,8 +383,6 @@ struct Look {
     tests: Vec<TestId>,
     /// Not asked here yet, and no red: one red in it is asked once more.
     first: bool,
-    /// One test far slower once: it goes in a job of its own, and its answer says how long it takes alone.
-    slow: bool,
 }
 
 #[derive(Default)]
@@ -383,8 +393,6 @@ struct Out {
     tests: HashSet<TestId>,
     /// Answers of looks that the next round counts.
     back: Vec<Proof>,
-    /// Those of the tests that were asked alone because they were slow.
-    timed: Vec<Proof>,
     fault: Option<Fault>,
     closed: bool,
 }
@@ -392,9 +400,9 @@ struct Out {
 impl Out {
     /// Puts one test with those that wait and are to be asked alike.
     fn wait(&mut self, place: &Place, test: TestId, not_on: String, first: bool) {
-        match self.pending.iter_mut().find(|l| !l.slow && l.first == first && l.not_on == not_on && l.place == *place) {
+        match self.pending.iter_mut().find(|l| l.first == first && l.not_on == not_on && l.place == *place) {
             Some(look) => look.tests.push(test),
-            None => self.pending.push_back(Look { not_on, place: place.clone(), tests: vec![test], first, slow: false }),
+            None => self.pending.push_back(Look { not_on, place: place.clone(), tests: vec![test], first }),
         }
     }
 }
@@ -421,15 +429,6 @@ impl Looks {
             }
         }
         self.changed.notify_all();
-    }
-
-    /// Takes in one that was far slower: asked once more by itself and elsewhere, as a red is.
-    fn alone(&self, place: &Place, test: TestId, not_on: String) {
-        let mut out = self.held();
-        if !out.closed && out.tests.insert(test.clone()) {
-            out.pending.push_back(Look { not_on, place: place.clone(), tests: vec![test], first: false, slow: true });
-            self.changed.notify_all();
-        }
     }
 
     /// Takes in what a round in parts left without an answer: its first ask, which no round waits for.
@@ -513,6 +512,7 @@ impl Past {
     fn read(&mut self, p: &Proof, reruns: u32) {
         self.skips = p.answer.is_skipped() || self.skips && matches!(p.answer, Answer::NotAnswered(_));
         self.core_ms = if p.core_ms > 0 { p.core_ms } else { self.core_ms };
+        self.tests_ms = if p.tests_ms > 0 { p.tests_ms } else { self.tests_ms };
         let mut here = self.here.take().filter(|h| h.0 == p.place.commit).unwrap_or((p.place.commit.clone(), 0, 0, 0));
         match p.answer {
             Answer::Passed => here.1 += 1,
@@ -533,7 +533,8 @@ impl Past {
                 self.confirmed_reds.remove(&here.0);
                 self.greens_after_fail = Some(0);
             }
-            (1.., 0) => {
+            // A previous pass on this head does not make an unanswered retry another pass.
+            (1.., 0) if p.answer == Answer::Passed => {
                 if self.failed.as_ref().is_some_and(|(fi, _)| fi.is_some() && *fi == p.inputs) {
                     self.greens_after_fail = Some(self.greens_after_fail.unwrap_or(0).saturating_add(1));
                 } else {
@@ -551,7 +552,7 @@ impl Past {
         self.here = Some(here);
     }
 
-    fn read_passed(&mut self, place: &Place, inputs: &Option<String>, ended_ms: u64, core_ms: u64) {
+    fn read_passed(&mut self, place: &Place, inputs: &Option<Digest>, ended_ms: u64, core_ms: u64) {
         self.skips = false;
         if core_ms > 0 {
             self.core_ms = core_ms;
@@ -621,7 +622,7 @@ impl State {
         }
     }
 
-    fn answer_passed_at(&mut self, at: usize, test: &TestId, place: &Place, inputs: &Option<String>, ended_ms: u64, core_ms: u64) {
+    fn answer_passed_at(&mut self, at: usize, test: &TestId, place: &Place, inputs: &Option<Digest>, ended_ms: u64, core_ms: u64) {
         let past = self.past.entry(test.clone()).or_default();
         if at >= past.at {
             past.at = at;
@@ -664,7 +665,7 @@ impl State {
                         self.last_cure = Some(at);
                     }
                     self.landed.push((e.at_ms, LandedRef::from_entry(e).expect("Event::Landed")));
-                    self.touch(at, &l.touched);
+                    self.touch(at, &l.touched, l.undoes.is_some());
                     if let Some(here) = self.early.remove(&l.place.commit) {
                         if let Some(pos) = self.early_order.iter().position(|c| c == &l.place.commit) {
                             self.early_order.remove(pos);
@@ -722,28 +723,35 @@ impl State {
     }
 
     /// Notes which crates a landing changed. One that does not say its paths may have changed any.
-    fn touch(&mut self, at: usize, touched: &Touched) {
+    fn touch(&mut self, at: usize, touched: &Touched, out: bool) {
         for folder in touched.parts.iter().filter(|p| p.contains('/')) {
             let name = folder.rsplit('/').next().unwrap_or(folder);
             if !self.crates.contains_key(name) {
-                self.crates.insert(name.into(), (folder.clone(), None));
+                self.crates.insert(name.into(), Crate { folder: folder.clone(), changed: None, out: self.last_out_beside });
             }
         }
-        for (folder, last) in self.crates.values_mut() {
-            if touched.paths.is_empty() || touched.paths.iter().any(|p| changes(p, folder)) {
-                *last = Some(at);
+        if out && (touched.parts.is_empty() || touched.paths.is_empty() || touched.paths.iter().any(|p| !self.crates.values().any(|c| under(p, &c.folder)))) {
+            self.last_out_beside = Some(at);
+        }
+        let has_crate_manifest = touched.paths.iter().any(|p| self.crates.values().any(|c| p.strip_prefix(&c.folder) == Some("/Cargo.toml")));
+        for c in self.crates.values_mut() {
+            if touched.paths.is_empty()
+                || touched.paths.iter().any(|p| !(has_crate_manifest && is_workspace_lock(p, &c.folder)) && changes(p, &c.folder))
+            {
+                c.changed = Some(at);
+            }
+            if out && (touched.parts.is_empty() || touched.parts.contains(&c.folder)) {
+                c.out = Some(at);
             }
         }
     }
 
-    /// Whether a pass may stand although what its test reads has changed ([Conf::whole_ms]). Never that of a test that
-    /// names a danger.
+    /// Whether a pass may stand although what its test reads has changed ([Conf::whole_ms]).
     fn untouched(&self, test: &TestId, pass: &PassMark, conf: &Conf, now_ms: u64, head_at: usize) -> bool {
         conf.whole_ms > 0 && now_ms < pass.ended_ms.saturating_add(conf.whole_ms)
             && !self.caught.contains(test)
-            && !self.clocks.guards(test)
             // A pass further down main can match a digest, but cannot vouch for an earlier head sight unseen.
-            && self.crates.get(test.part()).zip(self.landed_at.get(&pass.commit)).is_some_and(|((_, last), &at)| at <= head_at && last.is_none_or(|l| l <= at))
+            && self.crates.get(test.part()).zip(self.landed_at.get(&pass.commit)).is_some_and(|(c, &at)| at <= head_at && c.changed.is_none_or(|l| l <= at))
     }
 
     /// Reads a new listing: which tests are due there, and since when.
@@ -776,20 +784,24 @@ impl State {
             }
             let past = self.past.get(&l.test);
             let pass = past.and_then(|p| p.pass.as_ref());
-            let same = |i: &Option<String>| i.is_some() && *i == l.reads;
+            let same = |i: &Option<Digest>| i.is_some() && *i == l.reads;
             // A red whose reads did not change is still that red, until a change has gone out: what it reads need not say all.
             if past.and_then(|p| p.red.as_ref()).is_some_and(|(i, at)| same(i) && last_out.is_none_or(|out| self.landed_at.get(at).is_some_and(|&red| red >= out))) {
                 continue;
             }
             let mut by_clock = false;
-            // The runner left it out: its crate was not touched.
-            let untold = l.reads.as_deref() == Some(UNTOUCHED);
+            // The runner left it out: its crate was not touched (YOUNG: tree reader, capped at guard_ms).
+            let young = l.reads.as_deref() == Some(UNTOUCHED_YOUNG);
+            let untold = young || l.reads.as_deref() == Some(UNTOUCHED);
+            // A red still open here needs a retry, even on a return to the inputs of an earlier pass.
+            let retry = past.is_some_and(|p| p.red.is_some() || p.half_red(conf.reruns));
             let since_ms = match pass {
-                Some(p) if !past.is_some_and(|p| p.half_red(conf.reruns)) && (untold || p.tree == head.place.tree || same(&p.inputs)) => {
+                Some(p) if !retry && (untold || p.tree == head.place.tree || same(&p.inputs)) => {
                     let keep = conf.keep(l.danger);
-                    let until = p.ended_ms.saturating_add(if untold { keep.min(conf.whole_ms) } else { keep });
+                    let span = if young { keep.min(conf.whole_ms).min(conf.guard_ms) } else if untold { keep.min(conf.whole_ms) } else { keep };
+                    let until = p.ended_ms.saturating_add(span);
                     if until > now_ms {
-                        self.kept.insert(l.test, (until, l.danger));
+                        self.kept.insert(l.test, (until, l.danger, span));
                         continue;
                     }
                     by_clock = l.danger;
@@ -803,7 +815,7 @@ impl State {
             let since_ms = was.map_or(since_ms, |d| d.since_ms.min(since_ms));
             let chosen = chosen.get(&l.test).copied().into_iter().chain(was.and_then(|d| d.chosen)).min();
             let born = was.is_some_and(|d| d.born) || brought(&l.test);
-            self.due.insert(l.test, Due { since_ms, danger: l.danger, by_clock, chosen, born });
+            self.due.insert(l.test, Due { since_ms, danger: l.danger, by_clock, chosen, reads: l.reads, born });
         }
     }
 
@@ -840,7 +852,7 @@ impl State {
     /// Whether a guarded danger (`guard_ms`) or late test (`longest_age_ms`) is already due at `now_ms`.
     /// `out`: the tests that are out for a second look.
     fn guard_or_late_due(&self, conf: &Conf, now_ms: u64, listed_at: Option<usize>, out: &HashSet<TestId>) -> bool {
-        if self.kept.values().any(|&(until, danger)| danger && until <= now_ms) {
+        if self.kept.values().any(|&(until, danger, _)| danger && until <= now_ms) {
             return true;
         }
         if self.due.values().any(|d| d.danger && (d.by_clock || now_ms.saturating_sub(d.since_ms) >= conf.guard_ms)) {
@@ -850,7 +862,7 @@ impl State {
         if self.order(conf, now_ms).iter().any(|(t, _)| !out.contains(t)) {
             return true;
         }
-        if self.kept.values().any(|&(until, _)| until <= now_ms && now_ms.saturating_sub(until) > conf.longest_age_ms) {
+        if self.kept.values().any(|&(until, _, _)| until <= now_ms && now_ms.saturating_sub(until) > conf.longest_age_ms) {
             return true;
         }
         if let Some(first_new) = listed_at.and_then(|l| self.landed.get(l + 1)) {
@@ -991,7 +1003,7 @@ impl<S: Shop> Standing<S> {
                     };
                     back.1.retain(|t| reds.iter().all(|(red, _)| red != t));
                     let mut out = self.looks.held();
-                    if look.slow { out.timed.extend(got) } else { out.back.extend(got) }
+                    out.back.extend(got);
                     drop(out);
                     self.looks.again(&look.place, reds);
                 }
@@ -1121,7 +1133,7 @@ impl<S: Shop> Standing<S> {
                         Event::Beat {
                             part: PART.into(),
                             round: n,
-                            did: format!("parts listing incomplete on {} ({why}); falling back to list then ask", head.place.commit),
+                            did: format!("{INCOMPLETE}{} ({why}); falling back to list then ask", head.place.commit),
                             ended: None,
                         },
                     )?;
@@ -1129,8 +1141,14 @@ impl<S: Shop> Standing<S> {
                 Some(Ok(raw_listing)) => {
                     let mut seen_listed: HashSet<TestId> = HashSet::with_capacity(raw_listing.len());
                     let listing: Vec<Listed> = raw_listing.into_iter().filter(|l| seen_listed.insert(l.test.clone())).collect();
-                    let new = |l: &&Listed| s.clocks.reads(&l.test) != Some(&l.reads);
-                    let reads: Vec<_> = listing.iter().filter(new).map(|l| (l.test.clone(), l.reads.clone())).collect();
+                    let log_reads = |r: &Option<Digest>| if r.as_deref() == Some(UNTOUCHED_YOUNG) { Some(UNTOUCHED.into()) } else { r.clone() };
+                    let reads: Vec<_> = listing
+                        .iter()
+                        .filter_map(|l| {
+                            let r = log_reads(&l.reads);
+                            (s.clocks.reads(&l.test) != Some(&r)).then(|| (l.test.clone(), r))
+                        })
+                        .collect();
                     let guards = listing.iter().filter(|l| s.clocks.guards(&l.test) != l.danger).map(|l| (l.test.clone(), l.danger)).collect();
                     let here: HashSet<&TestId> = listing.iter().map(|l| &l.test).collect();
                     let mut gone: Vec<TestId> = s.clocks.listed().filter(|t| !here.contains(*t)).cloned().collect();
@@ -1159,7 +1177,7 @@ impl<S: Shop> Standing<S> {
         }
         // Parts that came to no listing took none of the time of the old way.
         let until = if used_parts { until } else { time.now_ms().saturating_add(conf.round_ms) };
-        s.expire(conf, if used_parts { began } else { time.now_ms() });
+        s.expire(if used_parts { began } else { time.now_ms() });
         let kept_from_prior: HashSet<TestId> = s.kept.keys().cloned().collect();
         s.doubt(conf.reruns, time.now_ms());
         let mut room = u64::from(conf.cores).saturating_mul(conf.round_ms);
@@ -1227,8 +1245,14 @@ impl<S: Shop> Standing<S> {
                 let done = done.lock().unwrap_or_else(PoisonError::into_inner);
                 format!("asking {} tests on {}, {} answered so far", asks.len(), place.commit, done.proofs.iter().filter(|p| answered(p)).count())
             };
+            // A program that says what a test reads only in its listing: the pass was on that listing's own commit, so it read
+            // that. Without it no pass of such a project outlives its commit, and every landing asks all its tests again.
+            let read_here = |t: &TestId| s.due.get(t).and_then(|d| d.reads.clone()).filter(|r| r != UNTOUCHED && r != UNTOUCHED_YOUNG);
             self.at(n, log, time, so_far, || {
-                let said = |some: Vec<Proof>| {
+                let said = |mut some: Vec<Proof>| {
+                    for p in some.iter_mut().filter(|p| p.answer == Answer::Passed && p.inputs.is_none() && p.place.commit == place.commit) {
+                        p.inputs = test_of(&p.check).and_then(|t| read_here(&t));
+                    }
                     let mut again = Vec::new();
                     let (keep, faulted) = {
                         let mut st = done.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1321,10 +1345,6 @@ impl<S: Shop> Standing<S> {
             }
         }
         let twice = again.first().map(|(_, p)| words::no_answer_of(again.iter().map(|(t, _)| t), again.len(), p));
-        // Before the log is read again: what each test took before is still what stands here.
-        let alone = |p: &Proof| self.shop.timed_alone(p);
-        let (mut slower, once) = s.slower(&proofs, alone, false);
-        once.into_iter().for_each(|(test, on)| self.looks.alone(place, test, on));
         on_each(&s.clocks, &head, &proofs);
         // The reds once more, on the side. Who does not wait gets their answers in a later round.
         let until = time.now_ms().saturating_add(conf.round_ms);
@@ -1334,13 +1354,11 @@ impl<S: Shop> Standing<S> {
             if wait {
                 self.at(n, log, time, || "asking reds once more".into(), || self.looks.idle());
             }
-            let (back, timed, fault) = {
+            let (back, fault) = {
                 let mut out = self.looks.held();
-                (std::mem::take(&mut out.back), std::mem::take(&mut out.timed), out.fault.take())
+                (std::mem::take(&mut out.back), out.fault.take())
             };
             fault.map_or(Ok(()), Err)?;
-            slower.extend(s.slower(&timed, alone, true).0);
-            proofs.extend(timed);
             let more = wait && !back.is_empty() && time.now_ms() < until;
             proofs.extend(back);
             if !more {
@@ -1364,49 +1382,11 @@ impl<S: Shop> Standing<S> {
         if new_head {
             s.last_began_ms = Some(began);
         }
-        Ok(Round { proofs, reds: s.reds(), late, carried, unread, due: s.open(&place.commit).count(), skipped: s.due.keys().filter(|t| s.skips(t)).count(), unbuilt: s.landed.len() - 1 - at, head: Some(head), ended, silent: None, no_answer, twice, slower, waiting_until: None, listed_new: new_head && newest })
+        Ok(Round { proofs, reds: s.reds(), late, carried, unread, due: s.open(&place.commit).count(), skipped: s.due.keys().filter(|t| s.skips(t)).count(), unbuilt: s.landed.len() - 1 - at, head: Some(head), ended, silent: None, no_answer, twice, waiting_until: None, listed_new: new_head && newest })
     }
 }
 
 impl State {
-    /// Whom to name, and whom to ask alone, each with the box not to ask it on. Only an answer asked so (`by_itself`) names one.
-    fn slower(&mut self, proofs: &[Proof], alone: impl Fn(&Proof) -> bool, by_itself: bool) -> (Vec<words::Slower>, Vec<(TestId, String)>) {
-        let (mut out, mut ask) = (Vec::new(), Vec::new());
-        for p in proofs {
-            let Check::Test(test) = &p.check else { continue };
-            if p.answer != Answer::Passed || p.core_ms == 0 || !alone(p) {
-                continue;
-            }
-            let Some(&to) = self.landed_at.get(&p.place.commit) else { continue };
-            let over = |was_ms: u64| p.core_ms > SLOWER_MS && p.core_ms > was_ms.saturating_mul(SLOWER_TIMES);
-            let next = match self.timed.get(test) {
-                Some(&Timed::Once { was_ms, from }) if over(was_ms) && by_itself => {
-                    let since = self.landed[from + 1..=to].iter().map(|(_, l)| (l.change.clone(), l.author.clone())).collect();
-                    let (since, earlier) = words::last_ten(since);
-                    out.push(words::Slower { test: test.clone(), was_ms, now_ms: p.core_ms, job: p.job.clone(), since, earlier });
-                    Timed::Told
-                }
-                Some(&Timed::Once { was_ms, .. }) if over(was_ms) => {
-                    ask.push((test.clone(), p.runner.clone()));
-                    continue;
-                }
-                // On the commit of the quick pass no landing made it slow.
-                Some(&Timed::Quick { ms, at }) if over(ms) => {
-                    if at >= to {
-                        continue;
-                    }
-                    ask.push((test.clone(), p.runner.clone()));
-                    Timed::Once { was_ms: ms, from: at }
-                }
-                // A program's average over the minute is no quick answer of a test that was told.
-                Some(Timed::Told) if p.core_ms > SLOWER_MS => continue,
-                _ => Timed::Quick { ms: p.core_ms, at: to },
-            };
-            self.timed.insert(test.clone(), next);
-        }
-        (out, ask)
-    }
-
     fn catch_up(&mut self, log: &dyn Log, reruns: u32) -> Result<(), Fault> {
         loop {
             let rows = log.after(self.read_to, PAGE)?;
@@ -1419,7 +1399,7 @@ impl State {
 
     /// Passes that still hold on `now_ms` and need not be re-run when a part lists the same digest.
     /// Uses the same rules as [`Self::list`] plus strict guards so reds, half-reds, unsteady tests,
-    /// tests without a digest, guards past `guard_ms`, passes before `last_out`, skipping tests, and
+    /// tests without a digest, guards past `guard_ms`, passes before a take-out of their part, skipping tests, and
     /// tests still awaiting a second green after a failure on the same digest are never carried.
     fn carried(&self, head_at: usize, conf: &Conf, now_ms: u64, out: &HashSet<TestId>) -> Carried {
         let has_listing = self.was_listed.is_some();
@@ -1436,7 +1416,9 @@ impl State {
             if past.needs_second_green(digest) {
                 continue;
             }
-            if let Some(out_at) = self.last_out {
+            // Without [Conf::whole_ms] a take-out ends every pass before it.
+            let taken = if conf.whole_ms > 0 { self.crates.get(test.part()).map_or(self.last_out_beside, |c| c.out) } else { self.last_out };
+            if let Some(out_at) = taken {
                 if !self.landed_at.get(&pass.commit).is_some_and(|&at| at >= out_at) {
                     continue;
                 }
@@ -1447,7 +1429,11 @@ impl State {
             if pass.ended_ms.saturating_add(conf.keep(danger)) <= now_ms {
                 continue;
             }
-            let sent = if self.untouched(test, pass, conf, now_ms, head_at) { UNTOUCHED } else { digest };
+            let sent = match self.untouched(test, pass, conf, now_ms, head_at) {
+                true if now_ms < pass.ended_ms.saturating_add(conf.guard_ms) => UNTOUCHED_YOUNG,
+                true => UNTOUCHED,
+                false => digest,
+            };
             tests.insert(test.clone(), sent.to_owned());
         }
         let mut complete_programs = BTreeMap::new();
@@ -1480,16 +1466,16 @@ impl State {
 
     /// Passes whose time is over are due again; with the first of them go those whose time ends soon, so that one asking
     /// serves them all.
-    fn expire(&mut self, conf: &Conf, now_ms: u64) {
+    fn expire(&mut self, now_ms: u64) {
         for guards in [true, false] {
-            if !self.kept.values().any(|(until, danger)| *danger == guards && *until <= now_ms) {
+            let Some(min_span) = self.kept.values().filter(|&&(until, danger, _)| danger == guards && until <= now_ms).map(|&(_, _, s)| s).min() else {
                 continue;
-            }
-            let soon = now_ms.saturating_add(conf.keep(guards) / 10);
+            };
+            let soon = now_ms.saturating_add(min_span / 10);
             let over: Vec<(TestId, u64)> = self.kept.iter().filter(|(_, k)| k.1 == guards && k.0 <= soon).map(|(t, k)| (t.clone(), k.0)).collect();
             for (test, until) in over {
                 self.kept.remove(&test);
-                self.due.insert(test, Due { since_ms: until.min(now_ms), danger: guards, by_clock: guards, chosen: None, born: false });
+                self.due.insert(test, Due { since_ms: until.min(now_ms), danger: guards, by_clock: guards, chosen: None, reads: None, born: false });
             }
         }
     }
@@ -1497,7 +1483,7 @@ impl State {
     /// A red seen once by another part, on a test that was not due here, is due now.
     fn doubt(&mut self, reruns: u32, now_ms: u64) {
         for (t, _) in self.past.iter().filter(|(t, p)| p.half_red(reruns) && self.names.contains(*t)) {
-            self.due.entry(t.clone()).or_insert(Due { since_ms: now_ms, danger: false, by_clock: false, chosen: Some(0), born: false });
+            self.due.entry(t.clone()).or_insert(Due { since_ms: now_ms, danger: false, by_clock: false, chosen: Some(0), reads: None, born: false });
         }
     }
 
@@ -1532,14 +1518,17 @@ impl State {
         for p in proofs {
             let Check::Test(t) = &p.check else { continue };
             let Some(past) = self.past.get(t) else { continue };
-            if past.pass.as_ref().is_some_and(|q| q.commit == head.place.commit) {
+            if p.place.commit != head.place.commit { continue; }
+            if p.answer == Answer::Passed && past.pass.as_ref().is_some_and(|q| q.commit == head.place.commit) {
                 let danger = self.due.remove(t).is_some_and(|d| d.danger);
-                self.kept.insert(t.clone(), (p.ended_ms.saturating_add(conf.keep(danger)), danger));
+                let span = conf.keep(danger);
+                self.kept.insert(t.clone(), (p.ended_ms.saturating_add(span), danger, span));
             } else if past.red.as_ref().is_some_and(|r| r.1 == head.place.commit) {
                 self.due.remove(t);
             } else if let Some(d) = self.due.get_mut(t) {
-                // The clock has asked; from here on it waits like any other.
-                d.by_clock = false;
+                // An old pass on this head would otherwise suppress the clock's retry in order().
+                // After the usual retry budget it stays due, without asking on every round.
+                d.by_clock &= matches!(p.answer, Answer::NotAnswered(_)) && self.missed.get(t).is_some_and(|&n| n <= conf.reruns);
             }
         }
     }
@@ -1568,7 +1557,7 @@ mod tests {
         }))
         .unwrap();
         let mut s = State::default();
-        let due = |since_ms| Due { since_ms, danger: false, by_clock: false, chosen: None, born: false };
+        let due = |since_ms| Due { since_ms, danger: false, by_clock: false, chosen: None, reads: None, born: false };
         s.due.insert(test_id(1), due(0));
         s.due.insert(test_id(2), due(900));
         s.past.insert(test_id(2), Past { here: Some((oid(1), 0, 1, 0)), ..Past::default() });
@@ -1630,8 +1619,7 @@ mod tests {
                     job: "j".into(),
                     started_ms: seq,
                     ended_ms: seq,
-                    core_ms: 1,
-                }),
+                    core_ms: 1, tests_ms: 0 }),
             ));
             seq += 1;
         }
@@ -1653,8 +1641,7 @@ mod tests {
                     job: "j".into(),
                     started_ms: seq,
                     ended_ms: seq,
-                    core_ms: 50,
-                }),
+                    core_ms: 50, tests_ms: 0 }),
             ));
             seq += 1;
         }
@@ -1677,8 +1664,7 @@ mod tests {
                 job: "j1".into(),
                 started_ms: 100,
                 ended_ms: 150,
-                core_ms: 50,
-            }),
+                core_ms: 50, tests_ms: 0 }),
         ));
         seq += 1;
         entries.push(landed_entry(seq, 1, None));
@@ -1827,8 +1813,7 @@ mod tests {
                 job: format!("build-{n}"),
                 started_ms: 1,
                 ended_ms: 2,
-                core_ms: 10,
-            }),
+                core_ms: 10, tests_ms: 0 }),
         )
         .unwrap();
         place
@@ -1845,6 +1830,7 @@ mod tests {
             started_ms: 900,
             ended_ms: 1000,
             core_ms: 50,
+            tests_ms: 0,
         }
     }
 
@@ -1870,8 +1856,7 @@ mod tests {
                     job: "job-confirm".into(),
                     started_ms: 950,
                     ended_ms: 1000,
-                    core_ms: 50,
-                })
+                    core_ms: 50, tests_ms: 0 })
                 .collect()
         }
     }
@@ -2296,6 +2281,60 @@ mod tests {
         assert_eq!(round.ended.map(|e| (e.asked, e.answered)), Some((1, 1)));
     }
 
+    /// danger: reached-people: a pass that says nothing of what it read stands for no other commit, so every landing
+    /// asked all tests of Good Times again and its reds came late.
+    #[test]
+    fn a_pass_without_its_reads_stands_for_what_its_listing_said() {
+        struct Quiet {
+            reads: Mutex<[&'static str; 2]>,
+            answer: Mutex<Answer>,
+            asked: Mutex<Vec<TestId>>,
+        }
+        impl crate::seams::Run for Quiet {
+            fn run(&self, asks: &[Ask]) -> Vec<Proof> {
+                self.run_but(asks, &BTreeSet::new())
+            }
+            fn run_but(&self, asks: &[Ask], _: &BTreeSet<String>) -> Vec<Proof> {
+                let answer = self.answer.lock().unwrap().clone();
+                asks.iter().map(|a| {
+                    let Check::Test(t) = &a.check else { unreachable!("only tests are asked") };
+                    self.asked.lock().unwrap().push(t.clone());
+                    Proof { inputs: None, ..test_proof(t, &a.place, answer.clone(), "", "box-a") }
+                }).collect()
+            }
+        }
+        impl Shop for Quiet {
+            fn list(&self, _place: &Place) -> Result<Vec<Listed>, Fault> {
+                let reads = *self.reads.lock().unwrap();
+                Ok(reads.iter().zip(1..).map(|(r, n)| Listed { test: test_id(n), reads: Some((*r).into()), danger: false }).collect())
+            }
+        }
+        let shop = Quiet { reads: Mutex::new(["a1", "b1"]), answer: Mutex::new(Answer::Passed), asked: Mutex::default() };
+        let log = MemLog::default();
+        let standing = Standing::new(parts_conf(), &shop);
+        let round = |n: usize, reads: [&'static str; 2]| {
+            seed_head(&log, n);
+            *shop.reads.lock().unwrap() = reads;
+            standing.round(&log, &FixedClock(1000 + n as u64)).unwrap();
+            let mut asked = std::mem::take(&mut *shop.asked.lock().unwrap());
+            asked.sort();
+            asked.dedup();
+            asked
+        };
+        assert_eq!(round(1, ["a1", "b1"]), [test_id(1), test_id(2)]);
+        assert_eq!(round(2, ["a1", "b2"]), [test_id(2)], "only the test whose reads changed is asked on the next head");
+        // A red says nothing of what it read here, and is asked again on the next head although its reads stand.
+        *shop.answer.lock().unwrap() = Answer::Failed;
+        assert_eq!(round(3, ["a2", "b2"]), [test_id(1)]);
+        *shop.answer.lock().unwrap() = Answer::Passed;
+        assert_eq!(round(4, ["a2", "b2"]), [test_id(1)]);
+        assert!(round(5, ["a2", "b2"]).is_empty());
+        *shop.answer.lock().unwrap() = Answer::Failed;
+        assert_eq!(round(6, ["a3", "b2"]), [test_id(1)]);
+        *shop.answer.lock().unwrap() = Answer::Passed;
+        assert_eq!(round(7, ["a2", "b2"]), [test_id(1)], "a red with unknown reads needs a real retry even on a return to an older green digest");
+    }
+
     /// danger: reached-people: a red from part "source" must be asked a second time alone on another box before anyone hears it, then name the author
     #[test]
     fn source_part_red_is_confirmed_once_alone_before_naming_author() {
@@ -2327,8 +2366,7 @@ mod tests {
                         job: "job-confirm".into(),
                         started_ms: 950,
                         ended_ms: 1000,
-                        core_ms: 50,
-                    })
+                        core_ms: 50, tests_ms: 0 })
                     .collect()
             }
         }
@@ -2538,9 +2576,8 @@ mod tests {
         ];
         let now = 2_000_000u64;
         let mk = |t: &TestId, p: &Place, ans: Answer, inp: Option<&str>, end: u64| Proof {
-            check: Check::Test(t.clone()), place: p.clone(), answer: ans, inputs: inp.map(str::to_owned),
-            runner: "a".into(), job: "j".into(), started_ms: end - 10, ended_ms: end, core_ms: 10,
-        };
+            check: Check::Test(t.clone()), place: p.clone(), answer: ans, inputs: inp.map(Digest::from),
+            runner: "a".into(), job: "j".into(), started_ms: end - 10, ended_ms: end, core_ms: 10, tests_ms: 0 };
         let (mut s, mut seq) = (State::default(), 1u64);
         let mut row = |ev: Event| { let e = Entry::new(seq, seq * 10, ev); seq += 1; e };
         let (p1, p2, p3) = (place(1), place(2), place(3));
@@ -2549,7 +2586,7 @@ mod tests {
             row(Event::Landed(l1)),
             row(Event::Listed {
                 place: p1.clone(),
-                reads: listed.iter().map(|(t, r, _)| ((*t).clone(), r.map(str::to_owned))).collect(),
+                reads: listed.iter().map(|(t, r, _)| ((*t).clone(), r.map(Digest::from))).collect(),
                 guards: listed.iter().filter(|(_, _, g)| *g).map(|(t, _, _)| ((*t).clone(), true)).collect(),
                 gone: vec![],
             }),
@@ -2626,6 +2663,53 @@ mod tests {
         assert_eq!((t.passed, t.carried, t.failed, t.due, t.whole()), (1, 1, 0, 0, true));
     }
 
+    /// danger: revert: an unanswered retry that renews an expired pass can hide a red that should take a change out.
+    #[test]
+    fn unanswered_retry_on_same_head_does_not_renew_a_guard() {
+        struct Mixed(AtomicU64);
+        impl crate::seams::Run for Mixed {
+            fn run(&self, asks: &[Ask]) -> Vec<Proof> {
+                let now = self.0.load(Ordering::SeqCst);
+                asks.iter().map(|a| {
+                    let Check::Test(t) = &a.check else { unreachable!() };
+                    let mut p = test_proof(t, &a.place, Answer::Passed, "r1", "a");
+                    p.ended_ms = now;
+                    if (now == 2_000 || now >= 3_001) && *t == test_id(1) {
+                        p.answer = Answer::NotAnswered("runner omitted this test".into());
+                        p.inputs = None;
+                    }
+                    p
+                }).collect()
+            }
+        }
+        impl Shop for Mixed {
+            fn list(&self, _: &Place) -> Result<Vec<Listed>, Fault> {
+                Ok([1, 2].map(|n| Listed { test: test_id(n), reads: Some("r1".into()), danger: true }).to_vec())
+            }
+        }
+        let log = MemLog::default();
+        seed_head(&log, 1);
+        let shop = Mixed(AtomicU64::new(1_000));
+        let standing = Standing::new(Conf { guard_ms: 1_000, ..parts_conf() }, &shop);
+        let round = |now| {
+            shop.0.store(now, Ordering::SeqCst);
+            standing.round(&log, &FixedClock(now)).unwrap()
+        };
+        assert_eq!(round(1_000).proofs.len(), 2);
+        let mixed = round(2_000);
+        assert_eq!((mixed.proofs.len(), mixed.no_answer, mixed.due), (2, vec![test_id(1)], 1));
+        assert_eq!(standing.held().past[&test_id(1)].pass.as_ref().unwrap().ended_ms, 1_000);
+        let retry = round(2_001);
+        assert_eq!((retry.proofs.len(), retry.due), (1, 0));
+        assert_eq!(retry.proofs[0].check, Check::Test(test_id(1)));
+
+        // Next expiry: a runner that keeps missing gets just one retry, not a busy loop.
+        assert_eq!(round(3_001).no_answer, vec![test_id(1)]);
+        assert!(round(3_002).twice.is_some());
+        let waiting = round(3_003);
+        assert_eq!((waiting.proofs.len(), waiting.due), (0, 1));
+    }
+
     /// danger: stuck: a pass that runs out while the parts run was asked once more in a job of its own, and the head was not whole.
     #[test]
     fn a_pass_that_runs_out_during_the_parts_runs_with_the_next_round() {
@@ -2673,20 +2757,20 @@ mod tests {
             fn round_parts(&self, place: &Place, _: u64, _: u64, carried: &Carried, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
                 let mut reads = self.reads.lock().unwrap().clone();
                 match carried.tests.get(&test_id(1)) {
-                    Some(sent) if sent == UNTOUCHED => reads = sent.clone(),
+                    Some(sent) if sent == UNTOUCHED || sent == UNTOUCHED_YOUNG => reads = sent.clone(),
                     Some(sent) if *sent == reads => {}
                     _ => {
                         *self.ran.lock().unwrap() += 1;
                         said(vec![test_proof(&test_id(1), place, self.answer.lock().unwrap().clone(), &reads, "a")]);
                     }
                 }
-                Some(Ok(vec![Listed { test: test_id(1), reads: Some(reads), danger: self.danger.load(Ordering::SeqCst) }]))
+                Some(Ok(vec![Listed { test: test_id(1), reads: Some(reads.into()), danger: self.danger.load(Ordering::SeqCst) }]))
             }
         }
         let log = MemLog::default();
-        let changed = |n: usize, path: &str| {
-            let Event::Landed(mut l) = landed_entry(n as u64, n, None).event.clone() else { unreachable!() };
-            l.touched.parts = ["rust", "rust/crates/app", "rust/crates/other"].map(String::from).into();
+        let changed = |n: usize, path: &str, out: Option<&[&str]>| {
+            let Event::Landed(mut l) = landed_entry(n as u64, n, out.map(|_| ChangeId("c0".into()))).event.clone() else { unreachable!() };
+            l.touched.parts = out.unwrap_or(&["rust", "rust/crates/app", "rust/crates/other"]).iter().map(|p| (*p).to_owned()).collect();
             l.touched.paths = [path.to_string()].into();
             let (place, parts) = (l.place.clone(), l.touched.parts.clone());
             log.append((n as u64) * 10, Event::Landed(l)).unwrap();
@@ -2709,12 +2793,15 @@ mod tests {
             assert_eq!(again.due, 1);
             *shop.ran.lock().unwrap() = 0;
         }
-        let standing = Standing::new(Conf { whole_ms: 100_000, ..parts_conf() }, &shop);
-        let round = |n: usize, path: &str, at: u64| {
-            changed(n, path);
+        let standing = Standing::new(Conf { whole_ms: 100_000, guard_ms: 50_000, ..parts_conf() }, &shop);
+        let listed = |n: usize, at: u64| {
             *shop.reads.lock().unwrap() = format!("d{n}");
             let r = standing.round(&log, &FixedClock(at)).unwrap();
             (*shop.ran.lock().unwrap(), r)
+        };
+        let round = |n: usize, path: &str, at: u64| {
+            changed(n, path, None);
+            listed(n, at)
         };
         assert_eq!(round(1, "rust/crates/app/src/lib.rs", 1_000).0, 1);
         // Its crate and then the workspace around the crates: both change it.
@@ -2733,27 +2820,194 @@ mod tests {
         let red = clocks.red(&test_id(1)).unwrap();
         assert_eq!(red.last_green.unwrap().commit, oid(3), "green where it last ran, not where it was left out");
         assert_eq!(red.between.iter().map(|l| l.place.commit.clone()).collect::<Vec<_>>(), [oid(4), oid(5), oid(6)]);
-        // One that names a danger is never left unread.
+        // One that names a danger is left unread for guard_ms.
         *shop.answer.lock().unwrap() = Answer::Passed;
         shop.danger.store(true, Ordering::SeqCst);
         assert_eq!(round(7, "rust/crates/app/src/lib.rs", 7_000).0, 5);
-        let (ran, r) = round(8, "rust/crates/other/src/lib.rs", 8_000);
-        assert_eq!((ran, r.unread), (6, 0));
+        for (n, at, want) in [(8, 40_000, (5, 1)), (9, 58_000, (6, 0))] {
+            let (ran, r) = round(n, "rust/crates/other/src/lib.rs", at);
+            assert_eq!((ran, r.unread), want);
+        }
+
+        shop.danger.store(false, Ordering::SeqCst);
+        round(10, "rust/crates/app/src/lib.rs", 59_000);
+        // After a take-out it is asked where that names its crate, as one that was touched or builds against one, and only there.
+        let out = |n: usize, path: &str, parts: &[&str], answer: Answer| {
+            *shop.ran.lock().unwrap() = 0;
+            *shop.answer.lock().unwrap() = answer;
+            changed(n, path, Some(parts));
+            let (ran, r) = listed(n, 60_000 + n as u64);
+            (ran, r.unread, r.reds.len())
+        };
+        assert_eq!(out(11, "rust/crates/third/src/lib.rs", &["rust/crates/third"], Answer::Failed), (0, 1, 0));
+        for (n, path) in [(12, "rust/crates/other/src/lib.rs"), (14, "rust/crates/app/src/lib.rs")] {
+            assert_eq!(out(n, path, &["rust/crates/app"], Answer::Failed), (1, 0, 1), "{path}");
+            assert_eq!(out(n + 1, path, &["rust/crates/app"], Answer::Passed), (1, 0, 0), "{path}");
+        }
 
         // Expiry needs no new landing to ask for the missing proof.
-        shop.danger.store(false, Ordering::SeqCst);
-        round(9, "rust/crates/app/src/lib.rs", 9_000);
-        assert_eq!(round(10, "rust/crates/other/src/lib.rs", 10_000).1.unread, 1);
+        assert_eq!(round(16, "rust/crates/other/src/lib.rs", 61_000).1.unread, 1);
         let quiet = standing.round(&log, &FixedClock(101_000)).unwrap();
         assert_eq!((quiet.unread, quiet.due), (0, 0));
-        assert!(quiet.proofs.iter().any(|p| p.place.commit == oid(10) && p.answer == Answer::Passed && p.inputs.as_deref() == Some("d10")));
+        assert!(quiet.proofs.iter().any(|p| p.place.commit == oid(16) && p.answer == Answer::Passed && p.inputs.as_deref() == Some("d16")));
 
         // Even if the clock goes back before that pass ended, zero stays off.
-        changed(11, "rust/crates/other/src/lib.rs");
-        *shop.reads.lock().unwrap() = "d11".into();
+        changed(17, "rust/crates/other/src/lib.rs", None);
+        *shop.reads.lock().unwrap() = "d17".into();
         let off = Standing::new(parts_conf(), &shop).round(&log, &FixedClock(999)).unwrap();
         assert_eq!(off.unread, 0);
-        assert!(off.proofs.iter().any(|p| p.inputs.as_deref() == Some("d11")));
+        assert!(off.proofs.iter().any(|p| p.inputs.as_deref() == Some("d17")));
+    }
+
+    #[test]
+    fn cargo_lock_beside_a_crate_manifest_touches_only_that_crate() {
+        struct CountShop { reads: Mutex<String>, ran: Mutex<usize> }
+        impl crate::seams::Run for CountShop {
+            fn run(&self, asks: &[Ask]) -> Vec<Proof> {
+                asks.iter().map(|a| test_proof(&test_id(1), &a.place, Answer::Passed, &self.reads.lock().unwrap(), "b")).collect()
+            }
+        }
+        impl Shop for CountShop {
+            fn list(&self, _: &Place) -> Result<Vec<Listed>, Fault> { unreachable!() }
+            fn round_parts(&self, place: &Place, _: u64, _: u64, carried: &Carried, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
+                let mut reads = self.reads.lock().unwrap().clone();
+                match carried.tests.get(&test_id(1)) {
+                    Some(sent) if sent == UNTOUCHED || sent == UNTOUCHED_YOUNG => reads = sent.clone(),
+                    Some(sent) if *sent == reads => {}
+                    _ => {
+                        *self.ran.lock().unwrap() += 1;
+                        said(vec![test_proof(&test_id(1), place, Answer::Passed, &reads, "a")]);
+                    }
+                }
+                Some(Ok(vec![Listed { test: test_id(1), reads: Some(reads.into()), danger: false }]))
+            }
+        }
+        let log = MemLog::default();
+        let shop = CountShop { reads: Mutex::new("d1".into()), ran: Mutex::default() };
+        let standing = Standing::new(Conf { whole_ms: 100_000, guard_ms: 50_000, ..parts_conf() }, &shop);
+        let round = |n: usize, paths: &[&str], at: u64| {
+            let Event::Landed(mut l) = landed_entry(n as u64, n, None).event.clone() else { unreachable!() };
+            l.touched.parts = ["rust", "rust/crates/app", "rust/crates/other"].iter().map(|p| (*p).to_owned()).collect();
+            l.touched.paths = paths.iter().map(|p| (*p).to_owned()).collect();
+            let (place, parts) = (l.place.clone(), l.touched.parts.clone());
+            log.append((n as u64) * 10, Event::Landed(l)).unwrap();
+            let built = Proof { check: Check::Types(parts), ..test_proof(&test_id(1), &place, Answer::Passed, "r1", "fab") };
+            log.append((n as u64) * 10 + 1, Event::Answered(built)).unwrap();
+            *shop.reads.lock().unwrap() = format!("d{n}");
+            let r = standing.round(&log, &FixedClock(at)).unwrap();
+            (*shop.ran.lock().unwrap(), r)
+        };
+        assert_eq!(round(1, &["rust/crates/app/src/lib.rs"], 1_000).0, 1);
+        assert_eq!(round(2, &["rust/Cargo.lock", "rust/crates/other/Cargo.toml"], 2_000).0, 1, "lock + other/Cargo.toml must not touch app");
+        assert_eq!(round(3, &["rust/Cargo.lock", "rust/crates/app/Cargo.toml"], 3_000).0, 2, "lock + app/Cargo.toml must touch app");
+        assert_eq!(round(4, &["rust/Cargo.lock"], 4_000).0, 3, "lock alone still touches all crates");
+        assert_eq!(round(5, &["rust/Cargo.lock", "rust/Cargo.toml"], 5_000).0, 4, "lock + workspace Cargo.toml still touches all crates");
+    }
+
+    #[test]
+    fn tree_reader_left_out_for_young_expires_at_guard_ms_without_sweeping_whole_ms() {
+        let t_tree = test_id(1);
+        let t_plain = test_id(2);
+        struct Two {
+            reads: Mutex<String>,
+            tree: TestId,
+            plain: TestId,
+        }
+        impl crate::seams::Run for Two {
+            fn run(&self, asks: &[Ask]) -> Vec<Proof> {
+                let reads = self.reads.lock().unwrap().clone();
+                asks.iter()
+                    .map(|a| {
+                        let Check::Test(t) = &a.check else { unreachable!() };
+                        test_proof(t, &a.place, Answer::Passed, &reads, "b")
+                    })
+                    .collect()
+            }
+        }
+        impl Shop for Two {
+            fn list(&self, _: &Place) -> Result<Vec<Listed>, Fault> { unreachable!() }
+            fn round_parts(&self, place: &Place, _: u64, _: u64, carried: &Carried, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
+                let reads = self.reads.lock().unwrap().clone();
+                let mut out = Vec::new();
+                for (t, is_tree) in [(&self.tree, true), (&self.plain, false)] {
+                    let sent = carried.tests.get(t).map(String::as_str);
+                    let listed_reads = match (is_tree, sent) {
+                        (true, Some(UNTOUCHED_YOUNG)) => UNTOUCHED_YOUNG.to_owned(),
+                        (false, Some(UNTOUCHED | UNTOUCHED_YOUNG)) => UNTOUCHED.to_owned(),
+                        (_, Some(s)) if s == reads => reads.clone(),
+                        _ => {
+                            said(vec![test_proof(t, place, Answer::Passed, &reads, "a")]);
+                            reads.clone()
+                        }
+                    };
+                    out.push(Listed { test: t.clone(), reads: Some(listed_reads.into()), danger: false });
+                }
+                Some(Ok(out))
+            }
+        }
+        let log = MemLog::default();
+        let land_path = |n: usize, path: &str| {
+            let Event::Landed(mut l) = landed_entry(n as u64, n, None).event.clone() else { unreachable!() };
+            l.touched.parts = ["rust", "rust/crates/app", "rust/crates/other"].map(String::from).into();
+            l.touched.paths = [path.to_string()].into();
+            let (place, parts) = (l.place.clone(), l.touched.parts.clone());
+            log.append((n as u64) * 10, Event::Landed(l)).unwrap();
+            let built = Proof { check: Check::Types(parts), ..test_proof(&t_tree, &place, Answer::Passed, "r1", "fab") };
+            log.append((n as u64) * 10 + 1, Event::Answered(built)).unwrap();
+        };
+        let shop = Two { reads: Mutex::new("d1".into()), tree: t_tree.clone(), plain: t_plain.clone() };
+        let standing = Standing::new(Conf { whole_ms: 100_000, guard_ms: 50_000, ..parts_conf() }, &shop);
+        land_path(1, "rust/crates/app/src/lib.rs");
+        standing.round(&log, &FixedClock(1_000)).unwrap();
+
+        // Untouched landing while both passes are younger than guard_ms (ended_ms=1_000): both left out, log records "*".
+        land_path(2, "rust/crates/other/src/lib.rs");
+        *shop.reads.lock().unwrap() = "d2".into();
+        let r2 = standing.round(&log, &FixedClock(10_000)).unwrap();
+        assert_eq!((r2.unread, r2.due), (2, 0));
+        let listed_reads: Vec<_> = log
+            .after(0, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match &e.event { Event::Listed { reads, .. } => Some(reads.clone()), _ => None })
+            .flatten()
+            .collect();
+        assert!(!listed_reads.iter().any(|(_, r)| r.as_deref() == Some(UNTOUCHED_YOUNG)), "log must record UNTOUCHED, not UNTOUCHED_YOUNG");
+
+        // Quiet main past guard_ms (51_000) but before whole_ms (101_000): tree reader expires and runs, plain stays kept.
+        let at_guard = standing.round(&log, &FixedClock(52_000)).unwrap();
+        assert!(at_guard.proofs.iter().any(|p| p.check == Check::Test(t_tree.clone()) && p.place.commit == oid(2)));
+        assert!(!at_guard.proofs.iter().any(|p| p.check == Check::Test(t_plain.clone())));
+        assert_eq!((at_guard.unread, at_guard.due), (1, 0));
+
+        // Quiet main at whole_ms (101_000): plain test now expires and runs too.
+        let at_whole = standing.round(&log, &FixedClock(101_000)).unwrap();
+        assert!(at_whole.proofs.iter().any(|p| p.check == Check::Test(t_plain.clone()) && p.place.commit == oid(2)));
+        assert_eq!((at_whole.unread, at_whole.due), (0, 0));
+    }
+
+    #[test]
+    fn a_take_out_ends_the_passes_of_the_parts_it_names() {
+        let left = |whole_ms: u64, path: &str, parts: &[&str]| {
+            let mut s = State::default();
+            for (n, paths, parts) in [(1, &["rust/crates/dep/a.rs"], &["rust/crates/app", "rust/crates/dep", "rust/crates/far"][..]), (2, &[path], parts)] {
+                let Event::Landed(mut l) = landed_entry(n, n as usize, (n == 2).then(|| ChangeId("c1".into()))).event.clone() else { unreachable!() };
+                l.touched.parts = parts.iter().map(|p| (*p).to_owned()).collect();
+                l.touched.paths = paths.iter().map(|p| (*p).to_owned()).collect();
+                s.read(&[Entry::new(n, n, Event::Landed(l))], 1);
+                for part in ["app", "dep", "far", "go"].iter().filter(|_| n == 1) {
+                    let test = TestId::try_from([part, "suite", "t"].map(String::from)).unwrap();
+                    s.answer_at(0, &test_proof(&test, &place(1), Answer::Passed, "d1", "a"), 1);
+                }
+            }
+            let carried = s.carried(1, &Conf { whole_ms, ..parts_conf() }, 1_000, &HashSet::new());
+            carried.tests.keys().map(|t| t.part().to_owned()).collect::<Vec<_>>().join(" ")
+        };
+        let dep = "rust/crates/dep/a.rs";
+        assert_eq!(left(100_000, dep, &["rust/crates/app", "rust/crates/dep"]), "far go");
+        assert_eq!(left(100_000, "go/main.go", &["go"]), "app dep far", "what is of no crate goes by the files in none");
+        assert_eq!(left(100_000, dep, &[]), "", "one that does not say its parts may be in any");
+        assert_eq!(left(0, dep, &["rust/crates/dep"]), "");
     }
 
     fn land(log: &MemLog, n: usize, parts: &[&str]) -> Place {

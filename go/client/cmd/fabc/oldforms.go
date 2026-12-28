@@ -4,7 +4,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -133,9 +132,9 @@ func renderNodes(nodes []any) string {
 			}
 			last = strings.Join(roles, ",")
 		}
-		fmt.Fprintf(&b, nodesRow, fabd.PyStr(row["node"]), upWord, orDash(row, "threads"), orDash(row, "load"),
-			gbWord(row, "mem_free_mb"), gbWord(row, "disk_free_mb"), hotWord(row), gbWord(row, "scratch_free_mb"),
-			fabd.PyStr(row["jobs"]), holdWord(row), serveWords(row), last)
+		fmt.Fprintf(&b, nodesRow, fabd.PyStr(row["node"]), upWord, fabd.OrDash(row, "threads"), fabd.OrDash(row, "load"),
+			fabd.GBWord(row, "mem_free_mb"), fabd.GBWord(row, "disk_free_mb"), fabd.HotWord(row), fabd.GBWord(row, "scratch_free_mb"),
+			fabd.PyStr(row["jobs"]), fabd.HoldWord(row), serveWords(row), last)
 		if lent, _ := row["lent"].(map[string]any); lent != nil {
 			fmt.Fprintf(&b, "  %s lent, for %s; %s\n", fabd.PyStr(row["node"]), strings.Join(strWords(lent["projects"]), ", "), fabd.Str(lent["end"]))
 		}
@@ -159,7 +158,7 @@ func renderNodes(nodes []any) string {
 			words := make([]string, 0, len(volumes))
 			for _, v := range volumes {
 				volume, _ := v.(map[string]any)
-				words = append(words, volumeWord(volume))
+				words = append(words, fabd.VolumeWord(volume))
 			}
 			fmt.Fprintf(&b, "  %s volumes: %s\n", fabd.PyStr(row["node"]), strings.Join(words, "; "))
 		}
@@ -177,89 +176,4 @@ func serveWords(row map[string]any) string {
 		names = append(names, fabd.PyStr(word))
 	}
 	return strings.Join(names, ", ")
-}
-
-// orDash is row.get(name, "-") printed: an absent key reads -, a present null reads None, as str() does.
-func orDash(row map[string]any, name string) string {
-	if value, ok := row[name]; ok {
-		return fabd.PyStr(value)
-	}
-	return "-"
-}
-
-func numFloat(v any) (float64, bool) {
-	switch t := v.(type) {
-	case float64:
-		return t, true
-	case int:
-		return float64(t), true
-	case int64:
-		return float64(t), true
-	case interface{ Float64() (float64, error) }:
-		f, err := t.Float64()
-		return f, err == nil
-	}
-	return 0, false
-}
-
-// gbWord is client.py's _gb: the MB figure in whole GB, or - when the probe named none.
-func gbWord(row map[string]any, name string) string {
-	if mb, ok := numFloat(row[name]); ok {
-		return strconv.FormatFloat(mb/1024, 'f', 0, 64)
-	}
-	return "-"
-}
-
-// hotWord is client.py's _hot_word: where the node's hot dir sits, flagged when it is not the declared disk.
-func hotWord(row map[string]any) string {
-	hot, ok := row["hot"].(map[string]any)
-	if !ok || len(hot) == 0 {
-		return "-"
-	}
-	word := fabd.PyStr(hot["mount"])
-	if row["hot_io_memory"] == true {
-		word = "in memory"
-	}
-	if fabd.Str(hot["state"]) == "misplaced" {
-		word += "!MISPLACED"
-	}
-	return word
-}
-
-// holdWord is client.py's _hold_word.
-func holdWord(row map[string]any) string {
-	hold, ok := row["hold"].(map[string]any)
-	if !ok || len(hold) == 0 {
-		return "-"
-	}
-	reason := fabd.PyStr(hold["reason"])
-	if !fabd.Truthy(hold["reason"]) {
-		reason = "no reason"
-	}
-	return "HELD(" + reason + ")"
-}
-
-// volumeWord is client.py's _volume_word: `models ro /mnt/x` or `out rw /mnt/y 812 GB free (floor 400)`, then the probe's
-// state when it is not ok.
-func volumeWord(volume map[string]any) string {
-	word := fabd.PyStr(volume["name"]) + " " + fabd.PyStr(volume["mode"]) + " " + fabd.PyStr(volume["path"])
-	if fabd.Str(volume["mode"]) == "rw" {
-		free := "-"
-		if mb, ok := numFloat(volume["free_mb"]); ok {
-			free = strconv.FormatFloat(mb/1024, 'f', 0, 64)
-		}
-		word += " " + free + " GB free"
-		if floor, ok := numFloat(volume["min_free_gb"]); ok && floor != 0 {
-			word += " (floor " + pyG(floor) + ")"
-		}
-	}
-	if fabd.Str(volume["state"]) != "ok" {
-		word += " " + strings.ToUpper(fabd.PyStr(volume["state"]))
-	}
-	return word
-}
-
-// pyG is Python's "%g": six significant digits, trailing zeros dropped.
-func pyG(f float64) string {
-	return strconv.FormatFloat(f, 'g', 6, 64)
 }

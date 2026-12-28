@@ -23,14 +23,6 @@ func testBinding(t *testing.T, s *fabdtest.Server) *Binding {
 	return &Binding{Socket: s.Socket, Token: &token, Project: "proj", Repo: "repo"}
 }
 
-func okReply(fields map[string]any) map[string]any {
-	out := map[string]any{"ok": true}
-	for k, v := range fields {
-		out[k] = v
-	}
-	return out
-}
-
 func TestCallRoundTrip(t *testing.T) {
 	s := fabdtest.New(t, func(op string, fields map[string]any) map[string]any {
 		return okReply(map[string]any{"echo_op": op, "echo_project": fields["project"]})
@@ -290,7 +282,7 @@ func TestPrintLogPages(t *testing.T) {
 		return okReply(page)
 	})
 	var out strings.Builder
-	if err := PrintLog(testBinding(t, s), "proj", "job_1", &out); err != nil {
+	if err := PrintLog(testBinding(t, s), "proj", "job_1", "", &out, io.Discard); err != nil {
 		t.Fatalf("PrintLog: %v", err)
 	}
 	if out.String() != "hello world" {
@@ -339,7 +331,7 @@ func TestPrintWholeLogReadsTheNodeFileWhenTheStoredCopyIsCut(t *testing.T) {
 	}
 	// The cut stored copy alone (PrintLog) is the defect this replaces: it loses the head.
 	var cut strings.Builder
-	if err := PrintLog(testBinding(t, s), "proj", "job_1", &cut); err != nil {
+	if err := PrintLog(testBinding(t, s), "proj", "job_1", "", &cut, io.Discard); err != nil {
 		t.Fatalf("PrintLog: %v", err)
 	}
 	if strings.Contains(cut.String(), "tests.early") {
@@ -415,17 +407,6 @@ func TestBindSocketTokenFile(t *testing.T) {
 	}
 	if b.Project != "p_env" || b.Repo != "r_env" {
 		t.Fatalf("binding project/repo = %q/%q", b.Project, b.Repo)
-	}
-}
-
-func TestBindNoBinding(t *testing.T) {
-	for _, k := range []string{"FABD_SOCKET", "FABD_TOKEN_FILE", "FABD_CLIENT_ROOT",
-		"FABD_PROJECT", "FABD_REPO"} {
-		t.Setenv(k, "")
-	}
-	_, err := Bind("")
-	if err == nil || !strings.Contains(err.Error(), "no fabd bound") {
-		t.Fatalf("err = %v", err)
 	}
 }
 

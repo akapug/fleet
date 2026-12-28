@@ -324,7 +324,7 @@ fn quota_read_issue(why: &Value, age_s: Option<f64>) -> Value {
 
 /// Use the same latest-answer and display-only last-good interpretation as the usage reader.
 pub fn orca_readings(cfg: &Cfg, rec: &Value, now: f64) -> BTreeMap<String, Value> {
-    let asked = cfg.settings.number("orcaread.refresh_max_s").unwrap_or(3600.0).max(cfg.orca_max_age_s);
+    let asked = 3600.0_f64.max(cfg.orca_max_age_s);
     orcaread::account_readings(Some(rec), &cfg.settings, now).into_iter().map(|(address, mut reading)| {
         let age = n(&reading["age_s"]);
         // An idle pane's event dependency is not a failed read while the host is still asking.

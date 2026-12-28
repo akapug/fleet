@@ -1362,12 +1362,11 @@ fn cmd_audit(global: &Path, args: &[&str], now: UtcTimestamp) -> ReflexAnswer {
 // tune (read-only over-cap + history)
 // ---------------------------------------------------------------------------
 
-fn history_path(global: &Path, setting: &dyn Fn(&str) -> Option<Value>) -> PathBuf {
-    let name = setting("reflex.tune_history_file")
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .filter(|n| safe_component(n))
-        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_text("reflex.tune_history_file"));
-    global.join(".state").join(name)
+const TUNE_HISTORY_FILE: &str = "steer-tune-history.jsonl";
+const TUNE_TREND_POINTS: usize = 12;
+
+fn history_path(global: &Path) -> PathBuf {
+    global.join(".state").join(TUNE_HISTORY_FILE)
 }
 
 fn read_jsonl_tail(path: &Path, cap: usize) -> Vec<Map<String, Value>> {
@@ -1450,14 +1449,9 @@ fn pair_line(pair: &Map<String, Value>) -> Option<String> {
     ))
 }
 
-fn history_lines(global: &Path, setting: &dyn Fn(&str) -> Option<Value>, limit: Option<usize>) -> Vec<String> {
-    let path = history_path(global, setting);
-    let cap = limit.unwrap_or_else(|| {
-        setting("reflex.tune_trend_points")
-            .and_then(|v| v.as_i64())
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_usize("reflex.tune_trend_points"))
-    });
+fn history_lines(global: &Path, _setting: &dyn Fn(&str) -> Option<Value>, limit: Option<usize>) -> Vec<String> {
+    let path = history_path(global);
+    let cap = limit.unwrap_or(TUNE_TREND_POINTS);
     let rows = read_jsonl_tail(&path, cap);
     if rows.is_empty() {
         return vec![format!(

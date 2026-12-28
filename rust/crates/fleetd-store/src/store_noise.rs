@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::settings::products::Product;
 use crate::store_cmd_argv::ParsedArgs;
-use crate::store_model::{self, Generic, StoreEntry};
+use crate::store_model::{self, typed_id, Generic, StoreEntry};
 use crate::store_obs;
 use crate::store_resolve::{self, Census, Lane};
 use crate::time;
@@ -28,45 +28,6 @@ const ATTEST_KEYS: [&str; 11] = [
     "attest_supersedes_record", "attest_anchor", "attest_anchor_turn", "attest_turn",
     "attest_receipt", "attest_supersedes_turn",
 ];
-
-fn pk_slug(s: &str, cap: usize) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-            out.push(c.to_ascii_lowercase());
-            prev_dash = c == '-';
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    // Python re.sub([^A-Za-z0-9_-] -> "-").strip("-").lower()[:cap]: strip BEFORE cap? No —
-    // strip("-") removes edge dashes, THEN [:cap] truncates, which can leave a trailing '-'.
-    let stripped = out.trim_matches('-').to_string();
-    let cut: String = stripped.chars().take(cap).collect();
-    if cut.is_empty() {
-        "default".to_string()
-    } else {
-        cut
-    }
-}
-
-/// `load.typed_id(e)`: `type:slug` with the dash-continuation repair.
-fn typed_id(e: &StoreEntry) -> String {
-    let raw = e.id.clone();
-    let mut key = pk_slug(&raw, 60);
-    if key.ends_with('-') {
-        let full = pk_slug(&raw, raw.len());
-        let mut n = key.len() + 1;
-        let fb: Vec<char> = full.chars().collect();
-        while n < fb.len() && fb[n - 1] == '-' {
-            n += 1;
-        }
-        key = fb[..n].iter().collect();
-    }
-    format!("{}:{}", e.entry_type, key)
-}
 
 /// `write._kw_list`: ordered, case-insensitively de-duplicated keyword cells (original case kept).
 fn kw_list(raw: &str) -> Vec<String> {
@@ -387,14 +348,8 @@ struct CorpusProfile {
     floor_measured: bool,
 }
 
-fn dup_overlap(settings: &Product, now: f64) -> f64 {
-    settings
-        .resolve("freetext.duplicate_percent", None, now)
-        .ok()
-        .and_then(|r| r.value.as_f64())
-        .unwrap_or(80.0)
-        / 100.0
-}
+/// Token-set Jaccard overlap percentage at or above which two verified statements fold into one cluster.
+const DUPLICATE_PERCENT: f64 = 80.0;
 
 /// `_dup_folds`: cluster index per row — a row whose statement token-set Jaccard >= overlap of
 /// an EARLIER row joins that row's cluster.
@@ -504,10 +459,6 @@ fn corpus_profile(cand: &[StoreEntry], state_root: &Path, overlap: f64) -> Corpu
 // keyword_noise + the report
 // ---------------------------------------------------------------------------
 
-fn df_map(cand: &[StoreEntry], generic: &Generic) -> HashMap<String, usize> {
-    store_resolve::df_map(cand, generic)
-}
-
 struct Flagged {
     keyword: String,
     why: Vec<String>,
@@ -520,7 +471,6 @@ struct Flagged {
 
 fn keyword_noise(
     state_root: &Path,
-    settings: &Product,
     project: Option<&str>,
     now: f64,
 ) -> (usize, usize, usize, Vec<Flagged>, usize, f64, CorpusProfile) {
@@ -528,7 +478,7 @@ fn keyword_noise(
     //         = rows in the project's roots, injectable + unexpired + non-dormant + JIT type.
     let roots = store_model::scoped_roots(state_root, &BTreeMap::new(), project);
     let files = store_model::scoped_files(&roots);
-    let rows = store_model::rows_of(&roots, &files, false, now);
+    let rows = store_model::rows_of_read(&roots, &files, now).rows;
     let cand: Vec<StoreEntry> = rows
         .iter()
         .filter(|e| {
@@ -541,8 +491,8 @@ fn keyword_noise(
         .collect();
     let generic = Generic::new(&store_model::host_generic_words(state_root));
     let census = Census::load(state_root);
-    let df = df_map(&cand, &generic);
-    let corpus = corpus_profile(&cand, state_root, dup_overlap(settings, now));
+    let df = store_resolve::df_map(&cand, &generic);
+    let corpus = corpus_profile(&cand, state_root, DUPLICATE_PERCENT / 100.0);
     let mut carriers: HashMap<String, Vec<StoreEntry>> = HashMap::new();
     for e in &cand {
         let mut words: Vec<String> = store_model::cells(&e.keywords)
@@ -722,7 +672,7 @@ fn entry_json(e: &StoreEntry) -> Value {
 /// `noise.run(project, every, as_json)` -> (stdout, rc).
 pub fn cmd_noise(
     state_root: &Path,
-    settings: &Product,
+    _settings: &Product,
     ns: &ParsedArgs,
     project: Option<&str>,
     now: f64,
@@ -730,7 +680,7 @@ pub fn cmd_noise(
     let every = ns.has("--all");
     let as_json = ns.has("--json");
     let (candidates, probes, keywords, flagged, dragged, exposure, corpus) =
-        keyword_noise(state_root, settings, project, now);
+        keyword_noise(state_root, project, now);
     let rc: u8 = if flagged.is_empty() { 0 } else { 1 };
     if as_json {
         let flagged_json: Vec<Value> = flagged

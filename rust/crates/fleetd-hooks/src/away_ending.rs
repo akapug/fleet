@@ -1,20 +1,16 @@
 //! Reads:
-//! - `away.ending_mode`, `away.ending_enforced`, `away.ending_max_chars`, `away.turn_marker`, `away.headless_entrypoints`
-//! - `away.ending_tz`, `away.ending_custom`, `away.ending_time_pattern`, `away.ending_journal_pattern`
-//! - `away.ending_journal_clock`, `away.ending_headline_format`, `away.ending_headline_legend`
-//! - `away.ending_clock_skew_minutes`, `away.midturn_owner_present`, `away.ending_refuses_idle_act`
+//! - `away.ending_mode`, `away.ending_enforced`, `away.ending_max_chars`, `away.turn_marker`
+//! - `away.ending_tz`, `away.ending_journal_clock`, `away.ending_headline_format`, `away.ending_headline_legend`
+//! - `away.midturn_owner_present`, `away.ending_refuses_idle_act`
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::OnceLock;
 
-use fleetd_infra::filecache::{AppendProbe, FileStamp};
 use fleetd_infra::ownerwords;
 use fleetd_infra::regex::{python as compile_python_regex, Regex};
-use fleetd_infra::time::{UtcTimestamp, Zone};
+use fleetd_infra::time::Zone;
 use fleetd_seats::identity::{self, SettingRead, Settings as IdentitySettings};
 use serde_json::Value;
 
@@ -70,10 +66,8 @@ pub(crate) fn ending_mode(settings: &Settings) -> String {
     trimmed.to_string()
 }
 
-pub(crate) fn turn_marker(settings: &Settings) -> String {
-    let raw = setting_str(settings, "away.turn_marker");
-    let trimmed = raw.trim();
-    if trimmed.is_empty() { ".".to_string() } else { trimmed.to_string() }
+pub(crate) fn turn_marker(_settings: &Settings) -> String {
+    ".".to_string()
 }
 
 pub(crate) fn ending_tz(settings: &Settings) -> String {
@@ -84,11 +78,21 @@ pub(crate) fn ending_max_chars(settings: &Settings) -> usize {
     setting_i64(settings, "away.ending_max_chars").max(1) as usize
 }
 
+pub(crate) const HEADLESS_ENTRYPOINTS: &[&str] = &["sdk-cli", "sdk-ts", "sdk-py"];
+const ENDING_CUSTOM_PATTERN: &str = ".+";
+const ENDING_TIME_PATTERN: &str = r"\d{1,2}:\d{2}(am|pm)";
+const ENDING_JOURNAL_PATTERN: &str = r"(\d{1,2}:\d{2}(am|pm)/)?\d+ // .+ / ACL\d{1,3}";
+const ENDING_CLOCK_SKEW_MINUTES: i64 = 3;
+
+pub(crate) fn is_headless_entrypoint(entry: &str) -> bool {
+    !entry.is_empty() && HEADLESS_ENTRYPOINTS.contains(&entry)
+}
+
 pub(crate) fn ending_pattern(settings: &Settings) -> String {
     match ending_mode(settings).as_str() {
-        "custom" => setting_str(settings, "away.ending_custom"),
-        "time" => setting_str(settings, "away.ending_time_pattern"),
-        _ => setting_str(settings, "away.ending_journal_pattern"),
+        "custom" => ENDING_CUSTOM_PATTERN.to_string(),
+        "time" => ENDING_TIME_PATTERN.to_string(),
+        _ => ENDING_JOURNAL_PATTERN.to_string(),
     }
 }
 
@@ -96,15 +100,9 @@ pub(crate) fn is_face_mode(mode: &str) -> bool {
     matches!(mode, "journal" | "headline" | "custom")
 }
 
-pub(crate) fn owner_door(settings: &Settings, environ: &BTreeMap<String, String>) -> bool {
+pub(crate) fn owner_door(_settings: &Settings, environ: &BTreeMap<String, String>) -> bool {
     let entry = environ.get("CLAUDE_CODE_ENTRYPOINT").map(|s| s.trim()).unwrap_or("");
-    if entry.is_empty() {
-        return true;
-    }
-    let headless = setting(settings, "away.headless_entrypoints")
-        .and_then(Value::as_array)
-        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(entry)));
-    !headless
+    !is_headless_entrypoint(entry)
 }
 
 fn fold_ws(s: &str) -> String {
@@ -269,155 +267,6 @@ fn quiet_after_h(settings: &Settings) -> f64 {
     )
 }
 
-/// How much of the owner record is read, from its end: days of his words.
-const RECORD_TAIL_BYTES: u64 = 1 << 20;
-const OWNER_QUIET_CACHE_MAX_FILES: usize = 8;
-
-#[derive(Clone)]
-struct AttributedOwnerRow {
-    line_start: u64,
-    at: f64,
-    session: Option<String>,
-    sent_to: Option<String>,
-}
-
-#[derive(Clone)]
-struct OwnerQuietEntry {
-    path: PathBuf,
-    stamp: FileStamp,
-    probe: Option<AppendProbe>,
-    rows: VecDeque<AttributedOwnerRow>,
-    tick: u64,
-}
-
-#[derive(Default)]
-struct OwnerQuietCache {
-    tick: u64,
-    entries: Vec<OwnerQuietEntry>,
-}
-
-static OWNER_QUIET_CACHE: OnceLock<Mutex<OwnerQuietCache>> = OnceLock::new();
-
-fn owner_quiet_cache() -> &'static Mutex<OwnerQuietCache> {
-    OWNER_QUIET_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            use fleetd_infra::heap::Reading;
-            let r = Reading::new(
-                "hooks.away_ending.owner_quiet_cache",
-                "away_ending.rs:OWNER_QUIET_CACHE",
-                "stat+AppendProbe incremental attributed-row tail cache for owner_quiet",
-            )
-            .bound(OWNER_QUIET_CACHE_MAX_FILES);
-            let Some(held) = OWNER_QUIET_CACHE.get() else {
-                return Some(vec![r.entries(0).bytes(0)]);
-            };
-            Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c
-                    .entries
-                    .iter()
-                    .map(|e| {
-                        let row_bytes: usize = e
-                            .rows
-                            .iter()
-                            .map(|row| {
-                                std::mem::size_of::<AttributedOwnerRow>()
-                                    + row.session.as_ref().map_or(0, String::capacity)
-                                    + row.sent_to.as_ref().map_or(0, String::capacity)
-                            })
-                            .sum();
-                        (e.path.as_os_str().len() + row_bytes + 256) as u64
-                    })
-                    .sum();
-                r.entries(c.entries.len()).bytes(bytes).estimate()
-            })])
-        });
-        Mutex::new(OwnerQuietCache::default())
-    })
-}
-
-fn parse_attributed_rows(bytes: &[u8], base_offset: u64, out: &mut VecDeque<AttributedOwnerRow>) {
-    let mut off = 0usize;
-    for raw in bytes.split(|&b| b == b'\n') {
-        let line_start = base_offset + off as u64;
-        off += raw.len() + 1;
-        if raw.is_empty() {
-            continue;
-        }
-        let Ok(line) = std::str::from_utf8(raw) else { continue };
-        let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else { continue };
-        if ownerwords::attributed(&row).is_err() {
-            continue;
-        }
-        let Some(at) = row
-            .get("at")
-            .and_then(Value::as_str)
-            .and_then(UtcTimestamp::parse_iso_utc)
-            .map(|t| t.as_unix_f64())
-        else {
-            continue;
-        };
-        let session = row
-            .get("session")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let sent_to = ownerwords::sent_to(&row).map(str::to_owned);
-        if session.is_some() || sent_to.is_some() {
-            out.push_back(AttributedOwnerRow { line_start, at, session, sent_to });
-        }
-    }
-}
-
-fn any_owner_row_matches(
-    rows: &VecDeque<AttributedOwnerRow>,
-    file_len: u64,
-    session: &str,
-    seat: Option<&str>,
-    since: f64,
-) -> bool {
-    let cutoff = file_len.saturating_sub(RECORD_TAIL_BYTES);
-    rows.iter().rev().any(|row| {
-        row.line_start >= cutoff
-            && row.at >= since
-            && (row.session.as_deref() == Some(session)
-                || seat.is_some_and(|s| row.sent_to.as_deref() == Some(s)))
-    })
-}
-
-fn store_owner_quiet_entry(
-    path: &Path,
-    file: &mut File,
-    post_stamp: FileStamp,
-    complete_end: u64,
-    rows: VecDeque<AttributedOwnerRow>,
-) {
-    let Ok(end_meta) = file.metadata() else { return };
-    if FileStamp::from_meta(&end_meta) != post_stamp {
-        return;
-    }
-    let probe = (complete_end > 0)
-        .then(|| AppendProbe::capture(file, post_stamp, complete_end).ok())
-        .flatten();
-    if let Ok(mut c) = owner_quiet_cache().lock() {
-        c.tick = c.tick.wrapping_add(1);
-        let tick = c.tick;
-        if let Some(slot) = c.entries.iter_mut().find(|e| e.path == path) {
-            slot.stamp = post_stamp;
-            slot.probe = probe;
-            slot.rows = rows;
-            slot.tick = tick;
-            return;
-        }
-        while c.entries.len() >= OWNER_QUIET_CACHE_MAX_FILES {
-            let Some(pos) = c.entries.iter().enumerate().min_by_key(|(_, e)| e.tick).map(|(i, _)| i) else {
-                break;
-            };
-            c.entries.swap_remove(pos);
-        }
-        c.entries.push(OwnerQuietEntry { path: path.to_path_buf(), stamp: post_stamp, probe, rows, tick });
-    }
-}
-
 /// The settings of a passive turn of a seat that is [`owner_quiet`]: the marker mode (`dots`) applies to it, whatever
 /// mode is configured.
 pub(crate) fn as_marker(settings: &Settings) -> Settings {
@@ -443,88 +292,7 @@ pub(crate) fn owner_quiet(global_dir: &Path, settings: &Settings, payload: &Obje
     let since = now_epoch_s - hours * 3600.0;
     let raw = setting(settings, ownerwords::RECORD_KEY).and_then(Value::as_str);
     let record = ownerwords::record_path(global_dir, raw, None);
-    let seat = seat.filter(|s| !s.is_empty());
-
-    // Fast path 1: unchanged FileStamp -> 0 B disk I/O (never touches or evicts TailCache).
-    let mut cached: Option<OwnerQuietEntry> = None;
-    if let Some(st) = FileStamp::of_file(&record) {
-        if let Ok(mut c) = owner_quiet_cache().lock() {
-            c.tick = c.tick.wrapping_add(1);
-            let tick = c.tick;
-            if let Some(slot) = c.entries.iter_mut().find(|e| e.path == record) {
-                slot.tick = tick;
-                if slot.stamp == st {
-                    return !any_owner_row_matches(&slot.rows, st.len, session, seat, since);
-                }
-                cached = Some(slot.clone());
-            }
-        }
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    let mut file = match fleetd_infra::fs::open_no_follow(&record, &mut opts, true) {
-        Ok(f) => f,
-        Err(e) => return e.kind() == ErrorKind::NotFound,
-    };
-    let Ok(meta) = file.metadata() else { return false };
-    if !meta.file_type().is_file() {
-        return false;
-    }
-    let post_stamp = FileStamp::from_meta(&meta);
-
-    // Fast path 2: verified append-only growth -> read only [probe.read_to .. len) (O(delta)).
-    if let Some(mut entry) = cached {
-        if let Some(probe) = entry.probe.as_ref() {
-            if probe.prefix_matches(&mut file, post_stamp) {
-                let delta = post_stamp.len.saturating_sub(probe.read_to);
-                if delta <= RECORD_TAIL_BYTES {
-                    let mut buf = Vec::with_capacity(delta as usize);
-                    let read_ok = if delta == 0 {
-                        true
-                    } else {
-                        file.seek(SeekFrom::Start(probe.read_to)).is_ok()
-                            && (&mut file).take(delta).read_to_end(&mut buf).is_ok()
-                    };
-                    if read_ok {
-                        entry.rows.retain(|r| r.line_start < probe.read_to);
-                        parse_attributed_rows(&buf, probe.read_to, &mut entry.rows);
-                        let cutoff = post_stamp.len.saturating_sub(RECORD_TAIL_BYTES);
-                        while entry.rows.front().is_some_and(|r| r.line_start < cutoff) {
-                            entry.rows.pop_front();
-                        }
-                        let complete_end = buf
-                            .iter()
-                            .rposition(|&b| b == b'\n')
-                            .map_or(probe.read_to, |p| probe.read_to + p as u64 + 1);
-                        let matched = any_owner_row_matches(&entry.rows, post_stamp.len, session, seat, since);
-                        store_owner_quiet_entry(&record, &mut file, post_stamp, complete_end, entry.rows);
-                        return !matched;
-                    }
-                }
-            }
-        }
-    }
-
-    // Cold path: bounded 1 MiB tail read directly from file (never inserting into TailCache).
-    let win_start = post_stamp.len.saturating_sub(RECORD_TAIL_BYTES);
-    let want = (post_stamp.len - win_start) as usize;
-    let mut buf = Vec::with_capacity(want);
-    if want > 0
-        && (file.seek(SeekFrom::Start(win_start)).is_err()
-            || (&mut file).take(want as u64).read_to_end(&mut buf).is_err())
-    {
-        return false;
-    }
-    let mut rows = VecDeque::new();
-    parse_attributed_rows(&buf, win_start, &mut rows);
-    let complete_end = buf
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |p| win_start + p as u64 + 1);
-    let matched = any_owner_row_matches(&rows, post_stamp.len, session, seat, since);
-    store_owner_quiet_entry(&record, &mut file, post_stamp, complete_end, rows);
-    !matched
+    crate::facts::ownerwords::spoke_since(&record, settings, session, seat.filter(|s| !s.is_empty()), since) == Some(false)
 }
 
 /// Whether a seat that is [`owner_quiet`] ended a turn a machine opened with other text than its marker. `heard`: this
@@ -555,7 +323,7 @@ pub(crate) fn ending_short(settings: &Settings, face: Option<&str>) -> String {
         "marker" => format!("final text exactly {}, no prose", turn_marker(settings)),
         "count" => "final text the bare count of turns since the owner's last message".to_string(),
         "time" => "final text the bare owner-local `<h:mma>`".to_string(),
-        "custom" => format!("ONE line matching away.ending_custom, at most {} chars", ending_max_chars(settings)),
+        "custom" => format!("ONE line, at most {} chars", ending_max_chars(settings)),
         "journal" => "ONE journal line `<N> // <what changed, at most 10 words> / ACL<n>`".to_string(),
         _ => {
             let budget_clause = change_budget(settings)
@@ -592,10 +360,7 @@ pub(crate) fn has_explicit_directive_config(settings: &Settings, mode: &str) -> 
             settings.get("away.ending_journal_clock").and_then(Value::as_bool) == Some(true)
                 || settings.contains_key("away.ending_tz")
         }
-        "custom" => settings
-            .get("away.ending_custom")
-            .and_then(Value::as_str)
-            .is_some_and(|p| !p.is_empty() && p != ".+"),
+        "custom" => false,
         "time" | "marker" | "count" => true,
         _ => false,
     }
@@ -782,7 +547,7 @@ fn hmma(minutes: i64) -> String {
     format!("{h12}:{minute:02}{suffix}")
 }
 
-/// Refusal when the passive ending's opening clock is missing, malformed, or past `away.ending_clock_skew_minutes`
+/// Refusal when the passive ending's opening clock is missing, malformed, or more than `ENDING_CLOCK_SKEW_MINUTES`
 /// from the owner-local clock in `away.ending_tz`. Unreadable zone is UNKNOWN -> None.
 pub(crate) fn clock_refusal(settings: &Settings, text: &str, now_epoch_s: i64) -> Option<String> {
     let body = text.trim();
@@ -813,12 +578,12 @@ pub(crate) fn clock_refusal(settings: &Settings, text: &str, now_epoch_s: i64) -
         })
         .min()
         .unwrap_or(DAY_MINUTES);
-    let limit = setting_i64(settings, "away.ending_clock_skew_minutes").max(0);
+    let limit = ENDING_CLOCK_SKEW_MINUTES;
     if gap <= limit {
         return None;
     }
     Some(format!(
-        "the ending says {raw_clock} but it is {} ({zone_name}), {gap} minutes apart (limit {limit}, away.ending_clock_skew_minutes): open with {}",
+        "the ending says {raw_clock} but it is {} ({zone_name}), {gap} minutes apart (limit {limit}): open with {}",
         hmma(clock),
         hmma(clock)
     ))
@@ -866,13 +631,38 @@ fn chat_delivery_body(line: &str) -> Option<&str> {
                 .strip_prefix(fleetd_chat::names::PHONE_MARK)
                 .and_then(|rest| rest.strip_prefix(' '))
         })
-        .unwrap_or(&after_sender[fleetd_chat::names::owner_header(after_sender).len()..]);
+        .unwrap_or_else(|| {
+            let quoting = fleetd_chat::names::quoting_header(after_sender).len();
+            &after_sender[quoting.max(fleetd_chat::names::owner_header(after_sender).len())..]
+        });
     Some(strip_lead_mention_cut(body))
+}
+
+fn says_no_part(body: &str, names: &[String]) -> bool {
+    let lower = body.to_lowercase();
+    names.iter().any(|name| {
+        let needle = format!("@{}", name.to_lowercase());
+        let mut from = 0;
+        while let Some(off) = lower[from..].find(&needle) {
+            let at = from + off;
+            let after = &lower[at + needle.len()..];
+            let whole = !after.chars().next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+            let sentence = after.split(['.', ';', '\n']).next().unwrap_or("");
+            if whole && sentence.trim_start().starts_with("no part in it") {
+                return true;
+            }
+            from = at + needle.len();
+        }
+        false
+    })
 }
 
 fn act_for_names(body: &str, names: &[String]) -> bool {
     if names.is_empty() {
         return true;
+    }
+    if says_no_part(body, names) {
+        return false;
     }
     let (act, fyi) = fleetd_chat::address::lead_act_fyi(body);
     if !act.is_empty() {
@@ -1101,6 +891,12 @@ mod tests {
         assert!(asks_an_act(&line, &[]));
         let body = line.split_once("] sam: ").unwrap().1;
         assert_eq!(crate::lookup::row_words(body).as_deref(), Some("is the pump running"));
+        let checked = "(a peer seat, quoting the owner's own word, record 1a2b3c4d, checked by fleet) ";
+        let line = line.replace(&format!("{}1a2b3c4d) ", fleetd_chat::names::OWNER_HEADER), checked);
+        assert!(asks_an_act(&line, &["demo".to_string()]) && !asks_an_act(&line.replace("[ACT]", "[FYI]"), &[]), "{line}");
+        assert_eq!(chat_delivery_body(&line), Some("[ACT] @demo is the pump running"));
+        assert_eq!(chat_delivery_body(&line.replace(checked, &format!("{}{checked}", fleetd_chat::names::PEER_HEADER))), Some(&*format!("{checked}[ACT] @demo is the pump running")), "typed in the body it stays body");
+        assert_eq!(crate::lookup::row_words(line.split_once("] sam: ").unwrap().1).as_deref(), Some("is the pump running"));
     }
 
     #[test]
@@ -1294,6 +1090,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_row_that_says_a_seat_has_no_part_in_it_asks_that_seat_nothing() {
+        let dir = scratch("nopart");
+        let settings = headline(&[]);
+        let row = "<task-notification>\n<task-id>a6769</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main \u{2192} fleet-demoxb-codex @2026-12-27T11:24:00Z] dispatches: (a peer seat, not the owner) [ACT] from the owner: a cleaning pass must also change what made the mess. @fleet-demojc the one change of code for it. @fleet-demoxb-codex no part in it. @fleet-demonc-qwen-2 one line each.</event>\n</task-notification>";
+
+        // The seat the row tells it has no part in it owes nothing, and its turn ends.
+        let p = payload(&dir, row, 0);
+        assert!(
+            !asks_an_act(row, &["fleet-demoxb-codex".to_string()]),
+            "a row that says @fleet-demoxb-codex no part in it asks fleet-demoxb-codex nothing"
+        );
+        assert_eq!(
+            stop_ending(&dir, &settings, &BTreeMap::new(), &p, Some("fleet-demoxb-codex"), NOW),
+            None,
+            "fleet-demoxb-codex's zero-tool turn ends: it was told it has no part in the row"
+        );
+
+        // A seat the row does put work on is still asked, and so is the reader of an [ACT] that names no one.
+        assert!(asks_an_act(row, &["fleet-demojc".to_string()]), "the seat the row gives the change to is asked");
+        assert!(asks_an_act(row, &["fleet-demonc-qwen-2".to_string()]), "the seat the row gives a line to is asked");
+        let plain = row.replace("@fleet-demoxb-codex no part in it. ", "");
+        assert!(asks_an_act(&plain, &["fleet-demoxb-codex".to_string()]), "an [ACT] that names no one still asks its reader");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     const HIM: &str = "sess-quiet";
 
     /// The owner record holding `rows`, and a Claude transcript's payload for `HIM`.
@@ -1339,7 +1162,7 @@ mod tests {
         assert!(!owner_quiet(&dir, &headline(&[]), &p, Some("demo"), NOW as f64), "his typing there cannot be proven");
         let _ = fs::remove_dir_all(&dir);
         // A turn he opened is not asked; one he may have opened says to answer him before it names the marker, never a headline.
-        let said = |arrival| ending_lane(Path::new("."), &headline(&[]), &BTreeMap::new(), None, Some(HIM), || arrival, || Ok(None), || true, 4096).block.unwrap();
+        let said = |arrival| ending_lane(Path::new("."), &headline(&[]), &BTreeMap::new(), None, Some(HIM), || arrival, || Ok(None), || true, 4096, false).block.unwrap();
         assert!(!said(Arrival::Present).contains("no prose in the turn"));
         let pending = said(Arrival::Pending);
         let (his, otherwise) = pending.split_once("otherwise").unwrap();
@@ -1354,7 +1177,7 @@ mod tests {
         assert!(quiet("others", &[typed("sess-other", 1), console("other", "device"), console("demo", "hub")]), "no word to this seat");
         let format = headline(&[("away.ending_headline_format", json!("ACL<n> // <change> | your face"))]);
         let lane = |quiet: bool| {
-            ending_lane(Path::new("."), &format, &BTreeMap::new(), None, Some(HIM), || Arrival::Passive, || Ok(None), || quiet, 4096).block.unwrap()
+            ending_lane(Path::new("."), &format, &BTreeMap::new(), None, Some(HIM), || Arrival::Passive, || Ok(None), || quiet, 4096, false).block.unwrap()
         };
         let said = lane(true);
         assert!(said.contains("exactly ., no prose in the turn") && said.contains("as a row") && !said.contains("ACL"), "{said}");
@@ -1434,7 +1257,7 @@ mod tests {
         fs::create_dir_all(dir.join(".state")).unwrap();
         let rec_path = dir.join(".state/owner-words.jsonl");
         let pad_row = json!({"id": "p", "at": ago(20), "session": "sess-other", "seat": null, "speaker_by": "default", "text": "x".repeat(3800)}).to_string() + "\n";
-        let mut body = pad_row.repeat(360); // ~1.4 MiB > RECORD_TAIL_BYTES (1 MiB)
+        let mut body = pad_row.repeat(360); // ~1.4 MiB
         body.push_str(&format!("{}\n", typed(HIM, 1)));
         fs::write(&rec_path, body.as_bytes()).unwrap();
 
@@ -1467,18 +1290,6 @@ mod tests {
         let r3 = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r2);
         assert!(r3 < 16 * 1024, "appended owner_quiet read {r3} B (expected < 16 KiB)");
 
-        // Append > 1 MiB of newer unrelated rows: the old row falls outside RECORD_TAIL_BYTES -> quiet becomes true.
-        let mut f = fs::OpenOptions::new().append(true).open(&rec_path).unwrap();
-        for _ in 0..290 {
-            f.write_all(pad_row.as_bytes()).unwrap();
-        }
-        drop(f);
-        assert!(owner_quiet(&dir, &settings, &p, Some("demo"), NOW as f64), "word older than 1 MiB tail window must age out");
-        // Console message to this seat flips back to not quiet.
-        let mut f = fs::OpenOptions::new().append(true).open(&rec_path).unwrap();
-        writeln!(f, "{}", console("demo", "device")).unwrap();
-        drop(f);
-        assert!(!owner_quiet(&dir, &settings, &p, Some("demo"), NOW as f64));
         let _ = fs::remove_dir_all(&dir);
     }
 }

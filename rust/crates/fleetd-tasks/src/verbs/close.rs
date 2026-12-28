@@ -16,7 +16,6 @@ pub(super) struct Decision<'a> {
     /// as `closed_on_lead_word`, so closes that no second seat read can be counted.
     pub lead_word: Option<Value>,
     pub zero_commit: bool,
-    /// The project's lead ended another call's pending proposal by its exact reason, its evidence read again here.
     pub confirms: bool,
     pub project: Option<String>,
     pub self_close: Option<Value>,
@@ -25,6 +24,15 @@ pub(super) struct Decision<'a> {
 }
 
 impl Decision<'_> {
+    /// Whether a QA hold has nothing left to ask: the lead's word ended a proposal (`confirms`), or this close cites no
+    /// commit and the door has checked it: `met-by` (a chat row met the criterion), or a second-time row's answers
+    /// (`second_time_runs`). A land that the row or its words cite does not ask for a commit's `observed`.
+    pub fn checked(&self, note: &str) -> bool {
+        let note = normalized(note);
+        let answered = crate::secondtime::opened_here(self.row) && !note.starts_with("duplicate-of ");
+        self.confirms || (self.zero_commit && (note.starts_with("met-by ") || answered))
+    }
+
     pub fn check(&self, current: &Row, relinked: bool) -> Result<(), String> {
         // union::relinked resolves these two links in the read view, not in the locked ledger.
         // Neither is an input to close proof. Compare every other field, including the revision.
@@ -38,35 +46,42 @@ impl Decision<'_> {
     }
 }
 
-/// A `measured` close's evidence: the row's work ran a measurement, never a trunk commit, so the fixed
-/// reason `measured` cites what the measurement left — a POSTED chat row (the results post a room holds,
-/// written `chat:ID` the way `fleet chat read` prints it) plus the job id or file it ran or wrote. The
-/// chat id must resolve in the chat store; the job or file is the checkable pointer. Like every
-/// zero-commit reason it still parks for the lead when the row lacks member/complete/scope.
+/// A `measured` close's evidence: the row's work ran a measurement, never a trunk commit, so the fixed reason `measured` cites what the measurement left — a POSTED chat row (the results post a room holds, written `chat:ID` the way `fleet chat read` prints it) plus the job id or file it ran or wrote.
 fn measured(t: &Tasks, evidence: &str) -> Result<(), String> {
     let chat_dir = t.chat_dir();
-    if crate::commitproof::chat_row_tokens(&chat_dir, &text::hex_ids(evidence)).is_empty() {
+    let posted = crate::commitproof::chat_row_tokens(&chat_dir, &text::hex_ids(evidence));
+    if posted.is_empty() {
         return Err("a measured close cites a posted chat row id — the chat:ID `fleet chat read` prints — that a room holds; this note names none that does".into());
     }
-    if !text::job_or_file(evidence) {
+    let pointers = text::job_or_file_tokens(evidence);
+    if pointers.is_empty() {
         return Err("a measured close also names the job id or file the measurement ran or wrote".into());
+    }
+    for id in &posted {
+        let Ok((row, _)) = crate::goalcriteria::locate_chat_row(t, id, "a measured close") else { continue };
+        let Some(text_of_row) = row.get("text").and_then(Value::as_str) else { continue };
+        if !text::job_or_file_in(text_of_row, &pointers) {
+            return Err(format!("chat row {id} does not name {}; it begins: {}", pointers.join(", "), text::cut(text_of_row, 80)));
+        }
     }
     Ok(())
 }
 
 /// A `met-by` close's evidence: a criterion can be met in a room, with no commit and nothing measured, so the fixed reason
-/// `met-by` cites the chat row that met it beside every criterion, word for word. The row must be posted, and later than the
+/// `met-by` cites the chat row that met it. The row must be posted, and later than the
 /// task. The door cannot judge what the row says, so `decide` always asks the project's lead to confirm it.
 fn met_by(t: &Tasks, row: &Row, evidence: &str) -> Result<(), String> {
-    let (cited, quoted) = evidence.split_once(' ').unwrap_or((evidence, ""));
+    let cited = evidence.split_once(' ').map_or(evidence, |(id, _)| id);
     let id = cited.strip_prefix("chat:").unwrap_or(cited);
     if !fleetd_chat::render::is_row_id(id) {
-        return Err("a met-by close names a chat row id first: met-by chat:ROW, then each criterion".into());
+        return Err("a met-by close names a chat row id first: met-by chat:ROW".into());
     }
-    let mut criteria = row.get("criteria").and_then(Value::as_array).into_iter().flatten()
-        .filter_map(Value::as_str).map(normalized).filter(|c| !c.is_empty()).peekable();
-    if criteria.peek().is_none() || !criteria.all(|criterion| cites(quoted, &criterion)) {
-        return Err("a met-by close quotes each done criterion of this task, word for word, after the chat row id; a task with no criterion has none to meet".into());
+    if criteria_of(row).is_empty() {
+        return Err(format!(
+            "a task with no done criterion has none a chat row could have met; end {} as no longer needed instead: fleet step {} --abandon WHY",
+            s(row, "id"),
+            s(row, "id"),
+        ));
     }
     let (post, _) = crate::goalcriteria::locate_chat_row(t, id, "a met-by close")?;
     let posted = post.get("ts").and_then(Value::as_str).and_then(crate::clock::parse_stamp);
@@ -93,7 +108,7 @@ pub(super) fn zero_reason(note: &str) -> bool {
 /// The ends of a row that no commit proves, said by each refusal that asks for one: a door that names one kind of proof only leaves dead rows open and gets a sha invented.
 pub(super) fn other_ends(id: &str) -> String {
     format!(
-        "A criterion met by a chat row, not a commit: fab task close {id} 'met-by chat:ROW <each criterion, word for word>', which the project's lead confirms. \
+        "A criterion met by a chat row, not a commit: fab task close {id} 'met-by chat:ROW', which the project's lead confirms. \
          No longer needed, so not done: the project's lead ends it with fleet step {id} --abandon 'WHY'. \
          One of the four ends, each as one whole command: fab task close {id} '<trunk sha>', fab task close {id} 'duplicate-of task/N', fab task close {id} 'owner-withdrawn \"<quote>\"', fab task close {id} 'measured chat:ROW <job id or file>'"
     )
@@ -124,7 +139,7 @@ pub(super) fn owed_close(row: &Row, got: &Map<String, Value>, note: &str) -> Opt
         s(row, "id"),
         owed.join("; and "),
         other_ends(s(row, "id")),
-        ready_command(row, sha, tail),
+        ready_command(row, sha, Some(SEEN_BLANK), tail),
     ))
 }
 
@@ -196,25 +211,44 @@ pub(crate) fn ready_for_note(row: &Row, note: &str, sha: Option<&str>, tail: Opt
         }
         return format!("Ready: {}", words.join(" "));
     }
-    ready_command(row, sha, tail)
+    let seen = text::seen_tail(&reason).unwrap_or(SEEN_BLANK);
+    ready_command(row, sha, Some(seen), tail)
 }
 
-pub(crate) fn ready_command(row: &Row, sha: Option<&str>, tail: Option<&str>) -> String {
+/// What a close of a row without a done criterion owes first, and the call that gives it. It holds a `Ready: ` of its
+/// own, so no refused close is offered behind it.
+fn criterion_way_on(root: &std::path::Path, st: &Settings, row: &Row, by: &str) -> String {
     let id = s(row, "id");
-    let mut words: Vec<String> = vec!["fab".into(), "task".into(), "close".into(), id.into(),
+    let who = if crate::update::may_correct(root, st, row, by) { "" } else { " (its owner, its project's lead or the integrator may)" };
+    format!("{id} says no done criterion, so nothing was proposed or closed. State it first{who}, then run the same close again. Ready: fab task update {id} --criterion 'WHAT DONE IS' --because 'none was stated at filing'")
+}
+
+/// The SEEN a ready line leaves for the closer to fill. Run as printed it counts as no look (`liveseen::seen_lack`).
+const SEEN_BLANK: &str = "SEEN: I ran \"...\", it said \"...\"";
+
+pub(super) fn citation_way_on(root: &std::path::Path, st: &Settings, row: &Row, by: &str, note: &str, sha: Option<&str>, why: &str) -> Option<String> {
+    if why.contains(" is not on the trunk: ") {
+        return Some("Land it first (fleet land enter) and run the same close, or cite the commit that is on the trunk.".to_owned());
+    }
+    let changed = why.split_once("; it changed ")?.1;
+    let first = &changed[..changed.find(", ").into_iter().chain(changed.find(". ")).min().unwrap_or(changed.len())];
+    let other = "If the commit is the wrong one, cite the right one.";
+    if first == "no file" {
+        return Some(other.to_owned());
+    }
+    let who = if crate::update::may_correct(root, st, row, by) { "" } else { " (its owner, its project's lead or the integrator may correct it)" };
+    let again = ready_for_note(row, note, sha, None);
+    Some(format!(
+        "If the row names the wrong path{who}: fab task update {} --ref {} --because 'WHY', then: {}. {other}",
+        s(row, "id"), shlex_quote(first), again.strip_prefix("Ready: ").unwrap_or(&again)
+    ))
+}
+
+pub(crate) fn ready_command(row: &Row, sha: Option<&str>, seen: Option<&str>, tail: Option<&str>) -> String {
+    let mut words: Vec<String> = vec!["fab".into(), "task".into(), "close".into(), s(row, "id").into(),
         sha.unwrap_or("FULL-SHA").to_owned()];
-    for criterion in row.get("criteria").and_then(Value::as_array).into_iter().flatten() {
-        if let Some(text) = criterion.as_str().map(str::trim).filter(|t| !t.is_empty()) {
-            // A criterion that itself carries a commit-shaped sha is the closer's evidence, not the row's done-word:
-            // echoing it would put that sha in the refusal beside the one the door asked about (close_scoped_ref:827).
-            if !text::commit_cited(text) {
-                words.push(shlex_quote(text));
-            }
-        }
-    }
-    if let Some(tail) = tail {
-        words.push(tail.to_owned());
-    }
+    words.extend(seen.map(shlex_quote));
+    words.extend(tail.map(str::to_owned));
     format!("Ready: {}", words.join(" "))
 }
 
@@ -227,7 +261,7 @@ pub(crate) fn self_closeable(global: &std::path::Path, row: &Row) -> bool {
     let complete = criteria.is_some_and(|items| !items.is_empty() && items.iter().all(|item| {
         item.as_str().is_some_and(|s| !s.trim().is_empty())
     }));
-    if !complete || !commitproof::has_close_scope(row) {
+    if !complete || !commitproof::has_close_scope(global, &st, row, None, None) {
         return false;
     }
     let label = crate::resident::ownerwait::Knobs::of(&crate::resident::values(global)).label;
@@ -255,7 +289,6 @@ pub(crate) fn self_closeable(global: &std::path::Path, row: &Row) -> bool {
         git_timeout: st.git_timeout,
         cited: Vec::new(),
         repo: None,
-        cause: None,
         project: project.as_deref(),
         union_fab_home: &st.union_fab_home,
         inline_seen: None,
@@ -293,38 +326,45 @@ fn cites(note: &str, criterion: &str) -> bool {
     })
 }
 
-/// Whether a pending close proposal's `reason` still satisfies `row`'s current `criteria` under the
-/// same citation rules `decide` enforces (`cites` over each normalized criterion for commit and
-/// `met-by` closes; `duplicate-of`, `owner-withdrawn`, and `measured` never cite criteria).
-pub(crate) fn reason_matches_criteria(row: &Row, reason: &str) -> bool {
-    let reason = normalized(reason);
-    let criteria: Vec<String> = row
-        .get("criteria")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(normalized)
-        .filter(|c| !c.is_empty())
-        .collect();
-    if criteria.is_empty() {
-        return true;
-    }
-    if let Some(evidence) = reason.strip_prefix("met-by").filter(|_| cites_chat(&reason)) {
-        let quoted = evidence.trim_start().split_once(' ').map_or("", |(_, q)| q);
-        return criteria.iter().all(|c| cites(quoted, c));
-    }
-    if reason.starts_with("duplicate-of ")
-        || reason.starts_with("owner-withdrawn \"")
-        || reason == "measured"
-        || reason.starts_with("measured ")
-    {
-        return true;
-    }
-    criteria.iter().all(|c| cites(&reason, c))
+/// The row's done criteria as they read now, blank ones left out.
+fn criteria_of(row: &Row) -> Vec<String> {
+    row.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+        .map(normalized).filter(|c| !c.is_empty()).collect()
 }
 
-/// `note` without the row's own criteria, which a close must quote word for word: a hash inside a criterion ("red at <sha>, green at the tip") is the row's word, and read as the closer's citation it refused every close of that row.
+/// Whether a pending proposal made with `reason` was judged against the criteria, so a change to them ends it.
+/// `duplicate-of`, `owner-withdrawn` and `measured` closes never were.
+pub(crate) fn weighed_criteria(reason: &str) -> bool {
+    let reason = normalized(reason);
+    !zero_reason(&reason) || reason.starts_with("met-by ")
+}
+
+pub(super) fn criteria_said(row: &Row, by: &str, note: &str) -> (Vec<String>, String) {
+    let criteria = criteria_of(row);
+    let mut words = note.to_lowercase();
+    for comment in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
+        if comment.get("by").and_then(Value::as_str) == Some(by) {
+            words.push(' ');
+            words.push_str(&comment.get("text").and_then(Value::as_str).unwrap_or("").to_lowercase());
+        }
+    }
+    let (mut said, mut unspoken) = (String::new(), String::new());
+    for (n, criterion) in criteria.iter().enumerate() {
+        let clauses: Vec<&str> = criterion.split(';').map(str::trim).filter(|c| !c.is_empty()).collect();
+        for clause in &clauses {
+            said.push_str(&format!("\n  criterion {}: {clause}", n + 1));
+            let low = clause.to_lowercase();
+            let mut named = low.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.chars().count() >= 4).peekable();
+            if clauses.len() > 1 && named.peek().is_some() && !named.any(|word| cites(&words, word)) {
+                unspoken.push_str(&format!("\n  NOTE: your words name nothing of: \"{clause}\""));
+            }
+        }
+    }
+    said.push_str(&unspoken);
+    (criteria, said)
+}
+
+/// `note` without the row's own criteria, which a closer may still quote: a hash inside a criterion ("red at <sha>, green at the tip") is the row's word, and read as the closer's citation it refused every close of that row.
 pub(super) fn own_words(row: &Row, note: &str) -> String {
     let mut own = normalized(note);
     let mut criteria: Vec<String> =
@@ -366,17 +406,15 @@ fn flag_words(got: &Map<String, Value>) -> Vec<Value> {
 pub(crate) fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Team>, String>, proposal: &Value) -> String {
     let id = s(row, "id");
     let Some(project) = project else {
-        return format!("this row names no registered project, so it has no lead to confirm it; name one: fab task update {id} --project NAME --because TEXT");
+        return format!("this row names no registered project, so nobody can confirm it; name one: fab task update {id} --project NAME --because TEXT");
     };
     let team = match team {
         Ok(team) => team.as_ref(),
-        Err(why) => return format!("who leads {project} is UNKNOWN: {why}"),
+        Err(why) => return format!("who belongs to {project} is UNKNOWN: {why}"),
     };
     match team.and_then(Team::lead) {
         Some(lead) => {
             let flags: Vec<&str> = proposal["flags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            let owes = !flags.contains(&"--cause") && crate::duetruth::owes_cause(row, super::now());
-            let cause = if owes { format!(", adding --cause and one of {} (it closes late)", crate::duetruth::CAUSES.join(", ")) } else { String::new() };
             let mut printed: Vec<&str> = Vec::with_capacity(flags.len());
             let mut skip_value = false;
             for flag in &flags {
@@ -385,10 +423,10 @@ pub(crate) fn way_out(row: &Row, project: Option<&str>, team: &Result<Option<Tea
                 printed.push(flag);
             }
             let words: Vec<String> = printed.into_iter().chain(proposal["reason"].as_str()).map(shlex_quote).collect();
-            format!("{project}'s lead is {lead}, who closes it with this command{cause}:\nfab task close {id} {}", words.join(" "))
+            format!("another expert of {project} (of another family, or {lead}) confirms it with this command:\nfab task close {id} {}", words.join(" "))
         }
         None => format!(
-            "{project} has no registered lead, so nobody can confirm it; the owner's Projects page or a seat holding {} names one: \
+            "{project} has no registered lead, so nobody can confirm it; the owner's Team tab or a seat holding {} names one: \
              fleet team set {project} --expect {} --add SEAT:lead:FAMILY --reason TEXT --apply",
             fleetd_seats::team::TEAM_GRANT, team.map_or(0, |t| t.v)
         ),
@@ -461,38 +499,6 @@ fn peek_seat_record(t: &Tasks, seat: &str) -> Option<Map<String, Value>> {
     at(&state_root).or_else(|| (state_root != t.root()).then(|| at(t.root())).flatten())
 }
 
-fn lead_is_stopped(
-    t: &Tasks,
-    lead: &str,
-    seat_aliases: &std::collections::BTreeMap<String, String>,
-) -> bool {
-    let mut names = vec![lead.to_owned()];
-    if let Some(current) = seat_aliases.get(&lead.to_ascii_lowercase()) {
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(current)) {
-            names.push(current.clone());
-        }
-    }
-    let now = super::now();
-    for name in &names {
-        if peek_seat_record(t, name).is_some_and(|rec| fleetd_seats::handstop::said(t.root(), &rec, now).is_some()) {
-            return true;
-        }
-        let rest = fleetd_seats::wake::read::rest_record(t.root(), name);
-        if fleetd_seats::wake::policy::rests(&rest, now) {
-            return true;
-        }
-        if let Some(state) = t.seat_state(name) {
-            if fleetd_seats::state::proven_stopped(&state)
-                || crate::handoff::UNTAKEN_STATES.contains(&state.as_str())
-                || state.eq_ignore_ascii_case(fleetd_seats::state::FROZEN)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Normalized lowercase model family for `seat`, from the authored team first then the seat register.
 /// Fail-closed: returns `None` when unknown.
 fn seat_family(
@@ -530,9 +536,133 @@ fn seat_family(
     None
 }
 
-/// Whether `by` is an expert of `project`: recorded role is `"expert"` (or authored team role `"expert"`)
-/// AND `by` belongs to `project` via the authored team or its seat record's `project` field.
-fn is_project_expert(
+pub(super) fn faults_the_note(why: &str) -> bool {
+    why.starts_with("a measured close ") || (why.starts_with("chat row ") && why.contains(" does not name "))
+}
+
+pub(super) fn is_who_refusal(why: &str) -> bool {
+    why.contains("may confirm (")
+        || why.contains("cannot confirm its own row or proposal")
+        || why.contains("is from the same model family as")
+        || why.contains("so cross-family confirmation cannot be proved")
+        || why.contains("names no registered project, so nobody may confirm it")
+        // Ways that are not the refused command again: somebody else's close, or a comment first.
+        || why.contains(" the project's lead closes it")
+        || why.contains("no proved look (SEEN)")
+}
+
+/// Up to 3 eligible confirmers of `proj` (tier 1/2 members or experts of another model family, or the project lead), preferring awake seats (Listening/Working, not walled/resting), with fallback to eligible seats or the project lead when none reads as awake.
+#[allow(clippy::too_many_arguments)]
+fn confirm_way_on(
+    t: &Tasks,
+    proj: &str,
+    team: Option<&Team>,
+    lead: Option<&str>,
+    by: &str,
+    owner: &str,
+    proposer: Option<&str>,
+    seat_aliases: &std::collections::BTreeMap<String, String>,
+) -> String {
+    use fleetd_seats::{
+        lifecycle::{read_rest, RestReading},
+        state as word,
+        wake::rest,
+        walldoor::Door,
+    };
+    let mut origin_families: Vec<String> = Vec::new();
+    for seat in [Some(owner), proposer].into_iter().flatten() {
+        if seat.is_empty() || seat.eq_ignore_ascii_case("unowned") {
+            continue;
+        }
+        if let Some(fam) = seat_family(t, team, seat, seat_aliases) {
+            if !origin_families.iter().any(|f| fleetd_infra::seatfamily::same_eyes(f, &fam)) {
+                origin_families.push(fam);
+            }
+        }
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_unique = |seat: &str| {
+        if !seat.is_empty() && !candidates.iter().any(|c| same_seat(c, seat, seat_aliases)) {
+            candidates.push(seat.to_owned());
+        }
+    };
+    if let Some(tm) = team {
+        for m in &tm.members {
+            if let Some(s) = m["seat"].as_str() {
+                push_unique(s);
+            }
+        }
+    }
+    if let Some(l) = lead {
+        push_unique(l);
+    }
+    let state_root = t.seat_domain().state_root;
+    if let Ok(names) = fleetd_seats::record::Register::new(state_root.join("seats"), t.root().join("seats")).names() {
+        for name in names {
+            push_unique(&name);
+        }
+    }
+    let mut eligible: Vec<String> = candidates
+        .into_iter()
+        .filter(|seat| {
+            if same_seat(seat, by, seat_aliases) {
+                return false;
+            }
+            if lead.is_some_and(|l| same_seat(l, seat, seat_aliases)) {
+                return true;
+            }
+            if (!owner.is_empty() && !owner.eq_ignore_ascii_case("unowned") && same_seat(owner, seat, seat_aliases))
+                || proposer.is_some_and(|p| same_seat(p, seat, seat_aliases))
+            {
+                return false;
+            }
+            if !is_project_confirmer(t, Some(proj), team, seat, seat_aliases) {
+                return false;
+            }
+            seat_family(t, team, seat, seat_aliases).is_some_and(|fam| {
+                !origin_families.iter().any(|of| fleetd_infra::seatfamily::same_eyes(&fam, of))
+            })
+        })
+        .collect();
+    eligible.sort();
+    let now = super::now();
+    let held = Door::new(t.root()).held_shared();
+    let states = t.seat_states_batch(&eligible);
+    let is_resting_or_walled = |seat: &str| -> bool {
+        if held.as_ref().and_then(|h| Door::open_wall_in(h, seat, now)).is_some() {
+            return true;
+        }
+        matches!(read_rest(t.root(), seat), RestReading::Read(Some(rec)) if !rest::over(&rec, now))
+    };
+    let mut awake: Vec<String> = eligible
+        .iter()
+        .filter(|seat| {
+            matches!(states.get(*seat).and_then(Option::as_deref), Some(word::LISTENING | word::WORKING))
+                && !is_resting_or_walled(seat)
+        })
+        .cloned()
+        .collect();
+    if !awake.is_empty() {
+        awake.sort_by_key(|seat| states.get(seat).and_then(Option::as_deref) != Some(word::LISTENING));
+        awake.truncate(3);
+        return format!("Ask an awake eligible seat of {proj} to confirm: {}.", awake.join(", "));
+    }
+    let mut unheld: Vec<String> = eligible.iter().filter(|seat| !is_resting_or_walled(seat)).cloned().collect();
+    let pick = if !unheld.is_empty() {
+        unheld.truncate(3);
+        unheld
+    } else {
+        eligible.truncate(3);
+        eligible
+    };
+    if !pick.is_empty() {
+        format!("Ask an eligible seat of {proj} to confirm: {}.", pick.join(", "))
+    } else {
+        format!("Ask {proj}'s lead or a tier 1/2 member of another model family to confirm.")
+    }
+}
+
+fn is_project_confirmer(
     t: &Tasks,
     project: Option<&str>,
     team: Option<&Team>,
@@ -540,7 +670,27 @@ fn is_project_expert(
     seat_aliases: &std::collections::BTreeMap<String, String>,
 ) -> bool {
     let Some(proj) = project else { return false };
-    let rec = peek_seat_record(t, by);
+    let rec = peek_seat_record(t, by).or_else(|| {
+        seat_aliases
+            .get(&by.to_ascii_lowercase())
+            .filter(|cur| !cur.eq_ignore_ascii_case(by))
+            .and_then(|cur| peek_seat_record(t, cur))
+    });
+    let in_team = team.is_some_and(|tm| {
+        tm.members.iter().any(|m| m["seat"].as_str().is_some_and(|s| same_seat(s, by, seat_aliases)))
+    });
+    let in_record_project = rec
+        .as_ref()
+        .and_then(|r| r.get("project"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .and_then(|p| custodyserve::project_key(t.root(), Some(p)))
+        .as_deref()
+        == Some(proj);
+    if !in_team && !in_record_project {
+        return false;
+    }
     let role_is_expert = rec.as_ref().and_then(fleetd_seats::keycheck::role_word).as_deref() == Some("expert")
         || team.is_some_and(|tm| {
             tm.members.iter().any(|m| {
@@ -548,23 +698,39 @@ fn is_project_expert(
                     && m["role"].as_str().is_some_and(|r| r.eq_ignore_ascii_case("expert"))
             })
         });
-    if !role_is_expert {
-        return false;
+    role_is_expert || seat_tier_1_or_2(t, team, by, seat_aliases).is_some()
+}
+
+fn named_row_is_his_or_done(t: &Tasks, target: &str, by: &str, seat_aliases: &std::collections::BTreeMap<String, String>) -> bool {
+    t.with_record(|r| {
+        r.refresh()?;
+        r.full(target)
+    })
+    .ok()
+    .flatten()
+    .is_some_and(|r| same_seat(crate::record::owner_of(&r), by, seat_aliases) || crate::record::closed(&r) || r.get("closed").is_some())
+}
+
+fn duplicate_eyes(t: &Tasks, target: &str, by: &str, owner: &str, proposer: Option<&str>, closer_fam: &str, seat_aliases: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    let own_row = !owner.is_empty() && !owner.eq_ignore_ascii_case("unowned") && same_seat(owner, by, seat_aliases);
+    if own_row && named_row_is_his_or_done(t, target, by, seat_aliases) {
+        return Ok(());
     }
-    let in_team = team.is_some_and(|tm| {
-        tm.members.iter().any(|m| m["seat"].as_str().is_some_and(|s| same_seat(s, by, seat_aliases)))
-    });
-    if in_team {
-        return true;
+    for seat in [Some(owner), proposer].into_iter().flatten() {
+        if seat.is_empty() || seat.eq_ignore_ascii_case("unowned") {
+            continue;
+        }
+        let Some(fam) = seat_family(t, None, seat, seat_aliases) else {
+            return Err(format!("{seat}'s model family is UNKNOWN, so the second pair of eyes on a duplicate cannot be proved."));
+        };
+        if fleetd_infra::seatfamily::same_eyes(&fam, closer_fam) {
+            return Err(format!(
+                "confirmer {by} ({closer_fam}) is from the same model family as {seat} ({fam}); a duplicate still needs a second pair of eyes of another family{except}.",
+                except = if own_row { ", except the row's own owner when the named row is his too or ended" } else { "" }
+            ));
+        }
     }
-    rec.as_ref()
-        .and_then(|r| r.get("project"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .and_then(|p| custodyserve::project_key(t.root(), Some(p)))
-        .as_deref()
-        == Some(proj)
+    Ok(())
 }
 
 const RESTRICTED_DANGER_KINDS: [&str; 6] = ["money", "login", "deletes", "secret", "secrets", "one_way_migration"];
@@ -590,7 +756,7 @@ pub(crate) fn restricted_label(word: &str) -> bool {
     )
 }
 
-fn has_word_bounded(low: &str, needle: &str) -> bool {
+pub(crate) fn has_word_bounded(low: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
@@ -889,6 +1055,12 @@ fn in_row_project(
         return true;
     }
     peek_seat_record(t, by)
+        .or_else(|| {
+            seat_aliases
+                .get(&by.to_ascii_lowercase())
+                .filter(|cur| !cur.eq_ignore_ascii_case(by))
+                .and_then(|cur| peek_seat_record(t, cur))
+        })
         .and_then(|r| r.get("project").and_then(Value::as_str).map(str::to_owned))
         .map(|p| p.trim().to_owned())
         .filter(|p| !p.is_empty())
@@ -1047,6 +1219,20 @@ fn restricted_wait_reason(
     if names_owner_words_record(row, &owners) {
         return Some("row names a record of the owner's words (wish of the owner)".into());
     }
+    if row
+        .get("close_proposal")
+        .and_then(|p| p.get("look_first"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let why = row
+            .get("close_proposal")
+            .and_then(|p| p.get("wait_reason"))
+            .and_then(Value::as_str)
+            .filter(|w| !w.trim().is_empty())
+            .unwrap_or("pending close proposal requires a second look first");
+        return Some(why.to_owned());
+    }
     for key in ["labels", "dangers"] {
         if let Some(items) = row.get(key).and_then(Value::as_array) {
             for word in items.iter().filter_map(Value::as_str) {
@@ -1103,13 +1289,18 @@ fn restricted_wait_reason(
             .collect();
         if let Some(r) = repo {
             for sha in shas {
-                let ran = git.run(r, &["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", sha]);
-                if ran.ok() {
-                    for line in ran.out.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                        if !paths.iter().any(|p| p == line) {
-                            paths.push(line.to_owned());
+                if !git.run(r, &["rev-parse", "--verify", "--quiet", &format!("{sha}^{{commit}}")]).ok() {
+                    continue;
+                }
+                match commitproof::touched_files(r, sha, true, git) {
+                    Ok(files) => {
+                        for line in files {
+                            if !paths.iter().any(|p| p == &line) {
+                                paths.push(line);
+                            }
                         }
                     }
+                    Err(why) => return Some(format!("cannot prove what `{sha}` touched: {why}")),
                 }
             }
         }
@@ -1131,96 +1322,142 @@ fn try_expert_confirm(
     row: &Row,
     project: Option<&str>,
     team: Option<&Team>,
-    lead_seat: &str,
+    lead: Option<&str>,
     by: &str,
     owner: &str,
     proposer: Option<&str>,
     zero: bool,
     complete: bool,
+    duplicate: Option<&str>,
     words: &str,
     got: &Map<String, Value>,
     seat_aliases: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value, String> {
-    let proj = project.ok_or_else(|| "this row names no registered project, so no project expert may confirm it".to_owned())?;
-    if !is_project_expert(t, Some(proj), team, by, seat_aliases) {
-        return Err(format!("only another expert of {proj} may confirm while lead {lead_seat} is stopped ({by} is not a recorded expert of {proj})"));
+    let proj = project.ok_or_else(|| "this row names no registered project, so nobody may confirm it".to_owned())?;
+    let next_who = || confirm_way_on(t, proj, team, lead, by, owner, proposer, seat_aliases);
+    if !is_project_confirmer(t, Some(proj), team, by, seat_aliases) {
+        return Err(format!(
+            "only a tier 1/2 member or expert of {proj} may confirm ({by} is not a tier 1/2 member or expert of {proj}). {}",
+            next_who()
+        ));
     }
-    if (!owner.is_empty() && !owner.eq_ignore_ascii_case("unowned") && same_seat(owner, by, seat_aliases))
+    let dup = match duplicate {
+        Some(target) if named_row_is_his_or_done(t, target, by, seat_aliases) && same_seat(owner, by, seat_aliases) => true,
+        Some(target) => {
+            let closer_fam = seat_family(t, team, by, seat_aliases)
+                .ok_or_else(|| format!("{by}'s model family is UNKNOWN, so cross-family confirmation cannot be proved. {}", next_who()))?;
+            duplicate_eyes(t, target, by, owner, proposer, &closer_fam, seat_aliases)?;
+            true
+        }
+        None => false,
+    };
+    if (!dup && !owner.is_empty() && !owner.eq_ignore_ascii_case("unowned") && same_seat(owner, by, seat_aliases))
         || proposer.is_some_and(|p| same_seat(p, by, seat_aliases))
     {
-        return Err(format!("a second expert must confirm while lead {lead_seat} is stopped; {by} cannot confirm its own row or proposal"));
+        return Err(format!(
+            "another member must confirm; {by} cannot confirm its own row or proposal. {}",
+            next_who()
+        ));
     }
     let closer_fam = seat_family(t, team, by, seat_aliases)
-        .ok_or_else(|| format!("{by}'s model family is UNKNOWN, so cross-family confirmation cannot be proved"))?;
+        .ok_or_else(|| format!("{by}'s model family is UNKNOWN, so cross-family confirmation cannot be proved. {}", next_who()))?;
     let mut origin_seats: Vec<&str> = Vec::new();
-    if !owner.is_empty() && !owner.eq_ignore_ascii_case("unowned") {
-        origin_seats.push(owner);
-    }
-    if let Some(prop) = proposer.filter(|p| !p.trim().is_empty()) {
-        if !origin_seats.iter().any(|o| same_seat(o, prop, seat_aliases)) {
-            origin_seats.push(prop);
+    if !dup {
+        if !owner.is_empty() && !owner.eq_ignore_ascii_case("unowned") {
+            origin_seats.push(owner);
         }
-    }
-    if origin_seats.is_empty() {
-        return Err("cannot prove cross-family confirmation: the row names no author or proposer".into());
+        if let Some(prop) = proposer.filter(|p| !p.trim().is_empty()) {
+            if !origin_seats.iter().any(|o| same_seat(o, prop, seat_aliases)) {
+                origin_seats.push(prop);
+            }
+        }
+        if origin_seats.is_empty() {
+            return Err(format!(
+                "cannot prove cross-family confirmation: the row names no author or proposer. {}",
+                next_who()
+            ));
+        }
     }
     let mut origin_families: Vec<String> = Vec::new();
     for seat in &origin_seats {
         let fam = seat_family(t, team, seat, seat_aliases)
-            .ok_or_else(|| format!("{seat}'s model family is UNKNOWN, so cross-family confirmation cannot be proved"))?;
-        if fam == closer_fam {
+            .ok_or_else(|| format!("{seat}'s model family is UNKNOWN, so cross-family confirmation cannot be proved. {}", next_who()))?;
+        if fleetd_infra::seatfamily::same_eyes(&fam, &closer_fam) {
             return Err(format!(
-                "second expert {by} ({closer_fam}) is from the same model family as {seat} ({fam}); another family is required"
+                "confirmer {by} ({closer_fam}) is from the same model family as {seat} ({fam}); another family is required. {}",
+                next_who()
             ));
         }
         if !origin_families.contains(&fam) {
             origin_families.push(fam);
         }
     }
-    if zero || !complete {
-        return Err("second-expert confirmation requires a live commit SHA and every done criterion quoted verbatim".into());
-    }
-    let live_proof = super::selfclose::verify_live(&super::selfclose::Call {
-        root: t.root(),
-        chat_dir: t.chat_dir(),
-        row,
-        git_timeout: st.git_timeout,
-        cited: first_close_sha(&t.chat_dir(), words).into_iter().collect(),
-        repo: super::flag(got, "repo"),
-        cause: super::flag(got, "cause"),
-        project: Some(proj),
-        union_fab_home: &st.union_fab_home,
-        inline_seen: None,
-        allow_not_seen_event: false,
-    })
-    .map_err(|why| format!("cannot confirm close without live SHA: {why}"))?;
-    let git = crate::git::Git { timeout: st.git_timeout };
-    if let Some(why) = restricted_wait_reason(t, st, row, Some(proj), &with_cited(&live_proof.shas, words), Some(&live_proof.repo), &git) {
-        return Err(format!("this row still waits for the lead/owner ({why})"));
+    if !complete && !dup {
+        return Err(criterion_way_on(t.root(), st, row, by));
     }
     let closed_at = row.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64).unwrap_or(0.0);
-    let seen_floor = live_proof.since.max(closed_at);
-    let Some((seen_by, seen_at)) = crate::resident::liveseen::other_family_seen_since(row, seen_floor, |who| {
-        seat_family(t, team, who, seat_aliases).is_some_and(|fam| !origin_families.contains(&fam))
-    }) else {
-        return Err("no proved look (SEEN) by another model family stands on the row since the commit went live".into());
+    let live_proof = if zero || dup {
+        None
+    } else {
+        super::selfclose::verify_live(&super::selfclose::Call {
+            root: t.root(),
+            chat_dir: t.chat_dir(),
+            row,
+            git_timeout: st.git_timeout,
+            cited: first_close_sha(&t.chat_dir(), words).into_iter().collect(),
+            repo: super::flag(got, "repo"),
+            project: Some(proj),
+            union_fab_home: &st.union_fab_home,
+            inline_seen: None,
+            allow_not_seen_event: false,
+        })
+        .map_err(|why| format!("cannot confirm close without live SHA: {why}"))?
     };
-    Ok(json!({
+    let seen = if dup {
+        None
+    } else {
+        let seen_floor = live_proof.as_ref().map_or(closed_at, |p| p.since.max(closed_at));
+        let found = crate::resident::liveseen::other_family_seen_since(row, seen_floor, |who| {
+            seat_family(t, team, who, seat_aliases)
+                .is_some_and(|fam| !origin_families.iter().any(|of| fleetd_infra::seatfamily::same_eyes(&fam, of)))
+        });
+        Some(found.ok_or_else(|| format!(
+            "no proved look (SEEN) by another model family stands on the row since the commit went live. You are of another family: try it and write it with fab task comment {} 'SEEN: I ran \"<what you typed>\", it said \"<what came back>\"', then run the same close again",
+            s(row, "id")
+        ))?)
+    };
+    let (seen_by, seen_at) = seen.map_or((None, None), |(by, at)| (Some(by), Some(at)));
+    let mut confirm = json!({
         "by": by,
         "family": closer_fam,
-        "lead": lead_seat,
-        "sha": live_proof.shas[0],
-        "shas": live_proof.shas,
-        "live": live_proof.live,
         "seen_by": seen_by,
         "seen_at": seen_at,
-    }))
+    });
+    if let Some(target) = duplicate {
+        confirm["duplicate_of"] = json!(target);
+    }
+    if let Some(p) = live_proof {
+        confirm["sha"] = json!(p.shas[0]);
+        confirm["shas"] = json!(p.shas);
+        confirm["live"] = json!(p.live);
+    }
+    if let Some(lead_seat) = lead {
+        confirm["lead"] = json!(lead_seat);
+    }
+    Ok(confirm)
+}
+
+pub(super) struct CloseDoor<'a> {
+    pub st: &'a Settings,
+    pub cwd: Option<&'a str>,
 }
 
 pub(super) fn decide<'a>(
-    t: &Tasks, st: &Settings, row: &'a Row, caller: &Caller, by: &str, note: &str,
+    t: &Tasks, door: CloseDoor<'_>, row: &'a Row, caller: &Caller, by: &str, note: &str,
     got: &Map<String, Value>,
 ) -> Result<Decision<'a>, String> {
+    let st = door.st;
+    let cwd = door.cwd;
     let reason = normalized(note);
     let flags = flag_words(got);
     if row.get("intent").and_then(Value::as_str).and_then(fleetd_infra::intent::read) == Some("probe") && super::verdict_of(got).is_none() {
@@ -1259,6 +1496,7 @@ pub(super) fn decide<'a>(
         crate::resident::ownerwait::is_owner_ask(row, &label)
     };
     let git = crate::git::Git { timeout: st.git_timeout };
+    let scoped = commitproof::has_close_scope(t.root(), st, row, cwd, super::flag(got, "repo"));
     let team_ref = team.as_ref().ok().and_then(Option::as_ref);
     let mut restricted_reason = (!is_lead)
         .then(|| restricted_wait_reason(t, st, row, project.as_deref(), &[], None, &git))
@@ -1275,7 +1513,7 @@ pub(super) fn decide<'a>(
         let same_by = pending.get("by").and_then(Value::as_str).is_some_and(|who| same_seat(who, by, &seat_aliases));
         !(same_proj && same_by)
     });
-    if own_seat && !owner_ask && restricted_reason.is_none() && !other_proposal && complete && !zero_reason(note) && commitproof::has_close_scope(row) {
+    if own_seat && !owner_ask && restricted_reason.is_none() && !other_proposal && complete && !zero_reason(note) && scoped {
         let tier = seat_tier_1_or_2(t, team_ref, by, &seat_aliases);
         let judged = super::selfclose::judge(&super::selfclose::Call {
             root: t.root(),
@@ -1284,7 +1522,6 @@ pub(super) fn decide<'a>(
             git_timeout: st.git_timeout,
             cited: first_close_sha(&t.chat_dir(), &words).into_iter().collect(),
             repo: super::flag(got, "repo"),
-            cause: super::flag(got, "cause"),
             project: project.as_deref(),
             union_fab_home: &st.union_fab_home,
             inline_seen: Some((by, note)),
@@ -1315,8 +1552,10 @@ pub(super) fn decide<'a>(
     // `measured` and `met-by` declare the close has no trunk commit, so their note is read by the zero-commit door even
     // when it carries a commit-shaped token: the typed chat receipt is filtered there, and a bare hex that
     // is not a posted chat row is refused by the evidence check, never mistaken for a commit claim.
-    let zero = cites_chat(&reason) || !text::commit_cited(&own_words(row, note));
+    // A second-time row's answers are proof by themselves (`runs`): chat row ids in them claim no commit.
+    let zero = cites_chat(&reason) || !text::commit_cited(&own_words(row, note)) || (runs && first_close_sha(&t.chat_dir(), &words).is_none());
     let chat_met = zero && reason.starts_with("met-by ");
+    let dup_target = zero.then(|| reason.strip_prefix("duplicate-of ").map(str::trim)).flatten();
     if zero {
         if !runs { zero_commit(t, st, row, &reason)?; }
         if chat_met && own_seat && !owner_ask && restricted_reason.is_none() && !other_proposal && complete {
@@ -1343,16 +1582,9 @@ pub(super) fn decide<'a>(
             }
         }
     } else {
-        for criterion in criteria.into_iter().flatten().filter_map(Value::as_str).map(normalized) {
-            if !criterion.is_empty() && !cites(&reason, &criterion) {
-                return Err(format!(
-                    "cite each done criterion from this task verbatim alongside the commit. {}",
-                    other_ends(s(row, "id"))
-                ));
-            }
-        }
         if !is_lead && !owner_ask && restricted_reason.is_none() && complete && in_row_project(t, project.as_deref(), team_ref, caller, by, &seat_aliases) {
-            if let Some(tier) = seat_tier_1_or_2(t, team_ref, by, &seat_aliases) {
+            let tier = seat_tier_1_or_2(t, team_ref, by, &seat_aliases);
+            if tier.is_some() || is_owner {
                 if let Some(live_res) = super::selfclose::verify_live_if_estate(&super::selfclose::Call {
                     root: t.root(),
                     chat_dir: t.chat_dir(),
@@ -1360,11 +1592,10 @@ pub(super) fn decide<'a>(
                     git_timeout: st.git_timeout,
                     cited: first_close_sha(&t.chat_dir(), &words).into_iter().collect(),
                     repo: super::flag(got, "repo"),
-                    cause: super::flag(got, "cause"),
                     project: project.as_deref(),
                     union_fab_home: &st.union_fab_home,
                     inline_seen: Some((by, note)),
-                    allow_not_seen_event: true,
+                    allow_not_seen_event: tier.is_some(),
                 }) {
                     let live_proof = live_res?;
                     if let Some(why) = restricted_wait_reason(t, st, row, project.as_deref(), &with_cited(&live_proof.shas, &words), Some(&live_proof.repo), &git) {
@@ -1372,7 +1603,7 @@ pub(super) fn decide<'a>(
                     } else {
                         let closed_at = row.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64).unwrap_or(0.0);
                         let seen_floor = live_proof.since.max(closed_at);
-                        let (sc, look_event) = if let Some((seen_by, seen_at)) = super::selfclose::seen_since_or_inline(row, seen_floor, Some((by, note))) {
+                        let (mut sc, look_event) = if let Some((seen_by, seen_at)) = super::selfclose::seen_since_or_inline(row, seen_floor, Some((by, note))) {
                             (
                                 json!({
                                     "sha": live_proof.shas[0],
@@ -1380,11 +1611,10 @@ pub(super) fn decide<'a>(
                                     "live": live_proof.live,
                                     "seen_by": seen_by,
                                     "seen_at": seen_at,
-                                    "tier": tier,
                                 }),
                                 None,
                             )
-                        } else if let Some((ns_by, ns_at, event)) = crate::resident::liveseen::not_seen_event_since(row, seen_floor) {
+                        } else if let Some((ns_by, ns_at, event)) = tier.and_then(|_| crate::resident::liveseen::not_seen_event_since(row, seen_floor)) {
                             (
                                 json!({
                                     "sha": live_proof.shas[0],
@@ -1393,7 +1623,6 @@ pub(super) fn decide<'a>(
                                     "not_seen_by": ns_by,
                                     "not_seen_at": ns_at,
                                     "look_event": event,
-                                    "tier": tier,
                                 }),
                                 Some(event),
                             )
@@ -1404,7 +1633,10 @@ pub(super) fn decide<'a>(
                                 .unwrap_or("a SEEN with what you typed and what came back, written since that version went live");
                             return Err(format!("{} is not closed, missing: {lack}", s(row, "id")));
                         };
-                        let look = make_look_stamp(t, team_ref, row, by, owner, Some(tier), seen_floor, look_event.as_deref(), &seat_aliases);
+                        if let Some(tr) = tier {
+                            sc["tier"] = json!(tr);
+                        }
+                        let look = make_look_stamp(t, team_ref, row, by, owner, tier, seen_floor, look_event.as_deref(), &seat_aliases);
                         return Ok(Decision {
                             row,
                             proposal: None,
@@ -1422,13 +1654,10 @@ pub(super) fn decide<'a>(
             }
         }
     }
-    let seated = team_ref.is_some_and(|team| {
-        team.members.iter().any(|m| m["seat"].as_str().is_some_and(|seat| same_seat(seat, by, &seat_aliases)))
-    });
-    let member = seated || (project.is_some() && project == custodyserve::project_key(t.root(), caller.project_id));
+    let member = in_row_project(t, project.as_deref(), team_ref, caller, by, &seat_aliases);
     let prior = row.get("close_proposal");
     let prior_blocks = prior.is_some_and(|pending| {
-        !(supersedes_proposal(pending) && pending.get("reason").and_then(Value::as_str).unwrap_or_default() != reason)
+        is_lead || !(supersedes_proposal(pending) && pending.get("reason").and_then(Value::as_str).unwrap_or_default() != reason)
     });
     let tier_path = t.root().join("token-board").join("tier-table.json");
     let tier_table_present = !matches!(std::fs::symlink_metadata(&tier_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -1436,14 +1665,15 @@ pub(super) fn decide<'a>(
     let tier = (!is_lead && (tier_table_present || live_estate))
         .then(|| seat_tier_1_or_2(t, team_ref, by, &seat_aliases))
         .flatten();
-    let tier_blocked = !is_lead && !zero && (tier_table_present || live_estate) && tier.is_none();
-    let scope_needed = !commitproof::has_close_scope(row) && !(zero && tier.is_some());
+    let owner_look = is_owner && !is_lead && (tier_table_present || live_estate || seat_family(t, team_ref, by, &seat_aliases).is_some());
+    let tier_blocked = !is_lead && !owner_look && !zero && (tier_table_present || live_estate) && tier.is_none();
+    let scope_needed = !scoped && !owner_look && tier.is_none();
     let needs_lead = !member || !complete || scope_needed || prior_blocks || chat_met || owner_ask || restricted_reason.is_some() || tier_blocked;
     let settled = |lead_word| Decision { row, proposal: None, way_out: String::new(), lead_word, zero_commit: zero, confirms: false, project: project.as_deref().map(str::to_owned), self_close: None, expert_confirm: None, look: None };
     if !needs_lead {
-        let look = tier.map(|tr| {
+        let look = (tier.is_some() || owner_look).then(|| {
             let closed_at = row.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64).unwrap_or(0.0);
-            make_look_stamp(t, team_ref, row, by, owner, Some(tr), closed_at, None, &seat_aliases)
+            make_look_stamp(t, team_ref, row, by, owner, tier, closed_at, None, &seat_aliases)
         });
         return Ok(Decision { look, ..settled(None) });
     }
@@ -1453,55 +1683,50 @@ pub(super) fn decide<'a>(
             _ => pending.get("project") == Some(&json!(project)),
         }
     };
-    let stopped_lead = lead.as_deref().filter(|l| lead_is_stopped(t, l, &seat_aliases));
-    // A project move cannot transfer a proposal or leave the new lead unable to receive one.
     let mut prior = prior.filter(|pending| same_project(pending));
     if let Some(pending) = prior {
         let held = pending.get("reason").and_then(Value::as_str).unwrap_or_default();
         let proposer = pending.get("by").and_then(Value::as_str);
         if held == reason {
             if is_lead { return Ok(Decision { confirms: true, ..settled(None) }); }
-            if let Some(lead_seat) = stopped_lead {
-                if !proposer.is_some_and(|who| same_seat(who, by, &seat_aliases)) {
-                    let confirm = try_expert_confirm(
-                        t, st, row, project.as_deref(), team_ref, lead_seat, by, owner, proposer, zero, complete, &words, got, &seat_aliases,
-                    )?;
-                    return Ok(Decision { confirms: true, expert_confirm: Some(confirm), ..settled(None) });
-                }
+            if project.is_some()
+                && !proposer.is_some_and(|who| same_seat(who, by, &seat_aliases))
+                && (live_estate || is_project_confirmer(t, project.as_deref(), team_ref, by, &seat_aliases))
+            {
+                let confirm = try_expert_confirm(
+                    t, st, row, project.as_deref(), team_ref, lead.as_deref(), by, owner, proposer, zero, complete, dup_target, &words, got, &seat_aliases,
+                )?;
+                return Ok(Decision { confirms: true, expert_confirm: Some(confirm), ..settled(None) });
             }
-            // Reuse the original timestamp so both ledgers recognize a retry as unchanged. The proposer's own repeat with
-            // other flags is a correction of them.
             if proposer.is_some_and(|who| same_seat(who, by, &seat_aliases)) && !flags.is_empty() && pending.get("flags").and_then(Value::as_array) != Some(&flags) { prior = None; }
-        } else if !is_lead && project.is_some() && proposer.is_some_and(|who| same_seat(who, by, &seat_aliases)) {
-            // Correct, never confirm. Both writers append the proved replacement after checking the
-            // original row under lock, preserving the earlier proposal in the same ledger's history.
-            prior = None;
-        } else if supersedes_proposal(pending) {
-            if is_lead {
-                let lacked: Vec<&str> = [(!commitproof::has_close_scope(row), "scope"), (!complete, "criterion"), (chat_met, "trunk commit")]
-                    .into_iter().filter_map(|(lacks, what)| lacks.then_some(what)).collect();
-                return Ok(settled((!lacked.is_empty()).then(|| json!({"by": by, "lacked": lacked, "at": super::now()}))));
-            }
+        } else if is_lead {
+            let lacked: Vec<&str> = [(!scoped, "scope"), (!complete, "criterion"), (chat_met, "trunk commit")]
+                .into_iter().filter_map(|(lacks, what)| lacks.then_some(what)).collect();
+            return Ok(Decision {
+                confirms: true,
+                ..settled((!lacked.is_empty()).then(|| json!({"by": by, "lacked": lacked, "at": super::now()})))
+            });
+        } else if (project.is_some() && proposer.is_some_and(|who| same_seat(who, by, &seat_aliases))) || supersedes_proposal(pending) {
             prior = None;
         } else {
             return Err(format!(
-                "a different close proposal is pending from {}, and only the project lead's close with that proposal's exact reason ends it; {}",
+                "a different close proposal is pending from {}; {}",
                 proposer.unwrap_or("an unnamed seat"), way_out(row, project.as_deref(), &team, pending)
             ));
         }
     } else if is_lead {
-        // A proposal would only ask this same seat for this same call again: nobody else reads it in between.
-        let lacked: Vec<&str> = [(!commitproof::has_close_scope(row), "scope"), (!complete, "criterion"), (chat_met, "trunk commit")]
+        let lacked: Vec<&str> = [(!scoped, "scope"), (!complete, "criterion"), (chat_met, "trunk commit")]
             .into_iter().filter_map(|(lacks, what)| lacks.then_some(what)).collect();
         return Ok(settled((!lacked.is_empty()).then(|| json!({"by": by, "lacked": lacked, "at": super::now()}))));
-    } else if let Some(lead_seat) = stopped_lead {
-        if !is_owner && is_project_expert(t, project.as_deref(), team_ref, by, &seat_aliases) {
-            if let Ok(confirm) = try_expert_confirm(
-                t, st, row, project.as_deref(), team_ref, lead_seat, by, owner, None, zero, complete, &words, got, &seat_aliases,
-            ) {
-                return Ok(Decision { confirms: true, expert_confirm: Some(confirm), ..settled(None) });
-            }
+    } else if !is_owner && is_project_confirmer(t, project.as_deref(), team_ref, by, &seat_aliases) {
+        if let Ok(confirm) = try_expert_confirm(
+            t, st, row, project.as_deref(), team_ref, lead.as_deref(), by, owner, None, zero, complete, dup_target, &words, got, &seat_aliases,
+        ) {
+            return Ok(Decision { confirms: true, expert_confirm: Some(confirm), ..settled(None) });
         }
+    }
+    if prior.is_none() && !complete && weighed_criteria(&reason) {
+        return Err(criterion_way_on(t.root(), st, row, by));
     }
     let proposal = prior.cloned().unwrap_or_else(|| {
         let now = super::now();
@@ -1521,4 +1746,73 @@ pub(super) fn decide<'a>(
     });
     let way_out = way_out(row, project.as_deref(), &team, &proposal);
     Ok(Decision { row, proposal: Some(proposal), way_out, lead_word: None, zero_commit: zero, confirms: false, project: project.clone(), self_close: None, expert_confirm: None, look: None })
+}
+
+#[cfg(test)]
+mod restricted_merge_tests {
+    // danger: lost-data: read against every parent instead of the first, a close is held by another agent's landing.
+    use super::*;
+    use crate::git::{Git, How};
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    struct Repo(PathBuf);
+    impl Drop for Repo { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    /// Run `args` in `dir`, and say what it printed; a failure is the test's own failure. The identity is set here:
+    /// the seat runs git under `GIT_CONFIG_GLOBAL=/dev/null`, which hides the author, so a commit answers
+    /// "Author identity unknown".
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let how = How { env: &[("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")], ..Default::default() };
+        let ran = Git { timeout: Duration::from_secs(20) }.call(dir, args, how);
+        assert!(ran.ok(), "git {args:?}: {}", ran.err);
+        ran.out
+    }
+
+    /// One commit of `name` in `dir`, and its sha.
+    fn commit(dir: &Path, name: &str) -> String {
+        std::fs::write(dir.join(name), name).unwrap();
+        git(dir, &["add", "--", name]);
+        git(dir, &["commit", "-q", "-m", name]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// A repo with `settings.json` naming one deletes danger path, a `main` branch with one base commit, and the lane
+    /// tip `own` merged onto it; `foreign` is the trunk's own advance, standing only against the second parent.
+    fn landed_repo(tag: &str, own: &str, foreign: Option<&str>) -> (Repo, String) {
+        let root = std::env::temp_dir().join(format!("ddd-merge-{tag}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("repo");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"tasks.fab_home": root.join("fab"), "land.risky_paths": ["deletes=src/wipe.rs"]}).to_string()).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        commit(&dir, "src/base.rs");
+        git(&dir, &["checkout", "-q", "-b", "lane/fix"]);
+        commit(&dir, own);
+        git(&dir, &["checkout", "-q", "main"]);
+        if let Some(f) = foreign { commit(&dir, f); }
+        git(&dir, &["merge", "-q", "--no-ff", "-m", "land lane/fix", "lane/fix"]);
+        (Repo(root), git(&dir, &["rev-parse", "HEAD"]))
+    }
+
+    fn wait_reason(repo: &Repo, merge: &str) -> Option<String> {
+        let row = Row::from_iter([("id".to_owned(), json!("task/25934")), ("state".to_owned(), json!("open")), ("refs".to_owned(), json!(["src/node_runner.rs"]))]);
+        restricted_wait_reason(&crate::Tasks::open(&repo.0), &Settings::load(&repo.0).unwrap(), &row, None, &[merge.to_owned()], Some(&repo.0.join("repo")), &Git { timeout: Duration::from_secs(20) })
+    }
+
+    /// A merge whose second parent lacks a foreign deletes path: the first-parent diff holds only the lane's own
+    /// commit, so the deletes pattern matches nothing and the close is not held (None → closes). A merge whose own
+    /// diff touches the deletes path is held as a proposal (Some): a real deletion in the author's own part still is.
+    #[test]
+    fn a_merge_whose_second_parent_lacks_a_foreign_deletes_path_closes() {
+        let (foreign, merge) = landed_repo("foreign", "src/node_runner.rs", Some("src/wipe.rs"));
+        assert_eq!(wait_reason(&foreign, &merge), None, "a foreign deletes path in the second parent must not hold the close");
+        let (own, merge) = landed_repo("own", "src/wipe.rs", None);
+        let why = wait_reason(&own, &merge);
+        assert_eq!(why.as_deref(), Some("touches `deletes` path `src/wipe.rs`"), "the author's own deletes path must hold the close: {why:?}");
+    }
 }

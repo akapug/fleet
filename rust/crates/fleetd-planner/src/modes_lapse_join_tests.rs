@@ -22,7 +22,7 @@ fn published(project: bool) -> (Value, f64) {
     p["limit_resets"] = json!({"basis": "owner", "count": 3, "fable_count": 0, "accounts": KEYS.iter()
         .map(|k| json!({"basis": "owner", "count": 1, "key": k, "kind": "weekly", "valid_until": LAPSE})).collect::<Vec<_>>()});
     if project {
-        let cfg = Cfg::of(&settings(&[("evenpace.assume_stale", json!(true))]));
+        let cfg = Cfg::of(&Settings::empty());
         let facts = claude::ClaudeFacts {
             reading: json!({}), points: BTreeMap::new(), horizon: Value::Null, orca: BTreeMap::new(), observed: vec![],
             evidence: json!({}), policies: Ok(()),

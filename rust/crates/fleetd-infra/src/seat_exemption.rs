@@ -8,14 +8,11 @@ pub const REVIEW_DAYS_KEY: &str = "seats.exemption_review_days";
 /// Its shipped default (the catalog row in fleetd-store's shipped_fleet.json says the same; a housekeeping tooth holds
 /// the two equal).
 pub const DEFAULT_REVIEW_DAYS: f64 = 14.0;
-/// The setting naming the mechanisms a reason may rest on (an operator agent, a dispatcher): a reason naming one reads
-/// RED when no running user unit and no recorded seat carries that name.
-pub const MECHANISMS_KEY: &str = "seats.exemption_mechanisms";
+/// Mechanisms a per-seat off-word's `--because` may rest on: read RED when no running unit or seat carries that name.
 pub const DEFAULT_MECHANISMS: [&str; 2] = ["operator", "dispatcher"];
-/// How far back a seat word's passed end still shows on seat health ("lapsed"), and how far ahead a coming one shows ("expiring"): the opposite sign of the same class.
-pub const LOOKBACK_DAYS_KEY: &str = "seats.expired_word_lookback_days";
+/// Days a seat word's passed end still shows on seat health as "lapsed".
 pub const DEFAULT_LOOKBACK_DAYS: f64 = 7.0;
-pub const NOTICE_H_KEY: &str = "seats.expiring_word_notice_h";
+/// Hours before a seat word's end that it shows on seat health as "expiring".
 pub const DEFAULT_NOTICE_H: f64 = 24.0;
 
 /// One off-word, parsed: the seat it names, the value that turns the seat off, and the end the word carries in itself

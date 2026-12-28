@@ -13,8 +13,8 @@ use super::owners::{OwnerReader, OwnerWord};
 
 /// The newest owner words whose line carries the mark; 0 marks none.
 pub(super) const MARKS_SETTING: &str = "compaction.powercompact_reply_marks";
-/// The characters a reply takes, for the marks here and the daily check.
-pub(super) const CHARS_SETTING: &str = "carry.check_reply_chars";
+/// Minimum characters in a turn-ending text for it to count as a reply to owner words.
+pub(super) const REPLY_CHARS_DEFAULT: usize = 400;
 
 /// Whether a text of `chars` characters answers; `last`: it ends its turn, no tool call follows it.
 pub fn answers(chars: usize, last: bool, reply_chars: usize) -> bool {
@@ -97,9 +97,13 @@ impl Reply {
     }
 }
 
-/// Keep the marks of the newest `n` of `words` (newest first) only.
+/// Keep the marks of the newest `n` of `words` (newest first), and of the older ones only that he was not answered.
 pub(super) fn newest_only(words: &mut [OwnerWord], n: usize) {
-    words.iter_mut().skip(n).for_each(|w| w.reply = Reply::Unmarked);
+    for w in words.iter_mut().skip(n) {
+        if matches!(w.reply, Reply::At { .. } | Reply::Unread { .. }) {
+            w.reply = Reply::Unmarked;
+        }
+    }
 }
 
 fn open(reply: &Reply) -> bool {

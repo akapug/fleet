@@ -11,6 +11,7 @@ use fleetd_land::kinds::{Answer, Check, Entered, Fault, Oid, Place, Project, Pro
 use fleetd_land::right::{self, Entry, Facts};
 use fleetd_land::seams::{Ask, For, Run};
 use fleetd_store::registry_read::{to_json, Registry};
+use fleetd_store::settings::{catalog::Catalog, products::Product};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
@@ -38,13 +39,17 @@ fn policy(root: &Path, fleet_home: &Path, fab_home: &Path) -> Result<Option<Poli
 }
 
 /// What this project's settings say under a key of its own; its names must agree on it.
+/// Resolves through the same `Product::fab` settings resolver as `fab settings get` (including `{add, drop}` deltas).
 fn own(root: &Path, fleet_home: &Path, fab_home: &Path, key: &str) -> Result<serde_json::Value, String> {
     let mut said: Vec<serde_json::Value> = repogate::registered_settings(root, fleet_home, fab_home, &[key])?.into_iter().map(|(_, doc)| doc[key].clone()).collect();
     said.dedup();
     if said.len() > 1 {
         return Err(format!("projects of this repository disagree on {key}"));
     }
-    Ok(said.pop().unwrap_or_default())
+    match said.pop() {
+        Some(value) => Ok(value),
+        None => Product::fab(fab_home, Some(&fleet_home.join("_global")), Catalog::shipped_fab_arc()).lookup_strict(key, None),
+    }
 }
 
 /// What a change of such a project is asked.
@@ -184,7 +189,12 @@ pub(super) fn project(name: &str, entry: &Entry, fleet_home: &Path, facts: &Fact
     // What it names passes the look for keys.
     guard.push(secret::ADMIT_FILE.into());
     let mut dangers = json!({"guard": guard, "one_way_migration": ["migrations/**", "**/migrations/**"]});
-    for word in own(root, fleet_home, facts.fab_home, RISKY).map_err(Fault)?.as_array().into_iter().flatten() {
+    let risky_next = format!("Next: fab settings set {RISKY} KIND=PATTERN --replace --project {name} --because TEXT (or fab settings revert {RISKY} --project {name} --because TEXT)");
+    let risky = own(root, fleet_home, facts.fab_home, RISKY).map_err(|why| Fault(format!("{why}. {risky_next}")))?;
+    let Some(words) = risky.as_array() else {
+        return Err(Fault(format!("project {name}: {RISKY} holds {risky}, which is neither a list nor a valid add/drop delta. {risky_next}")));
+    };
+    for word in words {
         let Some((kind, path)) = word.as_str().and_then(|w| w.split_once('=')) else {
             return Err(Fault(format!("project {name}: {RISKY} holds {word}, which is no KIND=PATTERN. Next: fab settings set {RISKY} --drop {word} --project {name} --because TEXT")));
         };
@@ -303,9 +313,10 @@ pub(super) struct ByGate {
     pub url: String,
 }
 
-/// What the look for keys said of this commit.
-pub(super) fn looked(store: &Path, commit: &Oid) -> PathBuf {
-    store.with_extension("gate").join(format!("{commit}.keys.txt"))
+/// What the look for keys said of a change, by the tree it was seen in: its answer stands for that tree, and a second try to
+/// enter, after its reader's yes, merges to another commit of it.
+pub(super) fn looked(store: &Path, tree: &Oid) -> PathBuf {
+    store.with_extension("gate").join(format!("{tree}.keys.txt"))
 }
 
 impl ByGate {
@@ -318,7 +329,7 @@ impl ByGate {
             Ok((false, said)) => (Answer::Failed, said),
             Err(why) => (Answer::NotAnswered(format!("the look for keys did not end: {why}")), why),
         };
-        let kept = looked_at(&self.store, &ask.place.commit, &said);
+        let kept = looked_at(&self.store, &ask.place.tree, &said);
         Proof { answer, runner: KEYS.into(), job: kept.unwrap_or_default(), ended_ms: next::proof(ask, Answer::Passed).ended_ms, ..began }
     }
 
@@ -373,8 +384,8 @@ impl ByGate {
 }
 
 /// Keeps the words of a look, and names their file.
-fn looked_at(store: &Path, commit: &Oid, said: &str) -> Option<String> {
-    let at = looked(store, commit);
+fn looked_at(store: &Path, tree: &Oid, said: &str) -> Option<String> {
+    let at = looked(store, tree);
     // fail-open-allow: the answer stands without its words, and is then said without a place
     std::fs::create_dir_all(at.parent()?).ok()?;
     std::fs::write(&at, said).ok()?;

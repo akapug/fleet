@@ -2,6 +2,7 @@ package commandhelp
 
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ type catalogDoc struct {
 }
 
 func readCatalog(t *testing.T) catalogDoc {
-	dir := filepath.Join("..", "..", "..", "fleetd")
+	dir := filepath.Join(testdir.Dir(t), "fleetd")
 	raw, err := os.ReadFile(filepath.Join(dir, "defaults.json"))
 	if err != nil {
 		t.Fatal(err)

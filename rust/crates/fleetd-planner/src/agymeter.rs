@@ -294,7 +294,7 @@ pub fn parse_orca_list(doc: &Value, configured: &[String], bucket: &str) -> Resu
 
 /// Run `orca account list --json` (falling back to `orca account list --agent antigravity --json` if needed) via `exec`,
 /// returning both the raw JSON document and the parsed `OrcaListing` for `bucket` so sibling buckets reuse the same read.
-fn orca_list_with_doc(exec: &agy::ExecFn, orca_exe: &str, timeout_s: f64, configured: &[String], bucket: &str) -> Result<(Value, OrcaListing), String> {
+pub(crate) fn orca_list_with_doc(exec: &agy::ExecFn, orca_exe: &str, timeout_s: f64, configured: &[String], bucket: &str) -> Result<(Value, OrcaListing), String> {
     let exe = if orca_exe.trim().is_empty() { "orca" } else { orca_exe.trim() };
     let cwd = user_home();
     let full_argv = [exe.to_owned(), "account".into(), "list".into(), "--json".into()];
@@ -550,10 +550,10 @@ fn carry_extra_shared_home(
     RowNote { source: None, why: Some(format!("{why}; {}", other_login(home_name, other_name))) }
 }
 
-type RowNotes = BTreeMap<String, RowNote>;
-type ExtraNotes = BTreeMap<String, RowNotes>;
+pub(crate) type RowNotes = BTreeMap<String, RowNote>;
+pub(crate) type ExtraNotes = BTreeMap<String, RowNotes>;
 
-fn reread_old_with_extras(
+pub(crate) fn reread_old_with_extras(
     exec: &agy::ExecFn,
     s: &Settings,
     kept: Option<(&Value, f64)>,
@@ -566,7 +566,7 @@ fn reread_old_with_extras(
     let (binary, bucket) = (s.text("autoswitch.agy_binary"), s.text("autoswitch.agy_weekly_bucket"));
     let timeout = s.number("autoswitch.agy_usage_timeout_s").unwrap_or(60.0);
     let reset_s = s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
-    let frac = s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02);
+    let frac = AGY_SAME_ACCOUNT_FRACTION;
     let mut notes = BTreeMap::new();
     let mut extra_notes: BTreeMap<String, BTreeMap<String, RowNote>> =
         extras.keys().map(|k| (k.clone(), BTreeMap::new())).collect();
@@ -600,7 +600,7 @@ fn reread_old_with_extras(
         if let Some(r) = kept_primary.filter(|_| kept_has_buckets) {
             let ident = weekly_identity(&r.to_reading());
             let other = listing.accounts.iter().filter(|b| b.id != a.id).find(|b| {
-                let theirs = listing.readings.get(&b.id).and_then(|g| g.as_ref().ok()).filter(|rb| orca_old(b, rb, now, bound).is_none());
+                let theirs = listing.readings.get(&b.id).and_then(|g| g.as_ref().ok());
                 ident.as_ref().zip(theirs.and_then(|rb| weekly_identity(&rb.to_reading())))
                     .is_some_and(|(x, y)| same_login(x, &y, reset_s, frac))
             });
@@ -717,7 +717,7 @@ fn reread_old_with_extras(
             Ok(r) => {
                 let ident = weekly_identity(&r.to_reading());
                 let other = listing.accounts.iter().filter(|b| b.id != a.id).find(|b| {
-                    let theirs = listing.readings.get(&b.id).and_then(|g| g.as_ref().ok()).filter(|rb| orca_old(b, rb, now, bound).is_none());
+                    let theirs = listing.readings.get(&b.id).and_then(|g| g.as_ref().ok());
                     ident.as_ref().zip(theirs.and_then(|rb| weekly_identity(&rb.to_reading())))
                         .is_some_and(|(x, y)| same_login(x, &y, reset_s, frac))
                 });
@@ -936,10 +936,14 @@ fn kept_home(kept: Option<(&Value, f64)>, a: &OrcaAccount, home: &str, bucket: &
     })
 }
 
+/// Maximum difference in weekly remaining fraction (0..1) between two agy accounts sharing bucket reset instants
+/// for them to be treated as one login.
+pub const AGY_SAME_ACCOUNT_FRACTION: f64 = 0.02;
+
 /// What one account's reading says about WHICH login it is: its Orca account ID (when exposed), every bucket's
 /// reset instant, and the weekly fraction. Two configured accounts with the same account ID, OR whose readings
-/// agree on every reset instant they both read and whose fractions agree within
-/// `autoswitch.agy_same_account_fraction`, are ONE login signed in twice.
+/// agree on every reset instant they both read and whose fractions agree within [`AGY_SAME_ACCOUNT_FRACTION`], are
+/// ONE login signed in twice.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Identity {
     pub account_id: Option<String>,
@@ -1038,7 +1042,7 @@ fn record_account_names(s: &Settings, doc: &Value) -> Vec<String> {
 pub fn logins(s: &Settings, doc: &Value) -> Vec<Vec<String>> {
     let names = record_account_names(s, doc);
     let reset_s = s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
-    let frac = s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02);
+    let frac = AGY_SAME_ACCOUNT_FRACTION;
     let rows: BTreeMap<&str, &Value> = doc["accounts"]
         .as_array()
         .into_iter()
@@ -1241,8 +1245,9 @@ pub fn room_from_doc(doc: &Value, s: &Settings, now: f64) -> Option<RoomReading>
     if read == 0 {
         return None;
     }
-    let per = s.number("capacity.agy_lanes_per_100pct").unwrap_or(10.0).max(0.0);
-    let cap = s.number("capacity.agy_lanes_max").unwrap_or(20.0).max(0.0);
+    const AGY_LANES_PER_100PCT: f64 = 10.0;
+    let per = AGY_LANES_PER_100PCT;
+    let cap = 20.0_f64;
     let lanes = (left * per).floor().min(cap).max(0.0) as u64;
     let total_accts: usize = groups.iter().map(Vec::len).sum();
     let why = format!(
@@ -1678,7 +1683,7 @@ pub(crate) fn meter_pace(
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
     // with_history cuts at a dated refill. Otherwise require a real jump, even for a correction
     // back to full. Apply the threshold at read time so existing histories recover too.
-    let jump = s.number("capacity.runway_min_refill_pct").unwrap_or(5.0) / 100.0;
+    let jump = 5.0 / 100.0;
     if let Some(cut) = points.windows(2).rposition(|w| w[1].1 > w[0].1 && w[1].1 >= w[0].1 + jump) {
         points.drain(..=cut);
     }
@@ -1774,10 +1779,10 @@ fn with_history_window(mut doc: Value, prev: Option<&Value>, s: &Settings, now: 
                 // A full, untouched login continually reports a full window from the read, not a dated refill.
                 if let (Some(last), Some(point), Some(reset)) = (old, samples.last(), row["resets_at"].as_f64()) {
                     let window = last.get("history_window").unwrap_or(last);
-                    let tolerance = s.number("evenpace.reset_tolerance_s").unwrap_or(300.0);
+                    let tolerance = crate::publisher::RESET_TOLERANCE_S;
                     if let (Some(prior_reset), Some(t)) = (window["resets_at"].as_f64(), newest) {
                         let rolling = point[1].as_f64() == Some(1.0) && prior_reset - t >= window_min * 60.0 - tolerance;
-                        if !rolling && reset > at && prior_reset > t && reset > prior_reset + tolerance {
+                        if !rolling && reset > at && prior_reset > t && (reset - prior_reset).abs() > tolerance {
                             samples.clear();
                         }
                     }

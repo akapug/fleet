@@ -13,6 +13,9 @@ pub const LIVE_LINK: &str = "live";
 /// The estate's folder of releases, one per commit.
 pub const RELEASES_DIR: &str = "releases";
 
+/// The estate's folder of releases that are tried before they are taken.
+pub const STAGING_RELEASES_DIR: &str = "releases-staging";
+
 pub fn expand(raw: &str, global: &Path) -> PathBuf {
     let fleet = global.parent().unwrap_or(global);
     let text = raw.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &fleet.to_string_lossy());

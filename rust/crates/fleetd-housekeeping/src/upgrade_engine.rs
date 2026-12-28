@@ -36,8 +36,14 @@ use crate::CommandOutput;
 pub const SITE_KEY: &str = "upgrades.site";
 /// Hours a release must have been out before it is installed by itself.
 pub const MIN_AGE_KEY: &str = "upgrades.min_age_hours";
-pub const DOWNLOAD_MB_KEY: &str = "upgrades.download_max_mb";
-pub const DOWNLOAD_S_KEY: &str = "upgrades.download_timeout_s";
+/// Timeout in seconds for one program download or npm install.
+pub const DOWNLOAD_TIMEOUT_S: i64 = 300;
+/// Maximum size in MiB of one downloaded release package.
+const DOWNLOAD_MAX_MB: u64 = 600;
+/// Timeout in seconds for one upstream release metadata fetch.
+const FETCH_TIMEOUT_S: i64 = 45;
+/// Maximum response size in bytes for one upstream release metadata fetch.
+const FETCH_MAX_BYTES: usize = 2_097_152;
 
 pub const USAGE: &str = "usage: fleet upgrades [--json] | fleet upgrades run NAME [VERSION] | fleet upgrades back NAME";
 /// Our own folder beside the program: the same disk, so a rename out of it is atomic.
@@ -53,6 +59,8 @@ const KEPT_COPIES: usize = 2;
 const SEEN_MAX: usize = 20;
 /// Versions of one program whose changelog readings the book keeps at once.
 const READINGS_MAX: usize = 16;
+/// The longest the installed cv may take over the trial's own conversation, its wait for the hub's read lock included.
+const FORMATS_S: Duration = Duration::from_secs(20);
 /// Seconds one prompt of the aside trial may take before it is a named failure.
 const TRIAL_CALL_S: Duration = Duration::from_secs(180);
 const NO_ROUTE: &str = "no free model route; the program did start in a scratch HOME and answer its version, and nothing else was tried";
@@ -962,8 +970,8 @@ impl<'a> Engine<'a> {
         })?;
         let ask = Ask {
             get,
-            timeout_s: settings.int("upstream_watch.fetch_timeout_s").clamp(1, 600),
-            max: settings.int("upstream_watch.fetch_max_bytes").clamp(4096, 16_777_216) as usize,
+            timeout_s: FETCH_TIMEOUT_S,
+            max: FETCH_MAX_BYTES,
         };
         Ok(Engine { global, settings, ask, download, now_s, book: Book::read(global)?, _one: one })
     }
@@ -1080,7 +1088,7 @@ impl<'a> Engine<'a> {
 
     /// How long one fetch of a program may take, npm's own included.
     fn limit(&self) -> Duration {
-        Duration::from_secs(self.settings.int(DOWNLOAD_S_KEY).clamp(1, 3000) as u64)
+        Duration::from_secs(DOWNLOAD_TIMEOUT_S as u64)
     }
 
     /// Look at one program, and take it to a newer release when every condition holds. `newest` is what its release source
@@ -1245,7 +1253,7 @@ impl<'a> Engine<'a> {
         }
 
         let file = get.join("file");
-        let max = self.settings.int(DOWNLOAD_MB_KEY).clamp(1, 4096) as u64 * 1024 * 1024;
+        let max = DOWNLOAD_MAX_MB * 1024 * 1024;
         (self.download)(&url, &file, max, self.limit()).map_err(later)?;
         if fs::symlink_metadata(&file).map_or(true, |m| !m.is_file() || m.len() > max) {
             return Err(later(format!("the download is no file, or over {} MB", max / 1024 / 1024)));
@@ -1354,10 +1362,6 @@ impl<'a> Engine<'a> {
         self.book.of(name).get("last").and_then(|l| l.get("at")).and_then(Value::as_i64).unwrap_or(0)
     }
 
-    pub fn global(&self) -> &Path {
-        self.global
-    }
-
     /// The standing reading for one version of one program (`book.readings[name][version]`), for the install gate.
     fn reading(&self, name: &str, version: &str) -> Option<Value> {
         self.book.of(name).get("readings")?.get(version).cloned()
@@ -1386,7 +1390,7 @@ impl<'a> Engine<'a> {
         }
         // Already started aside and still no route: nothing new to learn, so nothing is fetched again.
         let started = prior.as_ref().and_then(|n| n.trial.clone()).filter(|t| t.why == NO_ROUTE && dep.mode == "auto" && self.trial_route().is_none());
-        let trial = kept.or(started).or_else(|| self.trial(dep, newest, in_time));
+        let trial = kept.or(started).or_else(|| self.trial(dep, have, newest, in_time));
         let fetched = (self.ask.get)(changes_at, self.ask.timeout_s, self.ask.max);
         let mut notes = Vec::new();
         match fetched {
@@ -1445,7 +1449,7 @@ impl<'a> Engine<'a> {
     }
 
     /// The row's aside trial of `version`, when it names one: `claude` today. None for a row that names none.
-    fn trial(&self, dep: &DependencySpec, version: &str, in_time: bool) -> Option<crate::changes::Trial> {
+    fn trial(&self, dep: &DependencySpec, have: &str, version: &str, in_time: bool) -> Option<crate::changes::Trial> {
         let kind = dep.trial.as_deref()?;
         if dep.mode != "auto" {
             return Some(crate::changes::Trial::not_tried("fleet installs nothing here"));
@@ -1454,7 +1458,7 @@ impl<'a> Engine<'a> {
             return Some(crate::changes::Trial::not_tried("the pass is out of time for a trial"));
         }
         Some(match kind {
-            "claude" => self.trial_claude(dep, version),
+            "claude" => self.trial_claude(dep, have, version),
             other => crate::changes::Trial::not_tried(format!("the row names a trial fleet does not know ({other})")),
         })
     }
@@ -1463,8 +1467,9 @@ impl<'a> Engine<'a> {
     /// HOME and CLAUDE_CONFIG_DIR — one probe hook in a settings.json of its own, not ours — against a model on our own
     /// machines ([`Self::trial_route`]; no account, no key, no login, no agent's folder). With none, no model is asked.
     /// It passes when it answers one prompt, a tool call reaches the hook, and `--resume` finds that conversation.
+    /// A pass also names the record types the installed cv does not know ([`cv_formats`]); those never fail it.
     // writes: fleet's own
-    fn trial_claude(&self, dep: &DependencySpec, version: &str) -> crate::changes::Trial {
+    fn trial_claude(&self, dep: &DependencySpec, have: &str, version: &str) -> crate::changes::Trial {
         if !crate::upgrades::valid_dep_name(&dep.name) {
             return crate::changes::Trial::failed("unsafe dependency name");
         }
@@ -1515,7 +1520,11 @@ impl<'a> Engine<'a> {
         }
         let resumed = self.trial_call(&start, &["-p", "--resume", &session, "--strict-mcp-config", "--mcp-config", &dir.join("mcp.json").display().to_string(), "Reply with the single word: ready. Run nothing."], &dir, &base_url, &model);
         match resumed {
-            Ok(out) if !out.trim().is_empty() => crate::changes::Trial::pass(&model),
+            Ok(out) if !out.trim().is_empty() => {
+                // What the kept trial of the version that stands already named is not new with this one.
+                let known = self.reading(&dep.name, have).and_then(|r| serde_json::from_value::<Vec<String>>(r["trial"]["unknown"].clone()).ok()).unwrap_or_default();
+                with_formats(crate::changes::Trial::pass(&model), cv_formats(&dir, &search_path()), &known)
+            }
             Ok(_) => crate::changes::Trial::failed("--resume answered nothing"),
             Err(why) => crate::changes::Trial::failed(format!("--resume did not find the conversation: {why}")),
         }
@@ -1566,6 +1575,65 @@ impl<'a> Engine<'a> {
             trial_port_answers(at).then(|| (base.to_owned(), model.to_owned()))
         })
     }
+}
+
+/// The record types the installed cv (`cv` on `path`) marks new in the trial's own scratch conversation, by name only:
+/// nothing it prints besides a type's name is kept. Err says in one short word why there is no answer.
+fn cv_formats(dir: &Path, path: &std::ffi::OsStr) -> Result<Vec<String>, String> {
+    let cv = fleetd_seats::recipe::executable_on_path("cv", path, Path::new("/")).ok_or("no cv is installed")?;
+    let bin = cv.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let mut cmd = Command::new(&cv);
+    cmd.args(["formats", "--harness", "claude", "--recent", "5", "--json", "--frozen"]);
+    cmd.env_clear()
+        .env("HOME", dir.join("home"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("CLUSTERVISION_HOME", dir.join("cv"))
+        .env("TMPDIR", dir.join("tmp"))
+        .env("PATH", format!("{bin}:/usr/bin:/bin"))
+        .env("LANG", "C.UTF-8")
+        // The hub's cv takes turns at one read lock: give up before our own limit does.
+        .env("CV_LOCK_WAIT_S", "15")
+        .current_dir(dir);
+    let ran = bounded(&mut cmd, None, FORMATS_S).map_err(|_| "it did not start")?;
+    match ran.code() {
+        Some(0) => {}
+        Some(code) => return Err(format!("it ended with {code}")),
+        None => return Err(format!("it gave no answer in {} s", FORMATS_S.as_secs())),
+    }
+    let shape = || "its answer has another shape".to_owned();
+    let said: Value = serde_json::from_str(&ran.out_text()).map_err(|_| shape())?;
+    let claude = &said["harnesses"]["claude"];
+    if claude["sessions"].as_u64().ok_or_else(shape)? == 0 {
+        return Err("it read no conversation".into());
+    }
+    let mut new = Vec::new();
+    for (name, record) in claude["records"].as_object().ok_or_else(shape)? {
+        // A type's name is a short plain word; anything else could carry a path or a conversation's text.
+        let plain = name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-:".contains(c));
+        if record["new"].as_bool().ok_or_else(shape)? && plain {
+            new.push(name.clone());
+        }
+    }
+    Ok(new)
+}
+
+/// A passed trial's note with what cv said: the types not in `known` are named, and all of them are kept on the trial.
+fn with_formats(mut trial: crate::changes::Trial, found: Result<Vec<String>, String>, known: &[String]) -> crate::changes::Trial {
+    match found {
+        Ok(found) => {
+            let new: Vec<&str> = found.iter().filter(|name| !known.contains(name)).map(String::as_str).collect();
+            if !new.is_empty() {
+                trial.why = format!("{}; record types cv does not know: {}", trial.why, new.join(", "));
+            }
+            trial.unknown = found;
+        }
+        Err(why) => {
+            trial.why = format!("{}; cv formats not run: {why}", trial.why);
+            // No answer now takes nothing away from what the next version is held against.
+            trial.unknown = known.to_vec();
+        }
+    }
+    trial
 }
 
 /// Whether a TCP connect to `host:port` answers inside a third of a second: the engine is up, whatever it serves next.
@@ -1869,5 +1937,24 @@ mod note_release_tests {
         assert_eq!(third.trial.as_ref().unwrap().result, "not_tried");
         assert_eq!(third.trial.as_ref().unwrap().why, *second_why);
         let _ = fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn a_passed_trial_names_the_record_types_new_since_the_installed_version() {
+        let dir = scratch("formats");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let answer = json!({"harnesses": {"claude": {"sessions": 1, "records": {
+            "old-one": {"new": true, "first_seen": "/a/path"}, "zz-new": {"new": true}, "known-by-cv": {"new": false}, "has/a/path": {"new": true}}}}});
+        fs::write(bin.join("cv"), format!("#!/bin/sh\necho '{answer}'\n")).unwrap();
+        fs::set_permissions(bin.join("cv"), fs::Permissions::from_mode(0o755)).unwrap();
+        let pass = crate::changes::Trial::pass("m");
+        let trial = with_formats(pass.clone(), cv_formats(&dir, bin.as_os_str()), &["old-one".to_owned()]);
+        assert_eq!(trial.result, "pass");
+        assert_eq!(trial.why, format!("{}; record types cv does not know: zz-new", pass.why));
+        assert_eq!(trial.unknown, ["old-one", "zz-new"]);
+        let none = with_formats(pass.clone(), cv_formats(&dir, dir.join("empty").as_os_str()), &[]);
+        assert_eq!((none.result.as_str(), none.why), ("pass", format!("{}; cv formats not run: no cv is installed", pass.why)));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -28,5 +28,10 @@ rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks
 once_cell = { version = "=1.21.4", default-features = false, features = ["std"] }
 toml = "=0.8.23"
 
+[features]
+test-support = []
+
 [dev-dependencies]
+# Integration tests inject observations directly, never through the daemon socket.
+fleetd-fab = { path = ".", features = ["test-support"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

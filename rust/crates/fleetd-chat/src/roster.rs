@@ -123,6 +123,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     out
 }
 
+/// own-stamp: a checked ns fold, settled past ROSTER_RACY_NS of its own
 fn settled_meta_stamp(meta: &fs::Metadata) -> Option<crate::statkey::Stamp> {
     use std::os::unix::fs::MetadataExt;
     let mtime_ns = meta.mtime().checked_mul(1_000_000_000)?.checked_add(meta.mtime_nsec())?;
@@ -354,6 +355,15 @@ pub fn canonical_keys(seat: &str, rows: &Rows) -> Vec<String> {
     rows.keys().filter(|k| k.to_lowercase() == want).cloned().collect()
 }
 
+/// The one look a name gets before anything is sent to it: `None` when the roster itself cannot be read, else whether the roster holds that seat under any spelling.
+pub fn on_roster(store: &ChatStore, seat: &str) -> Option<bool> {
+    let (rows, failed) = roster_checked_shared(store);
+    if failed {
+        return None;
+    }
+    Some(!canonical_keys(seat, &rows).is_empty())
+}
+
 /// roster.py seat_row: the one row this identity owns under any spelling, else None.
 pub fn seat_row<'a>(seat: &str, rows: &'a Rows) -> Option<&'a Rows> {
     match canonical_keys(seat, rows).as_slice() {
@@ -548,9 +558,6 @@ pub(crate) fn join_held_with(
     Ok(typed_entry(seat, row))
 }
 
-pub fn disown(store: &ChatStore, seat: &str) -> Result<RosterEntry> {
-    disown_held(store, seat, roster_write(store, seat, RosterAuthority::Local, None)?)
-}
 
 pub(crate) fn disown_held(store: &ChatStore, seat: &str, mut write: RosterWrite) -> Result<RosterEntry> {
     let key = canonical_keys(seat, &write.rows)
@@ -672,13 +679,13 @@ pub(crate) fn rename_held(store: &ChatStore, old_seat: &str, new_seat: &str, mut
 
 /// Use the same locked roster snapshot checked before the journal write.
 fn publish_rename(store: &ChatStore, rows: &mut Rows, old_key: String, old_seat: &str, new_seat: &str) -> Result<()> {
-    let mut row = match rows.remove(&old_key).and_then(|v| v.as_object().cloned()) {
-        Some(row) => row,
-        None => serde_json::Map::new(),
-    };
+    // No row, none written: a row that holds no enrolment refuses the seat's first join (nativejoin::decide).
+    let Some(mut row) = rows.remove(&old_key).and_then(|v| v.as_object().cloned()) else { return Ok(()) };
     // roster.py RENAME_ALIAS_FIELD: {old, at, until, prior}; `prior` carries open hops under their own expiry so a
     // second rename inside a window never cancels the first.
-    let seconds = store.settings().number("chat.join_rename_alias_s");
+    /// Seconds a renamed seat's old name stays aliased on chat join.
+    const JOIN_RENAME_ALIAS_S: f64 = 86_400.0;
+    let seconds = JOIN_RENAME_ALIAS_S;
     let now = crate::readop::now_epoch();
     if seconds > 0.0 {
         let prior = rename_aliases(Some(&row), now)

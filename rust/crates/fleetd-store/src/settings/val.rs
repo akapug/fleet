@@ -86,14 +86,6 @@ pub fn is_exact_int(v: &Value) -> bool {
     matches!(v, Value::Int(_))
 }
 
-pub fn is_finite_number(v: &Value) -> bool {
-    match v {
-        Value::Int(_) => true,
-        Value::Float(f) => f.is_finite(),
-        _ => false,
-    }
-}
-
 pub fn as_list(v: &Value) -> Option<&[Value]> {
     match v {
         Value::Array(xs) => Some(xs),

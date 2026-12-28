@@ -124,6 +124,19 @@ pub(crate) fn pair_partner(store: &ChatStore, settings: &Settings, room: &str, s
     rows.keys().find(|n| !recipient_matches(n, sender) && crate::deliverable::room_for(n, sender) == room).cloned()
 }
 
+/// Is `seat` down: its own record names a program the OS process table does not hold. The one proof duty 2's verdict
+/// ladder stands on for a recorded process (`fleetd_seats::wake::rebind::pid_gone`, the reader of the record's
+/// `session_pid`), reached here because no seat side is bound to a store writer. A record naming no process, a seat on
+/// another node, or a process table that will not read answers NOTHING: a route never lets UNKNOWN stand in for Gone,
+/// and a live seat is never passed over for a reading that did not read.
+pub(crate) fn down(store: &ChatStore, seat: &str) -> bool {
+    use fleetd_seats::wake::rebind;
+    let record = record_of(store, seat);
+    record.get("session_pid").and_then(Value::as_i64).is_some_and(|pid| pid > 0)
+        && fleetd_seats::census::remote_node(&Value::Object(record.clone())).is_none()
+        && rebind::pid_gone(std::path::Path::new("/proc"), &record).is_some()
+}
+
 /// The seat whose own DM lane `lane` is: the row's `dm`, one of its `to` names, or a roster seat whose lane it is.
 fn lane_owner(store: &ChatStore, lane: &str, row: &ChatRow) -> Option<String> {
     let named = row.extra.get("dm").and_then(Value::as_str).map(str::to_owned).into_iter().chain(row.to.iter().flatten().cloned());
@@ -145,7 +158,7 @@ pub(crate) fn stamp(store: &ChatStore, lane: &str, row: &mut ChatRow, now: f64) 
     }
     let settings = store.settings();
     let sender = row.from.clone();
-    let route = |seat: &str| target(store, &settings, seat, &sender, now, &|| record_of(store, seat), &|_| false);
+    let route = |seat: &str| target(store, &settings, seat, &sender, now, &|| record_of(store, seat), &|c| down(store, c));
     if lane.starts_with(DM_PREFIX) {
         let Some(seat) = lane_owner(store, lane, row).filter(|s| !recipient_matches(s, &sender)) else { return Vec::new() };
         let Some(to) = route(&seat) else { return Vec::new() };

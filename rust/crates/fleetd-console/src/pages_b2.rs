@@ -1,4 +1,4 @@
-//! Dispatcher and shared owner-door helpers for Batch 2 console pages (`plan`, `projects`, `pulse`, `quota`, `roster`, `seats`, `sensors`, `sessions`, `settings`, `signing`, `slice`, `team`, `trace`, `whispers`, `work`).
+//! Dispatcher and shared owner-door helpers for Batch 2 console pages (`plan`, `projects`, `quota`, `roster`, `seats`, `sensors`, `sessions`, `settings`, `signing`, `team`, `work`).
 
 use crate::backing::PageData;
 use crate::render::esc;
@@ -6,8 +6,7 @@ use serde_json::{Map, Value};
 
 pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>, work_default: &str) -> Option<String> {
     match page_key {
-        "sensors" => Some(crate::pages_sensors_util::draw_sensors(data, query)),
-        "roster" | "team" | "seats" | "trace" => Some(crate::pages_people_trace::draw(page_key, data, door, query)),
+        "roster" | "team" | "seats" => Some(crate::pages_people_trace::draw(data, door, query)),
         // The "Who can take it" tab reads its own source, so it stands when the task list does not.
         "work" if data.state != "unknown" || data.facts.contains_key("plan") => Some(crate::work_page::draw(data, door, query, work_default)),
         "capacity" if data.state != "unknown" => Some(crate::capacity_page::draw(data, door, query)),
@@ -17,14 +16,14 @@ pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &
             Some(crate::look_supply::unread_page(page_key, "/work", &list, data, query))
         }
         "capacity" => Some(crate::look_supply::unread_page(page_key, "/capacity", "", data, query)),
-        "projects" | "pulse" => Some(crate::pages_ops_supply::draw(page_key, data, door, query)),
-        "settings" | "slice" | "whispers" => Some(crate::pages_tail::draw(page_key, data, door, query)),
+        "projects" => Some(crate::pages_ops_supply::draw(page_key, data, door, query)),
+        "settings" => Some(crate::pages_tail::draw(page_key, data, door, query)),
         _ => None,
     }
 }
 
 /// What a page says in the place of its write controls when the reader has no door: not signed in, or on another machine.
-pub(crate) const READS_ONLY: &str = "This page only reads until you sign in: press Request approval where a page shows it, or run <code>fleet door</code> on the computer fleet runs on.";
+pub(crate) const READS_ONLY: &str = "This page only reads until you sign in: press Sign in where a page shows it, or run <code>fleet door</code> on the computer fleet runs on.";
 
 /// A write control: a link onto the owner door's own origin, or nothing when the reader has no door.
 /// The link that opens one of the owner's forms (crate::owner_forms), where he may press it.
@@ -88,15 +87,6 @@ pub(crate) fn val_str(v: &Value) -> String {
         Value::Array(a) => a.iter().map(val_str).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "),
         Value::Object(_) => v.to_string(),
     }
-}
-
-pub(crate) fn kept_query(query: &Map<String, Value>, drop: &[&str]) -> String {
-    let mut parts: Vec<String> = query.iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "tab" | "format") && !drop.contains(&k.as_str()))
-        .filter_map(|(k, v)| { let s = val_str(v); (!s.is_empty()).then(|| format!("{}={}", qenc(k), qenc(&s))) })
-        .collect();
-    parts.sort();
-    parts.join("&")
 }
 
 /// `rows` is every row the window reads: on a page that shows only the first of them, the count is the first, not the whole.

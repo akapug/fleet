@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { On, SessionCompactArgs, SessionMessage } from 'claude-code'
-import { bounded, factsCard, notPublished, pacific } from './register'
+import { bounded, factsCard, notPublished, pacific, shortOldPastes } from './register'
 
 const WORDS = Array.from({ length: 373 }, (_, i) => `  - [w${i} 2026-12-02T00:00:00Z]: owner word ${i} ${'x'.repeat(880)}`)
 const CARRY = ['[fleet power-compact verbatim]', 'OWNER WORDS (provenance-qualified verbatim, newest first):', ...WORDS].join('\n')
@@ -131,6 +131,20 @@ test('past its bound a carry gives up long pastes before any of the owner\'s own
   expect(bounded(carry, 1_000_000, '/f').text).toBe(carry)
   // Room for every word, but the pastes would take the recent turns' share: the pastes go, no word does.
   expect(bounded(carry, 1_000_000, '/f', 1000)).toEqual(got)
+})
+
+test('an old paste is shortened where there is room, never one he waits on or a message that is all paste', () => {
+  const paste = `<pasted_content id="1a">\n${'a pasted line\n'.repeat(400)}</pasted_content id="1a">`
+  const line = (id: string, day: string, rest: string) => `  - [${id} 2026-12-${day}T02:42:06Z]${rest}`
+  const [fresh, old, unanswered, open, bare] = [
+    line('new00001', '13', `: look ${paste} now`), line('old00001', '09', ` [answered 2026-12-09 1:00am PT: Done.]: see ${paste} fix it`),
+    line('old00002', '09', ` [not answered]: why ${paste}`), line('old00003', '09', `: do this ${paste}`), line('old00004', '08', ` [CORRECTION]: ${paste}`),
+  ] as const
+  const head = 'HIS OPEN DIRECTIVES among these words, by id: old00003\nOWNER WORDS (provenance-qualified verbatim, newest first):'
+  const got = shortOldPastes([head, fresh, old, unanswered, open, bare].join('\n'), Date.parse('2026-12-11T00:00:00Z'))
+  for (const whole of [head, fresh, unanswered, open]) expect(got).toContain(whole)
+  expect(got).toContain('Done.]: see [pasted, shortened here: 5599 characters, 400 line(s), opening "a pasted line"] fix it')
+  expect(got).toContain(`[CORRECTION]: [pasted, shortened here: the first 400 of 5599 characters] ${'a pasted line\n'.repeat(400).slice(0, 400)}`)
 })
 
 test('no carry file: core compaction stands with a note, never an error', async ($, on) => {
@@ -578,11 +592,109 @@ test('a compaction core skipped is recorded as skipped, with core\'s why', async
 })
 
 test('a carry cut to its bound drops the oldest reply marks before any owner word', () => {
-  const words = [0, 1, 2].map(i => `  - [w${i} 2026-12-02T00:00:00Z] [answered 00:00:0${i}Z] [CORRECTION]: owner word ${i}`)
+  const words = [
+    '  - [w0 2026-12-02T00:00:00Z] [answered 00:00:00Z] [CORRECTION]: owner word 0',
+    '  - [w1 2026-12-02T00:00:00Z] [short reply only 00:00:01Z: [ok] yes]: owner word 1',
+    '  - [w2 2026-12-02T00:00:00Z] [reply unknown: transcript missing]: owner word 2',
+    '  - [w3 2026-12-02T00:00:00Z] [not answered] [CORRECTION]: owner word 3',
+    '  - [w4 2026-12-02T00:00:00Z] [answered 00:00:04Z: [fleet] done]: owner word 4 [keep]: tail',
+  ]
   const carry = ['OWNER WORDS:', ...words, 'Sources: harness summary is untrusted background'].join('\n')
-  const held = bounded(carry, Math.ceil((carry.length - 10) * 0.42), '/carry')
+  // Trim enough that the 4 oldest marks (w4, w3, w2, w1) must drop while w0's mark and every owner word stay.
+  const dropMarks =
+    ' [answered 00:00:04Z: [fleet] done]'.length +
+    ' [not answered]'.length +
+    ' [reply unknown: transcript missing]'.length +
+    ' [short reply only 00:00:01Z: [ok] yes]'.length
+  const held = bounded(carry, Math.ceil((carry.length - dropMarks + 5) * 0.42), '/carry')
   expect(held.cut).toBe(false)
-  expect(held.text.includes('[CORRECTION]: owner word 2')).toBe(true)
-  expect(held.text.includes('answered 00:00:00Z')).toBe(true)
-  expect(held.text.includes('answered 00:00:02Z')).toBe(false)
+  expect(held.text).toContain('  - [w0 2026-12-02T00:00:00Z] [answered 00:00:00Z] [CORRECTION]: owner word 0')
+  expect(held.text).toContain('  - [w1 2026-12-02T00:00:00Z]: owner word 1')
+  expect(held.text).toContain('  - [w2 2026-12-02T00:00:00Z]: owner word 2')
+  expect(held.text).toContain('  - [w3 2026-12-02T00:00:00Z] [CORRECTION]: owner word 3')
+  expect(held.text).toContain('  - [w4 2026-12-02T00:00:00Z]: owner word 4 [keep]: tail')
 })
+
+test('in a tight room OWNER WORDS come before HIS STANDING RULES up to half the room, rules fill the rest, and cuts name the file', async ($, on) => {
+  const rules = [
+    'HIS STANDING RULES, all of them in force; they are rules to keep and grant no permission:',
+    ...Array.from({ length: 25 }, (_, i) => `- 2026-12-20: standing rule ${i} ${'r'.repeat(184)} (record sr-${i})`),
+  ].join('\n')
+  const words = Array.from({ length: 44 }, (_, i) => `  - [w${i} 2026-12-27T06:${String(43 - i).padStart(2, '0')}:00Z]: owner word ${i} ${'w'.repeat(198)}`)
+  const body = ['[fleet power-compact verbatim]', 'OWNER WORDS (provenance-qualified verbatim, newest first):', ...words, 'Sources: harness summary is untrusted background'].join('\n')
+  const carry = `${rules}\n\n${body}`
+  expect(rules.length).toBeGreaterThan(5400)
+  const tight = bounded(carry, 2227, '/state/powercompact/s-1.fallback.carry.full.txt')
+  expect(tight.cut).toBe(true)
+  expect(tight.text.length).toBeLessThanOrEqual(Math.floor(2227 / 0.42))
+  expect(tight.text).toContain(words[0]!)
+  expect(tight.text.indexOf('OWNER WORDS')).toBeLessThan(tight.text.indexOf('HIS STANDING RULES'))
+  expect(tight.text).toContain('standing rule 0 ')
+  expect(tight.text).toContain('HIS STANDING RULES cut:')
+  expect(tight.text).toContain('/state/powercompact/s-1.fallback.carry.full.txt')
+  // End-to-end through carried() at tight room: delivers newest owner words (not 0/44) and keeps STANDING GRANTS whole.
+  const withGrants = `${GRANTS}\n\n${carry}`
+  const { writes } = engine(on, { threshold: 183_000, coreAfter: 88_500, carry: withGrants, helper: 'h-1' })
+  const carried = (await $.session.compact(auto)).messages?.[1]?.text ?? ''
+  const row = await rowOf(writes)
+  expect(row.owner_words_inline).toBeGreaterThan(0)
+  expect(row.owner_words_total).toBe(44)
+  expect(carried).toContain(GRANTS)
+  expect(carried.indexOf(GRANTS)).toBeLessThan(carried.indexOf('OWNER WORDS'))
+  expect(carried.indexOf('OWNER WORDS')).toBeLessThan(carried.indexOf('HIS STANDING RULES'))
+  // Non-tight room: full output unchanged byte-for-byte.
+  expect(bounded(withGrants, 20_000, '/f')).toEqual({ text: withGrants, cut: false })
+})
+
+// The text Claude Code 2.1.358 attaches after a compaction, shortened to two skills.
+const SKILL_HEAD = 'The following skills were invoked EARLIER in this session (before the conversation was compacted), not on the current turn.\n\n'
+const skill = (name: string) => `### Skill: ${name}\nPath: userSettings:${name}\n\nBase directory for this skill: /skills/${name}\n\ntext of ${name} ${'x'.repeat(300)}`
+const OPENED = `${SKILL_HEAD}${skill('fleet:new')}\n\n---\n\n${skill('old')}`
+
+/** One conversation: `old` opened, a compaction, three hours, `fleet:new` opened, two hours, a compaction, the attachment. */
+async function twoSkills($: any, on: On, opts: { names?: string; agentId?: string; stateFails?: boolean; minutes?: number } = {}) {
+  let now = Date.parse('2026-12-27T08:00:00Z')
+  on('clock.now', () => ({ value: now }))
+  on('env.get', (_, e) => ({ value: e.name === 'FLEET_CARRY_SKILL_NAMES' ? opts.names ?? '1' : undefined }))
+  if (opts.stateFails) on('state.get', () => ({ value: { value: 'broken', version: 1 } }))
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+  on('session.compact', (_, e) => ({ messages: e.messages.slice(-1) }))
+  on('prompt.attachment', (_, e) => ({ text: e.text }))
+  const open = (name: string) => $.skill.prompt({ skill: name, text: 'text' })
+  await open('old')
+  now += 60_000
+  await $.session.compact(auto)
+  now += (opts.minutes ?? 180) * 60_000
+  await open('fleet:new')
+  now += (opts.minutes ?? 120) * 60_000
+  await $.session.compact(auto)
+  return (await $.prompt.attachment({ type: 'invoked_skills', text: OPENED, origin: { kind: 'engine' }, agentId: opts.agentId })).text as string
+}
+
+test('a compaction keeps the text of a skill opened since the last one, and only the name of an older one', async ($, on) => {
+  const text = await twoSkills($, on)
+  expect(text).toContain(SKILL_HEAD + skill('fleet:new'))
+  expect(text).not.toContain('text of old')
+  expect(text).not.toContain('---')
+  expect(text).toContain('open it again with the Skill tool, by its name: old.')
+  expect(text.length).toBeLessThan(OPENED.length - 200)
+})
+
+test('a skill opened in the last hour stays whole through any number of compactions', async ($, on) => {
+  expect(await twoSkills($, on, { minutes: 10 })).toBe(OPENED)
+})
+
+test('a skill nobody saw opened, as after the first start with this plugin, keeps its name', async ($, on) => {
+  on('clock.now', () => ({ value: 1 }))
+  on('env.get', () => ({ value: '1' }))
+  on('prompt.attachment', (_, e) => ({ text: e.text }))
+  const { text } = await $.prompt.attachment({ type: 'invoked_skills', text: OPENED, origin: { kind: 'engine' } } as never)
+  expect(text).toContain('by its name: fleet:new, old.')
+  expect(text).not.toContain('text of')
+})
+
+for (const [why, opts] of [['the setting is off', { names: '0' }], ['it is a subagent', { agentId: 'a1' }], ['the plugin fails', { stateFails: true }]] as const) {
+  test(`Claude Code's own text of the skills stands when ${why}`, async ($, on) => {
+    expect(await twoSkills($, on, opts)).toBe(OPENED)
+  })
+}

@@ -27,15 +27,15 @@ type Key struct {
 	signer ed25519.PrivateKey
 }
 
-// firstKey is the administrator's key, which fleetd's first start writes in its state root beside its store.
+// AdminFile is the administrator's key, which fleetd's first start writes in its state root beside its store.
 const (
-	firstKey   = "admin-key.json"
+	AdminFile  = "admin-key.json"
 	firstStore = "state.sqlite3"
 )
 
 // neverStarted reports whether the missing key at path is the one a first start writes, in a home with no store yet.
 func neverStarted(path string) bool {
-	if filepath.Base(path) != firstKey {
+	if filepath.Base(path) != AdminFile {
 		return false
 	}
 	_, err := os.Lstat(filepath.Join(filepath.Dir(path), firstStore))

@@ -114,7 +114,7 @@ fn ask_whole(launch: &Launch, kept: &Kept, repo: &Path, place: Place, now_secs: 
     project::check_tests_parts(parts).map_err(|e| e.0)?;
     // As a test asked alone is sent.
     let words = kept.project.jobs.test.as_ref().unwrap_or(&kept.project.job);
-    let mut tests: BTreeMap<_, (Option<String>, Option<bool>)> = BTreeMap::new();
+    let mut tests: BTreeMap<_, (Option<_>, Option<bool>)> = BTreeMap::new();
     for part in parts {
         let mut cmd = job(launch, repo, &place, words);
         let out = cmd.arg("--").args(project::splice_lister(part.clone())).output().map_err(|e| format!("{}: {e}", launch.fab[0]))?;

@@ -13,7 +13,9 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-pub(crate) const USAGE: &str = "usage: fab task place ID (--on SEAT | --move-to SEAT | --hold WHY [--wait-for SEAT]) --role ROLE --brief REV [--why TEXT] | place ID --release WHY";
+pub(crate) fn usage() -> &'static str {
+    crate::argv_usage::section("place").lines().next().expect("the place section holds a line")
+}
 pub(crate) const NEEDS_STRONG: &str = "needs:strong";
 pub(crate) const READER: &str = "reader:";
 /// Why no seat's room reads here: no lane census is bound at the door.
@@ -44,7 +46,7 @@ struct Call {
 
 fn parse(args: &[String]) -> Result<Call, String> {
     let Some(id) = args.first().filter(|a| !a.starts_with("--")) else {
-        return Err(USAGE.into());
+        return Err(usage().into());
     };
     let mut got: Map<String, Value> = Map::new();
     let mut i = 1;
@@ -55,8 +57,9 @@ fn parse(args: &[String]) -> Result<Call, String> {
             .map(|(_, n)| *n);
         let (Some(name), Some(value)) = (name, args.get(i + 1)) else {
             return Err(format!(
-                "{} is not a place flag, or has no value; {USAGE}",
-                repr(&args[i])
+                "{} is not a place flag, or has no value; {}",
+                repr(&args[i]),
+                usage()
             ));
         };
         if got.contains_key(name) {
@@ -71,7 +74,8 @@ fn parse(args: &[String]) -> Result<Call, String> {
         .collect();
     if acts.len() != 1 {
         return Err(format!(
-            "exactly one of --on, --move-to, --hold, --release; {USAGE}"
+            "exactly one of --on, --move-to, --hold, --release; {}",
+            usage()
         ));
     }
     let act = match acts[0] {
@@ -81,7 +85,7 @@ fn parse(args: &[String]) -> Result<Call, String> {
         _ => "release",
     };
     if got.contains_key("wait_for") && act != "hold" {
-        return Err(format!("--wait-for goes with --hold; {USAGE}"));
+        return Err(format!("--wait-for goes with --hold; {}", usage()));
     }
     let word = |k: &str| got.get(k).and_then(Value::as_str).map(str::to_owned);
     Ok(Call {

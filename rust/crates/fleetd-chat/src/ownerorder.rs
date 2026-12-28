@@ -34,7 +34,7 @@ const YOU: &[&str] = &["you", "your", "everyone", "every seat", "all seats"];
 const NEAR: usize = 2;
 
 /// `text` lowered, its quoted and backticked spans each one [`QUOTE`].
-fn unquoted(text: &str) -> String {
+pub(crate) fn unquoted(text: &str) -> String {
     let chars: Vec<char> = text.chars().map(|c| if c == '\u{2019}' { '\'' } else { c }).collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -66,7 +66,7 @@ fn unquoted(text: &str) -> String {
 }
 
 /// The sentences of `text`: a stop before a space ends one, and so does a line.
-fn sentences(text: &str) -> Vec<&str> {
+pub(crate) fn sentences(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     for line in text.lines() {
         let mut from = 0;

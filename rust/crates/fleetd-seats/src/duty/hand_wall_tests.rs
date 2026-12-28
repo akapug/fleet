@@ -406,15 +406,15 @@ fn a_standing_open_ended_wall_rest_is_dated_and_ended_whoever_set_it_and_another
         ("the owner closed its pane himself, 12-16: its free limit is used up for a while still.", true),
         ("policy seat consolidation before the hub reboot: on loan from a colleague; closed until intentionally brought back", false),
     ] {
-        let estate = Estate::new(json!({"seats.wall_rest_undated_s": 7200}));
+        let estate = Estate::new(json!({}));
         let at = 1_797_445_407.0;
         let rested = rest::mark(&estate.global, SEAT, because, "owner-a", "owner", None, at).unwrap();
         let pass = Pass::new();
         let early = pass.tick(&estate, at + 3600.0);
         assert!(pass.resumed.borrow().is_empty(), "nothing before its date: {early:?}");
-        assert_eq!(estate.record().until, wall.then_some(at + 7200.0), "{because}: {early:?}");
-        let lines = pass.tick(&estate, at + 7201.0);
-        pass.tick(&estate, at + 7300.0);
+        assert_eq!(estate.record().until, wall.then_some(at + 21_600.0), "{because}: {early:?}");
+        let lines = pass.tick(&estate, at + 21_601.0);
+        pass.tick(&estate, at + 21_700.0);
         assert_eq!(pass.resumed.borrow().len(), usize::from(wall), "{because}: {lines:?}");
         if wall {
             assert!(estate.record().ended.is_some(), "{lines:?}");
@@ -426,13 +426,17 @@ fn a_standing_open_ended_wall_rest_is_dated_and_ended_whoever_set_it_and_another
 
 #[test]
 fn an_open_ended_rest_for_a_wall_is_a_wall_rest_the_door_ends() {
-    let estate = Estate::new(json!({"seats.wall_rest_undated_s": 7200}));
+    let estate = Estate::new(json!({}));
+    let at = record::now_epoch();
+    // The seat is walled: the door holds its open entry, two hours ahead.
+    let walled = rest::mark(&estate.global, SEAT, "daily quota exhausted", "lead-a", "owner", Some(at + 7200.0), at).unwrap();
+    Door::new(&estate.global).adopt(SEAT, &walled).unwrap();
     let (rc, said) = estate.rest(&["--because", "its free messages for today are used up; it waits here for the owner to press Resume"]);
     assert_eq!(rc, 0, "{said}");
     assert!(said.contains("WALL rest") && said.contains("is the wall door's"), "{said}");
     let rested = estate.record();
     let until = rested.until.expect("a wall rest has its date, never an owner's open-ended pause");
-    assert!((until - rested.at - 7200.0).abs() < 1.0, "dated by seats.wall_rest_undated_s: {rested:?}");
+    assert!((until - at - 7200.0).abs() < 1.0, "dated by the recorded wall: {rested:?}");
     assert_eq!(estate.entry().expect("the wall door holds it")["hand"], json!("lead-a"));
     let pass = Pass::new();
     assert!(pass.tick(&estate, until - 1.0).is_empty());
@@ -454,8 +458,37 @@ fn an_open_ended_rest_for_a_wall_is_a_wall_rest_the_door_ends() {
     }
 }
 
+#[test]
+fn a_written_rest_that_only_mentions_a_limit_gets_no_end_date_without_a_wall() {
+    // A reason that only mentions a limit, no wall recorded and no wall rest standing: the pause keeps no date, and
+    // no later wall pass gives it one (the read-after: the record says its end was decided when it was written).
+    let estate = Estate::new(json!({}));
+    let (rc, said) = estate.rest(&["--because", "audit the weekly limit reports"]);
+    assert_eq!(rc, 0, "{said}");
+    let pause = estate.record();
+    assert_eq!(pause.until, None, "a pause whose reason only mentions a limit keeps no date of its own: {said}");
+    assert_eq!(estate.entry(), None, "and the wall door holds nothing over it: {said}");
+    let lines = Pass::new().tick(&estate, record::now_epoch() + 86_400.0);
+    let after = estate.record();
+    assert_eq!(after.until, None, "no wall pass dates a pause written over no wall: {lines:?}");
+    assert!(after.ended.is_none(), "no wall pass ends or resumes it either: {lines:?}");
+    assert_eq!(estate.entry(), None, "and the door holds nothing over it after the pass: {lines:?}");
+
+    // A recorded wall (the door's open entry) still dates the rest written over it.
+    let estate = Estate::new(json!({}));
+    let now = record::now_epoch();
+    let walled = rest::mark(&estate.global, SEAT, "weekly limit reached", "lead-a", "owner", Some(now + 7200.0), now).unwrap();
+    Door::new(&estate.global).adopt(SEAT, &walled).unwrap();
+    let (rc, said) = estate.rest(&["--because", "audit the weekly limit reports"]);
+    assert_eq!(rc, 0, "{said}");
+    let rested = estate.record();
+    assert!(rested.until.is_some_and(|at| at > now), "the recorded wall dates the rest written over it: {said}");
+    assert!(estate.entry().is_some(), "the rest stays the wall door's: {said}");
+}
+
 /// BREAK 1 tooth: non-wall owner pauses mentioning "limit", "firewall", or a negated "wall" must remain owner pauses
-/// (never converted to 6h WALL rests or adopted by `lapsed_walls`), while explicit quota/rate wall phrases still match.
+/// (never converted to 6h WALL rests or adopted by `lapsed_walls`), while explicit quota/rate wall phrases still match on
+/// the reading of an OLD record without a kind (item 209: a rest being WRITTEN takes its date only from a recorded wall).
 #[test]
 fn non_wall_owner_pauses_with_limit_or_firewall_or_negated_wall_stay_owner_pauses() {
     for reason in [
@@ -467,7 +500,7 @@ fn non_wall_owner_pauses_with_limit_or_firewall_or_negated_wall_stay_owner_pause
         "not walled, manual hold",
         "non-wall pause",
     ] {
-        let estate = Estate::new(json!({"seats.wall_rest_undated_s": 7200}));
+        let estate = Estate::new(json!({}));
         let (rc, said) = estate.rest(&["--because", reason]);
         assert_eq!(rc, 0, "{reason}: {said}");
         let pause = estate.record();
@@ -486,6 +519,8 @@ fn non_wall_owner_pauses_with_limit_or_firewall_or_negated_wall_stay_owner_pause
         assert!(pass.resumed.borrow().is_empty(), "dated non-wall rest {reason:?} must not resume: {lines:?}");
     }
 
+    // An OLD record without a kind whose reason names a wall is still dated by its words and handed to the wall door
+    // (item 209 keeps that reading); a rest being written over no wall takes no date from the same words.
     for wall_reason in [
         "at its weekly limit",
         "hit rate limit",
@@ -496,12 +531,23 @@ fn non_wall_owner_pauses_with_limit_or_firewall_or_negated_wall_stay_owner_pause
         "daily quota exhausted",
         "free messages for today are used up",
     ] {
-        let estate = Estate::new(json!({"seats.wall_rest_undated_s": 7200}));
+        let estate = Estate::new(json!({}));
+        let at = record::now_epoch();
+        let standing = rest::mark(&estate.global, SEAT, wall_reason, "lead-a", "owner", None, at).unwrap();
+        assert_eq!(standing.until, None, "{wall_reason}: the old record stands open-ended as written");
+        let pass = Pass::new();
+        pass.tick(&estate, at + 3600.0);
+        let dated = estate.record();
+        assert!(dated.until.is_some_and(|end| (end - at - 21_600.0).abs() < 1.0), "old record {wall_reason:?} keeps its words reading: {dated:?}");
+        assert!(estate.entry().is_some(), "old record {wall_reason:?} is handed to wall door");
+
+        // The same words on a rest being WRITTEN over no wall take no date (item 209).
+        let estate = Estate::new(json!({}));
         let (rc, said) = estate.rest(&["--because", wall_reason]);
         assert_eq!(rc, 0, "{wall_reason}: {said}");
         let rested = estate.record();
-        assert!(rested.until.is_some(), "real wall reason {wall_reason:?} must become a dated WALL rest: {said}");
-        assert!(estate.entry().is_some(), "real wall reason {wall_reason:?} must be handed to wall door: {said}");
+        assert_eq!(rested.until, None, "a written rest takes no date from words alone ({wall_reason:?}): {said}");
+        assert_eq!(estate.entry(), None, "and the wall door holds nothing over it: {said}");
     }
 }
 
@@ -511,8 +557,7 @@ fn non_wall_owner_pauses_with_limit_or_firewall_or_negated_wall_stay_owner_pause
 #[test]
 fn wall_back_tiers_excludes_paced_board_pools_and_fails_closed_on_unknown_tier() {
     let estate = Estate::new(json!({
-        "seats.wall_back_tiers": ["scheduled", "always-on"],
-        "seats.wall_rest_undated_s": 7200
+        "seats.wall_back_tiers": ["scheduled", "always-on"]
     }));
     let board = estate.global.join("token-board");
     fs::create_dir_all(&board).unwrap();
@@ -564,7 +609,8 @@ fn wall_back_tiers_excludes_paced_board_pools_and_fails_closed_on_unknown_tier()
         );
     }
 
-    // Seats in allowed tiers (scheduled / always-on) MUST still convert to WALL rests.
+    // Seats in allowed tiers (scheduled / always-on) whose wall is RECORDED (the door holds its open entry) still get a
+    // WALL rest at the wall's date: the date comes from the recorded wall, never from the reason's words (item 209).
     let allowed = [
         ("zai-1", json!({"seat": "zai-1", "harness": "claude-proxy", "family": "zai", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
         ("grok-1", json!({"seat": "grok-1", "harness": "vendor-cli", "family": "grok", "worktree": estate.root.join("tree"), "pane_host": "headless"})),
@@ -573,11 +619,14 @@ fn wall_back_tiers_excludes_paced_board_pools_and_fails_closed_on_unknown_tier()
     ];
     for (seat, mut rec) in allowed {
         record::put_map(&register, seat, rec.as_object_mut().unwrap()).unwrap();
+        let now = record::now_epoch();
+        let walled = rest::mark(&estate.global, seat, "weekly limit reached", "lead-a", "owner", Some(now + 7200.0), now).unwrap();
+        Door::new(&estate.global).adopt(seat, &walled).unwrap();
         let (rc, said) = rest_seat(seat);
         assert_eq!(rc, 0, "{seat}: {said}");
         let Reader::Read(rested) = read::rest_record(&estate.global, seat) else { panic!("{seat}: rest did not read") };
         let entry = Door::new(&estate.global).held().unwrap().get(seat).cloned();
-        assert!(rested.until.is_some() && entry.is_some(), "{seat} in allowed tier must become a WALL rest: {said}");
+        assert!(rested.until.is_some() && entry.is_some(), "{seat} in allowed tier over a recorded wall must become a WALL rest: {said}");
     }
 }
 
@@ -673,6 +722,7 @@ fn a_dated_rest_the_owner_wrote_for_a_wall_brings_the_seat_back_at_its_date() {
     let pass = Pass::new();
     pass.tick(&estate, until - 1.0);
     assert!(pass.resumed.borrow().is_empty(), "nothing before its date");
+    assert!(estate.entry().is_some(), "the door holds it from its first pass, so a full account can end it early");
     let lines = pass.tick(&estate, until + 1.0);
     pass.tick(&estate, until + 60.0);
     assert_eq!(pass.resumed.borrow().len(), 1, "{lines:?}");
@@ -748,11 +798,11 @@ fn a_dated_hand_rest_for_a_used_up_account_ends_when_its_meter_reads_room_twice(
     let (at, until) = (1_798_155_141.464147_f64, 1_798_358_700.0_f64);
     let (empty, first, second) = ((0.0, 1_798_215_780.0), (100.0, 1_798_217_580.0), (100.0, 1_798_219_380.0));
     for (row, by, because, readings, back) in [
-        ("the live case", "fleet-demorc-expert", DEVIN, vec![Some(empty), Some(first), Some(first), Some(second)], true),
-        ("one good reading, read twice", "fleet-demorc-expert", DEVIN, vec![Some(empty), Some(first), Some(first)], false),
-        ("an empty reading between two", "fleet-demorc-expert", DEVIN, vec![Some(empty), Some(first), Some((0.0, first.1 + 60.0)), Some(second)], false),
-        ("never seen at its end", "fleet-demorc-expert", DEVIN, vec![Some(first), Some(second)], false),
-        ("no reading", "fleet-demorc-expert", DEVIN, vec![Some(empty), None, None], false),
+        ("the live case", "fleet-demoxc-expert", DEVIN, vec![Some(empty), Some(first), Some(first), Some(second)], true),
+        ("one good reading, read twice", "fleet-demoxc-expert", DEVIN, vec![Some(empty), Some(first), Some(first)], false),
+        ("an empty reading between two", "fleet-demoxc-expert", DEVIN, vec![Some(empty), Some(first), Some((0.0, first.1 + 60.0)), Some(second)], false),
+        ("never seen at its end", "fleet-demoxc-expert", DEVIN, vec![Some(first), Some(second)], false),
+        ("no reading", "fleet-demoxc-expert", DEVIN, vec![Some(empty), None, None], false),
         ("on the owner's word", "owner-a", DEVIN, vec![Some(empty), Some(first), Some(second)], false),
         ("another reason", "lead-a", "stand-down: quiet by order until the review is read", vec![Some(empty), Some(first), Some(second)], false),
     ] {
@@ -771,6 +821,16 @@ fn a_dated_hand_rest_for_a_used_up_account_ends_when_its_meter_reads_room_twice(
             assert!(told.is_empty() && estate.record().until == Some(until), "{row}: the date stands: {told:?}");
         }
     }
+    let estate = Estate::new(json!({"chat.owner_names": ["owner-a"]}));
+    let (rc, said) = estate.rest_as("fleet-demoxc-expert", &["--until", "2h", "--because", DEVIN]);
+    assert_eq!(rc, 0, "{said}");
+    let rested = estate.record();
+    let until = rested.until.expect("a dated rest");
+    let (empty, first) = ((0.0, until - 400.0), (100.0, until - 300.0));
+    let lines = Pass::new().feed_meters(&estate, "the verb's live case", &[Some(empty), Some(first), Some(first), Some((100.0, until - 100.0))], until + 30.0);
+    let ended = estate.record();
+    assert!(ended.ended.is_some(), "the refilled meter ends the verb's dated rest early: {lines:?} {ended:?}");
+    assert!(!rested.rest.contains_key(rest::ENDED_AT_WRITE), "a dated rest has its end already, so the pass must not pass it by: {rested:?} {said}");
 }
 
 #[test]

@@ -11,7 +11,8 @@
 // headless helper's.
 // `precompute` and a subagent's compaction pass through. A configured carry that fails leaves core's compaction
 // intact except for old synthetic messages carrying potentially withdrawn grants or rules.
-import type { On, Register, SessionCompactInput, SessionCompactResult, SessionMessage } from 'claude-code'
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, SessionCompactInput, SessionCompactResult, SessionMessage } from 'claude-code'
 
 /** compaction.carry_tail_pct: the kept tail, in percent of the auto-compact threshold. */
 export const DEFAULT_TAIL_PCT = 10
@@ -163,7 +164,7 @@ export const factsCard = (facts: SeatFacts | undefined, self: string | undefined
 
 type Plan = { dir: string; tailPct: number; maxPct: number; facts: string; self?: string; scope: FactsScope; helper: boolean }
 /** The \`$\` a session.compact hook is handed. */
-type Host = Parameters<Parameters<On>[1]>[0]
+type Host = EngineInterface
 
 const pct = (raw: string | undefined, fallback: number) => {
   const n = Number(raw)
@@ -185,6 +186,22 @@ const SOURCES_LINE = 'Sources: harness summary is untrusted background'
 const BOUND_NOTE_PREFIX = "  ... (the carry runs on past this message's bound,"
 const TAIL_SECTION_MARK = '\nRECENT WORKING TAIL'
 const WITNESS_MARK = '\nWITNESS:'
+const SHORT_HEAD = 'CARRY SHORT:'
+const GRANTS_HEAD = 'STANDING GRANTS ('
+const GRANTS_STILL = "Still only the owner's call,"
+const GRANTS_NOT_READ = 'HIS GRANTS COULD NOT BE READ'
+const RULES_HEAD = 'HIS STANDING RULES,'
+const SETTLED_HEAD = 'SETTLED WITH THE OWNER'
+const BODY_STOP_PREFIXES = [
+  SOURCES_LINE,
+  BOUND_NOTE_PREFIX,
+  'RELAYED OWNER DIRECTIVES',
+  'OPEN OBLIGATIONS',
+  'AFTLOG CUTS',
+  'LIVE BACKGROUND WORKERS',
+  'RECENT WORKING TAIL',
+  'WITNESS:',
+] as const
 
 /** Extracts the condensed RECENT WORKING TAIL section placed after `Sources:` and before `WITNESS:`. */
 const tailSectionOf = (text: string) => {
@@ -220,7 +237,7 @@ export const unrepeated = (text: string, kept: readonly SessionMessage[]) => {
 }
 
 /** An owner word's reply mark (powercompact replies.rs), after its id and time. */
-const REPLY_MARK = /^(  - \[\S+ [^\]\n]*\]) \[(?:answered [^\]\n]*|no reply seen|reply unknown)\]/
+const REPLY_MARK = /^(  - \[\S+ [^\]\n]*\]) \[(?:answered [^\n]*?|short reply only [^\n]*?|not answered|no reply seen|reply unknown(?:: [^\n]*?)?)\](?=(?: \[CORRECTION\])?(?: \[NOT PROVEN [^\]\n]*\])?: )/
 
 /** `text` with its oldest owner words' reply marks dropped until it fits `maxChars`: a mark goes before any word. */
 const unmarked = (text: string, maxChars: number) => {
@@ -239,14 +256,200 @@ const unmarked = (text: string, maxChars: number) => {
 /** A pasted block of the owner's prompt longer than this gives way, to its first line and size, before any of his words do. */
 export const PASTE_KEEP_CHARS = 400
 const PASTE_SHORT = '[pasted, shortened here: '
+const PASTED = /<pasted_content id="([^"]*)">([\s\S]*?)<\/pasted_content id="\1">/g
 /** The carry with each long pasted block shortened to its first line and size: what he wrote around it stays whole. */
 export const shortPastes = (text: string) =>
-  text.replace(/<pasted_content id="([^"]*)">([\s\S]*?)<\/pasted_content id="\1">/g, (block, _id: string, body: string) => {
+  text.replace(PASTED, (block, _id: string, body: string) => {
     const pasted = body.trim()
     if (pasted.length <= PASTE_KEEP_CHARS) return block
     const lines = pasted.split('\n')
     return `${PASTE_SHORT}${pasted.length} characters, ${lines.length} line(s), opening "${lines[0]!.trim().slice(0, 200)}"]`
   })
+/** fleetd-hooks powercompact::fallback writes this line over his words: the ids of those that stand open as directives. */
+const OPEN_IDS = /^HIS OPEN DIRECTIVES among these words, by id: (.*)$/m
+/** [`shortPastes`] in his words said before `before` (epoch ms) only. A word not answered, or open as a directive, keeps its
+ *  paste whole at any age; where the paste is all he sent it is his message, and its first PASTE_KEEP_CHARS stay. */
+export const shortOldPastes = (text: string, before: number) => {
+  const open = new Set(OPEN_IDS.exec(text)?.[1]?.split(', ') ?? [])
+  return text.split(/\n(?=  - \[\S+ \d{4}-\d\d-\d\dT[^\]\s]*\])/).map(entry => {
+    const said = OWNER_LINE.exec(entry)
+    if (!said || !(Date.parse(said[1]!) < before) || open.has(entry.slice(5, entry.indexOf(' ', 5)))) return entry
+    const line = entry.replace(REPLY_MARK, '$1')
+    if (line.length !== entry.length && !entry.startsWith(' [answered ', said[0].length)) return entry
+    const typed = line.slice(said[0].length).replace(PASTED, '').replace(/^(?: \[CORRECTION\])?(?: \[NOT PROVEN [^\]\n]*\])?: /, '')
+    if (typed.trim() !== '') return shortPastes(entry)
+    return entry.replace(PASTED, (block, _id: string, body: string) => {
+      const pasted = body.trim()
+      return pasted.length <= PASTE_KEEP_CHARS ? block : `${PASTE_SHORT}the first ${PASTE_KEEP_CHARS} of ${pasted.length} characters] ${pasted.slice(0, PASTE_KEEP_CHARS)}`
+    })
+  }).join('\n')
+}
+const PASTE_WHOLE_MS = 2 * 24 * 3600 * 1000
+
+function splitStandingHead(text: string) {
+  let pos = 0
+  let shortLine = ''
+  if (text.startsWith(SHORT_HEAD)) {
+    const nl = text.indexOf('\n')
+    if (nl < 0) return null
+    shortLine = text.slice(0, nl + 1)
+    pos = nl + 1
+  }
+  let grants = ''
+  const afterShort = text.slice(pos)
+  if (afterShort.startsWith(GRANTS_HEAD)) {
+    const stillAt = afterShort.indexOf(`\n${GRANTS_STILL}`)
+    const end = stillAt < 0 ? -1 : afterShort.indexOf('\n\n', stillAt)
+    if (end < 0) return null
+    grants = afterShort.slice(0, end)
+    pos += end + 2
+  } else if (afterShort.startsWith(GRANTS_NOT_READ)) {
+    const end = afterShort.indexOf('\n\n')
+    if (end < 0) return null
+    grants = afterShort.slice(0, end)
+    pos += end + 2
+  }
+  const atRules = text.slice(pos)
+  if (!atRules.startsWith(RULES_HEAD)) return null
+  const rulesEnd = atRules.indexOf('\n\n')
+  if (rulesEnd < 0) return null
+  const rules = atRules.slice(0, rulesEnd)
+  pos += rulesEnd + 2
+  let settled = ''
+  const atSettled = text.slice(pos)
+  if (atSettled.startsWith(SETTLED_HEAD)) {
+    const settledEnd = atSettled.indexOf('\n\n')
+    if (settledEnd >= 0) {
+      settled = atSettled.slice(0, settledEnd)
+      pos += settledEnd + 2
+    }
+  }
+  return { shortLine, grants, rules, settled, body: text.slice(pos) }
+}
+
+function splitOwnerBody(body: string) {
+  const lines = body.split('\n')
+  const first = lines.findIndex((line) => OWNER_LINE.test(line))
+  if (first < 0) return null
+  const header = lines.slice(0, first).join('\n')
+  const entries: string[] = []
+  let i = first
+  for (; i < lines.length; i += 1) {
+    const line = lines[i]!
+    if (BODY_STOP_PREFIXES.some((p) => line.startsWith(p))) break
+    if (OWNER_LINE.test(line)) entries.push(line)
+    else if (entries.length > 0) entries[entries.length - 1] += `\n${line}`
+  }
+  return { header, entries, rest: lines.slice(i).join('\n') }
+}
+
+function fitStandingRules(rules: string, maxChars: number, path: string) {
+  if (rules.length <= maxChars) return rules
+  const [title = '', ...lines] = rules.split('\n')
+  const cutNote = (kept: number) =>
+    `  ... (HIS STANDING RULES cut: ${kept}/${lines.length} shown; ${lines.length - kept} more standing rule(s) verbatim at ${path})`
+  const kept: string[] = []
+  let used = title.length
+  for (const line of lines) {
+    const note = kept.length + 1 < lines.length ? `\n${cutNote(kept.length + 1)}` : ''
+    if (used + 1 + line.length + note.length > maxChars) break
+    kept.push(line)
+    used += 1 + line.length
+  }
+  if (kept.length > 0) {
+    return kept.length < lines.length
+      ? `${title}\n${kept.join('\n')}\n${cutNote(kept.length)}`
+      : `${title}\n${kept.join('\n')}`
+  }
+  const ptr = `HIS STANDING RULES: (${lines.length} standing rule(s) cut to keep owner words inline; verbatim at ${path})`
+  return ptr.length <= maxChars ? ptr : ''
+}
+
+function boundedTightRules(text: string, maxTokens: number, maxChars: number, path: string) {
+  const head = splitStandingHead(text)
+  if (!head) return null
+  const body = splitOwnerBody(head.body)
+  if (!body || body.entries.length === 0) return null
+  const fixedPrefix = head.shortLine + (head.grants ? `${head.grants}\n\n` : '')
+  // STANDING GRANTS stay whole: if they alone leave no room for owner words, refuse partial grants.
+  if (fixedPrefix.length + body.header.length + 200 >= maxChars) return null
+  const left = maxChars - fixedPrefix.length
+  const rulesNeed = head.rules.length + 2 + (head.settled ? head.settled.length + 2 : 0)
+  // OWNER WORDS come first, newest first, up to half of what is left (or more when rules need less than half).
+  const rulesReserve = Math.min(rulesNeed, Math.floor(left / 2))
+  const ownerCap = left - rulesReserve
+  const totalBodyLen = head.body.length
+  const ownerNote = (keptLen: number) =>
+    `${BOUND_NOTE_PREFIX} ${maxTokens} tokens: ${Math.max(0, totalBodyLen - keptLen)} more characters, older, verbatim at ${path})`
+  const fitOwners = (cap: number) => {
+    const kept: string[] = []
+    let used = body.header.length
+    for (let i = 0; i < body.entries.length; i += 1) {
+      const entry = body.entries[i]!
+      const sep = used > 0 ? 1 : 0
+      const more = i + 1 < body.entries.length || body.rest.length > 0
+      const note = more ? `\n${ownerNote(used + sep + entry.length)}` : ''
+      if (used + sep + entry.length + note.length > cap) break
+      kept.push(entry)
+      used += sep + entry.length
+    }
+    return kept
+  }
+  let keptOwners = fitOwners(ownerCap)
+  let ownerBlock = ''
+  if (keptOwners.length > 0) {
+    const joined = [body.header, ...keptOwners].filter(Boolean).join('\n')
+    const more = keptOwners.length < body.entries.length || body.rest.length > 0
+    ownerBlock = more ? `${joined}\n${ownerNote(joined.length)}` : joined
+  } else {
+    const rulesPtrReserve = Math.min(180, Math.floor(left / 4))
+    const singleCap = Math.max(0, left - rulesPtrReserve)
+    keptOwners = fitOwners(singleCap)
+    if (keptOwners.length > 0) {
+      const joined = [body.header, ...keptOwners].filter(Boolean).join('\n')
+      const more = keptOwners.length < body.entries.length || body.rest.length > 0
+      ownerBlock = more ? `${joined}\n${ownerNote(joined.length)}` : joined
+    } else {
+      const note = ownerNote(0)
+      const roomForFirst = Math.max(0, singleCap - body.header.length - 1 - note.length - 1)
+      const slice = body.entries[0]!.slice(0, roomForFirst)
+      const at = slice.lastIndexOf('\n')
+      const keptFirst = at > 0 ? slice.slice(0, at) : slice
+      if (!OWNER_LINE.test(keptFirst.split('\n')[0] ?? '')) return null
+      const joined = [body.header, keptFirst].filter(Boolean).join('\n')
+      ownerBlock = `${joined}\n${ownerNote(joined.length)}`
+    }
+  }
+  const parts: string[] = [ownerBlock]
+  let used = fixedPrefix.length + ownerBlock.length
+  const rulesAvail = maxChars - used - 2
+  if (rulesAvail > 0) {
+    const fittedRules = fitStandingRules(head.rules, rulesAvail, path)
+    if (fittedRules) {
+      parts.push(fittedRules)
+      used += 2 + fittedRules.length
+    }
+  }
+  if (head.settled) {
+    const settledAvail = maxChars - used - 2
+    if (head.settled.length <= settledAvail) {
+      parts.push(head.settled)
+      used += 2 + head.settled.length
+    } else {
+      const ptr = `SETTLED: (settled list cut; verbatim at ${path} or run fleet seat settled)`
+      if (ptr.length <= settledAvail) {
+        parts.push(ptr)
+        used += 2 + ptr.length
+      }
+    }
+  }
+  const tail = tailSectionOf(text)
+  const tailAvail = maxChars - used - 2
+  if (tail.length > 0 && tail.length <= Math.min(10_000, Math.floor(maxChars / 3)) && tail.length <= tailAvail) {
+    parts.push(tail)
+  }
+  return { text: `${fixedPrefix}${parts.join('\n\n')}`, cut: true }
+}
 
 /** The carry text inside `maxTokens`: whole, or its first (newest) whole lines and a line naming the file for the rest,
  *  keeping the condensed RECENT WORKING TAIL inline when it fits beside the owner words. */
@@ -258,6 +461,8 @@ export const bounded = (whole: string, maxTokens: number, path: string, pastesUp
   if (bare.length <= room) return { text: bare, cut: false }
   const text = unmarked(shortPastes(whole), maxChars)
   if (text.length <= maxChars) return { text, cut: false }
+  const tight = boundedTightRules(text, maxTokens, maxChars, path)
+  if (tight) return tight
   const tail = tailSectionOf(text)
   const tailFits = tail.length > 0 && tail.length <= Math.min(10_000, Math.floor(maxChars / 3)) && tail.length + 1200 < maxChars
   const reserveTail = tailFits ? tail.length + 1 : 0
@@ -277,7 +482,7 @@ export const bounded = (whole: string, maxTokens: number, path: string, pastesUp
 export const ownerStamps = (text: string) => {
   const out: string[] = []
   for (const line of text.split('\n')) {
-    if (line.startsWith(SOURCES_LINE) || line.startsWith(BOUND_NOTE_PREFIX)) break
+    if (line.startsWith(SOURCES_LINE) || line.startsWith(BOUND_NOTE_PREFIX) || line.startsWith('RECENT WORKING TAIL')) break
     const m = OWNER_LINE.exec(line)
     if (m) out.push(m[1]!)
   }
@@ -349,11 +554,46 @@ async function skipped(
   return withoutStaleHead(result)
 }
 
+const SKILLS = atom({ plugin: 'fleet-carry', key: 'skills' } as const, { opened: {}, compacted: [0, 0] })
+const HOUR_MS = 3_600_000
+
+/** Claude Code's text of the opened skills with the text of each skill not in `whole` left out, its name kept. */
+export const skillNames = (text: string, whole: (name: string) => boolean) => {
+  const [head = '', ...parts] = text.split(/^(?=### Skill: .+\nPath: )/m)
+  const nameOf = (part: string) => part.slice('### Skill: '.length, part.indexOf('\n'))
+  const kept = parts.filter((part) => whole(nameOf(part)))
+  const out = parts.map(nameOf).filter((name) => !whole(name))
+  if (out.length === 0) return text
+  const line = `Skills opened earlier in this session, their text left out here. Before you work by one, open it again with the Skill tool, by its name: ${out.join(', ')}.`
+  return kept.length ? `${head}${kept.join('').replace(/\s+(---\s+)?$/, '')}\n\n${line}` : line
+}
+
 export const register: Register = (on) => {
+  // Claude Code attaches the text of every skill once opened again after each compaction. Whole stays what was opened
+  // since the compaction before this one, or in the last hour. A hook that fails is skipped: then all stay whole.
+  on('skill.prompt', async ($, e, next) => {
+    const now = await $.clock.now()
+    await update($, SKILLS, (seen) => ({ ...seen, opened: { ...seen.opened, [e.skill]: now } }), { lasts: 'transcript' })
+    return next(e)
+  }).catch(($, e, next) => next(e))
+  on('prompt.attachment', { type: 'invoked_skills' }, async ($, e, next) => {
+    if (e.agentId !== undefined || (await $.env.get('FLEET_CARRY_SKILL_NAMES')) !== '1') return next(e)
+    const { opened, compacted } = await read($, SKILLS)
+    const since = Math.min(compacted[0], (await $.clock.now()) - HOUR_MS)
+    return next({ ...e, text: skillNames(e.text, (name) => (opened[name] ?? -Infinity) >= since) })
+  }).catch(($, e, next) => next(e))
   on('session.compact', async ($, e: SessionCompactInput, next): Promise<SessionCompactResult> => {
     if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
     const result = await next(e)
     let dir: string | undefined
+    try {
+      if (result.messages) {
+        const now = await $.clock.now()
+        await update($, SKILLS, (seen) => ({ ...seen, compacted: [seen.compacted[1], now] as [number, number] }), { lasts: 'transcript' })
+      }
+    } catch {
+      // the skills stay whole; the carry goes on
+    }
     try {
       dir = await $.env.get('FLEET_CARRY_DIR')
       if (!dir) return result
@@ -448,7 +688,7 @@ async function carried(
   const backTo = (inline: readonly string[]) => (inline.length ? ` It holds what the owner typed to this seat back to ${pacific(inline[inline.length - 1]!)}.` : '')
   // The longest opening a cut carry can have, counted before the cut is known.
   const sample = ['2026-11-24T00:00:00.000Z']
-  const pastesIn = ` Long pasted blocks are shortened to one line here; ${path} holds them whole.`
+  const pastesIn = ` Long pasted blocks are shortened here; ${path} holds them whole.`
   const partialMax = Math.max(partly(sample, 1_000_000, path).length, partly(sample, 1, path).length) + 4
   const reserved = Math.ceil((carryIntro.length + Math.max(whole.length + backTo(sample).length, partialMax) + pastesIn.length + 6 + card.length) * TOKENS_PER_CHAR)
   const carryBudget = Math.min(Math.floor((limit.tokens * plan.maxPct) / 100), messageBudget - reserved)
@@ -459,7 +699,7 @@ async function carried(
   let miss: string | undefined
   try {
     const raw = await $.fs.read(path)
-    const text = typeof raw === 'string' ? unrepeated(raw.trimEnd(), result.messages) : ''
+    const text = typeof raw === 'string' ? shortOldPastes(unrepeated(raw.trimEnd(), result.messages), now - PASTE_WHOLE_MS) : ''
     if (text === '') miss = 'empty carry file'
     else if (carryBudget < 1000) miss = `no room: ${room} tokens past ${FREE_PCT}% of ${limit.tokens} free and core's ${coreAfter}`
     else {

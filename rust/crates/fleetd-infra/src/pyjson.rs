@@ -618,12 +618,6 @@ pub fn dumps_value(value: &serde_json::Value, indent: Option<usize>, sort: bool)
     out
 }
 
-pub fn dumps_value_compact_utf8(value: &serde_json::Value, sort: bool) -> String {
-    let mut out = String::new();
-    dump_serde(value, None, (",", ":"), false, sort, 0, &mut out);
-    out
-}
-
 fn dump_serde(v: &serde_json::Value, indent: Option<usize>, seps: (&str, &str), ascii: bool, sort: bool, depth: usize, out: &mut String) {
     use serde_json::Value as V;
     let (open_sep, item_sep, close) = match indent {

@@ -33,8 +33,8 @@ use std::sync::Arc;
 pub const BY: &str = "nothing-left";
 pub const ROLE: &str = "derived";
 pub const RECORD: &str = "nothing-left.json";
-pub const MIN_KEY: &str = "tasks.nothing_left_min";
-const MIN_DEFAULT: f64 = 30.0;
+/// Minutes a project has no row of substance before its dearest seats rest (formerly `tasks.nothing_left_min`).
+const NOTHING_LEFT_MIN: f64 = 30.0;
 pub const NIGHT_KEY: &str = "notify.quiet_hours";
 const NIGHT_DEFAULT: &str = "01:00-09:00";
 /// The tier word of the subscriptions paid for by the month, the dearest agents (the token board's tier table).
@@ -199,6 +199,19 @@ impl Watch {
         Ok(out)
     }
 
+    /// Whether `now` is in his quiet hours.
+    fn asleep(&self, now: f64) -> bool {
+        let word = match self.setting()(NIGHT_KEY) { Value::Null => NIGHT_DEFAULT.to_owned(), v => v.as_str().unwrap_or("").to_owned() };
+        night(&word, &text(self.setting(), "away.ending_tz"), now)
+    }
+
+    /// The news of the climbs (crate::climbnews), on this clock and through this push: not in his quiet hours, nor during a call.
+    pub(crate) fn climbs(&self, now: f64) -> Vec<String> {
+        let quiet_s = num(self.setting(), "console.voice_quiet_end_min", 10.0).max(1.0) * 60.0;
+        let hold = self.asleep(now) || fleetd_infra::oncall::call_is_open(self.duty.state_root(), now as u64, quiet_s as u64, 0);
+        crate::climbnews::look(self.duty.fleet_global(), &*self.doors.push, hold, now)
+    }
+
     fn stands(&self, seat: &str, now: f64) -> Stands {
         match crate::wake::read::rest_record(self.duty.fleet_global(), seat) {
             Reader::Absent => Stands::None,
@@ -228,7 +241,7 @@ impl Watch {
             doc[key].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect()
         };
         let (mut since, mut idle, mut rested) = (times("since"), times("idle"), times("rested"));
-        let after_s = num(self.setting(), MIN_KEY, MIN_DEFAULT) * 60.0;
+        let after_s = NOTHING_LEFT_MIN * 60.0;
         // Every rest of ours ends, and the minutes start anew.
         let all_up = |why: &str, mut whys: Vec<String>| {
             let named = self.duty.seat_register().names().unwrap_or_default();
@@ -318,9 +331,7 @@ impl Watch {
         }
         let done = left.projects.iter().any(|(_, k)| !k.paused) && left.projects.keys().all(|p| quiet.contains(p));
         let waits = doc["asked"].as_f64().is_some_and(|at| now - at < PUSH_AGAIN_S);
-        let asleep = night(&match self.setting()(NIGHT_KEY) { Value::Null => NIGHT_DEFAULT.to_owned(), v => v.as_str().unwrap_or("").to_owned() },
-                           &text(self.setting(), "away.ending_tz"), now);
-        if armed && done && !asleep && !waits {
+        if armed && done && !self.asleep(now) && !waits {
             // Written before the push: a crash between the two repeats nothing.
             next["armed"] = json!(false);
             if let Err(e) = keep_record(&path, &next) {
@@ -349,10 +360,9 @@ impl Watch {
     fn tell_of_work(&self, left: &Left, woken: &BTreeSet<String>) -> Vec<String> {
         let Some(tell) = self.seams.tell.as_ref().filter(|_| !woken.is_empty()) else { return Vec::new() };
         let global = self.duty.fleet_global();
-        let policy = crate::team::home_policy(global);
         left.projects.iter().filter_map(|(project, kinds)| {
             let (id, title, owner) = kinds.newest.as_ref()?;
-            let lead = || policy.as_ref().ok().and_then(|p| crate::team::lead(global, project, p).ok()).flatten();
+            let lead = || crate::standin::lead_now(global, project, crate::record::now_epoch()).ok().flatten();
             let to = Some(owner.clone()).filter(|o| !o.is_empty()).or_else(lead)?;
             let seat = woken.iter().find(|w| w.eq_ignore_ascii_case(&to))?;
             let line = format!("[ACT] {id} is new work in {project}: {title}. You were resting, for nothing was left to do: begin it, or hand it on.");

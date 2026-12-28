@@ -109,6 +109,51 @@ func TestNodeReturnStaleGenerationRefused(t *testing.T) {
 	}
 }
 
+func TestNodeReturnOfAHoldUnderTheTopAsksNoProbeOrCanary(t *testing.T) {
+	status := map[string]any{"ok": true, "node": "box-a", "gen": "d1-aa", "running": []any{},
+		"settings": map[string]any{"node.drain_wait_s": 60, "node.drain_poll_s": 1},
+		"hold":     map[string]any{"holder": "seat-a", "gen": "d1-aa", "kind": "drain", "reason": "owner: seat-a's window"},
+		"holds": []any{
+			map[string]any{"holder": "seat-a", "gen": "d1-aa", "kind": "drain", "reason": "owner: seat-a's window"},
+			map[string]any{"holder": "seat-b", "gen": "d1-bb", "kind": "drain", "reason": "ram swap"},
+		}}
+	server := func(op string, fields map[string]any) map[string]any {
+		switch op {
+		case "node.drain":
+			if fields["action"] == "status" {
+				return status
+			}
+			if fields["action"] == "return" {
+				if fields["gen"] != "d1-bb" || fields["canary_job"] != "none" {
+					t.Fatalf("under-hold return = %+v", fields)
+				}
+				return map[string]any{"ok": true, "released": true}
+			}
+		case "job.submit", "job.get":
+			t.Fatalf("an under-hold return must not probe or canary: %s %+v", op, fields)
+		}
+		t.Fatalf("unexpected op %s %+v", op, fields)
+		return nil
+	}
+	s := setupEnv(t, server)
+	ran := fakeProbe(t, 0)
+	if code := run([]string{"node", "return", "box-a", "--gen", "d1-bb"}); code != 0 {
+		t.Fatalf("under-hold return exit %d", code)
+	}
+	if len(*ran) != 0 {
+		t.Fatalf("the probe ran for a hold under the top: %v", *ran)
+	}
+	sent := false
+	for _, one := range s.Seen() {
+		if one.Op == "node.drain" && one.Fields["action"] == "return" {
+			sent = true
+		}
+	}
+	if !sent {
+		t.Fatalf("no return reached fabd: %+v", s.Seen())
+	}
+}
+
 // drain sends its action and reason, and with nothing running says the node is drained.
 func TestNodeDrainSendsTheHold(t *testing.T) {
 	s := setupEnv(t, drainServer(t, "d1-aa", nil, "SUCCEEDED"))

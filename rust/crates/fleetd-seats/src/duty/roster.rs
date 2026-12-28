@@ -25,15 +25,7 @@ pub(super) fn seat_sessions(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         }
     }
     let settings = match read_settings_map(&duty.global_dir) { Ok(s) => s, Err(e) => return CliAnswer::refuse(1, format!("fleet sessions: {e}")) };
-    let sessions_limit = super::settings::fleet_setting(&settings, "sessions.limit", &duty.state_root)
-        .ok().and_then(|v| v.as_u64());
-    let sessions_all = super::settings::fleet_setting(&settings, "console.sessions_all", &duty.state_root)
-        .ok().and_then(|v| v.as_u64());
-    let n = limit.unwrap_or(if all_view {
-        sessions_all.unwrap_or(20_000)
-    } else {
-        sessions_limit.unwrap_or(25)
-    } as usize);
+    let n = limit.unwrap_or(if all_view { 20_000 } else { 25 });
     let tmpdir = settings.get("sessions.cv_tmpdir").and_then(Value::as_str);
     let set = cv_named.or_else(|| settings.get("sessions.cv_exe").and_then(Value::as_str)).unwrap_or_default();
     let cv_exe = match &crate::sessions::cv_here(set) {
@@ -127,6 +119,7 @@ fn live_stamp_settled(mtime_ns: i64, mtime_nsec: i64, ctime_ns: i64, ctime_nsec:
     now_ns.saturating_sub(mtime_ns) >= margin && now_ns.saturating_sub(ctime_ns) >= margin
 }
 
+/// own-stamp: a directory's identity: the duty roster holds dirs, not files
 fn live_dir_stamp_at(path: &Path, now_ns: i64) -> Option<(LiveDirStamp, bool)> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(path).ok()?;
@@ -151,8 +144,8 @@ fn live_file_stamp_at(path: &Path, now_ns: i64) -> Option<(LiveFileStamp, bool)>
     Some((LiveFileStamp { dev: meta.dev(), ino: meta.ino(), size: meta.size(), mtime_ns, ctime_ns }, settled))
 }
 
-fn live_sets_from_docs(global_dir: &Path, docs: &[Value]) -> LiveSetNames {
-    let bound = crate::wake::live_set::carry_bound(read_setting(global_dir, crate::wake::live_set::CARRY_KEY).as_ref());
+fn live_sets_from_docs(_global_dir: &Path, docs: &[Value]) -> LiveSetNames {
+    let bound = crate::wake::live_set::CARRY_DEFAULT_S;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let mut out = LiveSetNames::default();
     for doc in docs {
@@ -454,6 +447,8 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     for v in &views {
         let w = crate::seatwords::five_words(&v.seat, &v.record);
         let new = never_started(v);
+        // A rest the spawn refuses is said where the list would offer it.
+        let held = new.then(|| crate::wake::policy::standing_rest(&crate::wake::read::rest_record(&duty.global_dir, &v.seat), &v.seat, crate::record::now_epoch(), false, &crate::wake::rest::owner_names(&duty.global_dir))).flatten();
         let flag = if family_unset(v) { format!("  FAMILY UNSET: `fleet seat set {} --family WORD` records it", v.seat) } else { String::new() };
         let realm = match crate::keycheck::area_word(&v.record) {
             Some(realm) => format!("  REALM: {realm:?}"),
@@ -467,7 +462,7 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             w["window"].as_str().unwrap_or("-"),
             if new { "Not started".to_owned() } else { said(duty, &v.seat, v.state, &v.reason) },
             crate::seathome::home_of(Some(&duty.global_dir), &v.seat, &v.record).words(),
-            if new { format!("`fleet seat spawn {}` starts it", v.seat) } else { v.reason.clone() },
+            if new { held.unwrap_or_else(|| format!("`fleet seat spawn {}` starts it", v.seat)) } else { v.reason.clone() },
             wide = wide));
     }
     if hidden > 0 {

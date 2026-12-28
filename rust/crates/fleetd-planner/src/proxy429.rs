@@ -803,10 +803,6 @@ fn last_line_ts(file: &mut std::fs::File, flen: u64) -> Option<f64> {
     None
 }
 
-/// Every requested seat's reading in one pass over the ledger: the shape `familylanes::Activity` consumes.
-pub fn activity(state_root: &Path, now: f64, window_min: i64) -> SeatActivity {
-    activity_of(state_root, &[], now, window_min)
-}
 
 /// `activity` for a named seat list (the caller's), the form `gone_activity` hands in.
 pub fn activity_of(state_root: &Path, seats: &[String], now: f64, window_min: i64) -> SeatActivity {
@@ -1090,8 +1086,8 @@ fn last_answers_with(
 ) -> BTreeMap<String, Last> {
     use crate::key429::{proxylog, seat_folder, sidecar_directory, PROXY_HARNESS};
     let seats_root = s.path(root, "planner.seats_dir");
-    let log_name = Some(s.text("proxyanswers.log_name")).filter(|n| !n.is_empty()).unwrap_or_else(|| "proxy.log".into());
-    let most = s.number("proxy429.tail_bytes").unwrap_or(4_194_304.0).max(0.0) as u64;
+    let log_name = "proxy.log".to_owned();
+    let most: u64 = 4_194_304;
     let mut out = BTreeMap::new();
     let mut folders: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
     for (seat, rec) in seats {

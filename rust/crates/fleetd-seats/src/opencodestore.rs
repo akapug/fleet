@@ -186,6 +186,14 @@ fn with_cached_db<T>(store: &Path, f: impl FnOnce(&mut CachedOpencodeDb) -> Resu
     Ok(out)
 }
 
+/// Where a seat folder holds the store, by fleet's own launch line.
+const KEPT: &str = "opencode/data/opencode/opencode.db";
+
+/// The seat folder whose `opencode` is `seat`'s: a renamed seat's conversation stays under its former name.
+pub fn seat_folder(global: &Path, seats_root: &Path, seat: &str) -> PathBuf {
+    crate::record::kept_dir(global, seats_root, seat, KEPT)
+}
+
 /// The store of "record"'s seat; None for another program's seat, or one on another node.
 pub fn store_of(global: &Path, seat: &str, record: &Map<String, Value>) -> Option<PathBuf> {
     if crate::recipe::program_row(record)?.name != "opencode" || crate::census::remote_node(&Value::Object(record.clone())).is_some() {
@@ -193,7 +201,10 @@ pub fn store_of(global: &Path, seat: &str, record: &Map<String, Value>) -> Optio
     }
     let named = record.get("agent_cmd").and_then(Value::as_str)
         .and_then(|cmd| crate::devinstore::launch_env(cmd).remove("XDG_DATA_HOME")).filter(|home| home.starts_with('/')).map(PathBuf::from);
-    Some(named.unwrap_or_else(|| global.join("seats").join(seat).join("opencode/data")).join("opencode/opencode.db"))
+    Some(match named {
+        Some(home) => home.join("opencode/opencode.db"),
+        None => seat_folder(global, &global.join("seats"), seat).join(KEPT),
+    })
 }
 
 /// [`last_ended`] for "record"'s seat; None too when it is no seat of that CLI, names no session, or its store does not read.

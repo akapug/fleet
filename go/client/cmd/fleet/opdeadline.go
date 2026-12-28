@@ -17,8 +17,7 @@ func opTimeoutMs(sockPath, op string, timeoutMs int) int {
 }
 
 // callTimeout is a chatScan verb's bound: an explicit --timeout (timed) always wins; otherwise the op's
-// setting, never under the ms the scan carries (its 2000 default, or a verb's own floor like the break-glass
-// ack's 150 s).
+// setting, never under the ms the scan carries (its 2000 default, or a verb's own floor).
 func (t chatTransport) callTimeout(sockPath, op string) time.Duration {
 	if t.timed {
 		return time.Duration(t.timeoutMs) * time.Millisecond

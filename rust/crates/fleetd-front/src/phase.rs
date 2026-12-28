@@ -87,7 +87,8 @@ struct PhaseRecord<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     console: Option<&'a str>,
     /// THE MARK OF A STOP ON PURPOSE: the signal that asked for it (`ControlSignals::asked`), on a `stopping` record alone.
-    /// It stays when the process is gone, and tells the client that a person stopped this server (go/client sock.StoppedAt).
+    /// It stays when the process is gone, and tells the client when this server was stopped (go/client sock.StoppedAt) and
+    /// that a start may follow (sock.ComingBack), until that start puts "start" there ([`forget_stop`]).
     /// A crash and a kill -9 leave the record of a front that serves; a reload's `stopping` carries none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<&'a str>,
@@ -206,7 +207,8 @@ impl Publisher {
 }
 
 /// A start takes the mark of a stop on purpose away before it does anything else: whoever starts the server wants it to
-/// run, also when this start then fails. Any other record is left as it is, a serving front's above all.
+/// run, also when this start then fails. It leaves its own word and time there until it writes a record of its own, so a
+/// caller waits this start out too (go/client sock.ComingBack). Any other record is left as it is, a serving front's above all.
 pub fn forget_stop(state_root: &Path) -> io::Result<()> {
     let path = state_root.join(PHASE_FILE);
     let bytes = match read_regular(&path) {
@@ -215,9 +217,11 @@ pub fn forget_stop(state_root: &Path) -> io::Result<()> {
     };
     // A record that does not read is no mark for the client either; the start writes a whole one.
     let Ok(Value::Object(mut record)) = fleetd_infra::json::decode::<Value>(&bytes) else { return Ok(()) };
-    if record.remove("asked").is_none() {
+    if !record.contains_key("asked") {
         return Ok(());
     }
+    record.insert("asked".into(), Value::from("start"));
+    record.insert("since".into(), Value::from(now_unix()?));
     replace(&path, &fleetd_infra::json::encode(&record).map_err(io::Error::other)?)
 }
 
@@ -376,16 +380,7 @@ pub(crate) fn own_release_root() -> Option<std::path::PathBuf> {
     release_root_of(&running_exe()?).map(Path::to_path_buf)
 }
 
-/// What superfan's land watcher reads: the repository the release this process runs from was built for (None outside an
-/// installed release), and the landing engine's log of the measured checkout.
-pub(crate) fn own_land_watch() -> fleetd_actuators::superfan::LandWatch {
-    fleetd_actuators::superfan::LandWatch {
-        release_home: own_release_root().map(|tree| fleetd_gates::escalation::release_home(&tree)),
-        main: Some(std::sync::Arc::new(main_read)),
-    }
-}
-
-/// What the landing engine's log of the project checked out at `repo` says of its main, for superfan and the score board.
+/// What the landing engine's log of the project checked out at `repo` says of its main, for the score board.
 pub(crate) fn main_read(global: &Path, repo: &Path) -> Result<fleetd_actuators::superfan::MainRead, String> {
     /// Every part of the engine writes once a minute: a log older than this says nothing of main now.
     const STILL_S: f64 = 600.0;
@@ -822,7 +817,7 @@ mod tests {
         let read = || fleetd_infra::json::decode::<Value>(&std::fs::read(&path).unwrap()).unwrap();
         assert!(read()["asked"] == "interrupt" && read()["phase"] == "stopping");
         forget_stop(&dir).unwrap();
-        assert!(read().get("asked").is_none() && read()["phase"] == "stopping", "{}", read());
+        assert!(read()["asked"] == "start" && read()["phase"] == "stopping", "{}", read());
         for kept in ["{\"pid\": 7, \"phase\": \"ready\"}", "{\"asked\": \"interr"] {
             std::fs::write(&path, kept).unwrap();
             forget_stop(&dir).unwrap();

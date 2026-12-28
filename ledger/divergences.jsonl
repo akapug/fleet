@@ -41,10 +41,8 @@
 {"id":"drop-console-rollout"}
 {"id":"frontrecord-unread-settings-record-nothing"}
 {"id":"frontrecord-off-creates-nothing"}
-{"id":"frontrecord-canary-current-evidence-only"}
 {"id":"frontrecord-touched-unmeasured"}
 {"id":"frontrecord-cap-holds-hour-files-and-sidecars"}
-{"id":"frontrecord-canary-off-time-not-enabled"}
 {"id":"tokencost:go-zero-cost-mix-capacity"}
 {"id":"tokencost:nonfinite-model-price"}
 {"id":"consolefollow-malformed-ts-refuses-settle-bypass"}
@@ -330,3 +328,6 @@
 {"id":"pkill-pattern-killall-user-no-name"}
 {"id":"chat-post-says-nobody-was-woken"}
 {"id":"a-server-stopped-on-purpose-says-so"}
+{"id":"fab-domain-admin-project-onboard"}
+{"id":"pkill-pattern-kill-everybody"}
+{"id":"chat-delivery-native-helper-call-defers-where-a-row-waits"}

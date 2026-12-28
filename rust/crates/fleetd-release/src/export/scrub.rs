@@ -48,7 +48,7 @@ pub enum ScrubClass {
     Undecided, StaleRule, ReplaceShipsSource, PrivateNamesUnknown, PrivateNeedlesUnknown,
     PrivateName, EstateName, ClientName, PrivateNeedle, OwnerPath, TailnetAddress,
     Hostname, Secret, AiAuthoring, TooBig, NotAFile, PictureWords, LicenceMissing, DanglingRef,
-    DanglingImport, DanglingPatch, HistoryUnmarked, SourceOnlyUnread, HistoryResidue,
+    DanglingImport, HistoryUnmarked, SourceOnlyUnread, HistoryResidue,
     ReachDeclarationMissing, GraphDeclarationMissing, GateDrift, UnprovenGatedImport, ReachAdded, ReachUnavailable,
     PublicCopyInvalid,
 }
@@ -76,7 +76,6 @@ impl ScrubClass {
             Self::LicenceMissing => "LICENCE_MISSING",
             Self::DanglingRef => "DANGLING_REF",
             Self::DanglingImport => "DANGLING_IMPORT",
-            Self::DanglingPatch => "DANGLING_PATCH",
             Self::HistoryUnmarked => "HISTORY_UNMARKED",
             Self::SourceOnlyUnread => "SOURCE_ONLY_UNREAD",
             Self::HistoryResidue => "HISTORY_RESIDUE",

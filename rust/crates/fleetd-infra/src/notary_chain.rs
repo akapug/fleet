@@ -341,6 +341,7 @@ impl StampPoint {
         }
     }
 
+/// own-stamp: StampPoint projects the canonical stamp without dev and ino
     fn from_meta(meta: &fs::Metadata) -> Self {
         Self {
             len: meta.len(),

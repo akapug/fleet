@@ -190,6 +190,23 @@ impl<'a> WindowEvidence<'a> {
             handle: obj_str(&record.rest, "handle"),
         }
     }
+
+    fn of_map(record: &'a serde_json::Map<String, Value>) -> Option<Self> {
+        let session = match record.get("session") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => (!s.is_empty()).then_some(s.as_str()),
+            _ => return None,
+        };
+        let pid = match record.get("session_pid") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => {
+                let p = n.as_i64()?;
+                (p > 0).then_some(p)
+            }
+            _ => return None,
+        };
+        Some(Self { session, pid, handle: obj_str(record, "handle") })
+    }
 }
 
 fn row_session(row: &ProcessRow) -> Option<&str> {
@@ -201,7 +218,16 @@ fn row_session(row: &ProcessRow) -> Option<&str> {
 /// only when the home has exactly one window. `rows` is empty whenever `why` is set: a caller that ignores the
 /// reason gets no window, never a guess.
 pub fn own_window(record: &SeatRecord, rows: &[ProcessRow]) -> Result<Vec<i64>, String> {
-    let evidence = WindowEvidence::of(record);
+    own_window_with(WindowEvidence::of(record), rows)
+}
+
+/// Zero-copy map variant of [`own_window`]: validates the typed fields `session` and `session_pid`
+/// without cloning or deserializing the entire `SeatRecord`.
+pub(crate) fn own_window_map(record: &serde_json::Map<String, Value>, rows: &[ProcessRow]) -> Option<Result<Vec<i64>, String>> {
+    Some(own_window_with(WindowEvidence::of_map(record)?, rows))
+}
+
+fn own_window_with(evidence: WindowEvidence<'_>, rows: &[ProcessRow]) -> Result<Vec<i64>, String> {
     let live = windows(rows);
     let by_session: Vec<&ProcessRow> = live.iter().copied().filter(|r| evidence.session.is_some() && row_session(r) == evidence.session).collect();
     let by_pid: Vec<&ProcessRow> = live.iter().copied().filter(|r| evidence.pid.is_some() && Some(r.pid) == evidence.pid).collect();

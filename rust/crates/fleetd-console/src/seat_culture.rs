@@ -166,7 +166,9 @@ impl OpenCodeHome {
         if str_opt(rec, "harness") != Some("vendor-cli") || vendor_cli_word(rec) != Some("opencode") {
             return None;
         }
-        let own = fleetd_seats::record::seat_dir(&global_dir.join("seats"), seat).ok()?.join("opencode");
+        let seats = global_dir.join("seats");
+        fleetd_seats::record::seat_dir(&seats, seat).ok()?;
+        let own = fleetd_seats::opencodestore::seat_folder(global_dir, &seats, seat).join("opencode");
         Some(Self {
             config: launch_dir(rec, "OPENCODE_CONFIG_DIR").or_else(|| config_home.map(PathBuf::from)).unwrap_or_else(|| own.join("config")),
             data: launch_dir(rec, "XDG_DATA_HOME").unwrap_or_else(|| own.join("data")).join("opencode"),
@@ -813,43 +815,14 @@ pub(crate) fn eval_mcps(
     }
 }
 
-/// What [`check_claude_json`] reads of a `.claude.json`: the names of its servers and of its projects' that have some.
-fn server_names(map: &Map<String, Value>) -> Map<String, Value> {
-    let names = |servers: Option<&Value>| match servers {
-        Some(Value::Object(m)) if !m.is_empty() => Some(Value::Object(m.keys().map(|k| (k.clone(), Value::Null)).collect())),
-        Some(Value::Array(a)) if !a.is_empty() => Some(Value::Array(vec![Value::Null; a.len()])),
-        _ => None,
-    };
-    let mut out: Map<String, Value> = names(map.get("mcpServers")).map(|n| ("mcpServers".to_owned(), n)).into_iter().collect();
-    let projects: Map<String, Value> = map.get("projects").and_then(Value::as_object).into_iter().flatten()
-        .filter_map(|(at, p)| Some((at.clone(), serde_json::json!({ "mcpServers": names(p.get("mcpServers"))? })))).collect();
-    if !projects.is_empty() {
-        out.insert("projects".to_owned(), Value::Object(projects));
-    }
-    out
-}
-
-/// [`server_names`] of the file at `path`, held by its stamp.
+/// The `.claude.json` at `path` as the MCP reader of the seats holds it: the servers of the home and of its projects.
 fn claude_json_names(path: &Path, max_bytes: usize) -> Result<Option<Arc<Map<String, Value>>>, String> {
-    type Names = std::collections::HashMap<PathBuf, (FileStamp, Arc<Map<String, Value>>)>;
-    static HELD: OnceLock<Mutex<Names>> = OnceLock::new();
-    let held = || HELD.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
-    let before = FileStamp::of_file(path).filter(|s| s.len <= max_bytes as u64);
-    if let Some((_, names)) = held().get(path).filter(|(s, _)| Some(*s) == before) {
-        return Ok(Some(Arc::clone(names)));
-    }
-    let Some(map) = crate::seat_card::read_json_unheld(path, max_bytes)? else { return Ok(None) };
-    let names = Arc::new(server_names(&map));
-    if let Some(stamp) = before.filter(|s| FileStamp::of_file(path) == Some(*s)) {
-        let mut held = held();
-        if held.len() >= CLAUDE_JSON_HELD && !held.contains_key(path) {
-            held.clear();
-        }
-        held.insert(path.to_path_buf(), (stamp, Arc::clone(&names)));
-    }
-    Ok(Some(names))
+    if fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) { return Ok(None); }
+    // That reader follows no link, and a config home may be one.
+    let home = path.parent().and_then(|home| fs::canonicalize(home).ok());
+    let path = home.zip(path.file_name()).map_or_else(|| path.to_path_buf(), |(home, name)| home.join(name));
+    fleetd_seats::mcp::shown_document(&path, max_bytes as u64).map(Some)
 }
-const CLAUDE_JSON_HELD: usize = 2048;
 
 fn check_claude_json(ctx: &McpCtx<'_>, path: &Path, label: &str, any_present: &mut bool) -> Option<Value> {
     match claude_json_names(path, ctx.max_bytes) {
@@ -1111,7 +1084,7 @@ mod claude_json_held_tests {
     #[test]
     fn claude_json_names_holds_an_unsettled_file_by_stamp() {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("fleet-demosb-claude-json-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-demotb-claude-json-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".claude.json");
@@ -1138,10 +1111,12 @@ mod claude_json_held_tests {
         let held = rchar().saturating_sub(before);
         assert!(held < 32 * 1024, "repeat calls on an unchanged {size} B .claude.json read {held} B");
 
-        // Control: a rewrite moves the stamp and is read again — real input, not a dead hold.
+        // Control: ten minutes on, a rewrite is read — real input, not a dead hold.
         let mut moved = doc.clone();
         moved["mcpServers"]["delta"] = serde_json::json!({});
         fs::write(&path, serde_json::to_vec(&moved).unwrap()).unwrap();
+        assert_eq!(claude_json_names(&path, 8 << 20).unwrap().expect("names"), first);
+        let _later = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(601));
         let before = rchar();
         let names = claude_json_names(&path, 8 << 20).unwrap().expect("names");
         let reread = rchar().saturating_sub(before);

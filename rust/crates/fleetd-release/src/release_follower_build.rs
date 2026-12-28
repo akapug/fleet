@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const BUILD: &str = "cd rust && cargo build --release --locked $(cat ships.args) || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fab-gate-mint\" \"$T/release/fleet-land\" ../out/";
+const BUILD: &str = "cd rust && cargo build --release --locked $(cat ships.args) || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fleet-land\" ../out/";
 pub(super) const ARTIFACT_BASE: &str = ".fab-artifacts";
 /// The `Confirmed` state of a build that SUCCEEDED and whose files fab says it no longer holds.
 pub(super) const ARTIFACTS_GONE: &str = "SUCCEEDED, and fab no longer holds its artifacts";
@@ -125,10 +125,14 @@ impl SubmitReceipt {
     }
 
     fn argv(&self, verb: &str) -> Vec<String> {
-        ["fab", "job", verb, "--project", &self.project, &self.job]
+        let mut argv: Vec<String> = ["fab", "job", verb, "--project", &self.project, &self.job]
             .into_iter()
             .map(str::to_owned)
-            .collect()
+            .collect();
+        if verb == "wait" {
+            argv.push("--json".to_owned());
+        }
+        argv
     }
 }
 
@@ -212,7 +216,7 @@ fn fetch(
             return Err(format!("not a real artifact directory: {}", dir.display()));
         }
     }
-    for name in ["fleetd", "fabd", "fab-gate-mint", "fleet-land"] {
+    for name in ["fleetd", "fabd", "fleet-land"] {
         let path = out.join(name);
         if !fs::symlink_metadata(&path).is_ok_and(|meta| {
             meta.is_file() && meta.len() > 0 && meta.permissions().mode() & 0o111 != 0
@@ -347,6 +351,39 @@ pub(super) fn prebuild(
         .map_err(|detail| BuildFailure::Retryable { key, job: None, detail })
 }
 
+/// Every button of the console, pressed in a toy fleet (fleetd-front tests/console_presses.rs, whose head has this command).
+const PRESSES: &str = "cd rust && cargo test -p fleetd-front --test suite_b console_presses -- --ignored --nocapture";
+
+/// Submit the commit's one run of it, detached, under a key made of the sha. -> the fab job.
+pub(super) fn presses(mut run: impl FnMut(&[String], &Path) -> (i32, String), repo: &Path, scratch: &Path, sha: &str) -> Result<String, String> {
+    let (key, repo) = (format!("presses-{sha}"), repo.to_str().ok_or("release repo path is not UTF-8")?);
+    let argv = ["fab", "test", "--repo", repo, "--ref", sha, "--key", &key, "--compiler-use", "rust", "--cores", "4", "--require", "browser=chromium_headless_shell-1255",
+        "--detach", "--json", "--quiet", "--no-supersede", "--", "sh", "-c", PRESSES].map(str::to_owned);
+    submit_once(&mut run, &argv, scratch, &key).map(|r| r.job)
+}
+
+/// How that run went, for its version's record; None while it lives or did not read (one `fab job get` a tick). Red is a
+/// press line that says NO, or a run that failed without one: a page that never loads presses nothing.
+pub(super) fn pressed(mut run: impl FnMut(&[String], &Path) -> (i32, String), scratch: &Path, job: &str) -> Option<String> {
+    let words = |verb: &str| ["fab", "job", verb, job].map(str::to_owned);
+    let (code, text) = run(&words("get"), scratch);
+    let doc = (code == 0).then(|| first_json::<JobDoc>(&text)).flatten().filter(|d| d.job_id == job && d.terminal)?;
+    Some(match doc.state {
+        JobState::Succeeded => "passed".to_owned(),
+        JobState::Failed => {
+            let (code, log) = run(&words("log"), scratch);
+            let press = log.lines().filter_map(|l| l.find("PRESS ").map(|at| &l[at..])).find(|l| l.contains("| as said: NO"));
+            match press {
+                Some(line) => format!("red: {}", line.chars().take(600).collect::<String>()),
+                None if code != 0 => return None,
+                None => "red: the run failed before any press said NO, as where the page never loads".to_owned(),
+            }
+        }
+        JobState::Cancelled => "not run: the job was cancelled".to_owned(),
+        JobState::Unconfirmed => "not run: fab lost the job".to_owned(),
+    })
+}
+
 /// Whether fab says this very pre-build ended without a release: failed or cancelled. An answer that does not read says no.
 pub(super) fn ended_red(mut run: impl FnMut(&[String], &Path) -> (i32, String), scratch: &Path, job: &str) -> bool {
     let argv: Vec<String> = ["fab", "job", "get", job].into_iter().map(str::to_owned).collect();
@@ -468,7 +505,7 @@ mod tests {
         let rows = fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"));
         assert!(rows.contains("cargo check --offline --locked $(cat ships.args) "), "the door's type check reads rust/ships.args");
         assert!(super::BUILD.contains("cargo build --release --locked $(cat ships.args) "), "so does the release");
-        for name in ["fleetd", "fabd", "fab-gate-mint", "fleet-land"] {
+        for name in ["fleetd", "fabd", "fleet-land"] {
             assert!(ships.contains(&format!("--bin {name}")) && super::BUILD.contains(&format!("\"$T/release/{name}\"")), "{name}");
         }
     }
@@ -602,6 +639,7 @@ mod tests {
                         JOB
                     ]
                 ),
+                "wait" => assert_eq!(words, ["fab", "job", op, "--project", PROJECT, JOB, "--json"]),
                 _ => assert_eq!(words, ["fab", "job", op, "--project", PROJECT, JOB]),
             }
             (code, output)
@@ -614,7 +652,7 @@ mod tests {
         fn put_artifacts(&self) {
             let out = self.output_dir();
             fs::create_dir_all(&out).unwrap();
-            for name in ["fleetd", "fabd", "fab-gate-mint", "fleet-land"] {
+            for name in ["fleetd", "fabd", "fleet-land"] {
                 let path = out.join(name);
                 fs::write(&path, b"fixture").unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();

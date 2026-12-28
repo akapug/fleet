@@ -31,7 +31,7 @@ fn sources_line() -> String {
     format!("{SOURCES_PREFIX} {KEEP_IN_REPLY}")
 }
 const SELFCHECK_DEFAULT_GOAL: &str = "restate your active goal row and next act;";
-const OWNER_HEAD: &str = "OWNER WORDS (provenance-qualified verbatim, newest first):";
+pub(super) const OWNER_HEAD: &str = "OWNER WORDS (provenance-qualified verbatim, newest first):";
 const NO_OWNER: &str = "OWNER WORDS: (none provenance-qualified in transcript)";
 
 #[derive(Clone, Debug, Default)]
@@ -100,10 +100,32 @@ pub struct Carry<'a> {
     pub cuts: &'a [Value],
 }
 
+/// An owner word's id as a carry says it: the first 8 signs of a UUID, which `fleet chat ack` and `--relay-owner` take for the whole while one word alone begins so.
+pub(super) fn short_id(id: &str) -> &str {
+    let uuid = id.len() == 36 && id.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
+    if uuid { &id[..8] } else { id }
+}
+
+/// A stamp to the second, as an owner word's line says it.
+fn to_second(ts: &str) -> String {
+    ts.split_once('.').filter(|(_, rest)| rest.ends_with('Z')).map_or_else(|| ts.to_owned(), |(s, _)| format!("{s}Z"))
+}
+
+/// Whether the carry message holds the word said at `ts`: its run's ends are read from the lines, so to the second.
+fn inline_holds(carried: Option<&InlineCarry>, ts: &str) -> bool {
+    let ts = to_second(ts);
+    carried.is_some_and(|c| c.inline > 0 && to_second(&c.oldest) <= ts && ts <= to_second(&c.newest))
+}
+
+/// How an owner word's line begins: its id and time, to the second.
+pub(super) fn owner_stamp(w: &OwnerWord) -> String {
+    format!("  - [{} {}]", short_id(&w.id), to_second(&w.ts))
+}
+
 /// One owner word's line, without its reply mark ([`mark_lines`]).
 pub(super) fn owner_entry(w: &OwnerWord) -> String {
     let doubt = if w.id.starts_with(fleetd_infra::ownerwords::LISTED_ID) { " [NOT PROVEN his: agy's list does not say who typed it]" } else { "" };
-    format!("  - [{} {}]{}{doubt}: {}", w.id, w.ts, if w.is_correction { " [CORRECTION]" } else { "" }, w.text)
+    format!("{}{}{doubt}: {}", owner_stamp(w), if w.is_correction { " [CORRECTION]" } else { "" }, w.text)
 }
 
 /// `block` with each of `words`' lines (newest first) given its reply mark after its id and time, within `room` more
@@ -119,7 +141,7 @@ pub(super) fn mark_lines(mut block: String, words: &[OwnerWord], mut room: usize
         }
         let Some(mark) = marks.into_iter().find(|m| m.len() <= room) else { break };
         room -= mark.len();
-        block.insert_str(at + format!("  - [{} {}]", w.id, w.ts).len(), &mark);
+        block.insert_str(at + owner_stamp(w).len(), &mark);
     }
     block
 }
@@ -281,7 +303,7 @@ pub fn tail_section(c: &Carry<'_>, budget: usize) -> Vec<String> {
 /// newest first, each whole, as many as `cap` bytes hold, and `file` named for the ones left out. A word the carry
 /// plugin's message of this compaction holds (`carried`) is not said twice. "" when nothing is left to say.
 pub fn words_alone(words: &[OwnerWord], cap: usize, file: &Path, carried: Option<&InlineCarry>) -> String {
-    let held = |w: &OwnerWord| carried.is_some_and(|c| c.inline > 0 && c.oldest <= w.ts && w.ts <= c.newest);
+    let held = |w: &OwnerWord| inline_holds(carried, &w.ts);
     let entries: Vec<String> = words.iter().filter(|w| !held(w)).map(owner_entry).collect();
     if entries.is_empty() {
         return String::new();
@@ -449,9 +471,7 @@ fn verbatim_with_frame_inner(
     let total = entries.len();
     let stamps: Vec<String> = c.owner_words.iter().map(|w| w.ts.clone()).collect();
     // The carry message holds owner word i: inside the run it carried inline, by the same stamps (newest first).
-    let held = |i: usize| {
-        carried.is_some_and(|carried| carried.inline > 0 && carried.oldest <= stamps[i] && stamps[i] <= carried.newest)
-    };
+    let held = |i: usize| inline_holds(carried, &stamps[i]);
     // Of the words older than the newest `kept` this answer gives, those the carry message does not hold either.
     let file_only = |kept: usize| (kept..total).filter(|&i| !held(i)).count();
     let read_first = [

@@ -3,14 +3,17 @@
 use super::*;
 use crate::experts;
 
-const USAGE: &str = "usage: fleet expert open <topic> --goal TEXT [--cwd DIR] [--model M] [--allow-compact] [--apply] [--dry-run]";
-/// The record's mark of a seat that is an expert awake: `{topic, sid, until}`.
+const USAGE: &str = "usage: fleet expert open <topic> --goal TEXT [--cwd DIR] [--model M] [--allow-compact] [--apply] [--dry-run] [--thin WHY]";
+/// The record's mark of a seat that is an expert awake: `{topic, sid, until, at, by, goal}`.
 pub(super) use crate::wake::rest::EXPERT_MARK as MARK;
 /// The registry row's word for the seat its session is awake in.
 const AWAKE: &str = "awake";
 /// The registry row's name of the pack its conversation began from.
 const BORN_OF: &str = "built_from";
 const BY: &str = "expert-expire";
+/// The longest a wake goes on while the expert still works past its end (seconds; 8 hours).
+const AWAKE_HARD_MAX_S: f64 = 28_800.0;
+const GOES_ON_S: f64 = 900.0;
 const EXPERT_WIDTH: i64 = 2;
 const CAP_BY_FAMILY_KEY: &str = "subagent_cap.by_family";
 /// Context fullness threshold (percent) at or above which resuming an expert session risks compacting before reading the goal.
@@ -97,31 +100,43 @@ fn memory_summary(tokens: i64, window: i64) -> (String, i64) {
     (format!("memory {}k/{}k ({pct}% full)", (tokens + 500) / 1000, (window + 500) / 1000), pct)
 }
 
-/// The text of a pack nobody has asked: what `cv pack` put into its context and the seeds `fleet expert build` appended.
-/// None for every other conversation, which is resumed as it is.
-fn pack_text(transcript: &Path) -> Result<Option<String>, String> {
-    let bytes = fleetd_infra::fs::read_regular(transcript).map_err(|e| format!("{} did not read: {e}", transcript.display()))?;
-    let (mut packed, mut parts) = (false, Vec::new());
-    for row in String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
-        if row.pointer("/attachment/type").and_then(Value::as_str) == Some("injected_context") {
-            packed = true;
-            parts.extend(row.get("rendered").and_then(Value::as_array).into_iter().flatten().filter_map(|r| r.get("content")?.as_str()).map(str::to_owned));
-        } else if row.get("type").and_then(Value::as_str) == Some("user") {
-            parts.extend(row.pointer("/message/content").and_then(Value::as_str).map(str::to_owned));
-        }
-    }
-    Ok(packed.then(|| parts.join("\n\n")))
-}
-
 /// The end of `record`'s expert window when it has passed: no start of that seat goes on.
 pub(super) fn ended(record: &Map<String, Value>, now: f64) -> Option<String> {
     crate::wake::rest::expert_ended(record, now)
+}
+
+/// The project most of the agents standing in `folder`'s checkout or its rooms name, experts aside.
+fn standing_project(duty: &SeatsDuty, folder: &str, seat: &str) -> Option<String> {
+    let (_, main) = super::addfill::checkout(folder)?;
+    let rooms = PathBuf::from(format!("{}-wt", main.display()));
+    let mut named: std::collections::BTreeMap<String, usize> = Default::default();
+    for (name, rec) in duty.records_shared().ok()? {
+        if name == seat || rec.contains_key(MARK) { continue; }
+        let Some(at) = rec.get("worktree").and_then(Value::as_str).and_then(|w| std::fs::canonicalize(w).ok()) else { continue };
+        if at != main && !at.starts_with(&rooms) { continue; }
+        if let Some(project) = rec.get("project").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+            *named.entry(project.to_owned()).or_default() += 1;
+        }
+    }
+    named.into_iter().rev().max_by_key(|(_, n)| *n).map(|(project, _)| project)
 }
 
 fn seat_of(topic: &str) -> String {
     let word: String = experts::norm_topic(topic).chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     let word = word.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
     format!("expert-{}", word.chars().take(40).collect::<String>())
+}
+
+fn renamed_expert_seat(duty: &SeatsDuty, topic: &str, sid: &str) -> Option<String> {
+    let want = experts::norm_topic(topic);
+    duty.register().names().ok()?.into_iter().find(|seat| {
+        duty.register().get_map(seat).ok().flatten().is_some_and(|rec| {
+            rec.get(MARK).and_then(Value::as_object).is_some_and(|mark| {
+                mark.get("topic").and_then(Value::as_str).map(experts::norm_topic) == Some(want.clone())
+                    && mark.get("sid").and_then(Value::as_str) == Some(sid)
+            })
+        })
+    })
 }
 
 fn living_area(duty: &SeatsDuty, settings: &Map<String, Value>, topic: &str, row: &Map<String, Value>, today: &Path) -> Option<String> {
@@ -176,7 +191,7 @@ fn living_area(duty: &SeatsDuty, settings: &Map<String, Value>, topic: &str, row
     None
 }
 
-fn living_code_note(duty: &SeatsDuty, settings: &Map<String, Value>, topic: &str, row: &Map<String, Value>, cwd: &str) -> Option<String> {
+fn living_code_note(duty: &SeatsDuty, settings: &Map<String, Value>, topic: &str, row: &Map<String, Value>, cwd: &str, seat: &str) -> Option<String> {
     let get = |key: &str| settings.get(key).cloned();
     let known = crate::oldcopy::Known::read(&get);
     let mut clean = std::collections::HashSet::new();
@@ -196,7 +211,6 @@ fn living_code_note(duty: &SeatsDuty, settings: &Map<String, Value>, topic: &str
         ));
     };
     let area = living_area(duty, settings, topic, row, Path::new(&today));
-    let seat = seat_of(topic);
     let area_words = match &area {
         Some(rel) => format!(" (your area folder: `{rel}`, at `{today}/{rel}` or `<room>/{rel}`)"),
         None => String::new(),
@@ -207,12 +221,58 @@ fn living_code_note(duty: &SeatsDuty, settings: &Map<String, Value>, topic: &str
     ))
 }
 
+/// What a start says of an expert it opened again, before its new end. The owner's page reads the end behind it.
+pub const OPEN_UNTIL: &str = "is open again until ";
+
+/// The owner's Resume press on an expert whose time ended: the same seat, conversation, topic and goal with a new
+/// end, by its own record. [`open`] names a seat after its topic, so for an expert renamed since it would begin a
+/// second one. Where no session started the old end is put back, so his press opens the seat to nobody else.
+pub(super) fn reopen(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>) -> Value {
+    let old = &record[MARK];
+    let refuse = |why: String| CliAnswer::refuse(1, format!("fleet seat resume: {seat} was not opened again: {why}. No session was started")).to_value();
+    let now = record::now_epoch();
+    let read = expert_knobs(&duty.global_dir, &duty.state_root).and_then(|k| Ok((k, super::settings::start_settings_map(&duty.global_dir)?)));
+    let (k, settings) = match read { Ok(read) => read, Err(why) => return refuse(format!("its settings did not read: {why}")) };
+    let (until, owner) = (now + k.awake_max_s, call.caller_text("name").unwrap_or("owner"));
+    let ends = record::epoch_ts(until).unwrap_or_else(|| until.to_string());
+    let mut mark = old.clone();
+    (mark["until"], mark["at"]) = (json!(until), json!(now));
+    if let Some(mark) = mark.as_object_mut() { mark.remove("unread_said"); }
+    let word = |key: &str| old.get(key).and_then(Value::as_str);
+    let goal = word("goal").unwrap_or("the one you were last woken for, which stands in this conversation");
+    let turn = format!("The owner opened you again on his page, until {ends}. You are the expert on {}, and your goal is as before: {goal}\n\nGo on with it, or, if it is answered already, say so here in one line and wait for his words. At {ends} fleet stops you once you are quiet.", word("topic").unwrap_or("your topic"));
+    let put = |mark: &Value| duty.register().update_map(seat, |m| { m.insert(MARK.into(), mark.clone()); true });
+    if let Err(why) = set_expert_width(duty, owner, seat, &expert_width_day(&settings, now + AWAKE_HARD_MAX_S)) { return refuse(why); }
+    if let Err(why) = put(&mark) { return refuse(format!("its record did not take the new end: {why}")); }
+    // Filed before the start, as an opening is, so its new end stops it however the start goes: the pass that ends experts
+    // finds them by this row, so one the register dropped is filed again.
+    let filed = experts::with_table(&duty.global_dir, k.expiry.lock_wait_s, |table| {
+        let sid = word("sid").or_else(|| record.get("session").and_then(Value::as_str)).unwrap_or(seat);
+        let row = table.entry(sid.to_owned()).or_insert_with(|| json!({"domain": word("topic").unwrap_or(seat), "topic": word("topic").unwrap_or(seat)}));
+        (row[AWAKE], row["state"], row["last_used"]) = (json!(seat), json!("warm"), json!(record::epoch_ts(now)));
+        Ok(((), true))
+    });
+    let mut answer = match filed {
+        Ok(()) => {
+            let full: Vec<String> = ["seat", "resume", seat, "--first-turn", &turn].map(str::to_owned).into();
+            super::start::seat_start_verb(duty, call, &full, &full[2..], StartMode::Resume)
+        }
+        Err(why) => refuse(why.to_string()),
+    };
+    if answer["rc"] == json!(0) {
+        if let Some(lines) = answer["lines"].as_array_mut() { lines.insert(0, json!(format!("fleet seat resume: {seat} {OPEN_UNTIL}{ends}"))); }
+    } else if !answer["notes"].to_string().contains("IS RUNNING in ") {
+        if let Err(why) = put(old) { return refuse(format!("its start failed ({}) and its old end was not put back: {why}", answer["notes"])); }
+    }
+    answer
+}
+
 fn refuse(why: impl std::fmt::Display) -> Value { CliAnswer::refuse(1, format!("fleet expert open: {why}; nothing was started")).to_value() }
 
 #[allow(clippy::too_many_arguments)]
 fn open_agent(
     duty: &SeatsDuty, call: &Call<'_>, k: &experts::Knobs, topic: &str, sid: &str,
-    seat: &str, seat_rec: &Map<String, Value>, goal: &str, apply: bool, dry: bool, now: f64,
+    seat: &str, seat_rec: &Map<String, Value>, goal: &str, resume_sid: Option<&str>, apply: bool, dry: bool, now: f64,
 ) -> Value {
     let Ok(asker) = experts::caller_name(call.caller_text("name")) else {
         return CliAnswer::refuse(1, experts::UNNAMED_CALLER.into()).to_value();
@@ -221,9 +281,12 @@ fn open_agent(
     let held = experts::seat_hold_notice(&duty.global_dir, seat, seat_rec, now);
     if dry || !apply {
         let state = match gone {
-            crate::wake::relaunch::ProcessGone::Live => "live (no start needed)",
-            crate::wake::relaunch::ProcessGone::Gone => "down (would start via ordinary `fleet seat start`)",
-            crate::wake::relaunch::ProcessGone::Unknown => "process state unknown (no start)",
+            crate::wake::relaunch::ProcessGone::Live => "live (no start needed)".to_owned(),
+            crate::wake::relaunch::ProcessGone::Gone => match resume_sid {
+                Some(s) => format!("down (would start via `fleet seat start {seat} --resume {s}` -> `agy --conversation {s}`)"),
+                None => "down (would start via ordinary `fleet seat start`)".to_owned(),
+            },
+            crate::wake::relaunch::ProcessGone::Unknown => "process state unknown (no start)".to_owned(),
         };
         let mut lines = vec![format!("fleet expert open {topic}: sends [ACT] goal row to @{seat}; {state}")];
         if let Some((why, _)) = &held { lines.push(format!("  row would wait: {why}; start refused while held")); }
@@ -245,7 +308,11 @@ fn open_agent(
         crate::wake::relaunch::ProcessGone::Live => CliAnswer::out(0, vec![row_line, format!("  {seat} is already live; row wakes it"), status_line]).to_value(),
         crate::wake::relaunch::ProcessGone::Unknown => CliAnswer::out(0, vec![row_line, format!("  {seat}'s process state is unknown; no duplicate start ran"), status_line]).to_value(),
         crate::wake::relaunch::ProcessGone::Gone => {
-            let full: Vec<String> = ["seat", "start", seat].iter().map(|w| (*w).to_owned()).collect();
+            let mut full: Vec<String> = ["seat", "start", seat].iter().map(|w| (*w).to_owned()).collect();
+            if let Some(s) = resume_sid {
+                full.push("--resume".to_owned());
+                full.push(s.to_owned());
+            }
             let mut answer = super::start::seat_start_verb(duty, call, &full, &full[2..], StartMode::Start);
             if let Some(lines) = answer.get_mut("lines").and_then(Value::as_array_mut) {
                 lines.insert(0, json!(status_line));
@@ -256,10 +323,67 @@ fn open_agent(
     }
 }
 
+/// Wake an unbound `agy` expert row (`harness == "antigravity"`, no seat record named) as `expert-<topic>` resuming
+/// its registered conversation id (`agy --conversation <sid>`).
+#[allow(clippy::too_many_arguments)]
+fn open_agy_expert(
+    duty: &SeatsDuty, call: &Call<'_>, k: &experts::Knobs, topic: &str, sid: &str, row: &Map<String, Value>,
+    goal: &str, asked_cwd: Option<String>, apply: bool, dry: bool, now: f64,
+) -> Value {
+    let said = |key: &str| row.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let Some(cwd) = asked_cwd.or_else(|| said("session_cwd").or_else(|| said("repo")).map(str::to_owned)).filter(|d| Path::new(d).is_dir()) else {
+        return refuse(format!("the folder agy conversation {sid} ran in is not there"));
+    };
+    let seat = seat_of(topic);
+    if let Some(why) = record::owner_name_refusal(&duty.global_dir, &seat) { return refuse(why); }
+    let held = match duty.register().get_map(&seat) { Ok(r) => r, Err(why) => return refuse(format!("the register did not read: {why}")) };
+    if let Some(rec) = &held {
+        if !rec.contains_key(MARK) { return refuse(format!("a seat named {seat} is there and is no expert")); }
+        if crate::wake::relaunch::process_gone(&seat, rec, &duty.walk_census(), &duty.proc_root) != crate::wake::relaunch::ProcessGone::Gone {
+            return refuse(format!("{seat} is awake, or whether it is does not read"));
+        }
+    }
+    let asker = call.caller_text("name").filter(|n| !n.is_empty()).unwrap_or("owner").to_owned();
+    let until = now + k.awake_max_s;
+    let ends = record::epoch_ts(until).unwrap_or_else(|| until.to_string());
+    let plan = format!("fleet expert open {topic}: {seat} resumes agy conversation {sid} in {cwd} (agy --conversation {sid}) until {ends}");
+    if dry || !apply {
+        return CliAnswer::out(0, vec![plan, "  nothing was started; --apply starts it".to_owned()]).to_value();
+    }
+    if held.is_none() {
+        let mut add: Vec<String> = [seat.as_str(), "--harness", crate::recipe::VENDOR_CLI, "--family", "gemini-agy", "--cli", "agy", "--cwd", &cwd].iter().map(|w| (*w).to_owned()).collect();
+        if let Some(home) = said("config_home") {
+            add.extend(["--agent-cmd".to_owned(), format!("env HOME={} agy", crate::recipe::quote(home))]);
+        }
+        let added = super::enrolment::seat_add(duty, call, &add);
+        if added.rc != 0 { return added.to_value(); }
+    }
+    let mark = json!({"topic": topic, "sid": sid, "until": until, "at": now, "by": asker, "goal": goal});
+    if let Err(why) = duty.register().update_map(&seat, |m| {
+        m.insert(MARK.into(), mark.clone());
+        m.insert("worktree".into(), json!(cwd));
+        true
+    }) { return refuse(format!("{seat}'s record did not take the goal's end: {why}")); }
+    let _ = experts::with_table(&duty.global_dir, k.expiry.lock_wait_s, |table| {
+        if let Some(r) = table.get_mut(sid).and_then(Value::as_object_mut) {
+            r.insert(AWAKE.into(), json!(seat));
+            r.insert("state".into(), json!("warm"));
+            r.insert("last_used".into(), json!(record::epoch_ts(now)));
+            return Ok(((), true));
+        }
+        Ok(((), false))
+    });
+    let turn = format!("You are the expert on {topic}, woken for ONE goal: {goal}\n\nWhen the goal is answered, post the answer as one row to {asker} (`fleet dm {asker} -- ...`), then end with `fleet seat stop {seat}`. At {ends} your time ends.");
+    let full: Vec<String> = ["seat", "start", &seat, "--first-turn", &turn, "--resume", sid].iter().map(|w| (*w).to_owned()).collect();
+    let mut answer = super::start::seat_start_verb(duty, call, &full, &full[2..], StartMode::Start);
+    if let Some(lines) = answer.get_mut("lines").and_then(Value::as_array_mut) { lines.insert(0, json!(plan)); }
+    answer
+}
+
 // writes: fleet's own
 pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value {
     let (mut words, mut goal, mut apply, mut dry, mut allow_compact, mut at) = (Vec::new(), None, false, false, false, rest.iter());
-    let (mut asked, mut asked_cwd) = (None, None);
+    let (mut asked, mut asked_cwd, mut thin) = (None, None, None);
     while let Some(word) = at.next() {
         match word.as_str() {
             "--goal" => goal = at.next().map(|g| g.trim().to_owned()).filter(|g| !g.is_empty()),
@@ -269,6 +393,10 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
             },
             "--cwd" => match at.next().map(|d| d.trim()).filter(|d| !d.is_empty() && !d.starts_with('-')) {
                 Some(dir) => asked_cwd = Some(dir.to_owned()),
+                None => return CliAnswer::refuse(2, USAGE.to_owned()).to_value(),
+            },
+            "--thin" => match at.next().map(|w| w.trim()).filter(|w| !w.is_empty() && !w.starts_with('-')) {
+                Some(why) => thin = Some(why.to_owned()),
                 None => return CliAnswer::refuse(2, USAGE.to_owned()).to_value(),
             },
             "--allow-compact" => allow_compact = true,
@@ -287,7 +415,7 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         None => {
             if let Some((seat, seat_rec)) = experts::direct_non_claude_seat(Some(&duty.state_root), &topic) {
                 let sid = seat_rec.get("session").and_then(Value::as_str).unwrap_or(&seat).to_owned();
-                return open_agent(duty, call, &k, &topic, &sid, &seat, &seat_rec, &goal, apply, dry, now);
+                return open_agent(duty, call, &k, &topic, &sid, &seat, &seat_rec, &goal, None, apply, dry, now);
             }
             return refuse(format!("no expert session is registered for {topic} (`fleet expert build {topic}` makes one)"));
         }
@@ -295,8 +423,10 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
     let said = |key: &str| row.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
     let agent = experts::resolve_agent_record(Some(&duty.state_root), &table, &sid, Some(&row));
     if experts::row_is_non_claude(&row) || agent.as_ref().is_some_and(|(_, rec)| experts::seat_is_non_claude(rec)) {
+        let agy_resume = experts::is_agy_row(&row).then_some(sid.as_str()).filter(|s| crate::census::valid_session_id(s));
         return match agent {
-            Some((seat, seat_rec)) => open_agent(duty, call, &k, &topic, &sid, &seat, &seat_rec, &goal, apply, dry, now),
+            Some((seat, seat_rec)) => open_agent(duty, call, &k, &topic, &sid, &seat, &seat_rec, &goal, agy_resume, apply, dry, now),
+            None if experts::is_agy_row(&row) => open_agy_expert(duty, call, &k, &topic, &sid, &row, &goal, asked_cwd, apply, dry, now),
             None => refuse("only a Claude Code session can be woken"),
         };
     }
@@ -331,23 +461,54 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         Some(d) => d,
         None => return refuse(format!("the folder session {sid} ran in is not there")),
     };
+    let seat = renamed_expert_seat(duty, &topic, &sid).unwrap_or_else(|| seat_of(&topic));
+    // A pack nobody has asked yet begins a conversation of its own under a new id: Claude Code keeps a resumed one on
+    // the tools its transcript began with, and a pack began with none of today's.
+    let born = if warmth.last_request.is_none() { match experts::pack_text(&transcript) { Ok(text) => text, Err(why) => return refuse(why) } } else { None };
+    // A pack a build recorded must read as one: else its size is unread, and no --thin stands for that.
+    let built = row.get("recall").is_some() || said("source_session").is_some();
+    let fresh_pack = warmth.last_request.is_none() && built && (said(BORN_OF).is_none() || pack_sid != sid);
+    if born.is_none() && fresh_pack { return refuse(format!("{} holds no pack, so what its memory holds is unknown", transcript.display())); }
+    // A thin memory is no expert: refused before anything starts. Where cv was found to hold nothing, there is nothing to fill.
+    let born_tokens = born.as_ref().map(|text| (text.len() / 4) as i64);
+    let holds_nothing = row.get("recall").and_then(|r| r.get("found")).and_then(Value::as_i64) == Some(0);
+    let thin_memory = born_tokens.filter(|t| *t < k.seed_floor_tokens && !holds_nothing).map(|tokens| {
+        let words: Vec<&str> = row.get("recall").and_then(|r| r.get("words")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let words = if words.is_empty() { "W1,W2".to_owned() } else { format!("{},MORE", words.join(",")) };
+        let repo = said("repo").map(|r| format!(" --repo {r}")).unwrap_or_default();
+        format!("its memory holds {tokens} tokens, under the floor of {} (experts.seed_floor_tokens). Fill it first: `fleet expert build {topic} --words {words}{repo}` (add --files F1,F2 for code it must know), or open it as it is with `--thin \"WHY\"`", k.seed_floor_tokens)
+    });
+    if let (Some(why), None, true) = (&thin_memory, &thin, apply && !dry) { return refuse(why); }
+    // A conversation begun from a pack gets a folder of its own, never the one its builder or opener stands in.
+    let own_room = if born.is_some() && asked_cwd.is_none() {
+        said("repo").filter(|d| Path::new(d).is_dir()).or(Some(cwd.as_str())).and_then(super::addfill::checkout)
+            .map(|(_, main)| (format!("{}-wt/seats/{seat}", main.display()), main.display().to_string()))
+    } else {
+        None
+    };
+    let mut trust_at = None;
+    if let Some((room, main)) = &own_room {
+        if !Path::new(room).is_dir() { trust_at = Some(main.clone()); }
+        cwd = room.clone();
+    }
     let asker_info = duty.expert_asker(call);
     let pays = experts::held_out(&duty.global_dir, asker_info.project.as_deref());
     let (home, via) = match experts::ask_home(Ok(Vec::new()), Some(&transcript), said("config_home"), &asker_info, &pays) { Ok(found) => found, Err(why) => return refuse(why) };
     // Start in a folder the login home trusts, else refuse BEFORE adding a seat or opening a pane and name one.
     let home_path = Path::new(&home);
-    match crate::home::start_trust(home_path, Path::new(&cwd), None) {
+    let trust_dir = trust_at.clone().unwrap_or_else(|| cwd.clone());
+    match crate::home::start_trust(home_path, Path::new(&trust_dir), None) {
         Ok(crate::home::StartTrust::Held | crate::home::StartTrust::Owed) => {}
         Ok(_) => {
             // If no explicit --cwd was given and the expert's repository itself is trusted, start there.
-            let repo_trusted = asked_cwd.is_none()
+            let repo_trusted = (asked_cwd.is_none() && own_room.is_none())
                 .then(|| said("repo").filter(|r| *r != cwd && Path::new(r).is_dir()))
                 .flatten()
                 .filter(|r| matches!(crate::home::start_trust(home_path, Path::new(r), None), Ok(crate::home::StartTrust::Held | crate::home::StartTrust::Owed)));
             if let Some(repo) = repo_trusted {
                 cwd = repo.to_owned();
             } else {
-                match crate::home::start_trust_refusal(home_path, Path::new(&cwd), None) {
+                match duty.pane_trust_refusal(home_path, Path::new(&trust_dir), None) {
                     Ok(Some(why)) => return refuse(why),
                     Err(err) => return refuse(format!("its folder trust did not read: {err}")),
                     Ok(None) => {}
@@ -356,14 +517,13 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         }
         Err(err) => return refuse(format!("its folder trust did not read: {err}")),
     }
-    let seat = seat_of(&topic);
     // A held expert skips seat add and enrols its key before seat start checks the name.
     if let Some(why) = record::owner_name_refusal(&duty.global_dir, &seat) { return refuse(why); }
     let held = match duty.register().get_map(&seat) { Ok(r) => r, Err(why) => return refuse(format!("the register did not read: {why}")) };
     // The project its own record names (`fleet seat set`) stands over every later waking; a first one takes that of the
-    // repository itself (shared with `fleet seat add` autofill).
+    // agents already standing in that checkout, else of the repository itself (shared with `fleet seat add` autofill).
     let filed = held.as_ref().and_then(|r| r.get("project")).and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_owned);
-    let project = filed.or_else(|| [said("repo").filter(|d| Path::new(d).is_dir()), Some(cwd.as_str())]
+    let project = filed.or_else(|| standing_project(duty, said("repo").filter(|d| Path::new(d).is_dir()).unwrap_or(&cwd), &seat)).or_else(|| [said("repo").filter(|d| Path::new(d).is_dir()), Some(cwd.as_str())]
         .into_iter()
         .flatten()
         .find_map(|dir| super::addfill::project_of_folder(&duty.global_dir, dir).ok().flatten()))
@@ -390,28 +550,27 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         }
     };
     let window = match compact_window(&settings, home_path, &model) { Ok(w) => w, Err(why) => return refuse(why) };
-    let (memory, mem_pct) = memory_summary(warmth.context_tokens, window);
-    let near_full = warmth.context_tokens > 0 && mem_pct >= COMPACT_WARN_PCT;
+    let held_tokens = born_tokens.unwrap_or(warmth.context_tokens);
+    let (memory, mem_pct) = memory_summary(held_tokens, window);
+    let near_full = held_tokens > 0 && mem_pct >= COMPACT_WARN_PCT;
     let asker = call.caller_text("name").filter(|n| !n.is_empty()).unwrap_or("owner").to_owned();
     let whose = format!("it runs {}", experts::payer_words(&home, via));
     let awake_s = k.awake_max_s;
     let until = now + awake_s;
     let ends = record::epoch_ts(until).unwrap_or_else(|| until.to_string());
-    let living = living_code_note(duty, &settings, &topic, &row, &cwd);
-    let mut turn = format!("You are the expert on {topic}, woken for ONE goal: {goal}\n\nOrchestrate: keep your own context small and give legwork to subagents, one or two at a time, never more. Stay quiet: speak only by rows, and only when you have something to say. When the goal is answered, post the answer as one row to {asker} (`fleet dm {asker} -- ...`), then end with `fleet seat stop {seat}`. fleet stops you at {ends} whatever your state. Do nothing outside this goal.");
+    let living = living_code_note(duty, &settings, &topic, &row, &cwd, &seat);
+    let mut turn = format!("You are the expert on {topic}, woken for ONE goal: {goal}\n\nOrchestrate: keep your own context small and give legwork to subagents, one or two at a time, never more. Stay quiet: speak only by rows, and only when you have something to say. When the goal is answered, post the answer as one row to {asker} (`fleet dm {asker} -- ...`), then end with `fleet seat stop {seat}`. At {ends} your time ends: fleet then stops you as soon as no turn of yours runs and no helper of yours works, and at the latest after {}s. Do nothing outside this goal.", AWAKE_HARD_MAX_S as u64);
     if let Some(note) = &living {
         turn.push_str("\n\n");
         turn.push_str(note);
     }
-    // A pack nobody has asked yet begins a conversation of its own under a new id: Claude Code keeps a resumed one on
-    // the tools its transcript began with, and a pack began with none of today's.
-    let born = if warmth.last_request.is_none() { match pack_text(&transcript) { Ok(text) => text, Err(why) => return refuse(why) } } else { None };
     let run_sid = if born.is_some() { crate::fold::uuid4() } else { sid.clone() };
     let memory_file = duty.global_dir.join(".state/experts/memory").join(format!("{run_sid}.md"));
     if born.is_some() {
         turn = format!("FIRST read {} whole, in parts small enough that nothing is cut: it is your memory, and this conversation holds it from then on.\n\n{turn}", memory_file.display());
     }
-    let width_day = expert_width_day(&settings, until);
+    // Its width holds as long as it can be awake: to the hard bound, where that lies past its end.
+    let width_day = expert_width_day(&settings, hard_max_s(duty, &settings).map_or(until, |max| until.max(now + max)));
     let proj_words = project.as_deref().map(|p| format!(", project {p}")).unwrap_or_default();
     let begins = if born.is_some() { format!("begins a conversation of its own from the pack {pack_sid}") } else { format!("resumes session {sid}") };
     let plan = format!("fleet expert open {topic}: {seat} {begins} in {cwd} (model {model}{proj_words}, width {EXPERT_WIDTH}, {memory}) until {ends}; {whose}");
@@ -423,18 +582,31 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         if near_full {
             lines.push(format!("  WARNING {memory}: resuming will compact before reading the goal (run `fleet expert rebuild {topic}`, pick a wider --model, or pass --allow-compact with --apply)"));
         }
+        if let (Some(why), None) = (&thin_memory, &thin) {
+            lines.push(format!("  --apply would refuse: {why}"));
+        }
         lines.push("  nothing was started; --apply starts it".to_owned());
         return CliAnswer::out(0, lines).to_value();
     }
     if near_full && !allow_compact {
         return refuse(format!("session {sid} has {memory}, so the first turn would compact before reading the goal; run `fleet expert rebuild {topic}`, pick a wider --model, or pass --allow-compact"));
     }
+    if let (Some((room, _)), true) = (&own_room, trust_at.is_some()) {
+        let made = crate::seattree::plan_room_make(room).and_then(|plan| crate::seattree::make_room(&plan));
+        if let Err(why) = made { return refuse(format!("its own folder {room} could not be made ({why}); name one with --cwd")); }
+        match duty.pane_trust_refusal(home_path, Path::new(room), None) {
+            Ok(None) => {}
+            Ok(Some(why)) => return refuse(why),
+            Err(err) => return refuse(format!("its folder trust did not read: {err}")),
+        }
+    }
     if held.is_none() {
         let add: Vec<String> = [seat.as_str(), "--harness", crate::recipe::CLAUDE_NATIVE, "--family", "claude", "--cwd", &cwd, "--config-home", &home, "--model", &model].iter().map(|w| (*w).to_owned()).collect();
         let added = super::enrolment::seat_add(duty, call, &add);
         if added.rc != 0 { return added.to_value(); }
     }
-    let mark = json!({"topic": topic, "sid": run_sid, "until": until});
+    let mut mark = json!({"topic": topic, "sid": run_sid, "until": until, "at": now, "by": asker, "goal": goal});
+    if let (Some(why), true) = (&thin, thin_memory.is_some()) { mark["thin"] = json!(why); }
     if let Err(why) = duty.register().update_map(&seat, |m| {
         for (key, value) in [(MARK, mark.clone()), ("worktree", json!(cwd)), ("config_home", json!(home)), ("model", json!(model))] { m.insert(key.into(), value); }
         if let Some(proj) = &project { m.insert("project".into(), json!(proj)); }
@@ -488,6 +660,7 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         let Some(mut filed) = table.remove(&sid) else { return Ok(((), false)) };
         if let Some(row) = filed.as_object_mut() {
             row.insert(AWAKE.into(), json!(seat));
+            if let (Some(why), true) = (&thin, thin_memory.is_some()) { row.insert("thin".into(), json!(why)); }
             row.insert("state".into(), json!("warm"));
             row.insert("last_used".into(), json!(record::epoch_ts(now)));
             if born.is_some() {
@@ -542,35 +715,119 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
     answer
 }
 
-/// Each expert seat whose window has passed is stopped by the ordinary `fleet seat stop`. -> one line per seat acted on.
-pub fn sleep_ended_experts(global: &Path, state_root: &Path, now: f64) -> Result<Vec<String>, String> {
+fn hard_max_s(_duty: &SeatsDuty, _settings: &Map<String, Value>) -> Option<f64> {
+    Some(AWAKE_HARD_MAX_S)
+}
+
+/// What still works in an expert past its end, and what of it did not read. Empty of all three: it is quiet.
+#[derive(Default)]
+struct Left { turn: bool, helpers: Vec<crate::helperdoor::Helper>, unread: Vec<String> }
+
+impl Left {
+    fn quiet(&self) -> bool { !self.turn && self.helpers.is_empty() && self.unread.is_empty() }
+}
+
+/// Read by the readers a restart waits on: the turn as its hooks date it, the helpers its restart door counts. One whose
+/// process is gone has neither.
+fn left_in(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, now: f64) -> Left {
+    let mut left = Left::default();
+    if crate::wake::relaunch::process_gone(seat, record, &duty.walk_census(), &duty.proc_root) == crate::wake::relaunch::ProcessGone::Gone {
+        return left;
+    }
+    if super::relaunch::turn_runs(duty, record, now) {
+        left.turn = true;
+    } else if !super::relaunch::turn_over(duty, record, now) {
+        left.unread.push("whether a turn of it runs did not read from its hooks".to_owned());
+    }
+    match super::relaunch::door_of(duty, record, None) {
+        Some(at) => {
+            let found = match &at.source {
+                // With each helper's folder and job, which the row names.
+                super::relaunch::DoorSource::Claude { dirs, census } => crate::helperdoor::living_brief_with(dirs, at.since, census.as_ref(), &Default::default()),
+                super::relaunch::DoorSource::Counted { .. } => at.reading_summary(),
+            };
+            left.unread.extend(found.unknown());
+            left.helpers = found.helpers;
+        }
+        None => left.unread.push("its helpers could not be listed: no transcript of its session is found".to_owned()),
+    }
+    left
+}
+
+/// The one row whoever opened an expert gets when it was ended with work left.
+fn cut_row(by: &str, seat: &str, topic: &str, left: &Left) -> String {
+    let mut lost: Vec<String> = left.helpers.iter().map(|h| {
+        let said = |v: &Option<String>| v.clone().unwrap_or_else(|| "none named".to_owned());
+        format!("helper \"{}\" ({}), folder {}, job {}", h.what, h.id, said(&h.folder), said(&h.job))
+    }).collect();
+    if left.turn { lost.push("its turn was running".to_owned()); }
+    lost.extend(left.unread.iter().cloned());
+    format!("[ACT] @{by} expert {seat} was stopped at its hard bound ({}s) with work left: {}. Wake it again: `fleet expert open {} --goal \"...\" --apply`", AWAKE_HARD_MAX_S as u64, lost.join("; "), crate::recipe::quote(topic))
+}
+
+/// Each expert seat whose window has passed is stopped by the ordinary `fleet seat stop`, once it is quiet or past its
+/// hard bound. -> one line per seat acted on. `tell` posts the row of one ended with work left.
+pub fn sleep_ended_experts(global: &Path, state_root: &Path, now: f64, tell: fleetd_bones::bnw::Tell) -> Result<Vec<String>, String> {
     if state_root == global && global.join("fleetd-front/seats").is_dir() {
         return Err(format!(
             "sleep_ended_experts: state_root is global dir {}, but seat records live in fleetd-front/seats; awake experts left untouched",
             global.display()
         ));
     }
-    sleep_on(&SeatsDuty::new(global, state_root, None), now)
+    sleep_on(&SeatsDuty::new(global, state_root, None).with_seat_tell(tell), now)
 }
 
 fn sleep_on(duty: &SeatsDuty, now: f64) -> Result<Vec<String>, String> {
-    let awake: Vec<(String, String)> = experts::read(&duty.global_dir)?.iter()
+    let table = experts::read(&duty.global_dir)?;
+    let owed_dir = super::cuts::dir(&duty.state_root);
+    let mut owed = !super::cuts::read(&owed_dir).is_empty();
+    let awake: Vec<(String, String)> = table.iter()
         .filter_map(|(sid, row)| row.get(AWAKE).and_then(Value::as_str).map(|seat| (sid.clone(), seat.to_owned())))
         .collect();
-    if awake.is_empty() { return Ok(Vec::new()); }
+    if awake.is_empty() && !owed { return Ok(Vec::new()); }
     let k = expert_knobs(&duty.global_dir, &duty.state_root)?;
-    let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
-    let wait_s = crate::helperdoor::Knobs::read(&hs).wait_s;
+    let settings = read_settings_map(&duty.global_dir)?;
+    let hard_max = hard_max_s(duty, &settings);
     let mut said = Vec::new();
     for (sid, seat) in awake {
         let record = duty.register().get_map(&seat).map_err(|e| format!("{seat}: {e}"))?;
         if let Some(record) = record {
+            let records_dir = duty.state_root.join("seats");
+            // What a stop at the hard bound cuts, told once it has stopped.
+            let mut cut = None;
             let (reason, force) = match record.get(MARK).and_then(|m| m.get("sid")).and_then(Value::as_str) {
                 Some(marked_sid) if marked_sid == sid.as_str() => {
                     if ended(&record, now).is_none() { continue; }
-                    let until = record.get(MARK).and_then(|m| m.get("until")).and_then(Value::as_f64);
-                    // Wait up to seats.restart_helpers_wait_s past the expert's end before forcing over running helpers.
-                    ("the expert's time ran out", until.is_none_or(|u| now - u >= wait_s))
+                    let mark = &record[MARK];
+                    let word = |key: &str| mark.get(key).and_then(Value::as_str).unwrap_or("");
+                    let left = left_in(duty, &seat, &record, now);
+                    let opened = mark.get("at").and_then(Value::as_f64)
+                        .or_else(|| mark.get("until").and_then(Value::as_f64).map(|until| until - k.awake_max_s));
+                    let hard = hard_max.zip(opened).is_some_and(|(max, at)| now >= at + max);
+                    if !left.quiet() && !hard {
+                        if !left.unread.is_empty() && mark.get("unread_said").is_none() {
+                            let line = format!("{seat}: past its end and not stopped, because it may still work: {}", left.unread.join("; "));
+                            crate::wake::relaunch::append_log(&records_dir, &seat, &line);
+                            duty.register().update_map(&seat, |m| { m.get_mut(MARK).map(|mark| mark["unread_said"] = json!(true)).is_some() })
+                                .map_err(|e| format!("{seat}: {e}"))?;
+                            said.push(line);
+                        }
+                        let bound = hard_max.zip(opened).map_or(f64::INFINITY, |(max, at)| at + max);
+                        let fresh = (now + GOES_ON_S).min(bound);
+                        duty.register().update_map(&seat, |m| m.get_mut(MARK).map(|mark| {
+                            if mark.get("at").is_none() {
+                                if let Some(at) = opened { mark["at"] = json!(at); }
+                            }
+                            mark["until"] = json!(fresh);
+                            true
+                        }).is_some()).map_err(|e| format!("{seat}: {e}"))?;
+                        continue;
+                    }
+                    if !left.quiet() {
+                        let by = word("by").to_owned();
+                        cut = Some((cut_row(&by, &seat, word("topic"), &left), by));
+                    }
+                    ("the expert's time ran out", !left.quiet())
                 }
                 _ => ("the expert's mark was missing", true),
             };
@@ -580,12 +837,29 @@ fn sleep_on(duty: &SeatsDuty, now: f64) -> Result<Vec<String>, String> {
             said.extend(stopped.lines.iter().chain(&stopped.notes).cloned());
             if stopped.rc != 0 { continue; }
             clear_expert_width(duty, BY, &seat);
+            if let Some((row, by)) = cut {
+                crate::wake::relaunch::append_log(&records_dir, &seat, &row);
+                if by.is_empty() {
+                    crate::wake::relaunch::append_log(&records_dir, &seat, "that row was not sent: its mark names nobody who opened it");
+                } else {
+                    let key = format!("expert-cut-{sid}-{}", record[MARK]["until"]);
+                    match super::cuts::file(&owed_dir, &key, &json!({"to": by, "by": by, "seat": seat, "body": row})) {
+                        Ok(_) => owed = true,
+                        Err(why) => crate::wake::relaunch::append_log(&records_dir, &seat, &format!("that row was not filed ({why})")),
+                    }
+                }
+                said.push(row);
+            }
         }
-        experts::with_table(&duty.global_dir, k.expiry.lock_wait_s, |table| {
-            let Some(row) = table.get_mut(&sid).and_then(Value::as_object_mut) else { return Ok(((), false)) };
-            Ok(((), row.remove(AWAKE).is_some()))
+        // Retire this opening, once its row is already owed.
+        experts::with_table(&duty.global_dir, k.expiry.lock_wait_s, |current| {
+            let Some(row) = current.get_mut(&sid).and_then(Value::as_object_mut) else { return Ok(((), false)) };
+            let same = row.get(AWAKE) == table[&sid].get(AWAKE) && row.get("last_used") == table[&sid].get("last_used");
+            if same { row.remove(AWAKE); }
+            Ok(((), same))
         }).map_err(|e| e.to_string())?;
     }
+    if owed { super::cuts::deliver(&owed_dir, &duty.state_root.join("seats"), duty.seat_tell.as_ref())?; }
     Ok(said)
 }
 
@@ -660,7 +934,6 @@ mod tests {
     }
 
     // danger: stuck: an expert woken for a goal that never ends itself runs for ever unless its window stops it.
-    // danger: lost-data: an expired expert's timer cuts its running helpers unless it waits for them to end or for seats.restart_helpers_wait_s.
     #[test]
     fn an_awake_expert_is_stopped_once_its_window_has_passed() {
         let (root, duty) = duty_over("sleep", true, Census::default());
@@ -675,87 +948,286 @@ mod tests {
         assert!(ended(&record(), 2000.0).is_some(), "and no start of it goes on");
         let _ = std::fs::remove_dir_all(root);
 
-        for (tag, finish_helper) in [("helper-ends", true), ("wait-over", false)] {
-            const PID: i32 = 888;
-            const LEADER: i32 = 100;
-            const HELPER: &str = "a1111111111111111";
-            let now = record::now_epoch();
-            let until = now - 10.0;
-            let mut c = Census::default();
-            c.rows.push(Row {
-                pid: PID, ppid: LEADER, starttime: 50, comm: "claude".into(), kind: Kind::Anthropic, cli: "claude",
-                seat: Some("expert-land".into()), home: None, session: Some(SID.into()), session_via: None,
-                attribution: "env", family_env: None, session_shared: false, harness_pid: None,
-                cwd: None, pane: Some("pane-1".into()), leader: Some(LEADER), parent_pid: None, headless: false, child: false,
-            });
-            c.by_seat.insert("expert-land".into(), vec![PID]);
-            let (root, mut duty) = duty_over(&format!("sleep-helpers-{tag}"), true, Census::default());
-            let proc_root = root.join("proc");
-            let old_proc = proc_root.join(PID.to_string());
-            std::fs::create_dir_all(&old_proc).unwrap();
-            let mut stat = vec!["S".to_owned(), "1".to_owned()];
-            stat.extend((0..17).map(|_| "0".to_owned()));
-            stat.extend(["50".to_owned(), "0".to_owned(), "0".to_owned()]);
-            std::fs::write(old_proc.join("stat"), format!("{PID} (claude) {}", stat.join(" "))).unwrap();
-            let cfg = root.join("cfg");
-            let proj = cfg.join("projects/-w");
-            let sub = proj.join(SID).join("subagents");
-            std::fs::create_dir_all(&sub).unwrap();
-            std::fs::write(proj.join(format!("{SID}.jsonl")), format!("{}\n", json!({"type": "user", "cwd": root.join("repo")}))).unwrap();
+    }
+
+    const HELPER: &str = "a1111111111111111";
+    type Told = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// An awake expert with a live process in a pane, its end 10 s past `now`, opened `age_s` ago by `tester`: its turn
+    /// as its hooks date it (`turn`: Some(true) runs, Some(false) over, None no record) and one helper that runs or
+    /// none.
+    fn past_end(tag: &str, turn: Option<bool>, helper: bool, age_s: f64, aged: bool) -> (PathBuf, SeatsDuty, Told) {
+        const PID: i32 = 888;
+        const LEADER: i32 = 100;
+        let now = record::now_epoch();
+        let mut c = Census::default();
+        c.rows.push(Row {
+            pid: PID, ppid: LEADER, starttime: 50, comm: "claude".into(), kind: Kind::Anthropic, cli: "claude",
+            seat: Some("expert-land".into()), home: None, session: Some(SID.into()), session_via: None,
+            attribution: "env", family_env: None, session_shared: false, harness_pid: None,
+            cwd: None, pane: Some("pane-1".into()), leader: Some(LEADER), parent_pid: None, headless: false, child: false,
+        });
+        c.by_seat.insert("expert-land".into(), vec![PID]);
+        let (root, mut duty) = duty_over(tag, true, Census::default());
+        let proc_root = root.join("proc");
+        let old_proc = proc_root.join(PID.to_string());
+        std::fs::create_dir_all(&old_proc).unwrap();
+        let mut stat = vec!["S".to_owned(), "1".to_owned()];
+        stat.extend((0..17).map(|_| "0".to_owned()));
+        stat.extend(["50".to_owned(), "0".to_owned(), "0".to_owned()]);
+        std::fs::write(old_proc.join("stat"), format!("{PID} (claude) {}", stat.join(" "))).unwrap();
+        let cfg = root.join("cfg");
+        let proj = cfg.join("projects/-w");
+        let sub = proj.join(SID).join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(proj.join(format!("{SID}.jsonl")), format!("{}\n", json!({"type": "user", "cwd": root.join("repo")}))).unwrap();
+        if helper {
             std::fs::write(sub.join(format!("agent-{HELPER}.meta.json")), json!({"description": "check the queue", "model": "m-1"}).to_string()).unwrap();
             std::fs::write(sub.join(format!("agent-{HELPER}.jsonl")), format!("{}\n", json!({"type": "user", "timestamp": record::epoch_ts(now).unwrap(), "message": {"role": "user", "content": "BRIEF"}}))).unwrap();
-            std::fs::write(duty.global_dir.join("settings.json"), json!({
-                "seats.restart_helpers_wait_s": 900.0,
-                "seats.relaunch_now_exit_s": 1.0,
-                "seats.relaunch_now_look_s": 0.05,
-                "seats.relaunch_now_settle_s": 0.0
-            }).to_string()).unwrap();
-            let live_census = Arc::new(std::sync::Mutex::new(c));
-            let read_c = Arc::clone(&live_census);
-            duty.proc_root = proc_root;
-            duty.census_fn = Some(Arc::new(move |_| read_c.lock().unwrap().clone()));
-            struct StopHost { old_proc: PathBuf, census: Arc<std::sync::Mutex<Census>> }
-            impl crate::host::PaneHost for StopHost {
-                fn name(&self) -> &str { "orca" }
-                fn present(&self) -> bool { true }
-                fn list(&self, _: Option<f64>) -> Result<Vec<crate::host::Pane>, crate::host::HostError> {
-                    Ok(vec![crate::host::Pane { handle: "pane-1".into(), alive: true, leader: Some(i64::from(LEADER)), ..Default::default() }])
-                }
-                fn start(&self, _: &crate::host::Start) -> Result<String, crate::host::HostError> { Ok("pane-2".into()) }
-                fn tail(&self, _: &str, _: usize) -> Result<String, crate::host::HostError> { Ok(String::new()) }
-                fn stop(&self, _: &str) -> Result<(), crate::host::HostError> {
-                    let _ = std::fs::remove_dir_all(&self.old_proc);
-                    *self.census.lock().unwrap() = Census::default();
-                    Ok(())
-                }
-                fn send(&self, _: &str, _: &str, _: bool) -> Result<(), crate::host::HostError> { Ok(()) }
-            }
-            let (p_drop, c_drop) = (old_proc.clone(), Arc::clone(&live_census));
-            duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(StopHost { old_proc: p_drop.clone(), census: Arc::clone(&c_drop) }) as Box<dyn crate::host::PaneHost>)));
-            let mut woken = json!({
-                "seat": "expert-land", "harness": "claude-native", "pane_host": "orca", "handle": "pane-1",
-                "config_home": cfg, "session": SID, "started_at": now - 60.0,
-                "expert": {"topic": "land", "sid": SID, "until": until}
-            }).as_object().unwrap().clone();
-            record::put_map(&duty.register(), "expert-land", &mut woken).unwrap();
-            let rec = || duty.register().get_map("expert-land").unwrap().unwrap();
-
-            // End lies 10s back (< 900s) and one helper runs -> refused, process and awake mark stay.
-            let held = sleep_on(&duty, until + 10.0).unwrap();
-            assert!(held.iter().any(|l| l.contains(HELPER)), "{tag}: {held:?}");
-            assert!(old_proc.exists() && crate::wake::rest::stop_words(&rec()).is_none(), "{tag}: process must stay alive while helper runs: {held:?}");
-            assert!(experts::read(&duty.global_dir).unwrap()[SID].get(AWAKE).is_some(), "{tag}: awake stays");
-
-            let done = if finish_helper {
-                std::fs::write(sub.join(format!("agent-{HELPER}.meta.json")), json!({"description": "check the queue", "finished": true}).to_string()).unwrap();
-                sleep_on(&duty, until + 20.0).unwrap()
-            } else {
-                sleep_on(&duty, until + 900.0).unwrap()
-            };
-            assert!(!old_proc.exists() && crate::wake::rest::stop_words(&rec()).is_some(), "{tag}: must stop once done/wait-over: {done:?}");
-            assert!(experts::read(&duty.global_dir).unwrap()[SID].get(AWAKE).is_none(), "{tag}: awake cleared: {done:?}");
-            let _ = std::fs::remove_dir_all(root);
         }
+        if let Some(runs) = turn {
+            let hooks = duty.global_dir.join(".state/reflex-state").join(SID);
+            std::fs::create_dir_all(&hooks).unwrap();
+            let mut counters = json!({"turn-opened-at": now - 30.0});
+            if !runs { counters["turn-ended-at"] = json!(now - 20.0); }
+            std::fs::write(hooks.join("counters.json"), counters.to_string()).unwrap();
+        }
+        std::fs::write(duty.global_dir.join("settings.json"), json!({
+            "seats.relaunch_now_exit_s": 1.0,
+            "seats.relaunch_now_look_s": 0.05,
+            "seats.relaunch_now_settle_s": 0.0
+        }).to_string()).unwrap();
+        let live_census = Arc::new(std::sync::Mutex::new(c));
+        let read_c = Arc::clone(&live_census);
+        duty.proc_root = proc_root;
+        duty.census_fn = Some(Arc::new(move |_| read_c.lock().unwrap().clone()));
+        struct StopHost { old_proc: PathBuf, census: Arc<std::sync::Mutex<Census>> }
+        impl crate::host::PaneHost for StopHost {
+            fn name(&self) -> &str { "orca" }
+            fn present(&self) -> bool { true }
+            fn list(&self, _: Option<f64>) -> Result<Vec<crate::host::Pane>, crate::host::HostError> {
+                Ok(vec![crate::host::Pane { handle: "pane-1".into(), alive: true, leader: Some(i64::from(LEADER)), ..Default::default() }])
+            }
+            fn start(&self, _: &crate::host::Start) -> Result<String, crate::host::HostError> { Ok("pane-2".into()) }
+            fn tail(&self, _: &str, _: usize) -> Result<String, crate::host::HostError> { Ok(String::new()) }
+            fn stop(&self, _: &str) -> Result<(), crate::host::HostError> {
+                let _ = std::fs::remove_dir_all(&self.old_proc);
+                *self.census.lock().unwrap() = Census::default();
+                Ok(())
+            }
+            fn send(&self, _: &str, _: &str, _: bool) -> Result<(), crate::host::HostError> { Ok(()) }
+        }
+        duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(StopHost { old_proc: old_proc.clone(), census: Arc::clone(&live_census) }) as Box<dyn crate::host::PaneHost>)));
+        let told: Told = Arc::default();
+        let into = Arc::clone(&told);
+        duty = duty.with_seat_tell(Arc::new(move |to: &str, body: &str, _: &str| { into.lock().unwrap().push((to.to_owned(), body.to_owned())); Ok(()) }));
+        let mut mark = json!({"topic": "land", "sid": SID, "until": now - 10.0, "by": "tester"});
+        if aged { mark["at"] = json!(now - age_s); }
+        let mut woken = json!({
+            "seat": "expert-land", "harness": "claude-native", "pane_host": "orca", "handle": "pane-1",
+            "config_home": cfg, "session": SID, "started_at": now - 60.0,
+            "expert": mark
+        }).as_object().unwrap().clone();
+        record::put_map(&duty.register(), "expert-land", &mut woken).unwrap();
+        (root, duty, told)
+    }
+
+    fn stopped(duty: &SeatsDuty) -> bool {
+        let stopped = crate::wake::rest::stop_words(&duty.register().get_map("expert-land").unwrap().unwrap()).is_some();
+        assert_eq!(experts::read(&duty.global_dir).unwrap()[SID].get(AWAKE).is_none(), stopped, "awake goes with the stop, and only with it");
+        stopped
+    }
+
+    // danger: lost-data: a clock ends an expert in the middle of its turn.
+    #[test]
+    fn an_expert_past_its_end_with_a_running_turn_goes_on() {
+        let (root, duty, told) = past_end("turn-runs", Some(true), false, 3600.0, true);
+        let said = sleep_on(&duty, record::now_epoch()).unwrap();
+        assert!(!stopped(&duty), "{said:?}");
+        // The turn ends: now it is quiet, and stopped with no row, nothing being left. The look is past the window the
+        // first pass renewed it to.
+        std::fs::write(duty.global_dir.join(".state/reflex-state").join(SID).join("counters.json"), json!({"turn-opened-at": record::now_epoch() - 9.0, "turn-ended-at": record::now_epoch() - 1.0}).to_string()).unwrap();
+        let said = sleep_on(&duty, record::now_epoch() + GOES_ON_S + 1.0).unwrap();
+        assert!(stopped(&duty) && told.lock().unwrap().is_empty(), "{said:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // danger: lost-data: a clock cuts the helper of an expert, however long past its end it works.
+    #[test]
+    fn an_expert_past_its_end_with_a_working_helper_goes_on() {
+        let (root, duty, told) = past_end("helper-works", Some(false), true, 3600.0, true);
+        let said = sleep_on(&duty, record::now_epoch() + 3600.0).unwrap();
+        assert!(!stopped(&duty), "{said:?}");
+        assert!(told.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_expert_that_goes_on_carries_a_window_the_readers_do_not_end() {
+        let (root, duty, told) = past_end("helper-window", Some(false), true, 3600.0, true);
+        let now = record::now_epoch();
+        let record = || duty.register().get_map("expert-land").unwrap().unwrap();
+        assert!(ended(&record(), now).is_some(), "its window has passed to begin with");
+        let said = sleep_on(&duty, now).unwrap();
+        assert!(!stopped(&duty) && told.lock().unwrap().is_empty(), "{said:?}");
+        let until = record()[MARK]["until"].as_f64().unwrap();
+        assert!(until > now && until <= now + GOES_ON_S + 1.0, "renewed a little at a time, never past the hard bound: {until}");
+        assert!(ended(&record(), now).is_none(), "no start of it, and no relaunch of it, is refused");
+        // The helper ends: the next look past the renewed window stops it, quiet, with no row.
+        std::fs::write(duty.global_dir.join(".state/reflex-state").join(SID).join("counters.json"), json!({"turn-opened-at": now - 30.0, "turn-ended-at": now - 20.0}).to_string()).unwrap();
+        std::fs::remove_dir_all(root.join("cfg/projects/-w").join(SID).join("subagents")).unwrap();
+        let said = sleep_on(&duty, until + 1.0).unwrap();
+        assert!(stopped(&duty) && told.lock().unwrap().is_empty(), "{said:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // A renewed window must not carry its hard bound with it, or an expert that keeps working is never stopped.
+    #[test]
+    fn a_renewed_window_does_not_move_the_hard_bound_of_a_mark_without_at() {
+        let (root, duty, told) = past_end("no-at", Some(false), true, 0.0, false);
+        let now = record::now_epoch();
+        let record = || duty.register().get_map("expert-land").unwrap().unwrap();
+        // No `at`: the opening is read as its old window less experts.awake_max_s, so 3590 s back.
+        let said = sleep_on(&duty, now).unwrap();
+        assert!(!stopped(&duty), "{said:?}");
+        assert!(record()[MARK].get("at").is_some(), "the opening is written with the window, in the same write");
+        let until = record()[MARK]["until"].as_f64().unwrap();
+        assert!(until > now && ended(&record(), now).is_none(), "{until}");
+        let said = sleep_on(&duty, until).unwrap();
+        assert!(!stopped(&duty), "{said:?}");
+        let later = record()[MARK]["until"].as_f64().unwrap();
+        assert!(later > until, "and it is renewed again: {later}");
+        let said = sleep_on(&duty, now + 28_800.0).unwrap();
+        assert!(stopped(&duty) && told.lock().unwrap().len() == 1, "{said:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // danger: lost-data: a helper cut at the hard bound and told to nobody is found by accident.
+    #[test]
+    fn past_the_hard_bound_a_working_helper_is_cut_and_the_opener_told_once() {
+        let (root, duty, told) = past_end("hard-bound", Some(false), true, 30_000.0, true);
+        let said = sleep_on(&duty, record::now_epoch()).unwrap();
+        assert!(stopped(&duty), "{said:?}");
+        assert_eq!(sleep_on(&duty, record::now_epoch()).unwrap(), Vec::<String>::new());
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 1, "one row: {told:?}");
+        let (to, row) = &told[0];
+        assert!(to == "tester" && row.contains("expert-land") && row.contains(HELPER) && row.contains("check the queue") && row.contains("fleet expert open land --goal"), "{to}: {row}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_mark_missing_expert_stopped_with_work_left_is_told_once() {
+        let (root, duty, told) = past_end("mark-missing", Some(false), true, 30_000.0, true);
+        // An opener to tell: the integrator seat is tester, and no rest or archive stands for it.
+        std::fs::write(duty.global_dir.join("settings.json"), json!({
+            "seats.relaunch_now_exit_s": 1.0,
+            "seats.relaunch_now_look_s": 0.05,
+            "seats.relaunch_now_settle_s": 0.0,
+            "seats.integrator_seat": "tester"
+        }).to_string()).unwrap();
+        // Work left: a helper cut by the stop, read by duty::cuts::left_under.
+        let door = json!({
+            "seat": "expert-land", "session": SID, "by": "tester", "phase": "cut",
+            "asked_at": record::now_epoch(), "until": record::now_epoch(), "since": 0.0,
+            "helpers": [{"id": HELPER, "what": "check the queue", "kind": "subagent", "model": "m-1", "brief": "BRIEF", "fate": "cut"}]
+        });
+        std::fs::write(duty.state_root.join("seats").join(format!("expert-land{}", crate::helperdoor::FILE)), door.to_string()).unwrap();
+        // Remove the expert mark: the sweep takes its "mark was missing" arm, force-stops, files no row.
+        duty.register().update_map("expert-land", |m| { m.remove(MARK); true }).unwrap();
+        let said = sleep_on(&duty, record::now_epoch()).unwrap();
+        assert!(stopped(&duty), "{said:?}");
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 1, "one row for the mark-missing stop: {told:?}");
+        let (to, row) = &told[0];
+        assert!(to == "tester" && row.contains("expert-land") && row.contains(HELPER), "{to}: {row}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_quiet_expert_past_its_end_holding_an_open_lane_is_told_once() {
+        // turn over, no helpers: left.quiet() is true, so the sweep sets no cut and passes no --force.
+        let (root, duty, told) = past_end("quiet-lane", Some(false), false, 30_000.0, true);
+        // An opener to tell: the integrator seat is tester, and no rest or archive stands for it.
+        std::fs::write(duty.global_dir.join("settings.json"), json!({
+            "seats.relaunch_now_exit_s": 1.0,
+            "seats.relaunch_now_look_s": 0.05,
+            "seats.relaunch_now_settle_s": 0.0,
+            "seats.integrator_seat": "tester"
+        }).to_string()).unwrap();
+        // An open lane held by the seat: duty::cuts::lanes reads it, so left_under is not empty.
+        let book = duty.global_dir.join("chat/.claims.json");
+        std::fs::create_dir_all(book.parent().unwrap()).unwrap();
+        std::fs::write(&book, json!({"worktree:fleet:open-lane": {"holder": "expert-land", "exp_wall": record::now_epoch() + 3600.0}}).to_string()).unwrap();
+        let said = sleep_on(&duty, record::now_epoch()).unwrap();
+        assert!(stopped(&duty), "{said:?}");
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 1, "one row for the quiet stop with an open lane: {told:?}");
+        let (to, row) = &told[0];
+        assert!(to == "tester" && row.contains("expert-land") && row.contains("open-lane"), "{to}: {row}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // danger: lost-data: a failed tell outlives the stop, even when no expert is awake.
+    #[test]
+    fn past_the_hard_bound_retries_the_same_cut() {
+        let (root, duty, _) = past_end("cut-retry", Some(false), true, 30_000.0, true);
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = Arc::clone(&attempts);
+        let duty = duty.with_seat_tell(Arc::new(move |to, body, key| {
+            let mut sent = sent.lock().unwrap();
+            sent.push((to.to_owned(), body.to_owned(), key.to_owned()));
+            if sent.len() == 1 { Err("chat unavailable".into()) } else { Ok(()) }
+        }));
+        let said = sleep_on(&duty, record::now_epoch()).unwrap();
+        assert!(stopped(&duty));
+        assert_eq!(attempts.lock().unwrap().len(), 1);
+        assert!(sleep_on(&duty, record::now_epoch()).unwrap().is_empty());
+        assert_eq!(attempts.lock().unwrap().len(), 2, "retry on the very next sweep");
+        assert!(sleep_on(&duty, record::now_epoch()).unwrap().is_empty());
+        let sent = attempts.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1]);
+        assert!(sent[0].0 == "tester" && said.contains(&sent[0].1) && sent[0].2.starts_with(&format!("expert-cut-{SID}-")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // danger: lost-data: settling a cut must not retire another opening or forget its predecessor. The owed rows now live
+    // in the one place of every stop (duty::cuts), so an older row that the chat refused stays there beside the new one.
+    #[test]
+    fn past_the_hard_bound_settles_only_the_delivered_cut() {
+        let (root, duty, _) = past_end("cut-reopen", Some(false), true, 30_000.0, true);
+        let global = duty.global_dir.clone();
+        let owed_dir = super::cuts::dir(&duty.state_root);
+        super::cuts::file(&owed_dir, "older", &json!({"to": "first", "by": "first", "body": "old", "seat": "expert-land"})).unwrap();
+        let duty = duty.with_seat_tell(Arc::new(move |to, _, _| {
+            if to == "first" { return Err("still unavailable".into()); }
+            experts::with_table(&global, 1.0, |table| {
+                let row = table.get_mut(SID).unwrap();
+                assert!(row.get(AWAKE).is_none());
+                row[AWAKE] = json!("expert-land");
+                Ok(((), true))
+            }).unwrap();
+            Ok(())
+        }));
+        sleep_on(&duty, record::now_epoch()).unwrap();
+        let row = &experts::read(&duty.global_dir).unwrap()[SID];
+        assert_eq!(row[AWAKE], "expert-land");
+        let owed = super::cuts::read(&owed_dir);
+        assert_eq!(owed.len(), 1, "the delivered cut is gone, the refused one stands: {owed:?}");
+        assert_eq!(owed["older"]["body"], "old");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // danger: lost-data: a state that does not read is no proof of quiet; it is said once, not on every pass.
+    #[test]
+    fn an_expert_whose_state_does_not_read_goes_on_and_it_is_said_once() {
+        let (root, duty, _told) = past_end("unread", None, false, 3600.0, true);
+        let said = sleep_on(&duty, record::now_epoch()).unwrap();
+        assert!(!stopped(&duty) && said.iter().any(|l| l.contains("did not read")), "{said:?}");
+        assert_eq!(sleep_on(&duty, record::now_epoch()).unwrap(), Vec::<String>::new());
+        assert!(!stopped(&duty));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     // danger: money: a wake starts turns on an account and a model, both the asker's to choose, not the old conversation's.
@@ -780,6 +1252,10 @@ mod tests {
         let words: Vec<String> = ["land", "--goal", "g", "--dry-run"].iter().map(|w| (*w).to_owned()).collect();
         let said = super::super::as_kernel("tester", |call| open(&duty, call, &words)).to_string();
         assert!(said.contains("me@example.org): yours") && !said.contains("team@example.org") && said.contains("model claude-default-9"), "{said}");
+        let mut renamed = json!({"seat": "demopb-expert-claude", "harness": "claude-native", "pane_host": "headless", "expert": {"topic": "land", "sid": SID, "until": 1.0}}).as_object().unwrap().clone();
+        record::put_map(&duty.register(), "demopb-expert-claude", &mut renamed).unwrap();
+        let renamed_said = super::super::as_kernel("tester", |call| open(&duty, call, &words)).to_string();
+        assert!(renamed_said.contains("demopb-expert-claude resumes session") && !renamed_said.contains("expert-land"), "the renamed expert wakes its own seat: {renamed_said}");
         // The record an earlier wake left says its model was launched and chosen: the next wake still takes the default.
         let mut woken = json!({"seat": "expert-land", "harness": "claude-native", "pane_host": "headless", "expert": {"topic": "land", "sid": SID, "until": 1.0},
             "model": "claude-old-2", "model_source": "launch", "model_chosen_at": 1.0}).as_object().unwrap().clone();
@@ -886,10 +1362,15 @@ mod tests {
         let mut asker = json!({"seat": "tester", "harness": "claude-native", "config_home": mine}).as_object().unwrap().clone();
         record::put_map(&duty.register(), "tester", &mut asker).unwrap();
         crate::wake::rest::mark(&duty.global_dir, "expert-land", "trial", "owner", "owner", None, record::now_epoch()).unwrap();
+        // The agents already standing in that checkout say its project, over the name the folder would give.
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&repo).status().unwrap().success());
+        let mut standing = json!({"seat": "standing", "harness": "claude-native", "worktree": repo, "project": "fleet-team"}).as_object().unwrap().clone();
+        record::put_map(&duty.register(), "standing", &mut standing).unwrap();
         let words: Vec<String> = ["land", "--goal", "check queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
         let answer = super::super::as_kernel("tester", |call| open(&duty, call, &words));
         let seat = duty.register().get_map("expert-land").unwrap().unwrap_or_else(|| panic!("no record: {answer}"));
-        assert_eq!(seat.get("project"), Some(&json!("fleet-demo")), "record must name repository's project: {seat:?}; {answer}");
+        assert_eq!(seat.get("project"), Some(&json!("fleet-team")), "record must name the standing agents' project: {seat:?}; {answer}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1157,9 +1638,27 @@ mod tests {
         std::fs::write(&transcript, format!("{}\n{}\n",
             json!({"type": "attachment", "cwd": root.join("repo"), "attachment": {"type": "injected_context"}, "rendered": [{"content": "what the pack recalled"}]}),
             json!({"type": "user", "cwd": root.join("repo"), "message": {"role": "user", "content": "the seeds"}}))).unwrap();
-        let words: Vec<String> = ["land", "--goal", "check queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
+        // A pack whose own line is cut off is an unread size, refused whatever --thin says.
+        let whole = std::fs::read(&transcript).unwrap();
+        std::fs::write(&transcript, &whole[20..]).unwrap();
+        let thin: Vec<String> = ["land", "--goal", "check queue", "--apply", "--thin", "x"].iter().map(|w| (*w).to_owned()).collect();
+        let cut = super::super::as_kernel("tester", |call| open(&duty, call, &thin));
+        assert!(cut["rc"] == json!(1) && cut.to_string().contains("unknown") && host.starts.lock().unwrap().is_empty(), "{cut}");
+        // The user seeds cannot stand in for a blank render, even with --thin.
+        std::fs::write(&transcript, std::str::from_utf8(&whole).unwrap().replace("what the pack recalled", "   ")).unwrap();
+        let blank = super::super::as_kernel("tester", |call| open(&duty, call, &thin));
+        assert!(blank["rc"] == json!(1) && blank.to_string().contains("unknown") && host.starts.lock().unwrap().is_empty(), "{blank}");
+        std::fs::write(&transcript, whole).unwrap();
+        // A memory under the floor starts nothing and names the command that fills it; --thin goes on, its reason kept.
+        let bare: Vec<String> = ["land", "--goal", "check queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
+        let refused = super::super::as_kernel("tester", |call| open(&duty, call, &bare));
+        assert_eq!(refused["rc"], json!(1), "{refused}");
+        assert!(refused.to_string().contains("fleet expert build land --words") && refused.to_string().contains("40000"), "{refused}");
+        assert!(duty.register().get_map("expert-land").unwrap().is_none() && host.starts.lock().unwrap().is_empty());
+        let words: Vec<String> = ["land", "--goal", "check queue", "--apply", "--thin", "a new area"].iter().map(|w| (*w).to_owned()).collect();
         let answer = super::super::as_kernel("tester", |call| open(&duty, call, &words));
         assert_eq!(answer["rc"], json!(0), "{answer}");
+        assert_eq!(duty.register().get_map("expert-land").unwrap().unwrap()[MARK]["thin"], json!("a new area"));
         let table = experts::read(&duty.global_dir).unwrap();
         let (sid, row) = experts::find_expert(&table, "land").unwrap();
         assert_ne!(sid, SID, "it has an id of its own");
@@ -1198,7 +1697,7 @@ mod tests {
             duty.global_dir.join(experts::FILE),
             json!({SID: {"domain": "land", "topic": "land", "harness": "claude", "transcript": transcript, "session_cwd": repo, "repo": repo}}).to_string(),
         ).unwrap();
-        let words: Vec<String> = ["land", "--goal", "check queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
+        let words: Vec<String> = ["land", "--goal", "check queue", "--apply", "--thin", "seeds only"].iter().map(|w| (*w).to_owned()).collect();
 
         // Failed start on a pack rolls back cleanly: prior absence of config_home kept and orphaned memory file removed.
         crate::wake::rest::mark(&duty.global_dir, "expert-land", "trial", "owner", "owner", None, record::now_epoch()).unwrap();
@@ -1309,7 +1808,7 @@ mod tests {
         let (root, duty) = duty_over("wrong-root", true, Census::default());
         let mut woken = json!({"seat": "expert-land", "harness": "claude-native", "pane_host": "headless", "expert": {"topic": "land", "sid": SID, "until": 2000.0}}).as_object().unwrap().clone();
         record::put_map(&duty.register(), "expert-land", &mut woken).unwrap();
-        let err = sleep_ended_experts(&duty.global_dir, &duty.global_dir, 2000.0).unwrap_err();
+        let err = sleep_ended_experts(&duty.global_dir, &duty.global_dir, 2000.0, Arc::new(|_, _, _| Ok(()))).unwrap_err();
         assert!(err.contains("fleetd-front/seats"), "must refuse wrong state_root: {err}");
         assert!(experts::read(&duty.global_dir).unwrap()[SID].get(AWAKE).is_some(), "must not drop awake on wrong state_root");
         let _ = std::fs::remove_dir_all(root);
@@ -1320,30 +1819,30 @@ mod tests {
         let (root, duty, _host) = launchable_expert_estate("start-log-asker");
         let log_path = duty.state_root.join("seats/expert-land.relaunch.log");
         let words: Vec<String> = ["land", "--goal", "check queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
-        let opened = super::super::as_kernel("fleet-demorc-expert", |call| open(&duty, call, &words));
+        let opened = super::super::as_kernel("fleet-demoxc-expert", |call| open(&duty, call, &words));
         assert_eq!(opened["rc"], json!(0), "open must succeed: {opened}");
         let log_after_open = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_open.contains("fleet seat start by fleet-demorc-expert:"),
+            log_after_open.contains("fleet seat start by fleet-demoxc-expert:"),
             "start log must name the asker of fleet seat start: {log_after_open:?}"
         );
 
         let resume_words: Vec<String> = ["seat", "resume", "expert-land", "--no-first-turn"].iter().map(|w| (*w).to_owned()).collect();
-        let resumed = super::super::as_kernel("fleet-demofc", |call| {
+        let resumed = super::super::as_kernel("fleet-demojc", |call| {
             super::start::seat_start_verb(&duty, call, &resume_words, &resume_words[2..], StartMode::Resume)
         });
         assert_eq!(resumed["rc"], json!(0), "resume must succeed: {resumed}");
         let log_after_resume = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_resume.contains("fleet seat resume by fleet-demofc:"),
+            log_after_resume.contains("fleet seat resume by fleet-demojc:"),
             "start log must name the asker of fleet seat resume: {log_after_resume:?}"
         );
 
-        let (relaunched, _) = duty.relaunch_as_kernel("fleet-demodc-expert", &["expert-land".to_owned(), "--no-first-turn".to_owned()]);
+        let (relaunched, _) = duty.relaunch_as_kernel("fleet-demohc-expert", &["expert-land".to_owned(), "--no-first-turn".to_owned()]);
         assert_eq!(relaunched.rc, 0, "relaunch must succeed: {relaunched:?}");
         let log_after_relaunch = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_relaunch.contains("asked by fleet-demodc-expert"),
+            log_after_relaunch.contains("asked by fleet-demohc-expert"),
             "start log must name the asker of fleet seat relaunch: {log_after_relaunch:?}"
         );
         let _ = std::fs::remove_dir_all(root);
@@ -1432,6 +1931,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn an_old_copy_expert_renamed_since_its_last_wake_is_told_to_claim_its_own_seat() {
+        let (root, duty, _host) = launchable_expert_estate("old-copy-renamed");
+        let archive = root.join("old-tree-archive");
+        let link = root.join("old-tree-link");
+        let living = root.join("living-repo");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::create_dir_all(living.join("rust/crates/fleetd-front")).unwrap();
+        std::os::unix::fs::symlink(&archive, &link).unwrap();
+        let real_archive = std::fs::canonicalize(&archive).unwrap();
+
+        let mine = root.join("mine");
+        std::fs::write(
+            mine.join(".claude.json"),
+            json!({"oauthAccount": {"emailAddress": "me@example.org"}, "projects": {real_archive.to_str().unwrap(): {"hasTrustDialogAccepted": true}}}).to_string(),
+        )
+        .unwrap();
+        let transcript = mine.join("projects/-w").join(format!("{SID}.jsonl"));
+        std::fs::write(&transcript, format!("{}\n", json!({"type": "user", "cwd": link}))).unwrap();
+        std::fs::write(
+            duty.global_dir.join("registry.json"),
+            json!({"projects": {"demo-old": {"name": "demo-old", "path": link}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            duty.global_dir.join("settings.json"),
+            json!({
+                "fleet.culture": "plain",
+                "seat.start_model": "claude-default-9",
+                "seats.start_confirm_s": 0,
+                "seats.blocking_prompt_watch_s": 0,
+                "ram.work_tmp": "",
+                "clock.zone": "America/Los_Angeles",
+                "legacy_fence.old_copies": [archive.to_string_lossy()],
+                "land.meter.repo": living.to_string_lossy(),
+                "subagent_cap.by_family": ["claude=16:valid_until=2026-12-29"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            duty.global_dir.join(experts::FILE),
+            json!({SID: {
+                "domain": "fleetd front",
+                "topic": "fleetd front",
+                "harness": "claude",
+                "transcript": transcript,
+                "session_cwd": link,
+                "repo": link,
+                "config_home": mine
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let mut renamed = json!({"seat": "front-keeper", "harness": "claude-native", "pane_host": "headless",
+            "expert": {"topic": "fleetd front", "sid": SID, "until": 1.0}}).as_object().unwrap().clone();
+        record::put_map(&duty.register(), "front-keeper", &mut renamed).unwrap();
+
+        let words: Vec<String> = ["fleetd front", "--goal", "check front startup", "--dry-run"]
+            .iter()
+            .map(|w| (*w).to_owned())
+            .collect();
+        let answer = super::super::as_kernel("tester", |call| open(&duty, call, &words));
+        assert_eq!(answer["rc"], json!(0), "open must succeed: {answer}");
+        let said = answer.to_string();
+        assert!(
+            said.contains("fab work claim front-keeper"),
+            "the renamed expert is told to claim its own seat, not the old one: {said}"
+        );
+        assert!(
+            !said.contains("fab work claim expert-demorb"),
+            "the first turn must not send the renamed expert to the old expert-<topic> seat: {said}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     // danger: refusal: open --goal for a non-Claude seat must post the goal in chat, never in shell argv, and must not start a resting seat.
     #[test]
     fn open_goal_for_non_claude_agent_posts_row_without_goal_in_argv_and_respects_rest() {
@@ -1441,9 +2016,9 @@ mod tests {
         #[cfg(unix)]
         { std::fs::set_permissions(&codex_bin, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap(); }
         let (repo, codex_sid) = (root.join("repo"), "c0de0000-0000-4000-8000-000000000077");
-        let mut seat = json!({"seat": "fleet-demovb-codex", "harness": "vendor-cli", "family": "codex", "cli": "codex", "model": "gpt-6.3-astra", "worktree": repo, "pane_host": "orca", "session": codex_sid}).as_object().unwrap().clone();
-        record::put_map(&duty.register(), "fleet-demovb-codex", &mut seat).unwrap();
-        std::fs::write(duty.global_dir.join(experts::FILE), json!({(codex_sid): {"domain": "codex-land", "topic": "codex-land", "harness": "codex", "seat": "fleet-demovb-codex", "repo": repo}}).to_string()).unwrap();
+        let mut seat = json!({"seat": "fleet-demoxb-codex", "harness": "vendor-cli", "family": "codex", "cli": "codex", "model": "gpt-6.3-astra", "worktree": repo, "pane_host": "orca", "session": codex_sid}).as_object().unwrap().clone();
+        record::put_map(&duty.register(), "fleet-demoxb-codex", &mut seat).unwrap();
+        std::fs::write(duty.global_dir.join(experts::FILE), json!({(codex_sid): {"domain": "codex-land", "topic": "codex-land", "harness": "codex", "seat": "fleet-demoxb-codex", "repo": repo}}).to_string()).unwrap();
 
         let posted: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let posted_ref = Arc::clone(&posted);
@@ -1454,15 +2029,35 @@ mod tests {
         let words: Vec<String> = ["codex-land", "--goal", "SECRET_GOAL_TOKEN_9911 explain the queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
 
         let until = record::now_epoch() + 3600.0;
-        crate::wake::rest::mark(&duty.global_dir, "fleet-demovb-codex", "wall rest", "owner", "owner", Some(until), record::now_epoch()).unwrap();
-        let held = super::super::as_kernel("fleet-demofc", |call| open(&duty, call, &words));
+        crate::wake::rest::mark(&duty.global_dir, "fleet-demoxb-codex", "wall rest", "owner", "owner", Some(until), record::now_epoch()).unwrap();
+        let held = super::super::as_kernel("fleet-demojc", |call| open(&duty, call, &words));
         assert!(held["rc"] == json!(0) && held.to_string().contains("row waits") && held.to_string().contains(&record::epoch_ts(until).unwrap()), "{held}");
         assert!(host.starts.lock().unwrap().is_empty() && posted.lock().unwrap().len() == 1 && posted.lock().unwrap()[0].contains("SECRET_GOAL_TOKEN_9911"));
 
-        std::fs::remove_file(crate::lifecycle::rest_path(&duty.global_dir, "fleet-demovb-codex")).unwrap();
-        let started = super::super::as_kernel("fleet-demofc", |call| open(&duty, call, &words));
+        std::fs::remove_file(crate::lifecycle::rest_path(&duty.global_dir, "fleet-demoxb-codex")).unwrap();
+        let started = super::super::as_kernel("fleet-demojc", |call| open(&duty, call, &words));
         let starts = host.starts.lock().unwrap();
         assert!(started["rc"] == json!(0) && starts.len() == 1 && !starts[0].line.contains("SECRET_GOAL_TOKEN_9911"), "{started}; {starts:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // danger: refusal: waking an agy expert must resume its registered conversation via agy --conversation <id> without placing the goal in argv.
+    #[test]
+    fn open_goal_for_agy_expert_resumes_registered_conversation_id() {
+        let (root, duty, host) = launchable_expert_estate("agy-open");
+        let agy_bin = root.join("bin/agy");
+        std::fs::write(&agy_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        { std::fs::set_permissions(&agy_bin, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap(); }
+        let (repo, toy_home, agy_sid) = (root.join("repo"), root.join("toy-agy"), "a9000000-0000-4000-8000-000000000099");
+        let mut seat = json!({"seat": "fleet-agy", "harness": "vendor-cli", "family": "agy", "cli": "agy", "agent_cmd": format!("env HOME={} agy", toy_home.display()), "worktree": repo, "pane_host": "orca"}).as_object().unwrap().clone();
+        record::put_map(&duty.register(), "fleet-agy", &mut seat).unwrap();
+        std::fs::write(duty.global_dir.join(experts::FILE), json!({(agy_sid): {"domain": "agy-land", "topic": "agy-land", "harness": "antigravity", "seat": "fleet-agy", "repo": repo, "config_home": toy_home}}).to_string()).unwrap();
+        duty.bind_expert_chat(Arc::new(|target, _, _, _| Ok(experts::ExpertPosted { row_id: "123456789abc".into(), room: format!("dm-{target}") })), Arc::new(|_| Ok(None)));
+        let words: Vec<String> = ["agy-land", "--goal", "AGY_GOAL_SECRET check build", "--apply"].iter().map(|w| (*w).to_owned()).collect();
+        let opened = super::super::as_kernel("fleet-demojc", |call| open(&duty, call, &words));
+        let starts = host.starts.lock().unwrap();
+        assert!(opened["rc"] == json!(0) && starts.len() == 1 && starts[0].line.contains("--conversation") && starts[0].line.contains(agy_sid) && !starts[0].line.contains("AGY_GOAL_SECRET"), "{opened}; {starts:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 }

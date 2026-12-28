@@ -38,9 +38,9 @@ pub const RECORDS_SETTING: &str = "compaction.standing_grant_records";
 /// The card's own bound, in characters.
 pub const MAX_CHARS_SETTING: &str = "compaction.grants_card_max_chars";
 pub const DEFAULT_MAX_CHARS: i64 = 3500;
-pub const TITLE: &str = "STANDING GRANTS (the owner's standing authorizations: each is his whole words from his owner-words record, for the seat he typed them at, and covers nothing wider).";
+pub const TITLE: &str = "STANDING GRANTS (the owner's standing authorizations, verbatim from his owner-words record: a yes to one of a kind is the yes to the next of that kind — do it, tell him in one line; only money, logins, a public post or release beyond his standing words, and deleting what cannot come back are still asked).";
 /// What no grant covers, in the words of store premise `public-push-release-money-and-logins-are-the-owners-call`.
-pub const STILL_HIS: &str = "Still only the owner's call, whatever a grant above says: public pushes, releases, money and logins (store premise public-push-release-money-and-logins-are-the-owners-call), and destroying shared state.";
+pub const STILL_HIS: &str = "Still only the owner's call: money, logins, public pushes or releases beyond his standing words (store premise public-push-release-money-and-logins-are-the-owners-call), and deleting what cannot come back.";
 /// The command that prints every grant for a seat, past any bound.
 pub const PRINT_ALL: &str = "fleet settings get compaction.standing_grant_records";
 
@@ -673,6 +673,23 @@ pub fn standing_row(global_dir: &Path, settings: &BTreeMap<String, Value>, ident
     standing(ident, &snapshot(&path), &withdrawals(&path), &path)
 }
 
+/// Verify that `ident` names a standing, non-withdrawn owner-words record holding the owner's own typed words
+/// (the same proof [`judge`] requires, without binding it to one seat). Returns the verified words on `Ok`, or why
+/// the record proves nothing.
+pub fn verified_owner_word(global_dir: &Path, settings: &BTreeMap<String, Value>, ident: &str) -> Result<String, &'static str> {
+    let ident = ident.trim();
+    if ident.is_empty() {
+        return Err(NOT_HIS);
+    }
+    let row = standing_row(global_dir, settings, ident)?;
+    let owners = owner_names(settings);
+    let words = own_words(row.as_object().ok_or(NOT_PROVEN)?, &owners)?;
+    if words.trim().is_empty() {
+        return Err(NOT_PROVEN);
+    }
+    Ok(words.into_owned())
+}
+
 /// The row `ident` names, as it stands now and stood at this process's first read.
 fn standing(ident: &str, index: &Record, gone: &Gone, path: &Path) -> Result<Value, &'static str> {
     if index.why.is_some() || gone.why.is_some() {
@@ -844,6 +861,7 @@ mod tests {
         let want = render["card"].as_str().unwrap();
         let got = card(&dir, &settings, Some(seat.as_str()));
         assert_eq!(got, want, "\nGOT {got:?}\nWANT {want:?}");
+        assert!(got.contains("next of that kind") && !got.contains("covers nothing wider"), "{got}");
         assert_eq!(card(&dir, &settings, Some("other-seat")), "");
         let _ = std::fs::remove_dir_all(&dir);
     }

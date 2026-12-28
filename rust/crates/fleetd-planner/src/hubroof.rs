@@ -44,9 +44,10 @@ fn leg(read: Read, bar: f64, max_age_s: f64, now: f64, what: &str, unit: &str) -
 
 /// The board's `hub_roof`: both numbers with their bars and ages, whether growth stops (null: neither number is a roof), and
 /// the families whose lanes ask to grow now, which it would hold.
-pub fn judge(read: HubRead, modes: &[&Mode], s: &Settings, now: f64) -> Value {
-    let num = |key: &str| s.number(key).unwrap_or(0.0);
-    let max_age = num("capacity.hub_roof_max_age_s");
+pub fn judge(read: HubRead, modes: &[&Mode], _s: &Settings, now: f64) -> Value {
+    const HUB_ROOF_MAX_AGE_S: f64 = 300.0;
+    const HUB_ROOF_LAND_WAIT_MIN: f64 = 3.0;
+    let max_age = HUB_ROOF_MAX_AGE_S;
     let (mut starts, mut starts_doc, mut starts_said) = leg(read.starts, read.starts_bar, max_age, now, "process starts", "/s");
     if starts == Some(true) {
         let with = match read.pressure {
@@ -58,7 +59,7 @@ pub fn judge(read: HubRead, modes: &[&Mode], s: &Settings, now: f64) -> Value {
         starts_doc["with"] = json!(with);
     }
     let wait = read.land_wait_s.map(|(v, at)| (v / 60.0, at));
-    let (land, land_doc, land_said) = leg(wait, num("capacity.hub_roof_land_wait_min"), max_age, now, "longest wait of a landing job", " min");
+    let (land, land_doc, land_said) = leg(wait, HUB_ROOF_LAND_WAIT_MIN, max_age, now, "longest wait of a landing job", " min");
     let stops = match (starts, land) {
         (None, None) => None,
         (a, b) => Some(a == Some(true) || b == Some(true)),

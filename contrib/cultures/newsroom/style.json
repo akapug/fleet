@@ -1,0 +1,32 @@
+{
+  "name": "newsroom",
+  "places": {
+    "person": "Publisher",
+    "chief": "Editor-in-Chief",
+    "lead": "Managing Editor",
+    "expert": "Desk Editor",
+    "reviewer": "Fact-Checker",
+    "builder": "Reporter",
+    "worker": "Stringer",
+    "helper": "Copy Runner",
+    "front door": "Front Desk"
+  },
+  "areas": {
+    "console": "Layout Desk",
+    "change to main": "Press Room",
+    "landing": "Press Room",
+    "accounts": "Business Office",
+    "rules": "Standards Editor",
+    "boxes": "Pressroom Engineer",
+    "local models": "Wire Service",
+    "memory": "Morgue Keeper",
+    "cv search": "Morgue Keeper",
+    "orca": "Tech Desk",
+    "seat guides": "Training Editor",
+    "chat": "Switchboard",
+    "voice": "Switchboard",
+    "tasks": "Assignment Desk",
+    "planning": "Planning Editor",
+    "review": "Copy Chief"
+  }
+}

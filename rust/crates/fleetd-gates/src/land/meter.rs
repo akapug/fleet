@@ -248,7 +248,7 @@ impl Meter {
                     continue;
                 }
             }
-            if !row_in_read_repo(door, &id, where_, &self.fleet_home) {
+            if !row_in_read_repo(door, &id, where_, &self.fleet_home.join("_global")) {
                 passed.push(json!({"task": id, "sha": sha, "state": "another repository"}));
                 continue;
             }
@@ -356,20 +356,33 @@ pub(crate) struct MeterSettings {
     pub git_read_s: u64,
 }
 
+/// Days of landing meter records retained for band comparisons.
+const METER_RETAIN_DAYS: i64 = 7;
+/// Daily values over which a stage's band median is computed.
+const METER_HISTORY_DAYS: i64 = 7;
+/// Percent rise over the median that marks a stage regressed.
+const METER_HISTORY_RISE_PCT: f64 = 50.0;
+/// Minimum days of history before a stage band stops reading UNKNOWN.
+const METER_HISTORY_MIN_DAYS: usize = 3;
+/// Priority assigned to land-meter regression fix rows.
+const METER_FIX_PRIORITY: &str = "P1";
+/// Seconds a refused land-meter filing or close is retried before moving on.
+const LATE_HEAL_RECHECK_S: f64 = 600.0;
+
 impl Default for MeterSettings {
     fn default() -> Self {
         MeterSettings {
-            retain_days: 7,
-            history_days: 7,
-            history_rise_pct: 50.0,
-            history_min_days: 3,
+            retain_days: METER_RETAIN_DAYS,
+            history_days: METER_HISTORY_DAYS,
+            history_rise_pct: METER_HISTORY_RISE_PCT,
+            history_min_days: METER_HISTORY_MIN_DAYS,
             history_min_samples: 3,
             auto_revert_keys: Vec::new(),
             fix_due_h: 4,
-            fix_priority: "P1".into(),
+            fix_priority: METER_FIX_PRIORITY.into(),
             fix_project: "fleet".into(),
             seat: String::new(),
-            heal_recheck_s: 600.0,
+            heal_recheck_s: LATE_HEAL_RECHECK_S,
             band_rows_kept: 8,
             git_probe_s: 10,
             git_read_s: 30,
@@ -379,7 +392,7 @@ impl Default for MeterSettings {
 
 impl MeterSettings {
     /// The host overrides at `at`, each key within its law, else its default (the land settings' own read,
-    /// lander.rs Settings::load). Every `land.meter.*`/`land.late.*`/`land.target.*`/`land.red_minutes_cap_per_day`
+    /// lander.rs Settings::load). Every `land.meter.*`/`land.late.*`/`land.target.*`
     /// key is fleet-cataloged, so its override lives in the fleet home's settings.json and is read first; the fab
     /// home's doc answers what the fleet doc does not name. Only
     /// `land.read.deadline_s` is fab-cataloged and reads the fab doc alone.
@@ -390,49 +403,22 @@ impl MeterSettings {
         let pick = |key: &str| over(&fleet_doc, key, at).or_else(|| over(&fab_doc, key, at));
         let int = |key: &str, min: i64, max: i64| pick(key).and_then(Value::as_i64).filter(|n| (min..=max).contains(n));
         let text = |key: &str| pick(key).and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_owned);
-        if let Some(n) = int("land.meter.retain_days", 1, 90) {
-            s.retain_days = n;
-        }
-        if let Some(n) = int("land.meter.history_days", 1, 90) {
-            s.history_days = n;
-        }
-        if let Some(x) = pick("land.meter.history_rise_pct").and_then(Value::as_f64).filter(|x| (1.0..=10000.0).contains(x)) {
-            s.history_rise_pct = x;
-        }
-        if let Some(n) = int("land.meter.history_min_days", 1, 90) {
-            s.history_min_days = n as usize;
-        }
         if let Some(n) = int("land.meter.history_min_samples", 1, 10000) {
             s.history_min_samples = n as usize;
         }
-        if let Some(keys) = pick("land.meter.auto_revert_keys").and_then(Value::as_array) {
-            if keys.iter().all(Value::is_string) {
-                s.auto_revert_keys = keys.iter().filter_map(Value::as_str).map(str::to_owned).collect();
-            }
+        const REVERT: &str = "land.meter.auto_revert_keys";
+        if let Some(keys) = pick(REVERT) {
+            let over = [(REVERT.to_owned(), keys.clone())].into_iter().collect();
+            s.auto_revert_keys = fleetd_infra::settings_read::ShippedSettings::with(over).words(REVERT);
         }
         if let Some(n) = int("land.meter.fix_due_h", 1, 720) {
             s.fix_due_h = n;
         }
-        if let Some(t) = text("land.meter.fix_priority") {
-            s.fix_priority = t;
-        }
-        if let Some(t) = text("land.meter.fix_project") {
-            s.fix_project = t;
-        }
         if let Some(t) = text("land.meter.seat") {
             s.seat = t.trim().to_owned();
         }
-        if let Some(n) = int("land.late.heal_recheck_s", 0, 86400) {
-            s.heal_recheck_s = n as f64;
-        }
         if let Some(n) = int("land.meter.band_rows_kept", 1, 1000) {
             s.band_rows_kept = n as usize;
-        }
-        if let Some(n) = int("land.meter.git_probe_s", 1, 600) {
-            s.git_probe_s = n as u64;
-        }
-        if let Some(n) = int("land.meter.git_read_s", 1, 3600) {
-            s.git_read_s = n as u64;
         }
         s
     }
@@ -1367,10 +1353,13 @@ mod tests {
         let fleet = root.join("fleet");
         let fab = root.join("fab");
         for home in [&fleet, &fab] { std::fs::create_dir_all(home.join("_global")).unwrap(); }
-        std::fs::write(fab.join("_global/settings.json"), r#"{"land.meter.git_probe_s":11,"land.meter.git_read_s":41}"#).unwrap();
-        std::fs::write(fleet.join("_global/settings.json"), r#"{"land.meter.git_probe_s":17}"#).unwrap();
+        std::fs::write(fab.join("_global/settings.json"), r#"{"land.meter.fix_due_h":11,"land.meter.band_rows_kept":41}"#).unwrap();
+        std::fs::write(fleet.join("_global/settings.json"), r#"{"land.meter.fix_due_h":17}"#).unwrap();
         let conf = MeterSettings::read(&fleet, &fab, 100.0);
-        assert_eq!((conf.git_probe_s, conf.git_read_s), (17, 41));
+        assert_eq!((conf.fix_due_h, conf.band_rows_kept), (17, 41));
+        assert_eq!((conf.git_probe_s, conf.git_read_s), (10, 30));
+        std::fs::write(fleet.join("_global/settings.json"), r#"{"land.meter.auto_revert_keys":{"add":["land.x"]}}"#).unwrap();
+        assert_eq!(MeterSettings::read(&fleet, &fab, 200.0).auto_revert_keys, ["land.x"]);
         let _ = std::fs::remove_dir_all(root);
     }
 

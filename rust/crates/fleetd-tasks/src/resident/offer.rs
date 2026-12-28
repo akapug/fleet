@@ -67,9 +67,9 @@ impl Rules {
         Ok(Rules {
             strong: list(v, "places.strong_families", &["claude", "codex"])?,
             advisory,
-            lift_s: super::idleassigned::standdown_lift_s(v),
+            lift_s: super::idleassigned::STANDDOWN_LIFT_S,
             owner: fleetd_infra::owner_wait::owner_name(v),
-            owner_phrases: list(v, super::ownerwait::PHRASES, fleetd_infra::owner_wait::DEFAULT_PHRASES)?,
+            owner_phrases: fleetd_infra::owner_wait::DEFAULT_PHRASES.iter().map(|s| (*s).to_owned()).collect(),
             ask: ask_pattern.and_then(|p| fleetd_infra::regex::python(p).ok()),
             global: None,
             records_dir: None,
@@ -98,12 +98,11 @@ impl Rules {
         }).collect();
         let strong = list(v, "places.strong_families", &["claude", "codex"])
             .unwrap_or_else(|_| vec!["claude".into(), "codex".into()]);
-        let owner_phrases = list(v, super::ownerwait::PHRASES, fleetd_infra::owner_wait::DEFAULT_PHRASES)
-            .unwrap_or_else(|_| fleetd_infra::owner_wait::DEFAULT_PHRASES.iter().map(|s| (*s).to_owned()).collect());
+        let owner_phrases = fleetd_infra::owner_wait::DEFAULT_PHRASES.iter().map(|s| (*s).to_owned()).collect();
         Rules {
             strong,
             advisory,
-            lift_s: super::idleassigned::standdown_lift_s(v),
+            lift_s: super::idleassigned::STANDDOWN_LIFT_S,
             owner: fleetd_infra::owner_wait::owner_name(v),
             owner_phrases,
             ask,
@@ -128,6 +127,10 @@ impl Rules {
         self
     }
 
+    pub(crate) fn global_root(&self) -> Option<&Path> {
+        self.global.as_deref()
+    }
+
     /// Bind a custom seat records dir (for callers that already resolved `planner.front_seats_dir`).
     pub fn with_records_dir(mut self, dir: PathBuf) -> Self {
         self.records_dir = Some(dir);
@@ -140,11 +143,14 @@ impl Rules {
         self
     }
 
-    /// Why `seat` must not be asked for new helper work at `now` (queued fresh start inside its hours bound),
-    /// via the one reader [`fleetd_seats::relaunchqueue::fresh_start_drain`].
     pub fn seat_held_why(&self, seat: &str, now: f64) -> Option<String> {
         let dir = self.records_dir.as_deref()?;
         seat_held_out_why(dir, seat, now, self.fresh_start_drain_h)
+    }
+
+    pub fn seat_hold(&self, seat: &str, now: f64) -> Option<(SeatHold, String)> {
+        let dir = self.records_dir.as_deref()?;
+        seat_hold_out(dir, seat, now, self.fresh_start_drain_h)
     }
 
     /// Live standing lane leases (and living helpers when `only_holder` is `Some`) that still hold `id` at `at`,
@@ -215,7 +221,7 @@ impl Rules {
             Ok(_) => {}
         }
         // Its criterion met or its close proposed: an agent still owes the answer.
-        if !goal && (crate::record::work_status(row) != Some("open") || fleetd_bones::seat_passes::lifecycle::close_proposal_stands(row, now)) {
+        if !goal && (crate::record::work_status(row) != Some("open") || crate::close_proposal::proposal_stands(row, now, global)) {
             return Standing::InWork;
         }
         let read = judged(row);
@@ -279,13 +285,22 @@ impl Rules {
         if needs_person(refs.clone()) {
             return Some("it needs a person".to_owned());
         }
-        if refs.into_iter().any(fleetd_infra::owner_wait::is_wait_marker) {
+        if refs.clone().any(fleetd_infra::owner_wait::is_wait_marker) {
             return Some("it waits on the owner".to_owned());
+        }
+        if refs.into_iter().any(|r| {
+            r.trim()
+                .to_ascii_lowercase()
+                .strip_prefix("waits-on:")
+                .is_some_and(|v| !v.trim().is_empty())
+        }) {
+            return Some("it waits on another item".to_owned());
         }
         if is_upkeep(row) && self.global.as_deref().is_some_and(|g| crate::health::quiet(g, crate::verbs::tagged_project(row).unwrap_or(""), now)) {
             return Some("it is upkeep, and nothing else is left of its project".to_owned());
         }
         held_out_why(&read, now, self.lift_s, self.ask.as_ref(), self.global.as_deref())
+            .or_else(|| is_waiting(row, now))
             .or_else(|| fleetd_infra::owner_wait::waits_on_owner(&read, &self.owner, &self.owner_phrases).then(|| "it waits on the owner".to_owned()))
     }
 
@@ -358,7 +373,7 @@ pub(crate) fn needs_person<'r>(mut refs: impl Iterator<Item = &'r str>) -> bool 
 }
 
 /// Whether a row says what done is: a criterion, a check, or an owner-criteria goal.
-fn has_done_criterion(rec: &Map<String, Value>) -> bool {
+pub(crate) fn has_done_criterion(rec: &Map<String, Value>) -> bool {
     use fleetd_infra::json::truthy;
     let said = |v: &Value| v.as_str().map_or_else(|| truthy(v), |t| !t.trim().is_empty());
     rec.get("criteria").and_then(Value::as_array).is_some_and(|c| c.iter().any(said))
@@ -493,15 +508,16 @@ pub fn waits_on_event(row: &Value, now: f64) -> Option<String> {
 
 pub fn waits_until_ahead(row: &Map<String, Value>, now: f64) -> Option<String> {
     let waits = row.get("waits_for").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
-    let at = row.get("due").and_then(Value::as_f64).or_else(|| {
-        let recheck = row.get("recheck_s").and_then(Value::as_f64)?;
-        let touched = row.get("touched").and_then(Value::as_f64)?;
-        Some(touched + recheck)
-    })?;
-    (at > now).then(|| {
-        let cut: String = waits.chars().take(120).collect();
-        format!("waits for {cut} until {}", fleetd_infra::time::epoch_ts_f64(at))
-    })
+    let due = row.get("due").and_then(Value::as_f64).filter(|d| d.is_finite());
+    let recheck = row
+        .get("recheck_s")
+        .and_then(Value::as_f64)
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .zip(row.get("touched").and_then(Value::as_f64).filter(|t| t.is_finite()))
+        .map(|(r, t)| t + r);
+    let at = due.filter(|d| *d > now).or_else(|| recheck.filter(|d| *d > now))?;
+    let cut: String = waits.chars().take(120).collect();
+    Some(format!("waits for {cut} until {}", fleetd_infra::time::epoch_ts_f64(at)))
 }
 
 pub fn is_waiting(row: &Map<String, Value>, now: f64) -> Option<String> {
@@ -514,19 +530,39 @@ pub fn is_waiting(row: &Map<String, Value>, now: f64) -> Option<String> {
     waits_until_ahead(row, now)
 }
 
-pub fn seat_held_out_why(records_dir: &Path, seat: &str, now: f64, bound_h: f64) -> Option<String> {
+/// Which hold keeps a seat out of new helper offers at `now`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatHold {
+    Test,
+    /// An expert seat: never offered, never counted under budget.
+    Expert,
+    Drain,
+    Restart,
+}
+
+/// The kind-aware [`seat_held_out_why`]: the hold keeping `seat` out of new helper offers at `now`,
+/// as its [`SeatHold`] and reason.
+pub fn seat_hold_out(records_dir: &Path, seat: &str, now: f64, bound_h: f64) -> Option<(SeatHold, String)> {
     if let Ok(Some(rec)) = fleetd_seats::record::record_read_in_dir(records_dir, seat) {
         if fleetd_seats::record::is_test_seat(&rec) {
-            return Some("TEST seat takes no offers".to_owned());
+            return Some((SeatHold::Test, "TEST seat takes no offers".to_owned()));
         }
         if rec.get("expert").is_some_and(|v| !v.is_null()) {
-            return Some("expert seat takes no offers".to_owned());
+            return Some((SeatHold::Expert, "expert seat takes no offers".to_owned()));
         }
     }
     match fleetd_seats::relaunchqueue::fresh_start_drain(records_dir, seat, now, bound_h) {
-        Some(fleetd_seats::relaunchqueue::FreshStartDrain::Draining { why, .. }) => Some(why),
-        _ => None,
+        Some(fleetd_seats::relaunchqueue::FreshStartDrain::Draining { why, .. }) => Some((SeatHold::Drain, why)),
+        Some(fleetd_seats::relaunchqueue::FreshStartDrain::Expired { .. }) => None,
+        None if fleetd_seats::helperdoor::pauses(records_dir, seat) => {
+            Some((SeatHold::Restart, "its restart is queued to its turn end".to_owned()))
+        }
+        None => None,
     }
+}
+
+pub fn seat_held_out_why(records_dir: &Path, seat: &str, now: f64, bound_h: f64) -> Option<String> {
+    seat_hold_out(records_dir, seat, now, bound_h).map(|(_, why)| why)
 }
 
 pub fn held_out_why(row: &Value, now: f64, lift_s: f64, owner_ask_re: Option<&Regex>, global: Option<&Path>) -> Option<String> {
@@ -545,7 +581,7 @@ pub fn held_out_why(row: &Value, now: f64, lift_s: f64, owner_ask_re: Option<&Re
     if let Some((why, false)) = crate::actuator::row_blocker_in(row, global) {
         return Some(cut(&why, 120));
     }
-    if row.as_object().is_some_and(|m| fleetd_bones::seat_passes::lifecycle::close_proposal_stands(m, now)) {
+    if row.as_object().is_some_and(|m| crate::close_proposal::proposal_stands(m, now, global)) {
         return Some("its close is already proposed and nobody has answered it".to_owned());
     }
     if let Some(why) = waits_on_event(row, now) {
@@ -672,13 +708,13 @@ mod tests {
         std::fs::write(dir.join("chat/.claims.json"), json!({
             "_fence": 1,
             "worktree:fleet:neon-14583-fix-1224": {
-                "holder": "fleet-demofc", "session": null, "lease": "aa11", "fence": 1,
+                "holder": "fleet-demojc", "session": null, "lease": "aa11", "fence": 1,
                 "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
             }
         }).to_string()).unwrap();
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demofc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demofc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demojc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demojc", "status": "open", "refs": [], "criteria": ["done"]});
         assert!(r.why_not_offer(&held, 100.0).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, 100.0), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -702,7 +738,7 @@ mod tests {
             }));
         }
         claims.insert("worktree:fleet:neon-14583-fix-1224".into(), json!({
-            "holder": "fleet-demofc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
+            "holder": "fleet-demojc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
             "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
         }));
         std::fs::write(dir.join("chat/.claims.json"), Value::Object(claims).to_string()).unwrap();
@@ -712,8 +748,8 @@ mod tests {
             }).to_string()).unwrap();
         }
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demofc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demofc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demojc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demojc", "status": "open", "refs": [], "criteria": ["done"]});
         // First call populates the per-pass cache.
         assert!(r.why_not_offer(&held, now).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, now), None);

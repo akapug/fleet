@@ -114,9 +114,12 @@ fn look_settings(hub: &crate::stack_pass::look::Hub) -> crate::stack_pass::look:
     hub.settings.clone().unwrap_or_else(crate::stack_pass::look::LookSettings::defaults)
 }
 
+/// Window in seconds for the hook p99 sensor's second method.
+const HOOK_RECENT_S: f64 = 300.0;
+
 pub fn from_stack(
     hub: &crate::stack_pass::look::Held,
-    live: &crate::settings::Live,
+    _live: &crate::settings::Live,
     global_dir: &std::path::Path,
 ) -> (Rows, BTreeMap<String, Check>) {
     use crate::stack_pass::{fmt_g, view, P99_MIN_SAMPLES};
@@ -126,21 +129,16 @@ pub fn from_stack(
         let hub = hold(&rows_ground);
         Some(view::verdict(&hub, now).0)
     });
-    let num = |key: &'static str| {
-        let live = live.clone();
-        move || live.now().num(key)
-    };
-    let (recent_s, agree_pct) = (num("sensors.hook_recent_s"), num("sensors.agree_pct"));
+    /// Maximum percent gap between two sensor readings before they count as disagreeing.
+    const SENSORS_AGREE_PCT: f64 = 25.0;
     let mut checks = BTreeMap::new();
     {
-        let agree_pct = agree_pct.clone();
-        let recent_s = recent_s.clone();
         let hub = Arc::clone(&ground);
         checks.insert(
             "hub.hook_p99".to_string(),
             Check {
                 version: "hook-p99-1".into(),
-                doc: "the last sensors.hook_recent_s of calls by time against the ring's last 512 by count".into(),
+                doc: "the last 300s of calls by time against the ring's last 512 by count".into(),
                 compare: Box::new(move |_, _| {
                     let h = hold(&hub);
                     if h.at.is_none() {
@@ -158,30 +156,30 @@ pub fn from_stack(
                             format!(
                                 "{} calls in the last {}s (needs {})",
                                 r.hook_recent_calls,
-                                fmt_g(recent_s()),
+                                fmt_g(HOOK_RECENT_S),
                                 need
                             ),
                         );
                     };
-                    let same = two(a, b, look.bars.hook_p99_ms, agree_pct());
+                    let same = two(a, b, look.bars.hook_p99_ms, SENSORS_AGREE_PCT);
                     (
                         Some(same),
                         format!(
                             "p99 {b:.0}ms over the {} calls of the last {}s; the ring's last {} calls {a:.0}ms",
                             r.hook_recent_calls,
-                            fmt_g(recent_s()),
+                            fmt_g(HOOK_RECENT_S),
                             r.hook_calls
                         ),
                     )
                 }),
                 windows: {
-                    let (hub, recent_s) = (Arc::clone(&ground), num("sensors.hook_recent_s"));
+                    let hub = Arc::clone(&ground);
                     Some(Box::new(move || {
                         let h = hold(&hub);
                         let calls = h.reading.hook_calls;
                         (
                             Window { unit: WindowUnit::Calls, span: (calls > 0).then_some(calls as f64) },
-                            Window { unit: WindowUnit::Seconds, span: Some(recent_s()) },
+                            Window { unit: WindowUnit::Seconds, span: Some(HOOK_RECENT_S) },
                         )
                     }))
                 },
@@ -189,13 +187,12 @@ pub fn from_stack(
         );
     }
     {
-        let agree_pct = agree_pct.clone();
         let hub = Arc::clone(&ground);
         checks.insert(
             "hub.resident_read_rate".to_string(),
             Check {
                 version: "resident-read-1".into(),
-                doc: "the last look alone against the window, over each resident's rchar".into(),
+                doc: "the last look alone against the window, over each resident's bytes read from disk".into(),
                 compare: Box::new(move |_, _| {
                     let h = hold(&hub);
                     let Some(table) = &h.residents.resident_read else {
@@ -211,7 +208,7 @@ pub fn from_stack(
                     let look = look_settings(&h);
                     let bar = look.residents.read_mbps;
                     (
-                        Some(two(long, short, bar, agree_pct())),
+                        Some(two(long, short, bar, SENSORS_AGREE_PCT)),
                         format!("the last look alone reads {short:.1} MB/s, the window {long:.1} MB/s"),
                     )
                 }),
@@ -230,7 +227,6 @@ pub fn from_stack(
         );
     }
     {
-        let agree_pct = agree_pct.clone();
         let hub = Arc::clone(&ground);
         checks.insert(
             "hub.resident_memory_growth".to_string(),
@@ -240,14 +236,13 @@ pub fn from_stack(
                     .into(),
                 compare: Box::new(move |_, _| {
                     let h = hold(&hub);
-                    check_resident_growth(&h.residents, &look_settings(&h).residents, agree_pct())
+                    check_resident_growth(&h.residents, &look_settings(&h).residents, SENSORS_AGREE_PCT)
                 }),
                 windows: None,
             },
         );
     }
     {
-        let agree_pct = agree_pct.clone();
         let hub = Arc::clone(&ground);
         checks.insert(
             "hub.call_scopes_cpu".to_string(),
@@ -271,7 +266,7 @@ pub fn from_stack(
                         .unwrap_or(1);
                     let bar = cores as f64 * look.residents.call_cores_pct / 100.0;
                     (
-                        Some(two(walk, watch, bar, agree_pct())),
+                        Some(two(walk, watch, bar, SENSORS_AGREE_PCT)),
                         format!(
                             "the hub-cost watch sees {watch:.1} cores over {} calls; the walk {walk:.1} over {n}",
                             held.unwrap_or(0)
@@ -283,10 +278,9 @@ pub fn from_stack(
         );
     }
     {
+        const STACK_FAB_SHELL_SEEN_S: f64 = 600.0;
         let hub = Arc::clone(&ground);
         let state_dir = global_dir.join(".state");
-        let live = live.clone();
-        let shell_seen_s = move || crate::settings::value(&live.now().values, "stack.fab.shell_seen_s").ok().and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("stack.fab.shell_seen_s"));
         checks.insert(
             "fab.fab_client_binds".to_string(),
             Check {
@@ -298,7 +292,7 @@ pub fn from_stack(
                         return (None, "no probe of the shell binding held".into());
                     };
                     let Some(ok) = *ok else { return (None, "no probe of the shell binding held".into()); };
-                    let (seen, words) = crate::ops_passes::fabbind::seen(&state_dir, now, shell_seen_s());
+                    let (seen, words) = crate::ops_passes::fabbind::seen(&state_dir, now, STACK_FAB_SHELL_SEEN_S);
                     match seen {
                         Some(seen) => (Some(seen == ok), words),
                         None => (None, words),
@@ -462,8 +456,9 @@ impl Sensors {
             *hold(&self.board) = board;
             return;
         };
-        let (stage_s, min_looks) = (s.num("sensors.stage_s"), s.value("sensors.stage_min_looks").as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("sensors.stage_min_looks")));
-        let streak = s.value("sensors.disagree_looks").as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("sensors.disagree_looks")).max(1);
+        let (stage_s, min_looks) = (s.num("sensors.stage_s"), 20u64);
+        const SENSORS_DISAGREE_LOOKS: u64 = 3;
+        let streak = SENSORS_DISAGREE_LOOKS;
         let max_gap_s = 4.0 * look_s;
         let (mut readings, mut disagreeing, mut moved) = (BTreeMap::new(), BTreeSet::new(), false);
         for row in &rows {
@@ -522,7 +517,9 @@ impl Sensors {
             board.trust.remove(&sid);
             moved = true;
         }
-        board.distrusted = if s.flag("sensors.unmeasure_stack") { disagreeing } else { BTreeSet::new() };
+        /// Whether disagreeing sensors unmeasure their stack readings.
+        const SENSORS_UNMEASURE_STACK: bool = true;
+        board.distrusted = if SENSORS_UNMEASURE_STACK { disagreeing } else { BTreeSet::new() };
         board.readings = readings;
         self.publish(&board, Some(&rows));
         if moved {
@@ -561,7 +558,7 @@ impl Sensors {
                     } else {
                         i.reading.clone()
                     };
-                    StackItem { item: i.item.clone(), state, reading, bar: i.bar.clone(), source: i.source.clone() }
+                    StackItem { item: i.item.clone(), state, reading, bar: i.bar.clone(), source: i.source.clone(), owes: i.owes.clone() }
                 }).collect();
                 LayerRow {
                     layer: r.layer.clone(),
@@ -596,7 +593,7 @@ fn lines(board: &Board, checks: &BTreeMap<String, Check>, s: &crate::settings::S
     if let Some(why) = &board.unread {
         return vec![format!("sensors: UNKNOWN ({why}); no sensor is read")];
     }
-    let (stage_s, min_looks) = (s.num("sensors.stage_s"), s.value("sensors.stage_min_looks").as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("sensors.stage_min_looks")));
+    let (stage_s, min_looks) = (s.num("sensors.stage_s"), 20u64);
     let count = |w: &str| board.readings.values().filter(|r| r["trust"] == w).count();
     let mut out = vec![format!("sensors: {} trusted, {} staged, {} disagree, {} unchecked [read {} ago] · guidance fires from a trusted sensor only; a staged one logs what it would say (.state/{})",
         count(TRUSTED), count(STAGED), count(DISAGREE), count(UNCHECKED), fleetd_infra::time::ago_words(age), s.text("sensors.log_file"))];

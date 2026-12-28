@@ -70,24 +70,6 @@ impl Body for Tagged {
     fn query(&self, _: &[String]) -> Option<Vec<String>> { Some(fleetd_chat::tags::lines(&self.0)) }
 }
 
-struct RapidMelds(ChatStore);
-
-impl Body for RapidMelds {
-    fn run(&mut self, _: &mut Ctx) -> Outcome { Outcome::Unchanged }
-    fn query(&self, args: &[String]) -> Option<Vec<String>> {
-        Some(fleetd_chat::meld::rapid_melds_lines(&self.0, args))
-    }
-}
-
-struct Dissent(ChatStore);
-
-impl Body for Dissent {
-    fn run(&mut self, _: &mut Ctx) -> Outcome { Outcome::Unchanged }
-    fn query(&self, args: &[String]) -> Option<Vec<String>> {
-        Some(fleetd_chat::meld::dissent_lines(&self.0, args))
-    }
-}
-
 /// Put back what a reboot took (synchronously, before the clock starts), then mount the keeper.
 pub fn mount(bones: &fleetd_bones::Bones, global: &Path, chat_dir: &Path, state_root: &Path) -> Result<(), String> {
     let store = ChatStore::new(chat_dir, state_root).with_settings_root(global);
@@ -99,16 +81,6 @@ pub fn mount(bones: &fleetd_bones::Bones, global: &Path, chat_dir: &Path, state_
         doc: "rows sealed by their tag and rows that went as speech, by sender".into(),
         body: Box::new(Tagged(store.clone())),
     }).map_err(|e| format!("duty 9 tagged: {e}"))?;
-    bones.project("rapid-melds", 9, Mount {
-        inputs: Vec::new(), due_in: None, at_start: false,
-        doc: "each rapid meld's end: outcome, seconds first line to end, lines and families per party, and whether a meld chunk followed [--last N] [--json]".into(),
-        body: Box::new(RapidMelds(store.clone())),
-    }).map_err(|e| format!("duty 9 rapid-melds: {e}"))?;
-    bones.project("dissent", 9, Mount {
-        inputs: Vec::new(), due_in: None, at_start: false,
-        doc: "melds that closed without AGREED or judged SPLIT, each open until a later meld on the same topic AGREES [--days N] [--all] [--json]".into(),
-        body: Box::new(Dissent(store.clone())),
-    }).map_err(|e| format!("duty 9 dissent: {e}"))?;
     let due_in = Some(every(&store).unwrap_or_else(off_recheck));
     bones
         .mount("timer:pass:chat-positions", Mount {
@@ -259,117 +231,4 @@ mod tests {
         assert_eq!(keep_duration(f64::MAX), Some(Duration::from_secs(MAX_KEEP_EVERY_S as u64)));
     }
 
-    #[test]
-    fn fleet_q_rapid_melds_reads_records_and_chunk_followup() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("chatkeep-rapid-{}-{nanos}", std::process::id()));
-        let global = root.join("global");
-        let state_root = global.join("fleetd-front");
-        let chat = state_root.join("chat");
-        std::fs::create_dir_all(chat.join("rooms")).unwrap();
-        std::fs::create_dir_all(global.join(".state")).unwrap();
-
-        let bones = fleetd_bones::Bones::start(&global).unwrap();
-        mount(&bones, &global, &chat, &state_root).unwrap();
-
-        let list = bones.cli(&["q".to_string()]);
-        assert_eq!(list.rc, 0, "{list:?}");
-        assert!(list.lines.iter().any(|l| l.starts_with("rapid-melds")), "q listing missing rapid-melds: {:?}", list.lines);
-
-        let empty = bones.cli(&["q".to_string(), "rapid-melds".to_string()]);
-        assert_eq!(empty.rc, 0, "{empty:?}");
-        assert_eq!(
-            empty.lines,
-            vec!["rapid melds: none recorded yet (`fleet chat meld rapid ROOM --open QUESTION` opens one; its end writes the record)"]
-        );
-
-        let room = "meld-1000000009";
-        let rec = serde_json::json!({
-            "v": 1, "id": "abcd1234", "room": room, "opener": "seat-a", "question": "ship it?",
-            "opened_at": 1_000_000_000.0, "until": 1_000_000_600,
-            "parties": [
-                {"party": "seat-a", "family": "claude", "lines": 1},
-                {"party": "seat-b", "family": "codex", "lines": 1}
-            ],
-            "lines": 2, "outcome": "agreed", "what": "yes",
-            "first_line_at": 1_000_000_002.0, "ended_at": 1_000_000_010.0, "seconds": 8.0,
-            "longest_gap": null, "silent": []
-        });
-        std::fs::write(global.join(".state/rapid-melds.jsonl"), format!("{rec}\n")).unwrap();
-        let store = ChatStore::new(&chat, &state_root).with_settings_root(&global);
-        let chunk = serde_json::json!({
-            "id": "m1", "from": "seat-a", "text": "[MELD e:1] carrying on",
-            "ksig": {"at": 1_000_000_025i64 * 1_000_000_000}
-        });
-        std::fs::write(store.room_path(room), format!("{chunk}\n")).unwrap();
-
-        let ans = bones.cli(&["q".to_string(), "rapid-melds".to_string()]);
-        assert_eq!(ans.rc, 0, "{ans:?}");
-        assert_eq!(ans.lines.len(), 2, "{ans:?}");
-        assert!(ans.lines[1].contains("r:abcd1234 meld-1000000009 agreed"), "{:?}", ans.lines);
-        assert!(ans.lines[1].contains("chunk after: seat-a +15s"), "{:?}", ans.lines);
-
-        let json_ans = bones.cli(&["q".to_string(), "rapid-melds".to_string(), "--json".to_string()]);
-        assert_eq!(json_ans.rc, 0, "{json_ans:?}");
-        let doc: serde_json::Value = serde_json::from_str(&json_ans.lines[0]).unwrap();
-        assert_eq!(doc["followed_by_chunk"], "seat-a +15s");
-
-        bones.stop();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn fleet_q_dissent_reads_the_open_dissent_index() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("chatkeep-dissent-{}-{nanos}", std::process::id()));
-        let global = root.join("global");
-        let state_root = global.join("fleetd-front");
-        let chat = state_root.join("chat");
-        std::fs::create_dir_all(&chat).unwrap();
-        std::fs::create_dir_all(global.join(".state")).unwrap();
-
-        let bones = fleetd_bones::Bones::start(&global).unwrap();
-        mount(&bones, &global, &chat, &state_root).unwrap();
-
-        let list = bones.cli(&["q".to_string()]);
-        assert_eq!(list.rc, 0, "{list:?}");
-        assert!(list.lines.iter().any(|l| l.starts_with("dissent")), "q listing missing dissent: {:?}", list.lines);
-
-        let empty = bones.cli(&["q".to_string(), "dissent".to_string()]);
-        assert_eq!(empty.rc, 0, "{empty:?}");
-        assert_eq!(empty.lines, vec!["no split or non-AGREED melds in the last 30d"]);
-
-        // One meld epoch whose two sides closed without agreement: a dissent, open until a later
-        // meld on "ship the cache?" AGREES.
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let at = fleetd_infra::time::epoch_ts(now - 3600);
-        let block = |outcome: &str| {
-            let fals = if outcome == "AGREED" { " | FALSIFIERS: unit tests" } else { "" };
-            format!("MELD OUTCOME: {outcome} | BAR: main no redder{fals} | FINDINGS: none | TIP: design | NEXT: none")
-        };
-        let room = "meld-1-ship-it";
-        let rows = [
-            serde_json::json!({"id": "s", "from": "seat-a", "ts": at, "text": "[MELD e:1] PROBLEM: ship the cache? | convener=seat-a invited=seat-b | NORMS: style=pair stall=30m abandon=4h quote=off | MELD DISCIPLINE: take turns [HOLD]"}),
-            serde_json::json!({"id": "a", "from": "seat-a", "ts": at, "meld_marker": "DONE", "text": format!("[MELD e:1] {} [DONE]", block("SPLIT"))}),
-            serde_json::json!({"id": "b", "from": "seat-b", "ts": at, "meld_marker": "DONE", "text": format!("[MELD e:1] {} [DONE]", block("AGREED"))}),
-        ];
-        let store = ChatStore::new(&chat, &state_root).with_settings_root(&global);
-        std::fs::write(store.room_path(room), rows.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
-
-        let ans = bones.cli(&["q".to_string(), "dissent".to_string()]);
-        assert_eq!(ans.rc, 0, "{ans:?}");
-        assert_eq!(ans.lines.len(), 2, "{ans:?}");
-        assert!(ans.lines[0].starts_with("dissents in the last 30d: 1 found (1 open, 0 resolved since; 1 never re-raised; none older than 7d)"), "{}", ans.lines[0]);
-        assert!(ans.lines[1].contains("OPEN") && ans.lines[1].contains("meld-1-ship-it e1") && ans.lines[1].contains("ship the cache?") && ans.lines[1].contains("never re-raised"), "{:?}", ans.lines);
-
-        let json_ans = bones.cli(&["q".to_string(), "dissent".to_string(), "--json".to_string()]);
-        assert_eq!(json_ans.rc, 0, "{json_ans:?}");
-        let doc: serde_json::Value = serde_json::from_str(&json_ans.lines[0]).unwrap();
-        assert_eq!(doc["open"], true);
-        assert_eq!(doc["kind"], "closed");
-        assert_eq!(doc["topic"], "ship the cache?");
-
-        bones.stop();
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

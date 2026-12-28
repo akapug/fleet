@@ -17,11 +17,13 @@ pub const REPO_CAPS: &[&str] = &[
 /// Explicit (non-wildcard) capabilities granted directly to principals.
 pub const EXPLICIT_CAPS: &[&str] = &[
     "node.operate", "node.book", "node.pin", "node.power", "node.maintenance", "node.gc",
-    "project.onboard", "room.use",
-    "room.share", "grant.share", "record.read", "records.read",
-    "state.lease", "witness.put", "witness.write", "config.read", "config.write",
+    "project.onboard", "settings.write",
+    "record.read", "records.read",
+    "witness.put", "witness.write", "config.read", "config.write",
     "job.unsandboxed", "job.user_manager", "job.docker", "job.userns",
 ];
+
+pub const SERVICE_WIDE_CAPS: &[&str] = &["project.onboard", "settings.write", "node.operate"];
 
 pub const ADMIN_OPERATOR_CAPS: &[&str] = &[
     "node.operate", "node.book", "node.pin", "node.power", "node.maintenance", "node.gc",
@@ -31,11 +33,6 @@ pub const ADMIN_GRANTLESS_REPO_CAPS: &[&str] = &["job.read"];
 
 /// The rights that let a principal land in a repo: either one is enough.
 pub const LAND_CAPS: &[&str] = &["job.land", "land.write"];
-
-/// Capabilities that a holder may delegate via `grant.share` / `grant.unshare`.
-pub const SHAREABLE_CAPS: &[&str] = &[
-    "source.read", "input.read", "job.submit", "job.read", "room.use",
-];
 
 /// Read-only administrative/observability capabilities held by domain admins everywhere.
 pub const ADMIN_READ_CAPS: &[&str] = &["status.read", "capacity.read", "node.read", "admin.stats"];
@@ -93,6 +90,99 @@ impl PolicyEngine {
         Ok(())
     }
 
+    /// Human-readable actor label: `'actor' (display_name)` when the store holds a distinct
+    /// `display_name` (the folder/login name), else `'actor'`.
+    pub fn actor_label(store: &dyn FabStore, actor: &str) -> String {
+        let display = store
+            .get_principal(actor)
+            .and_then(|p| p.extra.get("display_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != actor);
+        match display {
+            Some(d) => format!("'{actor}' ({d})"),
+            None => format!("'{actor}'"),
+        }
+    }
+
+    /// Who grants fab rights: the non-`root` active domain admin's `display_name` (or name) when
+    /// one is enrolled, else `"the fab domain admin"`.
+    fn admin_contact(store: &dyn FabStore) -> String {
+        store
+            .snapshot()
+            .principals
+            .values()
+            .find(|p| p.domain_admin && p.active && p.name != "root")
+            .map(|p| {
+                let name = p
+                    .extra
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(p.name.as_str());
+                format!("@{name} (fab domain admin)")
+            })
+            .unwrap_or_else(|| "the fab domain admin".to_owned())
+    }
+
+    /// High-privilege / owner-only rights: name who decides without printing a ready grant command.
+    fn is_high_priv_right(cap: &str) -> bool {
+        matches!(
+            cap,
+            "identity.add"
+                | "tool_secrets.grant"
+                | "job.unsandboxed"
+                | "job.docker"
+                | "job.userns"
+                | "job.user_manager"
+        ) || cap.starts_with("judge.")
+            || cap.starts_with("custody.")
+    }
+
+    /// Actionable grant suffix naming who grants fab rights (active domain admin)
+    /// and the exact one-line command (omitted for high-privilege / owner-only rights).
+    pub fn grant_hint(
+        store: &dyn FabStore,
+        actor: &str,
+        capability: &str,
+        project: Option<&str>,
+        repo: Option<&str>,
+    ) -> String {
+        if Self::is_high_priv_right(capability) {
+            return format!(" — ask {} (explicit approval required)", Self::admin_contact(store));
+        }
+        let mut body = serde_json::json!({"principal": actor, "capability": capability});
+        // SQLite `grants.project_id` is NOT NULL (`sqlite_store.rs:1978`), so service-wide caps
+        // still require a project id on the grant command.
+        let effective_project = project
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                SERVICE_WIDE_CAPS.contains(&capability).then(|| {
+                    store
+                        .snapshot()
+                        .projects
+                        .keys()
+                        .next()
+                        .map(String::as_str)
+                        .unwrap_or("<project_id>")
+                })
+            });
+        if let Some(p) = effective_project {
+            body["project"] = p.into();
+        }
+        if let Some(r) = repo.filter(|r| !r.is_empty()) {
+            body["repo"] = r.into();
+        }
+        let cmd = format!("fabd admin grant.add {}", crate::node_runner::shell_quote(&body.to_string()));
+        format!(" — ask {}: {cmd}", Self::admin_contact(store))
+    }
+
+    /// Actionable domain-admin refusal suffix (omits ready grant command for domain-admin privilege).
+    pub fn admin_hint(store: &dyn FabStore, _actor: &str) -> String {
+        format!(" — ask {} (explicit approval required)", Self::admin_contact(store))
+    }
+
     /// Check whether `actor` holds domain admin privileges.
     pub fn ensure_domain_admin(&self, store: &dyn FabStore, actor: &str) -> Result<(), FabError> {
         self.ensure_credential_stands(store, actor)?;
@@ -103,16 +193,60 @@ impl PolicyEngine {
             return Ok(());
         }
         Err(FabError::forbidden(format!(
-            "principal '{actor}' lacks domain admin privilege"
+            "principal {} lacks domain admin privilege{}",
+            Self::actor_label(store, actor),
+            Self::admin_hint(store, actor),
         )))
     }
 
+    pub fn holds_service_wide(store: &dyn FabStore, actor: &str, capability: &str) -> bool {
+        SERVICE_WIDE_CAPS.contains(&capability)
+            && store
+                .snapshot()
+                .grants
+                .iter()
+                .any(|g| !g.revoked && g.principal == actor && g.capability == capability)
+    }
+
+    /// Whether `actor` holds any non-revoked `node.operate` grant regardless of project or repo scope.
     fn holds_node_operate(store: &dyn FabStore, actor: &str) -> bool {
-        store
-            .snapshot()
-            .grants
-            .iter()
-            .any(|g| !g.revoked && g.principal == actor && g.capability == "node.operate")
+        Self::holds_service_wide(store, actor, "node.operate")
+    }
+
+    /// Whether `actor` holds any non-revoked `settings.write` grant regardless of project or repo scope.
+    pub fn holds_settings_write(store: &dyn FabStore, actor: &str) -> bool {
+        Self::holds_service_wide(store, actor, "settings.write")
+    }
+
+    /// Whether `actor` holds any non-revoked land capability (`job.land` or `land.write`) on `project`.
+    pub fn holds_land_on_project(store: &dyn FabStore, actor: &str, project: &str) -> bool {
+        store.snapshot().grants.iter().any(|g| {
+            !g.revoked
+                && g.principal == actor
+                && LAND_CAPS.contains(&g.capability.as_str())
+                && g.project.as_deref().is_none_or(|p| p == project)
+        })
+    }
+
+    /// Check whether `actor` may write service-wide fab settings: either a domain admin or any
+    /// non-revoked `settings.write` grant. Project-scoped `config.write` NEVER satisfies this.
+    pub fn ensure_settings_writer(
+        &self,
+        store: &dyn FabStore,
+        actor: &str,
+    ) -> Result<(), FabError> {
+        self.ensure_credential_stands(store, actor)?;
+        let principal = store
+            .get_principal(actor)
+            .ok_or_else(|| FabError::unauthorized("principal missing"))?;
+        if principal.domain_admin || Self::holds_settings_write(store, actor) {
+            return Ok(());
+        }
+        Err(FabError::forbidden(format!(
+            "principal {} lacks domain admin or settings.write privilege{}",
+            Self::actor_label(store, actor),
+            Self::grant_hint(store, actor, "settings.write", None, None),
+        )))
     }
 
     pub fn ensure_node_operator(
@@ -128,7 +262,9 @@ impl PolicyEngine {
             return Ok(());
         }
         Err(FabError::forbidden(format!(
-            "principal '{actor}' lacks domain admin or node.operate privilege"
+            "principal {} lacks domain admin or node.operate privilege{}",
+            Self::actor_label(store, actor),
+            Self::grant_hint(store, actor, "node.operate", None, None),
         )))
     }
 
@@ -150,6 +286,13 @@ impl PolicyEngine {
         {
             return Ok(());
         }
+        if SERVICE_WIDE_CAPS.contains(&capability)
+            && project.is_none()
+            && repo.is_none()
+            && (principal.domain_admin || Self::holds_service_wide(store, actor, capability))
+        {
+            return Ok(());
+        }
         if principal.domain_admin && ADMIN_GRANTLESS_REPO_CAPS.contains(&capability) {
             return Ok(());
         }
@@ -165,11 +308,13 @@ impl PolicyEngine {
             return Ok(());
         }
         // A project's plain name comes here as often as a missing right does: ids are what the store knows.
-        let unknown = project.filter(|&p| !store.snapshot().grants.iter().any(|g| !g.revoked && g.principal == actor && g.project.as_deref() == Some(p)));
+        let unknown = project.filter(|&p| !store.snapshot().grants.iter().any(|g| g.active() && g.principal == actor && g.project.as_deref() == Some(p)));
+        let label = Self::actor_label(store, actor);
+        let hint = Self::grant_hint(store, actor, capability, project, repo);
         Err(FabError::forbidden(match unknown {
-            Some(p) => format!("no project '{p}' among those principal '{actor}' may use ('{capability}'): --project takes a project's id (prj_...); \
-                without --project it is the project of the folder's remote"),
-            None => format!("principal '{actor}' lacks capability '{capability}'"),
+            Some(p) => format!("no project '{p}' among those principal {label} may use ('{capability}'): --project takes a project's id (prj_...); \
+                without --project it is the project of the folder's remote{hint}"),
+            None => format!("principal {label} lacks capability '{capability}'{hint}"),
         }))
     }
 
@@ -200,7 +345,7 @@ impl PolicyEngine {
             .grants
             .iter()
             .filter(|g| {
-                !g.revoked
+                g.active()
                     && g.principal == actor
                     && g.capability == capability
                     && g.project.as_deref().is_none_or(|p| p == project)
@@ -267,11 +412,6 @@ impl PolicyEngine {
         REPO_CAPS.contains(&capability)
             || EXPLICIT_CAPS.contains(&capability)
             || ADMIN_READ_CAPS.contains(&capability)
-    }
-
-    /// Validate that `capability` is shareable via `grant.share`.
-    pub fn is_shareable_capability(capability: &str) -> bool {
-        SHAREABLE_CAPS.contains(&capability)
     }
 }
 

@@ -44,27 +44,17 @@ pub enum Intrinsics {
 }
 
 pub const WALL_BUDGET_KEY: &str = "hooks.rulehost.wall_budget_us";
-pub const MEMORY_LIMIT_KEY: &str = "hooks.rulehost.memory_bytes";
-pub const STACK_LIMIT_KEY: &str = "hooks.rulehost.stack_bytes";
 pub const STEP_BUDGET_KEY: &str = "hooks.rulehost.max_steps";
-pub const COMMAND_CAP_KEY: &str = "hooks.rulehost.command_max_bytes";
-pub const GRACE_KEY: &str = "hooks.rulehost.abandon_grace_us";
-pub const MAX_ABANDONED_KEY: &str = "hooks.rulehost.max_abandoned";
 /// The patterns a world keeps compiled (prelude.js `compiledOnce`): a rule's `new RegExp(text, flags)` compiles once per
 /// world, not once per call. 0 turns the cache off: the world keeps the built-in RegExp, unwrapped (the rollback).
 pub const REGEXP_CACHE_KEY: &str = "hooks.rulehost.regexp_cache_max";
 /// How long past a call's cap a lane keeps the rule thread it stopped waiting for before abandoning it
 /// ([`QuickJsLimits::cap_settle_ms`]); 0 is a value, the rollback.
 pub const CAP_SETTLE_KEY: &str = "hooks.rulehost.cap_settle_ms";
-/// How far ahead of a call's cap QuickJS's interrupt stops a rule ([`QuickJsLimits::js_interrupt_lead_ms`]); 0 is a value.
-pub const INTERRUPT_LEAD_KEY: &str = "hooks.rulehost.js_interrupt_lead_ms";
 /// Milliseconds of CPU one rule file may take to load when the server starts ([`QuickJsLimits::start_load_us`]).
 pub const START_LOAD_KEY: &str = "hooks.rulehost.start_load_cpu_ms";
 /// How the error of a load its CPU limit stopped begins: the host tries such a load once more, and no other failed load.
 pub const LOAD_PAST_WALL: &str = "the load was stopped: past its wall budget";
-/// The bytes one fact answer may take inside the rule's runtime before the rule parses it (`fact_weight`); unset or 0
-/// is half the runtime's `memory_bytes` ([`QuickJsLimits::fact_weight_cap`]).
-pub const FACT_WEIGHT_KEY: &str = "hooks.rulehost.fact_weight_bytes";
 pub const SETTLE_WALL_US: u64 = 1_000_000;
 
 /// Configurable resource limits for QuickJS compilation and execution.
@@ -87,7 +77,7 @@ pub struct QuickJsLimits {
     /// Maximum serialized JSON byte length of a single fact answer.
     pub max_fact_json_bytes: usize,
     /// Bytes one fact answer may take in the runtime as QuickJS holds it plus the UTF-8 copy the prelude's `JSON.parse`
-    /// makes of it (`fact_weight`, [`FACT_WEIGHT_KEY`]); 0 is half of `memory_bytes`.
+    /// makes of it (`fact_weight`); 0 is half of `memory_bytes`.
     pub fact_weight_bytes: usize,
     /// Bytes of UTF-8 the command text may be.
     pub command_bytes: usize,
@@ -102,7 +92,7 @@ pub struct QuickJsLimits {
     /// (SETTLING) before abandoning it ([`CAP_SETTLE_KEY`]). The caller answers at the cap either way; a thread that
     /// hands itself back inside the settle is reused, not abandoned. 0 is the rollback: abandon at the cap.
     pub cap_settle_ms: u64,
-    /// Milliseconds ahead of a call's cap that QuickJS's interrupt stops a polling rule ([`INTERRUPT_LEAD_KEY`]), so it
+    /// Milliseconds ahead of a call's cap that QuickJS's interrupt stops a polling rule (default 5 ms), so it
     /// answers on its own thread before the caller stops waiting (as `wall_us` sits ahead of `wall_us + grace_us`).
     pub js_interrupt_lead_ms: u64,
 }
@@ -152,25 +142,16 @@ impl QuickJsLimits {
             Some(value) if value > 0 => value as u64,
             _ => fallback,
         };
-        let size =
-            |key: &str, fallback: usize| usize::try_from(read(key, fallback as u64)).unwrap_or(fallback);
         Self {
             wall_us: read(WALL_BUDGET_KEY, self.wall_us),
-            memory_bytes: size(MEMORY_LIMIT_KEY, self.memory_bytes),
-            stack_bytes: size(STACK_LIMIT_KEY, self.stack_bytes),
             steps: read(STEP_BUDGET_KEY, self.steps),
             start_load_us: read(START_LOAD_KEY, self.start_load_us / 1000).saturating_mul(1000),
-            command_bytes: size(COMMAND_CAP_KEY, self.command_bytes),
-            grace_us: read(GRACE_KEY, self.grace_us),
-            max_abandoned: read(MAX_ABANDONED_KEY, self.max_abandoned),
-            fact_weight_bytes: size(FACT_WEIGHT_KEY, self.fact_weight_bytes),
             // 0 is a value here, not a missing one: it is the rollback, the built-in RegExp with no cache (prelude.js).
             regexp_cache_max: match lookup(REGEXP_CACHE_KEY).and_then(|value| value.as_u64()) {
                 Some(value) => usize::try_from(value).unwrap_or(usize::MAX),
                 None => self.regexp_cache_max,
             },
             cap_settle_ms: lookup(CAP_SETTLE_KEY).and_then(|value| value.as_u64()).unwrap_or(self.cap_settle_ms),
-            js_interrupt_lead_ms: lookup(INTERRUPT_LEAD_KEY).and_then(|value| value.as_u64()).unwrap_or(self.js_interrupt_lead_ms),
             ..self
         }
     }
@@ -324,8 +305,6 @@ pub fn runtime_heap_census() -> QuickJsHeapCensus {
 
 /// Combined live heap census for `hook.stats` covering QuickJS runtimes/modules and disjoint hooks caches.
 pub(crate) fn hooks_heap_census(engine: QuickJsHeapCensus) -> Value {
-    let (oa_scans, oa_folds, oa_index) = crate::settle::ownerask::cache_census();
-    let (fb_rules, fb_seen) = crate::powercompact::fallback::cache_census();
     let mut map = Map::new();
     map.insert(
         "hooks.quickjs.runtimes".into(),
@@ -349,14 +328,14 @@ pub(crate) fn hooks_heap_census(engine: QuickJsHeapCensus) -> Value {
         }),
     );
     map.insert("hooks.memory.duplicates".into(), crate::facts::memory::cache_stats());
-    map.insert("hooks.ownerask.scans".into(), oa_scans);
-    map.insert("hooks.ownerask.repo_scans".into(), crate::settle::ownerask::repo_scans_cache_census());
-    map.insert("hooks.ownerask.folds".into(), oa_folds);
-    map.insert("hooks.ownerask.index".into(), oa_index);
-    map.insert("hooks.mood.seats".into(), crate::facts::mood::cache_census());
-    map.insert("hooks.fallback.rules_written".into(), fb_rules);
-    map.insert("hooks.fallback.seen".into(), fb_seen);
-    map.insert("hooks.state_claim.release_names".into(), crate::facts::state_claim::cache_census());
+    let mut held = crate::settle::ownerask::census();
+    held.push(crate::facts::mood::seats_census_reading());
+    held.extend(crate::powercompact::fallback::stats_census());
+    held.extend(crate::facts::state_claim::census());
+    for r in held {
+        let row = serde_json::json!({"entries": r.entries, "bytes": r.bytes.unwrap_or(0), "bound": r.bound, "skipped": r.skipped.is_some()});
+        map.insert(r.owner, row);
+    }
     Value::Object(map)
 }
 
@@ -421,6 +400,27 @@ thread_local! {
 /// fact answer the rule run here has been handed, this run only.
 pub fn fact_answer_bytes() -> u64 {
     FACT_ANSWER_BYTES.with(std::cell::Cell::get) as u64
+}
+
+/// Reset this worker thread's warm QuickJS world after a chain finishes (releasing per-call globals,
+/// `held` fact memo, and `current` scalars) and run QuickJS GC when the runtime holds over 1 MiB.
+/// Called after `Up::Done` is sent so hook call latency pays 0 us.
+pub(crate) fn release_idle_scratch() {
+    WARM.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return };
+        let Some(warm) = slot.as_mut() else { return };
+        if let Some(world) = warm.world.as_mut() {
+            if !world.clear_scratch() {
+                warm.world = None;
+            }
+        }
+        if warm.runtime.heap.used.get() >= (1 << 20) {
+            #[allow(unsafe_code, reason = "runs cycle GC on this thread's own idle QuickJS runtime")]
+            unsafe {
+                q::JS_RunGC(warm.runtime.rt);
+            }
+        }
+    });
 }
 
 impl QuickJsEngine {
@@ -994,7 +994,7 @@ unsafe extern "C" fn fact_native(
             let weight = fact_weight(&json);
             if weight > state.fact_weight_bytes {
                 let why = format!(
-                    "fact {name}: its answer ({} bytes of JSON) would take {weight} bytes in the rule's runtime, past {FACT_WEIGHT_KEY} ({})",
+                    "fact {name}: its answer ({} bytes of JSON) would take {weight} bytes in the rule's runtime, past the fact weight cap ({})",
                     json.len(),
                     state.fact_weight_bytes
                 );
@@ -1342,6 +1342,21 @@ impl World {
             self.current = parsed;
         }
         Ok(())
+    }
+
+    /// Reset globals and drop per-call scalars and fact memo while keeping compiled modules warm.
+    #[allow(unsafe_code, reason = "frees current scalars and resets the world through the C API")]
+    fn clear_scratch(&mut self) -> bool {
+        self.state.memo.clear();
+        self.state.slots.clear();
+        self.state.pending = None;
+        self.state.next_fact_id = 0;
+        self.serving = None;
+        unsafe {
+            q::JS_FreeValue(self.ctx, self.current);
+            self.current = q::JS_UNDEFINED;
+        }
+        self.reset()
     }
 
     #[allow(unsafe_code, reason = "calls the prelude's reset through the C API and frees its answer")]
@@ -1731,6 +1746,19 @@ fn parse_descriptor(text: &str) -> Result<Descriptor, String> {
     let cost = req_string(obj, "cost")?;
     let facts = opt_strings(obj, "facts")?;
     let effects = opt_strings(obj, "effects")?;
+    let case = opt_string(obj, "case")?;
+    let ends = opt_string(obj, "ends")?;
+    if let Some(ref raw) = ends {
+        if fleetd_infra::time::UtcTimestamp::parse_iso_utc(raw).is_none() {
+            return Err(format!("descriptor.ends must be YYYY-MM-DD or RFC3339 UTC, got {raw:?}"));
+        }
+    }
+    let mode = opt_string(obj, "mode")?;
+    if let Some(ref m) = mode {
+        if !matches!(m.as_str(), "note" | "refuse") {
+            return Err(format!("descriptor.mode must be note or refuse, got {m:?}"));
+        }
+    }
     Ok(Descriptor {
         id,
         events,
@@ -1738,7 +1766,17 @@ fn parse_descriptor(text: &str) -> Result<Descriptor, String> {
         cost,
         facts,
         effects,
+        case,
+        ends,
+        mode,
     })
+}
+
+fn opt_string(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => req_string(obj, key).map(Some),
+    }
 }
 
 fn req_string(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
@@ -2054,7 +2092,11 @@ impl Engine for QuickJsEngine {
         };
 
         let scalars = Scalars::of_call(call);
-        let header = match serde_json::to_string(&scalars.header_json()) {
+        let mut header = scalars.header_json();
+        for (name, ids) in call.guards_down() {
+            header[name] = ids.as_slice().into();
+        }
+        let header = match serde_json::to_string(&header) {
             Ok(text) => text,
             Err(err) => {
                 return ScriptOutcome::Unavailable(format!("scalars could not serialize: {err}"));

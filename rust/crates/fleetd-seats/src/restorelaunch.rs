@@ -128,7 +128,7 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>, a
     if let Some(mark) = crate::record::test_mark(record) {
         if mark.until <= crate::record::now_epoch() {
             let ended = crate::record::epoch_ts(mark.until).unwrap_or_else(|| mark.until.to_string());
-            return refused(format!("{say} is seat {seat}'s, whose test ended at {ended}; a test seat does not start past its end, so nothing starts here and a shell is left. To bring it back: `fleet seat start {seat} --test --test-until T` (runs it as a test again), or without --test to start it plainly"));
+            return refused(format!("{say} is seat {seat}'s, whose test ended at {ended}; a test seat does not start past its end, so nothing starts here and a shell is left. To bring it back: `fleet seat start {seat} --test --test-until T` (runs it as a test again), or `fleet seat set {seat} --test none --because WHY` takes the mark off an agent that stays"));
         }
     }
     if let Ok((Some(_), None)) = crate::record::archive_live(&duty.global_dir, seat) {
@@ -186,13 +186,13 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>, a
     };
     // claude finds a session only under the project folder of the cwd it starts in: the seat's own folder, not the pane's.
     let line = start.line();
-    let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), format!("cd {} && {}", crate::recipe::quote(&start.cwd), line)];
+    let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), format!("cd {} && {}", crate::recipe::quote(start.outer_cwd()), line)];
     if argv.iter().any(|w| w.contains('\0') || (!nul && w.contains('\n'))) {
         return refused(format!("{say}: seat {seat}'s start has an unrepresentable character; nothing started"));
     }
     // Its last process ended with the pane it is restored into: its helpers are listed and counted as after any restart.
     super::relaunch::door_stopped(duty, seat, record, Some(&session));
-    super::relaunch::door_started(duty, seat);
+    super::relaunch::door_started(duty, seat, crate::record::now_epoch());
     let asker_label = match asker {
         Some(who) => who.to_owned(),
         None => {
@@ -203,11 +203,11 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>, a
     crate::wake::relaunch::append_log(
         &duty.state_root.join("seats"),
         seat,
-        &format!("fleet seat restore-launch by {asker_label}: started session={session} in {}", start.cwd),
+        &format!("fleet seat restore-launch by {asker_label}: started session={session} in {}{}", start.cwd, start.mode_note()),
     );
     let mut out = CliAnswer::out(0, argv);
     out.notes.push(format!("{say} is seat {seat}'s; it starts as that seat (the start `fleet seat relaunch {seat}` plans)"));
-    out.notes.extend(account.map(|said| format!("{say}: {said}")));
+    out.notes.extend(account.into_iter().chain(start.mode_said.clone()).map(|said| format!("{say}: {said}")));
     if let Some(r) = &rested {
         out.notes.push(format!("{say}: seat {seat} is {}; it starts QUIET: the rest stands, so nothing wakes it, no work is offered and no delivery rings; `fleet seat rest {seat} --end` ends the rest", crate::wake::rest::phrase_named(r, &crate::wake::rest::owner_names(&duty.global_dir))));
     }

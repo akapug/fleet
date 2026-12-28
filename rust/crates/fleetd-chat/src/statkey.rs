@@ -1,7 +1,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -28,6 +28,7 @@ pub fn settled_or_absent(path: &Path) -> Option<Stamp> {
     settled_opt(path).map(|s| s.unwrap_or(ABSENT))
 }
 
+/// own-stamp: a checked ns fold, and Some(None) for a file that is not there
 /// Settled existence + stamp of `path`:
 /// - `Some(Some(stamp))` when `path` is a regular file (never following a symlink) settled past [`RACY_NS`],
 /// - `Some(None)` when proven absent (`NotFound` on `symlink_metadata`),
@@ -43,6 +44,7 @@ pub fn settled_opt(path: &Path) -> Option<Option<Stamp>> {
     Some(Some((st.dev(), st.ino(), st.size(), m, c)))
 }
 
+/// own-stamp: the chat door's own key: dev, ino, size and both times as i128
 /// Extract `(dev, ino, size, mtime_ns, ctime_ns)` from an already-read `Metadata`.
 pub fn stamp_of(st: &fs::Metadata) -> Stamp {
     let mtime_ns = st.mtime() * 1_000_000_000 + st.mtime_nsec();
@@ -50,6 +52,7 @@ pub fn stamp_of(st: &fs::Metadata) -> Stamp {
     (st.dev(), st.ino(), st.size(), mtime_ns, ctime_ns)
 }
 
+/// own-stamp: a checked ns fold: None on overflow, which FileStamp cannot say
 /// Checked version of [`stamp_of`]: returns `None` if an out-of-range mtime/ctime would overflow `i64`.
 pub fn checked_stamp_of(st: &fs::Metadata) -> Option<Stamp> {
     let mtime_ns = st.mtime().checked_mul(1_000_000_000)?.checked_add(st.mtime_nsec())?;
@@ -63,6 +66,25 @@ pub fn is_settled(stamp: Stamp) -> bool {
         return false;
     };
     now - i128::from(stamp.3.max(stamp.4)) > i128::from(RACY_NS)
+}
+
+const PROBE_BYTES: u64 = 64;
+
+/// The first and last 64 bytes of the file's first `len`: whether what was folded up to there still stands.
+pub(crate) fn file_probe(file: &fs::File, len: u64) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if len <= PROBE_BYTES * 2 {
+        let mut buf = vec![0u8; len as usize];
+        file.read_exact_at(&mut buf, 0).ok()?;
+        return Some(buf);
+    }
+    let mut buf = vec![0u8; (PROBE_BYTES * 2) as usize];
+    file.read_exact_at(&mut buf[..PROBE_BYTES as usize], 0).ok()?;
+    file.read_exact_at(&mut buf[PROBE_BYTES as usize..], len - PROBE_BYTES)
+        .ok()?;
+    Some(buf)
 }
 
 struct StatCacheInner<T> {
@@ -224,29 +246,9 @@ impl<K: Eq + std::hash::Hash + Clone, V> Lru<K, V> {
         K: std::borrow::Borrow<Q>,
         Q: std::hash::Hash + Eq + ?Sized,
     {
-        let _ = self.remove_val(key);
-    }
-
-    pub(crate) fn remove_val<Q>(&mut self, key: &Q) -> Option<V>
-    where
-        K: std::borrow::Borrow<Q>,
-        Q: std::hash::Hash + Eq + ?Sized,
-    {
-        let (old, val) = self.map.remove(key)?;
-        self.order.remove(&old);
-        Some(val)
-    }
-
-    pub(crate) fn peek_oldest(&self) -> Option<(&K, &V)> {
-        let (_, k) = self.order.first_key_value()?;
-        let (_, v) = self.map.get(k)?;
-        Some((k, v))
-    }
-
-    pub(crate) fn pop_oldest(&mut self) -> Option<(K, V)> {
-        let (_, k) = self.order.pop_first()?;
-        let (_, v) = self.map.remove(&k)?;
-        Some((k, v))
+        if let Some((old, _)) = self.map.remove(key) {
+            self.order.remove(&old);
+        }
     }
 
     pub(crate) fn len(&self) -> usize {

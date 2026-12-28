@@ -211,8 +211,6 @@ fn worktree_seat(records: &Path, top: &Path) -> Option<String> {
     (found.len() == 1).then(|| found[0].clone())
 }
 
-pub type Canonical = (Vec<(String, String)>, Option<String>);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestedSource {
     SeatRecord,
@@ -303,11 +301,6 @@ struct CanonicalEvidence {
     trailers: Vec<(String, String)>,
     model: Option<String>,
     evidence: ModelEvidence,
-}
-
-pub fn canonical(repo: &Repo, global: &Path) -> Result<Canonical, String> {
-    let got = canonical_evidence(repo, global)?;
-    Ok((got.trailers, got.model))
 }
 
 fn canonical_evidence(repo: &Repo, global: &Path) -> Result<CanonicalEvidence, String> {

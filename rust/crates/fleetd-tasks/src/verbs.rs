@@ -3,17 +3,19 @@
 //! over `HomeAuthority`, and a close or observation that cites a commit is proven by crate::commitproof before the write.
 
 pub(crate) mod close;
-mod selfclose;
+pub(crate) mod selfclose;
 
-use crate::argv::{self, Opt, COMMENT_FORM, TASK_FLAGS, TASK_USAGE};
+use crate::argv::{self, task_usage, Opt, COMMENT_FORM, TASK_FLAGS};
 use crate::clock::{ago, iso, now, parse_duration, parse_when};
 use crate::legacy::{self, Home};
 use crate::record::{closed, f, s, Expect, Record, Row};
-use crate::resident::after;
+use crate::resident::{after, blockend};
 use crate::settings::Settings;
+use fleetd_infra::intent::PRIORITIES;
 use crate::text::{self, field, repr};
 use crate::Caller;
 use crate::Tasks;
+use fleetd_chat::meld::block::shlex_quote;
 use fleetd_infra::duty::{Refusal, Roster};
 use std::path::Path;
 use serde_json::{json, Map, Value};
@@ -55,6 +57,8 @@ pub struct Say {
     out: Vec<String>,
     err: Vec<String>,
     pub code: i32,
+    /// The owner `add` just gave its new row to: what that seat can do now is read after the record's lock.
+    gave: Option<String>,
 }
 
 impl Say {
@@ -136,6 +140,28 @@ fn has_check(rec: &Row) -> bool {
     rec.get("check").is_some_and(|c| !c.is_null() && c != &json!({}))
 }
 
+/// The one close call, filled from whatever was typed, under any flag.
+fn close_call(args: &[String]) -> String {
+    let (mut id, mut sha, mut seen) = (None, None, None);
+    let mut words = args.iter().flat_map(|a| match a.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => vec![flag, value],
+        _ => vec![a.as_str()],
+    });
+    while let Some(word) = words.next() {
+        match word {
+            "--ref" | "--sha" => sha = words.next(),
+            "--note" | "--comment" | "--because" => seen = words.next().filter(|v| v.starts_with("SEEN")).or(seen),
+            "--open-children-stay" => {}
+            flag if flag.starts_with("--") => { words.next(); }
+            text if text.starts_with("SEEN") => seen = Some(text),
+            text if id.is_none() => id = Some(text),
+            text => sha = sha.or(Some(text)),
+        }
+    }
+    format!("fab task close {} {} {}", id.unwrap_or("task/N"), sha.map_or_else(|| "FULL-SHA".to_owned(), shlex_quote),
+        shlex_quote(seen.unwrap_or("SEEN: I ran \"...\", it said \"...\"")))
+}
+
 fn amend_note(verb: &str, got: &argv::Parsed) -> String {
     if verb == "observed" {
         flag(&got.opts, "evidence").unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
@@ -150,11 +176,11 @@ fn amend_note(verb: &str, got: &argv::Parsed) -> String {
     }
 }
 
-fn resolve_single_id(record: &Record, verb: &str, words: &[String], bare_tail: &str, root: &Path, cwd: Option<&str>) -> Result<String, String> {
+fn resolve_single_id(record: &Record, verb: &str, words: &[String], bare_tail: &str, asker: &Asker) -> Result<String, String> {
     if words.len() != 1 {
-        return Err(format!("fab task {verb}: name one ID\n{TASK_USAGE}"));
+        return Err(format!("fab task {verb}: name one ID\n{}", task_usage()));
     }
-    match task_id(&words[0], record, root, cwd) {
+    match task_id(&words[0], record, asker, true) {
         Err(why) => Err(format!("fab task {verb}: {why}{bare_tail}")),
         Ok(None) => Err(not_an_id(verb, &words[0])),
         Ok(Some(rid)) => Ok(rid),
@@ -214,9 +240,9 @@ pub(crate) fn task_call(
     let mut say = Say::default();
     if argv::asks_help(args) {
         say.out(match verb {
-            "standdown" => STANDDOWN_USAGE,
+            "standdown" => standdown_usage(),
             "close" => CLOSE_USAGE,
-            _ => TASK_USAGE,
+            _ => task_usage(),
         });
         return Ok(say);
     }
@@ -229,6 +255,9 @@ pub(crate) fn task_call(
         if let Some(flag) = flag {
             return Ok(say.fail(2, &format!("fab task {verb}: {flag} waits on the native proof seam; no attestation was recorded")));
         }
+    }
+    if verb == "close" && args.iter().any(|a| ["--ref", "--sha", "--note", "--comment"].contains(&a.split('=').next().unwrap_or(a))) {
+        return Ok(say.fail(2, &format!("fab task close: it takes no --ref, --sha, --note or --comment; the whole call is: {}", close_call(args))));
     }
     // These verbs' own parsers read their options, including --flag=VALUE, without the generic guard.
     let mut words = vec![verb.to_owned()];
@@ -248,7 +277,7 @@ pub(crate) fn task_call(
     if verb == "health" {
         return crate::health::command(t, say, args, union.as_ref()).map_err(TaskError::Unavailable);
     }
-    t.with_record(|record| {
+    let mut say = t.with_record(|record| {
         record.refresh()?;
         Ok(match verb {
             "show" | "list" | "priorities" | "history" | "add" => {
@@ -259,17 +288,25 @@ pub(crate) fn task_call(
             _ => crate::report::command(t, record, say, args, caller, roster, union.as_ref()),
         })
     })
-    .map_err(TaskError::Unavailable)
+    .map_err(TaskError::Unavailable)?;
+    if let (Some(to), Some(by)) = (say.gave.take(), caller.name) {
+        if let Some(note) = crate::handoff::start_note(t, &to, by, t.seat_state(&to).as_deref()) {
+            say.out(&format!("  {note}"));
+        }
+    }
+    Ok(say)
 }
 
 /// What `fab task standdown --help` prints: standdown's own page, which TASK_USAGE does not carry.
-pub(crate) const STANDDOWN_USAGE: &str = "usage: fab task standdown ID REASON... --until WHEN | standdown ID --end WHY | standdown ID REASON... --ends TEXT\nHold a task until a future duration or UTC date/timestamp without changing its state; the hold is written where the row lives, in the native record or in its own ledger.\nOr end a hold and keep its reason in the row's history.\nOr stand it down with no end and record what ends it (--ends TEXT), in the words you said.\nBoth need the row's owner, its project's lead or the integrator. For an end, the owner himself may end any hold, and a hold he set himself is his alone to end.";
+pub(crate) fn standdown_usage() -> &'static str {
+    crate::argv_usage::section("standdown")
+}
 
-pub(crate) const CLOSE_USAGE: &str = "usage: fab task close ID [--open-children-stay] [--repo PATH] [--because TEXT] [--cause WORD] [--learned TEXT] [--ended DATE] REASON...\nEnds a task row. The id, then the reason words that prove it: a commit on the trunk touching a path the row names, or one of the fixed ends a close can carry with no commit.\nA probe row closes on its verdict, never on product credit: --learned (what it learned) and --ended (the end date it promised).\n--because reads the words after it as the close's reason beside the positional text; --cause names why a close that lands late went over; --repo names the checkout the commit is proved against; --open-children-stay keeps the row's open children open.";
+pub(crate) const CLOSE_USAGE: &str = "usage: fab task close ID [--open-children-stay] [--repo PATH] [--because TEXT] [--cause WORD] [--learned TEXT] [--ended DATE] REASON...\nEnds a task row. The id, then the reason words that prove it: a commit on the trunk touching a path the row names, or one of the fixed ends a close can carry with no commit.\nA probe row closes on its verdict, never on product credit: --learned (what it learned) and --ended (the end date it promised).\nThe door prints the row's done criteria itself and keeps them with the close; you type what you saw: fab task close task/N SHA 'SEEN: I ran \"...\", it said \"...\"'. A criterion not met keeps the row open: fab task comment ID 'NOT SEEN because: <event>'.\n--because reads the words after it as the close's reason beside the positional text; a late close goes through and says so, and --cause may name why it went over; --repo names the checkout the commit is proved against; --open-children-stay keeps the row's open children open.";
 
 pub(crate) fn leg_flags(verb: &str) -> &'static [&'static str] {
     match verb {
-        "show" => &["json", "project", "ledger"],
+        "show" => &["json", "project", "ledger", "comments", "limit", "repo"],
         "list" => &["json", "all", "owner", "mine", "project", "all_projects", "evidence"],
         "add" => &["next", "due", "recheck", "priority", "title", "criteria", "owner", "project", "refs", "affects", "go_live_down", "intent", "waits_for", "after", "do", "where", "takes", "if_not", "tried", "look", "look_must"],
         "priorities" => &["json", "all", "owner", "mine", "project", "all_projects"],
@@ -286,7 +323,7 @@ fn cmd_task(
     caller: &Caller, roster: &dyn Roster, union: Option<&Result<std::sync::Arc<crate::union::Rows>, String>>, cwd: Option<&str>,
 ) -> Say {
     if args.len() == 1 && args[0] == "help" {
-        say.err(TASK_USAGE);
+        say.err(task_usage());
         say.code = if verb == "history" { 2 } else { 0 };
         return say;
     }
@@ -299,15 +336,16 @@ fn cmd_task(
     if !foreign.is_empty() {
         let named: Vec<String> = foreign.iter().map(|k| format!("--{}", k.replace('_', "-"))).collect();
         let be = if foreign.len() == 1 { "is" } else { "are" };
-        return say.fail(2, &format!("fab task {verb}: {} {be} not read by this verb\n{TASK_USAGE}", named.join(", ")));
+        return say.fail(2, &format!("fab task {verb}: {} {be} not read by this verb\n{}", named.join(", "), task_usage()));
     }
     if let Some(stray) = words.iter().find(|w| w.starts_with('-')) {
-        return say.fail(2, &format!("fab task {verb}: unknown flag {stray}\n{TASK_USAGE}"));
+        return say.fail(2, &format!("fab task {verb}: unknown flag {stray}\n{}", task_usage()));
     }
+    let asker = Asker { root, state: domain.map_or(root, |d| d.state_root.as_path()), seat: caller.name, cwd };
     match verb {
         "add" => add(record, root, domain, say, fields, words, caller, roster, union, cwd),
-        "show" => show(record, root, say, &fields, &words, union, cwd),
-        "history" => history(record, root, say, &fields, &words, cwd),
+        "show" => show(record, say, &fields, &words, union, &asker),
+        "history" => history(record, say, &fields, &words, &asker),
         _ => list(record, say, verb, &fields, &words, caller, union),
     }
 }
@@ -337,6 +375,28 @@ pub(crate) fn switch(fields: &Map<String, Value>, key: &str) -> bool {
     fields.get(key) == Some(&Value::Bool(true))
 }
 
+/// Who types a bare number, and from where: its row is one of the caller's own projects.
+pub(crate) struct Asker<'a> {
+    pub root: &'a Path,
+    pub state: &'a Path,
+    pub seat: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+}
+
+impl Asker<'_> {
+    /// The projects whose rows are the caller's: the one its seat record names ([`filed_by_seat`], as a row it files is tagged) and the one its folder is in.
+    fn projects(&self, ours: &[String]) -> Vec<String> {
+        let mut all: Vec<String> = self.seat.and_then(|seat| filed_by_seat(self.state, seat)).into_iter().collect();
+        all.extend(self.cwd.and_then(|cwd| fleetd_store::ProjectLens::new(self.root).project_for_cwd(cwd)));
+        if all.iter().any(|p| ours.contains(p)) {
+            all.extend(ours.iter().cloned());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        all.retain(|p| seen.insert(p.clone()));
+        all
+    }
+}
+
 pub(crate) fn task_number(id: &str) -> Option<u64> {
     id.strip_prefix("task/")
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -344,28 +404,32 @@ pub(crate) fn task_number(id: &str) -> Option<u64> {
 }
 
 /// The record is the whole fold (`Record::ids` reads `fold.records.keys()`, every project's rows at once),
-/// so the caller's project scopes the bare number here and nowhere else: without it a bare number written
-/// from one project's checkout resolves to another project's row and the write lands there. A row that
-/// names no project is nobody's row and stays a candidate, as an unreadable registry leaves every id one.
-fn task_id(token: &str, record: &Record, root: &Path, cwd: Option<&str>) -> Result<Option<String>, String> {
+/// so the caller's projects ([`Asker::projects`]) scope the bare number here and nowhere else: without them a bare
+/// number written from one project's checkout resolves to another project's row and the write lands there. A row that
+/// names no project is nobody's row and stays a candidate, as an unreadable registry leaves every id one. A `reads`
+/// call writes nothing, so a number only another project's rows carry reads that row.
+fn task_id(token: &str, record: &Record, asker: &Asker, reads: bool) -> Result<Option<String>, String> {
     let t = token.trim();
     let digits = t.strip_prefix('#').unwrap_or(t);
     if !number(digits) {
         return Ok((goal_id(t) || full_task_id(t)).then(|| t.to_owned()));
     }
-    let project = cwd.and_then(|cwd| fleetd_store::ProjectLens::new(root).project_for_cwd(cwd));
+    let projects = asker.projects(&record.settings.ledger_seat_projects);
     let mut numbered: Vec<&str> = record.ids().filter(|id| id.rsplit('/').next() == Some(digits)).map(String::as_str).collect();
     numbered.sort_by(|a, b| (!a.starts_with("task/"), *a).cmp(&(!b.starts_with("task/"), *b)));
     let mut mine = numbered.clone();
-    if let Some(project) = project.as_deref() {
+    if !projects.is_empty() {
         let held = |id: &str| match record.get(id) {
             None => true,
             Some(row) => {
                 let about = crate::record::s(row, "project");
-                about.is_empty() || about == project
+                about.is_empty() || projects.iter().any(|p| *p == about)
             }
         };
         mine.retain(|id| held(id));
+        if reads && mine.is_empty() {
+            mine.clone_from(&numbered);
+        }
     }
     match mine.len() {
         1 => return Ok(Some(mine[0].to_owned())),
@@ -377,8 +441,8 @@ fn task_id(token: &str, record: &Record, root: &Path, cwd: Option<&str>) -> Resu
         0 => {
             return Err(format!(
                 "{t} is a bare number, and no record of your project ({}) is numbered {digits}. \
-                 A bare number writes only on a row of the project you are in. Name the full id: {}",
-                project.unwrap_or_default(),
+                 A bare number writes only on a row of your seat's project or of the project you are in. Name the full id: {}",
+                projects.join(", "),
                 numbered.join(", ")
             ));
         }
@@ -386,17 +450,14 @@ fn task_id(token: &str, record: &Record, root: &Path, cwd: Option<&str>) -> Resu
     }
     // More than one record of the caller's project is numbered N: name them all so the caller can pick.
     let named = mine.join(", ");
-    let hint = match project {
-        Some(project) => format!(" your project is {project}"),
-        None => String::new(),
-    };
+    let hint = if projects.is_empty() { String::new() } else { format!(" your project is {}", projects.join(", ")) };
     Err(format!("{t} is a bare number, and more than one record is numbered {digits}:{hint} Name the full id: {named}"))
 }
 
 /// `task_id` for a door that names its own message on a token no record reads: the resolved id, or why it is not one
 /// (`task_id`'s bare-number refusal, or this verb's "not a task id" for a word that names no id shape).
-pub(crate) fn resolve_task_id(token: &str, record: &Record, root: &Path, cwd: Option<&str>) -> Result<String, String> {
-    match task_id(token, record, root, cwd)? {
+pub(crate) fn resolve_task_id(token: &str, record: &Record, asker: &Asker) -> Result<String, String> {
+    match task_id(token, record, asker, false)? {
         Some(rid) => Ok(rid),
         None => Err(format!(
             "{} is not a task id: want task/N, N, #N or goal/N{}",
@@ -454,16 +515,16 @@ fn chat_way(word: &str) -> String {
 // ---- reads ----------------------------------------------------------------------------------------------------
 
 fn show(
-    record: &Record, root: &Path, mut say: Say, fields: &Map<String, Value>, words: &[String],
-    union: Option<&Result<std::sync::Arc<crate::union::Rows>, String>>, cwd: Option<&str>,
+    record: &Record, mut say: Say, fields: &Map<String, Value>, words: &[String],
+    union: Option<&Result<std::sync::Arc<crate::union::Rows>, String>>, asker: &Asker,
 ) -> Say {
-    let rid = match resolve_single_id(record, "show", words, ". Nothing was read", root, cwd) {
+    let rid = match resolve_single_id(record, "show", words, ". Nothing was read", asker) {
         Ok(rid) => rid,
         Err(msg) => return say.fail(2, &msg),
     };
     let want = flag(fields, "ledger");
     if let Some(other) = want.filter(|w| !matches!(*w, "native" | "union")) {
-        return say.fail(2, &format!("fab task show: --ledger {} is not a ledger this verb reads; it answers from two — `native` (the clock record `fleet step` writes) or `union` (the routed task fold the ledger gate counts)\n{TASK_USAGE}", repr(other)));
+        return say.fail(2, &format!("fab task show: --ledger {} is not a ledger this verb reads; it answers from two — `native` (the clock record `fleet step` writes) or `union` (the routed task fold the ledger gate counts)\n{}", repr(other), task_usage()));
     }
     let native = record.get(&rid);
     let legacy = match union {
@@ -516,7 +577,10 @@ fn show(
     };
     let rec = rehydrated.as_ref().unwrap_or(rec);
     if switch(fields, "json") {
-        let shown = if is_legacy { rec.clone() } else { shown_row(record, rec, now()) };
+        let mut shown = if is_legacy { rec.clone() } else { shown_row(record, rec, now()) };
+        if shown.get("comment_archives").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+            shown.insert("comment_archives_read_with".into(), Value::from(format!("fab task history {rid} --json")));
+        }
         emit_json(&mut say, fleetd_infra::json::encode(&shown));
     } else if is_legacy {
         say.out(&format!("{} [{}] {} (routed task union)", s(rec, "id"), s(rec, "status"), label(rec)));
@@ -525,12 +589,20 @@ fn show(
             if !value.is_empty() { say.out(&format!("  {key:<13} {value}")); }
         }
     } else {
-        for line in show_lines(record, rec) { say.out(&line); }
+        let comment_limit = if switch(fields, "comments") {
+            match flag(fields, "limit") {
+                Some(v) => v.trim().parse::<usize>().ok().map(CommentView::Cut),
+                None => Some(CommentView::All),
+            }
+        } else {
+            None
+        };
+        for line in show_lines_cut(record, rec, comment_limit) { say.out(&line); }
     }
     if !switch(fields, "json") {
         let routed = union.and_then(|u| u.as_ref().ok()).map(std::sync::Arc::as_ref);
         let waits: Vec<String> = after::items_of(rec).into_iter()
-            .map(|item| format!("{item} ({})", after::state_of(item, &|id| after::row_in(record, routed, id))))
+            .map(|item| format!("{item} ({})", after::state_of(item, s(rec, "after_repo"), &|id| after::row_in(record, routed, id))))
             .collect();
         if !waits.is_empty() {
             match f(rec, "after_freed") {
@@ -539,14 +611,14 @@ fn show(
             }
         }
         if let Some(p) = obj(rec, "close_proposal") {
-            say.out(&format!("  NOT closed: {} proposed {}; project lead must confirm with the same evidence", s(p, "by"), s(p, "reason")));
+            say.out(&format!("  not closed: {} proposed {}; another expert of the project confirms with the same evidence", s(p, "by"), s(p, "reason")));
         }
     }
     say
 }
 
-fn history(record: &Record, root: &Path, mut say: Say, fields: &Map<String, Value>, words: &[String], cwd: Option<&str>) -> Say {
-    let rid = match resolve_single_id(record, "history", words, "", root, cwd) {
+fn history(record: &Record, mut say: Say, fields: &Map<String, Value>, words: &[String], asker: &Asker) -> Say {
+    let rid = match resolve_single_id(record, "history", words, "", asker) {
         Ok(rid) => rid,
         Err(msg) => return say.fail(2, &msg),
     };
@@ -565,11 +637,10 @@ fn history(record: &Record, root: &Path, mut say: Say, fields: &Map<String, Valu
     say
 }
 
-fn rank<'a>(record: &Record, row: &'a Row) -> (usize, f64, f64, &'a str) {
-    let ranks = &record.settings.priorities;
-    let at = row.get("priority").and_then(Value::as_str).and_then(|p| ranks.iter().position(|r| r == p));
+fn rank(row: &Row) -> (usize, f64, f64, &str) {
+    let at = row.get("priority").and_then(Value::as_str).and_then(|p| PRIORITIES.iter().position(|r| *r == p));
     (
-        at.unwrap_or(ranks.len()),
+        at.unwrap_or(PRIORITIES.len()),
         deadline(row).map_or(f64::INFINITY, |d| d.0),
         // A routed row says when it was filed in its numeric `ts`.
         row.get("created").and_then(Value::as_f64).or_else(|| row.get("ts").and_then(Value::as_f64)).unwrap_or(0.0),
@@ -588,7 +659,7 @@ fn list(
     union: Option<&Result<std::sync::Arc<crate::union::Rows>, String>>,
 ) -> Say {
     if let Some(word) = words.first() {
-        return say.fail(2, &format!("fab task {verb}: unexpected {}\n{TASK_USAGE}", repr(word)));
+        return say.fail(2, &format!("fab task {verb}: unexpected {}\n{}", repr(word), task_usage()));
     }
     let project = flag(fields, "project");
     if switch(fields, "all_projects") {
@@ -634,7 +705,21 @@ fn list(
         .filter(|row| owner.is_none_or(|o| s(row, "owner") == o) && project.is_none_or(|p| tagged_project(row) == Some(p)));
     let mut rows: Vec<(&Row, bool)> = rows.into_iter().map(|row| (row, true)).chain(listed.map(|row| (row, false))).collect();
     if verb == "priorities" {
-        rows.sort_by(|(a, _), (b, _)| rank(record, a).partial_cmp(&rank(record, b)).unwrap_or(std::cmp::Ordering::Equal));
+        rows.sort_by(|(a, _), (b, _)| rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    if !all {
+        let shown: std::collections::BTreeSet<&str> = rows.iter().map(|(r, _)| s(r, "id")).collect();
+        let native_hidden = record.items_where(closed).into_iter()
+            .filter(|r| owner.is_none_or(|o| s(r, "owner") == o) && project.is_none_or(|p| tagged_project(r) == Some(p)))
+            .filter(|r| legacy::pick(Some(r), fold.get(s(r, "id"))) == Home::Native && !shown.contains(s(r, "id")))
+            .count();
+        let routed_hidden = legacy::routed(fold, record)
+            .filter(|(id, row)| !shown.contains(id) && owner.is_none_or(|o| s(row, "owner") == o) && project.is_none_or(|p| tagged_project(row) == Some(p)))
+            .count();
+        let left = native_hidden + routed_hidden;
+        if left > 0 {
+            say.err(&format!("{left} finished rows left out; --all shows them"));
+        }
     }
     let now = now();
     if switch(fields, "json") {
@@ -735,12 +820,11 @@ fn list(
     }
     if verb == "list" {
         // --all changes which rows are shown, not which of them count as open.
-        let label = record.settings.roadmap_label.as_str();
         let (mut open, mut excluding) = (0usize, 0usize);
         for (row, _) in rows.into_iter().filter(|&(r, native)| !closed(r) && (native || !legacy::continued(r))) {
             open += 1;
-            if label.is_empty() || !row.get("labels").and_then(Value::as_array)
-                .is_some_and(|labels| labels.iter().any(|l| l.as_str() == Some(label))) {
+            if !row.get("labels").and_then(Value::as_array)
+                .is_some_and(|labels| labels.iter().any(|l| l.as_str() == Some(crate::settings::ROADMAP_LABEL))) {
                 excluding += 1;
             }
         }
@@ -763,14 +847,6 @@ pub(crate) fn intent_prefix(rec: &Row, default: &str) -> String {
     fleetd_infra::intent::prefix_map(rec, default)
 }
 
-/// The trunk commit an open row's own record names (the land meter's `measured` observation) and the checkout holding it.
-fn trunk_commit(rec: &Row) -> Option<(&str, &str)> {
-    let seen = obj(rec, "observed").filter(|o| s(o, "rank") == "measured")?;
-    let commit = obj(seen, "commit")?;
-    let sha = s(commit, "sha");
-    fleetd_seats::record::is_release_commit(sha).then(|| (s(commit, "repo"), sha))
-}
-
 /// What each open row's trunk commit reads as before its title, by sha: `[live <sha>] ` when the live release holds the
 /// commit, else `[on main <sha>] `, which is all the record itself proves. It says a commit naming the row is there, not
 /// that the row is met. git is asked once per checkout, and only for commits not yet judged against this release; a
@@ -778,7 +854,7 @@ fn trunk_commit(rec: &Row) -> Option<(&str, &str)> {
 fn landed_marks<'a>(record: &Record, rows: impl Iterator<Item = &'a Row>) -> std::collections::BTreeMap<&'a str, String> {
     let live = fleetd_seats::duty::live_release_commit(record.root());
     let mut by_repo: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
-    for (repo, sha) in rows.filter_map(trunk_commit) { by_repo.entry(repo).or_default().push(sha); }
+    for (repo, sha) in rows.filter_map(crate::finished::trunk_commit) { by_repo.entry(repo).or_default().push(sha); }
     let git = crate::git::Git { timeout: record.settings.lanes.git_timeout };
     let mut marks = std::collections::BTreeMap::new();
     for (repo, shas) in by_repo {
@@ -801,7 +877,7 @@ fn landed_marks<'a>(record: &Record, rows: impl Iterator<Item = &'a Row>) -> std
 
 /// The mark `landed_marks` gives this row, or nothing.
 fn landed_prefix<'m>(marks: &'m std::collections::BTreeMap<&str, String>, rec: &Row) -> &'m str {
-    trunk_commit(rec).and_then(|(_, sha)| marks.get(sha)).map_or("", String::as_str)
+    crate::finished::trunk_commit(rec).and_then(|(_, sha)| marks.get(sha)).map_or("", String::as_str)
 }
 
 pub(crate) fn label(rec: &Row) -> String {
@@ -857,18 +933,22 @@ pub(crate) fn shown_row(record: &Record, rec: &Row, now: f64) -> Row {
     row
 }
 
+/// When the time a row's `--recheck` set comes: its last touch plus that. A checked goal's is its round's ([`round_at`]).
+pub(crate) fn recheck_at(rec: &Row) -> Option<f64> {
+    if matches!(s(rec, "state"), "met" | "orphaned") { return None; }
+    let recheck = f(rec, "recheck_s").filter(|r| *r != 0.0)?;
+    (!has_check(rec)).then(|| f(rec, "touched").unwrap_or(0.0) + recheck)
+}
+
 pub(crate) fn deadline(rec: &Row) -> Option<(f64, &'static str)> {
     let state = s(rec, "state");
     if closed(rec) || matches!(state, "met" | "orphaned") {
         return None;
     }
     let mut cands: Vec<(f64, &'static str)> = Vec::new();
-    let recheck = f(rec, "recheck_s").filter(|r| *r != 0.0);
     if state != "late" {
         if let Some(due) = f(rec, "due") { cands.push((due, "due")); }
-        if let (Some(r), false) = (recheck, has_check(rec)) {
-            cands.push((f(rec, "touched").unwrap_or(0.0) + r, "stale"));
-        }
+        cands.extend(recheck_at(rec).map(|at| (at, "stale")));
     }
     if let Some(at) = round_at(rec) { cands.push((at, "round")); }
     cands.into_iter().min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)))
@@ -890,6 +970,16 @@ fn g(n: f64) -> String {
 }
 
 pub(crate) fn show_lines(record: &Record, rec: &Row) -> Vec<String> {
+    show_lines_cut(record, rec, None)
+}
+
+pub(crate) enum CommentView {
+    All,
+    Cut(usize),
+}
+
+/// `comment_view` is the `--comments [--limit N]` view; `None` is the plain show's last `show_comment_count`.
+fn show_lines_cut(record: &Record, rec: &Row, comment_view: Option<CommentView>) -> Vec<String> {
     let now = now();
     let shown = shown_state(record, rec, now);
     let state = shown.as_str();
@@ -916,6 +1006,9 @@ pub(crate) fn show_lines(record: &Record, rec: &Row) -> Vec<String> {
         format!("  recheck   {}", f(rec, "recheck_s").filter(|r| *r != 0.0).map_or("none".into(), |r| format!("every {}", ago(-r).replace(" from now", "")))),
         format!("  clock     {}", if state == STALE { format!("stopped ({state})") } else { deadline(rec).map_or(format!("stopped ({state})"), |(at, what)| format!("{what} at {}", iso(at))) }),
     ]);
+    if let Some(ids) = crate::brief::stored_same_shape(rec) {
+        out.push(format!("  shape     same shape: {ids}"));
+    }
     let waits = s(rec, "waits_for").trim();
     if !waits.is_empty() {
         out.push(format!("  waits-for {waits}"));
@@ -973,10 +1066,10 @@ pub(crate) fn show_lines(record: &Record, rec: &Row) -> Vec<String> {
     }
     if let (Some(qa), false) = (obj(rec, "qa_close"), closed(rec)) {
         if obj(rec, "close_proposal").is_some() {
-            out.push(format!("  QA        NOT closed: {}; the project lead's close with the proposed reason is the check", s(qa, "why")));
+            out.push(format!("  QA        not closed: {}; the project lead's close with the proposed reason is the check", s(qa, "why")));
         } else {
             let (command, who) = qa_remedy(s(rec, "id"));
-            out.push(format!("  QA        NOT closed: {}; {who}: `{command}`", s(qa, "why")));
+            out.push(format!("  QA        not closed: {}; {who}: `{command}`", s(qa, "why")));
         }
     }
     if let Some(o) = obj(rec, "observed") {
@@ -1034,19 +1127,52 @@ pub(crate) fn show_lines(record: &Record, rec: &Row) -> Vec<String> {
     }
     let archive = crate::archive::Archive::of(&record.settings);
     out.extend(crate::archive::summary_line(rec, archive.dir.as_deref()).map(|l| l[2..].to_owned()));
-    let comments: Vec<&Row> = rec.get("comments").and_then(Value::as_array).into_iter().flatten()
-        .filter_map(Value::as_object).filter(|c| c.get("text").is_some_and(truthy)).collect();
-    if !comments.is_empty() {
-        let shown = record.settings.show_comment_count.min(comments.len());
-        let door = if rec.get("comment_archives").and_then(Value::as_array).is_none_or(Vec::is_empty) { "; all: --json" } else { "" };
-        out.push(format!("  comments {} (last {shown} shown{door})", comments.len()));
-        for c in &comments[comments.len() - shown..] {
-            out.push(format!("  comment   {} {}: {}", nonempty(c, "by", "unknown"), iso(f(c, "at").unwrap_or(0.0)), plain(&c["text"])));
-        }
-    }
+    out.extend(comment_lines(record, rec, comment_view));
     let rounds = rec.get("rounds").and_then(Value::as_u64).unwrap_or(0);
     let rev = rec.get("rev").and_then(Value::as_u64).filter(|r| *r != 0).unwrap_or(1);
     out.push(format!("  rev {rev}, {rounds} round{}", if rounds == 1 { "" } else { "s" }));
+    out
+}
+
+/// The comments a row carries, in order, with text.
+fn row_comments(rec: &Row) -> Vec<&Row> {
+    rec.get("comments").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_object).filter(|c| c.get("text").is_some_and(truthy)).collect()
+}
+
+fn comment_lines(record: &Record, rec: &Row, view: Option<CommentView>) -> Vec<String> {
+    let all = row_comments(rec);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    match view {
+        None => {
+            let shown = record.settings.show_comment_count.min(all.len());
+            let door = if rec.get("comment_archives").and_then(Value::as_array).is_none_or(Vec::is_empty) { "; all: --json" } else { "" };
+            out.push(format!("  comments {} (last {shown} shown{door})", all.len()));
+            for c in &all[all.len() - shown..] {
+                out.push(format!("  comment   {} {}: {}", nonempty(c, "by", "unknown"), iso(f(c, "at").unwrap_or(0.0)), plain(&c["text"])));
+            }
+        }
+        Some(CommentView::All) => {
+            out.push(format!("  comments {} (all shown)", all.len()));
+            for c in &all {
+                out.push(format!("  comment   {} {}: {}", nonempty(c, "by", "unknown"), iso(f(c, "at").unwrap_or(0.0)), plain(&c["text"])));
+            }
+        }
+        Some(CommentView::Cut(n)) => {
+            let shown = n.min(all.len());
+            let back = all.len() - shown;
+            out.push(format!("  comments {} (--limit {shown})", all.len()));
+            for c in &all[all.len() - shown..] {
+                out.push(format!("  comment   {} {}: {}", nonempty(c, "by", "unknown"), iso(f(c, "at").unwrap_or(0.0)), plain(&c["text"])));
+            }
+            if back > 0 {
+                out.push(format!("  {back} more comment(s) not printed (--limit {shown}); the count above counts every one."));
+            }
+        }
+    }
     out
 }
 
@@ -1063,8 +1189,7 @@ pub(crate) fn plain(v: &Value) -> String {
 
 // ---- add ------------------------------------------------------------------------------------------------------
 
-fn filed_by_seat(root: &Path, domain: Option<&crate::custodyserve::Domain>, seat: &str) -> Option<String> {
-    let state = domain.map_or(root, |d| d.state_root.as_path());
+fn filed_by_seat(state: &Path, seat: &str) -> Option<String> {
     fleetd_seats::record::record_read(state, seat).ok().flatten()
         .and_then(|rec| rec.get("project").and_then(Value::as_str).map(str::to_owned))
         .filter(|p| !p.trim().is_empty())
@@ -1093,6 +1218,7 @@ fn other_project(root: &Path, ours: &[String], cwd: Option<&str>, about: &str) -
 }
 
 #[allow(clippy::too_many_arguments)]
+/// native-only: the due offer, from closes only the native record stamps
 fn add(
     record: &mut Record, root: &Path, domain: Option<&crate::custodyserve::Domain>, mut say: Say, mut fields: Map<String, Value>, words: Vec<String>,
     caller: &Caller, roster: &dyn Roster, union: Option<&Result<std::sync::Arc<crate::union::Rows>, String>>, cwd: Option<&str>,
@@ -1101,7 +1227,7 @@ fn add(
         return say.fail(2, "fab task add: author UNKNOWN — no seat key was proved on this call. Nothing was written");
     };
     let title = flag(&fields, "title").filter(|t| !t.is_empty()).map(str::to_owned).unwrap_or_else(|| words.join(" "));
-    if title.is_empty() { return say.fail(2, &format!("fab task add: a task needs a title\n{TASK_USAGE}")); }
+    if title.is_empty() { return say.fail(2, &format!("fab task add: a task needs a title\n{}", task_usage())); }
     fields.insert("title".into(), Value::from(title));
     let mut folder_says = None;
     if let Some(project) = flag(&fields, "project").map(str::to_owned) {
@@ -1113,7 +1239,7 @@ fn add(
         fields.insert("project".into(), Value::from(project));
     } else {
         let owner = flag(&fields, "owner").filter(|o| !o.is_empty() && !o.eq_ignore_ascii_case("unowned")).unwrap_or(by);
-        let about = match filed_by_seat(root, domain, owner) {
+        let about = match filed_by_seat(domain.map_or(root, |d| d.state_root.as_path()), owner) {
             Some(about) => {
                 folder_says = other_project(root, &record.settings.ledger_seat_projects, cwd, &about);
                 Some(about)
@@ -1172,6 +1298,18 @@ fn add(
         None => Vec::new(),
     };
     let past = held.into_iter().filter_map(|id| task_number(id)).max().unwrap_or(0);
+    let hits = {
+        let mut open: Vec<Row> = record.items(false).into_iter().cloned().collect();
+        if let Some(Ok(fold)) = union {
+            open.retain(|r| legacy::pick(Some(r), fold.get(s(r, "id"))) == Home::Native);
+            open.extend(legacy::routed_open(fold, record).map(|(_, r)| (*r).clone()));
+        }
+        let others: Vec<&Row> = open.iter().collect();
+        crate::brief::same_shape_hits(&rec, others, 3)
+    };
+    if let Some(ids) = crate::brief::same_shape_ids(&hits) {
+        rec.insert("same_shape".into(), Value::from(ids));
+    }
     let written = record.locked(|r| {
         let top = r.ids().filter_map(|id| task_number(id)).max().unwrap_or(0).max(past);
         let mut row = rec;
@@ -1184,6 +1322,11 @@ fn add(
         Ok(row) => {
             say.out(&format!("{} add [{}]", s(&row, "id"), s(&row, "state")));
             if !told.is_empty() { say.out(&told); }
+            if fields.get("intent").is_none()
+                && fleetd_infra::intent::read(&record.settings.work_default) == Some("probe")
+            {
+                say.out("  filed as a probe: a change for it will not land; --intent scale if it mends something");
+            }
             if let Some(said) = &near { say.out(&format!("  {said}")); }
             let about = s(&row, "about");
             say.out(&format!("  about {}", if about.is_empty() { "UNKNOWN" } else { about }));
@@ -1198,6 +1341,7 @@ fn add(
             }
             let owner = s(&row, "owner");
             if !owner.is_empty() && !owner.eq_ignore_ascii_case("unowned") {
+                say.gave = Some(owner.to_owned());
                 let mut cache = crate::brief::PassCache::default();
                 let family = cache.family(root, &authority.state_root, owner);
                 let values = crate::resident::values_arc(root);
@@ -1207,7 +1351,8 @@ fn add(
                     let maker_family = cache.family(root, &authority.state_root, by);
                     let project_lead = tagged_project(&row).and_then(|p| {
                         let pop = crate::lanes::projects(root).ok()?;
-                        crate::lanes::lead_of(root, p, &pop, &record.settings.lanes).ok()
+                        let lead = crate::lanes::lead_of(root, p, &pop, &record.settings.lanes).ok()?;
+                        Some(fleetd_seats::team::instead(root, p, lead, crate::clock::now()))
                     });
                     let owed = crate::brief::owed_by(Some(by), project_lead.as_deref(), maker_family.as_deref(), &words, owner);
                     if let Some(note) = crate::brief::handoff_note_with(
@@ -1236,49 +1381,41 @@ fn add(
                 say.out(&format!("  {hint}"));
             }
             let rules = Rules::of_root(root);
-            if let Some(why) = rules.not_ready_why(&row, now) {
+            let mut why = rules.not_ready_why(&row, now);
+            if why.is_none() && row.get("refs").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+                why = Some("it cites no path".to_owned());
+            }
+            if let Some(why) = why {
                 let id = s(&row, "id");
-                let paths = cited_paths(&Value::Object(row.clone()), &cited_suffixes(root), 3);
                 let owner = s(&row, "owner");
-                let whose = if owner == by { String::new() } else { format!(" (its owner {owner} runs it)") };
-                say.out(&format!("  {why}; to make it whole: fab task update {id} --criterion TEXT --ref PATH --because TEXT{whose}"));
-                if !paths.is_empty() {
-                    say.out(&format!("  path{} found in its own words: {}", if paths.len() == 1 { "" } else { "s" }, paths.join(", ")));
-                }
+                let criterion = if has_done_criterion(&row) { "" } else { " --criterion TEXT" };
+                // `update --ref` REPLACES the row's path refs (update.rs `ref_fields`), so a command printed with one
+                // would drop the ones the row already holds. It is printed only where the row holds none.
+                let held = row.get("refs").and_then(Value::as_array).into_iter().flatten()
+                    .filter(|r| r.as_str().is_some_and(|t| matches!(crate::commitproof::classify_ref(t), Some(crate::commitproof::TaskRef::Path(_))))).count();
+                let path = (held == 0).then(|| cited_paths(&Value::Object(row.clone()), &cited_suffixes(root), 1)).and_then(|p| p.into_iter().next());
+                let want = if path.is_none() { "; no path in its own words, so name one with --ref".to_owned() } else { String::new() };
+                let anchor = path.map(|p| format!(" --ref {p}")).unwrap_or_default();
+                say.out(&format!("  {why}{want}; to make it whole: fab task update {id}{criterion}{anchor} --because TEXT ({owner} runs it)"));
             }
-            let new_id = s(&row, "id");
-            let mut open_rows: Vec<&Row> = record.items(false);
-            if let Some(Ok(fold)) = union {
-                open_rows.retain(|r| legacy::pick(Some(*r), fold.get(s(r, "id"))) == Home::Native);
-                open_rows.extend(legacy::routed_open(fold, record).map(|(_, r)| r));
-            }
-            open_rows.retain(|r| s(r, "id") != new_id);
-            if let Some(note) = crate::brief::same_shape_note(&row, open_rows, 3) {
+            if let Some(note) = crate::brief::same_shape_note_from_hits(&hits) {
                 for line in note.lines() {
                     say.out(&format!("  {line}"));
                 }
             }
             let _ = &row; // row is already a Map<String, Value>
+            say.out(&format!("filed: {}", s(&row, "id")));
             say
         }
     }
 }
 
 use crate::commitproof::cited_paths;
+use crate::resident::offer::has_done_criterion;
 
 fn cited_suffixes(root: &Path) -> Vec<String> {
-    const KEY: &str = "runnext.stale_target_suffixes";
-    let words = |v: &serde_json::Value| v.as_array().map(|a| {
-        a.iter().filter_map(|w| w.as_str()).filter(|w| *w != "none").map(str::to_owned).collect::<Vec<String>>()
-    });
-    // The shipped catalog's words are the base, read off the catalog's own PyJson value and turned into the serde
-    // value `merge_words` takes; this host's file is the override. A missing base or file is an empty list, never a
-    // panic and never a refusal.
-    let catalog = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
-    let base_val = catalog.default_of(KEY).map(fleetd_store::settings::val::to_serde).unwrap_or(serde_json::Value::Null);
-    let base = words(&base_val).unwrap_or_default();
-    let over = crate::resident::values(root).get(KEY).and_then(words).unwrap_or_default();
-    fleetd_infra::settings_keyed::merge_words(&base, &over)
+    fleetd_infra::settings_read::ShippedSettings::with(crate::resident::values(root))
+        .words("runnext.stale_target_suffixes")
         .into_iter()
         .filter(|w| w != "none")
         .collect()
@@ -1310,8 +1447,8 @@ pub(crate) fn admit(record: &Record, kind: &str, fields: &Map<String, Value>, by
     Ok(admit_with_authority(record, kind, fields, by, now, roster, None)?.0)
 }
 
-pub(crate) fn guard_text_over_bound(settings: &Settings, fields: &Map<String, Value>) -> Result<(), String> {
-    let max = settings.field_max;
+pub(crate) fn guard_text_over_bound(fields: &Map<String, Value>) -> Result<(), String> {
+    let max = crate::settings::FIELD_MAX;
     for key in ["title", "next", "criteria", "refs", "go_live_down", "about", "project"] {
         let Some(raw) = fields.get(key) else { continue };
         let words: Vec<&str> = match raw.as_array() {
@@ -1327,7 +1464,7 @@ pub(crate) fn guard_text_over_bound(settings: &Settings, fields: &Map<String, Va
             let n = crate::text::collapse(word).chars().count();
             if n > max {
                 return Err(format!(
-                    "{flag} carries {n} characters, over the {max}-character bound (tasks.field_max) — the record cuts silently no more; put the long part in --criterion and keep this field under {max}"
+                    "{flag} carries {n} characters, over the {max}-character bound — the record cuts silently no more; put the long part in a comment (fab task comment task/N --stdin) and keep this field under {max}"
                 ));
             }
         }
@@ -1339,7 +1476,7 @@ fn admit_with_authority(
     record: &Record, kind: &str, fields: &Map<String, Value>, by: &str, now: f64, roster: &dyn Roster,
     authority: Option<&dyn fleetd_seats::restlive::Authority>,
 ) -> Result<(Row, Option<String>), String> {
-    guard_text_over_bound(&record.settings, fields)?;
+    guard_text_over_bound(fields)?;
     let title = field(flag(fields, "title").unwrap_or(""));
     let owner = field(flag(fields, "owner").filter(|o| !o.is_empty()).unwrap_or(by));
     let next = field(flag(fields, "next").unwrap_or(""));
@@ -1349,8 +1486,8 @@ fn admit_with_authority(
     let check = crate::goals::check_of(&record.settings, fields, None)?;
     if check.is_some() && recheck.is_null() { return Err("a check reruns on --recheck DUR; give one".into()); }
     if let Some(p) = flag(fields, "priority") {
-        if !record.settings.priorities.iter().any(|r| r == p) {
-            return Err(format!("--priority is one of {}", record.settings.priorities.join(", ")));
+        if !PRIORITIES.contains(&p) {
+            return Err(format!("--priority is one of {}", PRIORITIES.join(", ")));
         }
     }
     let intent = match flag(fields, "intent") {
@@ -1423,7 +1560,8 @@ fn admit_with_authority(
 }
 
 pub(crate) fn waits_for(fields: &Map<String, Value>) -> String {
-    flag(fields, "waits_for").unwrap_or("").trim().to_owned()
+    let said = flag(fields, "waits_for").unwrap_or("").trim();
+    if said == "none" { String::new() } else { said.to_owned() }
 }
 
 /// A `--due` measured from `now`: the instant it asked for and the word that asked it.
@@ -1497,10 +1635,19 @@ pub(crate) fn stamp(row: &mut Row, ev: &str, by: &str, note: Value, now: f64) {
 
 // ---- fenced writes --------------------------------------------------------------------------------------------
 
-/// What a fenced write answers: a written message, an unchanged one (the said form), or a refusal (exit 2).
+/// What a fenced write answers: a written message, an unchanged one (the said form), a third answer for an act that did not happen (exit 3), or a refusal (exit 2).
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum Done {
     Wrote(String),
     Unchanged(String),
+    /// The act did not happen, yet the row CARRIES what was written on it (a held close's labels and qa_close): exit 3,
+    /// the state read back from the record named in the text. `wrote` is true, so the row's custody revision moves
+    /// (crate::custody `task_write`): a reading taken before this write may not act on the row it changed.
+    NotDone(String),
+    /// The act did not happen and the record holds nothing new (a repeat of a close already held, whose `qa_close`
+    /// already carries this exact reason): exit 3 with the state read back, and `wrote` is false, so no custody
+    /// revision moves. Only this one is untouched: every other `NotDone` wrote its hold onto the row.
+    NotDoneUnchanged(String),
 }
 
 pub(crate) fn fenced_opts(verb: &str) -> (&'static [Opt], bool) {
@@ -1560,11 +1707,40 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
     let appends: &[&str] = if verb == "update" { &crate::update::UPDATE_APPENDS } else { &[] };
     let args = &*without_comment_repo(verb, args);
     let mut got = match argv::parse_with_appends_opt(args, opts, text, optional_text, appends, &|dest, value| {
-        (verb == "update").then(|| crate::update::refused_choice(&settings, dest, value)).flatten()
+        (verb == "update").then(|| crate::update::refused_choice(dest, value)).flatten()
     }) {
         Ok(got) => got,
         Err(e) if verb == "comment" && e == "the following arguments are required: text" => {
             return Ok(say.fail(2, &format!("fab task comment: {e}: {COMMENT_FORM}, or pipe them in with --stdin")));
+        }
+        Err(e) if verb == "close" && e == "the following arguments are required: text" => {
+            return Ok(say.fail(2, &format!("fab task close: {e}: text is the SEEN sentence, without a flag: {}", close_call(args))));
+        }
+        Err(e) if verb == "update" && e.starts_with("unrecognized arguments") && args.iter().any(|a| a == "--abandon") => {
+            let id = args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_else(|| "task/N".to_owned());
+            return Ok(say.fail(
+                2,
+                &format!("fab task update: --abandon is not an update ask; to end the row as no longer needed run `fleet step {id} --abandon WHY`"),
+            ));
+        }
+        Err(e) if verb == "close" && e.starts_with("unrecognized arguments") => {
+            let mut words = vec!["close".to_owned()];
+            words.extend_from_slice(args);
+            return Ok(say.fail(
+                2,
+                &format!("fab task close: {e}{}", argv::close_call_that_works(&words)),
+            ));
+        }
+        Err(e) if verb == "close" && e.contains("arguments are required") && e.contains("text") => {
+            let mut words = vec!["close".to_owned()];
+            words.extend_from_slice(args);
+            return Ok(say.fail(
+                2,
+                &format!(
+                    "fab task close: {e}; text is the SEEN sentence, without a flag{}",
+                    argv::close_call_that_works(&words)
+                ),
+            ));
         }
         Err(e) => return Ok(say.fail(2, &format!("fab task {verb}: {e}"))),
     };
@@ -1581,9 +1757,11 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                       task/N row (fab task list shows them; fab task show {id} reads the goal)"),
         ));
     }
+    let state = t.state_root();
+    let asker = Asker { root: t.root(), state: &state, seat: caller.name, cwd };
     let id = match t.with_record(|r| {
         r.refresh()?;
-        Ok(resolve_task_id(&id, r, t.root(), cwd))
+        Ok(resolve_task_id(&id, r, &asker))
     }) {
         Ok(Ok(rid)) => rid,
         Ok(Err(why)) => return Ok(say.fail(2, &format!("fab task {verb}: {why}"))),
@@ -1612,6 +1790,15 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         })?;
         match judged {
             Ok((items, repo)) => {
+                if let Some(at) = repo.as_deref().map(std::path::Path::new) {
+                    let shas: Vec<&str> = items.iter().filter_map(|i| i.strip_prefix("live:")).collect();
+                    let tip = crate::commitproof::trunk_tip(at);
+                    if let Some(out) = shas.iter().find(|sha| tip.as_deref().is_some_and(|tip| crate::commitproof::taken_out(at, sha, tip))) {
+                        return Ok(say.fail(2, &format!("fab task {verb}: --after live:{out}: that landing was taken out of main, so it is not to come live; land it again and name the new commit. Nothing was written")));
+                    }
+                    let landed = shas.len() == items.len() && shas.iter().all(|sha| crate::commitproof::landed_for_row(at, &id, sha, by));
+                    got.opts.insert("after_landed".into(), Value::from(landed));
+                }
                 got.opts.insert("after".into(), Value::from(items));
                 if let Some(repo) = repo { got.opts.insert("after_repo".into(), Value::from(repo)); }
             }
@@ -1654,8 +1841,37 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
             }
         }
     }
-    if home != Home::Native && !crate::update::after_asked(&got).is_empty() {
-        return Ok(say.fail(2, &format!("fab task {verb}: {id} lives in a routed ledger; --after writes a native row only")));
+    // A BLOCKED says whom or what it waits for, and is not said again once that has answered (`resident::blockend`). One that
+    // waits for a row, a commit or a time alone is written there too, so the free tick ends it.
+    if verb == "comment" {
+        let note = amend_note(verb, &got);
+        let row = native.as_ref().filter(|_| home == Home::Native).or_else(|| rows.as_ref().and_then(|u| u.get(&id)));
+        if let (Some(row), Some(reason)) = (row, fleetd_bones::row_block::block_said(&note)) {
+            let owners = crate::owner::owner_names(&st);
+            if let Some(why) = blockend::refusal(row, by, &note, &owners, &|name| roster.known(name) == Some(true)) {
+                return Ok(say.fail(2, &format!("fab task comment: {why}")));
+            }
+            let words = if blockend::is_owner_guarded(row, &note, by, &owners) {
+                Vec::new()
+            } else {
+                blockend::items_in(&reason)
+            };
+            if !words.is_empty() && home == Home::Native && fleetd_bones::row_block::after_wait(row).is_none() && crate::update::may_correct(t.root(), &st, row, by) {
+                let union = t.union_rows(&st).ok();
+                let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                // Words that do not judge as `--after` items stay the comment they are.
+                if let Ok((items, repo)) = t.with_record(|r| {
+                    let row_of = |rid: &str| after::row_in(r, union.as_deref(), rid);
+                    Ok(after::asked(Some(&id), &words, &row_of, &|sha| after::full_sha(cwd, sha)))
+                })? {
+                    got.opts.insert("after".into(), Value::from(items));
+                    if let Some(repo) = repo { got.opts.insert("after_repo".into(), Value::from(repo)); }
+                }
+            }
+        }
+    }
+    if home != Home::Native && (!crate::update::after_asked(&got).is_empty() || (verb == "update" && crate::update::unwait_asked(&got))) {
+        return Ok(say.fail(2, &format!("fab task {verb}: {id} lives in a routed ledger; --after and --waits-for none write a native row only")));
     }
     if verb == "claim" && switch(&got.opts, "force") {
         if home != Home::Native {
@@ -1680,6 +1896,17 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
     }
     let fold = (verb == "close").then(|| text::fold_named(&got.text.join(" "))).flatten().map(|target| fold_verdict(t, &st, &target, None));
     let note = amend_note(verb, &got);
+    if verb == "comment" && door == Door::Cli {
+        let owners = crate::owner::owner_names(&st);
+        if !owners.iter().any(|n| n.eq_ignore_ascii_case(by)) {
+            use fleetd_store::settings::products::{fleet_at, guard_modes};
+            let modes = || guard_modes(&fleet_at(t.root()));
+            match fleetd_infra::owner_wait::hand_back_at(&note, &owners, "fab task comment", modes, t.root(), by, true) {
+                Err(refusal) => return Ok(say.fail(2, &refusal)),
+                Ok(noted) => noted.iter().for_each(|n| say.err(n)),
+            }
+        }
+    }
     let legacy_full = if home == Home::Legacy {
         match rows.as_ref().map(|u| u.full(&id)).transpose() {
             Ok(opt) => opt.flatten(),
@@ -1698,11 +1925,18 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         if what == "intent" && home == Home::Legacy {
             return Ok(say.fail(2, &format!("fab task update: {id} lives in a routed ledger; only a native row states an intent, and it is the only one the land door reads")));
         }
-        if !crate::update::may_correct(t.root(), &st, row, by) {
+        let mood_ok = what == "ref"
+            && crate::update::may_add_mood_ref(t.root(), &st, row, by, &crate::update::ref_asked(&got));
+        let filer_ok = home == Home::Native
+            && t.with_record(|r| Ok(r.maker(&id).map(str::to_owned)))
+                .ok()
+                .flatten()
+                .is_some_and(|maker| crate::update::filer_may_correct(Some(&maker), row, by, what));
+        if !crate::update::may_correct(t.root(), &st, row, by) && !mood_ok && !filer_ok {
             return Ok(say.fail(2, &format!("fab task update: only the row's owner, its project's lead or the integrator may correct {id}'s {what}")));
         }
         if what == "criteria" && home == Home::Legacy {
-            return Ok(say.fail(2, &format!("fab task update: {id} lives in a routed ledger; --criterion writes a native row only")));
+            return Ok(say.fail(2, &format!("fab task update: {id} lives in a routed ledger; --criterion and --replace-criterion write a native row only")));
         }
     }
     let closing = verb == "close" || (verb == "observed" && switch(&got.opts, "close"));
@@ -1738,20 +1972,26 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         let zero_commit = saved && close::zero_reason(&note);
         Some(close::Decision { row, proposal: None, way_out: String::new(), lead_word: None, zero_commit, confirms: false, project: None, self_close: None, expert_confirm: None, look: None })
     } else {
-        match close::decide(t, &st, row, caller, by, &note, &got.opts) {
+        match close::decide(t, close::CloseDoor { st: &st, cwd }, row, caller, by, &note, &got.opts) {
             Ok(d) => Some(d),
             Err(why) => {
                 let mut why = why;
-                if verb == "close" && !why.contains("Ready: ") && !why.contains("a different close proposal is pending") {
-                    let cause_note = (door == Door::Cli && !why.contains("--cause"))
-                        .then(|| close_cause_refusal(row, flag(&got.opts, "cause"), now()))
-                        .flatten();
-                    let tail = cause_note.as_ref().and_then(|(_, t)| *t);
-                    if let Some((c_why, _)) = cause_note {
+                if verb == "close"
+                    && !why.contains("Ready: ")
+                    && !why.contains(selfclose::NOT_LIVE_WAY)
+                    && !why.contains("a different close proposal is pending")
+                    && !close::is_who_refusal(&why)
+                    && !close::faults_the_note(&why)
+                {
+                    if let Some(c_why) = close_cause_refusal(flag(&got.opts, "cause")).filter(|_| door == Door::Cli && !why.contains("--cause")) {
                         why = format!("{why} Also: {c_why}.");
                     }
                     let sha = text::cited(&close::own_words(row, &note));
-                    why = format!("{why} {}", close::ready_for_note(row, &note, sha.first().map(String::as_str), tail));
+                    let ready = close::ready_for_note(row, &note, sha.first().map(String::as_str), None);
+                    let typed = got.text.iter().map(|w| shlex_quote(w)).collect::<Vec<_>>().join(" ");
+                    if ready != format!("Ready: fab task close {id} {typed}") {
+                        why = format!("{why} {ready}");
+                    }
                 }
                 return Ok(say.fail(2, &format!("fab task {verb}: {why}")));
             }
@@ -1783,46 +2023,33 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
             }
         }
     }
-    let mut proof_missing: Option<String> = None;
     let proof = if !decision.as_ref().is_some_and(|d| d.zero_commit) && text::commit_cited(&proof_note) {
         use crate::commitproof::{commit_proof, Purpose};
         let git = crate::git::Git { timeout: st.git_timeout };
-        // A close PROPOSAL is proved on the fit the lead's close would get, never the looser LeadReview: a lead's own
-        // confirmation on a row that names no path proves nothing but trunk ancestry, and must not be the standard the
-        // filing is held to. A row already holding a proposal, or a lead's own confirmation, still reads LeadReview:
-        // it is answering one, not filing.
         let purpose = match &decision {
             None => Purpose::Observation,
+            Some(d) if d.look.is_some() => Purpose::LeadReview,
             Some(d) if d.self_close.is_some() => Purpose::Close,
-            Some(d) if !open || d.lead_word.is_some() || d.confirms || row.contains_key("close_proposal") => Purpose::LeadReview,
-            Some(d) if d.proposal.is_some() => Purpose::Close,
+            Some(d) if !open || d.lead_word.is_some() || d.confirms || d.proposal.is_some() || row.contains_key("close_proposal") => Purpose::LeadReview,
             Some(_) => Purpose::Close,
         };
-        // This call is FILING a proposal: `decide()` already said the row parks for the lead, so nothing here closes
-        // anything and the proof is owed by the lead's own repeat, not by this call. Replacing an existing pending
-        // proposal MUST still prove its cited commit so a bogus sha never overwrites a valid pending proposal.
-        let filing = decision.as_ref().is_some_and(|d| d.proposal.is_some() && open && d.lead_word.is_none())
-            && !row.contains_key("close_proposal");
         match commit_proof(t, row, &proof_note, cwd, flag(&got.opts, "repo"), &st, &git, purpose, Some(by)) {
             Ok(Some(proof)) => Some(proof),
             // Every cited token was a posted chat row: a close the zero-commit door already passed owes no commit.
             Ok(None) if decision.as_ref().is_some_and(|d| d.zero_commit) => None,
-            Err(why) if filing => {
-                proof_missing = Some(why);
-                None
-            }
             Ok(None) => {
                 close::record_refusal(t.root(), &st, verb, &id, by, "no verified commit");
                 return Ok(say.fail(2, &format!("fab task {verb}: no verified commit. {}", close::other_ends(&id))));
             }
             Err(why) if verb == "close" => {
                 close::record_refusal(t.root(), &st, verb, &id, by, &why);
-                let cause_note = (door == Door::Cli)
-                    .then(|| close_cause_refusal(row, flag(&got.opts, "cause"), now()))
-                    .flatten();
-                let tail = cause_note.as_ref().and_then(|(_, t)| *t);
-                let extra = cause_note.map_or(String::new(), |(c_why, _)| format!(" Also: {c_why}."));
-                return Ok(say.fail(2, &format!("fab task {verb}: {why}{extra} {}", close::ready_for_note(row, &note, text::cited(&proof_note).first().map(String::as_str), tail))));
+                let extra = close_cause_refusal(flag(&got.opts, "cause")).filter(|_| door == Door::Cli)
+                    .map_or(String::new(), |c_why| format!(" Also: {c_why}."));
+                let cited = text::cited(&proof_note);
+                let sha = cited.first().map(String::as_str);
+                let next = close::citation_way_on(t.root(), &st, row, by, &note, sha, &why)
+                    .unwrap_or_else(|| format!("{} {}", close::other_ends(&id), close::ready_for_note(row, &note, sha, None)));
+                return Ok(say.fail(2, &format!("fab task {verb}: {why}{extra} {next}")));
             }
             Err(why) => {
                 close::record_refusal(t.root(), &st, verb, &id, by, &why);
@@ -1841,17 +2068,16 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
     let closed_rank = if machine { "measured" } else if closing { close::close_rank(t.root(), &st, row, by) } else { "told" };
     let mut auth_refusal: Option<Refusal> = None;
     let mut state_change: Option<(Row, String, String)> = None;
-    let mut not_closed_unchanged = false;
+    let mut not_done = false;
     let mut tell_owner: Option<(String, String)> = None;
     // Read before the record is held: the owner's cards are behind their own lock.
     let answered = verb == "update" && crate::update::labels_asked(&got) && t.row(&id)?.is_some_and(|row| crate::owner::answered(t, &row).unwrap_or(false));
     let look_check = (verb == "comment" && crate::close_proposal::can_apply_look_comment(row))
         .then(|| close::look_check_for(t, row, by));
     let done = match (home, rows.as_deref()) {
-        (Home::Legacy, Some(rows)) => legacy_write(t, &st, rows, verb, &id, by, &got, fold, proof, recheck, roster, &mut auth_refusal, decision.as_ref(), observed_rank, helper, &mut state_change, &mut not_closed_unchanged),
-        // Lock custody before even taking the in-process record mutex: force and recovery use this order too.
+        (Home::Legacy, Some(rows)) => legacy_write(t, &st, rows, verb, &id, by, &got, fold, proof, recheck, roster, &mut auth_refusal, decision.as_ref(), observed_rank, helper, &mut state_change, &mut not_done),
         _ => crate::custody::Store::open(t.root(), &st).task_write(&id, by, verb, || {
-            t.with_record(|record| {
+            t.with_record_write(by, |record| {
                 record.refresh()?;
                 let done = match verb {
                     "claim" => claim(record, &id, by, &got.opts),
@@ -1872,7 +2098,7 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                     }
                     _ => amend(record, verb, &id, by, &got, caller, recheck, roster, &mut auth_refusal, fold, proof, decision.as_ref(), observed_rank, closed_rank, door, helper, look_check.as_ref(), &mut state_change),
                 }?;
-                let wrote = matches!(done, Done::Wrote(_));
+                let wrote = matches!(done, Done::Wrote(_) | Done::NotDone(_));
                 Ok((done, wrote))
             })
         }),
@@ -1881,12 +2107,19 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         return Err(TaskError::Refused(refusal));
     }
     if let Some(d) = decision.as_ref().filter(|d| done.is_ok() && d.proposal.is_some()) {
-        say.code = 2;
-        let missing = proof_missing
+        say.code = 3;
+        let wait_why = d.proposal
             .as_ref()
-            .map(|why| format!("the proof is missing: {why}; "))
+            .and_then(|p| p.get("wait_reason"))
+            .and_then(Value::as_str)
+            .map(|why| format!("{why}; "))
             .unwrap_or_default();
-        let said = format!("{id} is a proposal, not a close; {missing}the project lead must repeat the close with the same evidence; {}", d.way_out);
+        let read_back = t.row(&id).ok().flatten().map_or_else(String::new, |back| match s(&back, "state") {
+            "" => s(&back, "status").to_owned(),
+            st => st.to_owned(),
+        });
+        let state = if read_back.is_empty() { String::new() } else { format!("the record reads back: {read_back}; ") };
+        let said = format!("{id} is a proposal, not a close; {wait_why}another expert of the project must repeat the close with the same evidence; {state}{}", d.way_out);
         say.out(&said);
         if let Some(line) = crate::close_proposal::wake_lead(t, row, d.project.as_deref(), &id, &said) {
             say.out(&line);
@@ -1930,16 +2163,14 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                     &note,
                 );
             }
-            if closing && message.contains("NOT closed") {
-                say.code = 2;
-            }
             say.out(&message);
         }
         Ok(Done::Unchanged(line)) => {
-            if closing && (line.contains("NOT closed") || not_closed_unchanged) {
-                say.code = 2;
-            }
             say.out(&line);
+        }
+        Ok(Done::NotDone(why)) | Ok(Done::NotDoneUnchanged(why)) => {
+            say.code = 3;
+            say.out(&why);
         }
         Err(e) => return Ok(say.fail(2, &format!("fab task {verb}: {e}"))),
     }
@@ -1951,13 +2182,13 @@ fn legacy_write(
     t: &Tasks, st: &Settings, rows: &crate::union::Rows, verb: &str, id: &str, by: &str, got: &argv::Parsed,
     fold: Option<Result<(), String>>, proof: Option<Value>, recheck_caller: Option<&Value>, roster: &dyn Roster,
     auth_refusal: &mut Option<Refusal>, decision: Option<&close::Decision<'_>>, observed_rank: &'static str,
-    helper: Option<&str>, state_change: &mut Option<(Row, String, String)>, not_closed: &mut bool,
+    helper: Option<&str>, state_change: &mut Option<(Row, String, String)>, not_done: &mut bool,
 ) -> Result<Done, String> {
     let paths = crate::union::Paths::of(st)?;
     let (ledger, held) = legacy::home(rows, &paths, id)?;
-    let mut write = legacy::Write::new(verb, id, by, got, &st.qa_label, fold, proof)?;
+    let mut write = legacy::Write::new(verb, id, by, got, crate::settings::QA_LABEL, fold, proof)?;
     write.observed_rank = observed_rank;
-    write.confirms = decision.is_some_and(|d| d.confirms);
+    write.checked = decision.is_some_and(|d| d.checked(&amend_note(verb, got)));
     write.helper = helper.map(str::to_owned);
     let mut committed_row: Option<Row> = None;
     let mut prev_state = String::new();
@@ -1975,7 +2206,10 @@ fn legacy_write(
             }
         }
         if verb == "update" && !crate::update::ref_asked(got).is_empty() {
-            if !crate::update::may_correct(t.root(), st, prev, by) {
+            let refs = crate::update::ref_asked(got);
+            if !crate::update::may_correct(t.root(), st, prev, by)
+                && !crate::update::may_add_mood_ref(t.root(), st, prev, by, &refs)
+            {
                 return Err(format!("only the row's owner, its project's lead or the integrator may correct {id}'s ref"));
             }
             if !legacy::open(prev) {
@@ -1997,10 +2231,10 @@ fn legacy_write(
                 return Ok(Some(next));
             }
         }
-        let mut next = write.change(prev, &ledger)?;
+        let mut next = write.change(prev, &ledger, t.root(), st)?;
         if let Some(row) = next.as_mut() {
             if !legacy::open(row) {
-                close::settle(row, decision, &st.qa_label);
+                close::settle(row, decision, crate::settings::QA_LABEL);
             }
             if verb == "claim" || (verb == "update" && !crate::update::clock_asked(got)) {
                 crate::automeld::prepare(row, verb, by, st);
@@ -2027,7 +2261,20 @@ fn legacy_write(
             }
         }
     }
-    *not_closed = write.not_closed;
+    *not_done = write.not_closed;
+    if write.not_closed {
+        let read_back = t
+            .union_rows(st)
+            .ok()
+            .and_then(|rows| rows.get(id).cloned())
+            .map_or_else(String::new, |back| match s(&back, "state") {
+                "" => s(&back, "status").to_owned(),
+                st => st.to_owned(),
+            });
+        let state = if read_back.is_empty() { String::new() } else { format!("; the record reads back: {read_back}") };
+        message.push_str(&state);
+        return Ok(Done::NotDone(message));
+    }
     Ok(if wrote { Done::Wrote(message) } else { Done::Unchanged(said(&format!("fab task {verb}"), &message)) })
 }
 
@@ -2069,6 +2316,9 @@ fn claim(
         let mut refs = refs;
         refs.push(Value::from(format!("{CLAIM_REF}{}", field(by))));
         row.insert("refs".into(), Value::Array(refs));
+        if crate::record::owner_of(&rec).is_empty() {
+            row.insert("owner".into(), Value::from(field(by)));
+        }
         row.insert("rev".into(), Value::from(rec.get("rev").and_then(Value::as_u64).unwrap_or(1) + 1));
         let note = if because.is_empty() { format!("claimed by {by}") } else { because.clone() };
         crate::resident::after::begin(&mut row, now());
@@ -2295,7 +2545,13 @@ fn amend(
             }
         }
         if note.trim().is_empty() {
-            return Err(format!("a {verb} needs nonempty {}", if verb == "observed" { "evidence" } else { "text" }));
+            let what = if verb == "observed" { "evidence" } else { "text" };
+            if verb == "close" {
+                let cited = text::cited(&close::own_words(&current, note.as_str()));
+                return Err(format!("a {verb} needs nonempty {what}. {}",
+                    close::ready_for_note(&current, note.as_str(), cited.first().map(String::as_str), None)));
+            }
+            return Err(format!("a {verb} needs nonempty {what}"));
         }
         if let Some(d) = decision { d.check(&current, false)?; }
         let now = now();
@@ -2304,20 +2560,15 @@ fn amend(
         if cause.is_some() && !closing {
             return Err("--cause is read only on a close (close, or observed --close)".to_owned());
         }
-        if closing && door == Door::Cli {
-            if let Some((c_why, c_tail)) = close_cause_refusal(&row, cause, now) {
-                if let Some(tail) = c_tail {
-                    if cause.is_none() {
-                        let cited = text::cited(&close::own_words(&row, &note));
-                        let ready = close::ready_for_note(&row, &note, cited.first().map(String::as_str), Some(tail));
-                        return Err(format!("{c_why}. {ready}"));
-                    }
-                }
-                return Err(c_why);
-            }
+        if let Some(c_why) = close_cause_refusal(cause).filter(|_| closing && door == Door::Cli) {
+            let cited = text::cited(&close::own_words(&row, &note));
+            let ready = close::ready_for_note(&row, note.as_str(), cited.first().map(String::as_str), None);
+            return Err(format!("{c_why}. {ready}"));
         }
         let message;
+        let (mut due_said, mut criteria_answer) = ("", String::new());
         let mut reopened_by_look = false;
+        let mut held_close = false;
         if let Some(proposal) = decision.and_then(|d| d.proposal.as_ref()) {
             if row.get("criteria_goal").is_some_and(truthy) {
                 return Err("criteria goals do not take task close proposals".into());
@@ -2326,7 +2577,7 @@ fn amend(
                 return Ok(Done::Unchanged(format!("unchanged proposal on {id}")));
             }
             row.insert("close_proposal".into(), proposal.clone());
-            message = format!("proposed close on {id}");
+            message = format!("proposed close on {id}{}", close::criteria_said(&row, by, &note).1);
         } else if verb == "comment" {
             let mut comments: Vec<Value> = row.get("comments").and_then(Value::as_array).cloned().unwrap_or_default();
             if let Some(at) = comments.iter().rposition(|c| c.get("by").and_then(Value::as_str) == Some(by) && c.get("text").and_then(Value::as_str) == Some(note.as_str())) {
@@ -2338,6 +2589,13 @@ fn amend(
             }
             comments.push(entry);
             row.insert("comments".into(), Value::Array(comments));
+            // What a `BLOCKED: waits for ...` waits for, judged before the lock.
+            let waits = crate::update::after_asked(got);
+            if !waits.is_empty() {
+                row.insert("after".into(), Value::from(waits));
+                for key in ["after_freed", "after_begun", "after_repo"] { row.remove(key); }
+                if let Some(repo) = flag(&got.opts, "after_repo") { row.insert("after_repo".into(), Value::from(repo)); }
+            }
             if let Some(check) = look_check {
                 match crate::close_proposal::apply_look_comment(&mut row, by, &note, now, check) {
                     crate::close_proposal::LookOutcome::Reopened { closer, reason } => {
@@ -2386,26 +2644,28 @@ fn amend(
             if row.get("criteria_goal").is_some_and(truthy) {
                 return Err("criteria goals close only through fab goal report or owner-authorized supersede".into());
             }
-            let qa = r.settings.qa_label.clone();
+            let qa = crate::settings::QA_LABEL.to_owned();
             let asked = obj(&row, "qa_close").cloned().unwrap_or_default();
             let stay = if closing { stay_asked } else { asked.get("open_children_stay") == Some(&Value::Bool(true)) };
             let children = if closing { open_children(r, id) } else { Vec::new() };
             if !children.is_empty() && !stay {
                 return Err(format!("open sub-tasks: {}; close them first or explicitly use --open-children-stay", children.join(", ")));
             }
-            let held = if verb == "close" && !qa.is_empty() { hold_why(&row, &note, fold.as_ref(), proof.is_some() || decision.is_some_and(|d| d.confirms)) } else { None };
+            let held = if verb == "close" && !qa.is_empty() { hold_why(&row, &note, fold.as_ref(), proof.is_some() || decision.is_some_and(|d| d.checked(&note))) } else { None };
             let mut labels: Vec<Value> = row.get("labels").and_then(Value::as_array).cloned().unwrap_or_default();
             let has_qa = labels.iter().any(|l| l.as_str() == Some(qa.as_str()));
             if let Some(why) = held {
+                held_close = true;
                 if has_qa && s(&asked, "reason") == note && (asked.get("open_children_stay") == Some(&Value::Bool(true))) == stay {
-                    return Ok(Done::Unchanged(said("fab task close", &format!("unchanged {id}; {qa}, NOT closed"))));
+                    let read_back = s(&row, "state");
+                    return Ok(Done::NotDoneUnchanged(said("fab task close", &format!("unchanged {id}; {qa}; the record reads back: {read_back}"))));
                 }
                 if !has_qa {
                     labels.push(Value::from(qa.as_str()));
                 }
                 row.insert("labels".into(), Value::Array(labels));
                 row.insert("qa_close".into(), json!({"reason": note, "why": why, "ts": now, "by": by, "open_children_stay": stay}));
-                message = format!("{id} is {qa}, NOT closed: {why}; record a check with fab task observed {id} --evidence TEXT --close{}", owed_verdict_flags(&row));
+                message = format!("{id} is {qa}, not closed: {why}; record a check with fab task observed {id} --evidence {} --close{}", shlex_quote(&note), owed_verdict_flags(&row));
             } else {
                 if verb == "observed" {
                     let mut observed = json!({"evidence": note, "by": by, "ts": now, "owner": land.get("owner"),
@@ -2440,6 +2700,10 @@ fn amend(
                     if let Some(look) = decision.and_then(|d| d.look.as_ref()) {
                         shut["look"] = look.clone();
                     }
+                    let (criteria, criteria_said) = close::criteria_said(&row, by, &note);
+                    if !criteria.is_empty() {
+                        shut["criteria"] = json!(criteria);
+                    }
                     row.insert("closed".into(), shut);
                     if let Some((learned, ended)) = verdict_of(&got.opts) {
                         row.insert("verdict".into(), json!({"learned": learned, "ended": ended, "by": by, "at": now}));
@@ -2452,6 +2716,13 @@ fn amend(
                     if let Some(truth) = crate::duetruth::of(&row, now, cause) {
                         row.insert("due_truth".into(), truth);
                     }
+                    let late = crate::duetruth::is_late(&row, now);
+                    if late && cause.is_none() {
+                        due_said = " (late, no cause named)";
+                    } else if !late && cause.is_some() {
+                        due_said = " (--cause is kept only on a late close; this close is not late)";
+                    }
+                    criteria_answer = criteria_said;
                     if verb == "close" {
                         if let Some(proof) = &proof {
                             row.insert("closed_commit".into(), proof.clone());
@@ -2473,7 +2744,7 @@ fn amend(
                 let on_word = closing
                     && proof.is_some()
                     && decision.is_some_and(|d| d.lead_word.is_some())
-                    && !crate::commitproof::has_close_scope(&current);
+                    && !crate::commitproof::has_close_scope(r.root(), &r.settings, &current, None, flag(&got.opts, "repo"));
                 if on_word {
                     row.insert("closed_on_word".into(), json!(crate::commitproof::ON_YOUR_WORD));
                 }
@@ -2489,7 +2760,7 @@ fn amend(
                         }
                     }
                 }
-                message = format!("{}{id}{said}", match (closing, verb) {
+                message = format!("{}{id}{said}{due_said}{criteria_answer}", match (closing, verb) {
                     (true, "observed") => "observed and closed ",
                     (true, _) => "closed ",
                     _ => "observed ",
@@ -2509,12 +2780,19 @@ fn amend(
         let old_state = s(&current, "state").to_owned();
         let new_state = s(&row, "state").to_owned();
         let changed = (old_state != new_state).then(|| row.clone());
-        r.publish(row, Expect::Row(&current))?;
+        let published = r.publish(row, Expect::Row(&current))?;
         if let Some(changed_row) = changed {
             *state_change = Some((changed_row, old_state, new_state));
         }
         if !closing && is_use_event(event) {
             crate::verdict_due::stamp_verdict_due(r, id, by, now)?;
+        }
+        if held_close {
+            let read_back = match s(&published, "state") {
+                "" => s(&published, "status").to_owned(),
+                st => st.to_owned(),
+            };
+            return Ok(Done::NotDone(format!("{message}; the record reads back: {read_back}")));
         }
         Ok(Done::Wrote(message))
     })
@@ -2588,30 +2866,15 @@ pub(crate) fn open_children(record: &Record, id: &str) -> Vec<String> {
     opened
 }
 
-fn close_cause_refusal(row: &Row, cause: Option<&str>, now: f64) -> Option<(String, Option<&'static str>)> {
-    let id = s(row, "id");
-    if let Some(bad) = cause.filter(|c| !crate::duetruth::cause_ok(c)) {
-        return Some((
-            format!("--cause {bad} is not one of {}; a late close says why in one of them", crate::duetruth::CAUSES.join(", ")),
-            Some("--cause WORD"),
-        ));
-    }
-    if cause.is_none() && crate::duetruth::owes_cause(row, now) {
-        let due = f(row, "due").map_or_else(String::new, |d| format!(" (due {})", iso(d)));
-        return Some((
-            format!("{id} closes late{due}; say why in one of {}", crate::duetruth::CAUSES.join(", ")),
-            Some("--cause WORD"),
-        ));
-    }
-    if cause.is_some() && !crate::duetruth::owes_cause(row, now) {
-        return Some(("--cause names why a close that lands late went over; this row's close is not late".to_owned(), None));
-    }
-    None
+fn close_cause_refusal(cause: Option<&str>) -> Option<String> {
+    cause.filter(|c| !crate::duetruth::cause_ok(c)).map(|bad| {
+        format!("--cause {bad} is not one of {}", crate::duetruth::CAUSES.join(", "))
+    })
 }
 
 /// commit crate::commitproof found on the trunk, the seen-working record the hold would ask an `observed --close`
-/// for, so it closes in one step. So is a lead's close that ends a pending proposal (`close::Decision::confirms`):
-/// the lead read the evidence.
+/// for, so it closes in one step. So is a lead's close that ends a pending proposal or is a `met-by` the door
+/// passed (`close::Decision::checked`).
 pub(crate) fn hold_why(row: &Row, reason: &str, fold: Option<&Result<(), String>>, proved: bool) -> Option<String> {
     if proved || close::is_owner_withdrawn(reason) {
         return None;
@@ -2908,4 +3171,224 @@ mod archived_comments_line_tests {
         assert!(!all.contains("(last 2 shown; all: --json)"), "{all:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_row_with_archived_comments_names_the_call_that_reads_them() {
+        struct AllKnown;
+        impl Roster for AllKnown {
+            fn known(&self, _name: &str) -> Option<bool> { Some(true) }
+        }
+        let dir = std::env::temp_dir().join(format!("g5-verbs-archived-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |archives: Value| json!({"id": "task/1", "kind": "task", "state": "open",
+            "ev": "add", "at": now(), "by": "seat-a", "title": "the row", "comments": json!([{"by": "seat-a", "at": now(), "text": "c"}]),
+            "comment_archives": archives});
+        let open = |doc: Value| {
+            std::fs::write(dir.join("follow.jsonl"), format!("{doc}\n")).unwrap();
+            Tasks::open(&dir)
+        };
+        let show_json = |t: &Tasks| -> Value {
+            let caller = Caller { principal_id: "seat-a", name: Some("seat-a"), project_id: None, session_id: None };
+            let say = task(t, "show", &["task/1".to_owned(), "--json".to_owned()], &caller, &AllKnown, None).unwrap();
+            assert_eq!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+            fleetd_infra::json::decode(say.stdout().trim_end().as_bytes()).unwrap()
+        };
+        // Nothing off the row: no field, so the answer names no door that has nothing to read.
+        let plain = show_json(&open(row(json!([]))));
+        assert!(plain.get("comment_archives_read_with").is_none(), "{plain}");
+        // Three off the row into one file: the digests stay, and one field beside them names the call that reads them.
+        let all = show_json(&open(row(json!([{"digest": "0".repeat(32), "bytes": 40, "count": 3}]))));
+        assert_eq!(all["comment_archives_read_with"], json!("fab task history task/1 --json"), "{all}");
+        assert_eq!(all["comment_archives"], json!([{"digest": "0".repeat(32), "bytes": 40, "count": 3}]), "the digests stay as they were: {all}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod show_comments_tests {
+    use super::*;
+
+    #[test]
+    fn show_comments_prints_all_and_limit_cuts_with_a_note() {
+        let dir = std::env::temp_dir().join(format!("g5-verbs-show-comments-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Settings::from_values(&Map::new()).unwrap();
+        let comments: Vec<Value> = (1u8..=7).map(|n| json!({"by": "seat-a", "at": now(), "text": format!("comment {n}")})).collect();
+        let row = json!({"id": "task/1", "kind": "task", "state": "open", "ev": "add", "at": now(), "by": "seat-a",
+            "title": "the row", "comments": comments, "comment_archives": []});
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        let rec = Record::open(&dir, st).unwrap();
+        let r = rec.get("task/1").unwrap();
+        // The plain show cuts at show_comment_count (5 of 7) and points at --json, as today.
+        let plain = show_lines(&rec, r).join("\n");
+        assert!(plain.contains("(last 5 shown; all: --json)"), "{plain:?}");
+        // --comments with no limit prints all seven.
+        let all = show_lines_cut(&rec, r, Some(CommentView::All)).join("\n");
+        let printed = all.matches("  comment   ").count();
+        assert_eq!(printed, 7, "{all:?}");
+        assert!(!all.contains("(last"), "{all:?}");
+        // --limit 2 prints the newest two and says the five stayed back.
+        let cut = show_lines_cut(&rec, r, Some(CommentView::Cut(2))).join("\n");
+        assert_eq!(cut.matches("  comment   ").count(), 2, "{cut:?}");
+        assert!(cut.contains("5 more comment(s) not printed"), "{cut:?}");
+        assert!(cut.contains("comment 7") && cut.contains("comment 6"), "{cut:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod filed_row_tests {
+    use super::*;
+
+    struct AllKnown;
+    impl Roster for AllKnown {
+        fn known(&self, _name: &str) -> Option<bool> { Some(true) }
+    }
+
+    /// One `fab task <verb>` call as seat `seat`, through the door the CLI reaches.
+    fn call(t: &Tasks, verb: &str, seat: &str, args: &[&str]) -> Say {
+        let caller = Caller { principal_id: seat, name: Some(seat), project_id: None, session_id: None };
+        let owned: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        match task(t, verb, &owned, &caller, &AllKnown, None) {
+            Ok(say) => say,
+            Err(why) => panic!("fab task {verb} {args:?}: {why}"),
+        }
+    }
+
+    fn open_row(root: &Path, id: &str, owner: &str, extra: Value) {
+        let settings = Settings::load(root).unwrap();
+        let mut row = json!({"id": id, "kind": "task", "state": "open", "ev": "add", "at": now(), "by": "seat-a",
+            "owner": owner, "title": id, "next": "do it", "created": now(), "touched": now(), "due": now() + 7200.0});
+        for (k, v) in extra.as_object().unwrap() { row[k] = v.clone(); }
+        Record::open(root, settings).unwrap().locked(|r| r.publish(row.as_object().unwrap().clone(), Expect::Absent)).unwrap();
+    }
+
+    fn row_of(root: &Path, id: &str) -> Value {
+        Value::Object(Record::open(root, Settings::load(root).unwrap()).unwrap().get(id).unwrap().clone())
+    }
+
+    fn estate(tag: &str, strict: bool) -> (std::path::PathBuf, Tasks) {
+        let root = std::env::temp_dir().join(format!("verbs-filed-row-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"),
+            json!({"tasks.fab_home": root.join("fab"), "tasks.strict_close": strict}).to_string()).unwrap();
+        (root.clone(), Tasks::open(&root))
+    }
+
+    #[test]
+    fn add_ends_with_the_filed_line() {
+        let (_root, tasks) = estate("last-line", false);
+        let say = call(&tasks, "add", "seat-a", &["my", "row", "--act", "do it", "--due", "2h"]);
+        assert_eq!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+        let out = say.stdout();
+        assert_eq!(out.lines().last().unwrap_or("").trim(), "filed: task/1", "{out:?}");
+    }
+
+    #[test]
+    fn add_without_intent_says_it_is_a_probe() {
+        let (_root, tasks) = estate("probe-note", false);
+        let say = call(&tasks, "add", "seat-a", &["row", "--act", "do it", "--due", "2h"]);
+        assert!(say.stdout().contains("filed as a probe: a change for it will not land; --intent scale if it mends something"), "{:?}", say.stdout());
+        let say = call(&tasks, "add", "seat-a", &["row", "--act", "do it", "--due", "2h", "--intent", "scale"]);
+        assert!(!say.stdout().contains("filed as a probe"), "{:?}", say.stdout());
+    }
+
+    #[test]
+    fn over_bound_advice_names_the_comment_door() {
+        let fields = json!({"title": "x".repeat(crate::settings::FIELD_MAX + 1)}).as_object().unwrap().clone();
+        let why = guard_text_over_bound(&fields).unwrap_err();
+        assert!(why.contains("fab task comment task/N --stdin") && !why.contains("--criterion"), "{why}");
+    }
+
+    #[test]
+    fn the_filer_of_an_unowned_row_may_correct_and_end_it() {
+        let (root, tasks) = estate("filer", false);
+        let say = call(&tasks, "add", "seat-a", &["row", "--act", "do it", "--due", "2h", "--owner", "UNOWNED"]);
+        assert_eq!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+        let say = call(&tasks, "update", "seat-b", &["task/1", "--intent", "scale", "--because", "x"]);
+        assert_ne!(say.code, 0, "a stranger cannot correct an unowned row: {}", say.stderr());
+        let say = call(&tasks, "update", "seat-a", &["task/1", "--intent", "scale", "--because", "wrong kind"]);
+        assert_eq!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+        assert_eq!(row_of(&root, "task/1")["intent"], json!("scale"));
+        // The filer ends it: fleet step --abandon passes the grant may_abandon asks.
+        let args: Vec<String> = ["task/1", "--abandon", "not needed"].iter().map(|a| (*a).to_owned()).collect();
+        let say = crate::goals::step(&tasks, &args, Some("seat-a"), &AllKnown);
+        assert_eq!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+        assert_eq!(row_of(&root, "task/1")["state"], json!("abandoned"));
+        // An owned row keeps its grant: a stranger still cannot correct it.
+        call(&tasks, "add", "seat-b", &["owned", "row", "--act", "do it", "--due", "2h"]);
+        let say = call(&tasks, "update", "seat-c", &["task/2", "--intent", "scale", "--because", "x"]);
+        assert_ne!(say.code, 0, "a stranger cannot correct an owned row: {}", say.stderr());
+    }
+
+    #[test]
+    fn update_abandon_names_the_step_form() {
+        let (root, tasks) = estate("abandon-form", false);
+        open_row(&root, "task/1", "seat-a", json!({}));
+        let say = call(&tasks, "update", "seat-a", &["task/1", "--abandon", "not needed"]);
+        assert_ne!(say.code, 0);
+        assert!(say.stderr().contains("fleet step task/1 --abandon"), "{}", say.stderr());
+    }
+
+    #[test]
+    fn claim_writes_the_owner_on_an_unowned_row_only() {
+        let (root, tasks) = estate("claim-owner", false);
+        open_row(&root, "task/1", "UNOWNED", json!({}));
+        let say = call(&tasks, "claim", "seat-b", &["task/1"]);
+        assert_eq!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+        assert_eq!(row_of(&root, "task/1")["owner"], json!("seat-b"));
+        open_row(&root, "task/2", "seat-a", json!({}));
+        let say = call(&tasks, "claim", "seat-b", &["task/2"]);
+        assert_eq!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+        assert_eq!(row_of(&root, "task/2")["owner"], json!("seat-a"), "a claim on an owned row keeps its owner");
+    }
+
+    // danger: refusal: a close refused for its flags answers only "unrecognized arguments".
+    #[test]
+    fn a_close_with_a_wrong_flag_names_the_whole_call() {
+        let (root, tasks) = estate("close-flags", true);
+        open_row(&root, "task/1", "seat-a", json!({}));
+        let whole = "fab task close task/1 abcdef1234567 'SEEN: ";
+        for flag in ["--ref", "--sha", "--note", "--comment"] {
+            let value = if matches!(flag, "--ref" | "--sha") { "abcdef1234567" } else { "SEEN: it" };
+            let mut args = vec!["task/1", flag, value];
+            if value.starts_with("SEEN") { args.push("abcdef1234567"); }
+            let say = call(&tasks, "close", "seat-a", &args);
+            assert!(say.code == 2 && say.stderr().contains(whole), "{flag}: {}", say.stderr());
+        }
+        let say = call(&tasks, "close", "seat-a", &["task/1"]);
+        assert!(say.stderr().contains("text is the SEEN sentence, without a flag: fab task close task/1 FULL-SHA"), "{}", say.stderr());
+        let stderr = call(&tasks, "close", "seat-a", &["task/1", "--becuase", "done"]).stderr();
+        assert!(stderr.contains("fab task close task/1 "), "a misspelt flag names the whole call: {stderr}");
+        let stderr = call(&tasks, "close", "seat-a", &["task/1", "--ref", "abcdef1234567", "--because", "done"]).stderr();
+        assert!(stderr.contains("it takes no --ref") && stderr.contains("SEEN: I ran"), "names the flag and the SEEN form: {stderr}");
+    }
+
+    #[test]
+    fn met_by_of_a_criterion_less_row_names_the_way_that_works() {
+        let (root, tasks) = estate("no-criterion", true);
+        open_row(&root, "task/1", "seat-a", json!({"criteria": []}));
+        let say = call(&tasks, "close", "seat-a", &["task/1", "met-by abcdef123456"]);
+        assert_ne!(say.code, 0, "{}{}", say.stdout(), say.stderr());
+        assert!(say.stderr().contains("has none a chat row could have met") && say.stderr().contains("fleet step task/1 --abandon"), "{}", say.stderr());
+    }
+
+    #[test]
+    fn a_close_that_owes_two_parts_names_both_with_one_ready_command() {
+        let (root, tasks) = estate("owed-parts", false);
+        open_row(&root, "task/1", "seat-a", json!({"intent": "probe"}));
+        let say = call(&tasks, "close", "seat-a", &["task/1", "it works"]);
+        let stderr = say.stderr();
+        assert_ne!(say.code, 0, "{}{}", say.stdout(), stderr);
+        assert!(stderr.contains("evidence:"), "it names the evidence it owes too: {stderr}");
+        assert_eq!(stderr.matches("Ready: fab task close task/1").count(), 1, "one command ready to run: {stderr}");
+        // The flags are read off the COMMAND, not the prose: the owed words themselves say "(--learned WORDS)" and
+        // "(--ended DATE)", so a check over the whole line passes even when the command it prints carries neither.
+        let ready = stderr.split_once("Ready: ").map_or("", |(_, rest)| rest);
+        assert!(ready.contains("--learned") && ready.contains("--ended"), "the command carries the flags the verdict owes: {stderr}");
+    }
+
 }

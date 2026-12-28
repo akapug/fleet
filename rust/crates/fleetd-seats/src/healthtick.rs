@@ -8,8 +8,8 @@
 //! `bones.seathealth.rescuer_setting`), else the first eligible lead (`Bindings::leads`, unbound: `seats.integrator_seat`),
 //! through `Bindings::tell`; unbound, the page is said undelivered.
 
-use crate::health::{pane_mark, pane_reading, fold_reading, ApiSettings, LedgerInput, MainBinding, PaneSettings, PaneWatch, Reading};
-use crate::health_read::{live_fold, own_row, recorded_failure, seat_api_reading, seat_api_reading_with_aside, seat_hold, ApiFold, HangSettings, HangWatch, HealthReadCache, WriteWatch, SCREEN_CHARS};
+use crate::health::{eval_screen_mark, pane_mark, pane_reading, fold_reading, ApiSettings, LedgerInput, MainBinding, PaneSettings, PaneWatch, Reading};
+use crate::health_read::{live_fold, own_row, own_row_for_indices, recorded_failure, seat_api_reading, seat_api_reading_with_aside, seat_hold, ApiFold, HangSettings, HangWatch, HealthReadCache, WriteWatch, SCREEN_CHARS};
 use crate::accountpage::{self, Pages};
 use crate::hangrestart;
 use crate::SeatsDuty;
@@ -206,6 +206,11 @@ pub(crate) fn own_login(record: &Map<String, Value>) -> bool {
     matches!(record.get("harness").and_then(Value::as_str), None | Some("claude" | "claude-native"))
 }
 
+/// Seconds of transcript fold history kept for seat-health fold checks.
+const SEATHEALTH_FOLD_WINDOW_S: f64 = 1800.0;
+/// Maximum automatic continue keystrokes typed into one seat per hour.
+const SEATHEALTH_CONTINUES_PER_HOUR: usize = 2;
+
 impl Settings {
     /// The pane sensor's settings for one seat: its CLI's `seats.vendor_cli_idle_marker` patterns (its record's `cli`, else
     /// its program row's CLI, as the turn reader resolves it; unknown: every word).
@@ -237,14 +242,18 @@ impl Settings {
 
     fn of(s: &fleetd_bones::settings::Settings, duty: &SeatsDuty) -> Settings {
         let (duty_global, duty_state_root) = (duty.global(), duty.state_root());
+        let file_map = crate::duty::read_settings_cached(duty_global);
+        let hs = crate::duty::FileSettings { map: &file_map, state_root: duty_state_root };
         let num = |key: &str, default: f64| s.raw(key).and_then(Value::as_f64).unwrap_or(default);
         let flag = |key: &str, default: bool| s.raw(key).and_then(Value::as_bool).unwrap_or(default);
         let text = |key: &str, default: &str| s.raw(key).and_then(Value::as_str).unwrap_or(default).to_owned();
-        let rescuer_key = text("bones.seathealth.rescuer_setting", crate::fold::RESCUER);
+        let rescuer_key = crate::fold::RESCUER;
+        let account_rows = crate::host::Settings::number(&hs, "autoswitch.dialog_last_rows").unwrap_or(6.0).max(1.0) as usize;
+        let account = (account_rows, Pages::from_settings(&hs).0);
         Settings {
             enabled: flag("bones.seathealth.enabled", true),
             look_s: Settings::look_s(s),
-            window_s: num("bones.seathealth.api_window_s", 1800.0),
+            window_s: crate::health_read::SEATHEALTH_API_WINDOW_S,
             checkpoint_every_s: num("bones.seathealth.checkpoint_every_s", 300.0),
             api: ApiSettings::read(|key| s.raw(key).cloned()),
             pane: PaneSettings {
@@ -256,55 +265,54 @@ impl Settings {
                 // the repeats); a named-only row still only reads blocked. The table
                 // is a fleet catalog key, read as duty 2 reads its settings (the file, else the shipped default):
                 // bones' own spec table does not carry it.
-                prompts: crate::cliprompt::table(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }),
+                prompts: crate::cliprompt::table(&hs),
                 prompt_stall_s: num("seats.prompt_stall_s", 60.0),
-                prompt_repeat_s: num("seats.blocking_prompt_repeat_s", 900.0),
+                prompt_repeat_s: BLOCKING_PROMPT_REPEAT_S,
                 // The turn reader's own word for "shows nothing new", read as it reads it; a file that does not read presses nothing.
-                page_still_s: crate::host::Settings::number(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, crate::gather::keys::FRAME_STALE_S).unwrap_or(0.0),
+                page_still_s: crate::host::Settings::number(&hs, crate::gather::keys::FRAME_STALE_S).unwrap_or(0.0),
                 // The status bars a CLI draws under its composer (fleetd_bones PaneChrome), read as the table above is: the
                 // file, else the shipped default; a file that does not read keeps the shipped bars.
-                chrome: crate::cliprompt::chrome(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }),
+                chrome: crate::cliprompt::chrome(&hs),
                 idle: Vec::new(),
                 min_cols: num(crate::health::MIN_COLS_KEY, crate::health::MIN_COLS_DEFAULT as f64).max(0.0) as usize,
-                account: Some(account_pages(duty)),
+                account: Some(account),
                 agy_signin: false,
             },
             // The empty-prompt table the turn reader reads (crate::cliprompt), read as the chrome is: a pane at its CLI's
             // empty prompt is between turns before any row under it is weighed.
-            idle_words: crate::host::Settings::words(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, crate::cliprompt::IDLE_KEY)
+            idle_words: crate::host::Settings::words(&hs, crate::cliprompt::IDLE_KEY)
                 .unwrap_or_default(),
             pane_tail_lines: num("seats.pane_tail_lines", 40.0) as usize,
-            fold_window_s: num("bones.seathealth.fold_window_s", 1800.0),
+            fold_window_s: SEATHEALTH_FOLD_WINDOW_S,
             fold_bound_tokens: num("compaction.fold_bound_tokens", crate::fold::BOUND_DEFAULT as f64) as i64,
             freeze_dir: text("proxy.freeze_record_dir", "freeze"),
             hang: HangSettings {
                 enabled: flag("seats.hang_detect.enabled", true),
                 cpu_share: num("seats.hang_cpu_share", 0.9),
-                min_sleeps_per_s: num("seats.hang_min_sleeps_per_s", 1.0),
+                min_sleeps_per_s: HANG_MIN_SLEEPS_PER_S,
                 confirm_s: num("seats.hang_confirm_s", 60.0),
             },
             hang_restart: HangRestart {
                 enabled: flag("seats.hang_restart.enabled", true),
                 proof_s: num("seats.hang_proof_s", 60.0),
-                again_s: num("seats.hang_again_s", 3600.0),
+                again_s: HANG_AGAIN_S,
                 person_s: num("seats.hang_person_s", 120.0),
                 min_age_s: num("seats.hang_min_age_s", 600.0),
             },
             write_mbps_max: num("seats.write_mbps_max", 10.0),
-            folder_days: num("seats.pane_folder_alarm_days", 1.0),
-            turn_stall_s: crate::host::Settings::number(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, crate::gather::keys::TURN_STALL_S).unwrap_or(0.0),
-            working_write_s: crate::host::Settings::number(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, crate::working::WORKING_WRITE_S)
-                .unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S),
-            transcript_tail_bytes: crate::host::Settings::number(&crate::duty::DutyHostSettings { global: duty_global, state_root: duty_state_root }, "seats.transcript_tail_bytes")
+            folder_days: PANE_FOLDER_ALARM_DAYS,
+            turn_stall_s: crate::host::Settings::number(&hs, crate::gather::keys::TURN_STALL_S).unwrap_or(0.0),
+            working_write_s: crate::working::WORKING_WRITE_DEFAULT_S,
+            transcript_tail_bytes: crate::host::Settings::number(&hs, "seats.transcript_tail_bytes")
                 .map_or(262_144, |bytes| bytes as u64),
-            rescuer: if rescuer_key.is_empty() { Value::Null } else { s.raw(&rescuer_key).cloned().unwrap_or(Value::Null) },
+            rescuer: s.raw(rescuer_key).cloned().unwrap_or(Value::Null),
             integrator: text("seats.integrator_seat", "").trim().to_owned(),
             continue_remedy: flag("bones.seathealth.continue_remedy", true),
-            continues_per_hour: num("bones.seathealth.continues_per_hour", 2.0).max(0.0) as usize,
+            continues_per_hour: SEATHEALTH_CONTINUES_PER_HOUR,
             continue_wait_max_s: num("bones.seathealth.continue_wait_max_s", 21600.0),
             wall_door: flag(crate::walldoor::ENABLED_KEY, true),
             wall_door_min_s: num(crate::walldoor::MIN_KEY, 1800.0),
-            mass_crash_min: num("seats.mass_crash_min", 3.0).max(0.0) as usize,
+            mass_crash_min: MASS_CRASH_MIN,
             mass_crash_window_s: num("seats.mass_crash_window_s", 300.0),
             orca_runtime_file: text(crate::versionlag::RUNTIME_KEY, "").trim().to_owned(),
         }
@@ -323,6 +331,17 @@ fn wall_at(wall: Option<&WallFn>, at: SystemTime) -> f64 {
 fn epoch(at: SystemTime) -> f64 {
     at.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
+
+/// Minimum seconds between re-typing an answered blocking prompt for the same dialog appearance.
+const BLOCKING_PROMPT_REPEAT_S: f64 = 900.0;
+/// Voluntary context switches per second below which a hot main thread is judged hung.
+const HANG_MIN_SLEEPS_PER_S: f64 = 1.0;
+/// Cooldown (seconds) before a seat restarted as hung may be automatically restarted again.
+const HANG_AGAIN_S: f64 = 3600.0;
+/// Days a living seat's pane may stand in another project's folder before raising an alarm.
+const PANE_FOLDER_ALARM_DAYS: f64 = 1.0;
+/// Minimum seats reading Crashed within the crash window to raise a single mass-crash row.
+const MASS_CRASH_MIN: usize = 3;
 
 fn event(seat: &str, sensor: &str, firing: bool, reading: Option<&str>, why: Option<&str>, since: Option<f64>, fresh_s: f64) -> Map<String, Value> {
     let Value::Object(m) = json!({"seat": seat, "sensor": sensor, "firing": firing, "reading": reading, "why": why,
@@ -670,11 +689,37 @@ impl HealthPaneCache {
     }
 }
 
-/// The owed index of one pass: the bound fold's rows, those a live stand-down holds at `now` counted as owed to nobody.
-fn owed_index(bind: &Bindings, now: f64) -> Result<IdleIndex, String> {
+type TaskRowsArc = Arc<BTreeMap<String, Arc<Map<String, Value>>>>;
+type TaskRowsWeak = std::sync::Weak<BTreeMap<String, Arc<Map<String, Value>>>>;
+
+/// The owed index of one pass: the bound fold's open/in_progress rows (filtered once per source `Arc` identity,
+/// tracked via `Weak` so the tick never retains a strong reference to the full task map),
+/// those a live stand-down holds at `now` counted as owed to nobody.
+fn owed_index_cached(
+    bind: &Bindings,
+    open_cache: &mut Option<(TaskRowsWeak, TaskRowsArc)>,
+    now: f64,
+) -> Result<IdleIndex, String> {
     let rows = bind.tasks.as_ref().ok_or("no task fold is bound here")?()?;
-    let held = bind.stood_down.as_ref().map(|f| f(&rows, now)).unwrap_or_default();
-    Ok(IdleIndex::build_maps(&rows, false, |id| held.contains(id)))
+    let open_only = match open_cache {
+        Some((prev_weak, cached_open))
+            if prev_weak.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, &rows)) =>
+        {
+            Arc::clone(cached_open)
+        }
+        _ => {
+            let filtered: BTreeMap<String, Arc<Map<String, Value>>> = rows
+                .iter()
+                .filter(|(_, r)| matches!(r.get("status").and_then(Value::as_str), Some("open" | "in_progress")))
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect();
+            let filtered_arc = Arc::new(filtered);
+            *open_cache = Some((Arc::downgrade(&rows), Arc::clone(&filtered_arc)));
+            filtered_arc
+        }
+    };
+    let held = bind.stood_down.as_ref().map(|f| f(&open_only, now)).unwrap_or_default();
+    Ok(IdleIndex::build_maps(&open_only, false, |id| held.contains(id)))
 }
 
 /// What one pass reads once and shares across seats: the task fold's owed index, the process census,
@@ -683,6 +728,8 @@ fn owed_index(bind: &Bindings, now: f64) -> Result<IdleIndex, String> {
 struct Pass {
     owed: Option<Result<IdleIndex, String>>,
     census: Option<crate::census::Census>,
+    /// Pre-indexed `seat -> indices into census.rows`, built once when `census` is populated.
+    census_by_seat: BTreeMap<String, Vec<usize>>,
     prefetched_panes: PrefetchedPanes,
     vendored: Option<BTreeSet<String>>,
     state_root: Option<PathBuf>,
@@ -691,10 +738,14 @@ struct Pass {
     crashed: BTreeMap<String, String>,
     unread: BTreeSet<String>,
     asked: PaneQuestions,
-    /// Who Orca says waits, by handle; empty when no seat is in Orca or it cannot say.
-    waiting: BTreeMap<String, crate::host::Waiting>,
+    /// Who Orca says waits, by handle; populated lazily at most once per pass only if a live Orca seat has an unknown screen.
+    waiting: Option<BTreeMap<String, crate::host::Waiting>>,
     /// Orca's panes, listed once a pass when the folder sensor first asks; `Some(None)`: the list did not answer.
     orca_panes: Option<Option<Vec<crate::host::Pane>>>,
+    /// Pass-scoped folder resolution cache (settings, registry, per-project folder, canonicalized paths).
+    folder_cache: crate::duty::FolderPassCache,
+    /// Wall clock captured once at pass start for stat-cache settle checks.
+    now_wall: f64,
 }
 
 #[cfg(unix)]
@@ -967,12 +1018,39 @@ impl Held {
     }
 }
 
+/// Cache key for per-CLI `PaneSettings` variants within a `settings_gen`: `(cli, own_login, is_agy)`.
+type PaneKey = (Option<String>, bool, bool);
+
+/// A held seat's last live-CLI look; screen evaluation itself is memoized in `PaneWatch::screen_cache`.
+struct RestedLook {
+    at: f64,
+    live: Option<bool>,
+}
+
+impl fleetd_infra::heap::HeapSize for RestedLook {
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+}
+
 /// The Tick: every registered seat's sensors, as `seat.health` events folded into the projection's state.
 struct Tick {
     duty: Arc<SeatsDuty>,
     fold: Arc<Mutex<ApiFold>>,
     state: Arc<Mutex<SeatHealthState>>,
     settings: Settings,
+    /// Monotonic generation bumped only when `bones` or file settings change; gates `pane_settings_cache` and `PaneWatch::screen_cache`.
+    settings_gen: u64,
+    /// Monotonic pass counter incremented once per `Tick::run`, gating per-pass directory refreshes in `HealthReadCache`.
+    pass_seq: u64,
+    last_live_settings: Option<Arc<fleetd_bones::settings::Settings>>,
+    last_file_settings: Option<Arc<Map<String, Value>>>,
+    /// `rest::owner_names` resolved once per `settings_gen`, never once per rested seat.
+    owner_names: Vec<String>,
+    /// Per-`(cli, own_login, is_agy)` `PaneSettings` and its signature for `settings_gen`, avoiding 280 clones/pass.
+    pane_settings_cache: BTreeMap<PaneKey, (u64, PaneSettings)>,
+    /// Open/in_progress subset of `Bindings::tasks` keyed by source `Weak` identity so `owed_index` skips closed rows without retaining the full map.
+    open_rows_cache: Option<(TaskRowsWeak, TaskRowsArc)>,
     bind: Bindings,
     pane: PaneWatch,
     hang: HangWatch,
@@ -981,7 +1059,7 @@ struct Tick {
     doubled: BTreeMap<String, f64>,
     /// {seat: the first look that read its pane in another project's folder} ([`MISPLACED`]); None until read.
     misplaced: Option<BTreeMap<String, f64>>,
-    rested_look: BTreeMap<String, (f64, Option<bool>)>,
+    rested_look: BTreeMap<String, RestedLook>,
     /// Stat-keyed bounded cache of per-seat records, rest/archive/counters/fold files.
     read_cache: HealthReadCache,
     /// Parallel pass-scoped pane cache when no custom `Bindings::pane` was injected.
@@ -1039,6 +1117,35 @@ fn read_seat_api(
 }
 
 impl Tick {
+    fn pane_key(record: &Map<String, Value>) -> PaneKey {
+        let cli = record
+            .get("cli")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| crate::recipe::program_row(record).map(|f| f.cli.unwrap_or(f.name)))
+            .map(str::to_owned);
+        (cli, own_login(record), crate::health::is_agy_record(record))
+    }
+
+    fn refresh_settings_if_changed(&mut self, live: Arc<fleetd_bones::settings::Settings>) {
+        let file = crate::duty::read_settings_cached(self.duty.global()).ok();
+        let live_same = self.last_live_settings.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, &live));
+        let file_same = match (&self.last_file_settings, &file) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => self.last_live_settings.is_some(),
+            _ => false,
+        };
+        if live_same && file_same {
+            return;
+        }
+        self.settings.refresh(&live, &self.duty);
+        self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
+        self.last_live_settings = Some(live);
+        self.last_file_settings = file;
+        self.owner_names = crate::wake::rest::owner_names(self.duty.global());
+        self.pane_settings_cache.clear();
+    }
+
     fn look_pane(
         pane_cache: &mut Option<HealthPaneCache>,
         bind_pane: Option<&PaneFn>,
@@ -1101,13 +1208,20 @@ impl Tick {
     }
 
     fn pane(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
+        let key = Self::pane_key(record);
+        if !self.pane_settings_cache.contains_key(&key) {
+            let sig = ((self.settings_gen & 0xffff_ffff) << 32) | (self.pane_settings_cache.len() as u64 + 1);
+            let ps = self.settings.pane_for(record);
+            self.pane_settings_cache.insert(key.clone(), (sig, ps));
+        }
+        let (pane_sig, pane_settings) = self.pane_settings_cache.get(&key).expect("just inserted");
+        let pane_sig = *pane_sig;
         let bind = &self.bind;
         let bind_pane = bind.pane.as_ref();
-        let seat_pane = self.settings.pane_for(record);
-        let pane_settings = &seat_pane;
         let fresh_s = self.settings.fresh_s();
         let pane_cache = &mut self.pane_cache;
         let pane_watch = &mut self.pane;
+        let open_rows_cache = &mut self.open_rows_cache;
         let prefetched = &pass.prefetched_panes;
         let pass_owed = &mut pass.owed;
         // The first look may answer the tail read before when the pane has not written since; the ladder's second look in
@@ -1118,7 +1232,7 @@ impl Tick {
             Self::look_pane(pane_cache, bind_pane, prefetched, seat, record, now, looks > 1)
         };
         let mut owed = || {
-            let index = pass_owed.get_or_insert_with(|| owed_index(bind, now));
+            let index = pass_owed.get_or_insert_with(|| owed_index_cached(bind, open_rows_cache, now));
             match index {
                 Ok(idx) => (Some(idx.owes(seat)), None),
                 Err(why) => (None, Some(why.clone())),
@@ -1137,8 +1251,13 @@ impl Tick {
                 _ => None,
             }
         };
+        pane_watch.screen_sig = Some(pane_sig);
         let r = pane_reading(pane_watch, seat, now, pane_settings, &mut look, &mut owed, Some(&mut answer), Some(&mut live));
+        pane_watch.screen_sig = None;
         if r.looked_s == 0.0 && pane_watch.account.get(seat) == Some(&false) { accountpage::forget_told(self.duty.global(), seat); }
+        if let Some(line) = &r.say {
+            send(self.bind.tell.as_ref(), Some(seat.to_owned()), &format!("bones/seat-health/permission/{seat}/{}", now as i64), line);
+        }
         let firing = r.firing?;
         if firing {
             if let Some(said) = self.finished_a_turn(seat, record, now) {
@@ -1195,11 +1314,10 @@ impl Tick {
     }
 
     fn walk_pass_census<'p>(duty: &SeatsDuty, bind_census: Option<&CensusFn>, pass: &'p mut Pass) -> &'p crate::census::Census {
-        pass.census.get_or_insert_with(|| {
-            if let Some(f) = bind_census {
-                return f();
-            }
-            if duty.proc_root() == Path::new("/proc") {
+        if pass.census.is_none() {
+            let census = if let Some(f) = bind_census {
+                f()
+            } else if duty.proc_root() == Path::new("/proc") {
                 if let (Some(vendored), Some(state_root)) = (pass.vendored.as_ref(), pass.state_root.as_ref()) {
                     let options = crate::census::WalkOptions {
                         vendored: vendored.clone(),
@@ -1207,11 +1325,38 @@ impl Tick {
                         global_dir: Some(duty.global().to_path_buf()),
                         ..Default::default()
                     };
-                    return duty.walk_census_cached_with_options(&options);
+                    duty.walk_census_cached_with_options(&options)
+                } else {
+                    duty.walk_census_cached()
+                }
+            } else {
+                duty.walk_census_cached()
+            };
+            pass.census_by_seat.clear();
+            for (idx, row) in census.rows.iter().enumerate() {
+                if let Some(seat) = row.seat.as_deref() {
+                    pass.census_by_seat.entry(seat.to_owned()).or_default().push(idx);
                 }
             }
-            duty.walk_census_cached()
-        })
+            pass.census = Some(census);
+        }
+        pass.census.as_ref().expect("populated above")
+    }
+
+    /// Resolve a seat's own CLI `(pid, starttime)` once from the pass-indexed census.
+    fn seat_own_cli(
+        duty: &SeatsDuty,
+        bind_census: Option<&CensusFn>,
+        seat: &str,
+        record: &Map<String, Value>,
+        pass: &mut Pass,
+    ) -> Result<(i64, u64), String> {
+        let _ = Self::walk_pass_census(duty, bind_census, pass);
+        let census = pass.census.as_ref().expect("populated above");
+        let indices = pass.census_by_seat.get(seat).map(Vec::as_slice).unwrap_or(&[]);
+        own_row_for_indices(record, census, indices)
+            .map(|r| (i64::from(r.pid), r.starttime))
+            .ok_or_else(|| "no live CLI window of it in the process census".to_owned())
     }
 
     fn fold(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
@@ -1235,35 +1380,35 @@ impl Tick {
 
     /// The write sensor (crate::health_read::WriteWatch): the seat CLI's disk write rate between two looks, over its own
     /// CLI window in the census, firing at `seats.write_mbps_max`.
-    fn write(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
+    fn write(&mut self, seat: &str, record: &Map<String, Value>, now: f64, own_cli: Option<&Result<(i64, u64), String>>, pass: &mut Pass) -> Option<Map<String, Value>> {
         let cli = if self.settings.write_mbps_max.is_nan() || self.settings.write_mbps_max <= 0.0 {
             Some(Err("seats.write_mbps_max is 0: the write sensor is off".to_owned()))
         } else if let Some(node) = remote_node_map(record) {
             Some(Err(format!("its CLI runs on node {node}, not here")))
         } else {
-            let c = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
-            Some(own_row(record, c, seat)
-                .map(|r| (i64::from(r.pid), r.starttime))
-                .ok_or_else(|| "no live CLI window of it in the process census".to_owned()))
+            Some(match own_cli {
+                Some(res) => res.clone(),
+                None => Self::seat_own_cli(&self.duty, self.bind.census.as_ref(), seat, record, pass),
+            })
         };
-        let proc = self.bind.proc.clone().unwrap_or_else(|| self.duty.proc_root().to_path_buf());
-        let r = self.write.reading(seat, now, self.settings.write_mbps_max, &proc, cli);
+        let proc = self.bind.proc.as_deref().unwrap_or_else(|| self.duty.proc_root());
+        let r = self.write.reading(seat, now, self.settings.write_mbps_max, proc, cli);
         let firing = r.firing?;
         let mut m = event(seat, "write", firing, r.reading.as_deref(), r.why.as_deref(), r.since, self.settings.fresh_s());
         m.insert("mbps".into(), json!(r.mbps));
         Some(m)
     }
 
-    fn hang(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
+    fn hang(&mut self, seat: &str, record: &Map<String, Value>, now: f64, own_cli: Option<&Result<(i64, u64), String>>, pass: &mut Pass) -> Option<Map<String, Value>> {
         let cli = if !self.settings.hang.enabled {
             None
         } else if let Some(node) = remote_node_map(record) {
             Some(Err(format!("its CLI runs on node {node}, not here")))
         } else {
-            let c = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
-            Some(own_row(record, c, seat)
-                .map(|r| (i64::from(r.pid), r.starttime))
-                .ok_or_else(|| "no live CLI window of it in the process census".to_owned()))
+            Some(match own_cli {
+                Some(res) => res.clone(),
+                None => Self::seat_own_cli(&self.duty, self.bind.census.as_ref(), seat, record, pass),
+            })
         };
         let proc = self.bind.proc.as_deref().unwrap_or_else(|| self.duty.proc_root());
         let bind_pane = self.bind.pane.as_ref();
@@ -1282,10 +1427,12 @@ impl Tick {
 
     fn windows(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
         if remote_node_map(record).is_some() { return None; }
-        let census = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+        let _ = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+        let census = pass.census.as_ref().expect("populated above");
         // A census that did not read whole judges nothing.
         if !census.complete() { return None; }
-        let mains = census.rows.iter().filter(|r| !r.child && !r.headless && r.seat.as_deref() == Some(seat) && !census.stranger(r.pid));
+        let indices = pass.census_by_seat.get(seat).map(Vec::as_slice).unwrap_or(&[]);
+        let mains = indices.iter().filter_map(|&i| census.rows.get(i)).filter(|r| !r.child && !r.headless && !census.stranger(r.pid));
         let windows: BTreeMap<&str, i32> = mains.filter_map(|r| Some((r.pane.as_deref()?, r.pid))).collect();
         let fresh_s = self.settings.fresh_s();
         if windows.len() < 2 {
@@ -1305,8 +1452,10 @@ impl Tick {
         let fine = || Some(event(seat, "folder", false, None, None, None, fresh_s));
         let days = self.settings.folder_days;
         let Some(handle) = orca_handle(record).filter(|_| days > 0.0) else { return self.well_filed(seat).and_then(|()| fine()) };
-        let census = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
-        if !census.rows.iter().any(|r| r.seat.as_deref() == Some(seat) && !r.child && !r.headless && !census.stranger(r.pid)) {
+        let _ = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+        let census = pass.census.as_ref().expect("populated above");
+        let indices = pass.census_by_seat.get(seat).map(Vec::as_slice).unwrap_or(&[]);
+        if !indices.iter().filter_map(|&i| census.rows.get(i)).any(|r| !r.child && !r.headless && !census.stranger(r.pid)) {
             if !census.complete() { return None; }
             self.well_filed(seat)?;
             return fine();
@@ -1314,13 +1463,21 @@ impl Tick {
         if pass.orca_panes.is_none() {
             pass.orca_panes = Some(match (&self.bind.panes, self.pane_cache.as_ref()) {
                 (Some(list), _) => list(),
-                (None, Some(cache)) => crate::host::host_of(&cache.settings(), "orca").and_then(|host| host.list(None)).ok(),
+                (None, Some(cache)) => {
+                    let max_age_s = cache.duty.pane_list_max_age_s();
+                    if let Some((at, panes)) = cache.listed.get("orca").filter(|(at, _)| now - at < max_age_s && now >= *at) {
+                        let _ = at;
+                        Some(panes.clone())
+                    } else {
+                        crate::host::host_of(&cache.settings(), "orca").and_then(|host| host.list(None)).ok()
+                    }
+                }
                 (None, None) => None,
             });
         }
         let panes = pass.orca_panes.as_ref()?.as_ref()?;
         let stands = panes.iter().find(|p| p.handle == handle && p.alive && !p.orphaned).and_then(|p| p.cwd.clone());
-        let wrong = stands.and_then(|stands| Some((self.duty.pane_belongs_elsewhere(seat, record, &stands)?, stands)));
+        let wrong = stands.and_then(|stands| Some((self.duty.pane_belongs_elsewhere_pass(seat, record, &stands, &mut pass.folder_cache)?, stands)));
         let Some((belongs, stands)) = wrong else {
             self.well_filed(seat)?;
             return fine();
@@ -1371,7 +1528,7 @@ impl Tick {
         self.write.forget(seat);
         let every = self.settings.pane.pane_every_s;
         let live = match self.rested_look.get(seat) {
-            Some((at, live)) if every > 0.0 && now - at < every => *live,
+            Some(prev) if every > 0.0 && now - prev.at < every => prev.live,
             _ => {
                 let got = Self::look_pane(
                     &mut self.pane_cache,
@@ -1383,13 +1540,22 @@ impl Tick {
                     false,
                 );
                 let live = match got {
-                    (Some(t), _) if !t.trim().is_empty() => match pane_mark(&t, &self.settings.pane_for(record)) {
-                        Some((kind, _)) if crate::health::no_verdict(&kind) => None,
-                        mark => Some(mark.is_none_or(|(kind, _)| kind == "busy")),
-                    },
+                    (Some(t), _) if !t.trim().is_empty() => {
+                        let key = Self::pane_key(record);
+                        if !self.pane_settings_cache.contains_key(&key) {
+                            let sig = ((self.settings_gen & 0xffff_ffff) << 32) | (self.pane_settings_cache.len() as u64 + 1);
+                            let ps = self.settings.pane_for(record);
+                            self.pane_settings_cache.insert(key.clone(), (sig, ps));
+                        }
+                        let (pane_sig, ps) = self.pane_settings_cache.get(&key).expect("just inserted");
+                        match eval_screen_mark(&mut self.pane, seat, &t, ps, Some(*pane_sig)) {
+                            Some((kind, _)) if crate::health::no_verdict(&kind) => None,
+                            mark => Some(mark.is_none_or(|(kind, _)| kind == "busy")),
+                        }
+                    }
                     _ => None,
                 };
-                self.rested_look.insert(seat.to_owned(), (now, live));
+                self.rested_look.insert(seat.to_owned(), RestedLook { at: now, live });
                 live
             }
         };
@@ -1449,17 +1615,25 @@ impl Tick {
             return held;
         }
         self.rested_look.remove(seat);
-        let census = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+        let _ = Self::walk_pass_census(&self.duty, self.bind.census.as_ref(), pass);
+        let census = pass.census.as_ref().expect("populated above");
+        let seat_indices = pass.census_by_seat.get(seat).map(Vec::as_slice).unwrap_or(&[]);
         // A seat with a live main process is not Crashed: only the others are judged.
-        let live = census.rows.iter().any(|r| r.seat.as_deref() == Some(seat) && !r.child && !r.headless);
+        let live = seat_indices.iter().filter_map(|&i| census.rows.get(i)).any(|r| !r.child && !r.headless);
         if !live {
-            let (state, why) = self.duty.boot_eval_with_record(seat, seat, record, census, fact_pass);
+            let (state, why) = self.duty.boot_eval_crash_with_record(seat, seat, record, census, fact_pass);
             if state == crate::state::CRASHED {
                 pass.crashed.insert(seat.to_owned(), why);
             }
-        } else {
-            self.duty.carry_on_after_esc(seat, record, now);
+        } else if let Some((at, path)) = self.read_cache.handstop_cut_cached(seat, record, now, self.pass_seq, pass.now_wall) {
+            self.duty.carry_on_after_esc_from_cut(seat, record, at, &path, now);
         }
+        let own_cli = (remote_node_map(record).is_none() && (self.settings.hang.enabled || (self.settings.write_mbps_max > 0.0 && !self.settings.write_mbps_max.is_nan())))
+            .then(|| {
+                own_row_for_indices(record, census, seat_indices)
+                    .map(|r| (i64::from(r.pid), r.starttime))
+                    .ok_or_else(|| "no live CLI window of it in the process census".to_owned())
+            });
         let mut api = self.api(seat, record, now, archive_absent);
         let mut pane = self.pane(seat, record, now, pass);
         if crate::health::is_agy_record(record) {
@@ -1508,21 +1682,36 @@ impl Tick {
                     pass.asked.waiting.push(PaneQuestion { seat: seat.to_owned(), words: q.words.clone(), since: q.since, choices: q.choices.clone() }),
                 // Orca's word counts only over a page the reader does not know: an input box or a turn on screen wins,
                 // and Orca's "waiting since T" stands only while the seat's main conversation has no hook event after T.
-                Some(Ok(_)) => if let Some(w) = orca_handle(record)
-                    .and_then(|h| pass.waiting.get(h))
-                    .filter(|w| self.pane.unknown.contains(seat) && !self.orca_wait_answered(seat, record, pass.census.as_ref(), w.since, now))
-                {
-                    pass.asked.waiting.push(PaneQuestion { seat: seat.to_owned(), words: w.words.clone(), since: w.since, choices: Vec::new() });
-                    if let Some(sensor) = pane.as_mut() {
-                        sensor.insert("reading".into(), json!(UNKNOWN_TO_READER));
+                // Ask Orca lazily (at most once per pass) only when a live Orca seat actually sits on an unknown screen.
+                Some(Ok(_)) => if self.pane.unknown.contains(seat) {
+                    if let Some(handle) = orca_handle(record) {
+                        let waiting = pass.waiting.get_or_insert_with(|| {
+                            let answer = match (&self.bind.waiting, self.pane_cache.as_ref()) {
+                                (Some(ask), _) => ask(),
+                                (None, Some(cache)) => crate::host::host_of(&cache.settings(), "orca")
+                                    .ok()
+                                    .and_then(|host| host.waiting()?.ok()),
+                                (None, None) => None,
+                            };
+                            answer.unwrap_or_default()
+                        });
+                        if let Some(w) = waiting
+                            .get(handle)
+                            .filter(|w| !self.orca_wait_answered(seat, record, pass.census.as_ref(), w.since, now))
+                        {
+                            pass.asked.waiting.push(PaneQuestion { seat: seat.to_owned(), words: w.words.clone(), since: w.since, choices: Vec::new() });
+                            if let Some(sensor) = pane.as_mut() {
+                                sensor.insert("reading".into(), json!(UNKNOWN_TO_READER));
+                            }
+                        }
                     }
                 }
                 Some(Err(_)) | None => pass.asked.unread.push(seat.to_owned()),
             }
         }
         let fold = self.fold(seat, record, now, pass);
-        let hang = self.hang(seat, record, now, pass);
-        let write = self.write(seat, record, now, pass);
+        let hang = self.hang(seat, record, now, own_cli.as_ref(), pass);
+        let write = self.write(seat, record, now, own_cli.as_ref(), pass);
         let windows = self.windows(seat, record, now, pass);
         let folder = self.folder(seat, record, now, pass);
         [api, pane, fold, hang, write, windows, folder].into_iter().flatten().collect()
@@ -1572,7 +1761,7 @@ impl Body for Tick {
     }
 
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        self.settings.refresh(&ctx.settings(), &self.duty);
+        self.refresh_settings_if_changed(ctx.settings());
         let look_s = if self.settings.look_s.is_finite() {
             self.settings.look_s.clamp(1.0, 86_400.0 * 365.0)
         } else {
@@ -1582,6 +1771,7 @@ impl Body for Tick {
         if !self.settings.enabled {
             return Outcome::Unchanged;
         }
+        self.pass_seq = self.pass_seq.wrapping_add(1).max(1);
         let now = wall_at(self.bind.wall.as_ref(), ctx.now);
         self.tell_owed(now);
         let register = self.duty.register();
@@ -1589,7 +1779,9 @@ impl Body for Tick {
             Ok(names) => names,
             Err(e) => return Outcome::Failed(format!("the seat register did not read: {e}")),
         };
+        let api_fold_mark = fleetd_bones::clock::Spent::start();
         hold(&self.fold).read(now);
+        ctx.note_part("api_fold", &fleetd_bones::clock::Spent::finish(api_fold_mark));
         let state_root = register
             .records_dir()
             .parent()
@@ -1598,6 +1790,8 @@ impl Body for Tick {
         let rest_dir = crate::lifecycle::rest_dir(self.duty.global());
 
         // Phase 1: stat-cached read of seat records and hold states, plus active key sets for pruning.
+        let p1_mark = fleetd_bones::clock::Spent::start();
+        let now_wall = fleetd_infra::time::now_epoch();
         let mut active_seats: BTreeSet<String> = BTreeSet::new();
         let mut active_counters: BTreeSet<String> = BTreeSet::new();
         let mut active_folds: BTreeSet<String> = BTreeSet::new();
@@ -1618,35 +1812,33 @@ impl Body for Tick {
                 seat,
                 &record,
                 &self.settings.freeze_dir,
+                &self.owner_names,
                 now,
+                now_wall,
             );
             let hold_why = hold_res.ok().flatten();
             seats_in_pass.push((seat.clone(), record, hold_why, archive_absent));
         }
+        ctx.note_part("phase1_holds", &fleetd_bones::clock::Spent::finish(p1_mark));
         let mut pass = Pass {
             owed: None,
             census: None,
+            census_by_seat: BTreeMap::new(),
             prefetched_panes: BTreeMap::new(),
             vendored: Some(vendored),
             state_root: Some(state_root),
             crashed: BTreeMap::new(),
             unread: BTreeSet::new(),
             asked: PaneQuestions::default(),
-            waiting: BTreeMap::new(),
+            waiting: None,
             orca_panes: None,
+            folder_cache: crate::duty::FolderPassCache::default(),
+            now_wall,
         };
-        // Orca's own word on who waits, asked once a look and only when some seat's pane is Orca's.
-        if seats_in_pass.iter().any(|(_, record, _, _)| orca_handle(record).is_some()) {
-            let answer = match (&self.bind.waiting, self.pane_cache.as_ref()) {
-                (Some(ask), _) => ask(),
-                (None, Some(cache)) => crate::host::host_of(&cache.settings(), "orca").ok().and_then(|host| host.waiting()?.ok()),
-                (None, None) => None,
-            };
-            pass.waiting = answer.unwrap_or_default();
-        }
 
         // Phase 2: when using the live pane host (no injected test `Bindings::pane`), prefetch all
         // needed pane tails for this pass concurrently so blocking `orca`/`ssh` calls do not serialize.
+        let p2_mark = fleetd_bones::clock::Spent::start();
         if self.pane_cache.is_some() {
             let every = self.settings.pane.pane_every_s;
             let mut needed: Vec<(String, String, bool)> = Vec::new();
@@ -1659,7 +1851,7 @@ impl Body for Tick {
                     let cached = self
                         .rested_look
                         .get(seat)
-                        .is_some_and(|(at, _)| every > 0.0 && now - at < every);
+                        .is_some_and(|prev| every > 0.0 && now - prev.at < every);
                     if !cached {
                         needed.push((host.to_owned(), handle.to_owned(), true));
                     }
@@ -1672,7 +1864,7 @@ impl Body for Tick {
                     if cached {
                         continue;
                     }
-                    let index = pass.owed.get_or_insert_with(|| owed_index(&self.bind, now));
+                    let index = pass.owed.get_or_insert_with(|| owed_index_cached(&self.bind, &mut self.open_rows_cache, now));
                     if let Ok(idx) = index {
                         if own_login(record) || crate::health::is_agy_record(record) || idx.owes(seat) || !self.settings.pane.prompts.is_empty() {
                             needed.push((host.to_owned(), handle.to_owned(), false));
@@ -1684,8 +1876,10 @@ impl Body for Tick {
                 pass.prefetched_panes = cache.prefetch(&needed, now);
             }
         }
+        ctx.note_part("prefetch", &fleetd_bones::clock::Spent::finish(p2_mark));
 
         // Phase 3: evaluate all sensors per seat using prefetched panes and cached state.
+        let p3_mark = fleetd_bones::clock::Spent::start();
         let duty = Arc::clone(&self.duty);
         let mut fact_pass = duty.fact_pass();
         let mut events = Vec::new();
@@ -1693,13 +1887,16 @@ impl Body for Tick {
             events.extend(self.read_seat(seat, record, hold_why.as_deref(), *archive_absent, now, &mut pass, &mut fact_pass));
         }
 
-        self.read_cache.prune(&active_seats, &active_counters, &active_folds);
+        self.read_cache.prune(&active_seats, &active_counters, &active_folds, self.pass_seq);
         self.rested_look.retain(|seat, _| active_seats.contains(seat));
         self.doubled.retain(|seat, _| active_seats.contains(seat));
         self.pane.asked.retain(|seat, _| active_seats.contains(seat));
         self.pane.unknown.retain(|seat| active_seats.contains(seat));
+        self.pane.screen_cache.retain(|seat, _| active_seats.contains(seat));
         *hold(&self.asked) = Some(Looked { at: now, fresh_s: self.settings.fresh_s(), read: std::mem::take(&mut pass.asked) });
+        ctx.note_part("sensors", &fleetd_bones::clock::Spent::finish(p3_mark));
 
+        let dc_mark = fleetd_bones::clock::Spent::start();
         // The dialog-debt rows: one read a pass. A `dialog` reading goes for each seat the switch's state holds stuck, and a
         // settling one for each seat the projection still holds stuck that the state no longer names; a seat that never was
         // stuck gets none, so a quiet fleet adds no seat.health event a pass. An unread state says nothing.
@@ -1747,6 +1944,8 @@ impl Body for Tick {
             ctx.emit(crate::waketick::MASS_CRASH_EVENT, &key, json!({"since": since, "seats": seats, "min": self.settings.mass_crash_min, "window_s": self.settings.mass_crash_window_s}));
             self.duty.raise_mass_crash(*since, seats.iter().cloned().collect());
         }
+        ctx.note_part("dialog_crash", &fleetd_bones::clock::Spent::finish(dc_mark));
+        let emit_mark = fleetd_bones::clock::Spent::start();
         let events_read = events.len() + usize::from(rose.is_some());
         let mut state = hold(&self.state);
         for data in events {
@@ -1755,6 +1954,7 @@ impl Body for Tick {
             let key = format!("{}/{}@{}", data["seat"].as_str().unwrap_or(""), data["sensor"].as_str().unwrap_or(""), (now * 1e6).round() as i64);
             ctx.emit("seat.health", &key, data);
         }
+        ctx.note_part("emit", &fleetd_bones::clock::Spent::finish(emit_mark));
         if events_read == 0 { Outcome::Unchanged } else { Outcome::Changed }
     }
 }
@@ -2037,7 +2237,7 @@ impl Pager {
         let typed = self.continued.entry(seat.to_owned()).or_default();
         typed.retain(|t| now - t < 3600.0);
         if typed.len() >= cap {
-            return Continued::Not(format!(" Fleet did not type a continue: {} continue(s) already typed into it in the last hour (bones.seathealth.continues_per_hour).", typed.len()));
+            return Continued::Not(format!(" Fleet did not type a continue: {} continue(s) already typed into it in the last hour (cap {cap}/h).", typed.len()));
         }
         let key = format!("seat-health-continue/{seat}@{since}");
         let (status, detail) = match waker(seat, &continue_line(&fresh.text), &key, now) {
@@ -2374,6 +2574,7 @@ impl Pager {
         let came = Arc::clone(&left);
         let mut evidence_kept = kept.filter(|(process, _)| *process == (pid, born)).map(|(_, path)| path);
         let (owed_key, owed_hung) = (key.clone(), hung.clone());
+        let door_record = record.clone();
         let act = move || {
             let seat = seat_owned.as_str();
             let records_dir = duty.state_root().join("seats");
@@ -2421,7 +2622,10 @@ impl Pager {
                     true,
                     &crate::wake::relaunch::current_resident(duty.proc_root()),
                 ).ok();
+                let was = crate::duty::door_ending(duty.as_ref(), seat, &door_record, "seat-health (hung)");
                 if let Err(why) = crate::relaunchstop::end_one(&proc, pid as i32, born, &still_after_evidence) {
+                    // Its process runs on, so the record that stood before stands again.
+                    crate::duty::door_kept(duty.as_ref(), seat, was);
                     if let Some(p) = &intent { let _ = std::fs::remove_file(p); }
                     let _ = hangrestart::owe(duty.state_root(), seat, None);
                     return Err(why);
@@ -2606,10 +2810,17 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
         at_start: true,
         doc: "every seat's seat-health sensors, each `bones.seathealth.look_s`".to_owned(),
         body: Box::new(Tick {
+            owner_names: crate::wake::rest::owner_names(duty.global()),
             duty,
             fold,
             state,
             settings,
+            settings_gen: 1,
+            pass_seq: 0,
+            last_live_settings: None,
+            last_file_settings: None,
+            pane_settings_cache: BTreeMap::new(),
+            open_rows_cache: None,
             bind,
             pane: PaneWatch::default(),
             hang: HangWatch::default(),
@@ -3050,6 +3261,12 @@ mod working_pane_tests {
         std::fs::create_dir_all(root.join("seats")).unwrap();
         std::fs::create_dir_all(root.join("home/projects/p")).unwrap();
         std::fs::write(root.join("home/projects/p/made-up-session.jsonl"), "{}\n").unwrap();
+        let helpers = root.join("home/projects/p/made-up-session/subagents");
+        std::fs::create_dir_all(&helpers).unwrap();
+        for id in ["b1111111111111111", "c2222222222222222"] {
+            std::fs::write(helpers.join(format!("agent-{id}.meta.json")), r#"{"agentType": "builder", "description": "a lane", "model": "m-1"}"#).unwrap();
+            std::fs::write(helpers.join(format!("agent-{id}.jsonl")), format!("{}\n", json!({"type": "user", "timestamp": crate::record::epoch_ts(crate::record::now_epoch()).unwrap(), "message": {"content": "THE BRIEF"}}))).unwrap();
+        }
         std::fs::write(root.join("settings.json"), r#"{"bones.seathealth.look_s": 1, "seats.hang_confirm_s": 1, "seats.hang_proof_s": 2, "seats.hang_cpu_share": 0.3, "seats.hang_min_age_s": 0}"#).unwrap();
         let reg = crate::record::Register::new(root.join("seats"), root.join("seats")).with_global_dir(root.clone());
         let Value::Object(mut record) = json!({"seat": "toy-seat", "harness": "claude", "handle": "pane-a", "session": "made-up-session", "config_home": root.join("home")}) else { unreachable!() };
@@ -3106,7 +3323,12 @@ mod working_pane_tests {
             let _ = child.wait();
         }
         let evidence = std::fs::read_dir(root.join("hang-evidence")).map_or(0, |d| d.count());
+        let door = crate::helperdoor::read(&root.join("seats"), "toy-seat").expect("the hung end wrote no door for its helpers");
+        let named: Vec<&str> = door.helpers.iter().map(|h| h.id.as_str()).collect();
+        let turn = crate::helperdoor::first_turn(&door, &root.join("seats")).expect("the door says nothing of its helpers");
         let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(named, ["b1111111111111111", "c2222222222222222"], "{door:?}");
+        for id in named { assert!(turn.contains(id), "{id} is not carried into the start: {turn}"); }
         let restarted = restarted.expect("a hung toy agent was told to nobody");
         for says in ["@toy-seat hung at ", ", restarted ", " helpers were cut", "command", "sleep"] {
             assert!(restarted.contains(says), "{says}: {restarted}");
@@ -3523,7 +3745,9 @@ mod working_pane_tests {
         Arc::new(Mutex::new(ApiFold::new(duty.global(), settings.window_s, settings.checkpoint_every_s)))
     });
         let tick = Tick {
-            duty, fold, state: Arc::new(Mutex::new(SeatHealthState::default())), settings, bind,
+            owner_names: crate::wake::rest::owner_names(duty.global()),
+            duty, fold, state: Arc::new(Mutex::new(SeatHealthState::default())), settings, settings_gen: 1, pass_seq: 0,
+            last_live_settings: None, last_file_settings: None, pane_settings_cache: BTreeMap::new(), open_rows_cache: None, bind,
             pane: PaneWatch::default(), hang: HangWatch::default(), write: WriteWatch::default(), doubled: BTreeMap::new(), misplaced: None, rested_look: BTreeMap::new(),
             read_cache: HealthReadCache::default(), pane_cache: None, crash: Arc::new(Mutex::new(CrashWatch::default())), orca_since: None, orca_started_at: None,
             asked: Arc::default(),
@@ -3801,6 +4025,159 @@ mod working_pane_tests {
         assert_eq!(api_ev3["firing"], json!(false), "recovery turn must clear firing: {api_ev3:?}");
         assert!(crate::health::active_agy_signin_refusal(&root, &root, "seat-agy", &rec, 1 << 20).is_none());
         bones2.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pass_caches_preserve_live_expiry_and_screen_transitions() {
+        let root = std::env::temp_dir().join(format!("g5-healthtick-cache-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::create_dir_all(root.join(".state/seat-rest")).unwrap();
+        std::fs::create_dir_all(root.join("freeze")).unwrap();
+        let rest_dir = crate::lifecycle::rest_dir(&root);
+        let owners = vec!["owner-a".to_owned()];
+        let rec = Map::new();
+
+        // 1. Stat-cached rest & freeze holds still expire immediately at live `now` without file changes.
+        std::fs::write(
+            rest_dir.join("s-rest.json"),
+            json!({"v": 1, "seat": "s-rest", "by": "owner-a", "role": "owner", "at": 100.0, "until": 200.0, "ended": null, "because": "nap"}).to_string(),
+        ).unwrap();
+        let freeze_file = crate::lifecycle::freeze_path(&root, "freeze", "s-frz");
+        std::fs::create_dir_all(freeze_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &freeze_file,
+            json!({"seat": "s-frz", "until": 250.0}).to_string(),
+        ).unwrap();
+        let mut cache = HealthReadCache::default();
+        let now_wall = fleetd_infra::time::now_epoch() + 10.0;
+        let (r_open, _) = cache.seat_hold_cached(&root, &rest_dir, "s-rest", &rec, "freeze", &owners, 150.0, now_wall);
+        assert!(r_open.unwrap().is_some(), "rest open before until");
+        let (r_due, _) = cache.seat_hold_cached(&root, &rest_dir, "s-rest", &rec, "freeze", &owners, 200.0, now_wall);
+        assert!(r_due.unwrap().is_none(), "rest must expire immediately at live now");
+        let (f_open, _) = cache.seat_hold_cached(&root, &rest_dir, "s-frz", &rec, "freeze", &owners, 200.0, now_wall);
+        assert!(f_open.unwrap().is_some(), "freeze open before until");
+        let (f_due, _) = cache.seat_hold_cached(&root, &rest_dir, "s-frz", &rec, "freeze", &owners, 250.0, now_wall);
+        assert!(f_due.unwrap().is_none(), "freeze must expire immediately at live now");
+
+        // 2. Memoized screen_cache still advances stuck timer on unchanged screens, and RestedLook reacts on tail change.
+        let tail_cell = Arc::new(Mutex::new("stuck output
+no prompt here
+".to_owned()));
+        let tail_r = Arc::clone(&tail_cell);
+        let (bones, mut tick) = tick_over(&root, "unused");
+        tick.bind.pane = Some(Arc::new(move |_s, _r, _f| (Some(tail_r.lock().unwrap().clone()), None)));
+        let Value::Object(seat_rec) = json!({"seat": "devin-seat", "harness": "claude-native", "handle": "p1", "project": "fleet"}) else { unreachable!() };
+        let mut pass = Pass::default();
+        let e1 = tick.pane("devin-seat", &seat_rec, 1000.0, &mut pass).expect("first look");
+        assert_eq!(e1["firing"], json!(false));
+        assert!(tick.pane.screen_cache.contains_key("devin-seat"), "screen_cache populated");
+        let e2 = tick.pane("devin-seat", &seat_rec, 1700.0, &mut pass).expect("past pane_min_s");
+        assert_eq!(e2["firing"], json!(true), "unchanged cached screen must still fire past pane_min_s");
+
+        // RestedLook delegates screen memoization to PaneWatch::screen_cache and updates immediately when tail changes.
+        tick.pane.screen_cache.remove("devin-seat");
+        let h1 = tick.rested("devin-seat", "nap", &seat_rec, 2000.0, &pass);
+        assert_eq!(h1.iter().find(|e| e["sensor"] == "pane").unwrap()["live"], json!(false));
+        assert!(tick.pane.screen_cache.contains_key("devin-seat"), "rested must memoize via screen_cache");
+        let h2 = tick.rested("devin-seat", "nap", &seat_rec, 2100.0, &pass);
+        assert_eq!(h2.iter().find(|e| e["sensor"] == "pane").unwrap()["live"], json!(false));
+        *tail_cell.lock().unwrap() = "────────────────\n❯ \n────────────────\n".to_owned();
+        let h3 = tick.rested("devin-seat", "nap", &seat_rec, 2200.0, &pass);
+        assert_eq!(h3.iter().find(|e| e["sensor"] == "pane").unwrap()["live"], json!(true), "changed tail must update rested live");
+
+        // 3. open_rows_cache filters closed rows, reuses on unchanged Arc, and tracks new Arc updates.
+        let mk_rows = |status: &str| {
+            let mut m = BTreeMap::new();
+            let Value::Object(open) = json!({"id": "t/1", "status": status, "owner": "devin-seat", "refs": []}) else { unreachable!() };
+            let Value::Object(closed) = json!({"id": "t/2", "status": "closed", "owner": "devin-seat", "refs": []}) else { unreachable!() };
+            m.insert("t/1".to_owned(), Arc::new(open));
+            m.insert("t/2".to_owned(), Arc::new(closed));
+            Arc::new(m)
+        };
+        let rows_cell = Arc::new(Mutex::new(mk_rows("open")));
+        let rc = Arc::clone(&rows_cell);
+        tick.bind.tasks = Some(Arc::new(move || Ok(Arc::clone(&rc.lock().unwrap()))));
+        assert!(owed_index_cached(&tick.bind, &mut tick.open_rows_cache, 2200.0).unwrap().owes("devin-seat"));
+        assert_eq!(tick.open_rows_cache.as_ref().unwrap().1.len(), 1, "closed rows filtered out");
+        *rows_cell.lock().unwrap() = mk_rows("closed");
+        assert!(!owed_index_cached(&tick.bind, &mut tick.open_rows_cache, 2260.0).unwrap().owes("devin-seat"));
+
+        // 4. FolderPassCache agrees with uncached pane_belongs_elsewhere.
+        let mut fc = crate::duty::FolderPassCache::default();
+        assert_eq!(
+            tick.duty.pane_belongs_elsewhere("devin-seat", &seat_rec, "/tmp/other"),
+            tick.duty.pane_belongs_elsewhere_pass("devin-seat", &seat_rec, "/tmp/other", &mut fc),
+        );
+        bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_orca_waiting_skips_when_no_unknown_pane_and_queries_once_when_unknown() {
+        let root = std::env::temp_dir().join(format!("g5-healthtick-lazy-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+        let wc = Arc::clone(&wait_calls);
+        let tail_cell = Arc::new(Mutex::new("────────────────────────────────\n❯ \n────────────────────────────────\n".to_owned()));
+        let tr = Arc::clone(&tail_cell);
+        let clock = Arc::new(Mutex::new(1000.0_f64));
+        let clk = Arc::clone(&clock);
+
+        let bones = Bones::start(&root).unwrap();
+        let duty = Arc::new(SeatsDuty::new(&root, &root, Some(root.join("chat"))));
+        for (seat, handle) in [("seat-a", "h1"), ("seat-b", "h2")] {
+            let Value::Object(mut rec) = json!({"seat": seat, "harness": "claude-native", "handle": handle, "pane_host": "orca"}) else { unreachable!() };
+            crate::record::put_map(&duty.register(), seat, &mut rec).unwrap();
+        }
+        let bind = Bindings {
+            wall: Some(Arc::new(move || *clk.lock().unwrap())),
+            pane: Some(Arc::new(move |_s, _r, _f| (Some(tr.lock().unwrap().clone()), None))),
+            waiting: Some(Arc::new(move || {
+                wc.fetch_add(1, Ordering::SeqCst);
+                let mut m = BTreeMap::new();
+                m.insert("h1".to_owned(), crate::host::Waiting { words: "Approve tool?".to_owned(), since: 100.0 });
+                m.insert("h2".to_owned(), crate::host::Waiting { words: "Approve tool 2?".to_owned(), since: 100.0 });
+                Some(m)
+            })),
+            tasks: Some(Arc::new(|| Ok(Arc::new(BTreeMap::new())))),
+            census: Some(Arc::new(|| {
+                let mut c = crate::census::Census::default();
+                for (pid, seat, handle) in [(1001, "seat-a", "h1"), (1002, "seat-b", "h2")] {
+                    c.rows.push(crate::census::Row {
+                        pid, ppid: 1, starttime: 1000, comm: "claude".into(), kind: crate::census::Kind::Anthropic,
+                        cli: "claude", seat: Some(seat.to_owned()), home: None, attribution: "env", session: None,
+                        session_via: None, family_env: None, session_shared: false, harness_pid: None, cwd: None,
+                        pane: Some(handle.to_owned()), leader: None, parent_pid: None, headless: false, child: false,
+                    });
+                    c.by_seat.insert(seat.to_owned(), vec![pid]);
+                }
+                c
+            })),
+            ..Default::default()
+        };
+        mount(&bones, Arc::clone(&duty), bind).unwrap();
+        let wait_runs = |want: u64| {
+            crate::testwait::until("seat-health run", || bones.job(TICK).is_some_and(|j| j.runs >= want));
+        };
+
+        // Pass 1 (at_start): both seats at known idle composer -> `waiting` must NOT be queried.
+        wait_runs(1);
+        assert_eq!(wait_calls.load(Ordering::SeqCst), 0, "waiting() must be skipped when no seat has an unknown screen");
+
+        // Pass 2: both seats show an unknown page -> `waiting` must be queried ONCE for both seats.
+        *clock.lock().unwrap() = 1070.0;
+        *tail_cell.lock().unwrap() = "Unrecognized vendor modal screen\nno prompt here\n".to_owned();
+        let before = bones.job(TICK).unwrap().runs;
+        bones.ask(TICK).unwrap();
+        wait_runs(before + 1);
+        assert_eq!(wait_calls.load(Ordering::SeqCst), 1, "waiting() must be queried once across multiple unknown seats");
+        let asked = duty.pane_questions().expect("pane_questions read");
+        assert_eq!(asked.waiting.len(), 2, "both unknown seats must receive Orca waiting questions: {asked:?}");
+
+        bones.stop();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

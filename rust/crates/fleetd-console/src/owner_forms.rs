@@ -43,7 +43,6 @@ const FORMS: &[Form] = &[
     Form { key: "skill", page: "configs", path: "/configs", read: "/api/owner/skill", device: false, draw: skill },
     Form { key: "config", page: "configs", path: "/configs", read: "/api/owner/config", device: false, draw: config },
     Form { key: "store", page: "on-you", path: "/on-you", read: "/api/owner/store/review", device: false, draw: store_review },
-    Form { key: "inject", page: "whispers", path: "/whispers", read: "", device: false, draw: inject },
     Form { key: "reboot", page: "health", path: "/health", read: "/api/owner/reboot-plan", device: false, draw: reboot },
     Form { key: "break-glass", page: "landed", path: "/landed", read: "/api/owner/break-glass", device: true, draw: break_glass },
     Form { key: "furlough", page: "seats", path: "/seats", read: "/api/owner/furlough", device: false, draw: furlough },
@@ -63,9 +62,7 @@ pub(crate) fn href_of(query: &Map<String, Value>) -> Option<String> {
     // No account named is a new one; any other word without a value names nothing.
     let f = FORMS.iter().find(|f| query.contains_key(f.key) && (f.key == "account" || !qv(query, f.key).is_empty()))?;
     let mut to = href(f.key, qv(query, f.key));
-    for also in ["team_v", "roles"] {
-        if !qv(query, also).is_empty() { to = to.replace("#form", &format!("&{also}={}#form", qenc(qv(query, also)))); }
-    }
+    if !qv(query, "roles").is_empty() { to = to.replace("#form", &format!("&roles={}#form", qenc(qv(query, "roles")))); }
     Some(to)
 }
 
@@ -119,32 +116,56 @@ fn when(v: Option<&Value>) -> String {
 
 // -- Capacity ------------------------------------------------------------------------------------------------------------
 
+fn count(limit: Option<i64>) -> String { limit.map_or_else(|| "without a limit".to_owned(), |n| n.to_string()) }
+
+/// An agent's number is the one its door gives now; what is set is said beside it when another rule decides.
 fn cap(name: &str, now: &Value, _: &Map<String, Value>) -> String {
-    limit_form(name, now, &format!("How many helpers {} may run", esc(name)))
+    let (set, (from, _)) = (whole(now, "limit"), limit_source(name, sv(now, "source")));
+    let said = match (whole(now, "now"), set) {
+        (None, _) => format!("The limit is {}, from {from}. What it may run right now was not read.", count(set)),
+        (Some(n), Some(limit)) if n < limit => format!("Now {n}. The limit is {limit}, from {from}; the room of its account, its pace or helpers of the others hold it lower."),
+        (Some(n), Some(limit)) if n > limit => format!("Now {n}. The limit is {limit}, from {from}, and another rule stands above it."),
+        (Some(n), _) => format!("Now {n}, from {from}."),
+    };
+    limit_form(name, now, &format!("How many helpers {} may run", esc(name)), &said)
 }
 
+/// A family's number is one sum for all its agents (fleetd-planner capacity.rs `shared_word`); the other two are for each.
 fn family_cap(family: &str, now: &Value, _: &Map<String, Value>) -> String {
-    let title = format!("How many helpers each {} agent may run", esc(family));
-    limit_form(family, now, &title) + r#"<p class="sub">An agent with a limit of its own keeps that one.</p>"#
+    let (set, source) = (count(whole(now, "limit")), sv(now, "source"));
+    let said = if source.starts_with("the card of") {
+        format!("Now {set} for each of them, from the list of families. That number goes first: a limit set here changes nothing.")
+    } else if source.starts_with("subagent_cap.default") {
+        format!("No limit for all of them together is set. Now {set} for each of them, the limit set for every agent.")
+    } else {
+        format!("Now {set} for all of them together.")
+    };
+    limit_form(family, now, &format!("How many helpers all {} agents may run together", esc(family)), &said)
+        + r#"<p class="sub">An agent with a limit of its own keeps that one, and its helpers count here too.</p>"#
 }
 
-fn limit_form(name: &str, now: &Value, title: &str) -> String {
+fn limit_form(name: &str, now: &Value, title: &str, said: &str) -> String {
     let limit = whole(now, "limit");
-    let word = match now.get("word") { None | Some(Value::Null) => String::new(), Some(w) => format!(" You set {}.", esc(&val_str(w))) };
-    let (from, setting) = limit_source(name, sv(now, "source"));
+    let word = sv(now, "word");
+    let ends = word.split(':').find_map(|c| c.strip_prefix("valid_until=").or_else(|| c.strip_prefix("until="))).unwrap_or_default();
+    let ends = if ends.is_empty() { String::new() } else { format!(" The limit set for {} {} the end of {}.", esc(name), if sv(now, "source").contains(word) { "holds until" } else { "stopped at" }, esc(ends)) };
+    let out = if word.is_empty() { "" } else { r#"<button name="n" value="default" data-drop="until" formnovalidate>Take this limit out</button>"# };
+    let setting = limit_source(name, sv(now, "source")).1;
     let setting = if setting.is_empty() { String::new() } else { format!("<br><small>setting {setting}</small>") };
     format!(
-        r#"{}<h2>{title}</h2><p class="sub">Now {}, from {}.{word}{setting}</p><label>At most<input name="n" type="number" min="0" step="1" data-as="number" value="{}" required></label><label>Until the end of<input name="until" type="date"></label>{WHY}<button>Set the limit</button><button name="n" value="-1" data-as="number" formnovalidate>No limit</button><button name="n" value="default" data-drop="until" formnovalidate>Forget what I set</button>{END}"#,
-        form("/api/owner/capacity/set", &format!("cap:{name}"), &json!({"name": name})),
-        limit.map_or_else(|| "without a limit".to_owned(), |n| n.to_string()), esc(&from), limit.map_or_else(String::new, |n| n.to_string()),
+        r#"{}<h2>{title}</h2><p class="sub">{}{ends}{setting}</p><label>At most<input name="n" type="number" min="0" step="1" data-as="number" value="{}" required></label><label>Until the end of<input name="until" type="date"></label>{WHY}<button>Set the limit</button><button name="n" value="-1" data-as="number" formnovalidate>No limit</button>{out}{END}"#,
+        form("/api/owner/capacity/set", &format!("cap:{name}"), &json!({"name": name, "expected": now["version"]})),
+        esc(said), limit.map_or_else(String::new, |n| n.to_string()),
     )
 }
 
 fn limit_source(name: &str, source: &str) -> (String, &'static str) {
     if source.starts_with("subagent_cap.default") {
         ("the limit set for every agent".to_owned(), "subagent_cap.default")
+    } else if let Some(family) = source.strip_prefix("the card of ") {
+        (format!("the number of each {family} agent"), "")
     } else if let Some((family, _)) = source.strip_prefix("family ").and_then(|s| s.split_once(' ')) {
-        (format!("the limit set for every {family} agent"), "subagent_cap.by_family")
+        (format!("the limit set for all {family} agents together"), "subagent_cap.by_family")
     } else if source.starts_with("subagent_cap.by_family") {
         (format!("the limit set for {name}"), "subagent_cap.by_family")
     } else {
@@ -226,18 +247,11 @@ fn homes(_: &str, now: &Value, _: &Map<String, Value>) -> String {
 
 // -- Projects and models -------------------------------------------------------------------------------------------------
 
-fn project(name: &str, _: &Value, query: &Map<String, Value>) -> String {
+fn project(name: &str, _: &Value, _: &Map<String, Value>) -> String {
     let id = |what: &str| format!("project-{what}:{name}");
     let reason = r#"<label>Why<input name="reason" data-else="Changed on the console" placeholder="Optional"></label>"#;
-    let team = match qv(query, "team_v").parse::<u64>() {
-        Ok(v) => format!(
-            r#"{}<h3>Team</h3><p class="sub">An agent as NAME:ROLE:FAMILY. Separate several with commas.</p><label>Add<input name="add" data-as="list" placeholder="NAME:ROLE:FAMILY" autocapitalize="off"></label><label>Take off<input name="remove" data-as="list" placeholder="NAME" autocapitalize="off"></label><label>Change a role<input name="role" data-as="list" placeholder="NAME:ROLE" autocapitalize="off"></label>{reason}<button>Save the team</button>{END}"#,
-            form("/api/owner/projects/team", &id("team"), &json!({"name": name, "expect": v})),
-        ),
-        Err(_) => String::new(),
-    };
     format!(
-        r#"<h2>{}</h2><div class="presses">{}<h3>Light</h3><p class="sub">Yours stands over the measured one until you clear it.</p><label>Colour<select name="colour"><option value="green">Green</option><option value="yellow">Yellow</option><option value="orange">Orange</option><option value="red">Red</option><option value="clear">Clear mine</option></select></label>{reason}<button>Set the light</button>{END}{}<h3>How it ships</h3><p class="sub">Gated waits for the whole check. Fast lands first and is checked after, for the hours you give it.</p><label>Mode<select name="mode"><option value="gated">Gated</option><option value="fast">Fast</option></select></label><label>Hours, for fast<input name="hours" type="number" min="0" step="any" data-as="number"></label>{WHY}<button>Save</button>{END}{team}</div>"#,
+        r#"<h2>{}</h2><div class="presses">{}<h3>Light</h3><p class="sub">Yours stands over the measured one until you clear it.</p><label>Colour<select name="colour"><option value="green">Green</option><option value="yellow">Yellow</option><option value="orange">Orange</option><option value="red">Red</option><option value="clear">Clear mine</option></select></label>{reason}<button>Set the light</button>{END}{}<h3>How it ships</h3><p class="sub">Gated waits for the whole check. Fast lands first and is checked after, for the hours you give it.</p><label>Mode<select name="mode"><option value="gated">Gated</option><option value="fast">Fast</option></select></label><label>Hours, for fast<input name="hours" type="number" min="0" step="any" data-as="number"></label>{WHY}<button>Save</button>{END}</div>"#,
         esc(name), form("/api/owner/projects/state", &id("light"), &json!({"name": name})), form("/api/owner/ship/mode", &id("ship"), &json!({"project": name})),
     )
 }
@@ -353,7 +367,8 @@ fn modules(_: &str, now: &Value, _: &Map<String, Value>) -> String {
     let run = now.get("loo").unwrap_or(&Value::Null);
     let active = sv(run, "state") == "active";
     let idle = if active { " disabled" } else { "" };
-    let pieces: String = rows(now, "pieces").iter().map(|c| {
+    // A guard that is on is pressed on the Guards page; one switched off here still shows, so that he can put it back.
+    let pieces: String = rows(now, "pieces").iter().filter(|c| c.get("guard").and_then(Value::as_bool) != Some(true) || sv(c, "state") == "off").map(|c| {
         let (id, state) = (sv(c, "id"), sv(c, "state"));
         let act = if c.get("core").and_then(Value::as_bool) == Some(true) { r#"<p class="sub">Always on.</p>"#.to_owned() }
             else if c.get("switchable").and_then(Value::as_bool) == Some(true) { format!("<button{idle}>{}</button>", if state == "on" { "Turn it off" } else { "Turn it on" }) }
@@ -434,15 +449,6 @@ fn store_review(_: &str, now: &Value, _: &Map<String, Value>) -> String {
     format!(r#"<h2>Rules waiting for you</h2><p class="sub">{}</p>{list}"#, if all.is_empty() { "None." } else { "An approved rule holds for every agent it names from then on." })
 }
 
-fn inject(id: &str, _: &Value, _: &Map<String, Value>) -> String {
-    let act = |what: &str| form("/api/owner/inject/act", &format!("note-{what}:{id}"), &if what == "say" { json!({"id": id}) } else { json!({"id": id, "action": what}) });
-    let project = r#"<label>Only in one project<input name="project" placeholder="Empty: everywhere" autocapitalize="off"></label>"#;
-    format!(
-        r#"<h2>{}</h2><div class="presses">{}<h3>How often it is said</h3><label>Why<input name="reason" data-else="Changed on the console" placeholder="Optional"></label>{project}<button name="action" value="demote">Say it less</button><button name="action" value="undemote">Say it as before</button><button name="action" value="pin">Always say it</button><button name="action" value="retire" class="risky">Stop saying it</button>{END}{}<h3>Its words</h3><label>What agents read<textarea name="text" rows="3" required></textarea></label>{project}<button>Save the words</button>{END}{}<h3>What brings it up</h3><label>Words, with commas<input name="keywords" data-as="list" required></label>{project}<button>Save</button>{END}{}<h3>Whose it is</h3><label>Agent<input name="owner" data-else="-" placeholder="Empty: nobody's" autocapitalize="off"></label>{project}<button>Save</button>{END}</div>"#,
-        esc(id), act("say"), act("reword"), act("keywords"), act("rescope"),
-    )
-}
-
 fn reboot(_: &str, now: &Value, query: &Map<String, Value>) -> String {
     let plan = now.get("plan").unwrap_or(&Value::Null);
     let saved = sv(plan, "preset");
@@ -491,7 +497,7 @@ mod tests {
     /// Every word of the address the door's two pages answered to has a form here, on a page the console serves.
     #[test]
     fn every_form_of_the_old_door_has_a_page() {
-        let old = ["project", "model", "proposal", "tree", "cap", "declare", "tray", "piece", "skill", "account", "config", "toggle", "force", "dial", "reboot", "furlough", "task", "store", "inject", "modules", "homes", "session", "codex-reset"];
+        let old = ["project", "model", "proposal", "tree", "cap", "declare", "tray", "piece", "skill", "account", "config", "toggle", "force", "dial", "reboot", "furlough", "task", "store", "modules", "homes", "session", "codex-reset"];
         for key in old {
             let f = FORMS.iter().find(|f| f.key == key).unwrap_or_else(|| panic!("{key} has no page"));
             let page = crate::registry::page_by_key(f.page).unwrap_or_else(|| panic!("{key}: {} is no page", f.page));
@@ -503,9 +509,9 @@ mod tests {
 
     #[test]
     fn a_form_shows_what_stands_now_and_sends_back_the_version_it_showed() {
-        let html = open("capacity", json!({"cap": "seat-a"}), json!({"name": "seat-a", "limit": 3, "source": "the default", "word": null}));
+        let html = open("capacity", json!({"cap": "seat-a"}), json!({"name": "seat-a", "limit": 3, "now": 3, "source": "the default", "word": null}));
         assert!(html.contains(r#"value="3""#) && html.contains("Now 3, from the default"), "{html}");
-        let html = open("capacity", json!({"cap": "seat-a"}), json!({"limit": 1, "source": "subagent_cap.default=1"}));
+        let html = open("capacity", json!({"cap": "seat-a"}), json!({"limit": 1, "now": 1, "source": "subagent_cap.default=1"}));
         assert!(html.contains("from the limit set for every agent.<br><small>setting subagent_cap.default</small>") && !html.contains("default=1"), "{html}");
         let html = open("work", json!({"force": "task/1"}), json!({"row": "task/1", "owner": "seat-a"}));
         assert!(html.contains("Held by seat-a") && html.contains("&quot;expected&quot;:&quot;seat-a&quot;"), "{html}");

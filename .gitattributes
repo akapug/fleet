@@ -1,22 +1,22 @@
+# Hand-kept ledger rows, one JSON object a line, each named by its jsonl-key field (unique in the file: fleetd-front's words and routes tables read the duty rows by id and the routes by op). The jsonl-keyed merge driver merges them row by row: a row changed on one side takes that side, a deleted row stays deleted,
+# new rows append, and only one key changed differently on both sides is a conflict, named. `fab work install-guard --apply`
+# writes the driver (the live fleetd's land-door merge-file) into a clone's configuration, which all its worktrees share.
 ledger/duty*.jsonl merge=jsonl-keyed jsonl-key=id
 ledger/divergences.jsonl merge=jsonl-keyed jsonl-key=id
 ledger/routes-duty1.jsonl merge=jsonl-keyed jsonl-key=op
-ledger/tests/inventory.jsonl merge=jsonl-keyed jsonl-key=module
-# Settings parity allow-lists (fleetd-store settings_prior_parity.rs) and HARM-1 deny-path denominator:
-# one JSON object row per key/id, merged row by row by that driver, so disjoint additions
-# compose cleanly while same-key/id edits still fail closed.
-rust/crates/fleetd-store/tests/oracle/*-allowed-*.jsonl merge=jsonl-keyed jsonl-key=key
+ledger/rows.jsonl merge=jsonl-keyed jsonl-key=id fleet-bulk=ok
+# HARM-1 deny-path denominator:
+# one JSON object row per id, merged row by row by that driver, so disjoint additions
+# compose cleanly while same-id edits still fail closed.
 go/replay/harm1/deny-paths.jsonl merge=jsonl-keyed jsonl-key=id
-ledger/manifest.json land-regen land-regen-pin=prior_commit fleet-bulk=ok
-ledger/rows.jsonl land-regen fleet-bulk=ok
-ledger/SUMMARY.md land-regen fleet-bulk=ok
-# The carry log (ledger/carry.py at prior_carry.json's judged_to, the hand-moved pin) is regenerated the same way.
-ledger/prior_carry_log.jsonl land-regen fleet-bulk=ok
-# The porting ratchet has no committed baseline: checks/run's porting check classifies the base commit's own tree,
-# so ledger/port_state.json is neither committed nor regenerated (settings generated.never_tracked keeps it out).
-# Third-party source carried whole: rquickjs-sys 0.14.0's QuickJS engine, patched in place (rust/Cargo.toml
-# [patch.crates-io]). quickjs.c is upstream's one 2 MiB translation unit; splitting it is upstream's call, not
-# ours, so it is declared, not split.
+# The shipped settings catalogs (rust/crates/fleetd-store/src/settings/shipped_*.json) are one JSON object each, not rows:
+# no attribute here. fleetd land-door merge-file merges them setting by setting (fleetd-gates land/door/merge/keyed_json.rs); one setting changed two ways stays a conflict, named.
+# Each crate's test suites list their files, one `mod NAME;` line each. No attribute here: union kept a line that one side
+# had deleted when the other added beside it, and main did not build. The landing engine joins these lists itself, three ways
+# (the project's joins, `lines`: added on either side is in, deleted on either side is out). A plain git merge of two
+# neighbouring edits says conflict: keep the lines added by either side and drop those deleted by either.
+# Third-party source carried whole: rquickjs-sys 0.14.0's QuickJS engine, patched in place (rust/Cargo.toml [patch.crates-io]).
+# quickjs.c is upstream's one 2 MiB translation unit; splitting it is upstream's call, not ours, so it is declared, not split.
 rust/patched/rquickjs-sys/quickjs/quickjs.c fleet-bulk=ok
 rust/crates/fleetd-gates/src/commitguard/nevertrack.rs fleet-bulk=quotes
 rust/vendor/windows_aarch64_gnullvm/lib/libwindows.0.52.0.a fleet-bulk=ok
@@ -34,6 +34,4 @@ rust/vendor/windows-sys/src/Windows/Wdk/System/SystemServices/mod.rs fleet-bulk=
 rust/vendor/** linguist-vendored
 rust/patched/** linguist-vendored
 go/client/** linguist-vendored
-# The classify census holds whole settings documents: git grep must say "Binary file ... matches" instead of printing 12 MB on one line.
-ledger/classify/*.v -diff
 rust/crates/fleetd-fab/src/engine.rs fleet-bulk=ok

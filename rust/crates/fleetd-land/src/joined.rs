@@ -105,7 +105,7 @@ fn no_command(answer: &Answer) -> bool {
 /// So many suspects are named in the line that says main is red.
 const NAMED: usize = 8;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Builds {
     read_to: u64,
     pub line: Vec<LandedRef>,
@@ -405,6 +405,7 @@ mod tests {
             started_ms: n as u64,
             ended_ms: n as u64,
             core_ms: 1,
+            tests_ms: 0,
         }
     }
 

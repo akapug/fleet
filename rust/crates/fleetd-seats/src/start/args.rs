@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 /// The permission flag and the setting that gives its value (`PERMISSION_FLAG`, `PERMISSION_KEY`).
 pub const PERMISSION_FLAG: &str = "--permission-mode";
 pub const PERMISSION_KEY: &str = "seat.launch_permission_mode";
+/// Claude Code's flag for the tool rules it does not ask about, in both its spellings.
+const ALLOW_FLAGS: [&str; 2] = ["--allowedTools", "--allowed-tools"];
 /// The effort launch flag (`claude --effort <level>`): sets the session's initial effort level without writing
 /// `settings.json` and without blocking interactive `/effort` (unlike `CLAUDE_CODE_EFFORT_LEVEL`).
 pub const EFFORT_FLAG: &str = "--effort";
@@ -40,6 +42,8 @@ pub struct Args {
     pub adopted: Vec<String>,
     /// The permission mode to say when the line says none.
     pub permission: String,
+    /// The tool rules a line in `dontAsk` allows (`seat.dont_ask_tools`), said with the mode; empty for any other mode.
+    pub allowed: Vec<String>,
     /// The model chosen by the caller / start_model / record / family chain (None when none applies).
     pub chosen: Option<String>,
     /// The `--effort` level to pass (caller `--effort`, record `effort`, or `seats.role_traits` `effort` trait).
@@ -56,7 +60,7 @@ pub struct Args {
 }
 
 pub fn claude_args(args: Args) -> Vec<String> {
-    let Args { exe, adopted, permission, chosen, effort, replace_effort, name, resume, extra } = args;
+    let Args { exe, adopted, permission, allowed, chosen, effort, replace_effort, name, resume, extra } = args;
     let mut adopted = adopted;
     let mut extra = extra;
     let mut literal: Vec<String> = Vec::new();
@@ -98,6 +102,11 @@ pub fn claude_args(args: Args) -> Vec<String> {
     let mut words: Vec<String> = std::iter::once(exe).chain(adopted.iter().cloned()).collect();
     let mut said: Vec<String> = adopted.iter().cloned().chain(extra.iter().cloned()).collect();
     if !said.iter().any(|w| w == PERMISSION_FLAG || w == "--dangerously-skip-permissions") {
+        // It takes every word up to the next flag, so the mode follows it, never the first message. A line's own list stands.
+        if !allowed.is_empty() && !said.iter().any(|w| ALLOW_FLAGS.iter().any(|f| w.strip_prefix(f).is_some_and(|r| r.is_empty() || r.starts_with('=')))) {
+            words.push(ALLOW_FLAGS[0].to_owned());
+            words.extend(allowed);
+        }
         words.extend([PERMISSION_FLAG.to_owned(), permission]);
     }
     if let Some(model) = chosen {

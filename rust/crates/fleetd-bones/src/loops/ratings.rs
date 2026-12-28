@@ -55,8 +55,8 @@ impl Default for LoopsSettings {
             long_days: 7.0,
             stale_multiple: 3.0,
             hand_join_s: 3600.0,
-            lock_wait: Duration::from_secs(5),
-            lock_poll: Duration::from_millis(10),
+            lock_wait: crate::settings::OUTCOMES_LOCK_WAIT,
+            lock_poll: crate::settings::OUTCOMES_LOCK_POLL,
         }
     }
 }
@@ -968,22 +968,25 @@ fn parse_setting_secs(v: &Value) -> Option<f64> {
     }
 }
 
-/// Read the four `heal.loops.*` settings from the flat settings map, falling back to named defaults.
+/// Short rating window in hours for `fleet q loops`.
+const LOOPS_SHORT_H: f64 = 24.0;
+/// Long rating window in days for `fleet q loops`.
+const LOOPS_LONG_DAYS: f64 = 7.0;
+/// Multiple of loop cadence before a quiet loop reads stale.
+const LOOPS_STALE_MULTIPLE: f64 = 3.0;
+/// Seconds within which hand-run events join an automated loop run.
+const LOOPS_HAND_JOIN_S: f64 = 3600.0;
+
+/// Build loop rating settings with the shipped constants and lock timing.
 pub fn settings_from(
-    values: &Map<String, Value>,
+    _values: &Map<String, Value>,
     (lock_wait, lock_poll): (Duration, Duration),
 ) -> LoopsSettings {
-    let get = |key: &str| {
-        values
-            .get(key)
-            .and_then(parse_setting_secs)
-            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64(key))
-    };
     LoopsSettings {
-        short_h: get("heal.loops.short_h"),
-        long_days: get("heal.loops.long_days"),
-        stale_multiple: get("heal.loops.stale_multiple"),
-        hand_join_s: get("heal.loops.hand_join_s"),
+        short_h: LOOPS_SHORT_H,
+        long_days: LOOPS_LONG_DAYS,
+        stale_multiple: LOOPS_STALE_MULTIPLE,
+        hand_join_s: LOOPS_HAND_JOIN_S,
         lock_wait,
         lock_poll,
     }
@@ -1038,7 +1041,7 @@ impl Loops {
     pub fn settings(&self) -> LoopsSettings {
         let Some(live) = &self.live else { return self.settings.clone() };
         let now = live.now();
-        let mut s = settings_from(&now.values, (now.outcomes_lock_wait, now.outcomes_lock_poll));
+        let mut s = settings_from(&now.values, (crate::settings::OUTCOMES_LOCK_WAIT, crate::settings::OUTCOMES_LOCK_POLL));
         s.long_days = s.long_days.min(self.settings.long_days);
         s
     }

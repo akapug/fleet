@@ -9,7 +9,7 @@ use super::lead;
 use super::meter::{self, Meter, MeterArgs};
 use super::ports::{ActClose, RoomPost, TaskDoor};
 use super::shared::{
-    announce_exit, over, override_doc, project_root, shell_quote, state_dir_path, trunk_of, RC_REFUSED, RC_USAGE,
+    announce_exit, override_doc, project_root, shell_quote, state_dir_path, trunk_of, RC_REFUSED, RC_USAGE,
 };
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use serde_json::Value;
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Usage text for `fleet land`.
-const USAGE: &str = "usage: %s enter [--request N] [--because REASON]\n       %s undo NAME WHY\n       %s giveup LANE WHY\n       %s round [--repo DIR]\n       %s read SHA [WORDS | --no WHY]\n       %s yes SHA\n       %s unread\n       %s heads\n       %s may [FOLDER]\n       %s danger PROJECT.json PATH...\n       %s out REPO.json CHANGE [LOG]\n       %s meter [--json] [--repo DIR]\n       %s lease pass|release ...\n       %s export-check [COMMIT [WAIT_S]] [--base SHA] [--checked | --part=graph]\nPuts committed work on main (`enter`), takes a landing out (`undo`), gives up a refused lane (`giveup`), starts the next behind-main round now (`round`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or reads the land meter (`meter`).";
+const USAGE: &str = "usage: %s where SHA|LANE...   (is it on main, live, taken out, tested)\n       %s enter [--request N] [--because REASON]\n       %s undo NAME WHY\n       %s giveup LANE WHY\n       %s round [--repo DIR]\n       %s read SHA [WORDS | --no [--not-live] WHY]\n       %s yes SHA\n       %s unread\n       %s heads\n       %s may [FOLDER]\n       %s danger PROJECT.json PATH...\n       %s out REPO.json CHANGE [LOG]\n       %s meter [--json] [--repo DIR]\n       %s lease pass|release ...\n       %s export-check [COMMIT [WAIT_S]] [--base SHA] [--checked | --part=graph]\nSays where a change stands (`where`), puts committed work on main (`enter`), takes a landing out (`undo`), gives up a refused lane (`giveup`), starts the next behind-main round now (`round`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or reads the land meter (`meter`).";
 
 /// Flags that only belonged to the removed plain `fleet land [--apply]` command.
 const OLD_PLAIN_FLAGS: [&str; 6] = ["--apply", "--repo", "--fix", "--via-fabd", "--json", "--past-jam"];
@@ -149,6 +149,7 @@ pub struct LandDuty {
     tasks: Option<Arc<dyn TaskDoor>>,
     room_post: Option<Arc<dyn RoomPost>>,
     act_close: Option<Arc<dyn ActClose>>,
+    pub(super) holds: Option<Arc<super::ports::Holds>>,
     claims_root: PathBuf,
     git_env: Arc<[(String, String)]>,
     env_overrides: Arc<[(String, Option<String>)]>,
@@ -187,6 +188,7 @@ impl LandDuty {
             tasks: None,
             room_post: None,
             act_close: None,
+            holds: None,
             claims_root: fleet_home.join("_global"),
             git_env: Arc::from([]),
             env_overrides: Arc::from([]),
@@ -244,9 +246,16 @@ impl LandDuty {
         lead::tell_read(&self.fleet_home, &self.fab_home, self.room_post.as_ref(), root, text)
     }
 
-    pub(in crate::land) fn close_acts(&self, room: &str, project: &str, lane: &str, sha: &str) -> Result<(), String> {
+    pub(in crate::land) fn close_acts(&self, room: &str, project: &str, lane: &str, sha: &str, by: &str) -> Result<(), String> {
         match &self.act_close {
-            Some(close) => close.close(room, project, lane, sha),
+            Some(close) => close.close(room, project, lane, sha, by),
+            None => Ok(()),
+        }
+    }
+
+    pub(in crate::land) fn close_reads(&self, room: &str, seat: &str, sha: &str) -> Result<(), String> {
+        match &self.act_close {
+            Some(close) => close.close_reads(room, seat, sha),
             None => Ok(()),
         }
     }
@@ -338,6 +347,12 @@ impl LandDuty {
         self
     }
 
+    /// The service keeping a change from going live on its reader's word (land::ports).
+    pub fn with_holds(mut self, holds: Arc<super::ports::Holds>) -> LandDuty {
+        self.holds = Some(holds);
+        self
+    }
+
     /// Read leases from the custody book of `global`, the front's own global dir.
     pub fn with_claims_root(mut self, global: &Path) -> LandDuty {
         self.claims_root = global.to_owned();
@@ -396,11 +411,9 @@ impl LandDuty {
             return CliAnswer::out(0, vec![LANDPROJ_NO_TIMER.to_owned()]);
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-        let fleet = override_doc(&self.fleet_home);
-        let num = |key: &str, default: i64, min: i64, max: i64| {
-            over(&fleet, key, now).and_then(Value::as_i64).filter(|n| (min..=max).contains(n)).unwrap_or(default)
-        };
-        let (bound, interval) = (num("landproj.stale_after_s", 600, 60, 86_400), num("land.meter.every_s", 120, 30, 3600));
+        const STALE_AFTER_S: i64 = 600;
+        const METER_EVERY_S: i64 = 120;
+        let (bound, interval) = (STALE_AFTER_S, METER_EVERY_S);
         let (mut report, mut pass_age) = (None, None);
         let (ok, why) = match self.measured() {
             Err(_) => (false, "no measured checkout (land.meter.repo and keeper_lag.repo are empty and no release tree names its home repository), so there is no land view to read".to_owned()),
@@ -482,7 +495,7 @@ impl LandDuty {
         use super::pushhook::export::{self, ExportDecision, ExportLists, GraphJobResult};
         use super::pushhook::reach::FactsCache;
         let cwd = match check_lane(cwd.to_owned()) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
-        let bounds = super::pushhook::GitBounds::load(&self.fab_home);
+        let bounds = super::pushhook::GitBounds::default();
         let mut positional = Vec::new();
         let mut base: Option<&str> = None;
         let mut it = rest.iter();
@@ -545,25 +558,7 @@ impl LandDuty {
                 },
             };
         }
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        let place_s = over(&overrides, export::PLACE_KEY, at)
-            .and_then(Value::as_i64)
-            .filter(|n| (1..=3600).contains(n))
-            .unwrap_or(300) as u64;
-        let gate_priority = over(&overrides, export::GATE_PRIORITY_KEY, at)
-            .and_then(Value::as_str)
-            .unwrap_or("p0");
-        let priority = over(&overrides, export::PRIORITY_KEY, at)
-            .and_then(Value::as_str)
-            .unwrap_or(export::PRIORITY_GATE);
-        let ask = export::GraphJobAsk {
-            wait_s,
-            place_s,
-            priority: export::job_priority(priority, gate_priority),
-        };
+        let ask = export::GraphJobAsk { wait_s, place_s: export::PLACE_WAIT_S, priority: Some(export::GATE_PRIORITY.into()) };
         let dec = export::export_check_push(
             &cwd,
             &slot_dir,
@@ -722,14 +717,7 @@ impl Duty for LandDuty {
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &["land", "gate", "landproj"]
-    }
-
-    /// A gate that submits hands its caller's FAB_EXCLUDE_HOSTS and FAB_BOOKING to the fab client, as `fab test` reads
-    /// them from its shell (the latter is what USAGE's `--booking ID` line calls "the same for every job of the shell").
-    fn caller_env(&self, request: &serde_json::Map<String, Value>) -> &'static [&'static str] {
-        let gate = fleetd_infra::duty::words(request).is_some_and(|w| w.first().map(String::as_str) == Some("gate") && crate::gate_run::submits(&w[1..]));
-        if gate { &[crate::gate_run::EXCLUDE_HOSTS, crate::gate_run::BOOKING] } else { &[] }
+        &["land", "landproj"]
     }
 
     fn writes(&self, op: &str) -> Option<Writes> {
@@ -743,7 +731,7 @@ impl Duty for LandDuty {
                 Some("land") => match words.get(1).map(String::as_str) {
                     Some("lease") => crate::land_lease::writes(&words[2..]),
                     Some("meter") => !fleetd_infra::argv::asks_help(&words[2..]),
-                    Some("heads" | "danger" | "out" | "may") => false,
+                    Some("where" | "heads" | "danger" | "out" | "may") => false,
                     _ => true,
                 },
                 _ => true,
@@ -765,6 +753,7 @@ impl Duty for LandDuty {
                     return Ok(self.lease(&words[2..], call).to_value());
                 }
                 match words.get(1).map(String::as_str) {
+                    Some("where") => return Ok(super::where_is::say(&self.fleet_home, &words[2..]).to_value()),
                     Some("enter") => return Ok(self.next_enter(&words[2..], call, caller).to_value()),
                     Some("read") => return Ok(self.next_read(&words[2..], call, caller).to_value()),
                     Some("yes") => return Ok(self.next_yes(&words[2..], call, caller)),
@@ -805,30 +794,6 @@ impl Duty for LandDuty {
                 Ok(self.answer_checked(&words[1..], &cwd, seat, &check_lane, unbound).to_value())
             }
             Some("landproj") => Ok(self.landproj(&words[1..]).to_value()),
-            Some("gate") => {
-                // `fab gate` (gate_run.rs): its run, joins and imports work in the caller's checkout, so the request names it;
-                // compact, find and qualify read the ledger alone.
-                let cwd = call.request.get("cwd").and_then(Value::as_str).filter(|c| Path::new(c).is_absolute()).map(PathBuf::from);
-                let needs_cwd = !matches!(words.get(1).map(String::as_str), Some("compact" | "find" | "qualify" | "-h" | "--help" | "help"));
-                let cwd = match cwd {
-                    Some(c) => c,
-                    None if needs_cwd => return Err(Refusal::with("invalid_request", "fab gate needs the caller's absolute working directory (cwd)")),
-                    None => PathBuf::from("/"),
-                };
-                let Some(tools) = crate::gate_run::GateTools::of_release() else {
-                    return Err(Refusal::with("unavailable", "fab gate: this front cannot name its own release (current_exe)"));
-                };
-                let ctx = crate::gate_run::Ctx {
-                    fleet_home: &self.fleet_home,
-                    fab_home: &self.fab_home,
-                    cwd: &cwd,
-                    seat: caller.get("name").and_then(Value::as_str),
-                    tools: &tools,
-                    exclude_hosts: call.request.get("env").and_then(|env| env.get(crate::gate_run::EXCLUDE_HOSTS)).and_then(Value::as_str),
-                    booking: call.request.get("env").and_then(|env| env.get(crate::gate_run::BOOKING)).and_then(Value::as_str),
-                };
-                Ok(crate::gate_run::answer(&ctx, &words[1..]).to_value())
-            }
             _ => Err(Refusal::new("unsupported_operation")),
         }
     }

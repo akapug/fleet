@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +22,7 @@ import (
 	"time"
 
 	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/ownkey"
 	"github.com/akapug/fleet/client/internal/proto"
 	"github.com/akapug/fleet/client/internal/seatkey"
 	"github.com/akapug/fleet/client/internal/sock"
@@ -281,6 +281,64 @@ func cliFinishEnd(answer cliAnswer, end string) int {
 	return answer.RC
 }
 
+const isolatedChdirSh = `cd "$1" && shift && exec "$@"`
+
+// hasIsolatedInnerChdir reports whether argv is a fleetd isolated OS-user launcher wrapper
+// (`<launcher> -n -u <user> -- <fleetd> seat-exec ... --chdir <dir> ... -- <cmd...>` or the legacy
+// `env -i K=V... /bin/sh -c 'cd "$1" && shift && exec "$@"' sh <dir> <cmd...>`)
+// that changes directory inside the target principal after switching UID.
+func hasIsolatedInnerChdir(argv []string) bool {
+	if len(argv) < 11 || argv[1] != "-n" || argv[2] != "-u" || argv[4] != "--" {
+		return false
+	}
+	if argv[6] == "seat-exec" {
+		hasChdir := false
+		for pos := 7; pos < len(argv); {
+			switch argv[pos] {
+			case "--":
+				return hasChdir && pos+1 < len(argv)
+			case "--chdir":
+				if pos+1 >= len(argv) || argv[pos+1] == "" {
+					return false
+				}
+				hasChdir = true
+				pos += 2
+			case "--uid", "--env":
+				if pos+1 >= len(argv) {
+					return false
+				}
+				pos += 2
+			default:
+				return false
+			}
+		}
+		return false
+	}
+	if len(argv) < 13 || argv[5] != "env" || argv[6] != "-i" {
+		return false
+	}
+	pos := 7
+	for pos < len(argv) && strings.Contains(argv[pos], "=") && !strings.HasPrefix(argv[pos], "/") {
+		pos++
+	}
+	return pos+5 < len(argv) &&
+		argv[pos] == "/bin/sh" &&
+		argv[pos+1] == "-c" &&
+		argv[pos+2] == isolatedChdirSh &&
+		argv[pos+3] == "sh" &&
+		argv[pos+4] != ""
+}
+
+// execOuterCwd returns the directory cliExec should enter before exec'ing argv.
+// For an isolated OS-user start whose inner wrapper already cd's after switching UID,
+// use neutral "/" so the caller never needs permission to traverse a 0700 principal home.
+func execOuterCwd(argv []string, cwd string) string {
+	if cwd != "" && filepath.IsAbs(cwd) && hasIsolatedInnerChdir(argv) {
+		return "/"
+	}
+	return cwd
+}
+
 // cliExec becomes the program fleetd named, in this pane, and returns only on failure.
 func cliExec(answer cliAnswer) {
 	spec := answer.Exec
@@ -293,8 +351,8 @@ func cliExec(answer cliAnswer) {
 		fmt.Fprintln(os.Stderr, "fleet:", err)
 		os.Exit(127)
 	}
-	if spec.Cwd != "" {
-		if err := os.Chdir(spec.Cwd); err != nil {
+	if cwd := execOuterCwd(spec.Argv, spec.Cwd); cwd != "" {
+		if err := os.Chdir(cwd); err != nil {
 			fmt.Fprintln(os.Stderr, "fleet:", err)
 			os.Exit(1)
 		}
@@ -459,11 +517,6 @@ func serveRestoreAsk(words []string, call routeCall) routeOutcome {
 	return routeOutcome{served: true, exit: cliFinishEnd(answer, restoreLaunchEnd(words))}
 }
 
-var launchSeatName = regexp.MustCompile(`\A[A-Za-z0-9._-]{1,64}\z`)
-
-// launchKeyDir is where each seat's enrolled key file lives under the fleet global dir (fleetd setting seats.key_dir's default).
-const launchKeyDir = "keys"
-
 // serveLaunch is `fleet launch --seat S`. A pane host starts a native seat with no key in its environment (Orca's pane command
 // is `fleet launch --seat S -- ...`), so with FLEETD_KEY_FILE unset the seat's own key file is the caller's: fleetd starts a
 // seat only for itself or a seats.manage holder, and that key names the seat.
@@ -474,8 +527,7 @@ func serveLaunch(args []string, call routeCall) routeOutcome {
 	if os.Getenv("FLEETD_KEY_FILE") == "" {
 		if seat := launchSeat(args); seat != "" {
 			if global, err := envhome.GlobalDir(); err == nil {
-				path := filepath.Join(global, launchKeyDir, seat+".json")
-				if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				if path := ownkey.Of(global, seat); path != "" {
 					os.Setenv("FLEETD_KEY_FILE", path)
 				}
 			}
@@ -500,7 +552,7 @@ func launchSeat(args []string) string {
 			}
 			value = args[i+1]
 		}
-		if launchSeatName.MatchString(value) {
+		if ownkey.SeatName.MatchString(value) {
 			return value
 		}
 		return ""

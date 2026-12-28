@@ -12,9 +12,6 @@
 //!     `proxydrift.short_clear_ratio`.
 //!   - cache: a window of `proxydrift.min_calls` calls with input whose hit rate is more than `proxydrift.cache_drop_points`
 //!     under the baseline's.
-//!   - collector: the newest ledger request of a `proxydrift.collector_providers` seat more than `proxydrift.collector_lag_s`
-//!     ahead of the collector's newest row (`proxydrift.collector_dir`); when `proxydrift.remedy_enabled`, one
-//!     `proxydrift.collector_unit` start, and a row if it did not hold.
 //!
 //! WHEN AND HOW IT SAYS SO. Every pass once `proxydrift.every_s` has passed since the rung last ran. One row per (seat, kind)
 //! transition into alarm and one when it clears, to `proxydrift.room` through the pass's notice door when
@@ -27,13 +24,60 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const KEY: &str = "proxy_drift";
+/// Minimum seconds between drift-rung evaluations across proxywatch passes.
+const EVERY_S: f64 = 300.0;
+/// Bucket width (seconds) for folding per-seat proxy-usage request counters.
+const BUCKET_S: i64 = 300;
+/// Recent evaluation window (seconds) for 429-share and cache-hit drift.
+const WINDOW_S: f64 = 3600.0;
+/// Prior baseline window (seconds) immediately preceding the recent window.
+const BASELINE_S: f64 = 86_400.0;
+/// Minimum calls required in a window before judging 429 or cache-hit drift.
+const MIN_CALLS: f64 = 200.0;
+/// Own-429 share floor (%) below which no rising alarm triggers regardless of baseline.
+const RATE429_FLOOR_PCT: f64 = 5.0;
+/// Multiple of baseline own-429 share required to trigger a rising 429 alarm.
+const RATE429_FACTOR: f64 = 2.0;
+/// Steady own-429 share ceiling (%) that triggers an alarm regardless of baseline.
+const ERR_SHARE_CEILING: f64 = 15.0;
+/// Percentage-point drop in cache-hit rate under baseline required to alarm.
+const CACHE_DROP_POINTS: f64 = 2.0;
+/// Substrings in failed response bodies that classify an error as upstream overload.
+const OVERLOAD_PATTERNS: [&str; 2] = ["overload", "temporarily unavailable"];
+/// Short evaluation window (seconds) for upstream-overload alarms.
+const OVERLOAD_WINDOW_S: f64 = 900.0;
+/// Minimum upstream-overload share (%) before raising a rising overload alarm.
+const OVERLOAD_FLOOR_PCT: f64 = 10.0;
+/// Steady upstream-overload share ceiling (%) that alarms regardless of baseline.
+const OVERLOAD_CEILING_PCT: f64 = 25.0;
+/// Request latency threshold (ms) above which a call counts as a hang.
+const HANG_MS: f64 = 120_000.0;
+/// HTTP status codes counted as hangs regardless of latency.
+const HANG_STATUSES: [i64; 3] = [499, 408, 504];
+/// Short evaluation window (seconds) for hang and slow-TTFT alarms.
+const HANG_WINDOW_S: f64 = 900.0;
+/// Minimum hang share (%) before raising a rising hang alarm.
+const HANG_FLOOR_PCT: f64 = 3.0;
+/// Steady hang share ceiling (%) that alarms regardless of baseline.
+const HANG_CEILING_PCT: f64 = 10.0;
+/// Time-to-first-token threshold (ms) above which a timed call counts as slow.
+const TTFT_MS: f64 = 20_000.0;
+/// Minimum slow-TTFT share (%) before raising a rising TTFT alarm.
+const TTFT_FLOOR_PCT: f64 = 5.0;
+/// Steady slow-TTFT share ceiling (%) that alarms regardless of baseline.
+const TTFT_CEILING_PCT: f64 = 25.0;
+/// Minimum calls in a short window before raising a new short-window alarm.
+const SHORT_MIN_CALLS: f64 = 20.0;
+/// Minimum matching hits in a short window before raising a new short-window alarm.
+const SHORT_MIN_HITS: f64 = 5.0;
+/// Multiple of baseline share required to trigger a rising short-window alarm.
+const SHORT_FACTOR: f64 = 3.0;
+/// Hysteresis multiplier of the alarm bar below which a held short-window alarm clears.
+const SHORT_CLEAR_RATIO: f64 = 0.5;
 const RATE: &str = "429";
 const CACHE: &str = "cache";
-const COLLECTOR: &str = "collector";
-const COLLECTOR_SEAT: &str = "morph-eval-collect";
 const RISING: &str = "rising";
 const CEILING: &str = "ceiling";
-const TAIL_BYTES: u64 = 65536;
 const CALLS: usize = 0;
 const OWN429: usize = 1;
 const WITH_INPUT: usize = 2;
@@ -44,12 +88,12 @@ const HANG: usize = 6;
 const TTFT_SLOW: usize = 7;
 const TTFT_SEEN: usize = 8;
 type Slots = [f64; 9];
-/// The short-window rules: kind, counted slot, out-of slot, window, floor and ceiling settings, what a counted call did.
-const SHORT: [(&str, usize, usize, &str, &str, &str, &str); 3] = [
-    ("overload", OVERLOAD, CALLS, "proxydrift.overload_window_s", "proxydrift.overload_floor_pct", "proxydrift.overload_ceiling_pct",
+/// The short-window rules: kind, counted slot, out-of slot, window, floor, ceiling, what a counted call did.
+const SHORT: [(&str, usize, usize, f64, f64, f64, &str); 3] = [
+    ("overload", OVERLOAD, CALLS, OVERLOAD_WINDOW_S, OVERLOAD_FLOOR_PCT, OVERLOAD_CEILING_PCT,
      "were refused by an overloaded upstream"),
-    ("hang", HANG, CALLS, "proxydrift.hang_window_s", "proxydrift.hang_floor_pct", "proxydrift.hang_ceiling_pct", "hung"),
-    ("ttft", TTFT_SLOW, TTFT_SEEN, "proxydrift.hang_window_s", "proxydrift.ttft_floor_pct", "proxydrift.ttft_ceiling_pct",
+    ("hang", HANG, CALLS, HANG_WINDOW_S, HANG_FLOOR_PCT, HANG_CEILING_PCT, "hung"),
+    ("ttft", TTFT_SLOW, TTFT_SEEN, HANG_WINDOW_S, TTFT_FLOOR_PCT, TTFT_CEILING_PCT,
      "waited too long for a first token"),
 ];
 
@@ -57,7 +101,6 @@ fn head(kind: &str) -> &'static str {
     match kind {
         RATE => "PROXY-429",
         CACHE => "PROXY-CACHE",
-        COLLECTOR => "MORPH-COLLECTOR-STALE",
         "overload" => "PROXY-OVERLOAD",
         "hang" => "PROXY-HANG",
         _ => "PROXY-TTFT",
@@ -66,14 +109,6 @@ fn head(kind: &str) -> &'static str {
 
 fn why_words(w: &str) -> &'static str {
     if w == CEILING { "steady high (ceiling)" } else { "rising vs baseline" }
-}
-
-fn n(s: &Settings, key: &str, shipped: f64) -> f64 {
-    s.number(key).filter(|x| x.is_finite()).unwrap_or(shipped)
-}
-
-fn on(s: &Settings, key: &str) -> bool {
-    s.get(key) != Value::Bool(false)
 }
 
 fn iso(at: Option<f64>) -> String {
@@ -90,55 +125,40 @@ fn utc_day(at: f64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-struct Rules {
-    overload: Vec<String>,
-    hang_ms: f64,
-    hang_statuses: BTreeSet<i64>,
-    ttft_ms: f64,
-}
-
-impl Rules {
-    fn of(s: &Settings) -> Rules {
-        Rules { overload: s.words("proxydrift.overload_patterns").iter().map(|w| w.to_lowercase()).filter(|w| !w.trim().is_empty()).collect(),
-                hang_ms: n(s, "proxydrift.hang_ms", 120_000.0), ttft_ms: n(s, "proxydrift.ttft_ms", 20_000.0),
-                hang_statuses: s.words("proxydrift.hang_statuses").iter().filter_map(|w| w.trim().parse().ok()).collect() }
+fn count_row(slots: &mut Slots, row: &Value) {
+    slots[CALLS] += 1.0;
+    let failed = row["failed"].as_bool().unwrap_or(false);
+    let fail = row["fail"].as_object().filter(|_| failed);
+    let status = fail.and_then(|f| f.get("status_code")).and_then(Value::as_i64);
+    let overload = fail.is_some_and(|f| {
+        let body = match f.get("body") {
+            Some(Value::String(t)) => t.to_lowercase(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string().to_lowercase(),
+        };
+        OVERLOAD_PATTERNS.iter().any(|w| body.contains(*w))
+    });
+    if overload {
+        slots[OVERLOAD] += 1.0;
+    } else if status == Some(429) {
+        slots[OWN429] += 1.0;
     }
-
-    fn count(&self, slots: &mut Slots, row: &Value) {
-        slots[CALLS] += 1.0;
-        let failed = row["failed"].as_bool().unwrap_or(false);
-        let fail = row["fail"].as_object().filter(|_| failed);
-        let status = fail.and_then(|f| f.get("status_code")).and_then(Value::as_i64);
-        let overload = fail.is_some_and(|f| {
-            let body = match f.get("body") {
-                Some(Value::String(t)) => t.to_lowercase(),
-                Some(Value::Null) | None => String::new(),
-                Some(other) => other.to_string().to_lowercase(),
-            };
-            self.overload.iter().any(|w| body.contains(w.as_str()))
-        });
-        if overload {
-            slots[OVERLOAD] += 1.0;
-        } else if status == Some(429) {
-            slots[OWN429] += 1.0;
+    let latency = row["latency_ms"].as_f64();
+    if status.is_some_and(|c| HANG_STATUSES.contains(&c)) || latency.is_some_and(|l| l > HANG_MS) {
+        slots[HANG] += 1.0;
+    }
+    if let Some(t) = row["ttft_ms"].as_f64().filter(|t| *t > 0.0) {
+        slots[TTFT_SEEN] += 1.0;
+        if t > TTFT_MS {
+            slots[TTFT_SLOW] += 1.0;
         }
-        let latency = row["latency_ms"].as_f64();
-        if status.is_some_and(|c| self.hang_statuses.contains(&c)) || (self.hang_ms > 0.0 && latency.is_some_and(|l| l > self.hang_ms)) {
-            slots[HANG] += 1.0;
-        }
-        if let Some(t) = row["ttft_ms"].as_f64().filter(|t| *t > 0.0) {
-            slots[TTFT_SEEN] += 1.0;
-            if self.ttft_ms > 0.0 && t > self.ttft_ms {
-                slots[TTFT_SLOW] += 1.0;
-            }
-        }
-        let input = &row["token_breakdown"]["input"];
-        let inp = input["total_tokens"].as_f64().unwrap_or(0.0);
-        if inp > 0.0 {
-            slots[WITH_INPUT] += 1.0;
-            slots[INPUT] += inp;
-            slots[CACHED] += input["cache_read_tokens"].as_f64().unwrap_or(0.0);
-        }
+    }
+    let input = &row["token_breakdown"]["input"];
+    let inp = input["total_tokens"].as_f64().unwrap_or(0.0);
+    if inp > 0.0 {
+        slots[WITH_INPUT] += 1.0;
+        slots[INPUT] += inp;
+        slots[CACHED] += input["cache_read_tokens"].as_f64().unwrap_or(0.0);
     }
 }
 
@@ -149,23 +169,17 @@ pub struct Fold {
     health: BTreeMap<i64, BTreeMap<String, Slots>>,
     newest: BTreeMap<String, f64>,
     route: BTreeMap<String, (Option<String>, Option<String>)>,
-    shape: String,
 }
 
 impl Fold {
     /// Fold the day files' appended bytes from `since` on: whole lines only; a file replaced or cut short is read again.
-    fn read(&mut self, root: &Path, s: &Settings, since: f64, now: f64) -> Result<usize, String> {
+    fn read(&mut self, root: &Path, since: f64, now: f64) -> Result<usize, String> {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::fs::MetadataExt;
         if !since.is_finite() || !now.is_finite() {
             return Err("proxydrift: non-finite clock or window bound".into());
         }
-        let bucket = n(s, "proxydrift.bucket_s", 300.0).max(1.0) as i64;
-        let rules = Rules::of(s);
-        let shape = format!("{bucket}|{:?}|{}|{:?}|{}", rules.overload, rules.hang_ms, rules.hang_statuses, rules.ttft_ms);
-        if shape != self.shape {
-            *self = Fold { shape, ..Fold::default() };
-        }
+        let bucket = BUCKET_S;
         let mut day = since;
         let mut files = Vec::new();
         while day <= now + 86400.0 && files.len() < 400 {
@@ -211,7 +225,7 @@ impl Fold {
                 let Some(at) = row["at"].as_f64().or_else(|| row["ts"].as_f64()).filter(|a| *a >= since && *a > 0.0) else { continue };
                 let seat = row["seat"].as_str().unwrap_or("?").to_owned();
                 let start = (at as i64).div_euclid(bucket) * bucket;
-                rules.count(self.health.entry(start).or_default().entry(seat.clone()).or_insert([0.0; 9]), &row);
+                count_row(self.health.entry(start).or_default().entry(seat.clone()).or_insert([0.0; 9]), &row);
                 if at > self.newest.get(&seat).copied().unwrap_or(0.0) {
                     self.newest.insert(seat.clone(), at);
                     self.route.insert(seat, (row["provider"].as_str().map(str::to_owned), row["model"].as_str().map(str::to_owned)));
@@ -246,30 +260,6 @@ impl Fold {
     }
 }
 
-fn tail_rows(path: &Path) -> Vec<Value> {
-    let Ok((raw, cut)) = fleetd_infra::fs::read_no_follow(path, TAIL_BYTES, true) else { return Vec::new() };
-    let mut lines: Vec<&[u8]> = raw.split(|b| *b == b'\n').collect();
-    if cut && !lines.is_empty() {
-        lines.remove(0);
-    }
-    lines.into_iter().rev().filter_map(|l| fleetd_infra::json::decode::<Value>(l).ok()).filter(Value::is_object).collect()
-}
-
-fn collector_reading(dir: &Path) -> (Option<f64>, Option<f64>) {
-    let mut days: Vec<String> = std::fs::read_dir(dir.join("usage")).map(|rd| {
-        rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.len() == 16 && n.ends_with(".jsonl")).collect()
-    }).unwrap_or_default();
-    days.sort();
-    let mut newest = None;
-    for name in days.iter().rev().take(2) {
-        newest = tail_rows(&dir.join("usage").join(name)).iter().find_map(|r| r["timestamp"].as_str().and_then(fleetd_infra::time::parse_ts_epoch));
-        if newest.is_some() {
-            break;
-        }
-    }
-    let last_pass = tail_rows(&dir.join("collect-log.jsonl")).iter().find_map(|r| r["ts"].as_f64());
-    (newest, last_pass)
-}
 
 /// The drift rung's held state across passes: its fold and when it last ran.
 #[derive(Default)]
@@ -282,24 +272,21 @@ pub struct Drift {
 pub type Post<'a> = &'a dyn Fn(&str, &str, &str) -> Result<(), String>;
 
 impl Drift {
-    /// Whether this pass runs the rung: never run, or `proxydrift.every_s` since it last ran.
-    pub fn due(&self, s: &Settings, now: f64) -> bool {
-        self.last_run.is_none_or(|t| now - t >= n(s, "proxydrift.every_s", 300.0))
+    /// Whether this pass runs the rung: never run, or `EVERY_S` since it last ran.
+    pub fn due(&self, _s: &Settings, now: f64) -> bool {
+        self.last_run.is_none_or(|t| now - t >= EVERY_S)
     }
 
     /// The rung: judge, act on new alarms, post each transition once -> the `proxy_drift` sample, stamped `now`.
-    pub fn run(&mut self, root: &Path, s: &Settings, prior: Option<&Value>, now: f64, post: Post, start: &dyn Fn(&str) -> Option<String>) -> Value {
+    pub fn run(&mut self, root: &Path, s: &Settings, prior: Option<&Value>, now: f64, post: Post) -> Value {
         self.last_run = Some(now);
-        let window = n(s, "proxydrift.window_s", 3600.0);
-        let base = n(s, "proxydrift.baseline_s", 86400.0);
-        if !on(s, "proxydrift.enabled") {
-            return json!({"ts": now, "off": true, "why": "proxydrift.enabled is off: nothing is judged", "window_s": window, "baseline_s": base});
-        }
-        let short = SHORT.iter().map(|r| n(s, r.3, 900.0)).fold(window, f64::max);
-        let ledger_why = self.fold.read(root, s, now - short - base, now).err();
+        let window = WINDOW_S;
+        let base = BASELINE_S;
+        let short = SHORT.iter().map(|r| r.3).fold(window, f64::max);
+        let ledger_why = self.fold.read(root, now - short - base, now).err();
         let prior_alarms = prior.and_then(|p| p["alarms"].as_object()).cloned().unwrap_or_default();
         let held: BTreeSet<String> = prior_alarms.iter().filter(|(_, a)| a.is_object() && a["clearing"] != true).map(|(k, _)| k.clone()).collect();
-        let (alarms, seats, collector) = self.judge(root, s, now, &held);
+        let (alarms, seats) = self.judge(now, &held);
         let mut latch = Map::new();
         let mut offers: Vec<(String, &str, String)> = Vec::new();
         for (key, alarm) in &alarms {
@@ -309,16 +296,10 @@ impl Drift {
                 entry[k] = v.clone();
             }
             if was.is_none() {
-                let (said, acted) = remedy(s, alarm, start);
-                entry["remedy"] = json!(said);
-                if acted {
-                    entry["remedy_at"] = json!(now);
-                }
+                entry["remedy"] = json!(remedy(alarm));
             }
             if entry["posted"] != true {
-                offers.push((key.clone(), "on", text(s, &entry, "on", entry["remedy"].as_str())));
-            } else if was.is_some() && entry["remedy_at"].is_number() && entry["unheld"] != true && entry["kind"] == COLLECTOR {
-                offers.push((key.clone(), "unheld", text(s, &entry, "unheld", None)));
+                offers.push((key.clone(), "on", text(&entry, "on", entry["remedy"].as_str())));
             }
             latch.insert(key.clone(), entry);
         }
@@ -330,46 +311,46 @@ impl Drift {
             clearing["clearing"] = json!(true);
             let kind = was["kind"].as_str().unwrap_or_default();
             let seat = was["seat"].as_str().unwrap_or_default();
-            let fig = if kind == COLLECTOR { collector.clone().unwrap_or(Value::Null) }
-                      else if SHORT.iter().any(|r| r.0 == kind) { seats[seat][kind].clone() }
+            // A latch row of a kind this rung no longer judges has no figure left to carry into its clear row: it leaves the
+            // latch without one, rather than say another kind's words.
+            if kind != RATE && kind != CACHE && !SHORT.iter().any(|r| r.0 == kind) {
+                latch.remove(key);
+                continue;
+            }
+            let fig = if SHORT.iter().any(|r| r.0 == kind) { seats[seat][kind].clone() }
                       else { seats.get(seat).cloned().unwrap_or(Value::Null) };
             for (k, v) in fig.as_object().into_iter().flatten() {
-                if k != "alarm" && !v.is_null() && !(kind != COLLECTOR && SHORT.iter().any(|r| r.0 == k)) {
+                if !v.is_null() && !SHORT.iter().any(|r| r.0 == k) {
                     clearing[k] = v.clone();
                 }
             }
-            offers.push((key.clone(), "clear", text(s, &clearing, "clear", None)));
+            offers.push((key.clone(), "clear", text(&clearing, "clear", None)));
             latch.insert(key.clone(), clearing);
         }
         let mut post_why = Vec::new();
-        let outbox = on(s, "proxywatch.outbox_enabled");
-        if !outbox && !offers.is_empty() {
-            post_why.push("proxywatch.outbox_enabled is off: nothing posts".to_owned());
-        }
         let room = s.get("proxydrift.room").as_str().filter(|r| !r.is_empty()).unwrap_or("seats").to_owned();
-        for (key, phase, body) in offers.into_iter().filter(|_| outbox) {
+        for (key, phase, body) in offers {
             let since = latch[&key]["since"].as_f64().unwrap_or(now);
             match post(&room, &body, &format!("drift|{key}|{phase}|{since}")) {
                 Ok(()) => match phase {
                     "on" => latch[&key]["posted"] = json!(true),
-                    "unheld" => latch[&key]["unheld"] = json!(true),
                     _ => { latch.remove(&key); }
                 },
                 Err(why) => post_why.push(format!("drift|{key}|{phase}: {why}")),
             }
         }
-        json!({"ts": now, "alarms": latch, "seats": seats, "collector": collector, "ledger_why": ledger_why,
+        json!({"ts": now, "alarms": latch, "seats": seats, "ledger_why": ledger_why,
                "post_why": if post_why.is_empty() { Value::Null } else { json!(post_why.join("; ")) },
                "window_s": window, "baseline_s": base})
     }
 
-    fn judge(&self, root: &Path, s: &Settings, now: f64, held: &BTreeSet<String>) -> (BTreeMap<String, Value>, Map<String, Value>, Option<Value>) {
-        let bucket = n(s, "proxydrift.bucket_s", 300.0).max(1.0);
-        let (window, base) = (n(s, "proxydrift.window_s", 3600.0), n(s, "proxydrift.baseline_s", 86400.0));
-        let least = n(s, "proxydrift.min_calls", 200.0);
-        let (floor, factor) = (n(s, "proxydrift.rate429_floor_pct", 5.0), n(s, "proxydrift.rate429_factor", 2.0));
-        let drop = n(s, "proxydrift.cache_drop_points", 2.0);
-        let ceiling = n(s, "proxydrift.err_share_ceiling", 15.0);
+    fn judge(&self, now: f64, held: &BTreeSet<String>) -> (BTreeMap<String, Value>, Map<String, Value>) {
+        let bucket = BUCKET_S as f64;
+        let (window, base) = (WINDOW_S, BASELINE_S);
+        let least = MIN_CALLS;
+        let (floor, factor) = (RATE429_FLOOR_PCT, RATE429_FACTOR);
+        let drop = CACHE_DROP_POINTS;
+        let ceiling = ERR_SHARE_CEILING;
         let recent = self.fold.sum(now - window, now, bucket);
         let before = self.fold.sum(now - window - base, now - window, bucket);
         let mut alarms = BTreeMap::new();
@@ -401,28 +382,19 @@ impl Drift {
             }
             seats.insert(seat.clone(), fig);
         }
-        self.judge_short(s, now, &mut alarms, &mut seats, held);
-        let collector = self.collector(root, s);
-        if let Some(c) = collector.as_ref().filter(|c| c["alarm"] == true) {
-            let mut a = c.clone();
-            a["seat"] = json!(COLLECTOR_SEAT);
-            a["kind"] = json!(COLLECTOR);
-            alarms.insert(format!("{COLLECTOR_SEAT}|{COLLECTOR}"), a);
-        }
-        (alarms, seats, collector)
+        self.judge_short(now, &mut alarms, &mut seats, held);
+        (alarms, seats)
     }
 
-    fn judge_short(&self, s: &Settings, now: f64, alarms: &mut BTreeMap<String, Value>, seats: &mut Map<String, Value>, held: &BTreeSet<String>) {
-        let bucket = n(s, "proxydrift.bucket_s", 300.0).max(1.0);
-        let (least, base_least) = (n(s, "proxydrift.short_min_calls", 20.0), n(s, "proxydrift.min_calls", 200.0));
-        let hits_least = n(s, "proxydrift.short_min_hits", 5.0);
-        let clear = n(s, "proxydrift.short_clear_ratio", 0.5);
-        let (base, factor) = (n(s, "proxydrift.baseline_s", 86400.0), n(s, "proxydrift.short_factor", 3.0));
-        for (kind, hit, out_of, window_key, floor_key, ceiling_key, _) in SHORT {
-            let window = n(s, window_key, 900.0);
+    fn judge_short(&self, now: f64, alarms: &mut BTreeMap<String, Value>, seats: &mut Map<String, Value>, held: &BTreeSet<String>) {
+        let bucket = BUCKET_S as f64;
+        let (least, base_least) = (SHORT_MIN_CALLS, MIN_CALLS);
+        let hits_least = SHORT_MIN_HITS;
+        let clear = SHORT_CLEAR_RATIO;
+        let (base, factor) = (BASELINE_S, SHORT_FACTOR);
+        for (kind, hit, out_of, window, floor, ceiling, _) in SHORT {
             let recent = self.fold.sum(now - window, now, bucket);
             let before = self.fold.sum(now - window - base, now - window, bucket);
-            let (floor, ceiling) = (n(s, floor_key, 0.0), n(s, ceiling_key, 100.0));
             for (seat, got) in &recent {
                 let prior = before.get(seat).copied().unwrap_or([0.0; 9]);
                 let (cnt, b_cnt) = (got[out_of], prior[out_of]);
@@ -463,53 +435,12 @@ impl Drift {
         }
     }
 
-    fn collector(&self, root: &Path, s: &Settings) -> Option<Value> {
-        let wanted: BTreeSet<String> = s.words("proxydrift.collector_providers").iter().map(|w| w.to_lowercase()).collect();
-        if wanted.is_empty() {
-            return None;
-        }
-        let ledger_newest = self.fold.newest.iter()
-            .filter(|(seat, _)| self.fold.route.get(*seat).and_then(|r| r.0.as_deref()).is_some_and(|p| wanted.contains(&p.to_lowercase())))
-            .map(|(_, at)| *at).fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))?;
-        let dir = s.get("proxydrift.collector_dir").as_str().unwrap_or("{global}/eval").replace("{global}", &root.display().to_string());
-        let (newest, last_pass) = collector_reading(Path::new(&dir));
-        let lag = newest.map(|c| ledger_newest - c);
-        let bar = n(s, "proxydrift.collector_lag_s", 900.0);
-        Some(json!({"ledger_newest": ledger_newest, "collector_newest": newest, "last_pass": last_pass,
-                    "lag_s": lag.map(|l| (l * 10.0).round() / 10.0), "bar_s": bar, "alarm": lag.is_none_or(|l| l > bar)}))
-    }
 }
 
-fn remedy(s: &Settings, alarm: &Value, start: &dyn Fn(&str) -> Option<String>) -> (Option<String>, bool) {
+fn remedy(alarm: &Value) -> Option<String> {
     match alarm["kind"].as_str().unwrap_or_default() {
-        COLLECTOR => {
-            let unit = s.get("proxydrift.collector_unit").as_str().unwrap_or_default().to_owned();
-            let command = format!("systemctl --user start {unit}");
-            if !on(s, "proxydrift.remedy_enabled") {
-                return (Some(format!("Remedy owed by hand (proxydrift.remedy_enabled is off): {command}")), false);
-            }
-            match start(&unit) {
-                Some(why) => (Some(format!("Remedy refused ({why}): {command} by hand")), false),
-                None => (Some(format!("Remedy applied: started {unit}; the next pass re-checks it")), true),
-            }
-        }
-        "overload" => (Some("The upstream refused, not our rate limit: nothing here acts".into()), false),
-        _ => (None, false),
-    }
-}
-
-/// Start the collector's unit without waiting: None, or why it did not start.
-pub fn start_unit(unit: &str) -> Option<String> {
-    if unit.is_empty() {
-        return Some("proxydrift.collector_unit names no unit".into());
-    }
-    let mut cmd = std::process::Command::new("systemctl");
-    cmd.args(["--user", "start", "--no-block", unit]);
-    match fleetd_infra::child::capped(&mut cmd, None, std::time::Duration::from_secs(30), 64 << 10) {
-        Err(e) => Some(e.to_string()),
-        Ok(got) if !got.finished() => Some("systemctl timed out after 30s".into()),
-        Ok(got) if got.code() == Some(0) => None,
-        Ok(got) => Some(String::from_utf8_lossy(if got.err.is_empty() { &got.out } else { &got.err }).trim().chars().take(200).collect()),
+        "overload" => Some("The upstream refused, not our rate limit: nothing here acts".into()),
+        _ => None,
     }
 }
 
@@ -526,23 +457,18 @@ fn lead(a: &Value, phase: &str) -> String {
     format!("{}: ", said.join(" and "))
 }
 
-fn text(s: &Settings, a: &Value, phase: &str, remedy: Option<&str>) -> String {
+fn text(a: &Value, phase: &str, remedy: Option<&str>) -> String {
     let kind = a["kind"].as_str().unwrap_or_default();
     let seat = a["seat"].as_str().unwrap_or_default();
-    let window = fleetd_infra::time::age_m_hm(n(s, "proxydrift.window_s", 3600.0));
-    let base = fleetd_infra::time::age_m_hm(n(s, "proxydrift.baseline_s", 86400.0));
-    let said = if kind == COLLECTOR {
-        let behind = match a["collector_newest"].as_f64() {
-            None => "collector holds no row at all".to_owned(),
-            Some(c) if f(a, "lag_s") > f(a, "bar_s") => format!("collector's newest row is {}, {} behind (bar {})", iso(Some(c)), fleetd_infra::time::age_m_hm(f(a, "lag_s")), fleetd_infra::time::age_m_hm(f(a, "bar_s"))),
-            Some(c) => format!("collector's newest row is {}, in step", iso(Some(c))),
-        };
-        format!("the proxy-usage ledger holds Morph requests to {}; the {behind}; its last logged pass {}", iso(a["ledger_newest"].as_f64()), iso(a["last_pass"].as_f64()))
-    } else if let Some(rule) = SHORT.iter().find(|r| r.0 == kind) {
+    let window = fleetd_infra::time::age_m_hm(WINDOW_S);
+    let base = fleetd_infra::time::age_m_hm(BASELINE_S);
+    let said = if let Some(rule) = SHORT.iter().find(|r| r.0 == kind) {
         let did = match kind {
-            "hang" => format!("hung (ran past {}, or ended {})", fleetd_infra::time::age_hm(n(s, "proxydrift.hang_ms", 120_000.0) / 1000.0),
-                              Some(s.words("proxydrift.hang_statuses").join("/")).filter(|t| !t.is_empty()).unwrap_or_else(|| "no status".into())),
-            "ttft" => format!("waited past {} for a first token", fleetd_infra::time::age_hm(n(s, "proxydrift.ttft_ms", 20_000.0) / 1000.0)),
+            "hang" => {
+                let statuses = HANG_STATUSES.iter().map(i64::to_string).collect::<Vec<_>>().join("/");
+                format!("hung (ran past {}, or ended {statuses})", fleetd_infra::time::age_hm(HANG_MS / 1000.0))
+            }
+            "ttft" => format!("waited past {} for a first token", fleetd_infra::time::age_hm(TTFT_MS / 1000.0)),
             _ => rule.6.to_owned(),
         };
         let route: Vec<&str> = [a["provider"].as_str(), a["model"].as_str()].into_iter().flatten().collect();
@@ -560,8 +486,6 @@ fn text(s: &Settings, a: &Value, phase: &str, remedy: Option<&str>) -> String {
     };
     match phase {
         "on" => format!("[ACT] {} {seat}: {said}.{}", head(kind), remedy.map_or(String::new(), |r| format!(" {r}."))),
-        "unheld" => format!("[ACT] {} {seat}: the remedy did not hold: {said}. Still behind after the start at {}; is its timer on? (systemctl --user status {})",
-                            head(kind), iso(a["remedy_at"].as_f64()), s.get("proxydrift.collector_unit").as_str().unwrap_or_default().replace(".service", ".timer")),
         _ => format!("[FYI] {} {seat} cleared (alarm since {}): {said}", head(kind), iso(a["since"].as_f64())),
     }
 }

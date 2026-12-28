@@ -76,7 +76,7 @@ impl Main {
     fn proof(&self, ask: &Ask, runner: &str, answer: Answer) -> Proof {
         let now = self.now.load(Ordering::SeqCst);
         let job = format!("job{}", self.jobs.fetch_add(1, Ordering::SeqCst));
-        Proof { check: ask.check.clone(), place: ask.place.clone(), answer, inputs: None, runner: runner.into(), job, started_ms: now, ended_ms: now, core_ms: 1 }
+        Proof { check: ask.check.clone(), place: ask.place.clone(), answer, inputs: None, runner: runner.into(), job, started_ms: now, ended_ms: now, core_ms: 1, tests_ms: 0 }
     }
 }
 
@@ -161,31 +161,37 @@ fn a_look_at_main_takes_no_search_place() {
 }
 
 fn mk_proof(check: Check, place: &Place, answer: Answer, runner: &str, job: String, started_ms: u64, ended_ms: u64) -> Proof {
-    Proof { check, place: place.clone(), answer, inputs: None, runner: runner.into(), job, started_ms, ended_ms, core_ms: 1 }
+    Proof { check, place: place.clone(), answer, inputs: None, runner: runner.into(), job, started_ms, ended_ms, core_ms: 1, tests_ms: 0 }
 }
 
 /// danger: revert: a change goes out without both greens on `last_green` and a look at main, or for a test main has cured.
+///
+/// One look that says red is enough.
 #[test]
-fn the_look_at_newest_head_starts_beside_the_second_green_on_last_green() {
+fn one_look_after_the_proof_and_the_change_goes() {
+    /// Three more that can reach the test land while c2 is looked at, and c2 is red.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Busy {
+        No,
+        /// The look answers before the proof ends, and they land behind it before that.
+        Answered,
+        /// They land before the proof ends, and the look is still out then.
+        Before,
+        /// They land after the proof has ended, and the look is still out.
+        After,
+    }
     struct W {
         log: Rows, cured: bool, second_fails: bool, c2_landed: AtomicBool,
-        look_started: AtomicBool, look_count: AtomicUsize, beside_second: AtomicBool,
         jobs: AtomicU64, out: Mutex<Vec<String>>,
-        // Main goes on while it is looked at; whether the test passes on c4; the looks by head.
-        busy: Option<bool>, on: Mutex<Vec<Oid>>,
-        // The file of the test that lands then.
-        file: &'static str,
-    }
-    impl W {
-        fn land_own_file(&self, n: usize) {
-            let mut l = land(n, None);
-            l.touched.paths.insert(self.file.into());
-            self.log.append(NOW, Event::Landed(l)).unwrap();
-        }
+        // And the heads that were looked at.
+        busy: Busy, on: Mutex<Vec<Oid>>, proof_over: AtomicBool,
     }
     impl Time for W { fn now_ms(&self) -> u64 { NOW } }
     impl Shop for W { fn list(&self, _: &Place) -> Result<Vec<Listed>, Fault> { Ok(vec![]) } }
-    impl Reach for W { fn reaches(&self, _: &TestId, _: &crate::kinds::Touched) -> Option<bool> { Some(true) } }
+    impl Reach for W {
+        // Asked first when the round that proves is over, whether what landed meanwhile can reach the test.
+        fn reaches(&self, _: &TestId, _: &crate::kinds::Touched) -> Option<bool> { self.proof_over.store(true, Ordering::SeqCst); Some(true) }
+    }
     impl Trees for W {
         fn place(&self, c: &Oid) -> Result<Place, Fault> { Ok(Place { commit: c.clone(), tree: c.clone(), parent: c.clone() }) }
         fn without(&self, _: &Place, out: &[&Landed]) -> Result<Made, Fault> {
@@ -204,70 +210,57 @@ fn the_look_at_newest_head_starts_beside_the_second_green_on_last_green() {
     }
     impl Run for W {
         fn run(&self, asks: &[Ask]) -> Vec<Proof> { self.run_but(asks, &BTreeSet::new()) }
-        fn run_but(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> { self.run_until(asks, not_on, &AtomicBool::new(false)) }
-        fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, off: &AtomicBool) -> Vec<Proof> {
-            let r = if not_on.contains("b1") { "b2" } else { "b1" };
+        fn run_but(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
+            // As fleet's runner does it, the runs of one head go to two boxes, so the round is the whole proof.
+            let r = |a: &Ask| if not_on.contains("b1") || !not_on.contains("b2") && !std::ptr::eq(a, &asks[0]) { "b2" } else { "b1" };
             let at = &asks[0].place.commit;
-            let p = |a: &Ask, ans| mk_proof(a.check.clone(), &a.place, ans, r, format!("j{}", self.jobs.fetch_add(1, Ordering::SeqCst)), NOW, NOW);
+            let p = |a: &Ask, ans| mk_proof(a.check.clone(), &a.place, ans, r(a), format!("j{}", self.jobs.fetch_add(1, Ordering::SeqCst)), NOW, NOW);
             if *at == oid(900) {
                 if !self.c2_landed.swap(true, Ordering::SeqCst) { self.log.append(NOW, Event::Landed(land(2, None))).unwrap(); }
                 return asks.iter().map(|a| p(a, Answer::Passed)).collect();
             }
-            // A landing that can reach the test comes while c2 is looked at, and one in the test's own file while each
-            // later head is looked at.
-            if let Some(cured) = self.busy {
-                for (head, next) in [(2, 3), (3, 4), (4, 5)] {
-                    if *at != oid(head) { continue; }
-                    let mut on = held(&self.on);
-                    if !on.contains(at) { self.land_own_file(next); }
-                    on.push(at.clone());
-                    self.look_started.store(true, Ordering::SeqCst);
-                    let ans = if head == 4 && cured { Answer::Passed } else { Answer::Failed };
-                    return asks.iter().map(|a| p(a, ans.clone())).collect();
+            if (2..=5).any(|n| *at == oid(n)) {
+                let first = { let mut on = held(&self.on); on.push(at.clone()); on.len() == 1 };
+                let behind = self.busy != Busy::No && *at == oid(2);
+                let proof_ends = || assert!(crate::testwait::seen(|| self.proof_over.load(Ordering::SeqCst)).is_some(), "the proof has no end");
+                if behind && self.busy == Busy::After { proof_ends(); }
+                for n in 3..=5 {
+                    if behind && first { self.log.append(NOW, Event::Landed(land(n, None))).unwrap(); }
                 }
-            }
-            if *at == oid(2) {
-                self.look_count.fetch_add(1, Ordering::SeqCst);
-                self.look_started.store(true, Ordering::SeqCst);
-                let ans = if self.cured { Answer::Passed } else { Answer::Failed };
+                if behind && self.busy == Busy::Before { proof_ends(); }
+                let ans = if self.cured && !behind { Answer::Passed } else { Answer::Failed };
                 return asks.iter().map(|a| p(a, ans.clone())).collect();
             }
             if *at == oid(0) {
-                return asks.iter().enumerate().map(|(i, a)| {
-                    if i > 0 {
-                        if crate::testwait::seen(|| self.look_started.load(Ordering::SeqCst) || off.load(Ordering::SeqCst)).is_some()
-                            && self.look_started.load(Ordering::SeqCst) {
-                            self.beside_second.store(true, Ordering::SeqCst);
-                        }
-                        p(a, if self.second_fails { Answer::Failed } else { Answer::Passed })
-                    } else { p(a, Answer::Passed) }
-                }).collect();
+                let came = || self.log.after(0, usize::MAX).unwrap().iter().any(|e| match &e.event {
+                    Event::Beat { part, .. } => self.busy == Busy::Answered && part == LOOK,
+                    Event::Landed(l) => self.busy == Busy::Before && l.place.commit == oid(5),
+                    _ => false,
+                });
+                let ready = || self.busy == Busy::No || came() || self.busy == Busy::After && !held(&self.on).is_empty();
+                assert!(crate::testwait::seen(ready).is_some(), "c2 was not looked at beside the proof");
+                return asks.iter().enumerate().map(|(i, a)| p(a, if i > 0 && self.second_fails { Answer::Failed } else { Answer::Passed })).collect();
             }
             asks.iter().map(|a| p(a, Answer::Failed)).collect()
         }
     }
 
-    let one = (["pkg", "suite", "t1"], "pkg/tests/suite.rs");
-    // A suite of many files: the file is named by the test's name, not by its program.
-    let many = (["pkg", "suite_c", "console_listeners::t1"], "rust/crates/pkg/tests/console_listeners.rs");
-    for (cured, second_fails, busy, (id, file), want_end, want_out) in [
-        (false, false, None, one, Ending::TookOut, vec!["c1".to_owned()]),
-        (true, false, None, one, Ending::Cured, vec![]),
-        (false, true, None, one, Ending::Unsteady, vec![]),
-        // The test's own file lands while the look before the take-out runs: one more look, and its answer decides.
-        (false, false, Some(true), one, Ending::Cured, vec![]),
-        (false, false, Some(false), one, Ending::TookOut, vec!["c1".to_owned()]),
-        (false, false, Some(true), many, Ending::Cured, vec![]),
+    for (cured, second_fails, busy, want_end, want_out, want_on) in [
+        (true, false, Busy::Before, Ending::Cured, vec![], vec![oid(2), oid(5)]),
+        (false, false, Busy::After, Ending::TookOut, vec!["c1".to_owned()], vec![oid(2)]),
+        (true, false, Busy::Answered, Ending::Cured, vec![], vec![oid(2), oid(5)]),
+        (false, false, Busy::No, Ending::TookOut, vec!["c1".to_owned()], vec![oid(2)]),
+        (true, false, Busy::No, Ending::Cured, vec![], vec![oid(2)]),
+        (false, true, Busy::No, Ending::Unsteady, vec![], vec![]),
     ] {
-        let test = TestId::try_from(id.map(String::from)).unwrap();
-        let w = W {
-            log: Rows::default(), cured, second_fails, c2_landed: false.into(), look_started: false.into(),
-            look_count: 0.into(), beside_second: false.into(), jobs: 0.into(), out: Mutex::default(), busy, on: Mutex::default(), file,
-        };
-        for n in 0..=1 { w.log.append(n as u64, Event::Landed(land(n, None))).unwrap(); }
+        let test = TestId::try_from(["pkg", "suite", "t1"].map(String::from)).unwrap();
+        let w = W { log: Rows::default(), cured, second_fails, c2_landed: false.into(), jobs: 0.into(), out: Mutex::default(), busy, on: Mutex::default(), proof_over: false.into() };
+        // On a busy main c2 is there before the round that proves on c1, and the look beside that round reads it.
+        w.c2_landed.store(busy != Busy::No, Ordering::SeqCst);
+        for n in 0..=1 + usize::from(busy != Busy::No) { w.log.append(n as u64, Event::Landed(land(n, None))).unwrap(); }
         w.log.append(2, Event::Listed { place: place(1), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] }).unwrap();
         let mut conf = test_conf();
-        conf.out.green_runs = 2;
+        (conf.out.red_runs, conf.out.green_runs, conf.out.cure_runs) = (2, 2, 2);
         let engine = Engine { conf, enter: &w, follow: &|| Ok(()), shop: &w, types: &w, types_wall_ms: 60_000, lints: false, trees: &w, reach: &w, log: &w.log, time: &w, over: &|| false, say: &|_| {} };
         let (board, trees) = (Board::default(), SharedTrees::new(&w));
         let broker = HuntBroker::new(&engine, &board, 4);
@@ -280,15 +273,11 @@ fn the_look_at_newest_head_starts_beside_the_second_green_on_last_green() {
             drop(part); broker.stop(); r
         }).unwrap();
         let end = w.log.after(0, usize::MAX).unwrap().iter().rev().find_map(|e| if let Event::Hunted { end, .. } = &e.event { Some(*end) } else { None }).unwrap();
-        assert_eq!((held(&w.out).clone(), end), (want_out, want_end), "cured={cured} second_fails={second_fails}");
-        assert!(w.beside_second.load(Ordering::SeqCst), "look on oid(2) did not start beside 2nd green on oid(0)");
-        if let Some(cured) = busy {
-            let mut on = held(&w.on).clone();
-            on.dedup();
-            assert_eq!(on, [oid(2), oid(3), oid(4)], "cured={cured}: beside, before the take-out, and once more");
-        } else if !cured && !second_fails {
-            assert_eq!(w.look_count.load(Ordering::SeqCst), 1);
-        }
+        let mut on = held(&w.on).clone();
+        on.dedup();
+        // An unsteady red is searched again alone, and what is looked at then is not asked here.
+        if second_fails { on.clear(); }
+        assert_eq!((held(&w.out).clone(), end, on), (want_out, want_end, want_on), "cured={cured} second_fails={second_fails} busy={busy:?}");
     }
 }
 
@@ -302,10 +291,12 @@ fn open_red_immediate_newest_head_look_replays_red_spells() {
         built: Mutex<BTreeSet<Oid>>, dispatched: Mutex<Vec<(Oid, usize)>>, jobs: AtomicU64,
         // The held job answers once this is set, not only when it is called off.
         release: AtomicBool,
+        // On the head of the cure no run answers before there are two.
+        pair: bool,
     }
     impl W {
         fn new(cure_head: usize, hold: Option<Oid>) -> Self {
-            Self { log: Rows::default(), now: NOW.into(), cure_head, hold, hold_started: false.into(), hold_off: 0.into(), built: Mutex::default(), dispatched: Mutex::default(), jobs: 0.into(), release: false.into() }
+            Self { log: Rows::default(), now: NOW.into(), cure_head, hold, hold_started: false.into(), hold_off: 0.into(), built: Mutex::default(), dispatched: Mutex::default(), jobs: 0.into(), release: false.into(), pair: false }
         }
         fn land_touch(&self, n: usize, path: &str, undoes: Option<ChangeId>) {
             let mut l = land(n, undoes);
@@ -338,6 +329,9 @@ fn open_red_immediate_newest_head_look_replays_red_spells() {
                     self.hold_off.fetch_add(usize::from(came), Ordering::SeqCst);
                     return asks.iter().map(|a| mk_proof(a.check.clone(), &a.place, Answer::NotAnswered("called off".into()), "b1", format!("c{}", self.jobs.fetch_add(1, Ordering::SeqCst)), NOW, NOW)).collect();
                 }
+            }
+            if self.pair && at == oid(self.cure_head) && crate::testwait::seen(|| held(&self.dispatched).iter().filter(|(c, _)| *c == at).count() > 1).is_none() {
+                return asks.iter().map(|a| mk_proof(a.check.clone(), &a.place, Answer::NotAnswered("asked one after the other".into()), "b1", "p".into(), NOW, NOW)).collect();
             }
             let dur = if held(&self.built).insert(at.clone()) { 120_000 } else { 20_000 };
             let ended = self.now.fetch_add(dur, Ordering::SeqCst) + dur;
@@ -374,17 +368,18 @@ fn open_red_immediate_newest_head_look_replays_red_spells() {
     // Table replay: S5, S6, S12, S14, S19, and a main that lands faster than a look answers.
     for (label, n_reds, mode, want_grouped) in [
         ("S5", 1usize, "post_takeout", false),
-        ("S6", 2, "post_takeout", false),
+        ("S6", 2, "post_takeout", true),
         ("S12", 6, "pre_word", true),
         ("S14", 7, "post_takeout", true),
-        ("S19", 2, "mid_hunt", false),
+        ("S19", 2, "mid_hunt", true),
         ("busy_main", 1, "busy", false),
+        ("cure_beside", 1, "beside", false),
     ] {
         let tests = mk_tests(n_reds);
         let cure_head = if mode == "mid_hunt" { 4 } else { 3 };
-        let cure_head = if mode == "busy" { 4 } else { cure_head };
-        let hold = match mode { "mid_hunt" => Some(oid(0)), "busy" => Some(oid(2)), _ => None };
-        let w = W::new(cure_head, hold);
+        let cure_head = if matches!(mode, "busy" | "beside") { 4 } else { cure_head };
+        let hold = match mode { "mid_hunt" => Some(oid(0)), "busy" | "beside" => Some(oid(2)), _ => None };
+        let w = W { pair: mode == "beside", ..W::new(cure_head, hold) };
         w.land_touch(0, "inputs", None);
         w.log.append(0, Event::Listed { place: place(0), reads: tests.iter().map(|t| (t.clone(), None)).collect(), guards: vec![], gone: vec![] }).unwrap();
         for t in &tests { w.log.append(0, Event::Answered(mk_proof(Check::Test(t.clone()), &place(0), Answer::Passed, "b0", "g0".into(), 0, 0))).unwrap(); }
@@ -397,13 +392,13 @@ fn open_red_immediate_newest_head_look_replays_red_spells() {
             for t in &tests {
                 for r in ["b0", "b1"] { w.log.append(NOW, Event::Answered(mk_proof(Check::Test(t.clone()), &place(1), Answer::Failed, r, format!("r_{r}"), NOW, NOW))).unwrap(); }
             }
-            if mode == "post_takeout" || mode == "busy" {
+            if matches!(mode, "post_takeout" | "busy" | "beside") {
                 for t in &tests { w.log.append(NOW, Event::Hunted { test: t.clone(), first_red: oid(1), end: Ending::TookOut, guilty: Some(ChangeId("c1".into())), why: None }).unwrap(); }
                 if mode == "post_takeout" {
                     w.land_touch(2, "unrelated", None);
                     w.land_touch(cure_head, "inputs", Some(ChangeId("c1".into())));
                 } else {
-                    w.land_touch(2, "inputs", None);
+                    w.land_touch(2, "elsewhere", None);
                 }
             } else {
                 w.land_touch(2, "inputs", None);
@@ -429,13 +424,25 @@ fn open_red_immediate_newest_head_look_replays_red_spells() {
                 assert!(crate::testwait::seen(|| w.hold_started.load(Ordering::SeqCst)).is_some(), "{label}: c2 was never asked");
                 for n in 3..=5 {
                     w.now.fetch_add(60_000, Ordering::SeqCst);
-                    w.land_touch(n, "inputs", None);
+                    w.land_touch(n, "elsewhere", None);
                 }
                 // Two wakes taken: the hunter has been all the way round with them.
                 for _ in 0..2 {
                     board.hunts_nudge.store(true, Ordering::SeqCst);
                     assert!(crate::testwait::seen(|| !board.hunts_nudge.load(Ordering::SeqCst)).is_some(), "{label}: the hunter did not wake");
                 }
+                w.release.store(true, Ordering::SeqCst);
+            }
+            if mode == "beside" {
+                assert!(crate::testwait::seen(|| w.hold_started.load(Ordering::SeqCst)).is_some(), "{label}: c2 was never asked");
+                w.land_touch(3, "elsewhere", None);
+                for _ in 0..2 {
+                    board.hunts_nudge.store(true, Ordering::SeqCst);
+                    assert!(crate::testwait::seen(|| !board.hunts_nudge.load(Ordering::SeqCst)).is_some(), "{label}: the hunter did not wake");
+                }
+                w.land_touch(cure_head, "inputs", None);
+                board.hunts_nudge.store(true, Ordering::SeqCst);
+                assert!(crate::testwait::seen(|| open_count(&w.log) == 0).is_some(), "{label}: closed while the look on c2 was out");
                 w.release.store(true, Ordering::SeqCst);
             }
         });
@@ -445,6 +452,12 @@ fn open_red_immediate_newest_head_look_replays_red_spells() {
             let mut on: Vec<Oid> = held(&w.dispatched).iter().map(|(c, _)| c.clone()).collect();
             on.dedup();
             assert_eq!((on, w.hold_off.load(Ordering::SeqCst)), (vec![oid(2), oid(5)], 0), "{label}: the looks");
+            continue;
+        }
+        if mode == "beside" {
+            // c4 touches what the guilty change touched: it is asked while the look on c2 is out, both runs at once, and closes the red.
+            let on: Vec<Oid> = held(&w.dispatched).iter().map(|(c, _)| c.clone()).collect();
+            assert_eq!(on, vec![oid(2), oid(4), oid(4)], "{label}: the looks");
             continue;
         }
         let first_green_ms = rows.iter().filter_map(|e| match &e.event {

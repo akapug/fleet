@@ -1,0 +1,32 @@
+{
+  "name": "olympus",
+  "places": {
+    "person": "The Fates",
+    "chief": "Sovereign of Olympus",
+    "lead": "Olympian",
+    "expert": "Oracle",
+    "reviewer": "Judge of the Dead",
+    "builder": "Demigod",
+    "worker": "Hero",
+    "helper": "Nymph",
+    "front door": "Herald"
+  },
+  "areas": {
+    "console": "Seer",
+    "change to main": "Gatekeeper",
+    "landing": "Gatekeeper",
+    "accounts": "Keeper of the Treasury",
+    "rules": "Lawgiver",
+    "boxes": "Master of the Forge",
+    "local models": "Automaton Maker",
+    "memory": "Keeper of Memory",
+    "cv search": "Keeper of Memory",
+    "orca": "Master of Winds",
+    "seat guides": "Mentor",
+    "chat": "Messenger",
+    "voice": "Messenger",
+    "tasks": "Keeper of Labours",
+    "planning": "Weaver of Fates",
+    "review": "Weigher of Souls"
+  }
+}

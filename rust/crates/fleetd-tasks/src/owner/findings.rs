@@ -3,7 +3,6 @@ use crate::record::{closed, s, Expect};
 use crate::settings::Settings;
 use crate::{verbs, Tasks};
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_store::settings::{catalog::Catalog, products::Product};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -56,6 +55,7 @@ type WriteChildren<'a> = dyn FnMut() -> Result<(), String> + 'a;
 
 /// Caller holds the dispatch lock. Pass the complete verdict to the publisher so it can check
 /// the final line size and admit both writes together, after acquiring the task writer.
+/// native-only: the rows this door filed itself, by its own key
 pub(super) fn file(
     t: &Tasks, row: &Value, event: &mut Value, by: &str,
     publish: &mut impl FnMut(&Value, &mut WriteChildren<'_>) -> Result<(), String>,
@@ -64,13 +64,11 @@ pub(super) fn file(
     let named = row["task"].as_str().filter(|s| !s.is_empty());
     if named.is_none() && row["repo_root"].as_str().or(row["repo_id"].as_str()).is_none() { return Ok(()); }
     let st = Settings::load(t.root())?;
-    let fab = crate::union::Paths::of(&st)?.fab_home;
     let Some(parent) = named.map(str::to_owned).or_else(|| inferred(row, &st)) else { return Ok(()) };
     let dispatch = row["id"].as_str().filter(|s| !s.is_empty()).ok_or("a finding needs a dispatch id")?;
     let holder = row["sender"].as_str().filter(|s| !s.is_empty()).unwrap_or(by);
     let texts = event["findings"].as_array().ok_or("findings must be a list")?;
-    let deadline = Product::fab(&fab, Some(t.root()), Catalog::shipped_fab()).lookup("dispatches.build_deadline_s", None)
-        .and_then(|(v, _)| fleetd_store::settings::val::as_i64(&v)).filter(|n| *n > 0).unwrap_or(14400);
+    let deadline = crate::owner::dispatch::send::BUILD_DEADLINE_S;
     let union = t.folds.union_rows(t.root(), &st, false);
     let ids = t.folds.with_record(t.root(), st, |record| record.locked(|r| {
         let invalid = |why: String| if named.is_some() {
@@ -208,7 +206,6 @@ mod tests {
     #[test]
     fn a_partial_batch_reuses_its_prefix_and_preserves_repeated_findings() {
         fixture(|t, row, mut ev| {
-            fs::write(t.root().join("fab/_global/settings.json"), r#"{"dispatches.build_deadline_s":7200}"#).unwrap();
             let mut first = json!({"findings":["check counters"]});
             file(t, &row, &mut first, "seat-x", &mut |ready, write| {
                 assert_eq!(ready["finding_tasks"], json!(["task/9"]));
@@ -221,7 +218,7 @@ mod tests {
             file(t, &row, &mut ev, "seat-x", &mut |_, _| panic!("retry must not re-publish")).unwrap();
             t.with_record(|r| {
                 let child = r.get("task/10").unwrap();
-                assert_eq!(child["due"].as_f64().unwrap() - child["created"].as_f64().unwrap(), 7200.0);
+                assert_eq!(child["due"].as_f64().unwrap() - child["created"].as_f64().unwrap(), crate::owner::dispatch::send::BUILD_DEADLINE_S as f64);
                 Ok(())
             }).unwrap();
         });

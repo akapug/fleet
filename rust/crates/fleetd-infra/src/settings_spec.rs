@@ -367,6 +367,10 @@ const NOT_A_SWITCH: &[(&str, &str)] = &[
         "repeat-suppression cadence in seconds; 0 tells each owed task pair once instead of repeating",
     ),
     (
+        "chat.repeat_ask_shadow",
+        "optional shadow-only soak mode; false posts earned repeat-ask [ACT]s live (soak passed, task/24923)",
+    ),
+    (
         "ci.shell_compiler_use",
         "conservative choice for shell-wrapped jobs; ci.compiler_use_default=auto detects Cargo workspaces by default while none avoids guessing from arbitrary shell commands unless opted in",
     ),
@@ -631,9 +635,9 @@ pub mod repeat_ask {
     pub const SHADOW: SettingSpec = SettingSpec {
         key: "chat.repeat_ask_shadow",
         product: Product::Fleet,
-        kind: SpecKind::bool(true),
+        kind: SpecKind::bool(false),
         cadence: ReadCadence::Live,
-        doc: "Whether a streak that earns the [ACT] writes it to <state root>/.state/repeat-ask-shadow.jsonl instead of posting it: the latch, the once-per-episode rule and the record are the same, only the ask is held for counting. On while the classifier cure soaks: a day of clean shadow records flips the default back to asking.",
+        doc: "Whether a streak that earns the [ACT] writes it to <state root>/.state/repeat-ask-shadow.jsonl instead of posting it: the latch, the once-per-episode rule and the record are the same, only the ask is held for counting. Default off.",
         was: &[],
         scope: SpecScope::Host,
     };

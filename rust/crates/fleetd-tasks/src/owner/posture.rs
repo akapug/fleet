@@ -544,7 +544,7 @@ impl Posture<'_> {
                 "fleet whoami: the know-your-user leg is empty — your agents don't know you yet.",
             );
             say.out(
-                "  Run `fleet interview` (a few minutes) and every future session starts warmer.",
+                "  Run `fleet whoami note <text...>` and every future session starts warmer.",
             );
             return Ok(0);
         }

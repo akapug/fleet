@@ -193,7 +193,7 @@ fn a_wall_park_never_stops_a_namesakes_pane() {
         let env = only_a_namesake("namesake-park", home, "pane-1", LEADER, json!({}));
         *env.panes.lock().unwrap() = vec![PaneInfo { handle: "pane-1".into(), alive: true, leader: Some(LEADER), title: None }];
         let _ = env.duty.park_stop("me");
-        let answer = super::super::lifecycle::end_seat_pane(&env.duty, "me", &record(&env), "park", &|| Ok(()));
+        let answer = super::super::lifecycle::end_seat_pane(&env.duty, "me", &record(&env), "park", &|| Ok(()), false);
         assert!(env.events().is_empty(), "{home}: nothing may be closed: {:?}", env.events());
         let why = answer.expect_err("a park over a namesake's pane is refused");
         assert!(why.contains(&NAMESAKE.to_string()), "{home}: the refusal names the process: {why}");

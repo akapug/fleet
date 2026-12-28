@@ -8,18 +8,10 @@ exclude = ["patched"]
 rquickjs-sys = { path = "patched/rquickjs-sys" }
 
 [workspace.package]
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 license = "AGPL-3.0-only"
 
-# Test and dev builds carry no debug info ([profile.dev] below). A panic still prints its file:line and a
-# backtrace its function names; for a backtrace's lines set CARGO_PROFILE_DEV_DEBUG=line-tables-only for that run.
-# With full debuginfo one workspace test build was a 60-114 GB target: past fab's warm-slot cap, so every land
-# gate built cold, and its writes held nodes out of placement (one node I/O-stalled, another under its hot-disk
-# floor). The lints clippy judges the workspace with (cargo clippy --all-targets -- -D warnings). A per-file check
-# that reads this table, as the edit-time check does, judges an edited.rs file with those same lints.
-[workspace.metadata.check]
-clippy = "-D warnings"
 
 # What a package's tests need of the node they run on, as KIND=VALUE requirements its probe must measure (a Python test
 # module's FAB_NEEDS, for a Cargo package). fabd adds them to a job that may run the package's tests: a cargo test that

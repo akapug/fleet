@@ -272,6 +272,124 @@ fn imported_paths(md: &Path, user_home: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Return `true` when the agent recipe markdown file for `agent_type` carries `omitClaudeMd: true`
+/// in its YAML frontmatter. Checks `<cwd>/.claude/agents/<agent_type>.md` first, then the seat's
+/// resolved Claude config home (`<cdir>/agents/<agent_type>.md`), then `~/.claude/agents/`.
+/// Returns `false` when no matching recipe exists on disk (fail-safe: treat guide as loaded).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn agent_omits_claude_md(
+    global_dir: &Path,
+    front_state_root: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    seat: Option<&str>,
+    cwd: Option<&str>,
+    agent_type: Option<&str>,
+) -> bool {
+    let Some(atype) = agent_type.map(str::trim).filter(|s| {
+        !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains("..")
+    }) else {
+        return false;
+    };
+    let leaf = format!("{atype}.md");
+    let mut settings_map = Map::with_capacity(settings.len() + 4);
+    for (k, v) in settings {
+        settings_map.insert(k.clone(), v.clone());
+    }
+    for key in [
+        fleetd_seats::guide::RULES_IMPORTS_KEY,
+        fleetd_seats::guide::VENDOR_GUIDE_KEY,
+        fleetd_seats::seathooks::HOOK_HOMES_KEY,
+        "seats.native_family",
+    ] {
+        if !settings_map.contains_key(key) {
+            if let Some(def) = crate::facts::catalog_default(key) {
+                settings_map.insert(key.to_owned(), def.clone());
+            }
+        }
+    }
+    let reads = fleetd_seats::guide::Reads::for_target(&settings_map, global_dir);
+    let user_home = environ
+        .get("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| reads.user_home.clone());
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()).map(Path::new) {
+        if dir.is_absolute() {
+            push_unique(dir.join(".claude").join("agents").join(&leaf));
+        }
+    }
+    if let Some(name) = seat.filter(|s| !s.is_empty()) {
+        let reg = fleetd_seats::record::Register::new(
+            front_state_root.join("seats"),
+            global_dir.join("seats"),
+        )
+        .with_global_dir(global_dir.to_path_buf());
+        if let Some(rec) = reg.get_map(name).ok().flatten() {
+            if let Ok(Some(target)) = reads.target(&rec) {
+                push_unique(target.home.join("agents").join(&leaf));
+            }
+        }
+    }
+    if let Some(cfg) = environ.get("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) {
+        push_unique(PathBuf::from(cfg).join("agents").join(&leaf));
+    }
+    push_unique(user_home.join(".claude").join("agents").join(&leaf));
+
+    for path in candidates {
+        let Ok(raw) = fleetd_infra::filecache::read_bounded(&path, STATIC_FILE_MAX_BYTES) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        return frontmatter_omits_claude_md(text);
+    }
+    false
+}
+
+fn frontmatter_omits_claude_md(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
+        return false;
+    };
+    for line in rest.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim() == "omitClaudeMd" && v.trim().eq_ignore_ascii_case("true") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Locate a target git repository's own `<git_root>/CLAUDE.md` (if present) for `cwd`, stopping at
+/// the first ancestor containing `.git`. Never walks above the git root (so ancestor `/dev/CLAUDE.md`
+/// or `~/.claude/CLAUDE.md` are never matched).
+pub(crate) fn repo_claude_md_for_cwd(cwd: Option<&str>) -> Option<PathBuf> {
+    let dir = cwd.map(str::trim).filter(|s| !s.is_empty()).map(Path::new)?;
+    if !dir.is_absolute() {
+        return None;
+    }
+    for anc in dir.ancestors() {
+        if anc.join(".git").exists() {
+            let md = anc.join("CLAUDE.md");
+            return md.is_file().then_some(md);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

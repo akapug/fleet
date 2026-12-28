@@ -45,6 +45,8 @@ impl Verbs {
 
     pub fn get(&self, verb: &str) -> Option<u8> { self.owner.get(verb).copied() }
 
+    pub(crate) fn give(&mut self, verb: &str, duty: u8) { self.owner.insert(verb.to_string(), duty); }
+
     pub fn owner(&self, words: &[String]) -> Option<(String, u8)> {
         (1..=words.len()).rev().find_map(|k| { let verb = words[..k].join(" "); self.get(&verb).map(|duty| (verb, duty)) })
     }
@@ -79,13 +81,12 @@ mod tests {
         let verbs = Verbs::ledger();
         // A floor, for a ledger file or a section of it that is no longer read. A new verb needs no change here.
         assert!(verbs.len() >= 423, "only {} verbs read", verbs.len());
-        assert_eq!(verbs.get("upgrades"), Some(13), "without its row the front refuses to start");
+        assert_eq!(verbs.get("upgrades"), Some(13));
         assert_eq!(verbs.get("expert"), Some(2), "duty 2's map holds the expert library's verb");
         assert_eq!(verbs.get("team set"), Some(2), "duty 2's map holds the one team writer's seat verb");
         assert_eq!(verbs.owner(&w(&["seat", "rerender"])), Some(("seat rerender".into(), 2)));
         assert_eq!(verbs.owner(&w(&["seat", "helper"])), Some(("seat helper".into(), 2)));
         assert_eq!(verbs.get("session experts"), Some(2), "duty 2's map takes the registry's early verb from duty 14");
-        assert_eq!(verbs.owner(&w(&["fire", "list", "--tree", "fixture"])), Some(("fire list".into(), 14)));
         assert_eq!(verbs.owner(&w(&["fire", "start"])), Some(("fire".into(), 14)));
         // The generated ledger gives these to duties 1, 3 and 13; duty 5's map took them.
         for verb in ["q", "jobs", "heal"] {

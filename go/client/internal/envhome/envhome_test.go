@@ -79,41 +79,6 @@ func TestEnvNames(t *testing.T) {
 	}
 }
 
-func TestEnvPair(t *testing.T) {
-	cases := []struct {
-		name         string
-		env          map[string]string
-		wantV, wantC string
-		wantOK       bool
-	}{
-		{"fleet pair", map[string]string{"FLEET_A": "1", "FLEET_B": "2"}, "1", "2", true},
-		// A preferred FLEET_ value never inherits stale MELD_ provenance.
-		{"fleet value, legacy companion ignored", map[string]string{
-			"FLEET_A": "1", "MELD_B": "stale"}, "1", "", true},
-		{"legacy pair", map[string]string{"MELD_A": "1", "MELD_B": "2"}, "1", "2", true},
-		// Neither namespace speaks.
-		{"neither", map[string]string{}, "", "", false},
-		// Python returns the pair unconditionally: a set companion beside
-		// an unset value still answers ("", companion, true).
-		{"companion only", map[string]string{"FLEET_B": "2"}, "", "", false},
-		{"legacy companion only", map[string]string{"MELD_B": "2"}, "", "2", true},
-		// env_pair does NOT apply envname.get's INHERITED rung.
-		{"inherited not read", map[string]string{"FLEET_INHERITED_PROFILE": "m"}, "", "", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			arg1, arg2 := "A", "B"
-			if tc.name == "inherited not read" {
-				arg1, arg2 = "CELL_PROFILE", "X"
-			}
-			v, c, ok := EnvMap(tc.env).EnvPair(arg1, arg2)
-			if v != tc.wantV || c != tc.wantC || ok != tc.wantOK {
-				t.Fatalf("EnvPair = %q,%q,%v want %q,%q,%v", v, c, ok, tc.wantV, tc.wantC, tc.wantOK)
-			}
-		})
-	}
-}
-
 func TestUserHome(t *testing.T) {
 	if got, err := EnvMap(map[string]string{"HOME": "/h"}).UserHome(); err != nil || got != "/h" {
 		t.Fatalf("UserHome = %q,%v", got, err)
@@ -164,34 +129,6 @@ func TestFleetHomeResolution(t *testing.T) {
 				t.Fatalf("FleetHome = %q want %q", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestRootMarkerResolution(t *testing.T) {
-	if RootMarker != ".root-established" || FleetRoot != ".fleet" || FabRoot != ".fab" {
-		t.Fatalf("constants drifted: %q %q %q", RootMarker, FleetRoot, FabRoot)
-	}
-
-	tmp := t.TempDir()
-	// default_home/install_root are pure joins — the marker only matters
-	// to Python's retired_pin/fab_home legs, which stat it. Here we pin
-	// the join shape the marker sits under.
-	est := filepath.Join(tmp, ".fleet")
-	marker := filepath.Join(est, RootMarker)
-	if err := os.MkdirAll(est, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if f, err := os.Create(marker); err != nil {
-		t.Fatal(err)
-	} else {
-		f.Close()
-	}
-	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("marker absent: %v", err)
-	}
-	// established_root(<base>, ".fab") is the fab marker leg's shape.
-	if got := EstablishedRoot(tmp, FabRoot); got != filepath.Join(tmp, ".fab") {
-		t.Fatalf("EstablishedRoot = %q", got)
 	}
 }
 
@@ -287,25 +224,6 @@ func TestPathHelpers(t *testing.T) {
 	}
 	if got, err := EnvMap(map[string]string{"HOME": "/h", "FLEET_CACHE_DIR": ""}).CacheDir(); err != nil || got != "/h/.cache/fleet" {
 		t.Fatalf("CacheDir empty env = %q,%v", got, err)
-	}
-}
-
-func TestScanRoots(t *testing.T) {
-	got, err := EnvMap(map[string]string{"HOME": "/h", "FLEET_SCAN_ROOTS": "/a:/b"}).ScanRoots()
-	if err != nil || strings.Join(got, ",") != "/a,/b" {
-		t.Fatalf("ScanRoots = %v,%v", got, err)
-	}
-	got, err = EnvMap(map[string]string{"HOME": "/h"}).ScanRoots()
-	if err != nil || len(got) != 1 || got[0] != "/h/dev" {
-		t.Fatalf("ScanRoots default = %v,%v", got, err)
-	}
-	got, err = EnvMap(map[string]string{"HOME": "/h", "FLEET_SCAN_ROOTS": ""}).ScanRoots()
-	if err != nil || len(got) != 1 || got[0] != "/h/dev" {
-		t.Fatalf("ScanRoots empty-set = %v,%v want [/h/dev] (if raw is falsy)", got, err)
-	}
-	got, err = EnvMap(map[string]string{"HOME": "/h", "FLEET_SCAN_ROOTS": "~/x"}).ScanRoots()
-	if err != nil || len(got) != 1 || got[0] != "/h/x" {
-		t.Fatalf("ScanRoots tilde = %v,%v", got, err)
 	}
 }
 
@@ -462,49 +380,5 @@ func TestRealpathResolvesSymlinks(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "/a") {
 		t.Fatalf("realpath loop = %q, want literal /a tail", got)
-	}
-}
-
-func TestCliNames(t *testing.T) {
-	got := CliNames()
-	if strings.Join(got, ",") != "fab,fleet" {
-		t.Fatalf("CliNames = %v", got)
-	}
-}
-
-func TestClaudeSlug(t *testing.T) {
-	// re.sub(r"[^A-Za-z0-9-]", "-", s) per CHARACTER: one multi-byte
-	// rune becomes ONE "-", never one per byte.
-	cases := []struct{ in, want string }{
-		{"abc-XYZ_019", "abc-XYZ-019"}, // "_" is outside the class
-		{"/a/b", "-a-b"},               // "/" -> "-" (replace and sub agree)
-		{"a//b", "a--b"},               // each slash its own "-"
-		{"héllo", "h-llo"},             // é is ONE rune -> ONE "-"
-		{"a b\tc", "a-b-c"},
-		{"", ""},
-	}
-	for _, tc := range cases {
-		if got := claudeSlug(tc.in); got != tc.want {
-			t.Errorf("claudeSlug(%q) = %q want %q", tc.in, got, tc.want)
-		}
-	}
-}
-
-func TestMemoryDirs(t *testing.T) {
-	r := EnvMap(map[string]string{"HOME": "/h"})
-	got, err := r.AdoptedMemoryDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := "/h/.claude/projects/-h/memory"; got != want {
-		t.Fatalf("AdoptedMemoryDir = %q want %q", got, want)
-	}
-	got, err = r.ClaudeMemoryDirFor("/p q/r")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// "/p q/r" -> "-p-q-r" (slash and space each become "-").
-	if want := "/h/.claude/projects/-p-q-r/memory"; got != want {
-		t.Fatalf("ClaudeMemoryDirFor = %q want %q", got, want)
 	}
 }

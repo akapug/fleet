@@ -5,6 +5,7 @@
 use super::super::git::{self, is_oid};
 use super::reach::{self, FactsCache};
 use super::GitBounds;
+use crate::commitguard::nevertrack::needle_shape;
 use crate::patch_lines::{self, Row};
 use fleetd_release::export::scrub::{mask_sensitive, name_hits, needle_hits};
 use serde_json::{json, Value};
@@ -30,34 +31,15 @@ pub fn checked_file(env: Option<&str>, slot_dir: &Path) -> Option<PathBuf> {
 }
 
 pub const JOB_KEY: &str = "land.export_check_job_wait_s";
-pub const PLACE_KEY: &str = "land.export_check_place_wait_s";
-pub const PRIORITY_KEY: &str = "land.export_check_priority";
-pub const PRIORITY_GATE: &str = "gate";
-pub const GATE_PRIORITY_KEY: &str = "push.gate_priority";
-pub const PRIORITY_KEEP: &str = "default";
-const PRIORITY_CLASSES: [&str; 3] = ["p0", "normal", "background"];
-
+/// The queue's clock: five minutes at most from the graph job's submit to the client's RUNNING line; the run after it is JOB_KEY's.
+pub const PLACE_WAIT_S: u64 = 300;
+/// The land gate's own job's class: a land holds everybody behind it, so its job queues first.
+pub const GATE_PRIORITY: &str = "p0";
 #[derive(Clone, Debug)]
 pub struct GraphJobAsk {
     pub wait_s: u64,
     pub place_s: u64,
     pub priority: Option<String>,
-}
-
-pub fn job_priority(named: &str, gate: &str) -> Option<String> {
-    if named == PRIORITY_KEEP {
-        return None;
-    }
-    if PRIORITY_CLASSES.contains(&named) {
-        return Some(named.to_owned());
-    }
-    if gate == PRIORITY_KEEP {
-        return None;
-    }
-    if PRIORITY_CLASSES.contains(&gate) {
-        return Some(gate.to_owned());
-    }
-    Some("p0".to_owned())
 }
 
 #[derive(Clone, Debug)]
@@ -142,7 +124,7 @@ pub fn verify_graph_job(
     }
     if res.unplaced {
         return Err(format!(
-            "its job queued {} s and was never placed ({PLACE_KEY}, fab --priority {})",
+            "its job queued {} s and was never placed (fab --priority {})",
             ask.place_s,
             ask.priority.as_deref().unwrap_or("none")
         ));
@@ -446,16 +428,6 @@ fn private_names(raw: &[u8]) -> Vec<String> {
         }
     }
     out
-}
-
-fn needle_shape(needle: &str) -> &'static str {
-    if needle.contains('@') {
-        "address"
-    } else if needle.contains('/') || needle.starts_with('~') {
-        "path"
-    } else {
-        "word"
-    }
 }
 
 fn needle_forms(text: &str) -> Needles {

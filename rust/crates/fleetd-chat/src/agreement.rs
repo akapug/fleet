@@ -1,5 +1,7 @@
 
-pub use crate::agreement_pub::*;
+pub use crate::agreement_settings::*;
+
+pub const PUBLISH_GONE: &str = "failed: gone: use fleet land enter";
 
 use crate::error::{ChatError, Result};
 use crate::holdclass::{self, HeardAgreed, Hold, RoomHoldsState};
@@ -357,7 +359,7 @@ fn folded_room_holds(store: &ChatStore, room: &str) -> RoomHoldsState {
             if c.dev == dev
                 && c.ino == ino
                 && c.off <= len
-                && crate::search_cache::file_probe(&file, c.off).as_deref() == Some(c.probe.as_slice()) =>
+                && crate::statkey::file_probe(&file, c.off).as_deref() == Some(c.probe.as_slice()) =>
         {
             c
         }
@@ -376,7 +378,7 @@ fn folded_room_holds(store: &ChatStore, room: &str) -> RoomHoldsState {
         };
         if new_off != cached.off {
             cached.off = new_off;
-            cached.probe = crate::search_cache::file_probe(&file, cached.off).unwrap_or_default();
+            cached.probe = crate::statkey::file_probe(&file, cached.off).unwrap_or_default();
             cached.bytes = std::mem::size_of::<CachedRoomHolds>()
                 + path.as_os_str().len()
                 + cached.probe.capacity()
@@ -419,7 +421,6 @@ pub fn room_record_of_rows(store: &ChatStore, state_root: &Path, ctx: &TargetCon
     })
 }
 
-pub fn heard(store: &ChatStore, seat: &str, room: &str, block: &str) -> Result<bool> { heard_in(store, None, seat, room, block) }
 pub fn heard_in(store: &ChatStore, project_id: Option<&str>, seat: &str, room: &str, block: &str) -> Result<bool> {
     Ok(read_blocks_for(store, project_id, room)?.iter().any(|r| r.seat == seat && r.text == block))
 }
@@ -547,24 +548,16 @@ pub fn build_record(domain: &str, room: &str, project: Option<&str>, repo: Optio
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_reply_with(store: &ChatStore, state_root: &Path, ctx: &TargetContext<'_>, room: &str, rows: &[MeldBlockRow], publisher: Option<&Publisher>, wait: bool, force: bool, sign: bool, unchanged: Option<String>) -> Result<AgreementReply> {
+fn build_reply_with(store: &ChatStore, state_root: &Path, ctx: &TargetContext<'_>, room: &str, rows: &[MeldBlockRow], sign: bool, unchanged: Option<String>) -> Result<AgreementReply> {
     let settings = load_settings(state_root)?;
     let (cur_opt, entries) = evaluate_rows(store, &settings, ctx, room, rows);
     let current = cur_opt.unwrap_or_else(|| Verdict { outcome: "WAITING".into(), why: "no blocks".into(), ..Verdict::default() });
     let (seq, issued_at) = rows.last().map_or((0, "1970-01-01T00:00:00Z"), |r| (r.seq, r.ts.as_str()));
-    let mut items = entries.iter().map(|entry| {
+    let agreements = entries.into_iter().map(|entry| {
         let (proj, repo) = (entry.verdict.project.as_deref(), entry.verdict.repo.as_deref());
-        Ok(PublishItem { project: proj.unwrap_or("").into(), repo: repo.unwrap_or("repo").into(), record: build_record(ctx.domain_id, room, proj, repo, seq, issued_at, entry)?, first: entry.state == "AGREED", ahead: false })
-    }).collect::<Result<Vec<_>>>()?;
-    let budget = if wait { settings.publish_wait_s } else { 0.0 };
-    let got: Vec<(String, String)> = match publisher {
-        Some(p) => { p.submit(&settings, &mut items, force); p.wait(&settings, &items, budget) }
-        None if settings.client_root.as_deref().is_none_or(str::is_empty) => items.iter().map(|i| (format!("failed: no client_root in {SETTINGS_FILE}; carry the record yourself"), i.record.clone())).collect(),
-        None => { let eph = Publisher::new(state_root); eph.submit(&settings, &mut items, force); let res = eph.wait(&settings, &items, budget); eph.stop(); res }
-    };
-    let agreements = got.into_iter().zip(entries).map(|((publish, record), entry)| {
+        let record = build_record(ctx.domain_id, room, proj, repo, seq, issued_at, &entry)?;
         let signature = sign.then(|| sign_record_for_root(state_root, &record)).transpose()?;
-        Ok(SignedAgreement { record, signature, state: entry.state, tip: entry.verdict.tip.unwrap_or_default(), publish })
+        Ok(SignedAgreement { record, signature, state: entry.state, tip: entry.verdict.tip.unwrap_or_default(), publish: PUBLISH_GONE.into() })
     }).collect::<Result<Vec<_>>>()?;
     Ok(AgreementReply {
         room: room.into(), seq, outcome: current.outcome, tip: current.tip, why: current.why, agreements, unchanged,
@@ -605,13 +598,13 @@ pub(crate) fn validate_block_submission_coded(ctx: &TargetContext<'_>, sub: &Blo
     Ok(ParsedOutcomeBlock { outcome: parsed.get("outcome").cloned().unwrap_or_default(), tip, bar: field("bar"), findings: field("findings"), next: field("next"), falsifiers: field("falsifiers") })
 }
 
-pub fn submit_block_with(store: &ChatStore, state_root: &Path, ctx: &TargetContext<'_>, sub: &BlockSubmission, publisher: Option<&Publisher>) -> Result<AgreementReply> {
+pub fn submit_block_with(store: &ChatStore, state_root: &Path, ctx: &TargetContext<'_>, sub: &BlockSubmission) -> Result<AgreementReply> {
     let parsed = validate_block_submission_coded(ctx, sub).map_err(|(code, msg)| if code == "block_refused" { ChatError::MeldProtocol(msg) } else { ChatError::InvalidInput(msg) })?;
     let _lock = store.room_lock(&blocks_lock_key(ctx.project_id, &sub.room))?;
     let mut rows = read_blocks_for(store, ctx.project_id, &sub.room)?;
     let same_payload = |r: &MeldBlockRow| r.seat == sub.seat && r.author == sub.author && r.tree == sub.tree && r.text == sub.text
         && r.project == sub.project && r.repo == sub.repo && r.agreement_v == sub.agreement_v && r.patch == sub.patch;
-    let reply = |rows: &[MeldBlockRow], u| build_reply_with(store, state_root, ctx, &sub.room, rows, publisher, true, false, false, u);
+    let reply = |rows: &[MeldBlockRow], u| build_reply_with(store, state_root, ctx, &sub.room, rows, false, u);
     if let Some((k, prior)) = sub.key.as_deref().and_then(|k| rows.iter().find(|r| r.key.as_deref() == Some(k)).map(|p| (k, p))) {
         if same_payload(prior) { return reply(&rows, None); }
         return Err(ChatError::KeyReused(format!("meld.block key {k:?} was already used with a different payload")));
@@ -633,9 +626,9 @@ pub fn submit_block_with(store: &ChatStore, state_root: &Path, ctx: &TargetConte
     reply(&rows, None)
 }
 
-pub fn room_agreement_with(store: &ChatStore, state_root: &Path, ctx: &TargetContext<'_>, room: &str, publisher: Option<&Publisher>) -> Result<AgreementReply> {
+pub fn room_agreement_with(store: &ChatStore, state_root: &Path, ctx: &TargetContext<'_>, room: &str) -> Result<AgreementReply> {
     if !is_valid_room(room) { return Err(ChatError::InvalidInput("room must be a plain name".into())); }
-    build_reply_with(store, state_root, ctx, room, &read_blocks_for(store, ctx.project_id, room)?, publisher, true, true, true, None)
+    build_reply_with(store, state_root, ctx, room, &read_blocks_for(store, ctx.project_id, room)?, true, None)
 }
 
 pub fn load_machine_seed(store: &ChatStore) -> Result<Option<[u8; 32]>> { crate::machinekey::seed(&store.global_dir) }
@@ -688,9 +681,6 @@ pub fn sign_record_for_root(root: &Path, text: &str) -> Result<String> {
     Ok(sshsig_sign_ed25519(&seed, record_namespace(text)?, text.as_bytes()))
 }
 
-pub fn signer_public_key_for_root(root: &Path) -> Result<String> {
-    Ok(openssh_public_key_for_pk(&crypto::ed25519_public_key(&crate::machinekey::ensure(root)?)))
-}
 
 #[cfg(all(test, target_os = "linux"))]
 mod room_holds_rchar_tests {

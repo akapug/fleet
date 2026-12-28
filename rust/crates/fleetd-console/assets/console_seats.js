@@ -15,7 +15,7 @@ const ASK = {
   relaunch: ["Relaunch it", "Restarting…", "A new process takes over the same conversation, once its turn and its helpers are done. A rest it is on ends."],
   "end-rest": ["End its rest", "Ending…", "Its rest ends. This starts no program."],
   model: ["Change the model", "Changing…", "The answer says when it moves."],
-  rest: ["Rest it", "Resting…", "Its turn ends now, also in the middle of it. Its program stays open, and nothing wakes it until the rest ends."],
+  rest: ["Rest it", "Resting…", "Its turn ends now, also in the middle of it. Messages of agents no longer wake it until the rest ends. If its program runs, it stays open and you can still talk to it."],
 };
 const field = (label, set) => {
   const l = document.createElement("label"), i = document.createElement("input");

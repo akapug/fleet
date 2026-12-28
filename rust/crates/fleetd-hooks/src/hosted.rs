@@ -2,6 +2,7 @@
 mod prior_art;
 pub mod selection;
 
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -15,6 +16,8 @@ use crate::{
 
 pub const DEFAULT_REFUSAL_MAX_CHARS: usize = 1600;
 pub const DEFAULT_PRIOR_ART_SWEEP: &str = "tools/prior-art <keywords>";
+const PRIOR_ART_SWEEP_ELSEWHERE: &str = "`git log origin/HEAD -i --grep=<words>` names the earlier work on the topic, \
+`git log -S <name> -- <path>` the attempts that failed before today's code";
 /// The missing-line checks whose answer the prior-art sweep finds (`rules/class_brief.ts` PRIOR_ART_LINE, HISTORY_LINE).
 const PRIOR_ART_CHECKS: &[&str] = &["prior-art", "prior-art-history"];
 pub const DEFAULT_BYPASS_PREFIX: &str = "bypass:";
@@ -75,6 +78,9 @@ pub struct ComposeOptions {
     pub brief_lines_hold: bool,
     /// Resolved `judge.pa_equivalents`, `judge.pa_equivalent_rules` and `classbrief.pa_angle` ([`crate::pa_hint`]).
     pub pa: crate::pa_hint::PaHints,
+    /// Whether the answer may change what the call runs (`crate::adapters::may_change_input`). When false a rule's change is
+    /// left out, and its note, which tells of that change, with it.
+    pub may_change_input: bool,
 }
 
 impl Default for ComposeOptions {
@@ -90,11 +96,15 @@ impl Default for ComposeOptions {
             prior_art_sweep: DEFAULT_PRIOR_ART_SWEEP.into(),
             brief_lines_hold: false,
             pa: crate::pa_hint::PaHints::shipped(),
+            may_change_input: true,
         }
     }
 }
 
 type Result<T> = std::result::Result<T, EvaluationError>;
+
+/// What the host makes of each answer as it arrives, and the refusal the rule is to be asked past, if one.
+pub(crate) type Answering<'a> = &'a mut dyn FnMut(&mut RuleAnswer) -> Option<String>;
 
 pub type RungTiming = (String, f64, u64);
 
@@ -156,7 +166,7 @@ impl<'a> BoundHostedHost<'a> {
         context: &AuthenticatedHook<'call>,
         config: &ServerSelection<'_>,
         facts: &mut Box<dyn crate::host::FactHost>,
-        answer: &mut dyn FnMut(&mut RuleAnswer),
+        answer: Answering<'_>,
     ) -> Result<(CheckedHostedBatch<'call>, Vec<RungTiming>)> {
         self.run_inner(context, config, true, Some(answer), facts)
     }
@@ -202,7 +212,7 @@ impl<'a> BoundHostedHost<'a> {
         context: &AuthenticatedHook<'call>,
         config: &ServerSelection<'_>,
         allow_effects: bool,
-        mut answer: Option<&mut dyn FnMut(&mut RuleAnswer)>,
+        mut answer: Option<Answering<'_>>,
         facts: &mut Box<dyn crate::host::FactHost>,
     ) -> Result<(CheckedHostedBatch<'call>, Vec<RungTiming>)> {
         self.check_snapshot()?;
@@ -214,48 +224,58 @@ impl<'a> BoundHostedHost<'a> {
         let mut timings = Vec::with_capacity(expected_ids.len());
         let mut failure = None;
         let hold = if allow_effects { crate::host::Hold::SETTLEMENT } else { crate::host::Hold::STRICT };
-        let report = self
-            .host
-            // The sink ends the run on a refusal, a host failure (but for a write: leaves_the_others), and (settling no
-            // effects) on any CannotDecide or effect.
-            .run_selected(call, &expected_ids, facts, hold, &mut |mut row, wall, read_bytes| {
-                // A rung's time is its rule's wall where it ran, and what the host's own answer to it took here.
-                let answered = Instant::now();
-                if let Some(answer) = answer.as_mut() {
-                    answer(&mut row);
-                }
-                let elapsed = (wall + answered.elapsed()).as_secs_f64() * 1000.0;
-                let at = rows.len();
-                failure = if expected_ids.get(at).copied() != Some(row.id.as_str()) {
-                    Some(EvaluationError::Uncertain(format!("unexpected hosted rule {:?} at position {at}", row.id)))
-                } else if !allow_effects && !row.effects.is_empty() {
-                    Some(EvaluationError::Uncertain("hosted effects require settlement".into()))
-                } else if let RuleVerdict::CannotDecide { why, fault } = &row.verdict {
-                    // A rule's `not_moved:` deferral (fault Rule) is its own answer: the run goes on to every other rule.
-                    if allow_effects && leaves_the_others(call.event(), context.tool, *fault, why) {
-                        None
+        // The call as the next rules are asked it, and what the rule being asked again took so far.
+        let (mut asked, mut spent) = (None::<Call>, (0.0, 0u64));
+        let (from, report) = loop {
+            let from = rows.len();
+            let mut past = None;
+            let report = self
+                .host
+                // The sink ends the run on a refusal, a host failure (but for a write: leaves_the_others), and (settling no
+                // effects) on any CannotDecide or effect.
+                .run_selected(asked.as_ref().unwrap_or(call), &expected_ids[from..], facts, hold, &mut |mut row, wall, read_bytes| {
+                    // A rung's time is its rule's wall where it ran, and what the host's own answer to it took here.
+                    let answered = Instant::now();
+                    past = answer.as_mut().and_then(|answer| answer(&mut row));
+                    spent.0 += (wall + answered.elapsed()).as_secs_f64() * 1000.0;
+                    spent.1 += read_bytes;
+                    let at = rows.len();
+                    failure = if expected_ids.get(at).copied() != Some(row.id.as_str()) {
+                        Some(EvaluationError::Uncertain(format!("unexpected hosted rule {:?} at position {at}", row.id)))
+                    } else if !allow_effects && !row.effects.is_empty() {
+                        Some(EvaluationError::Uncertain("hosted effects require settlement".into()))
+                    } else if let RuleVerdict::CannotDecide { why, fault } = &row.verdict {
+                        // A rule's `not_moved:` deferral (fault Rule) is its own answer: the run goes on to every other rule.
+                        if allow_effects && leaves_the_others(call.event(), context.tool, *fault, why) {
+                            None
+                        } else {
+                            Some(unresolved(&row.id, fault.name(), why))
+                        }
                     } else {
-                        Some(unresolved(&row.id, fault.name(), why))
+                        None
+                    };
+                    if failure.is_some() || past.is_some() {
+                        return false;
                     }
-                } else {
-                    None
-                };
-                if failure.is_some() {
-                    return false;
-                }
-                timings.push((row.id.clone(), elapsed, read_bytes));
-                let stop = matches!(row.verdict, RuleVerdict::Refuse { .. });
-                rows.push(row);
-                !stop
-            })
-            .map_err(|err| EvaluationError::Failed(format!("hosted run: {err}")))?;
-        if let Some(error) = failure {
-            return Err(error);
-        }
+                    let (elapsed, read_bytes) = std::mem::take(&mut spent);
+                    timings.push((row.id.clone(), elapsed, read_bytes));
+                    let stop = matches!(row.verdict, RuleVerdict::Refuse { .. });
+                    rows.push(row);
+                    !stop
+                })
+                .map_err(|err| EvaluationError::Failed(format!("hosted run: {err}")))?;
+            if let Some(error) = failure.take() {
+                return Err(error);
+            }
+            match past {
+                Some(id) => asked = Some(asked.as_ref().unwrap_or(call).past(id)),
+                None => break (from, report),
+            }
+        };
 
         self.check_snapshot()?;
         let terminal = rows.last().filter(|row| matches!(row.verdict, RuleVerdict::Refuse { .. }));
-        if report.ran != rows.len() || report.stopped.as_deref() != terminal.map(|row| row.id.as_str()) {
+        if report.ran != rows.len() - from || report.stopped.as_deref() != terminal.map(|row| row.id.as_str()) {
             return Err(EvaluationError::Uncertain("hosted run report does not match its answers".into()));
         }
         if terminal.is_none() && rows.len() != expected_ids.len() {
@@ -415,6 +435,9 @@ impl Composition {
                     self.notes.push(text.clone());
                 }
             }
+            RuleVerdict::Prefix { .. } if !options.may_change_input => {}
+            RuleVerdict::Rewrite { fields, command, prefix, .. }
+                if !options.may_change_input && (!fields.is_empty() || command.is_some() || !prefix.is_empty()) => {}
             RuleVerdict::Prefix { text } => {
                 self.prefix.push_str(text);
             }
@@ -623,10 +646,21 @@ impl Composition {
         }));
         parts.extend(corrected.iter().map(|fix| fix.how.clone()).filter(|how| !how.is_empty()));
         if !sweep.is_empty() && lines.iter().any(|line| PRIOR_ART_CHECKS.contains(&line.check.as_str())) {
-            parts.push(format!(
-                "Sweep first: `{sweep}` (fleet checkout) lists unlanded lanes and existing crates on the topic \
-                 and prints the PRIOR-ART line to paste."
-            ));
+            let checkout = checkout_root(
+                call.payload()
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|cwd| Path::new(cwd).to_path_buf()),
+            );
+            let at_hand = checkout.is_some_and(|root| root.join("tools/prior-art").is_file());
+            if at_hand {
+                parts.push(format!(
+                    "Sweep first: `{sweep}` (fleet checkout) lists unlanded lanes and existing crates on the topic \
+                     and prints the PRIOR-ART line to paste."
+                ));
+            } else {
+                parts.push(format!("Sweep first: {PRIOR_ART_SWEEP_ELSEWHERE}."));
+            }
         }
         if !options.pa.angle.is_empty() && self.lines.iter().any(|line| line.check == "angles") {
             parts.push(options.pa.angle.clone());
@@ -671,7 +705,7 @@ impl Composition {
         updated.extend(self.fields.clone());
         let quoted;
         let tail = if !self.wrappers.is_empty() {
-            quoted = shell_quote(&command);
+            quoted = fleetd_infra::shell::quote(&command);
             quoted.as_str()
         } else {
             command.as_str()
@@ -695,24 +729,22 @@ impl Composition {
     }
 }
 
+/// The checkout `cwd` sits in: the nearest directory at or above it holding `.git`, resolved the way git's own
+/// `--show-toplevel` resolves it (a `.git` directory names the checkout; a linked worktree's `.git` file names its
+/// gitdir, whose `commondir` names the shared checkout). None when there is no checkout.
+fn checkout_root(cwd: Option<PathBuf>) -> Option<PathBuf> {
+    let start = cwd?;
+    // show_toplevel_no_spawn reads a directory's checkout from its files with no git process, and answers the
+    // canonicalized worktree root git itself would; a folder is its parent, so a path to a file reads its folder.
+    fleetd_infra::revlist_cache::show_toplevel_no_spawn(&start)
+}
+
 fn exception_class(why: &str) -> &str {
     let head = why.trim().split(':').next().unwrap_or("").trim();
     if !head.is_empty() && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         head
     } else {
         "Error"
-    }
-}
-
-pub(crate) fn shell_quote(command: &str) -> String {
-    if !command.is_empty()
-        && command
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || "@%_+=:,./-".contains(ch))
-    {
-        command.to_owned()
-    } else {
-        format!("'{}'", command.replace('\'', "'\"'\"'"))
     }
 }
 

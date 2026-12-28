@@ -2,7 +2,7 @@ use super::*;
 
 const RENAME_USAGE: &str = crate::rename::USAGE;
 
-const REHOME_USAGE: &str = "usage: fleet seat rehome <seat> --config-home DIR [--pin-until TIME --because WORDS] [--approve-start] [--dry-run] [--no-session]\n  --approve-start lets the seat's next start trust its worktree and its repository and accept bypass-permissions in that home";
+const REHOME_USAGE: &str = "usage: fleet seat rehome <seat> --config-home DIR [--pin-until TIME --because WORDS] [--approve-start] [--dry-run] [--no-session]\n  --approve-start lets the seat's next start trust its worktree and its repository";
 
 /// A setting as the rehome reads it: the fold's facts when this duty carries them, else the host's settings.
 fn rehome_setting(duty: &SeatsDuty, key: &str) -> Option<Value> {
@@ -170,10 +170,15 @@ pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
         let onto_fleet = crate::rehome::fleet_home(setting("accounts.fleet_home_path").as_ref(), &duty.global_dir)
             .is_some_and(|f| crate::rehome::same_dir(&f, &target_path));
         let mark_owed = homed.is_some() && pin_until.is_none() && !onto_fleet && crate::rehome::rehomed_onto(&record, &target_path).is_none();
-        if pin_ends || mark_owed {
+        let approves = approve && pin_until.is_none();
+        if approves {
+            if let Err(ans) = approve_worktree(seat, &target, &mut record) { return ans; }
+        }
+        if pin_ends || mark_owed || approves {
             let why = homed.as_deref().unwrap_or_default();
+            let approved = || crate::home::minted_cwd(&record).map(|wt| format!("its next start there is approved for {}{}", wt.display(), trust_unseeded(duty, &target_path, &wt, Some(&wt))));
             let said: Vec<String> = [pin_ends.then(|| format!("its rehome pin {} ({why})", if dry { "ends" } else { "ended" })),
-                mark_owed.then(|| format!("marked homed on {target}, nothing moved"))].into_iter().flatten().collect();
+                mark_owed.then(|| format!("marked homed on {target}, nothing moved")), approves.then(approved).flatten()].into_iter().flatten().collect();
             if dry {
                 return CliAnswer::out(0, vec![format!("fleet seat rehome {seat} - plan (nothing recorded): it stays on {target}; {}", said.join("; "))]);
             }
@@ -229,17 +234,13 @@ switchrule.excluded_homes account), so it lives on the fleet home {fleet_said}. 
     let shown = before.clone().unwrap_or_else(|| "(none)".into());
     record.insert("config_home".into(), Value::String(target.clone()));
     if approve {
-        // The operator's approval, bound to this home and the seat's own worktree: the one stamp a start's permission seed reads.
-        let Some(wt) = record.get("worktree").and_then(Value::as_str).filter(|s| Path::new(s).is_absolute()).map(str::to_owned) else {
-            return CliAnswer::refuse(1, format!("fleet seat rehome: --approve-start binds {target} to {seat}'s worktree, and the record names none; nothing moved"));
-        };
-        record.insert("minted_home".into(), crate::home::approval_stamp(&target, &wt));
+        if let Err(ans) = approve_worktree(seat, &target, &mut record) { return ans; }
     }
     // The cwd the next start opens, and the folder fleet approved when it minted this home for the seat (if it did).
     let minted = crate::home::minted_cwd(&record);
     let cwd = minted.clone().or_else(|| record.get("worktree").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from));
     if dry {
-        let trust = cwd.as_deref().map_or_else(String::new, |cwd| trust_unseeded(&target_path, cwd, minted.as_deref()));
+        let trust = cwd.as_deref().map_or_else(String::new, |cwd| trust_unseeded(duty, &target_path, cwd, minted.as_deref()));
         return CliAnswer::out(0, vec![format!(
             "fleet seat rehome {seat} - plan (nothing recorded): config_home {shown} -> {target}{pin_said}{trust}")]);
     }
@@ -265,7 +266,7 @@ switchrule.excluded_homes account), so it lives on the fleet home {fleet_said}. 
     if let Some(cwd) = &cwd {
         note = match crate::home::ensure_claude_trust(&target_path, cwd, std::time::Duration::from_secs(5), 3) {
             Ok(Some(_)) => format!("; the target home now trusts {}", cwd.display()),
-            Ok(None) => trust_unseeded(&target_path, cwd, minted.as_deref()),
+            Ok(None) => trust_unseeded(duty, &target_path, cwd, minted.as_deref()),
             Err(err) => trust_unread(&err),
         };
     }
@@ -279,14 +280,23 @@ switchrule.excluded_homes account), so it lives on the fleet home {fleet_said}. 
         "fleet seat rehome: {seat} starts on {target} now (was {shown}){pin_said}{note}. No credential file was copied, read or written.")])
 }
 
+/// The operator's approval, bound to the home `target` and the seat's own worktree: the one stamp a start's permission seed reads.
+fn approve_worktree(seat: &str, target: &str, record: &mut Map<String, Value>) -> Result<(), CliAnswer> {
+    let Some(wt) = record.get("worktree").and_then(Value::as_str).filter(|s| Path::new(s).is_absolute()).map(str::to_owned) else {
+        return Err(CliAnswer::refuse(1, format!("fleet seat rehome: --approve-start binds {target} to {seat}'s worktree, and the record names none; nothing moved")));
+    };
+    record.insert("minted_home".into(), crate::home::approval_stamp(target, &wt));
+    Ok(())
+}
+
 /// What the seat's next start meets on `home` when this verb seeded nothing there (or, in a plan, has not yet). The seed
 /// rule is `home::ensure_claude_trust`'s and is not widened here: a repository the home never trusted is said, not trusted.
-fn trust_unseeded(home: &Path, cwd: &Path, minted: Option<&Path>) -> String {
+fn trust_unseeded(duty: &SeatsDuty, home: &Path, cwd: &Path, minted: Option<&Path>) -> String {
     use crate::home::StartTrust;
     match crate::home::start_trust(home, cwd, minted) {
         Ok(StartTrust::Held) => format!("; the target home already trusts {}, so there is nothing to seed", cwd.display()),
         Ok(StartTrust::Owed) => format!("; trust for {} is seeded by the seat's next start at the latest", cwd.display()),
-        Ok(unseeded) => unseeded.warning(cwd).map_or_else(String::new, |words| format!("; {words}")),
+        Ok(unseeded) => duty.trust_words(&unseeded, cwd).map_or_else(String::new, |words| format!("; {words}")),
         Err(err) => trust_unread(&err),
     }
 }

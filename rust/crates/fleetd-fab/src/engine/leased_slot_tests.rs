@@ -53,7 +53,7 @@ fn only_a_slot_its_node_names_a_live_holder_of_answers_for_a_job_not_read_yet() 
         let mut says = String::from_utf8(out.stdout).unwrap();
         if tree.contains("names no holder") { says = says.lines().filter(|l| !l.starts_with("slot_held ")).map(|l| format!("{l}\n")).collect(); }
         assert!(says.contains(&format!("slot_idle p-repo.1 {}\n", 51 * gib)) && !says.contains("slot_idle p-repo.0 "), "{tree}: {says}");
-        let answer = crate::probe::remote_outcome(Some(&Ok(crate::node_runner::SshOutput { rc: 0, stdout: says.clone(), stderr: String::new(), via_watch: false })), 1, 1000, "fab");
+        let answer = crate::probe::remote_outcome(Some(&Ok(crate::node_runner::SshOutput { rc: 0, stdout: says.clone(), stderr: String::new(), via_watch: false })), 1, 1000, 0.0);
 
         let mut snap = StoreSnapshot::new("dom", 1, "inst".into());
         snap.settings.insert(SLOT_PICK_WARM.into(), json!(on));

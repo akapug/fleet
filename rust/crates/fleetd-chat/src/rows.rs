@@ -211,9 +211,20 @@ pub fn read_checked(store: &ChatStore, room: &str) -> Arc<Checked> {
     read_checked_path(store, &store.room_path(room))
 }
 
-/// Strictly read a room without inserting into or evicting `chat.rows.hold`: reuses an already-held
-/// exact snapshot if present (0 reads), else streams line-at-a-time unheld. Used by `MELD_ROOM_CACHE`
-/// so multi-MiB standing meld transcripts do not thrash hot non-meld rooms out of `chat.rows.hold`.
+/// Strictly read a room without inserting into or evicting `chat.rows.hold`: reuses an already-held exact snapshot if present (0 reads), else streams line-at-a-time unheld.
+pub(crate) fn held(store: &ChatStore, room: &str) -> Option<Arc<Checked>> {
+    // Take the slot and drop the cache lock BEFORE locking it: `read_checked_in` holds the slot and then locks the
+    // cache (below), so a reader that did both under one guard is an ABBA against it and can hang fleetd.
+    let path = store.room_path(room);
+    let slot = {
+        let cache = hold().lock().unwrap_or_else(|e| e.into_inner());
+        cache.rooms.get(&path).map(|(slot, _, _)| Arc::clone(slot))
+    };
+    let slot = slot?;
+    let held = slot.lock().unwrap_or_else(|e| e.into_inner());
+    held.as_ref().map(|h| Arc::clone(&h.rows))
+}
+
 pub(crate) fn read_checked_unheld(store: &ChatStore, room: &str) -> Arc<Checked> {
     use std::os::unix::fs::MetadataExt;
     let unreadable = || Arc::new(Checked { fault: Some("unreadable".into()), ..Default::default() });
@@ -451,7 +462,7 @@ pub fn summary(store: &ChatStore, room: &str) -> Summary {
         if let Some(e) = all.rooms.get_mut(&path) {
             e.1 = tick;
         }
-        let held = store.settings().usize("chat.room_summaries_held");
+        let held = crate::settings::ROOM_SUMMARIES_HELD;
         while all.rooms.len() > held {
             let Some(oldest) = all.rooms.iter().filter(|(p, _)| **p != path).min_by_key(|(_, e)| e.1).map(|(p, _)| p.clone()) else { break };
             all.rooms.remove(&oldest);
@@ -488,7 +499,7 @@ pub fn summary(store: &ChatStore, room: &str) -> Summary {
 /// The rooms held parsed: each room's parsed rows, bounded to `chat.rows_hold_bytes` of heap bytes (least recently read
 /// dropped first), and the room summaries. An incomplete reading reports why instead of returning partial totals.
 pub(crate) fn census(store: &ChatStore) -> Vec<fleetd_infra::heap::Reading> {
-    vec![census_in(hold(), store), summary_census_in(sum_hold(), store)]
+    vec![census_in(hold(), store), summary_census_in(sum_hold())]
 }
 
 fn census_in(cache: &Mutex<Hold>, store: &ChatStore) -> fleetd_infra::heap::Reading {
@@ -513,11 +524,11 @@ fn census_in(cache: &Mutex<Hold>, store: &ChatStore) -> fleetd_infra::heap::Read
     reading.entries(rows).bytes(bytes)
 }
 
-/// The room summaries held: one newest row and a probe per room, at most `chat.room_summaries_held` rooms.
-fn summary_census_in(cache: &Mutex<SumHold>, store: &ChatStore) -> fleetd_infra::heap::Reading {
+/// The room summaries held: one newest row and a probe per room, at most `ROOM_SUMMARIES_HELD` rooms.
+fn summary_census_in(cache: &Mutex<SumHold>) -> fleetd_infra::heap::Reading {
     use fleetd_infra::heap::{bytes_of, peek, take_sampled, Reading};
-    let reading = Reading::new("chat.rows.summaries", "rows.rs:SUM_HOLD", "chat.room_summaries_held (rooms)")
-        .bound(store.settings().usize("chat.room_summaries_held"));
+    let reading = Reading::new("chat.rows.summaries", "rows.rs:SUM_HOLD", "ROOM_SUMMARIES_HELD (rooms)")
+        .bound(crate::settings::ROOM_SUMMARIES_HELD);
     let slots: Vec<SumSlot> = match peek(cache) {
         Ok(hold) => hold.rooms.values().map(|e| Arc::clone(&e.0)).collect(),
         Err(why) => return reading.skipped(why),
@@ -710,7 +721,7 @@ mod tests {
         let room_cache = Mutex::new(Hold { rooms: HashMap::from([(path.clone(), (Arc::clone(&rows), 0, 0))]), ..Hold::default() });
         let summary_cache = Mutex::new(SumHold { rooms: HashMap::from([(path, (Arc::clone(&summaries), 0))]), ..SumHold::default() });
         let assert_skipped = |why: Skip| {
-            for reading in [census_in(&room_cache, &store), summary_census_in(&summary_cache, &store)] {
+            for reading in [census_in(&room_cache, &store), summary_census_in(&summary_cache)] {
                 assert_eq!(reading.skipped.as_deref(), Some(why.said()));
                 assert_eq!((reading.entries, reading.bytes), (0, None));
             }
@@ -721,7 +732,7 @@ mod tests {
             assert_skipped(Skip::Busy);
         }
         assert_eq!(census_in(&room_cache, &store).bytes, Some(0));
-        assert_eq!(summary_census_in(&summary_cache, &store).bytes, Some(0));
+        assert_eq!(summary_census_in(&summary_cache).bytes, Some(0));
         set_pass_deadline(Some(std::time::Instant::now()));
         assert_skipped(Skip::OverBudget);
         set_pass_deadline(None);

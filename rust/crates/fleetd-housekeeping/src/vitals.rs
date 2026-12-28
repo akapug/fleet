@@ -25,12 +25,15 @@ pub const ON_KEY: &str = "vitals.collect";
 pub const PATH_KEY: &str = "vitals.path";
 pub const STALE_KEY: &str = "vitals.stale_after_s";
 pub const DEVICES_KEY: &str = "vitals.devices";
-pub const CLAIM_KEY: &str = "vitals.claim_file";
 pub const PROBE_TIMEOUT_KEY: &str = "vitals.probe_timeout_s";
-pub const EXCLUDE_KEY: &str = "vitals.excluded_fs_types";
 pub const SSH_KEY: &str = "vitals.ssh_argv";
-pub const SELF_ALIASES_KEY: &str = "vitals.self_aliases";
 pub const FAB_CLI_KEY: &str = "forge.fab_cli";
+/// Default pack-claim file path checked by vitals probes.
+const VITALS_CLAIM_FILE: &str = "~/.pack-claim";
+/// Filesystem types skipped by vitals disk probes.
+const VITALS_EXCLUDED_FS_TYPES: [&str; 3] = ["fuse.rclone", "fuse.gvfsd-fuse", "fuse.portal"];
+/// Hostname aliases identifying the local hub box in vitals readings.
+const VITALS_SELF_ALIASES: [&str; 1] = ["local"];
 pub const STATE_FILE: &str = "vitals-cores.json";
 
 pub const IDLE_FRACTION: f64 = 0.25;
@@ -73,11 +76,11 @@ impl VitalsSettings {
             path: s.text(PATH_KEY),
             stale_after_s: s.int(STALE_KEY),
             devices: s.text(DEVICES_KEY),
-            claim_file: s.text(CLAIM_KEY),
+            claim_file: VITALS_CLAIM_FILE.to_owned(),
             probe_timeout_s: s.int(PROBE_TIMEOUT_KEY),
-            excluded_fs_types: s.words(EXCLUDE_KEY),
+            excluded_fs_types: VITALS_EXCLUDED_FS_TYPES.iter().map(|w| (*w).to_owned()).collect(),
             ssh_argv: s.words(SSH_KEY),
-            self_aliases: s.words(SELF_ALIASES_KEY),
+            self_aliases: VITALS_SELF_ALIASES.iter().map(|w| (*w).to_owned()).collect(),
             fab_cli: s.text(FAB_CLI_KEY),
         }
     }

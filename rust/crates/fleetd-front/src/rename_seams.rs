@@ -42,16 +42,16 @@ pub(crate) fn moves(
     settings: Arc<fleetd_store::SettingsDuty>,
 ) -> Arc<fleetd_seats::rename::PlanMoves> {
     use fleetd_seats::{rename::{Authority, Held, Move}, Error};
-    use fleetd_store::settings::products_write::GrantAnswer;
+    use fleetd_store::settings::products_write::{GrantAnswer, RenamePlan};
     Arc::new(move |old, new, caller| {
-        let settings_plan = settings.plan_seat_rename(old, new, caller)?;
+        let RenamePlan { changes: settings_plan, retired } = settings.plan_seat_rename(old, new, caller)?;
         // The settings writer's own caller name (`CallerGate::from_caller`): the name, else the principal.
         let holder = caller.get("name").or_else(|| caller.get("principal_id")).and_then(serde_json::Value::as_str).unwrap_or_default();
         let tasks = tasks.get().and_then(std::sync::Weak::upgrade).ok_or("task custody is unavailable")?;
         let custody = fleetd_tasks::handoff::plan_seat_rename(&tasks, old, new)?;
         let mut counts = vec![format!("open tasks: {}", custody.ids().len())];
         for product in ["fleet", "fab"] {
-            if !settings_plan.iter().any(|change| change.product_name() == product) {
+            if !settings_plan.iter().any(|change| change.product_name() == product) && !retired.iter().any(|line| line.starts_with(&format!("{product} settings "))) {
                 counts.push(format!("{product} settings: 0"));
             }
         }
@@ -76,6 +76,7 @@ pub(crate) fn moves(
                     held: match &grant.answer {
                         GrantAnswer::Held => Held::Yes,
                         GrantAnswer::Relabel => Held::NotAsked("this write only relabels the renamed seat".to_owned()),
+                        GrantAnswer::OwnerPress => Held::NotAsked("the owner pressed it on his own page".to_owned()),
                         GrantAnswer::Missing(_) => Held::No(String::new()),
                     },
                 }).collect(),
@@ -83,6 +84,14 @@ pub(crate) fn moves(
                     let undo = change.apply(&duty)?;
                     Ok(Box::new(move || undo.apply(&duty).map(|_| ()).map_err(Error::refused)))
                 }),
+            });
+        }
+        if !retired.is_empty() {
+            steps.push(Move {
+                place: "settings",
+                counts: retired,
+                authority: Vec::new(),
+                apply: Box::new(move || Ok(Box::new(move || Ok(())))),
             });
         }
         Ok(steps)

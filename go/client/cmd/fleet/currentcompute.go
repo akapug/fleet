@@ -12,11 +12,10 @@ const currentFabClient = "bin/fabclient"
 
 var (
 	currentComputeDispatchFlags = []string{"--isolated-network", "--no-snapshot", "--snapshot", "--repo-id", "--patch"}
-	currentJobListFlags         = []string{"--submitted-by", "--before", "--json"}
+	fabJobListFlags          = []string{"--submitted-by", "--before", "--json", "--tree", "--lane", "--compact"}
 	currentJobCancelFlags       = []string{"--reason"}
 	currentKillFlags            = []string{"--reason"}
 	currentAgreementFlags       = []string{"--repo-id"}
-	currentMaintRebootFlags     = []string{"--ack-drop"}
 	parityDispatchFlags      = []string{"--work-kind"}
 )
 
@@ -28,7 +27,7 @@ func currentFabClientUsable(tree string) (string, bool) {
 }
 
 func currentFabClientVerb(verb string) bool {
-	return verb == "fab book"
+	return verb == "fab book" || verb == "fab maint" || verb == "fab gc" || verb == "fab input"
 }
 
 func currentFabClientCall(args []string) bool {
@@ -40,15 +39,6 @@ func currentFabClientCall(args []string) bool {
 	}
 	if args[0] == "agreement" && !computeAsksHelp(args[1:]) && carriesAny(args[1:], currentAgreementFlags) {
 		return true
-	}
-	if args[0] == "maint" && !computeAsksHelp(args[1:]) {
-		before := args[1:]
-		if at := slices.Index(before, "--"); at >= 0 {
-			before = before[:at]
-		}
-		if slices.Contains(before, "reboot") && carriesAny(before, currentMaintRebootFlags) {
-			return true
-		}
 	}
 	return false
 }
@@ -82,7 +72,7 @@ func currentComputeFlagsMatch(verb string, flags []string) bool {
 			if slices.Contains(flags[1:], "--waiting") || slices.Contains(flags[1:], "--failed") {
 				return true
 			}
-			return carriesAny(flags[1:], currentJobListFlags)
+			return carriesAny(flags[1:], fabJobListFlags)
 		case "priority":
 			return true
 		case "log":

@@ -262,8 +262,8 @@ pub fn harness_keys_check(record: &Map<String, Value>, global: &Path, state_root
     }
 }
 
-/// The setting naming this node's estate defaults file, whose retired effort rows [`effort_check`] still recognises.
-pub const ESTATE_DEFAULTS_SETTING: &str = "seats.estate_defaults_file";
+/// Default filename for this node's estate defaults file beneath the global dir.
+const ESTATE_DEFAULTS_FILE: &str = "estate-defaults.json";
 const EFFORT: &str = "effortLevel";
 const MODELS: &str = "modelSettings";
 const EFFORT_ENV: &str = "CLAUDE_CODE_EFFORT_LEVEL";
@@ -275,12 +275,8 @@ struct EffortPolicy {
 }
 
 impl EffortPolicy {
-    fn read_retired(settings: &Settings, global: &Path) -> Option<EffortPolicy> {
-        let name = settings.text(ESTATE_DEFAULTS_SETTING);
-        if name.is_empty() {
-            return None;
-        }
-        let path = if Path::new(&name).is_absolute() { PathBuf::from(&name) } else { global.join(&name) };
+    fn read_retired(_settings: &Settings, global: &Path) -> Option<EffortPolicy> {
+        let path = global.join(ESTATE_DEFAULTS_FILE);
         // fail-open-allow: estate-defaults retired-value annotation is optional enrichment; seats.role_traits is the policy
         let raw = fs::read(&path).ok()?;
         let doc: Value = serde_json::from_slice(&raw).ok()?;

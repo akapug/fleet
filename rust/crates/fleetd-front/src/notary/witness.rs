@@ -38,7 +38,6 @@ const WITNESS_TAIL_HASH_BYTES: usize = 4096;
 const COLD_TAIL_PROBE_BYTES: u64 = 64 * 1024;
 /// Periodic cadence for automatic witnessing of hook-recorded non-proxy seats (`< 2 min` witnessed head target).
 pub const NOTARY_WITNESS_EVERY_S: u64 = 60;
-const MAX_AUTO_WITNESS_TIMEOUT_S: f64 = 30.0;
 /// A standing refusal is said once when it is found, then at most once a day with its count, never
 /// once a minute: the same refusal stays the same until the witness moves or the file changes, and
 /// one journal line every 60 s for a day is 1,440 lines that say nothing new.
@@ -692,8 +691,8 @@ fn read_witness_defaults(root: &Path, setting: Option<&Lookup>) -> WitnessDefaul
         identity: expand_opt("notary.witness_identity"),
         known_hosts: expand_opt("notary.witness_known_hosts"),
         pinned_pk: text("notary.witness_pk"),
-        project: text("notary.witness_project").unwrap_or_else(|| DEFAULT_WITNESS_PROJECT.to_owned()),
-        repo: text("notary.witness_repo").unwrap_or_else(|| DEFAULT_WITNESS_REPO.to_owned()),
+        project: DEFAULT_WITNESS_PROJECT.to_owned(),
+        repo: DEFAULT_WITNESS_REPO.to_owned(),
         client_root,
         fleet_home,
     }
@@ -2101,7 +2100,16 @@ enum WarmAttempt {
 }
 
 /// Maximum seats tracked in `SeatWitnessLoop::refused`.
-const REFUSED_GAP_CAP: usize = 512;
+pub(crate) const REFUSED_GAP_CAP: usize = 512;
+
+/// Heap census reading for [`SeatWitnessLoop`]'s two resident maps (`seen` and `refused`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WitnessLoopCensus {
+    pub seen_entries: usize,
+    pub seen_bytes: u64,
+    pub refused_entries: usize,
+    pub refused_bytes: u64,
+}
 
 fn file_mtime_ns(meta: &std::fs::Metadata) -> i128 {
     #[cfg(unix)]
@@ -2170,6 +2178,39 @@ pub struct SeatWitnessLoop {
 }
 
 impl SeatWitnessLoop {
+    /// Snapshot entry counts and owned heap bytes of `seen` and `refused` for the front's heap census.
+    pub(crate) fn census_snapshot(&self) -> WitnessLoopCensus {
+        let seen_table = self
+            .seen
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, WitnessCursor)>() + 1);
+        let seen_inner = self.seen.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(k.capacity())
+                .saturating_add(v.log_id.capacity())
+                .saturating_add(v.box_pk.capacity())
+        });
+        let refused_table = self
+            .refused
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, RefusedGap)>() + 1);
+        let refused_inner = self.refused.iter().fold(0usize, |acc, (k, v)| {
+            let kind_b = match &v.kind {
+                RefusedKind::OpenLogGap { .. } => 0,
+                RefusedKind::ClosedSegment(seg) => seg.seg_path.as_os_str().len(),
+            };
+            acc.saturating_add(k.capacity())
+                .saturating_add(v.log_id.capacity())
+                .saturating_add(v.why.capacity())
+                .saturating_add(kind_b)
+        });
+        WitnessLoopCensus {
+            seen_entries: self.seen.len(),
+            seen_bytes: seen_table.saturating_add(seen_inner) as u64,
+            refused_entries: self.refused.len(),
+            refused_bytes: refused_table.saturating_add(refused_inner) as u64,
+        }
+    }
+
     fn process_seat_warm(
         &mut self,
         seats_dir: &Path,
@@ -2704,12 +2745,7 @@ impl SeatWitnessLoop {
             .and_then(|v| v.as_str().map(str::to_owned))
             .map(|s| super::expand(&s, fleet_home))
             .unwrap_or_default();
-        let timeout_s = lookup("notary.witness_call_timeout_s")
-            .and_then(|v| fleetd_store::settings::val::as_f64(&v))
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(DEFAULT_PUT_TIMEOUT_S)
-            .clamp(1.0, MAX_AUTO_WITNESS_TIMEOUT_S);
-        let timeout = fleetd_infra::time::safe_duration_secs(timeout_s);
+        let timeout = fleetd_infra::time::safe_duration_secs(DEFAULT_PUT_TIMEOUT_S);
         let fabd = match bind_with_lookup(Path::new(&root), Some(&*lookup)) {
             Ok(f) => f,
             Err(why) => {

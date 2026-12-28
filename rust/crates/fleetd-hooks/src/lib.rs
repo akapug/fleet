@@ -47,6 +47,7 @@ mod lookup;
 pub mod friction;
 pub mod friction_record;
 mod ghosttip;
+mod guard_life;
 pub mod turnnote;
 mod heldwall;
 pub mod helper;
@@ -63,6 +64,7 @@ pub mod payload;
 pub mod pinned;
 pub mod pinnedlane;
 pub mod plancases;
+pub mod owner_turn_pass;
 pub mod ownerbackfill;
 pub mod history;
 pub mod pa_hint;
@@ -85,6 +87,7 @@ pub mod spawnreserve;
 pub mod strip;
 pub mod tailmeter;
 pub mod transcript_tail;
+mod turned;
 pub mod verbs;
 pub mod watchrenew;
 #[cfg(test)]
@@ -94,6 +97,8 @@ mod away_inject_27_tests;
 mod call;
 #[cfg(test)]
 mod hook_p95_cure_tests;
+#[cfg(test)]
+mod timer_turn_tests;
 
 pub use chatdelivery::{BoundaryAsk, BoundaryOutcome, BoundaryPass, ChatBoundary, ChatSeam};
 pub use duty::{EventObserver, HooksDuty, Observed, Observer, SliceTurn};
@@ -119,7 +124,6 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(settle::firelog::census());
     out.extend(settle::owner_provenance::census());
     out.extend(settle::ownerask::census());
-    out.extend(settle::ownerwords::census());
     out.extend(transcript_tail::census());
     out.push(adapters::checkpoint_census());
     out.extend(facts::seat::census());
@@ -263,6 +267,9 @@ pub struct Call {
     adapter: Option<&'static str>,
     /// This call's own number, process-wide ([`Call::seq`]).
     seq: u64,
+    /// The guards the owner turned down, and those of them it was already refused by (rules/host.d.ts `Facts`).
+    turned_down: Vec<String>,
+    passed_over: Vec<String>,
 }
 
 /// One proved caller binding: the seat the front's key proof names (`caller.name`, held only beside a `seat_id`) and the
@@ -307,6 +314,8 @@ impl Call {
             caller_pid: None,
             asked_at: None,
             seq: NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            turned_down: Vec::new(),
+            passed_over: Vec::new(),
         })
     }
 
@@ -423,6 +432,21 @@ impl Call {
 
     /// The call with the instant its answer is due by: every wait its chain makes is bounded by it (crate::apart).
     pub fn with_deadline(mut self, deadline: Option<std::time::Instant>) -> Self { self.deadline = deadline; self }
+
+    /// The call as his rules are asked it when he turned a guard down: `turned_down` are all he named.
+    pub(crate) fn with_turned_down(mut self, ids: Vec<String>) -> Self { self.turned_down = ids; self }
+    /// The call as a rule is asked it again, past its refusal by the guard `id` ([`crate::turned`]). It is a call of its
+    /// own number: a script world hands a rule the scalars of the number it was last begun with.
+    pub(crate) fn past(&self, id: String) -> Self {
+        let mut next = self.clone();
+        next.passed_over.push(id);
+        next.seq = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        next
+    }
+    /// What a rule is told of the owner's word, by name; nothing at all while he turned no guard down.
+    pub(crate) fn guards_down(&self) -> impl Iterator<Item = (&'static str, &Vec<String>)> {
+        [("turned_down", &self.turned_down), ("passed_over", &self.passed_over)].into_iter().filter(|(_, ids)| !ids.is_empty())
+    }
 
     /// The call with `tool_input.command` replaced for pre-judge rewrite evaluation (every rung still judges it).
     pub(crate) fn with_command(&self, command: String) -> Self {

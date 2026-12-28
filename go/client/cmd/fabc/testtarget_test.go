@@ -121,7 +121,7 @@ func TestMissingTestTarget(t *testing.T) {
 	} {
 		got := missingTestTarget(repo, tree, c.command) + hubOnlyPath(repo, input, c.command)
 		if c.refused == "" && got != "" || c.refused != "" &&
-			!strings.Contains(got, "no test target named "+c.refused+" (targets: ") &&
+			!strings.Contains(got, "no test target named "+c.refused+" (its targets are ") &&
 			!strings.Contains(got, "is a file of this machine") {
 			t.Errorf("%q: refused %q, want %q", c.command, got, c.refused)
 		}
@@ -181,6 +181,71 @@ func TestHubOnlyPathIsRefusedBeforeAJob(t *testing.T) {
 			}
 			if code != 0 || submits != 1 {
 				t.Fatalf("exit = %d, submits = %d: %s", code, submits, said)
+			}
+		})
+	}
+}
+
+func TestInputWordAndNonExecutableFile(t *testing.T) {
+	repo := makeGitRepo(t)
+	write := func(dir, name, text string, mode os.FileMode) string {
+		t.Helper()
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), mode); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	write(repo, "spec/requests/x_spec.rb", "RSpec.describe do\nend\n", 0o644)
+	addProgram(t, repo, "bin/run.sh", "#!/bin/sh\necho hi\n")
+	input := write(t.TempDir(), "ctx1/run.sh", "#!/bin/sh\n", 0o755)
+	other := "/bin/sh"
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		submit  bool
+		refusal string
+	}{
+		{"a file of the tree with no exec bit", []string{"--", "spec/requests/x_spec.rb"}, false, "not a program"},
+		{"the same file by its own path", []string{"--", "./spec/requests/x_spec.rb"}, false, "bundle exec rspec spec/requests/x_spec.rb"},
+		{"an executable script of the tree", []string{"--", "bin/run.sh"}, true, ""},
+		{"a first word that names a folder", []string{"--", "spec"}, true, ""},
+		{"a bare word that shares a name with a file here", []string{"--", "f.txt"}, true, ""},
+		{"a word under --input", []string{"--input", filepath.Dir(input), "--", "bash", input}, true, ""},
+		{"a word that is not under --input", []string{"--input", filepath.Dir(input), "--", "bash", other}, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &canned{t: t, jobID: "job_acceptance", project: "proj_env"}
+			s := setupEnv(t, func(op string, fields map[string]any) map[string]any {
+				if op == "input.check" {
+					return map[string]any{"ok": true, "held": true, "chunk_bytes": 1 << 20}
+				}
+				return c.handle(op, fields)
+			})
+			args := append([]string{"test", "--repo", repo, "--quiet", "--detach", "--no-supersede"}, tc.args...)
+			said, code := captureStderr(t, args)
+			submits := 0
+			for _, r := range s.Seen() {
+				if r.Op == "job.submit" {
+					submits++
+				}
+			}
+			if tc.submit != (submits == 1) || tc.submit && code != 0 {
+				t.Fatalf("exit = %d, submits = %d: %s", code, submits, said)
+			}
+			if tc.refusal != "" && (!strings.Contains(said, tc.refusal) || submits != 0) {
+				t.Fatalf("the refusal does not say %q, or a job was spent: %s", tc.refusal, said)
+			}
+			if tc.name == "a word under --input" {
+				if !strings.Contains(said, "$FAB_INPUT_DIR/run.sh") {
+					t.Fatalf("the acceptance does not name the form that works on a node: %s", said)
+				}
+			}
+			if tc.name == "a word that is not under --input" && strings.Contains(said, "$FAB_INPUT_DIR") {
+				t.Fatalf("a word that is not under --input was told about it: %s", said)
 			}
 		})
 	}

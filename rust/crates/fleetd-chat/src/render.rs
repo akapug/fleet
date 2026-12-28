@@ -409,7 +409,9 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
     // Beside the name, where no row's text can put it.
     let his = if owner_origin(m) && crate::needs_act::owner_message(m, &v.store.settings()) { crate::ownerproof::typed_record(&v.store.settings(), m) } else { None };
     let base_from = helper_sender_label(m).unwrap_or_else(|| dsan_field(m, "from", "?"));
+    let quoting = if truthy(m.get(crate::ownerproof::FIELD)) { crate::wake::speaker_header(m, &v.store.settings()) } else { "".into() };
     let from = base_from + &his.map_or(String::new(), |id| format!(" {}{id})", crate::names::TYPED_MARK))
+        + &if quoting.starts_with(crate::names::QUOTING_HEADER) { format!(" {}", quoting.trim_end()) } else { String::new() }
         + &if crate::needs_act::by_phone(m, &v.store.settings()) { format!(" {}", crate::names::PHONE_MARK) } else { String::new() };
     if truthy(m.get("dm")) {
         let to = if truthy(m.get("dm_display")) { dsan_field(m, "dm_display", "") } else { dsan_field(m, "dm", "") };
@@ -651,19 +653,22 @@ pub fn cut_line(
     }
     let big = full || owner_origin(m);
     let text = field(m, "text", "");
+    const READ_FULL_ROW_BYTES: usize = 65_536;
     let (mut body, mut dropped, mut unit) = if big {
-        clip(&text, None, Some(s.usize("chat.read_full_row_bytes")))
+        clip(&text, None, Some(READ_FULL_ROW_BYTES))
     } else {
         clip(&text, Some(s.usize("chat.read_row_chars")), None)
     };
     if dropped == 0 {
         return Line { text: line, partial: false };
     }
+    /// Preview byte cap for a single full-row read slice.
+    const READ_FULL_ROW_PREVIEW_BYTES: usize = 4096;
     if full {
-        (body, dropped, unit) = clip(&text, None, Some(s.usize("chat.read_full_row_preview_bytes")));
+        (body, dropped, unit) = clip(&text, None, Some(READ_FULL_ROW_PREVIEW_BYTES));
     }
     let rid = field(m, "id", "");
-    let tail = cut_tail(&rid, dropped, unit, big, full.then_some("chat.read_full_row_preview_bytes"));
+    let tail = cut_tail(&rid, dropped, unit, big, None);
     Line { text: prefix.tag(i) + &fmt(m, v, idx, Some(&(body + &tail))), partial: true }
 }
 

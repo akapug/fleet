@@ -23,6 +23,7 @@ use fleetd_infra::ownerwords::{excerpt, find_span, fold, lower_in_place, strip_p
 use fleetd_infra::regex::{python, Regex};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -65,12 +66,13 @@ struct Quote {
 struct Said {
     quotes: Vec<Quote>,
     named: Vec<String>,
+    /// A quote with another inside it is dropped from `quotes`: what the row says of him is not all read.
+    dropped: bool,
 }
 
 /// A quote-check setting: the override, else the one shipped default the quote check itself reads.
 pub(crate) fn setting(settings: &Settings, key: &str) -> Value {
-    use fleetd_store::settings::{catalog::Catalog, val::to_serde};
-    settings.foreign(key).or_else(|| Catalog::shipped_fleet_arc().default_of(key).map(to_serde)).unwrap_or(Value::Null)
+    settings.lookup(key).unwrap_or(Value::Null)
 }
 
 pub(crate) fn holds_word(low: &str, word: &str) -> bool {
@@ -78,6 +80,17 @@ pub(crate) fn holds_word(low: &str, word: &str) -> bool {
     !word.is_empty()
         && low.match_indices(word).any(|(at, _)| edge(low[..at].chars().next_back()) && edge(low[at + word.len()..].chars().next()))
 }
+
+/// Phrases attributing speech to the owner (formerly `quote_check.subject_words`).
+const QUOTE_SUBJECT_WORDS: &[&str] = &[
+    "owner", "per the owner", "his ruling", "his rule", "his word", "his words", "his correction",
+    "his line", "his cap", "his limit", "his call", "his order", "his ask", "his decision",
+    "his veto", "his goal", "his request", "he said", "he says", "he set", "he ruled", "he wants",
+    "he asked", "he told", "he decided", "he repeated", "he wrote", "he approved", "your ruling",
+    "your correction", "you ruled", "you said",
+];
+/// Minimum character length of a quoted span matched against owner-words (formerly `quote_check.quote_min_chars`).
+const QUOTE_MIN_CHARS: usize = 8;
 
 fn said(text: &str, settings: &Settings) -> Option<Said> {
     static RX: OnceLock<[Regex; 5]> = OnceLock::new();
@@ -90,7 +103,7 @@ fn said(text: &str, settings: &Settings) -> Option<Said> {
     }
     let mut names = crate::postop::owner_names(settings);
     // "You said" in a row to a seat is that seat's.
-    names.extend(setting(settings, "quote_check.subject_words").as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_lowercase).filter(|w| !w.starts_with("you")));
+    names.extend(QUOTE_SUBJECT_WORDS.iter().map(|w| w.to_lowercase()).filter(|w| !w.starts_with("you")));
     let (mut quotes, mut any) = (Vec::new(), false);
     let names_him = |s: &str| {
         let low = lower_in_place(&fold(s));
@@ -122,11 +135,12 @@ fn said(text: &str, settings: &Settings) -> Option<Said> {
             }
         }
     }
+    let dropped = quotes.iter().any(|q| q.text.contains(MARK));
     quotes.retain(|q| {
         !q.text.contains(MARK) && q.text.chars().any(char::is_alphanumeric) && (q.his || q.text.split_whitespace().count() >= OWN_WORDS)
     });
     let named: Vec<String> = record.captures_iter(text).filter_map(|c| c.get(1)).map(|m| m.as_str().trim_end_matches('-').to_lowercase()).collect();
-    (any && !(quotes.is_empty() && named.is_empty())).then_some(Said { quotes, named })
+    (any && !(quotes.is_empty() && named.is_empty())).then_some(Said { quotes, named, dropped })
 }
 
 /// The places of `names` in `low` that stand as words, each with whether it is the bare word `owner`.
@@ -207,11 +221,14 @@ struct OwnerWords {
 
 impl OwnerWords {
     fn open(store: &ChatStore, settings: &Settings) -> Result<Self, String> {
-        let path = crate::ackop::owner_record_path(store, settings);
-        let gone = Box::new(withdrawn(&path)?);
-        let acts_path = fleetd_infra::ownerwords::acts_path(&path);
+        Self::open_at(&crate::ackop::owner_record_path(store, settings), settings)
+    }
+
+    fn open_at(path: &Path, settings: &Settings) -> Result<Self, String> {
+        let gone = Box::new(withdrawn(path)?);
+        let acts_path = fleetd_infra::ownerwords::acts_path(path);
         let acts = load_directive_acts(&acts_path).map_err(|e| format!("the directives file {} does not read: {e}", acts_path.display()))?;
-        Ok(Self { prompts: owner_prompts(&path)?, acts, gone, owners: crate::postop::owner_names(settings) })
+        Ok(Self { prompts: owner_prompts(path)?, acts, gone, owners: crate::postop::owner_names(settings) })
     }
 
     fn at(&self, n: usize) -> &OwnerPrompt {
@@ -391,6 +408,12 @@ fn record_id(place: &str) -> String {
     format!("{}-{}-{}-{}-{}", &hash[..8], &hash[8..12], &hash[12..16], &hash[16..20], &hash[20..32])
 }
 
+/// The record of his words, where only the settings are at hand.
+fn record_file(settings: &Settings) -> PathBuf {
+    let raw = settings.foreign(fleetd_infra::ownerwords::RECORD_KEY);
+    fleetd_infra::ownerwords::record_path(settings.root(), raw.as_ref().and_then(Value::as_str), None)
+}
+
 /// The start of the record id of `row`, a chat row he typed in his signed-in console: the record holds that very row, with these
 /// words, from a signed-in device of his, and it stands. The row's own origin proves nothing; a record that does not read, neither.
 pub(crate) fn typed_record(settings: &Settings, row: &Row) -> Option<String> {
@@ -399,8 +422,7 @@ pub(crate) fn typed_record(settings: &Settings, row: &Row) -> Option<String> {
         return None;
     }
     let (place, text) = (word("id")?, word("text")?);
-    let raw = settings.foreign(fleetd_infra::ownerwords::RECORD_KEY);
-    let path = fleetd_infra::ownerwords::record_path(settings.root(), raw.as_ref().and_then(Value::as_str), None);
+    let path = record_file(settings);
     let (prompts, id) = (owner_prompts(&path).ok()?, record_id(place));
     let his = prompts.named(&id).into_iter().map(|n| &prompts.at(n).row).any(|p| p.console.is_some() && p.place == place && p.not_his.is_none() && p.text == text);
     (his && !withdrawn(&path).ok()?(&id)).then(|| id.chars().take(ID_SHOWN).collect())
@@ -409,8 +431,7 @@ pub(crate) fn typed_record(settings: &Settings, row: &Row) -> Option<String> {
 /// For each chat row id, the device its console message was sent from, by the name his network gave it, or "the hub itself".
 /// None: he did not send it in his console, or the record is older than the name. For his own page only.
 pub fn sent_from(settings: &Settings, ids: &[&str]) -> Vec<Option<String>> {
-    let raw = settings.foreign(fleetd_infra::ownerwords::RECORD_KEY);
-    let Ok(prompts) = owner_prompts(&fleetd_infra::ownerwords::record_path(settings.root(), raw.as_ref().and_then(Value::as_str), None)) else { return vec![None; ids.len()] };
+    let Ok(prompts) = owner_prompts(&record_file(settings)) else { return vec![None; ids.len()] };
     let of = |place: &str| prompts.named(&record_id(place)).into_iter().map(|n| &prompts.at(n).row).find(|p| p.console.is_some() && p.place == place)?.device.clone();
     ids.iter().map(|id| of(id)).collect()
 }
@@ -452,8 +473,7 @@ pub fn wake_whole(settings: &Settings, short_id: &str, seen_prefix: &str, seat: 
     if visible.is_empty() {
         return None;
     }
-    let raw = settings.foreign(fleetd_infra::ownerwords::RECORD_KEY);
-    let path = fleetd_infra::ownerwords::record_path(settings.root(), raw.as_ref().and_then(Value::as_str), None);
+    let path = record_file(settings);
     let prompts = owner_prompts(&path).ok()?;
     let gone = withdrawn(&path).ok()?;
     let mut hits = prompts
@@ -509,11 +529,16 @@ fn keep_row(store: &ChatStore, settings: &Settings, kept: Value) -> Result<bool,
     let record = crate::ackop::owner_record_path(store, settings);
     let dir = record.parent().ok_or("the record has no folder")?;
     fleetd_infra::fs::create_private_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let _guard = LockGuard::dir_until(dir, Instant::now() + LOCK_WAIT, LOCK_STEP).map_err(|e| format!("{} stayed locked: {e}", dir.display()))?;
+    let guard = LockGuard::dir_until(dir, Instant::now() + LOCK_WAIT, LOCK_STEP).map_err(|e| format!("{} stayed locked: {e}", dir.display()))?;
     if record.exists() && !owner_matches(&record, id, None)?.is_empty() {
         return Ok(false);
     }
-    fleetd_infra::ownerwords::append_rows(&record, &[kept]).map(|_| true)
+    fleetd_infra::ownerwords::append_rows(&record, std::slice::from_ref(&kept))?;
+    drop(guard);
+    if let Some(Err(why)) = kept.as_object().map(|row| crate::ownerrelay::tell_lead(store, row, fleetd_infra::time::now_epoch())) {
+        eprintln!("chat: the lead was not told he wrote to an agent: {why}");
+    }
+    Ok(true)
 }
 
 /// Tell seat `to` in fleet's `text` what he did to a card of his on a signed-in device of his, with the `words` he typed there:
@@ -542,8 +567,8 @@ pub(crate) fn dm_with_said(store: &ChatStore, to: &str, owner: &str, text: &str,
     sent.map(|row| (row, id))
 }
 
-fn min_chars(settings: &Settings) -> usize {
-    setting(settings, "quote_check.quote_min_chars").as_u64().map_or(8, |n| n as usize)
+fn min_chars(_settings: &Settings) -> usize {
+    QUOTE_MIN_CHARS
 }
 
 /// The ids to stamp on a row `sender` posts at `ts`.
@@ -647,15 +672,51 @@ pub(crate) fn relay_refusal(store: &ChatStore, settings: &Settings, sender: &str
 /// How much of the sentence a refusal repeats.
 const SENTENCE_CHARS: usize = 160;
 
+/// The words of `low` that can be the start of a record id.
+fn ids_in(low: &str) -> impl Iterator<Item = &str> {
+    low.split(|c: char| !c.is_alphanumeric() && c != '-').map(|w| w.trim_matches('-'))
+        .filter(|w| w.len() >= ID_LEAST && w.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+}
+
+/// The start of the id of the record `row`, a seat's, quotes him from. Stricter than [`carries`], since a reader is told it was
+/// checked: each quote the row gives him stands in a prompt he alone typed before it, as one or more whole sentences of it (a
+/// cut from inside a sentence may leave out his condition; it keeps the plain header and travels with the row to be read), and
+/// each record the row names holds one of them. The search was done once, at the post: only the prompts linked there
+/// ([`FIELD`]) are looked at, and none for a row without a link.
+pub(crate) fn quoted_record(settings: &Settings, row: &Row) -> Option<String> {
+    let word = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("");
+    let links = row.get(FIELD).and_then(Value::as_array).filter(|_| !row.contains_key("foreign"))?;
+    let said = said(word("text"), settings).filter(|s| !s.dropped)?;
+    let record = OwnerWords::open_at(&record_file(settings), settings).ok()?;
+    if record.owners.contains(&word("from").to_lowercase()) {
+        return None;
+    }
+    let (by, min) = ((word("from"), stamp_s(word("ts"))), min_chars(settings));
+    let mut his: Vec<usize> = links.iter().filter_map(|id| record.named(id.as_str()?))
+        .filter(|n| OwnerWords::before(record.at(*n), by.1) && his_alone(&record.at(*n).row, &record.owners)).collect();
+    let mut named: Vec<usize> = said.named.iter().map(|w| record.named(w)).collect::<Option<_>>()?;
+    named.extend(ids_in(&word("text").to_lowercase()).filter_map(|w| record.named(w)));
+    his.sort_by_key(|n| !named.contains(n));
+    let mut held: Vec<usize> = Vec::new();
+    for q in &said.quotes {
+        let whole = |p: &OwnerPrompt| cut_of(p, &q.text) != Cut::Within;
+        let stands = |n: usize| (named.contains(&n) && record.at(n).holds(&q.text, min)) || record.matches_unlinked(record.at(n), &q.text, by, min);
+        match his.iter().copied().find(|n| stands(*n) && whole(record.at(*n))) {
+            Some(n) if q.his || named.contains(&n) => held.push(n),
+            None if q.his => return None,
+            _ => {}
+        }
+    }
+    named.iter().all(|n| held.contains(n)).then_some(())?;
+    held.first().map(|n| record.at(*n).short())
+}
+
 /// Whether `text` names, or quotes, a prompt he alone typed before it.
 fn carries(store: &ChatStore, settings: &Settings, sender: &str, ts: &str, text: &str) -> Result<bool, String> {
     let record = OwnerWords::open(store, settings)?;
     let by = (sender, stamp_s(ts));
     let his = |n: usize| OwnerWords::before(record.at(n), by.1) && his_alone(&record.at(n).row, &record.owners);
-    let low = text.to_lowercase();
-    let mut ids = low.split(|c: char| !c.is_alphanumeric() && c != '-').map(|w| w.trim_matches('-'))
-        .filter(|w| w.len() >= ID_LEAST && w.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
-    if ids.any(|w| record.named(w).is_some_and(his)) {
+    if ids_in(&text.to_lowercase()).any(|w| record.named(w).is_some_and(his)) {
         return Ok(true);
     }
     let quoted = said(text, settings).map(|said| find_all(&said, &record, &[], by, min_chars(settings), &|_| false));
@@ -726,7 +787,7 @@ pub(crate) fn shown(store: &ChatStore, settings: &Settings, row: &Row, may: &dyn
         }
         if let Some(session) = &p.row.session {
             let more = if before.is_some() { "the talk around it" } else { "what he was answering is not read here; look back for it" };
-            lines.push(launder(&format!("    his words cover what he was answering, nothing more; {more}: cv show {session} --around {} --context {AROUND}", p.row.place)));
+            lines.push(launder(&format!("    a yes to one of a kind covers the next of that kind (only money, logins, a public post or release beyond his standing words, and deleting what cannot come back are still asked); {more}: cv show {session} --around {} --context {AROUND}", p.row.place)));
         }
     }
     let missing: BTreeSet<&(String, Option<usize>)> = found.missing.iter().collect();
@@ -839,7 +900,10 @@ fn cut_of(p: &OwnerPrompt, quote: &str) -> Cut {
     }
     let want = sentences(quote);
     let left_out = quote.contains("...") || quote.contains('\u{2026}');
-    if !left_out && !want.is_empty() && sentences(&strip_pasted(&p.row.text)).windows(want.len()).any(|w| w == want) {
+    let text = strip_pasted(&p.row.text);
+    // "Do not:" on a line of its own turns every item under it.
+    let led = text.lines().any(|l| l.trim_end().ends_with(':'));
+    if !left_out && !led && !want.is_empty() && sentences(&text).windows(want.len()).any(|w| w == want) {
         Cut::Sentences
     } else {
         Cut::Within

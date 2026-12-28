@@ -17,9 +17,10 @@ const (
 
 // landUsageText is what a help ask of fleet land prints, every %s the spelling: the words the service answers
 // (fleetd-gates land/duty.rs USAGE).
-const landUsageText = "usage: %s enter [--request N] [--because REASON]\n" +
+const landUsageText = "usage: %s where SHA|LANE...   (is it on main, live, taken out, tested)\n" +
+	"       %s enter [--request N] [--because REASON]\n" +
 	"       %s undo NAME WHY\n" +
-	"       %s read SHA [WORDS | --no WHY]\n" +
+	"       %s read SHA [WORDS | --no [--not-live] WHY]\n" +
 	"       %s yes SHA\n" +
 	"       %s unread\n" +
 	"       %s heads\n" +
@@ -29,7 +30,7 @@ const landUsageText = "usage: %s enter [--request N] [--because REASON]\n" +
 	"       %s meter [--json] [--repo DIR]\n" +
 	"       %s lease pass|release ...\n" +
 	"       %s export-check [COMMIT [WAIT_S]] [--base SHA] [--checked | --part=graph]\n" +
-	"Puts committed work on main (`enter`), takes a landing out (`undo`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or runs the land pass (`meter`). `fleet q lands` counts landings."
+	"Says where a change stands (`where`), puts committed work on main (`enter`), takes a landing out (`undo`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or runs the land pass (`meter`). `fleet q lands` counts landings."
 
 // landFabUsage is `fab land`'s own page.
 const landFabUsage = "fab land --tip is gone: use `fleet land enter`, and `fleet land undo NAME WHY` takes a landing out again."

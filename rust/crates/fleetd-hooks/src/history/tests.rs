@@ -114,77 +114,20 @@ fn a_helper_is_told_what_became_of_the_same_work_in_its_own_project() {
 }
 
 #[test]
-fn a_seat_question_is_told_on_its_own_moment_row() {
-    let host = host("seat-moments");
-    let payload = json!({"session_id": "own-question", "prompt": "did we not already do this? the keeper blamed the newest land and reverted a good change, and the red was already on main",
-        "cwd": host.root.join("src/shop"), "tool_name": "Bash", "tool_input": {"command": "ls"}});
-    host.history.seat_moment(&host.global, &host.settings, payload.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
+fn a_seat_session_without_agent_id_asks_and_hears_nothing() {
+    let host = host("seat-off");
+    let payload = json!({
+        "session_id": "own-question",
+        "prompt": "did we not already do this? the keeper blamed the newest land and reverted a good change",
+        "cwd": host.root.join("src/shop"),
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls"}
+    });
+    assert_eq!(host.history.note(&host.global, &host.settings, payload.as_object().unwrap(), || Some("fleet-test".into())), None);
     let running = std::mem::take(&mut *hold(&host.history.threads));
     running.into_iter().for_each(|t| t.join().unwrap());
-    let note = host.history.note(&host.global, &host.settings, payload.as_object().unwrap(), || Some("fleet-test".into()));
-    let note = note.expect("the seat's next call carries what the search found");
-    assert!(note.contains("had work like this on 11-16"), "{note}");
-    let rows = fs::read_to_string(host.global.join(LEDGER)).unwrap();
-    let told: Vec<&str> = rows.lines().filter(|l| l.contains("\"told\"")).collect();
-    assert_eq!(told.len(), 1, "one told row: {rows}");
-    assert!(told[0].contains("\"moment\":\"question\""), "the told row names the moment it was asked at: {}", told[0]);
-    // A second moment of the same session asks nothing: one session is asked once.
-    host.history.seat_moment(&host.global, &host.settings, payload.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
-    let rows = fs::read_to_string(host.global.join(LEDGER)).unwrap();
-    let asked = rows.lines().filter(|l| l.contains("\"moment\":\"question\"") && !l.contains("\"told\"")).count();
-    assert_eq!(asked, 1, "asked once per session: {rows}");
-}
-
-#[test]
-fn a_search_that_late_is_still_told_at_the_next_prompt() {
-    let host = host("seat-late");
-    let asked = json!({"session_id": "own-late", "prompt": "did we not already do this? the keeper blamed the newest land and reverted a good change",
-        "cwd": host.root.join("src/shop"), "tool_name": "Bash", "tool_input": {"command": "ls"}});
-    host.history.seat_moment(&host.global, &host.settings, asked.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
-    // The seat's last tool result came before the search finished, so `note` had nothing to carry.
-    let running = std::mem::take(&mut *hold(&host.history.threads));
-    running.into_iter().for_each(|t| t.join().unwrap());
-    assert_eq!(host.events(), ["found"], "the finding is here and nobody was told of it: {:?}", host.events());
-    // The seat's next prompt is quiet, and asks nothing: it still hears what the search found.
-    let quiet = json!({"session_id": "own-late", "prompt": "land the change and report what landed",
-        "cwd": host.root.join("src/shop"), "tool_name": "Bash", "tool_input": {"command": "git status"}});
-    let carried = host.history.seat_moment(&host.global, &host.settings, quiet.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
-    let carried = carried.expect("the seat's next prompt carries what the search found after its last call");
-    assert!(carried.contains("had work like this on 11-16"), "{carried}");
-    assert_eq!(host.events(), ["found", "told"], "the carried finding is said at the next prompt: {:?}", host.events());
-    assert_eq!(host.history.seat_moment(&host.global, &host.settings, quiet.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into())), None, "said once");
-    // And a day on, it is dropped rather than carried forever.
-    let who = seat_own("own-late");
-    hold(&host.history.callers).get_mut(&who).unwrap().ready = Some(Found { note: "stale".into(), ids: vec![], handles: vec![], at: Instant::now() - std::time::Duration::from_secs((CARRY_MAX_S + 1.0) as u64) });
-    assert_eq!(host.history.seat_moment(&host.global, &host.settings, quiet.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into())), None, "dropped after a day");
-    assert_eq!(host.events(), ["found", "told"], "nothing more is said: {:?}", host.events());
-}
-
-#[test]
-fn a_seat_filing_a_new_row_asks_too() {
-    let host = host("seat-row");
-    let payload = json!({"session_id": "own-row", "cwd": host.root.join("src/shop"), "tool_name": "Bash",
-        "tool_input": {"command": "fab task add the invoice printer prints a wrong currency sign"}});
-    host.history.seat_moment(&host.global, &host.settings, payload.as_object().unwrap(), crate::Event::PreToolUse, Some("fleet-test".into()));
-    let running = std::mem::take(&mut *hold(&host.history.threads));
-    running.into_iter().for_each(|t| t.join().unwrap());
-    let rows = fs::read_to_string(host.global.join(LEDGER)).unwrap_or_default();
-    assert!(rows.contains("\"moment\":\"row\""), "the row moment asked: {rows}");
-    assert!(rows.contains("invoice"), "the words searched are named: {rows}");
-}
-
-#[test]
-fn quiet_talk_and_a_helper_ask_nothing() {
-    let host = host("seat-quiet");
-    let plain = json!({"session_id": "own-quiet", "prompt": "land the change and report what landed",
-        "cwd": host.root.join("src/shop"), "tool_name": "Bash", "tool_input": {"command": "git status"}});
-    host.history.seat_moment(&host.global, &host.settings, plain.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
-    let helper = json!({"session_id": "own-session", "agent_id": "agent-new1", "prompt": "did we not build this already?",
-        "cwd": host.root.join("src/shop"), "tool_name": "Bash", "tool_input": {"command": "ls"}});
-    host.history.seat_moment(&host.global, &host.settings, helper.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
-    let running = std::mem::take(&mut *hold(&host.history.threads));
-    running.into_iter().for_each(|t| t.join().unwrap());
-    assert!(host.events().is_empty(), "quiet when nothing is asked, and a helper is no seat: {:?}", host.events());
+    assert_eq!(host.history.note(&host.global, &host.settings, payload.as_object().unwrap(), || Some("fleet-test".into())), None);
+    assert!(host.events().is_empty(), "a top seat must neither search nor be told: {:?}", host.events());
 }
 
 #[test]

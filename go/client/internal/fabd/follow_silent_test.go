@@ -81,7 +81,7 @@ func TestSilentSaysSpeaksOncePerIntervalWithCoreSeconds(t *testing.T) {
 
 // The same through the follow itself: quiet or not, a RUNNING job whose docs carry busy.cores and no state
 // change earns the line on stderr once per interval until it ends.
-// danger: stuck: a silent job is how a hang hides; the line is the follow's only word that it is still there.
+// danger: reached-people: a silent job is how a hang hides; the line is the follow's only word that it is still there.
 func TestFollowSilentJobPrintsTheLineUntilItEnds(t *testing.T) {
 	const asked = "job_silent02"
 	var calls int
@@ -123,5 +123,44 @@ func TestFollowSilentJobPrintsTheLineUntilItEnds(t *testing.T) {
 	// ~450 ms of silence at a 60 ms interval: several words, never one per doc.
 	if words < 2 || words > calls {
 		t.Fatalf("%d silent lines over %d docs; want several, never per doc", words, calls)
+	}
+}
+
+func TestSilentSaysNamesTheHungTest(t *testing.T) {
+	const asked = "job_silent03"
+	s := newSilentSays(time.Minute)
+	t0 := time.Now()
+	job := map[string]any{"busy": map[string]any{"cores": 2.0}}
+	s.observe(job, t0, true)
+	s.tail = func() string {
+		return "test a_runner_that_ends_fails_the_call_with_its_words ... \n" +
+			"test some_other_test ... ok\n"
+	}
+	now := t0.Add(time.Minute)
+	s.observe(job, now, false)
+	if !s.due(now) {
+		t.Fatal("a minute of silence is not due")
+	}
+	var said string
+	said = captureErr(t, func() { s.word(asked, now) })
+	if !strings.Contains(said, "a_runner_that_ends_fails_the_call_with_its_words") {
+		t.Fatalf("the silent line does not name the hanging test: %q", said)
+	}
+	if !strings.Contains(said, "no change of state for") {
+		t.Fatalf("the silent line lost the silence: %q", said)
+	}
+	// A log that names no test leaves the silence as it was.
+	s2 := newSilentSays(time.Minute)
+	s2.observe(job, t0, true)
+	s2.tail = func() string { return "fabd-node: checkout bound at /tmp\n" }
+	now2 := t0.Add(time.Minute)
+	s2.observe(job, now2, false)
+	var said2 string
+	said2 = captureErr(t, func() { s2.word(asked, now2) })
+	if strings.Contains(said2, "names it:") {
+		t.Fatalf("a log that names no test must not add the name: %q", said2)
+	}
+	if !strings.Contains(said2, "no change of state for") {
+		t.Fatalf("the silent line lost the silence: %q", said2)
 	}
 }

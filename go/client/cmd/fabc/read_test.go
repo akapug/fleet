@@ -273,3 +273,45 @@ func TestJobLogNodeWindow(t *testing.T) {
 		}
 	}
 }
+
+// The plain log names the earlier attempts, --attempt prints one of them in every form of the read, and a fabd
+// that does not know the field is an error, never the wrong attempt's log.
+func TestJobLogReadsAnEarlierAttempt(t *testing.T) {
+	old := false // a fabd from before the field
+	logs := map[string]string{"att_1": "ten hours\n", "att_2": "again\n"}
+	setupEnv(t, func(op string, fields map[string]any) map[string]any {
+		if op != "job.log" {
+			return map[string]any{"ok": true, "job": map[string]any{"job_id": "job_1", "state": "SUCCEEDED", "terminal": true}}
+		}
+		attempt, _ := fields["attempt"].(string)
+		reply := map[string]any{"ok": true, "eof": true}
+		if old || attempt == "" {
+			attempt = "att_2"
+		}
+		if !old {
+			reply["attempt"], reply["earlier_attempts"] = attempt, []any{"att_1"}
+		}
+		text := logs[attempt]
+		reply["text"], reply["next"], reply["size"] = base64.StdEncoding.EncodeToString([]byte(text)), len(text), len(text)
+		return reply
+	})
+	for _, tc := range []struct {
+		argv []string
+		out  string
+		says string
+	}{
+		{nil, logs["att_2"], "att_1 (fab job log job_1 --attempt att_1)"},
+		{[]string{"--attempt", "att_1"}, logs["att_1"], ""},
+		{[]string{"--attempt", "att_1", "--offset", "0"}, logs["att_1"], ""},
+		{[]string{"--attempt", "att_1", "--size"}, "10\n", ""},
+	} {
+		code, out, errout := captureLogCommand(t, append([]string{"job", "log", "job_1"}, tc.argv...)...)
+		if code != 0 || out != tc.out || !strings.Contains(errout, tc.says) || tc.says == "" && errout != "" {
+			t.Errorf("%v: exit %d out %q err %q", tc.argv, code, out, errout)
+		}
+	}
+	old = true
+	if code, out, errout := captureLogCommand(t, "job", "log", "job_1", "--attempt", "att_1"); code == 0 || out != "" || !strings.Contains(errout, "att_1") {
+		t.Errorf("an older fabd: exit %d out %q err %q", code, out, errout)
+	}
+}

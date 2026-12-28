@@ -3,13 +3,38 @@ use super::close::{ready_command, reverted};
 use super::{s, Row};
 use crate::{
     commitproof,
-    duetruth,
     git::{Git, How},
     resident::liveseen,
     vcs::SELECTION_ENV,
 };
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+
+fn own_is_row(repo: &Path, sha: &str, git: &Git, row: &Map<String, Value>, id: &str) -> bool {
+    let mut is_row = commitproof::commit_is_row(repo, sha, git, id, &lane_names_of(row));
+    if is_row.is_none() {
+        is_row = commitproof::subject_names_another_row(repo, sha, git, id).map(|named_another| !named_another);
+    }
+    is_row.unwrap_or(false)
+}
+
+/// The lane names the row records: its `lane` field and its `lane/<name>` refs.
+fn lane_names_of(row: &Map<String, Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(lane) = row.get("lane").and_then(Value::as_str) {
+        out.push(lane.to_owned());
+    }
+    if let Some(refs) = row.get("refs").and_then(Value::as_array) {
+        for raw in refs.iter().filter_map(Value::as_str) {
+            if let Some(lane) = raw.strip_prefix("lane/") {
+                if !out.iter().any(|l| l == lane) {
+                    out.push(lane.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
 
 fn ancestor_result(git: &Git, repo: &Path, sha: &str, tip: &str) -> Result<bool, String> {
     fleetd_infra::revlist_cache::is_ancestor(repo, sha, tip, || {
@@ -32,16 +57,6 @@ fn row_created(row: &Row) -> Option<f64> {
         .flatten()
         .find_map(|at| at.as_f64().or_else(|| crate::clock::parse_stamp(at.as_str()?)))
         .filter(|t| t.is_finite() && *t > 0.0)
-}
-
-/// The commit's time through `revlist_cache::commit_time_opt`: immutable per (repo, sha), so the self-close door's
-/// per-sha reads — this judge runs on every live-SEEN row of every liveseen pass — start no git once answered
-/// (goal/12; `resident/lanefill.rs lane_tip` reads the same way).
-fn commit_time(git: &Git, repo: &Path, sha: &str) -> Option<f64> {
-    fleetd_infra::revlist_cache::commit_time_opt(repo, sha, || {
-        let ran = git.run(repo, &["show", "-s", "--format=%ct", sha]);
-        ran.ok().then(|| ran.out.trim().parse::<i64>().ok()).flatten().ok_or(())
-    })
 }
 
 fn mtime_secs(path: &Path, follow_symlinks: bool) -> Option<f64> {
@@ -84,14 +99,13 @@ pub(super) struct Call<'a> {
     /// The commits the call cites; empty: the row's own measured commit is asked.
     pub cited: Vec<String>,
     pub repo: Option<&'a str>,
-    pub cause: Option<&'a str>,
     pub project: Option<&'a str>,
     pub union_fab_home: &'a str,
     pub inline_seen: Option<(&'a str, &'a str)>,
     pub allow_not_seen_event: bool,
 }
 
-fn resolve_repo(call: &Call<'_>, own_repo: Option<&str>, git: &Git, live: &str) -> Option<PathBuf> {
+fn repo_candidates(call: &Call<'_>, own_repo: Option<&str>) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(r) = own_repo.filter(|r| !r.is_empty()) {
         candidates.push(PathBuf::from(r));
@@ -102,8 +116,22 @@ fn resolve_repo(call: &Call<'_>, own_repo: Option<&str>, git: &Git, live: &str) 
     if let Some(project) = call.project {
         candidates.extend(commitproof::project_checkouts(call.root, project, call.union_fab_home));
     }
-    let spec = format!("{live}^{{commit}}");
-    candidates.into_iter().find(|dir| git.run(dir, &["cat-file", "-e", &spec]).ok())
+    candidates
+}
+
+fn commit_exists(git: &Git, repo: &Path, sha: &str) -> bool {
+    let check = || {
+        let spec = format!("{sha}^{{commit}}");
+        git.run(repo, &["cat-file", "-e", &spec]).ok()
+    };
+    if crate::git::has_git_bin_override() {
+        return check();
+    }
+    fleetd_infra::revlist_cache::commit_exists(repo, sha, check)
+}
+
+fn resolve_repo(call: &Call<'_>, own_repo: Option<&str>, git: &Git, live: &str) -> Option<PathBuf> {
+    repo_candidates(call, own_repo).into_iter().find(|dir| commit_exists(git, dir, live))
 }
 
 pub(super) struct LiveProof {
@@ -113,16 +141,21 @@ pub(super) struct LiveProof {
     pub repo: PathBuf,
 }
 
-pub(super) fn verify_live(call: &Call<'_>) -> Result<LiveProof, String> {
+pub(super) fn verify_live(call: &Call<'_>) -> Result<Option<LiveProof>, String> {
     let own = crate::finished::trunk_commit(call.row);
     let live = fleetd_seats::duty::live_release_commit(call.root)
         .ok_or_else(|| "the live release is UNKNOWN (cannot verify that the commit is live)".to_owned())?;
     let estate = fleetd_seats::duty::live_estate_root(call.root)
         .ok_or_else(|| "the estate root is UNKNOWN (cannot verify when the commit went live)".to_owned())?;
     let git = Git { timeout: call.git_timeout };
-    let repo = resolve_repo(call, own.map(|(r, _)| r), &git, &live)
-        .ok_or_else(|| "no readable checkout holds the live release (cannot verify that the commit is live)".to_owned())?;
-    verify_live_in(call, own, &git, &live, &estate, repo)
+    let candidates = repo_candidates(call, own.map(|(r, _)| r));
+    if let Some(repo) = candidates.iter().find(|dir| commit_exists(&git, dir, &live)) {
+        return verify_live_in(call, own, &git, &live, &estate, repo.clone()).map(Some);
+    }
+    if candidates.iter().any(|dir| git.run(dir, &["rev-parse", "--git-dir"]).ok()) {
+        return Ok(None);
+    }
+    Err("no readable checkout holds the live release (cannot verify that the commit is live)".to_owned())
 }
 
 /// Same live-SHA verification as [`verify_live`], returning `None` when this estate has no live release
@@ -135,6 +168,52 @@ pub(super) fn verify_live_if_estate(call: &Call<'_>) -> Option<Result<LiveProof,
     let git = Git { timeout: call.git_timeout };
     let repo = resolve_repo(call, own.map(|(r, _)| r), &git, &live)?;
     Some(verify_live_in(call, own, &git, &live, &estate, repo))
+}
+
+/// Fast-paths in memory first (zero git spawns or filesystem reads unless the row has both a non-reverted
+/// measured trunk commit and a candidate post-close proved `SEEN:` / `"NOT SEEN because:"` comment).
+pub(crate) fn live_cure_ready_to_end_at(root: &Path, row: &Row, git_timeout: std::time::Duration) -> Option<f64> {
+    if !matches!(crate::record::status_word(row), Some("open" | "in_progress")) {
+        return None;
+    }
+    crate::finished::trunk_commit(row)?;
+    let own_reverted = row.get("observed").and_then(Value::as_object).is_some_and(|o| {
+        reverted(
+            o.get("rank").and_then(Value::as_str).unwrap_or(""),
+            o.get("evidence").and_then(Value::as_str).unwrap_or(""),
+        )
+    });
+    if own_reverted {
+        return None;
+    }
+    let closed_at = row.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64).unwrap_or(0.0);
+    if liveseen::seen_since(row, closed_at).is_none() && liveseen::not_seen_event_since(row, closed_at).is_none() {
+        return None;
+    }
+    let vals = crate::resident::values_arc(root);
+    let union_fab_home = vals
+        .get("tasks.union_fab_home")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let project = crate::custodyserve::project_key(root, super::tagged_project(row));
+    let call = Call {
+        root,
+        chat_dir: PathBuf::new(),
+        row,
+        git_timeout,
+        cited: Vec::new(),
+        repo: None,
+        project: project.as_deref(),
+        union_fab_home: &union_fab_home,
+        inline_seen: None,
+        allow_not_seen_event: true,
+    };
+    let live_proof = verify_live_if_estate(&call)?.ok()?;
+    let seen_floor = live_proof.since.max(closed_at);
+    seen_since_or_inline(row, seen_floor, None)
+        .map(|(_, at)| at)
+        .or_else(|| liveseen::not_seen_event_since(row, seen_floor).map(|(_, at, _)| at))
 }
 
 fn verify_live_in(
@@ -174,7 +253,7 @@ fn verify_live_in(
     } else if let Some((_, own_sha)) = own {
         let own_full = commitproof::resolve(&repo, own_sha, git)
             .map_err(|_| format!("the row's observed commit `{own_sha}` is not in this live-release repository"))?;
-        if !shas.contains(&own_full) {
+        if !shas.contains(&own_full) && own_is_row(&repo, &own_full, git, call.row, id) {
             shas.push(own_full);
         }
     }
@@ -185,6 +264,9 @@ fn verify_live_in(
         let short: String = sha.chars().take(10).collect();
         match ancestor_result(git, &repo, sha, live) {
             Ok(true) => {}
+            Ok(false) if on_main(git, &repo, sha) => {
+                return Err(format!("{short} is on main, not live yet (live is {}). {}", &live[..10.min(live.len())], wait_way(id, sha)))
+            }
             Ok(false) => return Err(format!("{short} is not in the live version ({})", &live[..10.min(live.len())])),
             Err(why) => return Err(format!("whether {short} is in the live version is UNKNOWN ({why})")),
         }
@@ -194,7 +276,7 @@ fn verify_live_in(
     let floor = created.floor();
     for sha in &shas {
         let short: String = sha.chars().take(10).collect();
-        match commit_time(git, &repo, sha) {
+        match liveseen::commit_time(git, &repo, sha) {
             Some(ts) if ts >= floor => {}
             Some(_) => return Err(format!("{short} predates {id}")),
             None => return Err(format!("whether {short} is newer than {id} is UNKNOWN")),
@@ -204,6 +286,15 @@ fn verify_live_in(
         .ok_or_else(|| "when the commit went live is UNKNOWN (no release in the estate reads as holding it)".to_owned())?;
     Ok(LiveProof { shas, live: live.to_owned(), since, repo })
 }
+
+fn on_main(git: &Git, repo: &Path, sha: &str) -> bool {
+    ancestor(git, repo, sha, "refs/heads/main") || ancestor(git, repo, sha, "refs/remotes/origin/main")
+}
+
+fn wait_way(id: &str, sha: &str) -> String {
+    format!("{NOT_LIVE_WAY}: fab task update {id} --after live:{sha} lets it wait and rings you when it is live; then close with SEEN")
+}
+pub(super) const NOT_LIVE_WAY: &str = "Do not close yet";
 
 pub(super) fn seen_since_or_inline(
     row: &Row,
@@ -273,10 +364,8 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
             }
         }
     } else if let Some((_, own_sha)) = own {
-        // The row's own observed trunk_commit MUST be in this live-release repo and live: citing an older live
-        // commit cannot override an un-live fix, and an extra-repo commit belongs to no version of this estate.
         let own_full = commitproof::resolve(&repo, own_sha, &git).ok()?;
-        if !shas.contains(&own_full) {
+        if !shas.contains(&own_full) && own_is_row(&repo, &own_full, &git, call.row, id) {
             shas.push(own_full);
         }
     }
@@ -310,7 +399,7 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
                     let floor = created.floor();
                     for sha in &shas {
                         let short: String = sha.chars().take(10).collect();
-                        match commit_time(&git, &repo, sha) {
+                        match liveseen::commit_time(&git, &repo, sha) {
                             Some(ts) if ts >= floor => {}
                             Some(_) => missing.push(format!("a commit newer than the row ({short} predates {id})")),
                             None => missing.push(format!("whether {short} is newer than the row is UNKNOWN")),
@@ -347,10 +436,6 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
             }
         }
     }
-    let cause_owed = duetruth::owes_cause(call.row, crate::clock::now()) && !call.cause.is_some_and(duetruth::cause_ok);
-    if cause_owed {
-        missing.push(format!("--cause, one of {} (it closes late)", duetruth::CAUSES.join(", ")));
-    }
     if waits.is_none() && missing.is_empty() {
         let since = since?;
         let (value, look_event) = if let Some((seen_by, seen_at)) = seen {
@@ -365,7 +450,7 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
         };
         return Some(Ok(Judged { value, shas, since, repo, look_event }));
     }
-    let close = ready_command(&Map::from_iter([("id".to_owned(), json!(id))]), shas.first().map(String::as_str), cause_owed.then_some("--cause WORD"));
+    let close = ready_command(&Map::from_iter([("id".to_owned(), json!(id))]), shas.first().map(String::as_str), None, None);
     let look = format!(
         "fab task comment {id} 'SEEN: I ran <what you typed>, it said \"<what came back>\"'"
     );
@@ -373,16 +458,141 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
         Some(unlive) => {
             let sha: String = unlive.chars().take(10).collect();
             let also = if missing.is_empty() { String::new() } else { format!(" Also missing: {}.", missing.join("; ")) };
-            let state = if ancestor(&git, &repo, &unlive, "refs/heads/main") || ancestor(&git, &repo, &unlive, "refs/remotes/origin/main") {
-                format!("{id} landed, look owed: {sha} is on main and not yet in the live version")
+            if on_main(&git, &repo, &unlive) {
+                format!("{id} landed, look owed: {sha} is on main, not live yet. Nobody is asked.{also} {}: {look}", wait_way(id, &unlive))
             } else {
-                format!("{id} is not closed: {sha} is not in the live version")
-            };
-            format!("{state}. Nobody is asked.{also} When it is live, try it, then: {look} and then: {close}")
+                format!("{id} is not closed: {sha} is not in the live version. Nobody is asked.{also} When it is live, try it, then: {look} and then: {close}")
+            }
         }
         None => {
             let first = if seen.is_none() && since.is_some() { format!("{look} and then: ") } else { String::new() };
-            format!("{id} is not closed, missing: {}. {first}{close}", missing.join("; "))
+            // No close of this seat's takes a commit made before the row: name who can end it, never the same command.
+            if missing.iter().any(|m| m.contains(" predates ")) {
+                let lead = call.project.and_then(|key| {
+                    let policy = fleetd_seats::team::home_policy(call.root).ok()?;
+                    fleetd_seats::team::team_of(call.root, key, &policy).ok().flatten()?.lead()
+                });
+                let who = lead.map_or(String::new(), |lead| format!(" ({lead})"));
+                let shas = shas.first().map_or("FULL-SHA", String::as_str);
+                format!("{id} is not closed, missing: {}. If a commit made after the row did this work, cite that one. If this one did it, the project's lead closes it{who}: fab task close {id} {shas}", missing.join("; "))
+            } else {
+                format!("{id} is not closed, missing: {}. {first}{close}", missing.join("; "))
+            }
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn git_cmd(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(dir)
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"]).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn init_commit(dir: &Path, msg: &str) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        git_cmd(dir, &["init", "-b", "main"]);
+        git_cmd(dir, &["commit", "--allow-empty", "-m", msg]);
+        git_cmd(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn make_live(root: &Path, estate: &Path, sha: &str) {
+        let rel_live = estate.join("releases").join(sha);
+        std::fs::create_dir_all(&rel_live).unwrap();
+        symlink(&rel_live, estate.join("live")).unwrap();
+        std::fs::write(root.join("settings.json"), serde_json::to_vec(&json!({ fleetd_seats::seathooks::ESTATE_ROOT_KEY: estate.to_string_lossy() })).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn live_cure_ready_to_end_and_resolve_repeat_starts_no_git() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("selfclose-cache-{}-{nanos}", std::process::id()));
+        let (repo, estate) = (root.join("repo"), root.join("estate"));
+        let fix_sha = init_commit(&repo, "fix");
+        git_cmd(&repo, &["commit", "--allow-empty", "-m", "live"]);
+        let live_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+        make_live(&root, &estate, &live_sha);
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let seen_at = now + 60.0;
+        let row_val = json!({
+            "id": "task/99901", "status": "open", "created": 1_000_000_000.0,
+            "observed": { "by": "trunk-meter", "rank": "measured", "ts": now,
+                "commit": { "repo": repo.to_string_lossy(), "sha": fix_sha, "trunk": "origin/main" } },
+            "comments": [{ "by": "seat-a", "at": seen_at, "text": "SEEN: I ran `fleet status --json`, it said \"ok: true\"" }]
+        });
+        let row = row_val.as_object().unwrap();
+        let timeout = Duration::from_secs(10);
+        assert_eq!(live_cure_ready_to_end_at(&root, row, timeout), Some(seen_at));
+
+        let git = Git { timeout };
+        let call = Call {
+            root: &root, chat_dir: PathBuf::new(), row, git_timeout: timeout, cited: Vec::new(),
+            repo: None, project: None, union_fab_home: "", inline_seen: None, allow_not_seen_event: true,
+        };
+        let before = crate::git::thread_git_execs();
+        assert_eq!(live_cure_ready_to_end_at(&root, row, timeout), Some(seen_at));
+        assert!(verify_live(&call).unwrap().is_some());
+        assert_eq!(commitproof::resolve(&repo, &fix_sha, &git).unwrap(), fix_sha);
+        assert_eq!(commitproof::resolve(&repo, &live_sha, &git).unwrap(), live_sha);
+        assert_eq!(crate::git::thread_git_execs() - before, 0, "repeat selfclose/resolve spawned git");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn on_main_and_not_live_names_the_wait_and_prints_no_ready_line() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("selfclose-unlive-{}-{nanos}", std::process::id()));
+        let (repo, estate) = (root.join("repo"), root.join("estate"));
+        let live_sha = init_commit(&repo, "live");
+        git_cmd(&repo, &["commit", "--allow-empty", "-m", "fix"]);
+        let fix_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+        make_live(&root, &estate, &live_sha);
+        let row_val = json!({"id": "task/99902", "status": "open", "created": 1_000_000_000.0,
+            "observed": {"by": "trunk-meter", "rank": "measured", "ts": 1_800_000_000.0, "commit": {"repo": repo.to_string_lossy(), "sha": fix_sha, "trunk": "origin/main"}}});
+        let call = Call {
+            root: &root, chat_dir: PathBuf::new(), row: row_val.as_object().unwrap(), git_timeout: Duration::from_secs(10),
+            cited: Vec::new(), repo: None, project: None, union_fab_home: "", inline_seen: None, allow_not_seen_event: true,
+        };
+        let wait = format!("fab task update task/99902 --after live:{fix_sha}");
+        for why in [verify_live(&call).err().unwrap(), judge(&call).unwrap().err().unwrap()] {
+            assert!(why.contains(&wait) && why.contains("on main, not live yet") && !why.contains("Ready: "), "{why}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nonexistent_full_sha_and_symbolic_refs_are_not_cached() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("selfclose-neg-{}-{nanos}", std::process::id()));
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        let c1 = init_commit(&src, "c1");
+        std::fs::create_dir_all(&dst).unwrap();
+        git_cmd(&dst, &["init", "-b", "main"]);
+
+        let git = Git { timeout: Duration::from_secs(10) };
+        assert!(commitproof::resolve(&dst, &c1, &git).is_err());
+        let before_retry = crate::git::thread_git_execs();
+        assert!(commitproof::resolve(&dst, &c1, &git).is_err());
+        assert!(crate::git::thread_git_execs() - before_retry >= 1, "negative resolve must not be cached");
+
+        git_cmd(&dst, &["fetch", src.to_str().unwrap(), "main"]);
+        assert_eq!(commitproof::resolve(&dst, &c1, &git).unwrap(), c1);
+        let before_warm = crate::git::thread_git_execs();
+        assert_eq!(commitproof::resolve(&dst, &c1, &git).unwrap(), c1);
+        assert_eq!(crate::git::thread_git_execs() - before_warm, 0, "positive resolve should be cached");
+
+        assert_eq!(commitproof::resolve(&src, "HEAD", &git).unwrap(), c1);
+        git_cmd(&src, &["commit", "--allow-empty", "-m", "c2"]);
+        let c2 = git_cmd(&src, &["rev-parse", "HEAD"]);
+        assert_ne!(c1, c2);
+        assert_eq!(commitproof::resolve(&src, "HEAD", &git).unwrap(), c2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

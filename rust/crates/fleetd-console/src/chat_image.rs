@@ -12,7 +12,6 @@ pub(crate) const DEFAULT_MAX_TOTAL: usize = 200 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_CAP: usize = 10 * 1024 * 1024 * 1024;
 /// `console.chat_images_keep_days`: how old a kept picture may get.
 pub(crate) const DEFAULT_KEEP_DAYS: usize = 30;
-pub(crate) const MAX_KEEP_DAYS: usize = 3_650;
 
 const ENDINGS: [&str; 3] = ["png", "jpg", "webp"];
 

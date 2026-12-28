@@ -42,12 +42,19 @@ pub const HELPER_LIST: &str = "\u{2191}\u{2193} select \u{b7} \u{21b5} view \u{b
 /// The most pages one walk back leaves, one Esc each: a helper's, then the list.
 const PAGES_BACK: usize = 2;
 
+/// Pages whose first option buys credits: NAMED ONLY, never answered by any key (`esc`, `enter`, arrows, or typed text), even if a custom `seats.blocking_prompts` table omits or overrides them.
+pub const NO_KEY_PAGES: [&str; 3] = [
+    "Antigravity CLI  quota limit reached",
+    "Antigravity CLI quota limit reached",
+    "Purchase top-up credits in your browser",
+];
+
 /// The menus Claude Code ends with a line of its own, as rows of the table: its multiple-choice question ("Enter to
 /// select · ↑/↓ to navigate · Esc to cancel", its keys varying in the middle) and its permission prompt ("Esc to
 /// cancel · Tab to amend", more after it). Claude Code 2.1.358 ends every question with "↑/↓ to navigate ·... · esc
 /// to cancel" instead, its input box's rule drawn right under it: the first of these two all the same. They ship in
-/// the code, as [`HELPER_PAGES`] do. Fleet never answers one; a person may, in the pane or from the console
-/// ([`choices`]).
+/// the code, as [`HELPER_PAGES`] do. Fleet answers none by its foot; a person may, in the pane or from the console
+/// ([`choices`]). The one No it says by itself is [`permission`]'s.
 pub const MENU_FEET: [&str; 2] = ["Enter to select, Esc to cancel", "Esc to cancel, Tab to amend"];
 
 /// How a row's question is answered.
@@ -93,21 +100,42 @@ impl Prompt {
         HELPER_PAGES.contains(&self.text.as_str())
     }
 
+    /// Whether this row is one of [`NO_KEY_PAGES`]: a page whose first line buys credits, where no key is ever pressed.
+    pub fn no_key_page(&self) -> bool {
+        NO_KEY_PAGES.contains(&self.text.as_str())
+    }
+
     /// Whether this row is one of [`MENU_FEET`].
     fn menu_foot(&self) -> bool {
         MENU_FEET.contains(&self.text.as_str())
     }
 }
 
-/// `rows` with [`HELPER_PAGES`] ahead of them: a page is the pane's last line, truer than a question higher up in the chat
-/// it covers; [`MENU_FEET`] come after them, so a menu a row names keeps that row's answer. An empty table stays empty (the rollback).
+/// Built-in named-only rows for [`NO_KEY_PAGES`], used by [`Typing::over`] even when `seats.blocking_prompts` is empty.
+pub fn no_key_prompts() -> Vec<Prompt> {
+    NO_KEY_PAGES
+        .iter()
+        .map(|text| Prompt { text: (*text).to_owned(), answer: None, spelled: String::new() })
+        .collect()
+}
+
+/// Whether `screen` stands on one of [`NO_KEY_PAGES`], where no key is ever pressed (its first line buys credits).
+pub fn no_key_page(screen: &str) -> Option<&'static str> {
+    let rows = no_key_prompts();
+    let hit = asking(screen, &rows)?;
+    NO_KEY_PAGES.into_iter().find(|p| *p == hit.text)
+}
+
+/// `rows` with [`HELPER_PAGES`] and [`NO_KEY_PAGES`] ahead of them: a page is truer than a question higher up in the chat
+/// it covers, and [`NO_KEY_PAGES`] always stay named-only even if a custom table tries to attach an answer; [`MENU_FEET`]
+/// come after them, so a menu a row names keeps that row's answer. An empty table stays empty (the rollback).
 fn with_pages(rows: Vec<Prompt>) -> Vec<Prompt> {
     if rows.is_empty() {
         return rows;
     }
     let page = |text: &&str| Prompt { text: (*text).to_owned(), answer: Some(Answer::Keys(crate::relaunchstop::ESCAPE.to_owned())), spelled: "esc".to_owned() };
-    let foot = |text: &&str| Prompt { text: (*text).to_owned(), answer: None, spelled: String::new() };
-    HELPER_PAGES.iter().map(page).chain(rows).chain(MENU_FEET.iter().map(foot)).collect()
+    let named = |text: &&str| Prompt { text: (*text).to_owned(), answer: None, spelled: String::new() };
+    HELPER_PAGES.iter().map(page).chain(NO_KEY_PAGES.iter().map(named)).chain(rows).chain(MENU_FEET.iter().map(named)).collect()
 }
 
 /// KEYS' bytes: a `fleet seat key` name's bytes, else the word as typed; None when empty or a word holds a control byte.
@@ -192,11 +220,34 @@ fn radio_row(line: &str) -> Option<&str> {
     (trimmed.len() != after.len()).then_some(trimmed)
 }
 
-/// The screen's bottom window, its top row first, ANSI stripped: every row from the [`WINDOW`]th non-blank one up.
+/// The screen's bottom window, its top row first, ANSI stripped: every row from the [`WINDOW`]th non-blank one up, or from
+/// the top of the page the screen ends in when that is higher ([`page_top`]).
 fn window(screen: &str) -> Vec<String> {
     let rows: Vec<String> = screen.lines().map(crate::health::strip_ansi).collect();
     let top = rows.iter().enumerate().rev().filter(|(_, row)| !row.trim().is_empty()).take(WINDOW).last().map_or(rows.len(), |(at, _)| at);
-    rows[top..].to_vec()
+    // A cut asks for another read, not permission to treat indented output as a longer page.
+    let page = page_top(&rows).filter(|&at| at > 0 && crate::host::page_edge(&rows[at - 1]));
+    rows[page.map_or(top, |at| at.min(top))..].to_vec()
+}
+
+/// The last line of a Claude Code page with a menu, spaces and dots left out as [`menu_foot`] does.
+const PAGE_FOOT: &str = "entertoconfirmesctocancel";
+
+/// A PAGE LONGER THAN THE WINDOW. The first row of the page `rows` end in: their last line is [`PAGE_FOOT`], a
+/// numbered menu with the cursor on it stands over that, and every row of the page is indented under its edge, so
+/// the first row above the menu that is not indented ends it. A question further up is never reached. None: the
+/// screen ends in no such page.
+fn page_top(rows: &[String]) -> Option<usize> {
+    let bottom = rows.iter().rposition(|row| !row.trim().is_empty())?;
+    let said = |at: usize| rows[at..=bottom].iter().flat_map(|row| words(row).chars().collect::<Vec<_>>()).filter(|c| !c.is_whitespace() && *c != '\u{b7}').collect::<String>();
+    let foot = (0..=bottom).rev().take(WRAPS).find(|&at| said(at) == PAGE_FOOT)?;
+    let menu = *menu_over(rows, foot)?.first()?;
+    Some(rows[..menu].iter().rposition(|row| row.starts_with(|c: char| !c.is_whitespace())).map_or(0, |edge| edge + 1))
+}
+
+/// Whether `screen` starts inside the page it ends in, so the page's heading may stand above what was read.
+pub(crate) fn cut(screen: &str) -> bool {
+    page_top(&screen.lines().map(crate::health::strip_ansi).collect::<Vec<_>>()) == Some(0)
 }
 
 /// `row`'s own words: no drawing before them and no box stroke after them.
@@ -209,6 +260,29 @@ fn words(row: &str) -> String {
     shown(row).to_lowercase()
 }
 
+/// Check whether `said` (starting with `q`) ends on a whole-word boundary.
+fn matches_whole_question(q: &str, said: &str) -> bool {
+    let rest = &said[q.len()..];
+    let sentence = q.ends_with('?') && !rest.starts_with(char::is_alphanumeric);
+    sentence || rest.chars().all(|c| !c.is_alphanumeric())
+}
+
+fn question_at_lower(lower: &[String], at: usize, q: &str) -> Option<usize> {
+    let (end, said) = wrapped_lower(lower, at, q)?;
+    matches_whole_question(q, &said).then_some(end)
+}
+
+fn wrapped_lower(lower: &[String], at: usize, want: &str) -> Option<(usize, String)> {
+    let first = &lower[at];
+    if first.starts_with(want) {
+        return Some((at, first.clone()));
+    }
+    if first.is_empty() || !want.starts_with(first.as_str()) {
+        return None;
+    }
+    wrapped_step(lower, at, want, first.clone(), |row| std::borrow::Cow::Borrowed(row.as_str()))
+}
+
 /// The last row of the question `q` (lower case) when it starts at row `at`, else None.
 /// The question is whole words: what follows it on its line may hold no letters or digits (padding, box strokes, a cursor
 /// or punctuation only), so a transcript line that starts with the question and goes on in prose ("Yes, proceed with the
@@ -217,13 +291,15 @@ fn words(row: &str) -> String {
 /// another may follow it (2.1.347's trust page: "... or one you trust? (Like your own code, ...").
 fn question_at(rows: &[String], at: usize, q: &str) -> Option<usize> {
     let (end, said) = wrapped(rows, at, q, words(&rows[at]))?;
-    let rest = &said[q.len()..];
-    let sentence = q.ends_with('?') && !rest.starts_with(char::is_alphanumeric);
-    (sentence || rest.chars().all(|c| !c.is_alphanumeric())).then_some(end)
+    matches_whole_question(q, &said).then_some(end)
 }
 
 /// WORDS A PANE WRAPPED: `want` (lower case) read from `first`, row `at`'s words, on through the next non-blank rows of `rows` while they go on saying it, at most [`WRAPS`] of them.
 fn wrapped(rows: &[String], at: usize, want: &str, first: String) -> Option<(usize, String)> {
+    wrapped_step(rows, at, want, first, |row| std::borrow::Cow::Owned(words(row)))
+}
+
+fn wrapped_step<'a>(rows: &'a [String], at: usize, want: &str, first: String, mut row_text: impl FnMut(&'a String) -> std::borrow::Cow<'a, str>) -> Option<(usize, String)> {
     let (mut said, mut end) = (first, at);
     for _ in 1..WRAPS {
         if said.starts_with(want) {
@@ -231,8 +307,10 @@ fn wrapped(rows: &[String], at: usize, want: &str, first: String) -> Option<(usi
         }
         let rest = want.strip_prefix(said.as_str()).filter(|_| !said.is_empty())?;
         let gap = &rest[..rest.len() - rest.trim_start_matches(' ').len()];
-        end += 1 + rows.get(end + 1..)?.iter().position(|row| !words(row).is_empty())?;
-        said = format!("{said}{gap}{}", words(&rows[end]));
+        let offset = rows.get(end + 1..)?.iter().position(|row| !row_text(row).is_empty())?;
+        end += 1 + offset;
+        said.push_str(gap);
+        said.push_str(&row_text(&rows[end]));
     }
     said.starts_with(want).then_some((end, said))
 }
@@ -398,8 +476,88 @@ fn asked_at(rows: &[String], prompt: &Prompt) -> Option<usize> {
         menu_foot(rows).filter(|(foot, at)| *foot == prompt.text && menu_over(rows, *at).is_some())?;
         return rows.iter().rposition(|row| !row.trim().is_empty());
     }
+    said_at(rows, prompt).or_else(|| headed(rows, prompt).map(|(_, end)| end))
+}
+
+/// The last row of `prompt`'s own words where `rows` show them lowest, else None.
+fn said_at(rows: &[String], prompt: &Prompt) -> Option<usize> {
     let q = prompt.text.to_lowercase();
     (0..rows.len()).rev().find_map(|at| question_at(rows, at, &q))
+}
+
+fn headed(rows: &[String], prompt: &Prompt) -> Option<(usize, usize)> {
+    if prompt.answer.is_some() || prompt.helper_page() || prompt.menu_foot() {
+        return None;
+    }
+    let q = prompt.text.to_lowercase();
+    let first = *menu_over(rows, rows.len())?.first()?;
+    let end = rows[..first].iter().rposition(|row| !words(row).is_empty())?;
+    if !shown(&rows[end]).ends_with('?') || !option_number(&rows[first]).is_some_and(|(n, _)| n == 1) {
+        return None;
+    }
+    let mut paragraph = (0..=end).rev().take(WRAPS).take_while(|&at| !words(&rows[at]).is_empty());
+    paragraph.find(|&at| wrapped(rows, at, &q, words(&rows[at])).is_some()).map(|at| (at, end))
+}
+
+/// THE NO OF A PERMISSION PAGE, said to whoever is told of it: the "Do you want to ...?" line, and how to answer No. Keys are
+/// named only when No is the option right under the cursor, as a third option may stand for a yes to every later time.
+fn permission_no(screen: &str) -> Option<String> {
+    let rows = window(screen);
+    let head = Prompt::parse("Do you want to")?;
+    let (at, end) = headed(&rows, &head)?;
+    let options = menu_over(&rows, rows.len())?;
+    let down = options.len() == 2 && selected(&rows[options[0]]) && option_words(&rows[options[1]]) == "no";
+    let keys = if down { "No (down, then Enter), or " } else { "" };
+    Some(format!("blocked at a CLI prompt: {:?}; a person answers it: {keys}`fleet seat key <seat> esc` dismisses it", joined(&rows[at..=end])))
+}
+
+pub const PROCEED: &str = "Do you want to proceed?";
+
+/// The No of [`PROCEED`] as a row for the gated typer: Esc and no other key, so no path of it can say Yes.
+pub fn dismiss_row() -> Prompt {
+    Prompt { text: PROCEED.to_owned(), answer: Some(Answer::Keys(crate::relaunchstop::ESCAPE.to_owned())), spelled: "esc".to_owned() }
+}
+
+/// A [`PROCEED`] page as it stands: all its rows, which name the one question, and the row naming its command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Permission {
+    pub page: String,
+    pub command: String,
+}
+
+/// `screen`'s [`PROCEED`] page: that line exactly, over "Yes" first and "No" last with nothing but further yeses between, and
+/// no input box under it. Every other page (trust, login, limit, bypass, an agent's own choices) is None.
+pub fn permission(screen: &str) -> Option<Permission> {
+    let rows = window(screen);
+    let options = menu_over(&rows, rows.len())?;
+    let first = *options.first()?;
+    if !option_number(&rows[first]).is_some_and(|(n, _)| n == 1) {
+        return None;
+    }
+    asking(screen, std::slice::from_ref(&dismiss_row()))?;
+    let (at, end) = headed(&rows, &Prompt::parse("Do you want to")?)?;
+    let said: Vec<String> = options.iter().map(|&row| option_words(&rows[row])).collect();
+    let (last, yes) = said.split_last()?;
+    if joined(&rows[at..=end]) != PROCEED || last != "no" || yes.first()? != "yes" || !yes.iter().all(|o| o.starts_with("yes")) {
+        return None;
+    }
+    let top = rows[..at].iter().rposition(|row| opens(row)).map_or(0, |rule| rule + 1);
+    let title = rows[top..at].iter().position(|row| shown(row) == "Bash command").map_or(top, |title| top + title + 1);
+    let command = rows[title..at].iter().map(|row| shown(row)).find(|row| !row.is_empty()).unwrap_or(PROCEED).chars().take(60).collect();
+    Some(Permission { page: joined(&rows[top..]), command })
+}
+
+/// Fast O(1)-line pre-check: whether `screen`'s last non-blank ANSI-stripped line equals one of the helper pages in `rows`.
+/// When false, `asking(screen, rows).filter(|p| p.helper_page())` is guaranteed None.
+pub(crate) fn has_helper_page_tail(screen: &str, rows: &[Prompt]) -> bool {
+    if !rows.iter().any(Prompt::helper_page) {
+        return false;
+    }
+    let Some(last) = screen.lines().rev().map(crate::health::strip_ansi).find(|row| !row.trim().is_empty()) else {
+        return false;
+    };
+    let trimmed = last.trim();
+    rows.iter().any(|p| p.helper_page() && p.text == trimmed)
 }
 
 /// The row whose question `screen` is waiting on: shown at the start of a line of its bottom window, its CLI's drawing
@@ -410,7 +568,44 @@ pub fn asking<'a>(screen: &str, rows: &'a [Prompt]) -> Option<&'a Prompt> {
         return None;
     }
     let seen = window(screen);
-    rows.iter().find(|row| asked_at(&seen, row).is_some_and(|end| !crate::host::shows_input_box(&seen[end + 1..].join("\n"))))
+    let lower: Vec<String> = seen.iter().map(|r| words(r)).collect();
+    let last_non_blank = seen.iter().rposition(|row| !row.trim().is_empty());
+    let mut cached_foot: Option<Option<(&'static str, usize)>> = None;
+    let mut foot_of = || -> Option<(&'static str, usize)> {
+        *cached_foot.get_or_insert_with(|| menu_foot(&seen))
+    };
+    let open = |end: usize| !crate::host::shows_input_box(&seen[end + 1..].join("\n"));
+    // A whole line first, so a menu known by its foot keeps its words and options; then a row that is only a question's head.
+    let whole_hit = rows.iter().find(|row| {
+        let whole = if row.helper_page() {
+            last_non_blank.filter(|&at| seen[at].trim() == row.text)
+        } else if row.menu_foot() {
+            foot_of()
+                .filter(|(foot, at)| *foot == row.text && menu_over(&seen, *at).is_some())
+                .and(last_non_blank)
+        } else {
+            let q = row.text.to_lowercase();
+            (0..lower.len()).rev().find_map(|at| question_at_lower(&lower, at, &q))
+        };
+        whole.is_some_and(open)
+    });
+    if whole_hit.is_some() {
+        return whole_hit;
+    }
+    // Headed fallback: precompute menu_over once for all prompts instead of per prompt.
+    let first = *menu_over(&seen, seen.len())?.first()?;
+    let end = lower[..first].iter().rposition(|w| !w.is_empty())?;
+    if !shown(&seen[end]).ends_with('?') || !option_number(&seen[first]).is_some_and(|(n, _)| n == 1) || !open(end) {
+        return None;
+    }
+    rows.iter().find(|row| {
+        if row.answer.is_some() || row.helper_page() || row.menu_foot() {
+            return false;
+        }
+        let q = row.text.to_lowercase();
+        let mut paragraph = (0..=end).rev().take(WRAPS).take_while(|&at| !lower[at].is_empty());
+        paragraph.any(|at| wrapped_lower(&lower, at, &q).is_some())
+    })
 }
 
 /// What a start says when the pane it made asks a question no row answers, in place of "started". Nothing is
@@ -426,10 +621,50 @@ pub fn trust_page(screen: &str, rows: &[Prompt]) -> bool {
     asking(screen, rows).is_some_and(|p| p.text.to_lowercase().contains("trust"))
 }
 
+/// How long a start watches its new pane ([`WATCH_KEY`]), in seconds. Zero: it does not.
+pub fn watch_s(settings: &dyn Settings) -> f64 {
+    settings.number(WATCH_KEY).ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(120.0).min(86_400.0)
+}
+
+/// Claude Code's folder-trust page under each heading an installed release may draw, with its option that trusts. The first
+/// two are older releases'; since 2.1.357 a main checkout is asked for its folder and a linked worktree for its repository.
+const TRUST_PAGES: [(&str, &str); 4] = [
+    ("Do you trust the files in this folder?", "Yes, proceed"),
+    ("Quick safety check: Is this a project you created or one you trust?", "Yes, I trust this folder"),
+    ("Trust this folder?", "Yes, I trust this folder"),
+    TRUST_REPOSITORY,
+];
+const TRUST_REPOSITORY: (&str, &str) = ("Trust this repository?", "Yes, I trust this repository");
+
+/// WHETHER A START'S WATCH TRUSTS THE FOLDER for a pane that stops at Claude Code's folder-trust page: every heading the page
+/// may have in this folder (`linked`: a linked worktree) is read here by the readers the watch itself uses ([`asking`],
+/// [`menu`]), and the row that reads it must walk to the option that trusts. -> the seconds the watch lasts, else what the
+/// table does not answer. A row that only names the page, keys, another option, or a table that does not read: not answered.
+pub fn answers_trust(settings: &dyn Settings, linked: bool) -> Result<f64, String> {
+    let window_s = watch_s(settings);
+    if window_s == 0.0 {
+        return Err(format!("no start watches its pane ({WATCH_KEY} is 0)"));
+    }
+    settings.words(KEY).map_err(|why| format!("{KEY} does not read ({why})"))?;
+    let rows = table(settings);
+    let trusts = |(heading, yes): &(&str, &str)| {
+        let page = format!("{heading}\n \u{276f} No, exit\n   {yes}\n");
+        let Some(row) = asking(&page, &rows) else { return false };
+        matches!(&row.answer, Some(Answer::Option(option)) if menu(&page, row, option).is_ok_and(|at| at.option == 2))
+    };
+    match TRUST_PAGES.iter().filter(|page| linked || **page != TRUST_REPOSITORY).find(|page| !trusts(page)) {
+        Some((heading, _)) => Err(format!("no row of {KEY} answers {heading:?}, which Claude Code may ask there")),
+        None => Ok(window_s),
+    }
+}
+
 /// Why a send that met `prompt` typed nothing.
 pub fn unsent(prompt: &Prompt) -> String {
     if prompt.helper_page() {
         return format!("its pane stands in a helper's page (its last line is {:?}), where a typed letter is a key of the page and `x` cancels the helper, so nothing was typed; `fleet seat key <seat> esc` goes back one page and the line can go in at the input box", prompt.text);
+    }
+    if prompt.no_key_page() {
+        return format!("its pane shows {:?} (whose first line buys credits); no key is ever pressed on this page, so nothing was typed; stop and start the seat (`fleet seat relaunch <seat> --no-drain`) instead", prompt.text);
     }
     format!("its pane is at its CLI's own question {:?} (seats.blocking_prompts), where a typed Enter picks an option, so nothing was typed; answer it in the pane and the line can go in", prompt.text)
 }
@@ -648,6 +883,9 @@ pub fn draws_option(screen: &str, prompt: &Prompt, option: &str) -> bool {
 /// Keys carrying Escape re-read the screen right before sending so a question that left the screen never sends a stray Escape
 /// into a live turn.
 pub fn answer(prompt: &Prompt, step_s: f64, read: &dyn Fn() -> Result<String, String>, send: &dyn Fn(&str) -> Result<(), String>, sleep: &mut dyn FnMut(f64)) -> Result<(), String> {
+    if prompt.no_key_page() {
+        return Err("no key is ever pressed on this page (its first line buys credits)".to_owned());
+    }
     match &prompt.answer {
         None => Err("the row carries no answer".to_owned()),
         Some(_) if prompt.helper_page() => leave_pages(&prompt.text, step_s, read, send, sleep),
@@ -778,9 +1016,15 @@ fn leave_pages(first: &str, step_s: f64, read: &dyn Fn() -> Result<String, Strin
 }
 
 /// The turn reader's words for a pane at `prompt`.
-pub fn blocked(prompt: &Prompt) -> String {
+pub fn blocked(screen: &str, prompt: &Prompt) -> String {
     if prompt.helper_page() {
         return format!("stands in a helper's page: its last line is {:?} and no input box shows, so no line reaches it. The seat-health sensor presses esc once the same screen has stood seats.frame_stale_s, for a seat with rows owed and no turn running; `fleet seat key <seat> esc` goes back one page now", prompt.text);
+    }
+    if prompt.no_key_page() {
+        return format!("blocked at a CLI prompt: {:?}; no key is ever pressed on this page (its first line buys credits): stop and start the seat instead", prompt.text);
+    }
+    if let Some(said) = permission_no(screen).filter(|_| prompt.answer.is_none()) {
+        return said;
     }
     let next = match &prompt.answer {
         Some(_) => format!("a start's watch or the seat-health sensor answers it `{}` once per dialog appearance (seats.blocking_prompts, seats.blocking_prompt_repeat_s)", prompt.spelled),
@@ -984,6 +1228,43 @@ pub(crate) mod tests {
         assert!(choices(&numbered_desc, prompt).iter().any(|c| c.offered && c.label == "Friday"));
         let on_friday = numbered_desc.replace("\u{276f} 1. Thursday", "  1. Thursday").replace("  2. Friday", "\u{276f} 2. Friday");
         assert!(stands_on(&on_friday, prompt, "Friday") && menu(&numbered_desc, prompt, "Friday").is_ok(), "indented `2.` in option 1 must not hijack option 2");
+    }
+
+    /// A permission page that names no command of its own heading, its foot as `foot`, drawn `width` columns wide.
+    fn unsure_page(width: usize, foot: &str) -> String {
+        let said = "Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal. Read the command, and don't go ahead if you can't tell what it does.";
+        let (mut wrapped, mut col) = (String::from(" "), 1);
+        for word in said.split(' ') {
+            if col + word.len() + 1 > width { wrapped.push_str("\n "); col = 1; }
+            wrapped.push_str(word);
+            wrapped.push(' ');
+            col += word.len() + 1;
+        }
+        let rule = "\u{2500}".repeat(width);
+        format!("{rule}\n Bash command\n\n   rm -rf \"$D\"\n\n{wrapped}\n\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n{foot}")
+    }
+
+    // danger: refusal: an agent stands at its CLI's question, `esc` is refused it and nobody is told how to say no.
+    #[test]
+    fn a_head_of_a_question_is_read_where_its_options_stand_under_it() {
+        let table = with_pages(vec![Prompt::parse("Do you want to").unwrap()]);
+        for width in [80, 200] {
+            for foot in ["", "\n Esc to cancel\n", "\n Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n"] {
+                let page = unsure_page(width, foot);
+                let asked = cursor(&page, &table).map(|(_, row)| row);
+                assert_eq!(asked, Some(Ok("1. Yes".to_owned())), "width {width}, foot {foot:?}");
+                let boxed = format!("{page}\n{rule}\n\u{276f} \n{rule}\n", rule = "\u{2500}".repeat(width));
+                assert!(asking(&boxed, &table).is_none(), "answered, the box back under it");
+            }
+        }
+        let told = |page: &str| blocked(page, asking(page, &table).unwrap());
+        assert_eq!(told(&unsure_page(80, "")), "blocked at a CLI prompt: \"Do you want to proceed?\"; a person answers it: No (down, then Enter), or `fleet seat key <seat> esc` dismisses it");
+        let three = unsure_page(80, "").replace("   2. No", "   2. Yes, and don't ask again\n   3. No");
+        assert!(!told(&three).contains("then Enter"), "a second option that says yes is never one key away in the words");
+        assert!(asking("Do you want to proceed?\nI can go on.\n", &table).is_none(), "prose with no options");
+        assert!(asking("Do you want to\n\u{276f} 1. Yes\n  2. No\n", &table).is_some(), "the row's own words whole, as before");
+        let answered = with_pages(vec![Prompt::parse("Do you want to => enter").unwrap()]);
+        assert!(asking(&unsure_page(80, ""), &answered).is_none(), "a head never carries an answer to a page");
     }
 
     fn rows() -> Vec<Prompt> {
@@ -1326,6 +1607,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// Claude Code 2.1.357's exit dialog with 27 things running, as a pane drew it.
+    pub(crate) const CLAUDE_EXIT_DIALOG_LONG: &str = include_str!("../tests/fixtures/claude-exit-dialog-2.1.357-long.txt");
+
+    /// The same page over 60 things: more rows than any reader asks for.
+    pub(crate) fn claude_exit_dialog_of_60() -> String {
+        CLAUDE_EXIT_DIALOG_LONG.replacen("  shell \u{b7} background item 10\n", &"  shell \u{b7} one more thing\n".repeat(34), 1)
+    }
+
+    /// RED: the page is read from its own top edge however long its list is, and a page answered above the input box,
+    /// or one that scrolled away, is still not read.
+    #[test]
+    fn an_exit_dialog_longer_than_the_bottom_window_is_read_from_its_edge() {
+        let rows = shipped();
+        let read = |screen: &str| crate::relaunchstop::exit_dialog(screen, &rows, "Exit and stop tasks").map(|(p, is)| (p.text.clone(), is));
+        assert_eq!(read(CLAUDE_EXIT_DIALOG_LONG), Some(("Background work is running".to_owned(), true)));
+        let row = asking(CLAUDE_EXIT_DIALOG_LONG, &rows).expect("asking");
+        assert!(stands_on(CLAUDE_EXIT_DIALOG_LONG, row, "Exit and stop tasks"));
+        let sixty = claude_exit_dialog_of_60();
+        assert_eq!(read(&sixty), Some(("Background work is running".to_owned(), true)), "a list of 60");
+        let last_40: String = sixty.lines().skip(sixty.lines().count() - 40).map(|row| format!("{row}\n")).collect();
+        assert!(cut(&last_40) && read(&last_40).is_none() && !cut(&sixty) && !cut(CLAUDE_BOX), "a page cut above its menu is known as cut");
+        // An answered question over another page, or over plain work, stays silent.
+        let other = CLAUDE_EXIT_DIALOG_LONG.replace("Background work is running", "Some other page");
+        assert_eq!(read(&format!("Background work is running\n{other}")), None, "a question above the page's edge");
+        assert_eq!(read(&format!("{CLAUDE_EXIT_DIALOG_LONG}{}", "work line\n".repeat(40))), None, "scrolled out of the window");
+        assert_eq!(read(&format!("{CLAUDE_EXIT_DIALOG_LONG}{CLAUDE_BOX}")), None, "answered above the box");
+        assert_eq!(read(&format!("{CLAUDE_EXIT_DIALOG_LONG}{}{CLAUDE_BOX}", "work line\n".repeat(20))), None, "answered, and scrolled away");
+    }
+
     /// Review tooth: a digit-led body line (such as `· 1 shell: ...` in an unnumbered exit dialog or a digit-led command
     /// in a radio menu) must never classify an unnumbered/radio menu as numbered and drop its unselected options; and in
     /// a numbered menu, a wrapped continuation row that happens to start with `<digits> ` must stay part of its option.
@@ -1451,7 +1761,7 @@ pub(crate) mod tests {
             ("a page fleet does not know", &finished, vec![&"something else\n".to_owned(), &chat], 1, "no page fleet knows"),
         ] {
             let page = asking(at, &rows).unwrap_or_else(|| panic!("{name}: not read"));
-            assert!(page.helper_page() && blocked(page).starts_with("stands in a helper's page"), "{name}");
+            assert!(page.helper_page() && blocked("", page).starts_with("stands in a helper's page"), "{name}");
             let pane = std::cell::RefCell::new(HelperPane::new(at.clone(), then.into_iter().cloned().collect()));
             let left = answer(page, 1.0, &|| Ok(pane.borrow().at.clone()), &|key| { pane.borrow_mut().press(key); Ok(()) }, &mut |_| {});
             assert_eq!(pane.borrow().keys, vec!["\u{1b}".to_owned(); presses], "{name}: {left:?}");
@@ -1732,5 +2042,54 @@ pub(crate) mod tests {
         assert!(said.contains("NOT") && said.contains("option: "), "{said}");
         let (menu, said) = watched_by(rows(), Menu { text: text.into(), options: vec!["press Enter"], cursor: 9, ..Menu::default() });
         assert_eq!(menu.keys, vec!["\r".to_owned()], "{said}");
+    }
+
+    /// Antigravity CLI's quota limit page as captured in production: its first option is `> Add AI credits`, so any
+    /// Enter or key buys credits.
+    pub(crate) const AGY_LIMIT_PAGE: &str = concat!(
+        "Antigravity CLI  quota limit reached\n",
+        "Quota limit reached  (Google AI Ultra)\n",
+        "You are subscribed to the best Google AI plan.\n",
+        "> Add AI credits\n",
+        "  Purchase top-up credits in your browser\n",
+        "  Switch model\n",
+        "  Continue with another available model (/model)\n",
+        "  Not now\n",
+        "  Wait until quota resets Dec 29 at 7:45 PM\n",
+        "Keyboard: \u{2191}/\u{2193} Navigate  enter Select  esc Close\n",
+        "                      Gemini Neon \u{b7} high\n",
+    );
+
+    // danger: money: agy's quota limit page opens with the cursor on "> Add AI credits", so any key or Enter pressed on it buys credits.
+    #[test]
+    fn agys_limit_page_is_caught_named_only_with_zero_keys_pressed() {
+        let rule = "\u{2500}".repeat(88);
+        let refused = "⚠ You've reached your Google AI Ultra quota limit. Resets Dec 29 at 7:45 PM.\nYou are subscribed to the best Google AI plan.\nAdd AI credits:\nhttps://antigravity.google/g1-credits\n";
+        let with_header = format!("{refused}{rule}\n>\n{rule}\n{AGY_LIMIT_PAGE}");
+        let agy_chrome = format!("{rule}\n>\n{rule}\n? for shortcuts\n");
+
+        let custom = with_pages(vec![Prompt::parse("Trust this folder?").unwrap()]);
+        let hostile = with_pages(vec![
+            Prompt::parse("Antigravity CLI  quota limit reached => enter").unwrap(),
+            Prompt::parse("Purchase top-up credits in your browser => esc").unwrap(),
+        ]);
+        for (name, rows) in [("shipped", shipped()), ("custom", custom), ("hostile", hostile)] {
+            for screen in [AGY_LIMIT_PAGE, with_header.as_str()] {
+                let row = asking(screen, &rows).unwrap_or_else(|| panic!("{name}: agy limit page not caught:\n{screen}"));
+                assert_eq!(row.answer, None, "{name}: limit page must be named-only (answer == None): {row:?}");
+                assert!(choices(screen, row).is_empty(), "{name}: console choices must be empty on limit page");
+                let pressed = std::cell::RefCell::new(Vec::<String>::new());
+                let err = answer(row, 0.01, &|| Ok(screen.to_owned()), &|k| { pressed.borrow_mut().push(k.to_owned()); Ok(()) }, &mut |_| {});
+                assert!(err.is_err() && pressed.borrow().is_empty(), "{name}: zero keys may be pressed: {err:?} {:?}", pressed.borrow());
+            }
+            let dismissed = format!("{AGY_LIMIT_PAGE}{agy_chrome}");
+            assert!(asking(&dismissed, &rows).is_none(), "{name}: once agy's input box returns below it, the page is gone");
+        }
+        let (menu, said) = watched(Menu {
+            text: "Antigravity CLI  quota limit reached\nQuota limit reached  (Google AI Ultra)".into(),
+            options: vec!["Add AI credits", "Switch model", "Not now"],
+            ..Menu::default()
+        });
+        assert!(menu.keys.is_empty() && menu.chose.is_none(), "start watch must press zero keys on limit page: {said} ({:?})", menu.keys);
     }
 }

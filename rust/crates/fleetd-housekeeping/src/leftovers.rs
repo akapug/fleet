@@ -45,21 +45,14 @@ pub const WHO: &str = "leftovers-gc";
 pub const STATE_NAME: &str = "leftovers.json";
 
 const ENABLED_KEY: &str = "bones.leftovers.enabled";
-const EVERY_S_KEY: &str = "bones.leftovers.every_s";
 const ACT_FROM_KEY: &str = "bones.leftovers.act_from";
 const HUNG_STDIN_S_KEY: &str = "bones.leftovers.hung_stdin_s";
 const ORPHAN_S_KEY: &str = "bones.leftovers.orphan_s";
 const PROBE_S_KEY: &str = "bones.leftovers.probe_s";
 const PANE_IDLE_S_KEY: &str = "bones.leftovers.pane_idle_s";
-const SCRATCHPAD_RE_KEY: &str = "bones.leftovers.scratchpad_re";
-const AGENT_NAMES_KEY: &str = "bones.leftovers.agent_names";
-const PROBE_ENV_KEY: &str = "bones.leftovers.probe_env";
-const SHELLS_KEY: &str = "bones.leftovers.shells";
 const INTENT_LOG_KEY: &str = "home.intent_log_file";
 
 const DEFAULT_EVERY_S: f64 = 600.0;
-const MIN_EVERY_S: f64 = 60.0;
-const MAX_EVERY_S: f64 = 86_400.0;
 const DEFAULT_HUNG_STDIN_S: f64 = 1800.0;
 const DEFAULT_ORPHAN_S: f64 = 3600.0;
 const DEFAULT_PROBE_S: f64 = 1800.0;
@@ -629,27 +622,18 @@ impl ResolvedConfig {
                 .map(str::to_owned)
                 .unwrap_or_else(|| default.to_owned())
         };
-        let words_of = |key: &str, default: &[&str]| -> Vec<String> {
-            match setting(key) {
-                Value::Array(arr) => arr
-                    .into_iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect(),
-                _ => default.iter().map(|s| (*s).to_owned()).collect(),
-            }
-        };
         Self {
             enabled: bool_of(ENABLED_KEY, true),
-            every_s: num_of(EVERY_S_KEY, DEFAULT_EVERY_S).clamp(MIN_EVERY_S, MAX_EVERY_S),
+            every_s: DEFAULT_EVERY_S,
             act_from_raw: text_of(ACT_FROM_KEY, ""),
             hung_stdin_s: num_of(HUNG_STDIN_S_KEY, DEFAULT_HUNG_STDIN_S),
             orphan_s: num_of(ORPHAN_S_KEY, DEFAULT_ORPHAN_S),
             probe_s: num_of(PROBE_S_KEY, DEFAULT_PROBE_S),
             pane_idle_s: num_of(PANE_IDLE_S_KEY, DEFAULT_PANE_IDLE_S),
-            scratchpad_re: text_of(SCRATCHPAD_RE_KEY, DEFAULT_SCRATCHPAD_RE),
-            agent_names: words_of(AGENT_NAMES_KEY, DEFAULT_AGENT_NAMES).into_iter().collect(),
-            probe_env: words_of(PROBE_ENV_KEY, DEFAULT_PROBE_ENV),
-            shells: words_of(SHELLS_KEY, DEFAULT_SHELLS).into_iter().collect(),
+            scratchpad_re: DEFAULT_SCRATCHPAD_RE.to_owned(),
+            agent_names: DEFAULT_AGENT_NAMES.iter().map(|s| (*s).to_owned()).collect(),
+            probe_env: DEFAULT_PROBE_ENV.iter().map(|s| (*s).to_owned()).collect(),
+            shells: DEFAULT_SHELLS.iter().map(|s| (*s).to_owned()).collect(),
             intent_log_file: text_of(INTENT_LOG_KEY, DEFAULT_INTENT_LOG),
         }
     }
@@ -1205,12 +1189,8 @@ impl LeftoversTick {
     }
 }
 
-fn every_duration(setting: &Setting) -> Duration {
-    let raw = setting(EVERY_S_KEY)
-        .as_f64()
-        .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_EVERY_S);
-    safe_duration_secs(raw.clamp(MIN_EVERY_S, MAX_EVERY_S))
+fn every_duration(_setting: &Setting) -> Duration {
+    safe_duration_secs(DEFAULT_EVERY_S)
 }
 
 impl Body for LeftoversTick {

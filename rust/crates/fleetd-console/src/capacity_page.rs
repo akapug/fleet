@@ -13,6 +13,8 @@ use std::fmt::Write as _;
 
 pub(crate) const TABS: &[(&str, &str)] = &[("now", "Now"), ("seats", "Agents"), ("accounts", "Accounts")];
 const SEATS_A_PAGE: usize = 15;
+/// Where the table of the pools begins: what he may choose about them stands before it (crate::spend).
+pub(crate) const POOLS: &str = r#"<div class="scroll"><table class="cols labelled pools">"#;
 
 pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
     let on = if qv(query, "tab").is_empty() {
@@ -50,7 +52,7 @@ pub(crate) struct Outlook {
     pub left: Option<f64>,
     /// The left is a floor: some of its accounts did not read.
     floor: bool,
-    whole: f64,
+    pub(crate) whole: f64,
     rate: Option<f64>,
     refill_h: Option<f64>,
     /// What the account that refills next still holds: no more than this can go unused.
@@ -171,7 +173,7 @@ pub(crate) fn short_pool_name(name: &str) -> String {
     if free { format!("{pool}, free limit") } else if plan.is_empty() { pool.to_owned() } else { format!("{pool}, {plan}") }
 }
 
-/// How a pool is doing: the one word for it on Capacity, on Accounts and on Pulse, and the pill that says so. What its own
+/// How a pool is doing: the one word for it on Capacity and on Accounts, and the pill that says so. What its own
 /// numbers say comes before the word its budget was given; a pool that is to be used up burns fast on purpose.
 pub(crate) fn verdict(p: &Value) -> (&str, &'static str) {
     let o = Outlook::of(p);
@@ -191,6 +193,11 @@ pub(crate) fn verdict(p: &Value) -> (&str, &'static str) {
 /// Whether a pool is empty now: the one reading /capacity and Home's count of pools both take.
 pub(crate) fn pool_empty(p: &Value) -> bool { Outlook::of(p).left.is_some_and(|left| left <= 0.0) }
 
+/// What the soonest reset brings back: one account's room, not the pool's, where the pool has several.
+fn next_refill(p: &Value) -> &'static str {
+    if fopt(p, "accounts") == Some(1.0) { "it" } else { "its next account" }
+}
+
 /// The one sentence that answers "will they last".
 fn lead(pools: &[(&Value, Outlook)]) -> String {
     let name = |p: &Value| break_identities(&short_pool_name(sopt(p, "name").unwrap_or("a pool")));
@@ -202,7 +209,7 @@ fn lead(pools: &[(&Value, Outlook)]) -> String {
     match short(true).or_else(|| short(false)) {
         Some((p, o)) => {
             let _ = write!(out, "At this pace <b>{}</b> runs out in about {}", name(p), hours_words(o.runs_out_h().unwrap_or(0.0)));
-            match o.refill_h { Some(h) => { let _ = write!(out, "; most of its room refills in {}.", hours_words(h)); } None => out.push_str("; when it refills did not read.") }
+            match o.refill_h { Some(h) => { let _ = write!(out, "; {} refills in {}.", next_refill(p), hours_words(h)); } None => out.push_str("; when it refills did not read.") }
             if planned_burn(p) { out.push_str(" That is planned."); }
             let out_h = |o: &Outlook| o.runs_out_h().unwrap_or(f64::MAX);
             if let Some((q, first)) = pools.iter().filter(|(_, o)| o.rank().0 == 0).min_by(|a, b| out_h(&a.1).total_cmp(&out_h(&b.1))).filter(|(_, first)| out_h(first) < out_h(o)) {
@@ -213,7 +220,7 @@ fn lead(pools: &[(&Value, Outlook)]) -> String {
         None => match pools.iter().find(|(_, o)| o.rank().0 == 1) {
             Some((p, o)) => {
                 let _ = write!(out, "<b>{}</b> is empty now", name(p));
-                match o.refill_h { Some(h) => { let _ = write!(out, "; most of its room refills in {}.", hours_words(h)); } None => out.push_str("; when it refills did not read.") }
+                match o.refill_h { Some(h) => { let _ = write!(out, "; {} refills in {}.", next_refill(p), hours_words(h)); } None => out.push_str("; when it refills did not read.") }
                 if count(1) > 1 { let _ = write!(out, " {} pools are empty in all.", count(1)); }
             }
             None if pools.iter().any(|(_, o)| o.rank().0 == 3) => out.push_str("Every pool whose speed was read lasts until it refills."),
@@ -272,13 +279,13 @@ fn now_tab(data: &PageData) -> String {
     ]) };
     let numbers = counts + &free_beside_note(data) + r#"<p><a href="/activity?by=lanes">History of the last 48 hours</a></p>"#;
     if sopt(supply, "state") != Some("ok") {
-        return format!("{}{}{numbers}", unread_supply(supply), board_note(data));
+        return format!("{}{}{numbers}{}{}", unread_supply(supply), board_note(data), credit(data), beyond(data));
     }
     let mut pools: Vec<(&Value, Outlook)> = arr_field(supply, "pools").iter().map(|p| (p, Outlook::of(p))).collect();
     let place = |(p, o): &(&Value, Outlook)| { let (rank, h) = o.rank(); (rank, sopt(p, "scope") == Some("detail"), h) };
     pools.sort_by(|a, b| place(a).partial_cmp(&place(b)).unwrap_or(std::cmp::Ordering::Equal));
     if pools.is_empty() {
-        return format!(r#"<p class="lead">No AI account is set up yet.</p>{}{numbers}"#, board_note(data));
+        return format!(r#"<p class="lead">No AI account is set up yet.</p>{}{numbers}{}{}"#, board_note(data), credit(data), beyond(data));
     }
     let rows: String = pools.iter().map(|(p, o)| {
         let (word, class) = verdict(p);
@@ -298,9 +305,59 @@ fn now_tab(data: &PageData) -> String {
     if pools.iter().any(|(_, o)| o.left.is_some() && o.rate.is_none() && !o.flag) { why.push_str(" Speed not read: the usage record holds no speed for that pool."); }
     if pools.iter().any(|(_, o)| o.flag) { why.push_str(" A free limit is only open or shut, so it has no speed."); }
     format!(
-        r#"{}{}{numbers}<div class="scroll"><table class="cols labelled pools"><thead><tr><th>Pool</th><th>Left</th><th>Runs out in</th><th>Refills in</th><th>Will go unused</th><th>Pace</th></tr></thead><tbody>{rows}</tbody></table></div><p class="sub">Accounts {}. Refills in: when the next account of the pool refills.{why}</p>"#,
-        lead(&pools), board_note(data), esc(&age_phrase(supply, data)),
+        r#"{}{}{numbers}{POOLS}<thead><tr><th>Pool</th><th>Left</th><th>Runs out in</th><th>Refills in</th><th>Will go unused</th><th>Pace</th></tr></thead><tbody>{rows}</tbody></table></div><p class="sub">Accounts {}. Refills in: when the next account of the pool refills.{why}</p>{}{}"#,
+        lead(&pools), board_note(data), esc(&age_phrase(supply, data)), beyond(data), credit(data),
     )
+}
+
+/// The dollars agents spend on a key of their own: no pool holds them, so the table above says nothing of them.
+fn credit(data: &PageData) -> String {
+    let rows = data.facts.get("credit").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    if rows.is_empty() { return String::new(); }
+    let now = fleetd_infra::time::now_epoch();
+    let left_of = |r: &Value| if sopt(r, "state") == Some("empty") { Some(0.0) } else { fopt(r, "left").map(|v| v.max(0.0)) };
+    let unread = rows.iter().filter(|r| left_of(r).is_none()).count();
+    let any_part = rows.iter().any(|r| sopt(r, "state") != Some("empty") && left_of(r).is_some() && fopt(r, "unread").is_some_and(|n| n > 0.0));
+    let total_left: f64 = rows.iter().filter_map(left_of).sum();
+    let total_budget: f64 = rows.iter().filter(|r| left_of(r).is_some()).filter_map(|r| fopt(r, "budget")).sum();
+    let lines: String = rows.iter().map(|r| {
+        // A request that did not price makes what was spent a floor, and what is left a ceiling.
+        let part = fopt(r, "unread").is_some_and(|n| n > 0.0);
+        let left = match (left_of(r), sopt(r, "state")) {
+            (_, Some("empty")) => "empty, the vendor says".to_owned(),
+            (Some(left), _) => format!("{}${left:.2}{}", if part { "at most " } else { "" }, if r["gated"] == true { ", held back now" } else { "" }),
+            (None, _) => "not read".to_owned(),
+        };
+        let spent = match (fopt(r, "spent"), fopt(r, "budget")) {
+            (Some(spent), Some(budget)) => format!("{}${spent:.2} of ${budget:.2}", if part { "at least " } else { "" }),
+            _ => "not read".to_owned(),
+        };
+        let end = fopt(r, "end").map_or_else(|| "not read".to_owned(), |at| if at <= now { "ended".to_owned() } else { hours_words((at - now) / 3600.0) });
+        format!(r#"<tr><td title="{}">{}</td><td data-l="Left">{left}</td><td data-l="Spent">{spent}</td><td data-l="Ends in">{end}</td></tr>"#, esc(sopt(r, "why").unwrap_or("")), esc(sopt(r, "seat").unwrap_or("?")))
+    }).collect();
+    let lead = if unread == rows.len() {
+        format!("Balances not read ({unread} {}).", if unread == 1 { "agent" } else { "agents" })
+    } else {
+        let cap = if any_part { "At most " } else { "" };
+        let but = if unread > 0 { format!(", {unread} not read") } else { String::new() };
+        format!("{cap}${total_left:.2} left of ${total_budget:.2}{but}.")
+    };
+    format!(r#"<h2>API credits</h2><p>{lead}</p><div class="scroll"><table class="cols labelled"><thead><tr><th>Agent</th><th>Left</th><th>Spent</th><th>Ends in</th></tr></thead><tbody>{lines}</tbody></table></div><p class="sub">Dollars, counted by fleet from each agent's own requests; a vendor tells it only that a key is empty.</p>"#)
+}
+
+/// The pools the table has no row for, in one folded line that says how many of them are empty.
+fn beyond(data: &PageData) -> String {
+    let pools = data.facts.get("beyond").map_or(&[][..], |b| arr_field(b, "pools"));
+    let (read, unread): (Vec<&Value>, Vec<&Value>) = pools.iter().partition(|p| fopt(p, "left_pct").is_some());
+    if pools.is_empty() { return String::new(); }
+    let empty = read.iter().filter(|p| fopt(p, "left_pct").is_some_and(|l| l <= 0.0)).count();
+    let name = |p: &Value| break_identities(sopt(p, "name").unwrap_or("a pool"));
+    let rows: String = read.iter().map(|p| format!(r#"<tr><td>{}</td><td data-l="Left">{:.0}%</td><td data-l="Refills in">{}</td></tr>"#,
+        name(p), share(fopt(p, "left_pct").unwrap_or(0.0), fopt(p, "capacity_pct")), fopt(p, "reset_h").map_or_else(|| "not read".to_owned(), hours_words))).collect();
+    let table = if rows.is_empty() { rows } else { format!(r#"<div class="scroll"><table class="cols labelled"><thead><tr><th>Pool</th><th>Left</th><th>Refills in</th></tr></thead><tbody>{rows}</tbody></table></div>"#) };
+    let rest = if unread.is_empty() { String::new() } else { format!(r#"<p class="sub">Not read: {}.</p>"#, unread.iter().map(|p| name(p)).collect::<Vec<_>>().join(", ")) };
+    let line = format!("{} more pool{} with no speed read: {empty} empty, {} with room, {} not read", pools.len(), if pools.len() == 1 { "" } else { "s" }, read.len() - empty, unread.len());
+    folded(&line, &(table + &rest))
 }
 
 fn free_beside_note(data: &PageData) -> String {
@@ -371,7 +428,7 @@ fn seats_tab(data: &PageData, door: Option<&str>, query: &Map<String, Value>) ->
     // One limit for every agent of a kind, by the same form (crate::owner_forms).
     let families: std::collections::BTreeSet<&str> = living(data).0.iter().filter_map(|r| sopt(r, "family")).filter(|f| !f.is_empty()).collect();
     let all: String = families.iter().map(|f| form_link(door, "family-cap", f, &format!("all {f} agents"))).collect();
-    let kinds = if all.is_empty() { all } else { format!(r#"<p class="sub">One limit for{all}</p>"#) };
+    let kinds = if all.is_empty() { all } else { format!(r#"<p class="sub">One limit together for{all}</p>"#) };
     format!(r#"{}<div class="chips">{chips}</div>{of}{kinds}{table}{sleeping}{gone}"#, board_note(data))
 }
 

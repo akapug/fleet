@@ -458,7 +458,12 @@ func mainRef(s scanSettings) string {
 // edit, as it will at the land. A checkout with no such main falls back to HEAD and says so.
 func editBase(dir string, s scanSettings, w io.Writer) Tree {
 	if main := mainRef(s); main != "" {
-		if out, err := git(dir, "merge-base", "--end-of-options", "HEAD", main+"^{commit}"); err == nil {
+		args := []string{"merge-base", "--end-of-options", main + "^{commit}", "HEAD"}
+		// In a merge not yet committed, what merges in is not this change's own: main is judged against both.
+		if _, err := git(dir, "rev-parse", "-q", "--verify", "MERGE_HEAD"); err == nil {
+			args = append(args, "MERGE_HEAD")
+		}
+		if out, err := git(dir, args...); err == nil {
 			return GitTree{Root: dir, Rev: strings.TrimSpace(out)}
 		}
 	}

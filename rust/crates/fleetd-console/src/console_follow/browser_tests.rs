@@ -2,6 +2,7 @@
 //! copied estate (its `_global` and `chat`) instead of the fixture. `CONSOLE_PICTURES_BUSY=1` walks every page
 //! signed in over a made-up estate as large as a real one and says of each what is wrong with it (browser_tests/busy.rs). All are set by hand; a suite run sets none.
 
+use super::hands::{Page, STEP};
 use super::*;
 use crate::http::OwnerDevice;
 use crate::{start_console_http, ChatPage, Console, ConsoleDoorBackend, ConsoleSettings, DecisionStore, HttpServerHandle, ListenerKind, OwnerDoor, OwnerDoorSettings};
@@ -9,128 +10,6 @@ use std::net::TcpListener;
 use std::sync::Arc;
 
 mod busy;
-
-const STEP: Duration = Duration::from_secs(30);
-
-struct Page {
-    cdp: CdpClient,
-    port: u16,
-    _browser: BrowserGuard,
-}
-
-impl Page {
-    /// None on a host with no headless browser, named on stderr.
-    fn launch(test: &str) -> Option<Self> { Self::launch_with(test, &[]) }
-
-    /// As `launch`, with more browser switches.
-    fn launch_with(test: &str, extra: &[&str]) -> Option<Self> {
-        let Some((bin, _)) = find_browser_binary(None) else {
-            eprintln!("SKIPPED: {test} — no headless chromium binary on this host");
-            return None;
-        };
-        let (browser, port) = spawn_headless_chromium(&bin, extra).expect("spawn headless chromium");
-        let mut page = Self { cdp: CdpClient::connect(port, &cdp_page_ws_path(port).unwrap()).unwrap(), port, _browser: browser };
-        page.begin();
-        Some(page)
-    }
-
-    fn begin(&mut self) {
-        for domain in ["Page.enable", "Runtime.enable", "Network.enable"] { self.call(domain, json!({})); }
-        self.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
-    }
-
-    /// Open another tab in the same browser and close this one: what the browser keeps is still there, what the tab kept is gone.
-    fn another_tab(&mut self) {
-        let old = self.call("Target.getTargetInfo", json!({}))["targetInfo"]["targetId"].clone();
-        let new = self.call("Target.createTarget", json!({"url": "about:blank"}))["targetId"].as_str().unwrap().to_owned();
-        self.cdp = CdpClient::connect(self.port, &format!("/devtools/page/{new}")).unwrap();
-        self.begin();
-        self.call("Target.closeTarget", json!({"targetId": old}));
-    }
-
-    fn call(&mut self, method: &str, params: Value) -> Value {
-        self.cdp.call(method, params, STEP, &mut |_| {}).unwrap_or_else(|e| panic!("{e}"))
-    }
-
-    fn size(&mut self, width: u32, height: u32) {
-        self.call("Emulation.setDeviceMetricsOverride", json!({"width": width, "height": height, "deviceScaleFactor": 1, "mobile": width < 768}));
-    }
-
-    fn open(&mut self, url: &str) {
-        let st = open_page(&mut self.cdp, url).unwrap_or_else(|e| panic!("open_page({url}): {e}"));
-        assert_eq!((st.status, st.page_errors), (200, 0), "{url}: HTTP status and script errors");
-        // A page with a table or an agents grid dresses it from console_table.js after load, and the dressing moves
-        // rows under the pointer, so a press begun before it lands can miss what it aimed at. Wait for its mark,
-        // or for a page that has nothing to dress.
-        assert!(self.within(STEP, "document.documentElement.dataset.tables || !document.querySelector('main table,main .agh')"), "{url}: tables dressed");
-    }
-
-    /// The value of a script expression; a promise is awaited.
-    fn js(&mut self, expression: &str) -> Value {
-        let got = self.call("Runtime.evaluate", json!({"expression": expression, "returnByValue": true, "awaitPromise": true}));
-        assert!(got.get("exceptionDetails").is_none(), "{expression}: {got}");
-        got["result"]["value"].clone()
-    }
-
-    fn is(&mut self, expression: &str) -> bool {
-        self.js(&format!("!!({expression})")) == json!(true)
-    }
-
-    /// Whether `expression` comes true in one of the frames the page draws within `patience`. The page itself looks, frame by
-    /// frame; a page that leaves for another while it looks is asked again there.
-    fn within(&mut self, patience: Duration, expression: &str) -> bool {
-        const MOVES: usize = 20;
-        let look = format!(
-            "new Promise(ok => {{ const from = performance.now(); const look = () => {{ let seen = false; try {{ seen = !!({expression}); }} catch {{}} \
-             if (seen || performance.now() - from > {}) ok(seen); else requestAnimationFrame(look); }}; look(); }})",
-            patience.as_millis()
-        );
-        for _ in 0..MOVES {
-            let asked = self.cdp.call("Runtime.evaluate", json!({"expression": look, "returnByValue": true, "awaitPromise": true}), patience + STEP, &mut |_| {});
-            match asked {
-                Ok(got) if got.get("exceptionDetails").is_none() => return got["result"]["value"] == json!(true),
-                _ => {}
-            }
-        }
-        false
-    }
-
-    fn type_text(&mut self, text: &str) {
-        self.call("Input.insertText", json!({"text": text}));
-    }
-
-    fn press(&mut self, key: &str, code: u32) {
-        let mut down = json!({"type": "keyDown", "key": key, "code": key, "windowsVirtualKeyCode": code});
-        if key == "Enter" { down["text"] = json!("\r"); }
-        self.call("Input.dispatchKeyEvent", down);
-        self.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key, "code": key, "windowsVirtualKeyCode": code}));
-    }
-
-    /// Move the mouse to the middle of the first element `selector` names, and press it when asked. False: no such element in sight.
-    fn mouse(&mut self, selector: &str, click: bool) -> bool {
-        let at = self.js(&format!("(() => {{ const e = document.querySelector({}); if (!e) return null; e.scrollIntoView({{block: 'nearest'}}); const r = e.getBoundingClientRect(); return r.width && r.height ? [r.x + r.width / 2, r.y + Math.min(r.height / 2, 20)] : null; }})()", json!(selector)));
-        let Some(at) = at.as_array() else { return false };
-        let kinds: &[&str] = if click { &["mouseMoved", "mousePressed", "mouseReleased"] } else { &["mouseMoved"] };
-        for kind in kinds {
-            self.call("Input.dispatchMouseEvent", json!({"type": kind, "x": at[0], "y": at[1], "button": if *kind == "mouseMoved" { "none" } else { "left" }, "clickCount": 1}));
-        }
-        true
-    }
-
-    /// Words as wide as a phone sets them. A machine without Arial or its twin draws in a wider face, whose lines break earlier:
-    /// the same page was 2,068 px high on one node and 2,751 on another. 41.03 em is this sentence in Arial.
-    fn as_wide_as_arial(&mut self) {
-        self.js("(() => { const t = 'The gate ran on two machines and both agree with the reading of this morning, 0123456789.', c = document.createElement('canvas').getContext('2d'); \
-            c.font = '100px ' + getComputedStyle(document.body).fontFamily; const s = document.createElement('style'); \
-            s.textContent = '*{letter-spacing:' + ((41.03 - c.measureText(t).width / 100) / t.length).toFixed(4) + 'em}'; document.head.append(s); })()");
-    }
-
-    fn picture(&mut self, path: &Path) {
-        let got = self.call("Page.captureScreenshot", json!({"format": "png"}));
-        let bytes = fleetd_infra::crypto::base64_decode(got["data"].as_str().unwrap()).unwrap();
-        std::fs::write(path, bytes).unwrap();
-    }
-}
 
 /// A console over `root` on its own loopback port, and an owner session on it.
 struct Served {
@@ -203,7 +82,7 @@ impl Served {
         // The board that shares out helpers, where a fixture wrote one.
         let board = root.join("board.json");
         let mut live = crate::live::LiveSources::default();
-        if root.join("trace.json").is_file() {
+        if root.join("estate.json").is_file() {
             live.op = Some(busy::op(root.clone()));
             let (global, root) = (global.clone(), root.clone());
             live.settings = Some(Arc::new(move |product: &str, q: &str, cap: usize| fleetd_store::settings::SettingsDuty::new_at(&global, &root).console_read(product, q, cap)));
@@ -227,7 +106,7 @@ impl Served {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         // Over the made-up estate the door is said to stand, so that Work draws his list with its two presses.
-        let door = OwnerDoorSettings { state_root: root.clone(), console_port: port, port: if root.join("trace.json").exists() { port } else { 0 }, ..Default::default() };
+        let door = OwnerDoorSettings { state_root: root.clone(), console_port: port, port: if root.join("estate.json").exists() { port } else { 0 }, ..Default::default() };
         let door = Arc::new(OwnerDoor::new_unpublished(door, backend.clone()).unwrap());
         let session = door.mint_session().unwrap();
         let policy = json!({"console.tailnet_bind": peer_ip(1).to_string(), "console.tailnet_peers": [peer_ip(1).to_string(), peer_ip(5).to_string()],
@@ -244,7 +123,7 @@ impl Served {
             .with_global_root(global.clone())
             .with_decisions(decisions)
             .with_live(live);
-        let console = match (root.join("trace.json").is_file(), root.join("tasks.json")) { (true, rows) => console.with_tasks(Arc::new(move || serde_json::from_slice(&fleetd_infra::fs::read_regular(&rows).map_err(|e| e.to_string())?).map_err(|e| e.to_string()))), _ => console };
+        let console = match (root.join("estate.json").is_file(), root.join("tasks.json")) { (true, rows) => console.with_tasks(Arc::new(move || serde_json::from_slice(&fleetd_infra::fs::read_regular(&rows).map_err(|e| e.to_string())?).map_err(|e| e.to_string()))), _ => console };
         let console = console
             .with_chat(Arc::new(ChatPage::with_settings_root(&chat, &root, &global)))
             .with_tailnet_name(HUB.into());
@@ -502,7 +381,7 @@ const NEWEST_IN_SIGHT: &str = "(() => { const a = [...document.querySelectorAll(
 
 #[test]
 fn a_signed_in_person_holds_a_conversation_on_the_chat_page() {
-    // skip-vacuity-allow: the land gate places a console-touching tip on a node with the browser (scripts/land --require browser), where this runs; a node without one names the skip
+    // skip-vacuity-allow: only outside fab; in a fab job launch() fails on a box without the browser and names --require browser
     let Some(mut p) = Page::launch("a_signed_in_person_holds_a_conversation_on_the_chat_page") else { return };
     let s = estate("talk");
     s.sign_in(&mut p);
@@ -512,7 +391,7 @@ fn a_signed_in_person_holds_a_conversation_on_the_chat_page() {
 /// The tab drawn on the hub has no session of its own; one approval from the person's device gives it the same box.
 #[test]
 fn a_hub_window_approved_once_holds_the_same_conversation() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("a_hub_window_approved_once_holds_the_same_conversation") else { return };
     let s = estate("window");
     p.size(1440, 900);
@@ -525,7 +404,7 @@ fn a_hub_window_approved_once_holds_the_same_conversation() {
 /// opened, only reads until its button is pressed; his Sign out, or End on the phone, is the end in every tab.
 #[test]
 fn a_window_lasts_until_he_signs_out_and_a_new_tab_waits_for_a_press() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("a_window_lasts_until_he_signs_out_and_a_new_tab_waits_for_a_press") else { return };
     let s = estate("until-sign-out");
     std::fs::write(s.root.join("_global/settings.json"), sams_settings(0)).unwrap();
@@ -585,7 +464,7 @@ fn a_window_lasts_until_he_signs_out_and_a_new_tab_waits_for_a_press() {
 /// The phone's list: every approved window with its own End, and a ninth refused in words beside them.
 #[test]
 fn his_phone_lists_every_approved_window_and_ends_the_one_he_presses() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let rule = format!("--host-resolver-rules=MAP {HUB} {HUB_AT}");
     let Some(mut p) = Page::launch_with("his_phone_lists_every_approved_window_and_ends_the_one_he_presses", &[&rule]) else { return };
     let s = estate("window-list");
@@ -614,16 +493,16 @@ fn his_phone_lists_every_approved_window_and_ends_the_one_he_presses() {
     p.js(&format!("({ROWS}[3].querySelector('button').click(), 0)"));
     assert!(p.within(STEP, &format!("{ROWS}.length === 8 && {ROWS}[0].textContent.startsWith('Code: ')")), "one is ended and the request still waits");
 
-    // The choice on Settings, pressed where it stands.
-    p.open(&s.at(Door::Device, "/settings"));
-    let pressed = "document.querySelector('#window-life [aria-pressed=true]').textContent";
-    assert_eq!(p.js(pressed), json!("until I sign out"));
+    // The choice on Choices, pressed where it stands.
+    p.open(&s.at(Door::Device, "/choices"));
+    const CHOICE: &str = "document.querySelector('[data-choice=\"console.window_ttl_s\"]')";
+    let pressed = format!("{CHOICE}.querySelector('[aria-pressed=true]').textContent");
+    assert_eq!(p.js(&pressed), json!("Until I sign out"));
     both_ways(&mut p, "window-length");
     p.size(390, 844);
     assert!(p.is("document.documentElement.scrollWidth <= innerWidth"), "the choice fits a phone");
-    assert!(p.mouse("#window-life button[value='604800']", true) && p.within(STEP, &format!("{pressed} === '7 days'")), "{}", p.js("document.querySelector('#window-life').innerText"));
-    assert!(p.within(STEP, "document.querySelector('#window-life output').textContent === 'The next window you approve can write for 7 days. Windows approved before keep the end they have.'"), "{}", p.js("document.querySelector('#window-life').innerText"));
-    assert!(p.is("document.querySelector('#window-life .sub').textContent.startsWith('Now: 7 days.')"));
+    assert!(p.mouse("[data-choice='console.window_ttl_s'] button[value='604800']", true) && p.within(STEP, &format!("{pressed} === '7 days'")), "{}", p.js(&format!("{CHOICE}.innerText")));
+    assert!(p.is(&format!("{CHOICE}.querySelector('p').textContent.startsWith('A window you approve can write for 7 days.')")), "{}", p.js(&format!("{CHOICE}.innerText")));
 }
 
 #[test]
@@ -648,7 +527,7 @@ fn his_own_device_writes_in_a_room_and_the_room_shows_it() {
 /// context, signed in by the page's own button. This is where he was when he said chat still was not interactive.
 #[test]
 fn his_own_device_holds_the_same_conversation_over_the_tailnet() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let rule = format!("--host-resolver-rules=MAP {HUB} {HUB_AT}");
     let Some(mut p) = Page::launch_with("his_own_device_holds_the_same_conversation_over_the_tailnet", &[&rule]) else { return };
     let s = estate("device");
@@ -671,7 +550,7 @@ fn his_own_device_holds_the_same_conversation_over_the_tailnet() {
 /// there (job_309bbbf70f4b9a8550a16e33); no frame ever shows it.
 #[test]
 fn a_slow_phone_never_draws_a_room_without_its_newest_message() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("a_slow_phone_never_draws_a_room_without_its_newest_message") else { return };
     let s = estate("slow-phone");
     s.sign_in(&mut p);
@@ -824,7 +703,7 @@ fn conversation(mut p: Page, s: &Served, door: Door) {
 
 #[test]
 fn a_reader_who_is_not_signed_in_gets_one_plain_line_and_no_box() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("a_reader_who_is_not_signed_in_gets_one_plain_line_and_no_box") else { return };
     let s = estate("reader");
     // The line that offers approval is one line and its button; how it works is there, folded.
@@ -852,7 +731,7 @@ fn a_reader_who_is_not_signed_in_gets_one_plain_line_and_no_box() {
 /// Without a last room a wide window begins where somebody spoke last, not where a service did; afterwards, where they were.
 #[test]
 fn the_chat_opens_the_room_last_read_else_the_one_that_spoke_last() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("the_chat_opens_the_room_last_read_else_the_one_that_spoke_last") else { return };
     let s = estate("begin");
     let mut late = row(59, "autoswitch", "@sam a service wrote this");
@@ -889,7 +768,7 @@ fn the_chat_opens_the_room_last_read_else_the_one_that_spoke_last() {
 
 #[test]
 fn the_signing_page_answers_on_one_screen() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("the_signing_page_answers_on_one_screen") else { return };
     let s = estate("signing");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
@@ -940,7 +819,7 @@ fn the_signing_page_answers_on_one_screen() {
 /// next visit; on a phone a row is a card of its first two cells until it is pressed.
 #[test]
 fn a_table_sorts_by_a_press_on_its_column_and_its_heading_folds_it() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("a_table_sorts_by_a_press_on_its_column_and_its_heading_folds_it") else { return };
     let s = estate("table");
     std::fs::write(s.root.join("_global/settings.json"), json!({"zz.ten": 10, "zz.nine": 9, "zz.hundred": 100}).to_string()).unwrap();
@@ -983,7 +862,7 @@ fn a_table_sorts_by_a_press_on_its_column_and_its_heading_folds_it() {
 /// A screenshot pasted into the box is a file whose address the message carries; what is no image is pasted as ever.
 #[test]
 fn a_pasted_image_goes_into_the_message_as_a_file() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("a_pasted_image_goes_into_the_message_as_a_file") else { return };
     let s = estate("image");
     p.size(1440, 900);
@@ -1004,7 +883,7 @@ fn a_pasted_image_goes_into_the_message_as_a_file() {
 /// answer says newest, and the note under the cards claims only what stands under the agent's name.
 #[test]
 fn the_lane_labels_every_card_by_who_said_it() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("the_lane_labels_every_card_by_who_said_it") else { return };
     let s = estate("labels");
     let at = fleetd_infra::time::UtcTimestamp::now().unwrap().format_utc_seconds();
@@ -1039,7 +918,7 @@ fn the_lane_labels_every_card_by_who_said_it() {
 /// written, marked or scrolled to stays as it is.
 #[test]
 fn an_open_lane_follows_its_agent_and_keeps_what_he_has_in_hand() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("an_open_lane_follows_its_agent_and_keeps_what_he_has_in_hand") else { return };
     let s = estate("follow");
     agent(&s, "seat-one", "The first of all.");
@@ -1104,11 +983,81 @@ fn an_open_lane_follows_its_agent_and_keeps_what_he_has_in_hand() {
     assert!(p.mouse(".jump", true) && p.within(STEP, FOOT) && p.within(STEP, "document.querySelector('.jump').hidden"));
 }
 
+#[test]
+fn a_call_in_an_agents_lane_speaks_each_answer_and_listens_again() {
+    // skip-vacuity-allow: as above, never in a fab job
+    let Some(mut p) = Page::launch("a_call_in_an_agents_lane_speaks_each_answer_and_listens_again") else { return };
+    let root = new_root("lane-call");
+    let s = estate_over(root.clone());
+    let mut settings: Value = serde_json::from_str(&sams_settings(3_600)).unwrap();
+    // Typed words stand for his voice; the speech goes the way of the speech server, which this page plays itself.
+    settings["console.voice_mock"] = json!(true);
+    settings["console.voice_tts"] = json!("kokoro");
+    std::fs::write(root.join("_global/settings.json"), settings.to_string()).unwrap();
+    agent(&s, "seat-one", "What it said in its own session, before the call.");
+    let lane = fleetd_chat::store::dm_room("seat-one");
+    let file = format!("dm/{}", lane.trim_start_matches("dm-"));
+    let writes = |id: usize, text: &str| {
+        let mut r = row(id, "seat-one", text);
+        r["ts"] = json!(fleetd_infra::time::UtcTimestamp::now().unwrap().format_utc_seconds());
+        s.append(&file, &r);
+    };
+    s.sign_in(&mut p);
+    p.size(390, 844);
+    p.open(&s.url(&format!("/chat/{lane}")));
+    assert!(p.within(STEP, "document.querySelector('.vmic') && document.querySelector('.exchanges')"), "{}", p.js("document.querySelector('.room').outerHTML.slice(0, 900)"));
+    p.js("(() => { const real = window.fetch; window.asked = []; const wav = new Uint8Array(44 + 3200), v = new DataView(wav.buffer), t = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0))); \
+        t(0, 'RIFF'); v.setUint32(4, 36 + 3200, true); t(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); t(36, 'data'); v.setUint32(40, 3200, true); \
+        window.fetch = (u, i) => { if (u !== '/api/owner/voice/tts') return real(u, i); window.asked.push(JSON.parse(i.body).text); return Promise.resolve(new Response(wav.slice(), {status: 200})); }; })()");
+    assert!(p.mouse(".vmic", true));
+    const LISTENS: &str = "document.querySelector('.voverlay').dataset.vstate === 'listening'";
+    assert!(p.within(STEP, LISTENS), "{}", p.js("document.querySelector('.voverlay')?.dataset.vstate"));
+    let said = |p: &mut Page| p.js("window.asked.join(' | ')").as_str().unwrap().to_owned();
+    let say = |p: &mut Page, words: &str| {
+        p.js(&format!("(() => {{ const i = document.querySelector('.vdemoin input'); i.value = {}; i.nextSibling.click(); }})()", json!(words)));
+        assert!(p.within(STEP, "document.querySelector('.voverlay').dataset.vstate === 'thinking'"), "{words}: his words went out");
+    };
+    // The agent takes its time: once he is told that his words arrived. A row of a program's kind is no answer.
+    say(&mut p, "How is the build?");
+    let told = p.within(Duration::from_secs(20), "window.asked.some(t => t.includes('I will read you the answer'))");
+    writes(101, "[task-released] task/1");
+    assert!(p.within(STEP, "document.querySelector('#rows').textContent.includes('task-released')"));
+    writes(102, "The build is green. It took nine minutes.");
+    assert!(p.within(STEP, "document.querySelector('.exchanges > [data-id=a00000000066]')"), "{}", p.js("document.querySelector('#rows').innerHTML"));
+    assert!(p.within(STEP, "window.asked.includes('It took nine minutes.')"), "the answer stands on the page and was never spoken: {}", said(&mut p));
+    assert!(told, "nothing told him that his words arrived: {}", said(&mut p));
+    assert!(p.within(STEP, LISTENS), "it listens again");
+    // One answer, and a second row of the same agent later.
+    say(&mut p, "And the tests?");
+    writes(103, "The tests run now.");
+    assert!(p.within(STEP, "window.asked.includes('The tests run now.')") && p.within(STEP, LISTENS), "{}", said(&mut p));
+    writes(104, "They are all green.");
+    assert!(p.within(STEP, "window.asked.includes('They are all green.')") && p.within(STEP, LISTENS), "{}", said(&mut p));
+    // The screen goes dark while he waits: the answer is spoken all the same.
+    say(&mut p, "Then land it.");
+    p.js("Object.defineProperty(document, 'hidden', {configurable: true, get: () => window.dark}); window.dark = true; document.dispatchEvent(new Event('visibilitychange'))");
+    writes(105, "It is on main.");
+    assert!(p.within(STEP, "window.asked.includes('It is on main.')"), "with the screen dark: {}", said(&mut p));
+    p.js("window.dark = false; document.dispatchEvent(new Event('visibilitychange'))");
+    assert!(p.within(STEP, LISTENS), "it listens when the screen is on again");
+    let all = said(&mut p);
+    assert_eq!(all.matches("I will read you the answer").count(), 1, "said once, and only where he waited: {all}");
+    assert!(!all.contains("task-released") && !all.contains("own session"), "{all}");
+    let at = |t: &str| all.find(t).unwrap();
+    assert!(at("I will read you") < at("The build is green.") && at("It took nine") < at("The tests run") && at("all green") < at("on main"), "in order: {all}");
+    assert_eq!(s.rows(&file).iter().filter(|r| r["text"].as_str().is_some_and(|t| t.contains("How is the build?") || t.contains("And the tests?") || t.contains("Then land it."))).count(), 3, "his words went out once each");
+    // He is on the line, for every part that asks; and off it when he hangs up.
+    let on_line = || fleetd_infra::oncall::call_is_open(&root, crate::voice_call::now_epoch_ms() / 1000, 600, 0);
+    assert!(on_line(), "the call left no record");
+    assert!(p.mouse(".vclose", true));
+    crate::testwait::until("the record says that he hung up", || !on_line());
+}
+
 /// A sentence of the agent's, in a line it wrote while working or in its answer, is answered by a tap: it reaches the lane
 /// as a quote above the new words.
 #[test]
 fn a_tapped_sentence_of_the_agents_arrives_in_its_lane_as_a_quote() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("a_tapped_sentence_of_the_agents_arrives_in_its_lane_as_a_quote") else { return };
     let s = estate("tapped");
     agent(&s, "seat-one", "First of all.");
@@ -1119,12 +1068,20 @@ fn a_tapped_sentence_of_the_agents_arrives_in_its_lane_as_a_quote() {
     std::fs::write(s.root.join("homes/seat-one/projects/-srv-x/sess-seat-one.jsonl"), format!("{asked}\n{working}\n")).unwrap();
     s.sign_in(&mut p);
     let lane = s.url(&format!("/chat/{}", fleetd_chat::store::dm_room("seat-one")));
-    // A tap in the middle of the words `from`.
-    let tap = |p: &mut Page, from: &str| {
-        let at = p.js(&format!("(() => {{ const t = [...document.querySelectorAll('.exchanges .turn:not(.asked) .txt')].find(e => e.textContent.includes({from})).firstChild, r = document.createRange(), i = t.data.indexOf({from}); r.setStart(t, i); r.setEnd(t, i + {from}.length); const b = r.getClientRects()[0]; return [b.x + b.width / 2, b.y + b.height / 2]; }})()", from = json!(from)));
+    // The middle of the words `from` once the page stands still, and a tap there.
+    let spot = |p: &mut Page, from: &str| {
+        p.js(&format!("(async () => {{ const at = () => {{ const t = [...document.querySelectorAll('.exchanges .turn:not(.asked) .txt, .pane .words')].find(e => e.textContent.includes({from})).firstChild, r = document.createRange(), i = t.data.indexOf({from}); r.setStart(t, i); r.setEnd(t, i + {from}.length); const b = r.getClientRects()[0]; return [b.x + b.width / 2, b.y + b.height / 2]; }}, drawn = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done)))); let was, now = at(); do {{ was = now; await drawn(); now = at(); }} while ('' + was !== '' + now); return now; }})()", from = json!(from)))
+    };
+    let press = |p: &mut Page, at: &Value| {
         for kind in ["mousePressed", "mouseReleased"] {
             p.call("Input.dispatchMouseEvent", json!({"type": kind, "x": at[0], "y": at[1], "button": "left", "clickCount": 1}));
         }
+    };
+    let tap = |p: &mut Page, from: &str| { let at = spot(p, from); press(p, &at); };
+    // Once the page has drawn the grown box, the sentence is where his finger still is: his second tap finds it.
+    let again = |p: &mut Page, from: &str, at: &Value| {
+        assert_eq!(&spot(p, from), at, "the sentence he tapped moved away under his finger");
+        press(p, at);
     };
     const BAR: &str = "document.querySelector('.quoted span')?.textContent";
     const PLACE: &str = "JSON.stringify([document.querySelector('#rows').scrollTop, document.querySelector('#rows .turn').getBoundingClientRect().top])";
@@ -1151,17 +1108,56 @@ fn a_tapped_sentence_of_the_agents_arrives_in_its_lane_as_a_quote() {
     assert!(p.within(STEP, "!document.querySelector('#rows article.pending')"));
     assert_eq!(rows().last().map(String::as_str), Some("> The second disk has room.\nHow much is left?"), "{:?}", rows());
     assert!(p.is("!document.querySelector('.quoted') && document.querySelector('#rows').textContent.includes('> The second disk has room.')"));
+    // He answers point by point, as he does in a pane: a tap while the box holds words goes below them, each quote
+    // over its own answer. Of 164 prompts of a week that quoted a line, 30 quoted two or more.
+    const BOX: &str = "document.querySelector('form.post textarea').value";
+    for (w, h) in [(1440, 900), (390, 844)] {
+        p.size(w, h);
+        tap(&mut p, "has room");
+        p.type_text("How much?");
+        let at = spot(&mut p, "copy runs");
+        press(&mut p, &at);
+        assert_eq!((p.js(BOX), p.is("!document.querySelector('.quoted')")), (json!("> The second disk has room.\nHow much?\n\n> The copy runs now.\n"), true), "{w} px");
+        again(&mut p, "copy runs", &at);
+        assert_eq!(p.js(BOX), json!("> The second disk has room.\nHow much?"), "{w} px: a second tap takes it away");
+        tap(&mut p, "copy runs");
+        assert!(p.is("document.activeElement.matches('form.post textarea')"), "{w} px: he goes on typing");
+        p.type_text("Stop it.");
+        if let Some(dir) = std::env::var_os("CONV_PICTURES") { p.picture(&PathBuf::from(dir).join(format!("3-two-answers-{w}.png"))); }
+        p.press("Enter", 13);
+        assert!(p.within(STEP, "document.querySelector('form.post textarea').value === '' && !document.querySelector('#rows article.pending')"));
+        assert_eq!(rows().last().map(String::as_str), Some("> The second disk has room.\nHow much?\n\n> The copy runs now.\nStop it."), "{w} px: {:?}", rows());
+    }
+    p.size(1440, 900);
     // Words he marks by hand are what a tap on them quotes.
     p.js("(() => { const t = document.querySelector('.exchanges .turn:not(.asked) .txt').firstChild, i = t.data.indexOf('second disk'); getSelection().setBaseAndExtent(t, i, t, i + 11); })()");
     tap(&mut p, "second disk");
     assert_eq!(p.js(BAR), json!("second disk"));
+    // The agent's own page takes the same tap, the first one too; there its box shows every quote, also the first.
+    const OWN: &str = "document.querySelector('#write textarea').value";
+    for (w, h) in [(1440, 900), (390, 844)] {
+        p.size(w, h);
+        p.open(&s.url("/seats?seat=seat-one"));
+        assert!(p.within(STEP, "performance.getEntriesByType('resource').some(e => e.name.endsWith('/console_box.js'))"), "{w} px: ready before his first tap");
+        tap(&mut p, "copy runs");
+        assert_eq!(p.js(OWN), json!("> The copy runs now.\n"), "{w} px");
+        assert!(p.is("document.activeElement.matches('#write textarea')"), "{w} px: the cursor is in the box");
+        p.type_text("Stop it.");
+        let at = spot(&mut p, "has room");
+        press(&mut p, &at);
+        assert_eq!(p.js(OWN), json!("> The copy runs now.\nStop it.\n\n> The second disk has room.\n"), "{w} px");
+        again(&mut p, "has room", &at);
+        assert_eq!(p.js(OWN), json!("> The copy runs now.\nStop it."), "{w} px: a second tap takes it away");
+        if let Some(dir) = std::env::var_os("CONV_PICTURES") { p.picture(&PathBuf::from(dir).join(format!("4-own-page-{w}.png"))); }
+        assert!(p.is("document.documentElement.scrollWidth <= innerWidth"), "{w} px: nothing sideways");
+    }
 }
 
 /// 442 of his 1,759 prompts of two weeks quoted a line of the agent's own words, and the chat's Reply took only the first
 /// line of an answer. Any words he marks go into the box as a quote; in a room they also reply to the message they are from.
 #[test]
 fn the_words_he_marks_go_into_the_box_as_a_quote() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("the_words_he_marks_go_into_the_box_as_a_quote") else { return };
     let s = estate("quote");
     let at = fleetd_infra::time::UtcTimestamp::now().unwrap().format_utc_seconds();
@@ -1226,7 +1222,7 @@ fn the_words_he_marks_go_into_the_box_as_a_quote() {
 /// own page, and a photo over the console's limit is made to fit before it is sent.
 #[test]
 fn a_picture_is_added_with_a_press_on_a_phone() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("a_picture_is_added_with_a_press_on_a_phone") else { return };
     let s = estate("picture");
     agent(&s, "seat-one", "Show me the screen.");
@@ -1257,7 +1253,7 @@ fn a_picture_is_added_with_a_press_on_a_phone() {
 
 #[test]
 fn work_and_capacity_are_short_on_a_phone_whatever_they_hold() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("work_and_capacity_are_short_on_a_phone_whatever_they_hold") else { return };
     let s = estate("short");
     s.sign_in(&mut p);
@@ -1295,7 +1291,7 @@ fn work_and_capacity_are_short_on_a_phone_whatever_they_hold() {
 
 #[test]
 fn the_first_agent_is_on_the_first_screen_of_a_phone_and_a_tablet() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("the_first_agent_is_on_the_first_screen_of_a_phone_and_a_tablet") else { return };
     let s = estate("small");
     s.sign_in(&mut p);
@@ -1382,14 +1378,10 @@ fn the_first_agent_is_on_the_first_screen_of_a_phone_and_a_tablet() {
 
 #[test]
 fn every_page_reads_on_a_phone_and_a_tablet() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("every_page_reads_on_a_phone_and_a_tablet") else { return };
     let s = estate("small");
     s.sign_in(&mut p);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-    let turns: String = (0..30).map(|i| format!("{}\n", json!({"t": now - 60.0 - f64::from(i), "seat": format!("a-seat-with-a-name-{i}"), "turn": i, "session": "s1", "arrival": "prompt", "fired": ["prior:a"]}))).collect();
-    std::fs::create_dir_all(s.root.join("run")).unwrap();
-    std::fs::write(s.root.join("run/hooks-fire.jsonl"), turns).unwrap();
     const LOOK: &str = "(() => { const seen = q => [...document.querySelectorAll(q)].filter(e => e.checkVisibility()), said = e => e.textContent.trim().slice(0, 40); return { \
         wide: document.documentElement.scrollWidth - innerWidth, \
         low: seen('main a.pill,main button.pill,main summary').filter(e => e.getBoundingClientRect().height < 23.5).map(said).slice(0, 5), \
@@ -1402,10 +1394,6 @@ fn every_page_reads_on_a_phone_and_a_tablet() {
             let at = p.js(LOOK);
             if at["wide"].as_i64().is_none_or(|n| n > 0) || at["low"] != json!([]) || at["bare"] != json!([]) { wrong.push(format!("{w} px {}: {at}", page.path)); }
         }
-        p.open(&s.url("/whispers?tab=agents"));
-        let first = p.js("Math.ceil([...document.querySelectorAll('main table.cols tr')].find(r => r.querySelector('td')).getBoundingClientRect().bottom)");
-        assert!(first.as_i64().unwrap() <= i64::from(h), "{w} px: the first agent's row ends at {first} px of {h}");
-        assert!(p.is("document.querySelector('main select[name=\"seat\"]').checkVisibility()"), "{w} px: the seat picker reads at {w}");
     }
     assert!(wrong.is_empty(), "pages that do not read on a small screen:\n{}", wrong.join("\n"));
 }
@@ -1422,7 +1410,7 @@ fn agent(s: &Served, seat: &str, words: &str) {
 
 #[test]
 fn the_nodes_page_fits_every_width_and_its_charts_answer_the_pointer() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("the_nodes_page_fits_every_width_and_its_charts_answer_the_pointer") else { return };
     let s = estate("nodes");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
@@ -1464,12 +1452,29 @@ fn the_nodes_page_fits_every_width_and_its_charts_answer_the_pointer() {
             assert!(p.is("document.documentElement.scrollWidth <= innerWidth"), "{w} px {tab}: nothing sideways");
         }
     }
+    p.size(390, 844);
+    p.js("localStorage.clear()"); // the boxes opened above are kept by the browser: without this the page replaces itself to open one
+    p.open(&s.url("/nodes?range=24h"));
+    let ends = p.js("(() => { const t = [...document.querySelectorAll('table.boxes thead th span b')].pop(); const c = document.querySelector('table.boxes tbody tr td.chart'); return [t.getBoundingClientRect().right, c.getBoundingClientRect().right]; })()");
+    let (last_time, first_chart) = (ends[0].as_f64().unwrap(), ends[1].as_f64().unwrap());
+    assert!((last_time - first_chart).abs() <= 8.0, "390 px: the last time ends at {last_time} px but the first chart ends at {first_chart} px");
     // The bare page is one screen: all eight boxes are in sight without scrolling.
     p.size(1440, 900);
     p.js("localStorage.clear()"); // the boxes opened above are kept by the browser and would come back
     p.open(&s.url("/nodes"));
     let foot = p.js("[...document.querySelectorAll('table.boxes .box')].pop().getBoundingClientRect().bottom").as_f64().unwrap();
     assert!(foot <= 900.0, "the last of eight boxes ends at {foot} px");
+
+    if let Some(out) = std::env::var_os("CONSOLE_PICTURES") {
+        let out = PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        for w in [390, 1440] {
+            p.size(w, if w < 768 { 844 } else { 900 });
+            p.open(&s.url("/nodes"));
+            p.js("new Promise(drawn => requestAnimationFrame(() => requestAnimationFrame(() => drawn(1))))");
+            p.picture(&out.join(format!("nodes-{w}.png")));
+        }
+    }
 
     p.open(&s.url("/nodes?open=box-a&range=24h"));
     assert!(p.mouse(".plot[data-from]", false) && p.within(STEP, "document.querySelector('.readout')?.textContent.includes('Cores: ')"), "the pointer reads the charts out: {}", p.js("document.querySelector('.readout')?.textContent"));
@@ -1501,7 +1506,7 @@ fn both_ways(p: &mut Page, name: &str) {
 /// both write the value exactly as the settings history holds it.
 #[test]
 fn he_puts_an_earlier_value_back_with_one_press_and_undoes_it() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("he_puts_an_earlier_value_back_with_one_press_and_undoes_it") else { return };
     let s = estate("put-back");
     let key = "seats.blocking_prompts";
@@ -1566,7 +1571,7 @@ fn he_puts_an_earlier_value_back_with_one_press_and_undoes_it() {
 
 #[test]
 fn he_changes_a_setting_and_an_agent_where_they_stand() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("he_changes_a_setting_and_an_agent_where_they_stand") else { return };
     let s = estate("in-place");
     std::fs::write(s.root.join("_global/settings.json"), json!({"chat.owner_names": ["sam"], "repeat.enabled": true}).to_string()).unwrap();
@@ -1655,7 +1660,7 @@ fn he_changes_a_setting_and_an_agent_where_they_stand() {
 // danger: stuck: an agent waits at a question in its window and the page he reads on his phone does not show it.
 #[test]
 fn a_question_in_an_agents_window_is_read_on_a_phone() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let rule = format!("--host-resolver-rules=MAP {HUB} {HUB_AT}");
     let Some(mut p) = Page::launch_with("a_question_in_an_agents_window_is_read_on_a_phone", &[&rule]) else { return };
     let s = estate("window-asks");
@@ -1694,7 +1699,7 @@ fn a_question_in_an_agents_window_is_read_on_a_phone() {
 /// Each press says what it does and answers at the agent it was made on, in sight.
 #[test]
 fn a_press_far_down_the_list_answers_at_that_agent_in_plain_words() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("a_press_far_down_the_list_answers_at_that_agent_in_plain_words") else { return };
     let s = estate("answers");
     for i in 10..32 { agent(&s, &format!("worker-{i}"), "The gate is green on both machines. I land it next."); }
@@ -1773,17 +1778,17 @@ fn a_press_far_down_the_list_answers_at_that_agent_in_plain_words() {
 /// Every other form stands on the page of its subject: it opens there, fits a phone, and one pressed there answers there.
 #[test]
 fn every_form_opens_on_the_page_of_its_subject_and_fits_a_phone() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("every_form_opens_on_the_page_of_its_subject_and_fits_a_phone") else { return };
     let s = estate("forms");
     s.sign_in(&mut p);
     let mut wrong = Vec::new();
     for (path, holds) in [
         ("/capacity?tab=seats&cap=seat-one", true), ("/capacity?tab=accounts&declare=1", true), ("/capacity?tab=accounts&account=", true), ("/capacity?tab=accounts&homes=1", true),
-        ("/capacity?tab=accounts&codex-reset=none", false), ("/projects?project=alpha&team_v=1", true), ("/models?model=model-one", true), ("/models?proposal=0", true),
+        ("/capacity?tab=accounts&codex-reset=none", false), ("/projects?project=alpha", true), ("/models?model=model-one", true), ("/models?proposal=0", true),
         ("/sessions?tray=ab12cd34,ef56ab78", true), ("/sessions?session=ab12cd34", true), ("/work?task=task%2F1", false), ("/work?force=task%2F1", false),
         ("/actuators?toggle=mood", true), ("/actuators?dial=1", true), ("/actuators?modules=1", false), ("/actuators?piece=none", false), ("/configs?skill=none", false), ("/configs?config=none", false),
-        ("/on-you?store=1", false), ("/whispers?inject=rule-a", true), ("/health?reboot=1", true), ("/seats?furlough=1", false),
+        ("/on-you?store=1", false), ("/health?reboot=1", true), ("/seats?furlough=1", false),
     ] {
         p.size(390, 844);
         p.open(&s.url(path));
@@ -1830,7 +1835,7 @@ fn a_theme_chosen_in_the_menu_is_kept_on_every_page() {
 // danger: money: a walk's press writes on the owner's console
 #[test]
 fn a_walks_press_names_the_dead_and_writes_nothing() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(p) = Page::launch("a_walks_press_names_the_dead_and_writes_nothing") else { return };
     const PLANT: &str = r#"<!doctype html><meta charset="utf-8"><title>plant</title><main>
         <button id="dead" onclick="void 0">Dead</button><button id="live" onclick="this.textContent='Done'">Live</button>
@@ -1885,7 +1890,7 @@ fn a_walks_press_names_the_dead_and_writes_nothing() {
 // danger: reached-people: the limit stands where he does not look and free places stand idle unchanged
 #[test]
 fn a_limit_is_changed_where_the_helpers_are_read() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("a_limit_is_changed_where_the_helpers_are_read") else { return };
     let s = estate("limit");
     agent(&s, "worker-one", "The gate is green on both machines. I land it next.");
@@ -1931,7 +1936,7 @@ fn a_limit_is_changed_where_the_helpers_are_read() {
 // danger: reached-people: free places stand idle beside waiting tasks and no page says so
 #[test]
 fn why_places_stand_free_is_read_beside_the_helpers() {
-    // skip-vacuity-allow: as above, the land gate's node has the browser
+    // skip-vacuity-allow: as above, never in a fab job
     let Some(mut p) = Page::launch("why_places_stand_free_is_read_beside_the_helpers") else { return };
     let root = new_root("idle");
     std::fs::create_dir_all(&root).unwrap();
@@ -2023,6 +2028,12 @@ fn pictures_of_the_pages_when_asked() {
             let root = new_root("pictures");
             // CONSOLE_PICTURES_EMPTY draws On You with nothing waiting.
             if std::env::var_os("CONSOLE_PICTURES_EMPTY").is_none() { waiting(&root); }
+            std::fs::create_dir_all(root.join("_global")).unwrap();
+            std::fs::write(root.join("_global/lands.jsonl"), format!(
+                "{}\n{}\n",
+                json!({"ts": "2026-12-26T09:00:00Z", "sha": format!("{:040x}", 7), "project": "fleet", "lane": "lane/qwen2-console-third-look-14232", "author": "qwen-2", "subject": "fix(console): the times stand under the chart's ends"}),
+                json!({"ts": "2026-12-26T09:31:00Z", "sha": format!("{:040x}", 8), "project": "fleet", "lane": "lane/far-member-wish-1226~2", "author": "qwen-2"})
+            )).unwrap();
             estate_over(root)
         }
     };

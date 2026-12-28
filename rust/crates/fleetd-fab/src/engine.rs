@@ -16,7 +16,7 @@ use crate::job_kinds::{self, Cores, Stop};
 use crate::kind_identity;
 use crate::programs::Programs;
 use crate::node_runner::{
-    self, LookupObservation, MemoryNeedEntry, MemoryPropsDoc, NodeRunnerClaims, TerminalResources,
+    self, MemoryNeedEntry, MemoryPropsDoc, NodeRunnerClaims, TerminalResources,
 };
 use crate::requirements::{self, Evidence};
 use crate::sources::SourceStore;
@@ -40,19 +40,18 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 mod admission_terms;
+mod booked_memory;
 mod booking_loan;
-mod call_back;
 mod fixed_booking;
+pub(crate) use booked_memory::OUTSIDE_MEM_KEY;
 pub(crate) use fixed_booking::{live_fixed_booking_cpus, shut_cpus, BOOK_HOLDS_KEY};
 mod idle_cap;
-pub(crate) use idle_cap::CAP_IDLE_FLOOR_PCT;
 pub(crate) mod idle_claims;
 mod keep_none;
 mod land_disk;
-mod land_reserve;
 mod node_charge;
 use land_disk::LandDiskReserve;
 pub(crate) mod booking_notice;
@@ -66,7 +65,7 @@ mod stale_attempt_tests;
 mod unplaced;
 pub(crate) use booking_notice::said;
 pub(crate) use unplaced::provider;
-mod log_says;
+pub(crate) mod log_says;
 mod box_requeue;
 mod full_disk;
 pub use full_disk::{disk_full_line, full_disk_end};
@@ -145,11 +144,10 @@ pub(crate) fn commit_admitted(store: &mut dyn FabStore, actor: &str, keyed: Opti
 /// A --hub-port ask's place in line. Its sender must know the node before it submits: the port's forward goes there first. So it
 /// asks for a node (job.preview), and one no node could take was refused and sent to ask again, while every queued job passed
 /// it. Such an ask is now a queued job of its own that never starts: a pass that places it keeps those cores for its sender,
-/// whose next ask names the node and whose submit takes the place over. It ends once its sender has not asked for PLACE_ASK_LEASE_KEY.
+/// whose next ask names the node and whose submit takes the place over. It ends once its sender has not asked for PLACE_ASK_LEASE_S.
 pub(crate) const PLACE_ASK_KEY: &str = "place_ask";
-/// How long, in seconds, a --hub-port ask keeps its place after its sender last asked; 0: it takes none.
-pub(crate) const PLACE_ASK_LEASE_KEY: &str = "placement.hub_port_ask_lease_s";
-const DEFAULT_PLACE_ASK_LEASE_S: u64 = 180;
+/// How long, in seconds, a --hub-port ask keeps its place after its sender last asked: a sender asks again within a minute.
+const PLACE_ASK_LEASE_S: u64 = 180;
 
 /// `of`: which ask it is (`place_ask_of`), the same for the preview, its repeats and the submit.
 #[derive(Serialize, Deserialize)]
@@ -202,26 +200,20 @@ fn calm_since(j: &JobRecord) -> u64 {
 const MS_PER_S: u64 = 1000;
 const CALM_HOLD_WINDOWS: u64 = 2;
 
-/// The WHY the client stamps on `fab NODE VERB` (go/client/cmd/fabc/nodes.go nodeVerbWhy, go/fabclient routeNodePin).
 pub const VERB_PIN_WHY: &str = "named node in the verb";
-pub const VERB_PIN_IS_PREFERENCE: &str = "placement.verb_pin_is_preference";
 
-/// What makes a wish for a node hold, in the words the client's help and the setting's doc use.
+/// What makes a wish for a node hold, in the words the client's help uses.
 pub fn hold_it_there(pin: &str) -> String { format!("to hold it there: --strict WHY --host {pin}") }
 
-/// Whether a job's pin binds hard: it asked --strict, and its WHY is more than the verb's stamp while `verb_pin_soft`
-/// (placement.verb_pin_is_preference). The record keeps strict and its WHY as asked; placement reads them through this.
+/// Whether a job's pin binds hard: it asked --strict, and its WHY is more than the verb's stamp (VERB_PIN_WHY).
+/// The record keeps strict and its WHY as asked; placement reads them through this.
 /// A job that draws on a booking stays hard on its named node even when verb pins are preferences: the booking's
 /// cores, memory and cards exist only there (booking_attribution_13579.rs booking_pin_can_drain_into_its_own_memory).
-pub fn pin_binds_hard(strict: bool, extra: &BTreeMap<String, Value>, verb_pin_soft: bool) -> bool {
-    strict && !(verb_pin_soft && extra.get("strict_reason").and_then(Value::as_str) == Some(VERB_PIN_WHY)
+pub fn pin_binds_hard(strict: bool, extra: &BTreeMap<String, Value>) -> bool {
+    strict && !(extra.get("strict_reason").and_then(Value::as_str) == Some(VERB_PIN_WHY)
         && extra.get(BOOKING_KEY).and_then(Value::as_str).is_none())
 }
 
-/// placement.verb_pin_is_preference as the settings store says, else as `fallback` (the config fabd started with) says, else true.
-pub fn verb_pin_soft(settings: &BTreeMap<String, Value>, fallback: Option<&BTreeMap<String, Value>>) -> bool {
-    settings.get(VERB_PIN_IS_PREFERENCE).or_else(|| fallback.and_then(|f| f.get(VERB_PIN_IS_PREFERENCE))).and_then(Value::as_bool).unwrap_or(true)
-}
 /// `[least, most]` cores as submitted, kept on a job a resize moved while it waited in the queue (`JobEngine::asked_cores`).
 const ASKED_CORES_KEY: &str = "cores_asked";
 
@@ -274,7 +266,7 @@ fn kept_submit_fields(req: &SubmitRequest, extra: &mut BTreeMap<String, Value>) 
     if let Some(milli) = req.extra.get("resources").and_then(|r| r.get("cpu_millicores")).and_then(Value::as_u64).filter(|&m| m > 0) {
         extra.insert("cpu_millicores_asked".to_owned(), json!(milli));
     }
-    for key in ["serves", "gate", "supersede_key", overtaken::LANE_HEAD_KEY, "input", "isolated_home", "executor", "strict_reason", "isolated_network", "unsandboxed", "user_manager", "userns", "docker", "hub_ports", "min_core_speed_milli", "floor_hard", PLACE_ASK_KEY, P0_WITHHELD, LAND_KEY_UNPROVEN, LAND_KEY_UNJUDGED, job_kinds::WORD_KEY, crate::node_drain::CANARY_KEY, crate::fabtest_trial::STAMP_KEY] {
+    for key in ["serves", "gate", "supersede_key", overtaken::LANE_HEAD_KEY, "input", "isolated_home", "executor", "strict_reason", "isolated_network", "unsandboxed", "userns", "docker", "hub_ports", "min_core_speed_milli", "min_core_speed_source", "floor_hard", PLACE_ASK_KEY, P0_WITHHELD, LAND_KEY_UNPROVEN, LAND_KEY_UNJUDGED, job_kinds::WORD_KEY, crate::node_drain::CANARY_KEY, crate::fabtest_trial::STAMP_KEY] {
         if let Some(v) = req.extra.get(key).filter(|v| !v.is_null()) {
             extra.insert(key.to_owned(), v.clone());
         }
@@ -369,7 +361,7 @@ struct ClaimWait {
     reclaim_asks: BTreeMap<String, u32>, asked: BTreeMap<String, u32>,
     /// The cores kept for it on its one node (`JobEngine::core_hold`); None: it holds none.
     hold: Option<HeldCores>,
-    /// It has waited past placement.hold_after_wait_s (`JobEngine::waits_long`).
+    /// It has waited past reserves::HOLD_AFTER_WAIT_S (`JobEngine::waits_long`).
     long: bool,
 }
 
@@ -398,7 +390,7 @@ struct CoreHoldNow { held: Option<HeldCores>, record: Option<CoreHold>, note: Op
 #[derive(Default)]
 struct LandHold {
     cores: u32,
-    /// Of a job that waited long: kept beside the land reserve, since that job takes none of it.
+    /// Of a job that waited long: kept beside the cores of the land and p0 jobs.
     long: u32,
     past_floor: bool, fill_ms: Option<u64>,
 }
@@ -415,7 +407,7 @@ type CoreWaiter = (usize, String, String, Vec<String>, WaiterHold);
 /// What a waiter's cores are kept on, as growth reads it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum WaiterHold { On(String), Nowhere,
-    /// It has waited so long (placement.hold_after_wait_s) that it stops growth only on the node it holds, and it holds none now.
+    /// It has waited so long (reserves::HOLD_AFTER_WAIT_S) that it stops growth only on the node it holds, and it holds none now.
     WaitedLong }
 
 /// One measured run of a kind as a node class's expected finish reads it: (the host it ran on, its wall in seconds,
@@ -647,7 +639,7 @@ pub fn unplaced_reason(reason: &str, cap: usize) -> (String, Vec<(String, Vec<St
     (format!("{quote}{judged}"), blocks)
 }
 
-fn classify_block_kind(clause: &str) -> Option<&'static str> {
+pub(crate) fn classify_block_kind(clause: &str) -> Option<&'static str> {
     if clause.contains("on its hot disk") || clause.contains("MB of job scratch") { return Some("hot disk"); }
     if clause.contains("memory") || clause.contains("MemAvailable") || clause.contains("MB free, under") { return Some("memory"); }
     if clause.contains("core") || clause.contains("claims ") || clause.contains("measured idle") || clause.contains("load") || clause.contains("capacity") || clause.contains("pressure") { return Some("cores"); }
@@ -726,11 +718,13 @@ pub(crate) const P0_WITHHELD: &str = "p0_withheld";
 
 fn p0_note(extra: &BTreeMap<String, Value>) -> Option<String> { extra.get(P0_WITHHELD).and_then(Value::as_str).map(str::to_owned) }
 
-/// What a submit is told of a least its record does not hold: a seat's `--cores N:N` reads as `--cores N`
-/// (submit_core_bounds). Untold, the asker learned it from a job on fewer cores.
+/// What a submit is told of its core ask, one fact per way its cores move.
 fn stated_least_note(req: &SubmitRequest, job: &JobRecord) -> Option<String> {
     let (least, most) = (req.min_cores?, job.max_cores);
-    (job.min_cores < least).then(|| format!("--cores {least}:{most} is read as --cores {most}: the job may start on {}. Work that needs all {most} says --cores {most} --exact WHY, and waits until they are free", job.min_cores))
+    if job.min_cores < least {
+        return Some(format!("--cores {least}:{most} is read as --cores {most}: the job may start on {}. Work that needs all {most} says --cores {most} --exact WHY, and waits until they are free", job.min_cores));
+    }
+    (least < most && !req.strict && !req.land_priority).then(|| format!("--cores {least}:{most} starts on {least}: the grant round may lend cores away while it runs, and the job's grant_move_why says why each move happened; to hold all {most} through the run say --strict WHY"))
 }
 
 /// The key a job's class may be read from.
@@ -741,6 +735,12 @@ fn class_key(extra: &BTreeMap<String, Value>) -> Option<&str> {
 /// placement.io_settle_s: how long a start on a node reading past half its I/O bar keeps further starts off it while
 /// another node reads calm (the stall reading's own averaging window); 0 turns the settle off.
 const DEFAULT_IO_SETTLE_S: u64 = 60;
+/// placement.admit_io_pressure_max_pct as shipped: the I/O and memory PSI (full avg60, percent) past which a node takes
+/// no new job. Read live over fabd.json's (daemon.rs), so [`JobEngine::box_busy_at_end`] takes it from the settings.
+const DEFAULT_ADMIT_IO_PRESSURE_MAX_PCT: f64 = 5.0;
+/// placement.max_cpu_pressure_some_pct as shipped (`/proc/pressure/cpu` `some avg10`, percent): past it a node is busy
+/// and takes no new job (engine.rs `measured_busy`).
+const DEFAULT_MAX_CPU_PRESSURE_SOME_PCT: f64 = 25.0;
 /// Under this many cores a ramp counts none (UNSAMPLED_START_DROP_CORES before), so the decay ends: a whole core rounded
 /// up from 0.1 left five ramp_s after a start is no ramp.
 const START_RAMP_DROP_CORES: f64 = 0.05;
@@ -809,9 +809,8 @@ pub(crate) fn validate_link_setting(key: &str, v: &Value) -> Option<Result<(), S
 /// placement.preempt_max_age_s: a borrower running longer than this is never stopped for a reserve's owner (its progress
 /// is worth more than the wait; crate::reserves).
 const DEFAULT_PREEMPT_MAX_AGE_S: u64 = 1800;
-/// placement.pregate_bump_max_age_s: the train gate (a land job at a reserve priority waiting on the land reserve) may send a normal push-proof pre-gate back to the queue only while that pre-gate's attempt is at most this old; past it the pre-gate gives cores back only by a shrink toward its least (`JobEngine::young_pregate`).
-pub const PREGATE_BUMP_MAX_AGE: &str = "placement.pregate_bump_max_age_s";
-const DEFAULT_PREGATE_BUMP_MAX_AGE_S: u64 = 120;
+/// In seconds: the train gate (a land job at a reserve priority waiting short of its least) may send a normal push-proof pre-gate back to the queue only while that pre-gate's attempt is at most this old; past it the pre-gate gives cores back only by a shrink toward its least (`JobEngine::young_pregate`).
+const PREGATE_BUMP_MAX_AGE_S: u64 = 120;
 /// placement.gate_preempt_max: a job a reserve's owner on one node has sent back to the queue this many times (its
 /// record's `SENT_BACK_BY_KEY`) never borrows a reserve for its least on that node again; other nodes still lend to
 /// it. A normal pre-gate is sent back this often in all (its preempt_count). Once: a job sent back keeps its place
@@ -822,11 +821,6 @@ const DEFAULT_GATE_PREEMPT_MAX: u64 = 1;
 const SENT_BACK_BY_KEY: &str = "sent_back_by";
 /// The mark an attempt carries once its box went away under it (JobEngine::try_lost_node_requeue): `{from, attempt}`.
 const LOST_NODE_KEY: &str = "node_lost";
-/// placement.refuse_unplaceable (default true): job.submit refuses a strict pin whose least passes its node's threads
-/// (JobEngine::unplaceable_cores), or a requirement every node lacks (JobEngine::unplaceable_requires), with
-/// PLACEMENT_UNSATISFIABLE, and an ask that waits for a node to come back says which (JobEngine::requires_wait_note); false
-/// queues each with no word.
-pub const REFUSE_UNPLACEABLE: &str = "placement.refuse_unplaceable";
 /// The most cores a job that names none may grow to, read live at submit and preview; p0 and named asks keep the default.
 pub const UNASKED_MAX_CORES: &str = "dispatch.unasked_max_cores";
 /// The record field holding the ceiling a submit took from UNASKED_MAX_CORES.
@@ -857,6 +851,10 @@ impl StartWidth {
         }
     }
 }
+
+/// What a requirement a caller did not ask for is said to be by: this repo put it there (requirements::Added).
+const REQUIREMENTS_ASKED_BY: &str = "This repo asked for these, not the caller.";
+
 /// placement.require_repo_toolchain (default true): a Rust job whose source pins a toolchain (requirements::repo_toolchains)
 /// requires `rust_toolchain=CHANNEL` for each, so it places only on a node whose probe measured that toolchain installed; false
 /// places it as before.
@@ -875,6 +873,8 @@ pub const RUSTC_RAM_TEMPS: &str = "job.rustc_ram_temps_min_gb";
 pub const DEFAULT_RUSTC_RAM_TEMPS_MIN_GB: u64 = 8;
 /// The env pair that hands SANDBOX_SH that figure: the engine's alone, dropped from a submitter's env.
 pub const RUSTC_RAM_TEMPS_ENV: &str = "FAB_RUSTC_RAM_GB";
+/// The nodes whose rustc asks for 2 MB pages, through the compile cache's wrapper (node_runner.rs _FAB_CACHE_EOF).
+const RUSTC_HUGE_PAGES_ON: &str = "job.rustc_huge_pages_on";
 /// node.spare_checkouts_max (default 8, 0 off): the checkouts of ended jobs a node keeps, all repos together, for
 /// the next jobs to start from (node_runner CHECKOUT_WT_SH, SPARE_CHECKOUT_SH). A checkout of 12,283 files written
 /// anew was 350 MB on the drive and 2.6 s; the same made from a kept one 60 commits older 13 to 24 MB and 1.6 s. A
@@ -895,9 +895,16 @@ pub fn node_stalls(node: &NodeRecord, io_bar: f64, memory_bar: f64) -> Vec<Strin
     out
 }
 
+/// Whether `host`'s own reading says the box was stalled or busy when an attempt ended on it: its I/O or memory PSI past the admission bars, or its CPU pressure past `placement.max_cpu_pressure_some_pct`.
+pub fn node_busy_at_end(node: &NodeRecord, io_bar: f64, memory_bar: f64, cpu_bar: f64) -> bool {
+    let over = |p: Option<f64>, bar: f64| p.is_some_and(|p| p.is_finite() && p > bar);
+    over(node.io_pressure_full_pct, io_bar) || over(node.memory_pressure_full_pct, memory_bar)
+        || over(node.cpu_pressure_some_pct, cpu_bar)
+}
+
 /// The bars a stall was judged by, by the settings that hold them: a p0 land gate's own, a kind's that hardly writes, else the shared one.
 fn stall_words(io_bar: f64, stall_bar: f64, gate: bool) -> String {
-    let own = if gate { "placement.gate_io_pressure_max_pct" } else { crate::write_rate::LIGHT_IO };
+    let own = if gate { "placement.gate_io_pressure_max_pct" } else { "its kind's own bar, as it hardly writes," };
     if io_bar == stall_bar && !gate { format!("placement.admit_io_pressure_max_pct {stall_bar}") }
     else { format!("{own} {io_bar} (memory: placement.admit_io_pressure_max_pct {stall_bar})") }
 }
@@ -942,7 +949,7 @@ enum WallPool<'a> { Kind(&'a str), Family(&'a str) }
 
 #[derive(Debug, Clone, Copy)]
 struct PlacementNeeds<'a> {
-    /// The I/O stall bar of its own (placement.write_light_io_max_pct), when its kind was measured and hardly writes.
+    /// The I/O stall bar of its own (write_rate::LIGHT_IO_MAX_PCT), when its kind was measured and hardly writes.
     light_io_bar: Option<f64>,
     scratch_ask: u64, scratch_need: u64, scratch_family: Option<&'a str>,
     /// The scratch need is placement.scratch_unseen_floor's node.expected_disk_gb: the kind has no figure in the book.
@@ -957,10 +964,10 @@ struct PlacementNeeds<'a> {
     calm_waited_s: u64,
     /// What its kind needs from a node (crate::job_kinds, `job.kinds`).
     kind: job_kinds::Needs,
-    /// Land work (`JobEngine::job_class_of` names a class `fab.land_reserve` keeps cores for): it takes the land reserve,
+    /// Land work (`JobEngine::job_class_of` names a land class): the cores kept for waiting land work are its,
     /// and its speed floor is the land floor (crate::reserves).
     land_work: bool,
-    /// The land reserve is its own (`JobEngine::takes_land_reserve`).
+    /// Land work or any p0 (`JobEngine::takes_land_reserve`).
     owns_land: bool,
     /// What its expected finish is learned from (JobEngine::finish_rank); None ranks by the grant's work as before.
     finish: Option<FinishOf<'a>>,
@@ -1005,12 +1012,12 @@ struct PinHold { job: String, waited_s: u64, patience_s: u64, pins: u32, cores: 
 
 /// One held pin's least cores, and what says which reserve of the node it starts on (`PinHold::within`).
 #[derive(Debug)]
-struct PinAsk { cores: u32, takes_land: bool, takes_booking: bool, project: String }
+struct PinAsk { cores: u32, takes_land: bool, takes_booking: bool }
 
-/// Where a hold's cores sit among what is held on the node already: inside the land reserve, a core booking or a project
-/// floor (by its index), and the `rest` beside them all.
+/// Where a hold's cores sit among what is held on the node already: inside the cores kept for waiting land and p0 work or a
+/// core booking, and the `rest` beside them.
 #[derive(Default)]
-struct PinsWithin { land: u32, booking: u32, floors: Vec<u32>, rest: u32 }
+struct PinsWithin { land: u32, booking: u32, rest: u32 }
 
 /// The phrase of every refusal a `PinHold` makes (pass_overs::rule_key reads it).
 pub(crate) const KEPT_FOR_PIN: &str = "kept for strict pin";
@@ -1025,19 +1032,15 @@ impl PinHold {
         format!("{KEPT_FOR_PIN} {}{more}, waiting {} s (node.pin_patience_s {})", self.job, self.waited_s, self.patience_s)
     }
     /// A pin starts on the reserve it owns, so its cores are held there, not a second time beside it: each ask goes to the
-    /// one of its reserves with the most left (`land` and `booking` cores held, `floors` by project).
-    fn within(&self, land: u32, booking: u32, floors: &[(String, u32)]) -> PinsWithin {
-        let mut at = PinsWithin { floors: vec![0; floors.len()], ..PinsWithin::default() };
+    /// one of its reserves with the most left (`land` and `booking` cores held).
+    fn within(&self, land: u32, booking: u32) -> PinsWithin {
+        let mut at = PinsWithin::default();
         for a in &self.asks {
             let mut best: (u32, &mut u32) = (0, &mut at.rest);
             if a.takes_land { let left = land.saturating_sub(at.land); if left > best.0 { best = (left, &mut at.land); } }
             if a.takes_booking {
                 let left = booking.saturating_sub(at.booking);
                 if left > best.0 { best = (left, &mut at.booking); }
-            }
-            for ((project, cores), used) in floors.iter().zip(at.floors.iter_mut()) {
-                let left = cores.saturating_sub(*used);
-                if *project == a.project && left > best.0 { best = (left, used); }
             }
             *best.1 = best.1.saturating_add(a.cores);
         }
@@ -1065,9 +1068,6 @@ enum PinSide<'a> {
 #[derive(Default)]
 struct OnLoan { claimed: u32, least: u32, busy: f64 }
 
-/// Growth room on a job's node (`JobEngine::grow_room_plan`), separating non-borrowed room from lendable reserve cores
-/// available solely to reclaim `owed_least`.
-struct GrowRoom { cores: u32, base_cores: u32, land_lent: u32, project_lent: u32, borrowed_least: bool }
 
 impl<'a> PlacementNeeds<'a> {
     fn from_scratch(scratch: u64, elastic: bool) -> Self {
@@ -1106,7 +1106,7 @@ struct CpuFit {
     free: u32, measured: bool, want_limit: u32, short_reason: Option<String>,
     borrowed: BTreeMap<crate::reserves::Kind, u32>, borrowed_least: bool,
     blocking_jobs: Vec<String>, now: u64, is_reserve: bool,
-    booked_mem_gb: u64, booked_mem_resident: u64, booked_mem_owner: Option<String>,
+    booked_mem: booked_memory::BookedMemory,
 }
 
 /// placement.disk_overflow as fabd ships it: off. A node's overflow volume takes no job until the setting is on, so the
@@ -1144,55 +1144,36 @@ pub(crate) fn overflow_keeps_strays<N>(v: &Value, nodes: &BTreeMap<String, N>) -
         nodes.keys().cloned().collect::<Vec<_>>().join(", ")))
 }
 
-/// A node's own idle floor, `<host>=<percent>` words, over placement.admit_idle_floor_pct on that node alone; every other
-/// node keeps that one. One node can so be filled further than the rest.
-pub const IDLE_FLOOR_PCTS: &str = "placement.admit_idle_floor_pcts";
 pub(crate) const IDLE_FLOOR_PCT: &str = "placement.admit_idle_floor_pct";
 pub(crate) const OVERCOMMIT_MAX: &str = "placement.admit_overcommit_max";
 pub(crate) const PIN_HOLD_OVERCOMMIT: &str = "placement.pin_hold_overcommit";
 
-/// placement.admit_idle_floor_pcts as it is loaded (daemon.rs) and set live (server.rs). No `*`: that is the default's place.
-pub(crate) fn parse_idle_floors(v: &Value) -> Result<BTreeMap<String, u32>, String> {
-    let words = crate::daemon::parse_reserve_words::<u32>(IDLE_FLOOR_PCTS, v)?;
-    if words.contains_key(crate::LAND_RESERVE_WILDCARD_HOST) {
-        return Err(format!("policy.{IDLE_FLOOR_PCTS}: '*' names no node; every node without its own floor keeps placement.admit_idle_floor_pct"));
-    }
-    match words.iter().find(|(_, pct)| **pct > 100) {
-        Some((host, pct)) => Err(format!("policy.{IDLE_FLOOR_PCTS}: '{host}={pct}' is no percent from 1 to 100")),
-        None => Ok(words),
-    }
-}
 
 /// placement.overflow_max_fsync_ms: the 4 KiB + fsync p50 over the volume's last OVERFLOW_FSYNC_RECENT samples past which
 /// it takes no new room.
 pub const OVERFLOW_MAX_FSYNC_MS: &str = "placement.overflow_max_fsync_ms";
 pub const DEFAULT_OVERFLOW_MAX_FSYNC_MS: f64 = 20.0;
-/// placement.overflow_max_io_full_pct: the node-wide I/O full stall (avg60 %, the probe's io_psi_full_avg60) past which its
+/// The node-wide I/O full stall (avg60 %, the probe's io_psi_full_avg60) past which its
 /// overflow volume takes no new room. PSI names no device, so this is the node's, read beside the volume's own fsync.
-pub const OVERFLOW_MAX_IO_FULL_PCT: &str = "placement.overflow_max_io_full_pct";
-pub const DEFAULT_OVERFLOW_MAX_IO_FULL_PCT: f64 = 20.0;
-/// Upper bound of the PSI I/O full stall percentage (`0.0..=100.0`).
-pub(crate) const MAX_IO_FULL_PCT: f64 = 100.0;
+const OVERFLOW_MAX_IO_FULL_PCT: f64 = 20.0;
 /// placement.overflow_health_file: the disk watch's per-volume 4 KiB + fsync readings, the one meter of that write (fabd
 /// adds none): a JSON object keyed `<host>:<mount point>`, each `{"samples": [ms, ...] oldest first, "at": <unix s of
 /// the newest>}`. Unset or empty, as shipped: space alone (placement.disk_overflow_keep_gb) admits a spill and no health bar
 /// is judged. Set, a file that does not read, or holds no fresh stamped reading of a volume, gives that volume no new room.
 pub const OVERFLOW_HEALTH_FILE: &str = "placement.overflow_health_file";
-/// placement.overflow_health_max_age_s: a reading older than this is stale, and its volume takes no new room.
-pub const OVERFLOW_HEALTH_MAX_AGE_S: &str = "placement.overflow_health_max_age_s";
-pub const DEFAULT_OVERFLOW_HEALTH_MAX_AGE_S: u64 = 900;
-/// placement.disk_stall_fsync_ms: while a node's hot disk answers a 4 KiB write with fsync at or under this (the p50 of its
+/// A reading older than this many seconds is stale (the disk watch writes one every few minutes), and its volume takes no new room.
+const OVERFLOW_HEALTH_MAX_AGE_S: u64 = 900;
+/// While a node's hot disk answers a 4 KiB write with fsync at or under this (the p50 of its
 /// newest OVERFLOW_FSYNC_RECENT samples in placement.overflow_health_file), one job's I/O stall holds no other job back
-/// (JobEngine::one_jobs_stall). 0, no such file, or no fresh reading of that disk: the slice's stall is judged as it reads.
-pub const DISK_STALL_FSYNC_MS: &str = "placement.disk_stall_fsync_ms";
-pub const DEFAULT_DISK_STALL_FSYNC_MS: f64 = 30.0;
+/// (JobEngine::one_jobs_stall). No such file, or no fresh reading of that disk: the slice's stall is judged as it reads.
+const DISK_STALL_FSYNC_MS: f64 = 30.0;
 /// How many of a volume's newest fsync samples its p50 is taken over: one spike on a healthy volume (35-59 ms on a calm
 /// root disk) never refuses it, three slow ticks running do.
 pub const OVERFLOW_FSYNC_RECENT: usize = 3;
 
 /// The overflow health bars as one placement reads them.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct OverflowBars { pub fsync_ms: f64, pub io_full_pct: f64, pub file: String, pub max_age_s: u64, pub io_max_age_ms: u64 }
+pub(crate) struct OverflowBars { pub fsync_ms: f64, pub file: String, pub io_max_age_ms: u64 }
 
 /// The last parsed readings file: its path, its (mtime, length, inode) when read, and what it read as.
 type HealthFileCache = Option<(String, Option<(std::time::SystemTime, u64, u64)>, Result<Value, String>)>;
@@ -1231,17 +1212,17 @@ fn p50(samples: &[f64]) -> Option<f64> {
 /// reading and the setting. With no readings file set (OVERFLOW_HEALTH_FILE) health is not judged and space alone decides, as
 /// the caller already did. With one, the node-wide I/O stall (`host_io`: HOST_IO_FULL_KEY) must be fresh within `io_max_age_ms`
 /// (fabd's reading_max_age_ms) and at or under its bar; the volume's 4 KiB + fsync p50 over its newest
-/// OVERFLOW_FSYNC_RECENT samples in the readings file, stamped within max_age_s, at or under its. A missing or stale
+/// OVERFLOW_FSYNC_RECENT samples in the readings file, stamped within OVERFLOW_HEALTH_MAX_AGE_S, at or under its. A missing or stale
 /// reading of either takes no new room.
 pub(crate) fn overflow_health(bars: &OverflowBars, host: &str, work: Option<&Value>, host_io: Option<&Value>, now_ms: u64) -> Result<(), String> {
     if bars.file.is_empty() { return Ok(()); }
-    let io_bar = bars.io_full_pct;
+    let io_bar = OVERFLOW_MAX_IO_FULL_PCT;
     match host_io.and_then(|v| Some((v.get("pct")?.as_f64()?, v.get("at_ms")?.as_u64()?))) {
-        None => return Err(format!("its node-wide I/O full stall is unread, so placement.overflow_max_io_full_pct {io_bar} cannot be judged")),
+        None => return Err(format!("its node-wide I/O full stall is unread, so its bar of {io_bar}% cannot be judged")),
         Some((_, at)) if bars.io_max_age_ms > 0 && now_ms.saturating_sub(at) > bars.io_max_age_ms => return Err(format!(
-            "its node-wide I/O full stall reading is stale ({} ms old, past reading_max_age_ms {}), so placement.overflow_max_io_full_pct {io_bar} cannot be judged",
+            "its node-wide I/O full stall reading is stale ({} ms old, past reading_max_age_ms {}), so its bar of {io_bar}% cannot be judged",
             now_ms.saturating_sub(at), bars.io_max_age_ms)),
-        Some((p, _)) if !p.is_finite() || p < 0.0 || p > io_bar => return Err(format!("its node-wide I/O full stall avg60 {p}% is past placement.overflow_max_io_full_pct {io_bar}")),
+        Some((p, _)) if !p.is_finite() || p < 0.0 || p > io_bar => return Err(format!("its node-wide I/O full stall avg60 {p}% is past {io_bar}%")),
         Some(_) => {}
     }
     let fsync_bar = bars.fsync_ms;
@@ -1264,11 +1245,11 @@ fn recent_fsync(bars: &OverflowBars, key: &str, now_ms: u64) -> Result<(f64, usi
         return Err(format!("placement.overflow_health_file {} holds no 4 KiB + fsync reading of {key}", bars.file));
     };
     let now_s = now_ms / 1000;
-    let max_age = bars.max_age_s;
+    let max_age = OVERFLOW_HEALTH_MAX_AGE_S;
     match entry.get("at").and_then(Value::as_u64) {
         None => return Err(format!("its 4 KiB + fsync reading ({key} in {}) says no time it was taken, so it reads stale", bars.file)),
         Some(at) if now_s.saturating_sub(at) > max_age => return Err(format!(
-            "its 4 KiB + fsync reading ({key} in {}) is stale: taken {} s ago, past placement.overflow_health_max_age_s {max_age}", bars.file, now_s.saturating_sub(at))),
+            "its 4 KiB + fsync reading ({key} in {}) is stale: taken {} s ago, past {max_age} s", bars.file, now_s.saturating_sub(at))),
         Some(_) => {}
     }
     let Some(arr) = entry.get("samples").and_then(Value::as_array) else {
@@ -1300,9 +1281,7 @@ fn overflow_bars(started: &BTreeMap<String, Value>, io_max_age_ms: u64, snap: &S
     let f = |k: &str, d: f64| live(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(d);
     OverflowBars {
         fsync_ms: f(OVERFLOW_MAX_FSYNC_MS, DEFAULT_OVERFLOW_MAX_FSYNC_MS),
-        io_full_pct: f(OVERFLOW_MAX_IO_FULL_PCT, DEFAULT_OVERFLOW_MAX_IO_FULL_PCT),
         file: live(OVERFLOW_HEALTH_FILE).and_then(Value::as_str).unwrap_or("").to_owned(),
-        max_age_s: live(OVERFLOW_HEALTH_MAX_AGE_S).and_then(Value::as_u64).unwrap_or(DEFAULT_OVERFLOW_HEALTH_MAX_AGE_S),
         io_max_age_ms,
     }
 }
@@ -1428,9 +1407,9 @@ const END_CORES_KEY: &str = "end_cores";
 /// `JobEngine::recover_orphans`: why a job the last process left reads as it does after a restart.
 pub const RESTART_PRIOR_ATTEMPT_REASON: &str = "restart_prior_attempt_unseen: a prior daemon placed this job and fabd can neither read nor stop its attempt; job.reconcile requeues it once that process is gone";
 pub const RESTART_PRIOR_STOPPED_REASON: &str = "restart_prior_attempt_stopped: a prior daemon placed this job and fabd stopped its attempt at startup; claim freed for job.reconcile";
-pub const RESTART_STOP_UNCONFIRMED_REASON: &str = "restart_stop_unconfirmed: fabd could not confirm the previous attempt stopped on its node; claim kept until job.cancel or job.reconcile";
+pub const RESTART_STOP_UNCONFIRMED_REASON: &str = "restart_stop_unconfirmed: fabd could not confirm the previous attempt stopped on its node; claim kept until that node answers (it is settled then by itself) or job.cancel";
 pub const RESTART_WITHDRAWN_REASON: &str = "restart_withdrawn: fabd restarted before this attempt launched; back in the queue";
-pub const RESTART_REQUEUED_REASON: &str = "restart_requeued: fabd restarted and its attempt ended with it (job.restart_requeue)";
+pub const RESTART_REQUEUED_REASON: &str = "restart_requeued: its attempt ended with a restart of fabd or of its node (job.restart_requeue)";
 pub const RESTART_UNKNOWN_REASON: &str = "restart_unknown: fabd restarted and its attempt ended with it; job.restart_requeue is off, so job.reconcile requeues it";
 pub const RESTART_CANCELLED_REASON: &str = "restart_cancelled: fabd restarted while its cancel was asked; its attempt ended with that process";
 /// The attempt record's count of restarts that re-adopted it (`JobEngine::recover_orphans`, `Executor::adopt_attempt`).
@@ -1439,6 +1418,9 @@ pub const RESTART_ADOPTED_KEY: &str = "restart_adopted";
 pub fn restart_may_adopt(job: &JobRecord) -> bool {
     job.state == JobState::Running && job.current_attempt_id.is_some() && !job.extra.contains_key("prior_effect_key")
 }
+
+/// A job whose node was silent when its run had to be judged (`JobEngine::stop_unconfirmed`).
+fn stop_was_unconfirmed(job: &JobRecord) -> bool { job.extra.get("last_reason").and_then(Value::as_str) == Some(RESTART_STOP_UNCONFIRMED_REASON) }
 
 /// A job a restart costs nothing: one it may adopt (`restart_may_adopt`) whose attempt runs under a node executor,
 /// which keeps a lost session's attempt node.lifeline_adopt_grace_s for the restarted fabd to re-adopt on the same
@@ -1541,9 +1523,9 @@ impl ExecutionRequest {
 pub const GATE_WEIGHT_CLASSES: [&str; 5] = ["land", "gate-authority", "keeper", "push-proof", "p0"];
 
 /// What a node job's scope is weighed by on its node (node_runner job.cpu_weight_by_claim,
-/// job.cpu_weight_class_factor). Admission counts a running job's guaranteed claim (JobEngine::guaranteed_of), not
-/// its grant: an elastic grant is a ceiling it may burst to while its node has idle cores, and only its least is
-/// held for it. A CPUWeight from the grant gave a 1..64 elastic job at its 64-core ceiling 6400 beside a 40-core p0
+/// CPU_WEIGHT_CLASS_FACTOR). Admission counts a running job's guaranteed claim (JobEngine::guaranteed_of), not its
+/// grant: an elastic grant is a ceiling it may burst to while its node has idle cores, and only its least is held
+/// for it. A CPUWeight from the grant gave a 1..64 elastic job at its 64-core ceiling 6400 beside a 40-core p0
 /// exact gate's 4000, so on a node bursting past its threads the gate lost its granted cores to work admitted on
 /// its least.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1628,7 +1610,14 @@ const COLD_BUILD_KEY: &str = "scratch_cold_build_bytes";
 /// What a job writes over a warm slot, or refills of it, is capped by `cold_build`, never by the learned need. `ask`: the ask
 /// in force, no more than its kind's own runs wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ScratchNeed { ask: u64, need: u64, family: Option<String>, unseen: bool, cold_build: u64 }
+struct ScratchNeed { ask: u64, need: u64, family: Option<String>, unseen: bool, cold_build: u64, wrote: Option<u64> }
+
+/// Once that many runs of a job's program in its repo were read, a scratch ask its submitter stated is charged no
+/// more than the most one of them held, half as much again and 1 GiB; its limit stays what was asked.
+const SCRATCH_ASK_FAMILY_RUNS: usize = 5;
+
+/// The most a job is charged whose program's runs wrote `most`.
+fn past_most(most: u64) -> u64 { most.saturating_add(most / 2).saturating_add(crate::BYTES_PER_GIB) }
 
 pub const DEFAULT_SCRATCH_SEED_FILE: &str = "resource-use.json";
 /// `placement.scratch_unseen_floor` (default on): a kind the scratch book has no figure for is charged
@@ -1651,17 +1640,6 @@ pub(crate) const CLAIM_SETTLE: &str = "placement.disk_claim_settle_s";
 pub(crate) const CLAIM_GROWTH: &str = "placement.disk_claim_growth";
 pub(crate) const CREDITS_WRITTEN: &str = "placement.disk_claim_credits_written";
 const DEFAULT_CREDITS_WRITTEN: bool = true;
-/// `placement.disk_claim_credits_leases`: a leased job with no measured run of its own kind is charged its warm
-/// terms less what its room holds and its slot grew past the lease, and a lease the scratch book has no warm terms
-/// for is charged a build from nothing less what its slot holds (JobEngine::unpaid_disk, record_slot_lease). Off:
-/// the first is charged its terms whole, the second as placed.
-pub(crate) const CREDITS_LEASES: &str = "placement.disk_claim_credits_leases";
-const DEFAULT_CREDITS_LEASES: bool = true;
-/// `placement.disk_claim_pooled`: a node's running jobs do not all write all that each is charged. Its largest
-/// charge counts whole, the others as independent guesses do (the root of the sum of their squares): never more
-/// than their sum, the whole of two. Off: the sum.
-pub(crate) const CLAIM_POOLED: &str = "placement.disk_claim_pooled";
-const DEFAULT_CLAIM_POOLED: bool = true;
 const DEFAULT_CLAIM_SETTLE_S: u64 = 120;
 const DEFAULT_CLAIM_GROWTH: f64 = 2.0;
 const DEFAULT_CLAIM_GROWTH_MAX_GB: u64 = 20;
@@ -1674,8 +1652,6 @@ pub(crate) const LEARNED_CLAIM_MARGIN_CORES: &str = "placement.learned_claim_mar
 pub(crate) const LEARNED_CLAIM_PRIOR_RUNS: &str = "placement.learned_claim_prior_runs";
 pub(crate) const LEARNED_CLAIM_PRIOR_FRESH_S: &str = "placement.learned_claim_prior_fresh_s";
 const DEFAULT_LEARNED_CLAIMS: bool = false;
-pub(crate) const LEARNED_CLAIMS_LAND: &str = "placement.learned_claims_land";
-const DEFAULT_LEARNED_CLAIMS_LAND: bool = true;
 /// `placement.learn_by_tests` (default on): a cargo job whose kind has too few runs reads those of the same crates
 /// and targets, whole or by name (reds_first::tests_of), for its finish and its width before those of its
 /// program's. An interpreter's job reads its script's runs alike: 498 of them, off by 2.4 and 12.5 times against
@@ -1684,18 +1660,15 @@ pub(crate) const LEARN_BY_TESTS: &str = "placement.learn_by_tests";
 const DEFAULT_LEARN_BY_TESTS: bool = true;
 const TESTS_KEY: &str = "tests_of";
 const DEFAULT_LEARNED_CLAIM_MARGIN_CORES: u64 = 1;
-/// placement.spill_finish_gain: how much sooner, as a share of the best earlier node's expected finish, an overflow node
-/// (`spill_lpc` over 0) must end a job to take it while an earlier node has room; 1 keeps it out whatever the finish.
-pub(crate) const SPILL_FINISH_GAIN: &str = "placement.spill_finish_gain";
-const DEFAULT_SPILL_FINISH_GAIN: f64 = 0.25;
-/// The share `v` names, or None when it is no number from 0 to 1.
-pub(crate) fn spill_finish_gain(v: &Value) -> Option<f64> { v.as_f64().filter(|f| (0.0..=1.0).contains(f)) }
+/// How much sooner, as a share of the best earlier node's expected finish, an overflow node
+/// (`spill_lpc` over 0) must end a job to take it while an earlier node has room.
+const SPILL_FINISH_GAIN: f64 = 0.25;
 const DEFAULT_LEARNED_CLAIM_PRIOR_RUNS: u64 = 0;
 pub(crate) const DEFAULT_LEARNED_CLAIM_PRIOR_FRESH_S: u64 = 21_600;
 
 pub(crate) fn validate_learned_claim_setting(key: &str, v: &Value) -> Result<(), String> {
     let expected = match key {
-        LEARNED_CLAIMS | LEARNED_CLAIMS_LAND | LEARN_BY_TESTS if !v.is_boolean() => "true or false",
+        LEARNED_CLAIMS | LEARN_BY_TESTS if !v.is_boolean() => "true or false",
         LEARNED_CLAIM_MARGIN_CORES | LEARNED_CLAIM_PRIOR_RUNS if v.as_u64().is_none() => "a whole number >= 0",
         LEARNED_CLAIM_PRIOR_FRESH_S if v.as_u64().is_none_or(|n| n == 0) => "a whole number of seconds >= 1",
         _ => return Ok(()),
@@ -1705,7 +1678,7 @@ pub(crate) fn validate_learned_claim_setting(key: &str, v: &Value) -> Result<(),
 
 pub(crate) fn validate_claim_setting(key: &str, v: &Value) -> Result<(), String> {
     let expected = match key {
-        MEASURED_CLAIM | CREDITS_WRITTEN | CREDITS_LEASES | CLAIM_POOLED if !v.is_boolean() => "true or false",
+        MEASURED_CLAIM | CREDITS_WRITTEN if !v.is_boolean() => "true or false",
         CLAIM_GROWTH_MAX_GB if v.as_u64().is_none_or(|n| n > 100_000) => "whole GiB from 0 to 100000",
         CLAIM_SETTLE if v.as_u64().is_none_or(|n| n == 0) => "positive whole seconds",
         CLAIM_GROWTH if !v.as_f64().is_some_and(|n| n.is_finite() && n >= 1.0) => "a finite number >= 1",
@@ -1858,6 +1831,10 @@ pub trait Executor: Send + Sync {
     fn cancel_persisted_attempt(&self, _host: &str, _key: &str, _executor_hint: Option<&str>) -> Result<bool, FabError> {
         Ok(false)
     }
+    /// The last 64 KiB of a RUNNING attempt's log, or nothing where the executor keeps no attempt or the log cannot be read.
+    fn attempt_log_tail(&self, _attempt_id: &str) -> Option<String> {
+        None
+    }
     /// What `host` holds of a persisted attempt a restart found RUNNING (`JobEngine::recover_orphans`), without stopping
     /// it. `Err` when the host cannot be read.
     fn probe_persisted_attempt(&self, _host: &str, _key: &str, _executor_hint: Option<&str>) -> Result<PersistedAttempt, FabError> {
@@ -1913,6 +1890,9 @@ pub trait Executor: Send + Sync {
     /// `observe_attempt` of each, in their order, for an executor that can read several in one call.
     fn observe_attempts(&self, attempt_ids: &[&str]) -> Vec<AttemptSight> { attempt_ids.iter().map(|a| self.observe_attempt(a)).collect() }
     fn capture_attempt_snapshot(&self, _attempt_id: &str, _cap: usize, _why: &str) -> Option<Vec<u8>> { None }
+    /// What a running attempt's processes do over `sample_s` seconds (crate::job_top), read from its cgroup on its node.
+    /// None: this executor keeps no cgroup it can read.
+    fn attempt_top(&self, _attempt_id: &str, _sample_s: f64) -> Result<Option<Value>, FabError> { Ok(None) }
     /// Stream a finished attempt's collected artifact tar (`./.fabd-artifacts.json` + `./tree/...`)
     /// from `host` for `attempt_key` (up to `max_bytes`). Returns `Ok(None)` when absent or unsupported.
     fn fetch_artifacts_tar(
@@ -2099,7 +2079,7 @@ pub struct DiskClaim { pub claim: u64, pub high_water: Option<u64>, pub slot_now
 
 /// A running attempt's warm-slot lease as the sweep read it (`JobEngine::record_slot_lease`), the terms its claim is
 /// judged on at each admission (`disk_claim_of`). `no_terms`: the scratch book had no warm terms for it, so `terms` is the
-/// placed claim less the lease (placement.disk_claim_credits_leases).
+/// placed claim less the lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotLease {
     pub attempt: String, pub lease_bytes: u64, pub terms: crate::compiler_use::SlotTerms, pub cold: u64, pub ask: u64,
@@ -2510,6 +2490,24 @@ pub fn silence_limit_s(base_s: u64, declared_max_s: u64, expect_min: Option<u64>
     }
 }
 
+/// The test a program last named and never finished: libtest prints `test <name>...` as each one starts and warns again at 60 s with `test <name> has been running for over N seconds`.
+pub fn standing_test_name(log_tail: &str) -> Option<String> {
+    let mut name = None;
+    for line in log_tail.lines() {
+        let Some(rest) = line.strip_prefix("test ") else { continue };
+        if let Some((n, _)) = rest.split_once(" has been running for over ") {
+            name = Some(n.to_owned());
+            continue;
+        }
+        // The dots and whatever follows them: a line still going ends at `...` and nothing after it.
+        let Some((n, after)) = rest.split_once(" ...") else { continue };
+        let after = after.trim_start();
+        // A verdict closes that test; a line with none (or a warning) is the one still going.
+        name = if after.starts_with("ok") || after.starts_with("FAILED") || after.starts_with("ignored") { None } else { Some(n.to_owned()) };
+    }
+    name.filter(|n| !n.is_empty() && !n.contains("result"))
+}
+
 /// Whether one of these processes waits for a file lock that none of them holds: work elsewhere keeps it, so it is no hang of
 /// their own. A lock one of them holds is, and stays one. The holder is the process that took the lock, gone or not.
 fn waits_on_anothers_lock(pids: &[u32]) -> bool {
@@ -2580,18 +2578,13 @@ impl Drop for CoreReservation {
     }
 }
 
-fn own_pgid() -> u32 {
-    let pid = std::process::id();
-    fleetd_infra::fs::read_regular(&PathBuf::from(format!("/proc/{pid}/stat"))).ok()
-        .and_then(|b| String::from_utf8_lossy(&b).rsplit_once(") ").and_then(|(_, r)| r.split_whitespace().nth(2)).and_then(|v| v.parse().ok()))
-        .unwrap_or(pid)
-}
-
 pub struct LocalProcessExecutor {
     walls: std::sync::OnceLock<WallLookup>,
     results_dir: PathBuf,
     timeout_secs: u64,
     poll: Duration,
+    kill_grace: Duration,
+    stop_drain: Duration,
     env_allowlist: Vec<String>,
     local_cpu_weight: u32,
     local_cgroup_root: Option<PathBuf>,
@@ -2615,6 +2608,8 @@ impl LocalProcessExecutor {
             walls: Default::default(),
             timeout_secs,
             poll: Duration::from_millis(crate::DEFAULT_EXECUTOR_POLL_MS),
+            kill_grace: Duration::from_secs(node_runner::DEFAULT_KILL_GRACE_S),
+            stop_drain: Duration::from_secs(crate::DEFAULT_STOP_DRAIN_S),
             env_allowlist: crate::DEFAULT_CHILD_ENV_ALLOWLIST
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -2640,6 +2635,24 @@ impl LocalProcessExecutor {
     pub fn with_poll(mut self, poll: Duration) -> Self {
         self.poll = poll;
         self
+    }
+
+    pub(crate) fn with_stop_policy(mut self, config: &FabConfig) -> Self {
+        self.kill_grace = Duration::from_secs(node_runner::kill_grace_s(config));
+        self.stop_drain = Duration::from_secs(config.extra.get("service.stop_drain_s").and_then(Value::as_u64).unwrap_or(crate::DEFAULT_STOP_DRAIN_S));
+        self
+    }
+
+    // The restarted executor cannot waitpid the previous daemon's children. Signal delivery is not exit:
+    // even after KILL the group can still be visible to clear_left_input until its parent reaps it.
+    fn group_gone(&self, pgid: u32, budget: Duration) -> bool {
+        let start = Instant::now();
+        while fleetd_infra::isolation::process_group_alive(pgid) {
+            let left = budget.saturating_sub(start.elapsed());
+            if left.is_zero() { return false; }
+            thread::sleep(self.poll.min(left));
+        }
+        true
     }
 
     /// Override the daemon environment variable allowlist forwarded into child processes
@@ -2820,16 +2833,31 @@ impl LocalProcessExecutor {
     }
 }
 
+/// The one file that names a local command's process group, under the data dir.
+fn local_group_file(data_dir: &Path, key: &str) -> Result<PathBuf, FabError> {
+    Ok(data_dir.join("exec").join("local").join(crate::path_segment(key)?).join("pgid"))
+}
+
 /// An attempt's input folder, removed when the attempt ends, however it ends.
 struct AttemptInput(PathBuf);
 
 /// The input an earlier process of fabd left for an attempt (a SIGKILL drops nothing): removed only when its command's
 /// group is gone, or no spawn was begun. A layout script outliving that process reads end of input and ends.
-fn clear_left_input(scratch: &Path) {
-    match fleetd_infra::fs::read_regular(&scratch.with_extension("pgid")) {
+fn clear_left_input(scratch: &Path, group_file: &Path) {
+    match fleetd_infra::fs::read_regular(group_file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(raw) if String::from_utf8_lossy(&raw).trim().parse::<u32>().is_ok_and(|g| g > 1 && !fleetd_infra::isolation::process_group_alive(g)) => {}
-        _ => return,
+        Err(e) => { eprintln!("fabd: {} stays: cannot read {}: {e}", scratch.display(), group_file.display()); return; }
+        Ok(raw) => {
+            let group = String::from_utf8_lossy(&raw).split_whitespace().next().and_then(|g| g.parse::<i32>().ok()).filter(|&g| g > 1);
+            let Some(pgid) = group.and_then(|g| u32::try_from(g).ok()) else {
+                eprintln!("fabd: {} stays: no valid group in {}", scratch.display(), group_file.display());
+                return;
+            };
+            if fleetd_infra::isolation::process_group_alive(pgid) {
+                eprintln!("fabd: {} stays: process group {pgid} still exists", scratch.display());
+                return;
+            }
+        }
     }
     drop(AttemptInput(scratch.to_path_buf()));
 }
@@ -3036,6 +3064,10 @@ impl Executor for LocalProcessExecutor {
         // Spawn and register under the executor's lock, the one `cancel_attempt` takes: a cancel that came after the
         // engine registered this launch and before the spawn left its attempt in `unspawned_cancels`, and the command
         // never starts; one that comes later finds the child registered and kills it.
+        let job_start = fs::metadata(&log_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or_else(SystemTime::now);
         let pgid = {
             let mut guard = self
                 .active
@@ -3060,9 +3092,13 @@ impl Executor for LocalProcessExecutor {
                     cpu_s: None,
                 });
             }
-            // Beside an input: empty while the spawn is under way, then its group (clear_left_input reads it).
-            let group_file = _input.as_ref().map(|_| scratch_dir.with_extension("pgid"));
-            if let Some(f) = &group_file { fs::write(f, "")?; }
+            // Where the next fabd looks for this command (cancel_persisted_attempt, clear_left_input): empty while the
+            // spawn is under way, then its group and the start time of the group's leader.
+            let group_file = self.results_dir.parent().map(|d| local_group_file(d, &req.attempt_id)).transpose()?;
+            if let Some(f) = &group_file {
+                if let Some(dir) = f.parent() { fs::create_dir_all(dir)?; }
+                fs::write(f, "")?;
+            }
             fleetd_infra::nofile::restore_in_child(&mut cmd);
             let child = cmd.spawn().map_err(|e| {
                 if let Some(ref cg) = job_cgroup {
@@ -3072,7 +3108,8 @@ impl Executor for LocalProcessExecutor {
             })?;
             let pgid = child.id();
             if let Some(f) = &group_file {
-                if let Err(e) = fs::write(f, pgid.to_string()) { eprintln!("fabd: {} is not written, so a restart keeps this input: {e}", f.display()); }
+                let born = fleetd_infra::proc::process_starttime(pgid).map_or_else(|| "?".to_owned(), |t| t.to_string());
+                if let Err(e) = fs::write(f, format!("{pgid} {born}")) { eprintln!("fabd: {} is not written, so a restart cannot end this command: {e}", f.display()); }
             }
             guard.insert(
                 req.attempt_id.clone(),
@@ -3143,12 +3180,17 @@ impl Executor for LocalProcessExecutor {
         // Wait for EVERY descendant in the job's process group / cgroup to exit BEFORE
         // releasing `core_guard` (`CoreReservation`) and returning control to the engine.
         let (cgroup_cpu, pids_max_events) = self.terminate_and_drain_group(pgid, job_cgroup.as_ref());
+        if let Some(dir) = self.results_dir.parent().filter(|_| !fleetd_infra::isolation::process_group_alive(pgid)) {
+            let f = local_group_file(dir, &req.attempt_id)?;
+            let _ = fs::remove_file(&f);
+            if let Some(own) = f.parent() { let _ = fs::remove_dir(own); }
+        }
         if let Some(events) = pids_max_events {
             if let Ok(mut f) = fleetd_infra::fs::open_no_follow(&log_path, fs::OpenOptions::new().append(true), false) {
                 let note = if tasks_max > 0 {
-                    format!("\nfabd-node: this job met its task bound of {tasks_max} (the greater of job.tasks_max and job.tasks_per_core x its cores; pids.events max {events}): new processes or threads were refused.\n")
+                    format!("\nfabd-node: this job met its task bound of {tasks_max} (job.tasks_max, more by a thirty-second of it for each core past 32; pids.events max {events}): new processes or threads were refused.\n")
                 } else {
-                    format!("\nfabd-node: this job met its task bound (job.tasks_max, job.tasks_per_core; pids.events max {events}): new processes or threads were refused.\n")
+                    format!("\nfabd-node: this job met its task bound (job.tasks_max; pids.events max {events}): new processes or threads were refused.\n")
                 };
                 let _ = f.write_all(note.as_bytes());
             }
@@ -3171,7 +3213,7 @@ impl Executor for LocalProcessExecutor {
         if !req.artifacts.is_empty() {
             if let Some(data_dir) = self.results_dir.parent() {
                 let art_dir = data_dir.join("artifacts").join(&req.job_id);
-                let art_failed = collect_local_artifacts(req, effective_workdir.as_deref(), &art_dir, local_artifact_cap(), exit_code)
+                let art_failed = collect_local_artifacts(req, effective_workdir.as_deref(), &art_dir, local_artifact_cap(), exit_code, cancelled, job_start)
                     .unwrap_or(true);
                 if art_failed && exit_code == 0 {
                     exit_code = art_err_exit;
@@ -3231,7 +3273,11 @@ impl Executor for LocalProcessExecutor {
         }
         let (exec_id, key_seg) = (crate::path_segment(hint.unwrap_or("local"))?, crate::path_segment(key)?);
         let Some(data_dir) = self.results_dir.parent() else { return Ok(false); };
-        let dir = data_dir.join("exec").join(exec_id).join(key_seg);
+        let own = local_group_file(data_dir, key)?;
+        let dir = match own.parent() {
+            Some(d) if own.exists() => d.to_path_buf(),
+            _ => data_dir.join("exec").join(exec_id).join(key_seg),
+        };
         if dir.join("exit").exists() { return Ok(false); }
         let pgid_path = dir.join("pgid");
         let raw = match fleetd_infra::fs::read_regular(&pgid_path) {
@@ -3239,14 +3285,35 @@ impl Executor for LocalProcessExecutor {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(FabError::internal(format!("read {}: {e}", pgid_path.display()))),
         };
-        let Ok(pgid) = String::from_utf8_lossy(&raw).trim().parse::<u32>() else { return Ok(false); };
-        if pgid <= 1 || pgid == own_pgid() || pgid == std::process::id() || !fleetd_infra::isolation::process_group_alive(pgid) {
+        let text = String::from_utf8_lossy(&raw);
+        let mut words = text.split_whitespace();
+        let Some(Ok(pgid)) = words.next().map(str::parse::<u32>) else { return Ok(false); };
+        use fleetd_infra::proc::{self, VerifiedSignalOutcome};
+        if pgid <= 1 || Some(pgid) == proc::own_pgid_and_sid().0 || pgid == std::process::id() || !fleetd_infra::isolation::process_group_alive(pgid) {
             return Ok(false);
         }
-        let _ = Command::new("kill").args(["-TERM", &format!("-{pgid}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while fleetd_infra::isolation::process_group_alive(pgid) && Instant::now() < deadline { thread::sleep(Duration::from_millis(25)); }
-        if fleetd_infra::isolation::process_group_alive(pgid) { let _ = fleetd_infra::isolation::kill_process_group(pgid); }
+        let unavailable = |why: &str| FabError::new(ErrorCode::Unavailable, format!("attempt {key}: process group {pgid}: {why}"));
+        let born = words.next().map(str::parse::<u64>).transpose().map_err(|_| unavailable("unknown leader start time"))?;
+        let sent = if let Some(born) = born {
+            match proc::signal_verified(pgid, born, proc::SIGTERM).map_err(|e| unavailable(&format!("TERM: {e}")))? {
+                VerifiedSignalOutcome::SignaledGroup => true,
+                VerifiedSignalOutcome::Skipped if proc::process_starttime(pgid).is_some_and(|now| u64::try_from(now).ok() != Some(born)) => return Ok(false),
+                _ => false,
+            }
+        } else {
+            proc::signal_group(i32::try_from(pgid).map_err(|_| unavailable("invalid group"))?, proc::SIGTERM)
+        };
+        if self.group_gone(pgid, self.kill_grace) { return Ok(sent); }
+        if !sent { return Err(unavailable("TERM not confirmed; refusing to escalate")); }
+        // The leader may have exited leaving members behind. Never escalate against a replacement leader.
+        if let (Some(born), Some(now)) = (born, proc::process_starttime(pgid)) {
+            if u64::try_from(now).ok() != Some(born) { return Ok(false); }
+        }
+        fleetd_infra::isolation::kill_process_group(pgid).map_err(|e| unavailable(&format!("KILL: {e}")))?;
+        if !self.group_gone(pgid, self.stop_drain) {
+            eprintln!("fabd: attempt {key} still has process group {pgid} after KILL; keeping its input");
+            return Err(unavailable("still present after KILL"));
+        }
         Ok(true)
     }
 
@@ -3278,6 +3345,20 @@ impl Executor for LocalProcessExecutor {
             Some(rc) => Some(fleetd_infra::isolation::process_group_alive(rc.pgid)),
             None => Some(false),
         }
+    }
+
+    /// The last 64 KiB of this attempt's log, from the `active` map that holds the running attempt's log path.
+    fn attempt_log_tail(&self, attempt_id: &str) -> Option<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let log_path = self.active.lock().ok()?.get(attempt_id).map(|rc| rc.log_path.clone())?;
+        // fail-open-allow: the stop must go through whatever the log holds; an unreadable log only leaves the test's name out.
+        let mut file = fs::File::open(log_path).ok()?;
+        let end = file.metadata().map(|m| m.len()).unwrap_or(0);
+        // fail-open-allow: a short or unreadable tail names no test; the reason stands without it.
+        file.seek(SeekFrom::Start(end.saturating_sub(65_536))).ok()?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
     fn observe_attempt(&self, attempt_id: &str) -> AttemptSight {
@@ -3339,15 +3420,21 @@ fn rel_path_escapes(rel: &str) -> bool {
     false
 }
 
+struct LocalArtifactCopy<'a> {
+    files: &'a mut BTreeMap<String, String>,
+    total_bytes: &'a mut usize,
+    max_bytes: usize,
+    kept_older_check: Option<(SystemTime, &'a str)>,
+}
+
 fn copy_local_artifact_entry(
     real_root: &Path,
     src: &Path,
     dst: &Path,
     rel_under_tree: &str,
-    files: &mut BTreeMap<String, String>,
-    total_bytes: &mut usize,
-    max_bytes: usize,
+    copy: &mut LocalArtifactCopy<'_>,
 ) -> Result<(), String> {
+    let written_since = |m: &fs::Metadata, since: SystemTime| m.modified().ok().is_some_and(|t| t >= since);
     let meta = fs::symlink_metadata(src).map_err(|e| format!("stat failed: {e}"))?;
     if meta.file_type().is_symlink() {
         let target = fs::read_link(src).map_err(|e| format!("readlink failed: {e}"))?;
@@ -3357,6 +3444,11 @@ fn copy_local_artifact_entry(
         let resolved = fs::canonicalize(src).map_err(|e| format!("symlink resolve failed: {e}"))?;
         if !resolved.starts_with(real_root) {
             return Err("symlink leaves its root".to_owned());
+        }
+        if let Some((since, why)) = copy.kept_older_check {
+            if !fs::metadata(&resolved).ok().is_some_and(|m| written_since(&m, since)) {
+                return Err(why.to_owned());
+            }
         }
         let parent_rel = rel_under_tree.rsplit_once('/').map_or("", |(p, _)| p);
         let joined = if parent_rel.is_empty() {
@@ -3381,30 +3473,34 @@ fn copy_local_artifact_entry(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("readdir entry failed: {e}"))?;
         entries.sort_by_key(fs::DirEntry::file_name);
+        if entries.is_empty() {
+            if let Some((since, why)) = copy.kept_older_check {
+                if !written_since(&meta, since) {
+                    return Err(why.to_owned());
+                }
+            }
+        }
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
             let child_rel = format!("{rel_under_tree}/{name}");
-            copy_local_artifact_entry(
-                real_root,
-                &entry.path(),
-                &dst.join(&name),
-                &child_rel,
-                files,
-                total_bytes,
-                max_bytes,
-            )?;
+            copy_local_artifact_entry(real_root, &entry.path(), &dst.join(&name), &child_rel, copy)?;
         }
         return Ok(());
     }
     if !meta.file_type().is_file() {
         return Err("not a regular file or directory".to_owned());
     }
+    if let Some((since, why)) = copy.kept_older_check {
+        if !written_since(&meta, since) {
+            return Err(why.to_owned());
+        }
+    }
     let bytes = fleetd_infra::fs::read_regular(src).map_err(|e| format!("read failed: {e}"))?;
-    let next_total = total_bytes.saturating_add(bytes.len());
-    if next_total > max_bytes {
+    let next_total = copy.total_bytes.saturating_add(bytes.len());
+    if next_total > copy.max_bytes {
         return Err("artifact exceeds size cap".to_owned());
     }
-    *total_bytes = next_total;
+    *copy.total_bytes = next_total;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
     }
@@ -3415,7 +3511,7 @@ fn copy_local_artifact_entry(
         let mode = (meta.permissions().mode() & 0o777) | 0o600;
         let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode));
     }
-    files.insert(rel_under_tree.to_owned(), sha256_hex(&bytes));
+    copy.files.insert(rel_under_tree.to_owned(), sha256_hex(&bytes));
     Ok(())
 }
 
@@ -3432,6 +3528,8 @@ fn collect_local_artifacts(
     art_dir: &Path,
     max_bytes: usize,
     exit_code: i32,
+    cancelled: bool,
+    job_start: SystemTime, // when this job's command was spawned: a file written at or after it is this job's own
 ) -> Result<bool, FabError> {
     fs::create_dir_all(art_dir)?;
     let tree_dir = art_dir.join("tree");
@@ -3441,28 +3539,52 @@ fn collect_local_artifacts(
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
+    let is_green = !cancelled && exit_code == 0;
+    let kept_older_why = if cancelled {
+        "older file from an earlier build in the kept build folder; this job was cancelled and did not write it".to_owned()
+    } else {
+        format!("older file from an earlier build in the kept build folder; this job failed (exit {exit_code}) and did not write it")
+    };
     let mut total_bytes: usize = 0;
     for selector in &req.artifacts {
         if let Err(err) = validate_artifact_selectors(std::slice::from_ref(selector)) {
             failed.insert(selector.clone(), err.message);
             continue;
         }
-        let (root, rest): (PathBuf, &str) = if let Some(r) = selector.strip_prefix("target/") {
-            if let Some(ct) = req.env.get("CARGO_TARGET_DIR").filter(|s| !s.is_empty()) {
-                (PathBuf::from(ct), r)
+        let (root, rest, from_build_folder): (PathBuf, &str, bool) = if let Some(r) = selector.strip_prefix("target/") {
+            let (root, rest, from_ct) = if let Some(ct) = req.env.get("CARGO_TARGET_DIR").filter(|s| !s.is_empty()) {
+                (PathBuf::from(ct), r, true)
             } else {
-                (base_wdir.clone(), selector.as_str())
+                (base_wdir.clone(), selector.as_str(), false)
+            };
+            if from_ct {
+                let own = base_wdir.join("target").join(rest);
+                let written_since = |p: &Path| fs::metadata(p).ok().and_then(|m| m.modified().ok()).is_some_and(|t| t >= job_start);
+                // The build folder's own file, not its folder: cargo touches the folder, and a job's build writes the file.
+                if written_since(&own) && !written_since(&root.join(rest)) {
+                    (base_wdir.join("target"), rest, false)
+                } else {
+                    (root, rest, true)
+                }
+            } else {
+                (root, rest, false)
+            }
+        } else if selector == "target" {
+            if let Some(ct) = req.env.get("CARGO_TARGET_DIR").filter(|s| !s.is_empty()) {
+                (PathBuf::from(ct), "", true)
+            } else {
+                (base_wdir.clone(), selector.as_str(), false)
             }
         } else if let Some(r) = selector.strip_prefix("worktree/") {
-            (base_wdir.clone(), r)
+            (base_wdir.clone(), r, false)
         } else {
-            (base_wdir.clone(), selector.as_str())
+            (base_wdir.clone(), selector.as_str(), false)
         };
         let Ok(real_root) = fs::canonicalize(&root) else {
             failed.insert(selector.clone(), "FileNotFoundError: artifact root missing".to_owned());
             continue;
         };
-        let candidate = root.join(rest);
+        let candidate = if rest.is_empty() { root.clone() } else { root.join(rest) };
         let Ok(real_src) = fs::canonicalize(&candidate) else {
             failed.insert(selector.clone(), format!("the job left no file or folder of this name; the job itself ended with exit {exit_code}"));
             continue;
@@ -3472,15 +3594,13 @@ fn collect_local_artifacts(
             continue;
         }
         let dst = tree_dir.join(selector);
-        if let Err(why) = copy_local_artifact_entry(
-            &real_root,
-            &real_src,
-            &dst,
-            selector,
-            &mut files,
-            &mut total_bytes,
+        let mut copy = LocalArtifactCopy {
+            files: &mut files,
+            total_bytes: &mut total_bytes,
             max_bytes,
-        ) {
+            kept_older_check: (from_build_folder && !is_green).then_some((job_start, kept_older_why.as_str())),
+        };
+        if let Err(why) = copy_local_artifact_entry(&real_root, &real_src, &dst, selector, &mut copy) {
             let _ = fs::remove_dir_all(&dst);
             let _ = fs::remove_file(&dst);
             files.retain(|k, _| k != selector && !k.starts_with(&format!("{selector}/")));
@@ -3544,7 +3664,7 @@ impl DispatchWake {
     }
 }
 
-/// Each attempt's quiet stretch: its log and CPU as the stretch began, when that was, and whether it is a wait that holds the watch off.
+/// Each attempt's quiet stretch: its log and CPU as the stretch began, when that was, and whether it was a wait then.
 type QuietTracker = Arc<Mutex<BTreeMap<String, (u64, u64, u64, bool)>>>;
 type PersistedStopTarget = (String, Vec<String>, Option<String>);
 type StopPlan = (String, Option<PersistedStopTarget>);
@@ -3726,7 +3846,6 @@ pub struct JobEngine {
     /// The jobs whose node is being asked a resize, which is asked without the store lock (`one_move`).
     moving: (Mutex<BTreeSet<String>>, Condvar),
     lock_gauge: round_share::Gauge,
-    lock_settings: Mutex<BTreeMap<&'static str, u64>>,
     /// Updated under the same store lock as placement, after a successful demand write.
     wants: Mutex<crate::node_lifecycle::WantIndex>,
     /// Per-node failure-isolation quarantine (`host -> unreachable_until_ms`).
@@ -3840,13 +3959,19 @@ impl Drop for FollowerGuard<'_> {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct JobTmpAsk { scratch_ask_bytes: u64, unsandboxed: bool, user_manager: bool, filled: bool, isolated_memory_bytes: Option<u64>, spilled: bool }
+struct JobTmpAsk { scratch_ask_bytes: u64, unsandboxed: bool, filled: bool, isolated_memory_bytes: Option<u64>, spilled: bool, pnpm: bool }
+
+/// A disk claim held to the most its program ever held, under what the job asked (`ScratchNeed::wrote`).
+const CLAIM_FAMILY_MOST: &str = "its program's most, under its ask";
 
 fn tmp_ask_from_extra(extra: &BTreeMap<String, Value>, scratch_ask_bytes: u64) -> JobTmpAsk {
+    // A lower charge is no lower limit: in a RAM tmp sized by the charge the job could not write what it asked.
+    let asked = (extra.get("disk_claim_source").and_then(Value::as_str) == Some(CLAIM_FAMILY_MOST))
+        .then(|| extra.get("scratch_asked_bytes").and_then(Value::as_u64)).flatten();
     JobTmpAsk {
-        scratch_ask_bytes,
+        scratch_ask_bytes: asked.unwrap_or(scratch_ask_bytes),
+        pnpm: extra.get("pnpm_test").and_then(Value::as_bool) == Some(true),
         unsandboxed: requirements::effective_unsandboxed(extra),
-        user_manager: requirements::effective_user_manager(extra),
         filled: crate::job_tmp::filled(extra).is_some(),
         isolated_memory_bytes: JobEngine::extract_u64_extra(extra, "isolated_memory_bytes", "isolated_memory_bytes"),
         spilled: false,
@@ -3877,7 +4002,7 @@ impl JobEngine {
         let boot_lease = DispatchLease::at_boot(&config.data_dir);
         let start_use = store.lock().map(|g| {
             let snap = g.snapshot();
-            StartBook::of(snap.jobs.values(), StartRules::read(|k| snap.settings.get(k).or_else(|| config.extra.get(k))).kept)
+            StartBook::of(snap.jobs.values(), StartRules::SHIPPED.kept)
         }).unwrap_or_default();
         let mut dp = config.disk_policy.clone();
         dp.disk_claims = config.disk_claims;
@@ -3910,7 +4035,7 @@ impl JobEngine {
             job_feed,
             dispatch_wake: Arc::new(DispatchWake::default()),
             watchdog_wake: Arc::new(DispatchWake::default()),
-            placing: Mutex::new(()), moving: (Mutex::new(BTreeSet::new()), Condvar::new()), lock_gauge: Default::default(), lock_settings: Mutex::new(BTreeMap::new()),
+            placing: Mutex::new(()), moving: (Mutex::new(BTreeSet::new()), Condvar::new()), lock_gauge: Default::default(),
             quarantined_nodes: Arc::new(Mutex::new(HashMap::new())),
             memory_claims: Arc::new(Mutex::new(NodeRunnerClaims::new(mem_policy))),
             disk_policy: Arc::new(Mutex::new(dp)),
@@ -4344,7 +4469,7 @@ impl JobEngine {
 
     /// Compute live hot-disk scratch claims `(total_claims, reserve_claims)` on `host`, as placement and refusals read
     /// them: the total is what each live job is still charged (`DiskClaim::unpaid`); reserve_claims is the whole claims of
-    /// the jobs that take the land reserve, which is what they use of it.
+    /// the land and p0 jobs, which is what they use of the disk `fab.land_disk_reserve_gb` keeps.
     pub fn disk_claims_on_host(&self, store: &dyn FabStore, host: &str) -> (u64, u64) {
         let (total, reserve, _) = self.disk_claims_summary(store, host, "", now_ms(), ScratchVolume::Hot);
         (total, reserve)
@@ -4353,13 +4478,12 @@ impl JobEngine {
     fn uncovered_cores(&self, snap: &StoreSnapshot, host: &str, measured_at_ms: Option<u64>, exclude_key: &str) -> f64 {
         let Some(at) = measured_at_ms else { return 0.0 };
         let live = self.live_job_ids(snap);
-        // With no floors to count them, a job whose node is chosen and that has not been sent there yet counts here.
-        let keeps_none = self.keeps_none(snap);
+        // A job whose node is chosen and that has not been sent there yet counts here: nothing else counts it.
         // undrawn_cores already removes attributed grants from the reservation. Until a reading includes
         // their starts, count them here too: the earlier reading can be entirely outside work.
         live.iter(snap)
             .filter(|j| j.assigned_host.as_deref() == Some(host) && j.job_id != exclude_key)
-            .filter(|j| match j.state { JobState::Dispatched | JobState::Running => Self::uncovered_start(snap, j, at), _ => keeps_none })
+            .filter(|j| match j.state { JobState::Dispatched | JobState::Running => Self::uncovered_start(snap, j, at), _ => true })
             .map(|j| f64::from(j.allocated_cores)).sum::<f64>() + 0.0 // an empty f64 sum is -0.0, and a refusal printed it
     }
 
@@ -4380,7 +4504,7 @@ impl JobEngine {
     /// job.kinds ramp_s: what of `job`'s grant a node reading taken at `at` does not show yet though it postdates the start: a build idles
     /// through its checkout, then takes its cores. Never read by its own monitor: the share its kind's runs use at that age, or with
     /// too few its grant times exp(-(at - start) / its kind's ramp_s) (0: a start the reading postdates counts as seen whatever it uses). Read: what its kind's finished
-    /// runs say a start of that age, as quiet as it reads, takes of its grant (`StartBook::share`, placement.start_learned; too few
+    /// runs say a start of that age, as quiet as it reads, takes of its grant (`StartBook::share`; too few
     /// runs: the whole grant) less what its latest readings show it using, at least 0, until any interval of
     /// its own reads at or above its grant (it has ramped and stays seen) or it is busy_window_s old at the reading, or was
     /// read for that long (its use is then its own, quiet or not). Its age too, not its readings' span alone (the previous
@@ -4397,14 +4521,12 @@ impl JobEngine {
         let age_s = (at - started) as f64 / 1000.0;
         let mut read = grant_release::latest_rate(samples).or_else(|| grant_release::window_rate(readings))
             .filter(|r| r.is_finite()).map(|r| r.max(0.0));
-        let mut rules = StartRules::read(|k| self.live_setting(snap, k));
-        if self.keeps_none(snap) {
-            rules.pct = 1; // what the lightest runs of its kind use
-            // An old reading says nothing of its use now: it counts as one never read, unless it has ramped or its time is up.
-            if read.is_some() && !self.read_lately(samples, now_ms()) {
-                if age_s >= busy_window_s as f64 || grant_release::peak_rate(samples).is_some_and(|peak| peak + 1e-9 >= grant) { return None; }
-                read = None;
-            }
+        let mut rules = StartRules::SHIPPED;
+        rules.pct = 1; // what the lightest runs of its kind use
+        // An old reading says nothing of its use now: it counts as one never read, unless it has ramped or its time is up.
+        if read.is_some() && !self.read_lately(samples, now_ms()) {
+            if age_s >= busy_window_s as f64 || grant_release::peak_rate(samples).is_some_and(|peak| peak + 1e-9 >= grant) { return None; }
+            read = None;
         }
         let learned = |now: Option<f64>| self.start_use.lock().ok().and_then(|b| b.share(job_kinds::kind_of(job), age_s, now, &rules));
         let kept;
@@ -4425,9 +4547,8 @@ impl JobEngine {
     }
 
     /// Of the cores the starts on `host` count past its reading (`uncovered_cores`, `ramping_on`), those a reclaim there gives
-    /// back: what an elastic grant holds above its least, and for a land or p0 job (`owner`) the whole grant of a borrower of
-    /// the land reserve it may stop. A start that can do neither keeps its count.
-    fn starts_given_back(&self, snap: &StoreSnapshot, host: &str, at: Option<u64>, ramps: &[Ramp], exclude_key: &str, owner: bool) -> f64 {
+    /// back: what an elastic grant holds above its least. A start with none keeps its count.
+    fn starts_given_back(&self, snap: &StoreSnapshot, host: &str, at: Option<u64>, ramps: &[Ramp], exclude_key: &str) -> f64 {
         let Some(at) = at else { return 0.0 };
         let policy = self.grant_policy(snap);
         self.live_job_ids(snap).iter(snap)
@@ -4437,11 +4558,7 @@ impl JobEngine {
                 let counted = if Self::uncovered_start(snap, j, at) { f64::from(j.allocated_cores) }
                     else { ramps.iter().find(|r| r.job_id == j.job_id).map_or(0.0, |r| r.cores) };
                 if counted <= 0.0 { return 0.0; }
-                let stops = owner && self.loans_of(snap, j).is_some_and(|(on, kinds, least)| on == host && least && kinds.contains_key(&crate::reserves::Kind::Land))
-                    && self.restartable(snap, j);
-                let gives = if stops { j.allocated_cores } else {
-                    self.elastic_least(self.kind_needs(snap, j), j, &policy).map_or(0, |least| j.allocated_cores.saturating_sub(least))
-                };
+                let gives = self.elastic_least(self.kind_needs(snap, j), j, &policy).map_or(0, |least| j.allocated_cores.saturating_sub(least));
                 counted.min(f64::from(gives))
             }).sum::<f64>() + 0.0
     }
@@ -4452,7 +4569,7 @@ impl JobEngine {
         self.live_job_ids(snap).iter(snap)
             .filter(|j| j.assigned_host.as_deref() == Some(host) && j.job_id != exclude_key
                 && matches!(j.state, JobState::Dispatched | JobState::Running)
-                && !(j.pin_host.is_some() && self.pin_hard(snap, j.strict, &j.extra))
+                && !(j.pin_host.is_some() && self.pin_hard(j.strict, &j.extra))
                 && j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).is_none_or(|a| a.started_ms > first_ms))
             .map(|j| if Self::uncovered_start(snap, j, at) { f64::from(j.allocated_cores) }
                 else { ramps.iter().find(|r| r.job_id == j.job_id).map_or(0.0, |r| r.cores) })
@@ -4552,7 +4669,7 @@ impl JobEngine {
     }
 
     /// Admission only: a running gate keeps its grant. A land arm job whose kind has measured runs is
-    /// held at the lower of that and its kind's learned width (land_learned_width, placement.learned_claims_land).
+    /// held at the lower of that and its kind's learned width (land_learned_width).
     fn guaranteed_of(&self, snap: &StoreSnapshot, job: &JobRecord, gate_min: u32, policy: &GrantReleasePolicy) -> u32 {
         let kind = self.kind_needs(snap, job);
         let held = if kind.cores == Cores::Gate {
@@ -4645,7 +4762,7 @@ impl JobEngine {
     }
 
     /// guaranteed_of's last arm: the least an elastic grant is guaranteed (its min_cores, at least
-    /// job.grant_release_floor_cores). None when the grant is held whole or as a land gate's: quiet work, a grant that
+    /// grant_release_floor_cores). None when the grant is held whole or as a land gate's: quiet work, a grant that
     /// cannot shrink (an exact ask, a width the grant round keeps: JobEngine::shrinkable), land work or a gate.
     fn elastic_least(&self, kind: job_kinds::Needs, job: &JobRecord, policy: &GrantReleasePolicy) -> Option<u32> {
         let whole = kind.held() || !self.shrinkable(policy, job.land_priority, job.min_cores, job.max_cores, job.strict, &job.extra);
@@ -4712,10 +4829,10 @@ impl JobEngine {
     fn guaranteed_on_host_for_at(&self, snap: &StoreSnapshot, host: &str, exclude_key: &str, for_tier: Option<(u8, usize)>, now_s: Option<f64>) -> u32 {
         let (gate_min, policy) = (self.gate_minimum(snap), self.grant_policy(snap));
         let live = self.live_job_ids(snap);
-        let keeps_none = self.keeps_none(snap) && !self.lends_part(snap, host);
+        let by_weight = !self.lends_part(snap, host);
         live.iter(snap)
             .filter(|j| j.assigned_host.as_deref() == Some(host) && j.job_id != exclude_key)
-            .filter(|j| !keeps_none || self.holds_cores(snap, j))
+            .filter(|j| !by_weight || self.holds_cores(snap, j))
             .map(|j| {
                 let owed = for_tier.is_none_or(|mine| self.job_urgency_tier(j) <= mine)
                     .then(|| self.owed_least_at(snap, j, &policy, now_s))
@@ -4784,11 +4901,6 @@ impl JobEngine {
         snap.settings.get("placement.pack_first").and_then(Value::as_bool).unwrap_or(self.config.pack_first)
     }
 
-    /// placement.pack_sleepable_last, live from the settings store over the fabd policy (see place_among).
-    fn pack_sleepable_last(&self, snap: &StoreSnapshot) -> bool {
-        snap.settings.get("placement.pack_sleepable_last").and_then(Value::as_bool).unwrap_or(self.config.pack_sleepable_last)
-    }
-
     /// placement.rank_by_finish_all, live from the settings store over the fabd policy.
     fn rank_by_finish_all(&self, snap: &StoreSnapshot) -> bool {
         snap.settings.get("placement.rank_by_finish_all").and_then(Value::as_bool).unwrap_or(self.config.rank_by_finish_all)
@@ -4817,8 +4929,7 @@ impl JobEngine {
     }
 
     fn land_learned_width(&self, snap: &StoreSnapshot, job: &JobRecord) -> Option<u32> {
-        if job.strict || crate::gate_calm::asks_quiet(&job.extra)
-            || !self.live_setting(snap, LEARNED_CLAIMS_LAND).and_then(Value::as_bool).unwrap_or(DEFAULT_LEARNED_CLAIMS_LAND) { return None; }
+        if job.strict || crate::gate_calm::asks_quiet(&job.extra) { return None; }
         self.measured_width(snap, &Self::kind_key(job), job.allocated_cores, now_ms(), false).map(|(w, _)| w)
     }
 
@@ -4939,16 +5050,16 @@ impl JobEngine {
         (kept.len() >= runs_min).then_some(kept)
     }
 
-    /// The newest placement.finish_runs_kept runs of one node a finish reads: (host, wall in seconds, cores the run had, its used cores).
+    /// The newest FINISH_RUNS_KEPT runs of one node a finish reads: (host, wall in seconds, cores the run had, its used cores).
     fn finish_runs<'s>(&self, runs: impl Iterator<Item = &'s WallSample>) -> impl Iterator<Item = WallRun<'s>> {
         runs.filter(|s| s.actual_ms > 0)
             .filter_map(|s| Some((s.host.as_str(), s.actual_ms as f64 / 1000.0, s.cores.filter(|&c| c > 0)?, s.used_cores)))
-            .take(self.config.finish_runs_kept.max(1))
+            .take(crate::FINISH_RUNS_KEPT)
     }
 
     /// A job's expected wall in seconds on `host` at `cores` and `speed` (its effective core speed x pace), learned from
     /// the retained walls of its pool (finish_pool: its kind's, else its program family's) in the job's project and repo
-    /// (store wall_samples, each with the cores it ran on). The node's own newest placement.finish_runs_kept runs, once
+    /// (store wall_samples, each with the cores it ran on). The node's own newest FINISH_RUNS_KEPT runs, once
     /// there are placement.finish_runs_min, are its estimate (they override the lean's arithmetic); else every node's
     /// newest runs, each normalized to core speed 1.0 at their declared speed, over this node's speed. A wall scales by the
     /// cores its run was seen to use (wall_ratio) whatever the lean; a fast lean leaves a run of unread use unscaled
@@ -5097,14 +5208,7 @@ impl JobEngine {
 
     #[allow(clippy::too_many_arguments)]
     fn release_wait_s(&self, snap: &StoreSnapshot, host: &str, free: u32, need: u32, speed: f64, exclude: &str, now_s: f64) -> Option<(f64, u32)> {
-        self.release_wait_with(snap, host, free, need, speed, exclude, now_s, &BTreeMap::new())
-    }
-
-    /// `release_wait_s` where the loans `back` (land_loans_back) come free first.
-    #[allow(clippy::too_many_arguments)]
-    fn release_wait_with(&self, snap: &StoreSnapshot, host: &str, free: u32, need: u32, speed: f64, exclude: &str, now_s: f64, back: &BTreeMap<String, (f64, u32)>) -> Option<(f64, u32)> {
-        let mut ends: Vec<(f64, u32)> = self.running_ends(snap, host, exclude, speed, now_s).into_iter().filter(|(_, j)| !back.contains_key(&j.job_id)).map(|(left, j)| (left, j.allocated_cores))
-            .chain(back.values().copied()).collect();
+        let mut ends: Vec<(f64, u32)> = self.running_ends(snap, host, exclude, speed, now_s).into_iter().map(|(left, j)| (left, j.allocated_cores)).collect();
         ends.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut freed = free;
         ends.iter().find_map(|&(end, c)| { freed = freed.saturating_add(c); (freed >= need).then_some((end, freed)) })
@@ -5134,29 +5238,10 @@ impl JobEngine {
                 best = Some((there, wait, host.as_str(), cores, promised));
             }
         }
-        // The land reserve's owner may have its loans back sooner than their jobs end, at the cost of their work: only for a
-        // finish that much sooner (the land record's call_back_gain).
-        let mut called = false;
-        if needs.owns_land {
-            let policy = self.reserves_policy(snap);
-            for (host, free, cap, speed) in full.iter().filter(|(host, ..)| prior.as_ref().is_none_or(|h| h.host == *host)) {
-                let back = self.land_loans_back(snap, &policy, host, now);
-                if back.is_empty() { continue; }
-                let promised = self.promised_on(snap, host, needs.exclude_key, urgency, now);
-                let Some((wait, freed)) = self.release_wait_with(snap, host, *free, min_cores.saturating_add(promised), *speed, needs.exclude_key, now as f64 / 1000.0, &back) else { continue };
-                if now.saturating_add((wait * 1000.0).round() as u64) > limit_ms { continue; }
-                let cores = (freed - promised).min(*cap);
-                let Some(there) = self.finish_wall_s(snap, f, lean, host, cores, *speed).map(|(w, _)| w + wait) else { continue };
-                if there <= here_s * (1.0 - policy.call_back_gain) && best.is_none_or(|b| there < b.0) {
-                    best = Some((there, wait, host.as_str(), cores, promised));
-                    called = true;
-                }
-            }
-        }
         best.map(|(there, wait, host, cores, promised)| (format!(
             "finish_hold: holding for {host}: expected finish there in {} s ({} s until its running jobs free {cores} cores{}) against {} s on {pick} now; waited {} s, and holds at most {bound} s (placement.finish_wait_max_s, or a quarter of the run on {pick})",
             there.ceil(), wait.ceil(), if promised > 0 { format!(" beside the {promised} promised to jobs holding before it") } else { String::new() }, here_s.ceil(), needs.waited_s,
-        ), prior.unwrap_or_else(|| FinishHold { host: host.to_owned(), since_ms: now, until_ms: limit_ms.min(now.saturating_add((wait.ceil() * if called { 2000.0 } else { 1000.0 }) as u64)) })))
+        ), prior.unwrap_or_else(|| FinishHold { host: host.to_owned(), since_ms: now, until_ms: limit_ms.min(now.saturating_add((wait.ceil() * 1000.0) as u64)) })))
     }
 
     /// The cores on `host` promised to queued jobs that hold for it (`FinishHold`) and go before job `id`: their leasts.
@@ -5258,7 +5343,7 @@ impl JobEngine {
     }
 
     /// The first requirement that keeps this ask off every node it may run on, with what each holds of that kind, or None.
-    fn unplaceable_requires(&self, snap: &StoreSnapshot, req: &SubmitRequest, requires: &[String]) -> Option<(String, Value)> {
+    fn unplaceable_requires(&self, snap: &StoreSnapshot, req: &SubmitRequest, requires: &[String], added: &[(String, requirements::Added)]) -> Option<(String, Value)> {
         let nodes = self.requires_nodes(snap, req, requires);
         let lacks = |n: &NodeRecord, r: &str| requirements::evidence(n, r) == Evidence::Unsupported;
         let first = nodes.first().and_then(|n| requires.iter().find(|r| lacks(n, r)))?;
@@ -5284,20 +5369,42 @@ impl JobEngine {
             Some(r) => format!("--require {r}: no node holds it"),
             None => format!("--require {}: no one node holds them all", requires.join(", ")),
         };
-        let words = format!("{what}, so this job could never start: {}. Ask for one of these, or drop the requirement if the job does not need it; {REFUSE_UNPLACEABLE} false queues it. If you just installed it, ask again in a few seconds: the nodes are asked now.", held.join("; "));
-        Some((words, json!({ "requirement": nowhere.unwrap_or(first), "held": held, "setting": REFUSE_UNPLACEABLE })))
+        let said = Self::requirement_said(added, requires);
+        // The account requirement is fabd's own, put on an unsandboxed job: its sender has none to drop.
+        let way = if nowhere.unwrap_or(first) == requirements::OWN_ACCOUNT_ASK { "Run it sandboxed, or wait for a box whose jobs have an account of their own." }
+            else { "Ask for one of these, or drop the requirement if the job does not need it. If you just installed it, ask again in a few seconds: the nodes are asked now." };
+        let words = format!("{what}, so this job could never start: {}. {way}{}", held.join("; "), if said.is_empty() { String::new() } else { format!(" {said}") });
+        Some((words, json!({ "requirement": nowhere.unwrap_or(first), "held": held, "said": said })))
     }
 
     /// The nodes whose inventory judges this ask's requirements: a hard pin's node alone, else every node that takes unpinned
-    /// work of its executor, and the node it prefers. None for an ask with no requirement or with the setting off.
+    /// work of its executor, and the node it prefers. None for an ask with no requirement.
     fn requires_nodes<'a>(&self, snap: &'a StoreSnapshot, req: &SubmitRequest, requires: &[String]) -> Vec<&'a NodeRecord> {
-        if requires.is_empty() || !self.live_setting(snap, REFUSE_UNPLACEABLE).and_then(Value::as_bool).unwrap_or(true) { return Vec::new(); }
+        if requires.is_empty() || !self.config.refuse_unplaceable { return Vec::new(); }
+        self.takes_nodes(snap, req).collect()
+    }
+
+    /// The nodes this ask may go to: a hard pin's node alone, else every node that takes unpinned work of its executor, and
+    /// the node it prefers.
+    fn takes_nodes<'s, 'a: 's>(&'s self, snap: &'a StoreSnapshot, req: &'s SubmitRequest) -> impl Iterator<Item = &'a NodeRecord> + 's {
         let executor = req.extra.get("executor").and_then(Value::as_str);
-        let hard = self.pin_hard(snap, req.strict, &req.extra);
-        snap.nodes.values().filter(|n| match req.pin_host.as_deref() {
+        let hard = self.pin_hard(req.strict, &req.extra);
+        snap.nodes.values().filter(move |n| match req.pin_host.as_deref() {
             Some(pin) if hard || pin == n.host => pin == n.host,
             _ => Self::node_auto_place(n) && Self::node_matches_executor(&self.config, n, executor),
-        }).collect()
+        })
+    }
+
+    /// Who asked for these requirements: the ones this repo put there and what put each, then the caller's own.
+    fn requirement_said(added: &[(String, requirements::Added)], requires: &[String]) -> String {
+        let of = |r: &String| added.iter().find(|(ask, _)| ask == r).map(|(_, b)| *b);
+        let repo: Vec<String> = requires.iter().filter_map(|r| of(r).filter(|b| *b != requirements::Added::Caller)
+            .map(|b| format!("{r} ({})", b.said()))).collect();
+        let own: Vec<String> = requires.iter().filter(|r| of(r).is_none_or(|b| b == requirements::Added::Caller)).cloned().collect();
+        if repo.is_empty() { return String::new(); }
+        format!("{REQUIREMENTS_ASKED_BY} {}. {}", repo.join(", "),
+            if own.is_empty() { "The caller asked for none of these.".to_owned() }
+            else { format!("The caller asked for {}.", own.join(", ")) })
     }
 
     fn status_word(node: &NodeRecord) -> String { format!("{:?}", node.status).to_lowercase() }
@@ -5444,7 +5551,7 @@ impl JobEngine {
         if wanted > 0 || booked > 0 {
             let capacity = if self.is_local_process_node(node) {
                 node.total_cores.saturating_sub(self.local_reserve_threads()).max(1)
-            } else { { let s = store.snapshot(); self.unbooked_capacity(s, node, job, self.land_reserve_on(s, &node.host)) } };
+            } else { self.unbooked_capacity(store.snapshot(), node) };
             if capacity.saturating_sub(wanted).saturating_sub(u32::try_from(booked).unwrap_or(capacity)) < job.min_cores { return false; }
         }
         if node.memory_total_bytes > 0 || node.memory_available_bytes > 0 {
@@ -5458,7 +5565,7 @@ impl JobEngine {
             let most = if node.memory_total_bytes > 0 { node.memory_total_bytes } else { u64::MAX };
             let free = if node.memory_available_bytes > 0 { node.memory_available_bytes } else { most };
             let available = free.saturating_add(given_back).min(most)
-                .saturating_sub(booked_of(NodeBooking::booked_mem_gb).saturating_mul(crate::BYTES_PER_GIB));
+                .saturating_sub(Self::booked_memory(snap, node, snap.bookings.holding(&node.host, now).filter(|b| !job_draws_booking(b, job)), false).unheld(node));
             let need = asked(job);
             let empty = NodeRunnerClaims::new(self.config.memory_policy.clone());
             if empty.check_memory_admission(&node.host, &job.job_id, need, available, None).is_err() { return false; }
@@ -5480,7 +5587,7 @@ impl JobEngine {
         match self.evaluate_node_cpu(store, node, actor, 0, 0, true, "p0", needs) {
             Ok(fit) => {
                 // The free RAM a new job's need must fit under, by check_memory_admission_with_need's terms with no job.
-                let room = self.mem_operands(node, None, &needs, fit.booked_mem_gb, fit.booked_mem_resident).and_then(|m| {
+                let room = self.mem_operands(node, None, &needs, &fit.booked_mem).and_then(|m| {
                     self.memory_claims_now(store.snapshot(), node).ok().map(|c| c.memory_room_bytes(&node.host, m.effective_avail, m.slice_budget, None))
                 });
                 gate(Some(fit.free.min(fit.want_limit)), if fit.measured { "measured" } else { "claims" }, room)
@@ -5491,15 +5598,14 @@ impl JobEngine {
     }
 
     /// The busy cores per thread the calm bar (placement.gate_max_runq_per_core) compares on `node`: land work reads it net
-    /// of what its land reserve gets back (land_gives_back): the reserve's borrowers yield once the gate waits short there,
-    /// which it can only do once this bar lets it through. And what a gate's holds took back there since the reading
+    /// of what land work gets back there (land_gives_back). And what a gate's holds took back there since the reading
     /// (`gate_held_back`). None with no fresh reading.
     fn gate_runq_reading(&self, snap: &StoreSnapshot, node: &NodeRecord, now: u64, land_work: bool) -> Option<f64> {
         Self::busy_per_thread(&self.config, node, now).map(|raw| self.gate_runq_net(snap, node, raw, land_work))
     }
 
     /// `raw` busy cores per thread (busy_per_thread) as the calm bar reads them on `node`: net, for land work, of what its
-    /// land reserve gets back and what a gate's holds took back there (gate_runq_reading).
+    /// work gets back and what a gate's holds took back there (gate_runq_reading).
     fn gate_runq_net(&self, snap: &StoreSnapshot, node: &NodeRecord, raw: f64, land_work: bool) -> f64 {
         let giving = if land_work { f64::from(self.land_gives_back(snap, node)) + self.gate_held_back(snap, node) } else { 0.0 };
         (raw - giving / f64::from(node.total_cores.max(1))).max(0.0)
@@ -5521,11 +5627,7 @@ impl JobEngine {
         // The node's core bookings add up. `booked_cores`: what the asker's own booking and the others' draws leave held against
         // it; `booked_whole`: those same bookings' cores before any draw, of which `booked_drawn` are in use.
         let (mut booked_cores, mut booked_by_anyone, mut booked_whole, mut booked_drawn, mut own_booked) = (0u32, 0u32, 0u32, 0u32, 0u32);
-        let mut booked_mem_gb = 0u64;
-        let mut mem_owners: Vec<&str> = Vec::new();
-        // The booking holders' fab work on the node, resident as its last lookup read it: the node's measured free memory
-        // already leaves it out, so a booking's memory reserves only what its own work does not yet hold.
-        let mut booked_mem_resident = 0u64;
+        let mut others: Vec<&NodeBooking> = Vec::new();
         for booking in store.snapshot().bookings.holding(&node.host, now_ms()) {
             let cores = booking.booked_cores().map_or(0, |c| u32::try_from(c).unwrap_or(node.total_cores));
             booked_by_anyone = booked_by_anyone.saturating_add(cores);
@@ -5538,14 +5640,9 @@ impl JobEngine {
             if !booking.is_fixed() { booked_whole = booked_whole.saturating_add(cores); }
             let drawn = if booking.book_id().is_none() { self.booking_claims(store.snapshot(), booking) } else { cores.saturating_sub(undrawn) };
             booked_drawn = booked_drawn.saturating_add(drawn).saturating_add(self.booking_waits(store.snapshot(), booking));
-            if let Some(m) = booking.booked_mem_gb() {
-                booked_mem_gb = booked_mem_gb.saturating_add(m);
-                mem_owners.push(&booking.owner);
-                let resident = Self::holder_resident_bytes(store.snapshot(), booking).min(m.saturating_mul(crate::BYTES_PER_GIB));
-                booked_mem_resident = booked_mem_resident.saturating_add(resident);
-            }
+            others.push(booking);
         }
-        let booked_mem_owner = (!mem_owners.is_empty()).then(|| mem_owners.join(", "));
+        let booked_mem = Self::booked_memory(store.snapshot(), node, others, true);
         let now = now_ms();
         let pin_hold = match needs.pin { PinSide::Beside(h) => Some(h), _ => None };
         let kept = pin_hold.map_or(0, |h| h.cores);
@@ -5617,18 +5714,17 @@ impl JobEngine {
             };
             // One admission rule on every node. Claims split in two. A guaranteed claim is a job's least, or its whole grant
             // when it holds it whole (a quiet, exact or width-protected job; a land gate's least up to
-            // placement.gate_min_cores, or its kind's learned width when lower, placement.learned_claims_land:
-            // JobEngine::guaranteed_of); guaranteed claims never pass the node's capacity, whatever its idle reads. The rest
-            // of an elastic grant is admitted by what is free: the node's measured free threads (its /proc/stat window less
-            // its reserve, bookings, wants and the starts the window does not show yet, counted once) above
-            // placement.admit_idle_floor_pct, times placement.admit_overcommit_max. A whole ask takes its cores from the
-            // guaranteed room and the measured free threads. With no fresh reading, a stall past
-            // placement.admit_io_pressure_max_pct or placement.admit_by_measured off, every grant counts whole against
-            // capacity. Replaced placement.stretch_exact_asks, overcommit_kinds and grant_within_load, and the claim-only
-            // learned use. Free is the reading less what fab's own jobs burst past their grants (burst_given_back), but for a
-            // quiet ask, whose cores must be idle and not only yielding (the calm gates, busy_per_thread, read the raw load
-            // for the same reason), and for a whole ask while job.weight_by_claim is off: its weight then follows no claim and
-            // need not win those cores.
+            // placement.gate_min_cores, or its kind's learned width when lower: JobEngine::guaranteed_of); guaranteed claims
+            // never pass the node's capacity, whatever its idle reads. The rest of an elastic grant is admitted by what is
+            // free: the node's measured free threads (its /proc/stat window less its reserve, bookings, wants and the starts
+            // the window does not show yet, counted once) above placement.admit_idle_floor_pct, times
+            // placement.admit_overcommit_max. A whole ask takes its cores from the guaranteed room and the measured free
+            // threads. With no fresh reading, a stall past placement.admit_io_pressure_max_pct or placement.admit_by_measured
+            // off, every grant counts whole against capacity. Replaced placement.stretch_exact_asks, overcommit_kinds and
+            // grant_within_load, and the claim-only learned use. Free is the reading less what fab's own jobs burst past their
+            // grants (burst_given_back), but for a quiet ask, whose cores must be idle and not only yielding (the calm gates,
+            // busy_per_thread, read the raw load for the same reason), and for a whole ask while job.weight_by_claim is off:
+            // its weight then follows no claim and need not win those cores.
             let granted = used;
             let threads = f64::from(node.total_cores);
             let whole = !needs.elastic || land_priority || needs.kind.held();
@@ -5652,7 +5748,7 @@ impl JobEngine {
             let sched_reserve = if is_scheduler_host { self.config.effective_scheduler_reserve().min(node.total_cores) } else { 0 };
             let node_reserve = Self::node_reserve_threads(node).min(node.total_cores);
             // What admission counts as used: the reading less the bursts given back.
-            let load = busy.map(|b| (b - back.cores - needs.crowds.map_or(0.0, |w| w.wins)).max(0.0));
+            let load = busy.map(|b| (b - back.cores).max(0.0) - needs.crowds.map_or(0.0, |w| w.wins));
             let uncovered = self.uncovered_cores(store.snapshot(), &node.host, cpu_at, needs.exclude_key);
             // The starts the reading saw but that have not ramped yet (job.kinds ramp_s): what of their grant it misses.
             let ramps = self.ramping_on(store.snapshot(), &node.host, cpu_at, needs.exclude_key);
@@ -5672,18 +5768,16 @@ impl JobEngine {
                 Some(format!("{} is past {}", stalls.join(" and "), stall_words(io_bar, stall_bar, false)))
             } else { None };
             let policy = self.reserves_policy(snap);
-            // What the land reserve holds against this job: what landing work does not use of it, grown to the least of a
-            // landing job waiting short here, and beside it the cores kept for a p0 or long-waiting job (new work, so nothing running answers for it). Land work below a reserve
-            // priority takes the reserve as its owner, but holds back from the least of a land job at a reserve priority
-            // waiting short here (crate::reserves::LAND_FIRST_KEY): a pre-gate never starts on the cores the train waits for.
+            // The cores kept here for a p0, landing or long-waiting job that waits short of its least (new work, so nothing
+            // running answers for it). Land work below a reserve priority holds back from the least of a land job at a reserve
+            // priority waiting short here (crate::reserves::LAND_FIRST_KEY): a pre-gate never starts on the cores the train waits for.
             let below_first = policy.land_first && is_reserve && self.below_land_first(land_priority, priority, needs.land_work);
-            let waits_hold = if !is_reserve || below_first { self.land_hold_on(&policy, &node.host, needs.exclude_key, is_reserve, crate::priority_rank(priority)) } else { LandHold::default() };
+            let waits_hold = if !is_reserve || below_first { self.land_hold_on(&node.host, needs.exclude_key, is_reserve, crate::priority_rank(priority)) } else { LandHold::default() };
             // Work that is over before the running jobs' ends can fill the hold delays no holder: it passes.
             let passes = waits_hold.fill_ms.is_some_and(|at| self.ends_within(snap, node, &needs, min_cores, at.saturating_sub(now) / 1000, now));
             let (land_hold, long_hold) = if passes { (0, 0) } else { (waits_hold.cores, waits_hold.long) };
-            let (land_unused, land_held) = if is_reserve { (0, 0) } else { self.land_reserve_unused(snap, &node.host, needs.exclude_key, by_claims.is_some()) };
             // The asker's own booking comes before it.
-            let land_reserve = land_unused.max(land_hold).min(node.total_cores.saturating_sub(own_booked)).saturating_add(long_hold).min(node.total_cores);
+            let land_reserve = land_hold.min(node.total_cores.saturating_sub(own_booked)).saturating_add(long_hold).min(node.total_cores);
             let game = policy.lend && store.snapshot().node_holds.get(&node.host)
                 .is_some_and(|h| crate::node_drain::live(h, now) && policy.is_game_hold(h));
             // A light node is the game's case with a standing owner (crate::reserves Kind::Interactive): every thread is its
@@ -5692,14 +5786,13 @@ impl JobEngine {
             let owner_kind = if game { Some(crate::reserves::Kind::Game) } else if light_owner { Some(crate::reserves::Kind::Interactive) } else { None };
             let whole_owner = owner_kind.is_some();
             // To work that is soon over; to any on a node where nothing else runs, or once it has waited as long as a job
-            // that then keeps cores for itself (placement.hold_after_wait_s): on a small estate the reserve may be all the room there is.
+            // that then keeps cores for itself (reserves::HOLD_AFTER_WAIT_S): on a small estate the reserve may be all the room there is.
             let lend_least = needs.restartable && !needs.least_not_lent_on.contains(&node.host)
-                && (whole_owner || used == 0 || policy.loan_max_s == 0 || (policy.hold_after_wait_s > 0 && needs.waited_s >= policy.hold_after_wait_s)
+                && (whole_owner || used == 0 || policy.loan_max_s == 0 || needs.waited_s >= crate::reserves::HOLD_AFTER_WAIT_S
                     || self.mostly_ends_within(snap, node, &needs, min_cores, policy.loan_max_s, now));
-            let land_borrower = policy.lend && !is_reserve && needs.kind.borrow && (needs.elastic || lend_least);
-            let borrower = land_borrower && priority != "p0"; // of a booking or a game
+            let borrower = policy.lend && !is_reserve && priority != "p0" && needs.kind.borrow && (needs.elastic || lend_least);
             // A land gate borrows a game's loan too (the game record's lend_to_gates, crate::reserves::Policy::game_borrower),
-            // never the land reserve's or a booking's: the player keeps to its own CCD, so the gate on the lent one does not
+            // never a booking's: the player keeps to its own CCD, so the gate on the lent one does not
             // contend with the game, and the game never stops it. Only the idle part, within the same lend_share.
             let gate_on_game = game && !borrower && policy.game_borrower(false, needs.kind.cores == Cores::Gate, needs.quiet);
             let disk_calm = node.io_pressure_full_pct.is_some_and(|p| p.is_finite() && p <= io_bar);
@@ -5718,92 +5811,53 @@ impl JobEngine {
                 });
             let load = load.map(|l| l - gives_way);
             let busy_words = if gives_way > 0.0 { format!("{busy_words}, {gives_way:.1} of it outside load that gives way by cpu.weight") } else { busy_words };
-            let (land_lent, booking_lent) = if land_borrower {
-                let land = if waits_hold.cores == 0 {
-                    crate::reserves::lendable(self.land_reserve_on(snap, &node.host), f64::from(land_held), policy.share(crate::reserves::Kind::Land)).min(land_reserve)
-                } else { 0 };
-                // The share caps the original reservation. Its live draws already came out of booked_cores.
-                let booking = outside.filter(|_| borrower && booked_cores > 0).map_or(0, |o|
-                    crate::reserves::lendable(booked_whole, o + f64::from(booked_drawn), policy.share(crate::reserves::Kind::Booking)));
-                (land, booking)
-            } else { (0, 0) };
+            // The share caps the original reservation. Its live draws already came out of booked_cores.
+            let booking_lent = outside.filter(|_| borrower && booked_cores > 0).map_or(0, |o|
+                crate::reserves::lendable(booked_whole, o + f64::from(booked_drawn), policy.share(crate::reserves::Kind::Booking)));
             let game_lent = match owner_kind {
                 Some(k) if light_owner || borrower || gate_on_game => outside.map_or(0, |o| crate::reserves::lendable(node.total_cores, o, policy.share(k))),
                 _ => 0,
             };
-            // A project's floor here (placement.reserves project record) holds against every job but its owner's; it lends its idle part to
-            // any work that gives it back (land work included), and nothing new while one of its owner's jobs waits here.
-            let floors: Vec<crate::reserves::ProjectReserve> = policy.floors().iter()
-                .filter(|r| r.host == node.host && !needs.finish.is_some_and(|f| r.owns(f.project))).cloned().collect();
-            let mut project_cores = 0u32;
-            let mut project_lent = 0u32;
-            // Work nothing may stop, soon over: a floor lends it its least too (the project record's short_loan_s).
-            let short = policy.lend && !floors.is_empty() && !needs.restartable && self.ends_within(snap, node, &needs, min_cores, policy.short_loan_s, now);
-            let mut floors_left: Vec<(String, u32)> = Vec::with_capacity(floors.len());
-            let mut floors_lent: Vec<u32> = Vec::with_capacity(floors.len());
-            for r in &floors {
-                let (held, guaranteed) = self.project_claims_on_host(snap, &node.host, r, needs.exclude_key);
-                let counted = if by_claims.is_some() { held } else { guaranteed };
-                let left = r.cores.saturating_sub(counted);
-                project_cores = project_cores.saturating_add(left).min(node.total_cores);
-                floors_left.push((r.project.clone(), left));
-                floors_lent.push(0);
-                if policy.lend && needs.kind.borrow && (needs.elastic || lend_least || short) && !self.project_waits_on(&node.host, r) {
-                    let loan = crate::reserves::lendable(r.cores, f64::from(held), policy.floor_share(r));
-                    project_lent = project_lent.saturating_add(loan).min(project_cores);
-                    if let Some(lent) = floors_lent.last_mut() { *lent = loan; }
-                }
-            }
             let sched_and_guard = node_reserve.saturating_sub(threads_lent).saturating_add(sched_reserve).min(node.total_cores);
             let own_reserve = sched_and_guard;
             // CPUs a dead hold still keeps from every job are not there to give.
             let (shut, shut_said) = fixed_booking::shut_cpus(snap, node);
             // The free threads the reading must still show past this job: a holder is itself admitted above the idle floor, so
             // the cores kept for it lie past that floor and never inside it.
-            let floor_pct = self.idle_floor_pct(snap, &node.host);
+            let floor_pct = self.idle_floor_pct(snap);
             let idle_floor = floor_pct / 100.0 * threads;
-            let held_free = if land_hold + long_hold == 0 || policy.land_hold_max_s == 0 { 0.0 } else {
+            let held_free = if land_hold + long_hold == 0 { 0.0 } else {
                 f64::from(land_hold + long_hold) + f64::from(sched_and_guard).max(if waits_hold.past_floor { idle_floor } else { 0.0 })
             };
             // The cores kept for waiting pins: those of a pin that starts on a reserve here are part of that reserve.
-            let pins = pin_hold.map_or_else(PinsWithin::default, |h| h.within(land_reserve, booked_cores, &floors_left));
-            // A waiting strict pin may borrow nothing it starts on, so every reserve here is already out of its room, and the
-            // borrowers inside those reserves are too. Charged again as claims, they would keep it out for as long as new ones
-            // came. A pin that is soon over borrows as any borrower does, what is left of a floor included.
-            let loan = if matches!(needs.pin, PinSide::Aged) && !(short && project_lent > 0) {
-                let charged = land_reserve.saturating_sub(sched_and_guard).saturating_add(booked_cores).saturating_add(project_cores);
-                self.on_loan(snap, node, needs.exclude_key, charged, |k| match k {
-                    crate::reserves::Kind::Land => land_reserve > 0,
-                    crate::reserves::Kind::Booking => booked_cores > 0,
-                    crate::reserves::Kind::Project => project_cores > 0,
-                    _ => false,
-                })
+            let pins = pin_hold.map_or_else(PinsWithin::default, |h| h.within(land_reserve, booked_cores));
+            // A waiting strict pin may borrow nothing it starts on, so the bookings here are already out of its room, and the
+            // borrowers inside them are too. Charged again as claims, they would keep it out for as long as new ones came.
+            let loan = if matches!(needs.pin, PinSide::Aged) {
+                self.on_loan(snap, node, needs.exclude_key, booked_cores, |k| k == crate::reserves::Kind::Booking && booked_cores > 0)
             } else { OnLoan::default() };
             // What is lent already is not lent to the pin again.
-            let (land_lent, booking_lent, project_lent) = if loan.claimed > 0 { (0, 0, 0) } else { (land_lent, booking_lent, project_lent) };
+            let booking_lent = if loan.claimed > 0 { 0 } else { booking_lent };
             let granted = granted.saturating_sub(loan.claimed);
             // The node's claim capacity and free threads with (lent) or without the reserves' loans; a game hold caps every
             // claim on the node at what it lends (none, for work that cannot give it back).
             // `starts`: the cores of the starts the reading does not show yet (`uncovered`) and of those it shows not yet ramped
             // (`ramping`), taken off its free threads.
-            let room_of = |land_lent: u32, booking_lent: u32, project_lent: u32, game_cap: Option<u32>, starts: f64| {
+            let room_of = |booking_lent: u32, game_cap: Option<u32>, starts: f64| {
                 // A pin on a reserve finds its least there whatever the reserve lends or its owner's outside work fills; the
-                // land reserve overlaps the guard, which a land pin leaves free too.
+                // cores kept for waiting work overlap the guard, which a land pin leaves free too.
                 let land_pins = if pins.land > 0 { sched_and_guard.saturating_add(pins.land) } else { 0 };
-                let keep = sched_and_guard.max(land_reserve.saturating_sub(land_lent)).max(land_pins).min(node.total_cores);
-                let pins_past_floors: u32 = floors_left.iter().zip(&floors_lent).zip(&pins.floors)
-                    .map(|(((_, left), lent), pin)| pin.saturating_sub(left.saturating_sub(if project_lent > 0 { *lent } else { 0 }))).sum();
-                let floors_hold = project_cores.saturating_sub(project_lent).saturating_add(pins_past_floors);
-                let booked = booked_cores.saturating_sub(booking_lent).max(pins.booking).saturating_add(floors_hold).saturating_add(pins.rest);
+                let keep = sched_and_guard.max(land_reserve).max(land_pins).min(node.total_cores);
+                let booked = booked_cores.saturating_sub(booking_lent).max(pins.booking).saturating_add(pins.rest);
                 let mut schedulable = node.total_cores.saturating_sub(keep).saturating_sub(booked).saturating_sub(wanted).saturating_sub(shut);
                 if let Some(cap) = game_cap { schedulable = schedulable.min(cap); }
                 let idle_booked = (f64::from(booked_cores) - booking_busy - f64::from(booking_lent)).max(f64::from(pins.booking));
                 // A borrower's load is credited only against cores this side still keeps for the reserves it borrows from.
-                let on_loan_busy = loan.busy.min(f64::from(keep.saturating_sub(sched_and_guard)) + idle_booked + f64::from(floors_hold));
-                let free = load.map(|b| (threads - f64::from(keep).max(held_free) - idle_booked - f64::from(floors_hold) - f64::from(pins.rest) - f64::from(owed_debt) - (f64::from(wanted) - want_busy) - b - starts + on_loan_busy - f64::from(shut)).max(0.0));
+                let on_loan_busy = loan.busy.min(f64::from(keep.saturating_sub(sched_and_guard)) + idle_booked);
+                let free = load.map(|b| (threads - f64::from(keep).max(held_free) - idle_booked - f64::from(pins.rest) - f64::from(owed_debt) - (f64::from(wanted) - want_busy) - b - starts + on_loan_busy - f64::from(shut)).max(0.0));
                 (keep, schedulable, free)
             };
-            let (keep, schedulable, measured_free) = room_of(land_lent, booking_lent, project_lent, whole_owner.then_some(game_lent), uncovered + ramping);
+            let (keep, schedulable, measured_free) = room_of(booking_lent, whole_owner.then_some(game_lent), uncovered + ramping);
             // A want protects actual grant room, not measured idle. Refuse before the measured side. Outside demand
             // reclaims nothing when it alone rules the ask out: the jobs already running finish normally. Where the ask fits
             // beside it, this node gives back as any other does: a grant above its least by a shrink, and a reserve's loan of a
@@ -5819,8 +5873,8 @@ impl JobEngine {
                 // least may be reclaimed for a job that outranks it. The want's own cores never are (schedulable is net of
                 // them), nor is anything when the free threads could not carry the ask whatever a shrink gave back.
                 // What a start the reading misses gives back on that reclaim is no such thread: it is off `starts` here.
-                let given = self.starts_given_back(store.snapshot(), &node.host, cpu_at, &ramps, needs.exclude_key, is_reserve);
-                let after = if given > 0.0 { room_of(land_lent, booking_lent, project_lent, whole_owner.then_some(game_lent), (uncovered + ramping - given).max(0.0)).2 } else { measured_free };
+                let given = self.starts_given_back(store.snapshot(), &node.host, cpu_at, &ramps, needs.exclude_key);
+                let after = if given > 0.0 { room_of(booking_lent, whole_owner.then_some(game_lent), (uncovered + ramping - given).max(0.0)).2 } else { measured_free };
                 if schedulable >= min_cores && after.is_none_or(|free| free * overcommit_max + 1e-9 >= f64::from(min_cores)) {
                     b.cores_short = true;
                     b.deficit = claimed.saturating_sub(schedulable - min_cores);
@@ -5865,33 +5919,28 @@ impl JobEngine {
             if matches!(needs.pin, PinSide::Aged) && avail < min_cores {
                 let first_ms = now.saturating_sub(needs.pin_waited_ms);
                 let without = (starts - self.starts_after(snap, &node.host, cpu_at, &ramps, needs.exclude_key, first_ms)).max(0.0);
-                let free = room_of(land_lent, booking_lent, project_lent, whole_owner.then_some(game_lent), without).2;
+                let free = room_of(booking_lent, whole_owner.then_some(game_lent), without).2;
                 if admit(keep, schedulable, free, whole_owner.then_some(game_lent)).1 + 1e-9 >= f64::from(min_cores) {
                     (avail, starts) = (min_cores, without);
                 }
             }
             let fits_with_loans = avail >= min_cores;
-            if land_lent + booking_lent + project_lent + game_lent > 0 {
-                // A game caps the entire grant, including any cores also lent by land, a project floor or a booking.
-                // Measure those loans against the same game cap; they cannot hide the game loan.
+            if booking_lent + game_lent > 0 {
+                // A game caps the entire grant, including any cores also lent by a booking.
+                // Measure that loan against the same game cap; it cannot hide the game loan.
                 let cap = whole_owner.then_some(game_lent);
-                let (keep0, schedulable0, free0) = room_of(0, 0, 0, cap, starts);
+                let (keep0, schedulable0, free0) = room_of(0, cap, starts);
                 let base = (admit(keep0, schedulable0, free0, cap).1 + 1e-9).floor().max(0.0) as u32;
                 let avail0 = if whole_owner { 0 } else { base };
                 let protected = min_cores.max(release_floor);
                 // A gate on a game loan is never stopped for it (gate_on_game): its least may be the game's.
                 // Work a light node admitted is its owner's to stop, whatever its ask (crate::light_node).
                 if avail0 < protected && !lend_least && !gate_on_game && !light_owner {
-                    let by_floors = if short && project_lent > 0 {
-                        let (keep, schedulable, free) = room_of(0, 0, project_lent, cap, starts);
-                        (admit(keep, schedulable, free, cap).1 + 1e-9).floor().max(0.0) as u32
-                    } else { avail0 };
-                    avail = avail.min(by_floors);
+                    avail = avail.min(avail0);
                 }
                 let cores = avail.min(max_cores);
                 if avail >= min_cores && cores > avail0 {
                     borrowed = crate::reserves::attribute(cores.saturating_sub(base), &[
-                        (crate::reserves::Kind::Land, land_lent), (crate::reserves::Kind::Project, project_lent),
                         (crate::reserves::Kind::Booking, booking_lent),
                     ]);
                     if let Some(k) = owner_kind { borrowed.insert(k, cores); }
@@ -5904,27 +5953,19 @@ impl JobEngine {
             let effective_used = counted.max(measured_used);
             if avail < min_cores {
                 if let Some(h) = pin_hold { return Err(h.cores_refusal(&node.host, avail, min_cores, blocking_jobs)); }
-                let project_words = || {
-                    let owners: Vec<String> = floors.iter().map(|r| format!("{} {}", r.project, r.cores)).collect();
-                    format!("project_reserve: {} keeps {} cores for {} (placement.reserves project record), lent {project_lent} now to work that can give them back or is over within the project record's short_loan_s {}", node.host, project_cores, owners.join(", "), policy.short_loan_s)
-                };
                 let land_words = || if below_first && land_hold.max(long_hold) > 0 {
                     format!("land_reserve: {} keeps {land_reserve} cores for work at a reserve priority waiting on them; land work below that priority starts there after it (placement.land.reserve_first)", node.host)
                 } else if long_hold > 0 {
-                    format!("land_reserve: {} keeps {land_reserve} cores, {long_hold} of them for a job that has waited past {} or a p0 job", node.host, crate::reserves::HOLD_AFTER_WAIT_KEY)
-                } else if !land_borrower {
-                    format!("land_reserve: {} keeps {land_reserve} cores for landing work (fab.land_reserve), lent only to work that can give them back (an elastic grant above its least, or work fab may stop)", node.host)
-                } else if land_hold > 0 {
-                    format!("land_reserve: {} keeps {land_reserve} cores for a landing job waiting on them (crate::reserves)", node.host)
+                    format!("land_reserve: {} keeps {land_reserve} cores, {long_hold} of them for a job that has waited past {} s or a p0 job", node.host, crate::reserves::HOLD_AFTER_WAIT_S)
                 } else {
-                    format!("land_reserve: {} lends {land_lent} of its {land_reserve} land-reserve cores (land work holds the rest); its least goes to no work fab may not stop, or that this node already stopped for its reserve (placement.gate_preempt_max)", node.host)
+                    format!("land_reserve: {} keeps {land_reserve} cores for a landing or p0 job waiting on them", node.host)
                 };
                 // If only the non-returnable minimum failed, name the loan it needed, not the busy
-                // reading (which includes that room). The guard can overlap the land reserve.
-                let (booking_holds, project_holds, land_holds) = if fits_with_loans {
-                    (booking_lent, project_lent, land_reserve.saturating_sub(keep))
+                // reading (which includes that room). The guard can overlap the cores kept.
+                let (booking_holds, land_holds) = if fits_with_loans {
+                    (booking_lent, land_reserve.saturating_sub(keep))
                 } else {
-                    (booked_cores.saturating_sub(booking_lent), project_cores.saturating_sub(project_lent), keep.saturating_sub(own_reserve))
+                    (booked_cores.saturating_sub(booking_lent), keep.saturating_sub(own_reserve))
                 };
                 let over_claims = counted.saturating_add(min_cores) > schedulable;
                 let reason = if light_owner {
@@ -5937,16 +5978,13 @@ impl JobEngine {
                         policy.yield_s(crate::reserves::Kind::Game))
                 } else if fits_with_loans || (booked_cores > 0 && node.total_cores.saturating_sub(keep).saturating_sub(effective_used) >= min_cores) {
                     // The largest hold is the limit to name: a booking of 1 core hid a land reserve of 8.
-                    if project_holds > booking_holds && project_holds >= land_holds { project_words() }
-                    else if land_holds > booking_holds { land_words() }
+                    if land_holds > booking_holds { land_words() }
                     else { format!("{} booked cores leave {avail} free, under ask {min_cores}", node.host) }
                 } else if node_reserve > threads_lent && node.total_cores.saturating_sub(sched_reserve.max(land_reserve)).saturating_sub(effective_used) >= min_cores {
                     format!("{} keeps {} reserve threads (inventory reserve.threads, a disk-load guard held while its I/O stall reads past {} or unread): {avail} free, under ask {min_cores}", node.host, node_reserve - threads_lent, stall_words(io_bar, stall_bar, false))
                 } else if sched_reserve > 0 && node.total_cores.saturating_sub(effective_used) >= min_cores && node.total_cores.saturating_sub(sched_reserve).saturating_sub(effective_used) < min_cores {
                     format!("scheduler_reserve: {sched_reserve} threads reserved for scheduler on {}", node.host)
-                } else if project_cores > project_lent && node.total_cores.saturating_sub(counted).saturating_sub(keep).saturating_sub(booked_cores) >= min_cores {
-                    project_words()
-                } else if land_reserve > land_lent && node.total_cores.saturating_sub(counted).saturating_sub(own_reserve) >= min_cores {
+                } else if land_reserve > 0 && node.total_cores.saturating_sub(counted).saturating_sub(own_reserve) >= min_cores {
                     land_words()
                 } else if owed_debt > 0 && avail.saturating_add(owed_debt) >= min_cores {
                     // Cores coming free on this node belong first to the running job reclaiming its asked least:
@@ -6013,7 +6051,7 @@ impl JobEngine {
             (avail, short_reason.map(|why| pin_hold.map_or_else(|| why.clone(), |h| format!("{why}, beside {} cores {}", h.cores, h.for_whom()))))
         };
         Ok(CpuFit { free, measured, want_limit, short_reason, borrowed, borrowed_least, blocking_jobs, now, is_reserve,
-            booked_mem_gb, booked_mem_resident, booked_mem_owner })
+            booked_mem })
     }
 
     #[allow(clippy::result_large_err, clippy::too_many_arguments)]
@@ -6027,7 +6065,7 @@ impl JobEngine {
             let ask = crate::light_node::Ask {
                 kind: needs.job_kind, cores: max_cores, mem_need: crate::light_node::known_need(needs.mem_need, needs.mem_family).max(needs.mem_ask),
                 held_whole: needs.kind.held() || land_priority || priority == "p0",
-                rust: needs.rust, unsandboxed: !sandboxed || needs.tmp_ask.user_manager,
+                rust: needs.rust, unsandboxed: !sandboxed,
             };
             let rust_toolchain = node.extra.get("capabilities").and_then(|c| c.get(requirements::RUST_TOOLCHAIN_TARGET))
                 .and_then(Value::as_array).is_some_and(|a| !a.is_empty());
@@ -6066,8 +6104,8 @@ impl JobEngine {
         let pin_hold = match needs.pin { PinSide::Beside(h) => Some(h), _ => None };
         let disk_unread = node.extra.get(crate::probe::DISK_UNREAD_KEY).and_then(Value::as_bool) == Some(true);
         let CpuFit { free, short_reason, borrowed, borrowed_least, blocking_jobs, now, is_reserve,
-            booked_mem_gb, booked_mem_resident, booked_mem_owner, .. } = self.evaluate_node_cpu(store, node, actor, min_cores, max_cores, land_priority, priority, needs)?;
-        let mem = self.mem_operands(node, light.as_ref(), &needs, booked_mem_gb, booked_mem_resident);
+            booked_mem, .. } = self.evaluate_node_cpu(store, node, actor, min_cores, max_cores, land_priority, priority, needs)?;
+        let mem = self.mem_operands(node, light.as_ref(), &needs, &booked_mem);
         // The any-node need: a room on the overflow volume is charged there cold, never netted over a warm slot on the hot store.
         let cold_need = needs.scratch_need;
         let (mut spill, mut hot_spare) = (None, None);
@@ -6081,10 +6119,10 @@ impl JobEngine {
                         .map_err(|msg| (msg, claims.free_needed_bytes(&node.host, needs.exclude_key, m.need, m.effective_avail, m.slice_budget, m.floor))),
                 );
                 if let Err((msg, free_needed)) = mem_res {
-                    let mut b = if let Some(owner) = booked_mem_owner.as_deref().filter(|_| m.effective_avail < m.base_avail) {
+                    let mut b = if let Some(owner) = booked_mem.owner().filter(|_| m.effective_avail < m.base_avail) {
                         let outside_gb = m.effective_avail / crate::BYTES_PER_GIB;
                         QueueBlocker::for_node(
-                            format!("memory_admission: {} has {outside_gb} GB outside the {booked_mem_gb} GB memory booking held by {owner}, under this job's ask ({msg})", node.host),
+                            format!("memory_admission: {} has {outside_gb} GB outside the {} GB memory booking held by {owner}, under this job's ask ({msg})", node.host, booked_mem.gb),
                             &node.host, min_cores, 0, blocking_jobs.clone(),
                         )
                     } else {
@@ -6357,7 +6395,7 @@ impl JobEngine {
     }
 
     /// A job's own speed floor (`placement.min_core_speed_milli`, recorded in its extra), in thousandths; none when unset or 0.
-    fn own_floor_milli(extra: &BTreeMap<String, Value>) -> Option<u32> {
+    pub(crate) fn own_floor_milli(extra: &BTreeMap<String, Value>) -> Option<u32> {
         extra.get("min_core_speed_milli").and_then(Value::as_u64).filter(|&v| v > 0).map(|v| u32::try_from(v).unwrap_or(u32::MAX))
     }
 
@@ -6454,24 +6492,16 @@ impl JobEngine {
             let Some(node) = nodes.get(host) else {
                 return Placement::blocked(QueueBlocker::bare("pinned_host_not_found", Some(host.to_owned()), min_cores));
             };
-            let pinned = if let Some(req_exec) = needs.executor.filter(|s| !s.is_empty()) {
-                if !Self::node_matches_executor(&self.config, node, Some(req_exec)) {
-                    Err(QueueBlocker::bare(
-                        format!("pinned_host_executor_mismatch: host '{}' does not belong to executor '{req_exec}'", node.host),
-                        Some(host.to_owned()),
-                        min_cores,
-                    ))
-                } else {
-                    match requirement_blocker(node) {
-                        Some(blocker) => Err(blocker),
-                        None => self.evaluate_node_with_needs(store, node, actor, min_cores, max_cores, land_priority, priority, needs),
-                    }
-                }
-            } else {
-                match requirement_blocker(node) {
+            let pinned = match needs.executor {
+                Some(req_exec) if !req_exec.is_empty() && !Self::node_matches_executor(&self.config, node, Some(req_exec)) => Err(QueueBlocker::bare(
+                    format!("pinned_host_executor_mismatch: host '{}' does not belong to executor '{req_exec}'", node.host),
+                    Some(host.to_owned()),
+                    min_cores,
+                )),
+                _ => match requirement_blocker(node) {
                     Some(blocker) => Err(blocker),
                     None => self.evaluate_node_with_needs(store, node, actor, min_cores, max_cores, land_priority, priority, needs),
-                }
+                },
             };
             let pin_stall = match &pinned {
                 Ok(_) if self.preferred_pin_respects_calm(snapshot) && !self.is_local_process_node(node) => {
@@ -6568,7 +6598,7 @@ impl JobEngine {
         // skips a node past the runq bound until its patience ends, then places as any job with a note.
         let p0_land_gate = priority == "p0" && needs.land_work;
         // placement.gate_io_pressure_max_pct (crate::gate_calm): a p0 land gate reads I/O stall against its own, higher
-        // bar, and a kind that hardly writes its own (placement.write_light_io_max_pct); memory and every other job keep
+        // bar, and a kind that hardly writes its own (write_rate::LIGHT_IO_MAX_PCT); memory and every other job keep
         // placement.admit_io_pressure_max_pct.
         let io_bar = self.io_bar(snapshot, priority, &needs);
         let bar_words = stall_words(io_bar, stall_bar, p0_land_gate);
@@ -6584,11 +6614,10 @@ impl JobEngine {
             let tier = |land: bool, p: &str| (u8::from(!land), crate::priority_rank(p));
             let mine = tier(land_priority || needs.land_work, priority);
             let live = self.live_job_ids(snapshot);
-            let keeps_none = self.keeps_none(snapshot);
             for j in live.iter(snapshot) {
-                let Some(h) = j.pin_host.as_deref().filter(|_| self.pin_hard(snapshot, j.strict, &j.extra)) else { continue };
+                let Some(h) = j.pin_host.as_deref().filter(|_| self.pin_hard(j.strict, &j.extra)) else { continue };
                 if j.job_id == needs.exclude_key || j.state != JobState::Accepted || j.assigned_host.is_some() { continue; }
-                if keeps_none && !self.lands(j) { continue; }
+                if !self.lands(j) { continue; }
                 let waited = now.saturating_sub(j.queued_ms);
                 if j.queued_ms == 0 || waited < drain.patience_ms || drain.ended(waited) { continue; }
                 if tier(j.land_priority || self.job_class(j) != "bulk", &j.priority) > mine { continue; }
@@ -6598,7 +6627,7 @@ impl JobEngine {
                 hold.pins += 1;
                 hold.cores = hold.cores.saturating_add(j.min_cores.max(1));
                 let takes_booking = snapshot.bookings.on(h).iter().any(|b| job_draws_booking(b, j));
-                hold.asks.push(PinAsk { cores: j.min_cores.max(1), takes_land: self.job_takes_land_reserve(j), takes_booking, project: j.project.clone() });
+                hold.asks.push(PinAsk { cores: j.min_cores.max(1), takes_land: self.serves_first(j), takes_booking });
                 hold.disk = hold.disk.saturating_add(self.scratch_need_on(snapshot, j, h));
             }
         }
@@ -6718,7 +6747,8 @@ impl JobEngine {
                                 let queued = release.and_then(|(free, required, speed)| {
                                     self.release_wait_s(snapshot, &n.host, free, required, speed, needs.exclude_key, now as f64 / 1000.0)
                                 }).map(|(w, _)| w);
-                                let wait = queued.unwrap_or_else(|| reserves.land_floor_wait_s.max(needs.waited_s) as f64);
+                                let wait = queued.map_or_else(|| (reserves.land_floor_wait_s.max(needs.waited_s)) as f64,
+                                    |w| w.max(needs.waited_s as f64));
                                 Some((n.host.clone(), wait, run, queued.is_some()))
                             }).min_by(|a, b| (a.1 + a.2).total_cmp(&(b.1 + b.2)));
                             (best, at_floor.len())
@@ -6811,11 +6841,13 @@ impl JobEngine {
                 refusals.push(b);
                 continue;
             }
+            let io_settle_cap_ms = io_settle_ms.saturating_mul(2);
             if io_settle_ms > 0 && stalls.is_empty() && !self.is_local_process_node(node) {
                 if let Some(io) = node.io_pressure_full_pct.filter(|p| p.is_finite() && *p > io_bar / 2.0) {
                     let others: Vec<&str> = calm_hosts.iter().map(String::as_str).filter(|h| *h != node.host).collect();
                     let started = self.newest_start_ms(snapshot, &node.host, needs.exclude_key, now);
-                    if let Some(at) = started.filter(|at| !others.is_empty() && now.saturating_sub(*at) < io_settle_ms) {
+                    if let Some(at) = started.filter(|at| !others.is_empty() && now.saturating_sub(*at) < io_settle_ms
+                            && needs.waited_s < io_settle_cap_ms / 1000) {
                         let b = QueueBlocker::bare(format!(
                             "{} reads I/O {} (past half of {bar_words}) and started a job {} s ago: one start per placement.io_settle_s {} s lets its reading show that start while {} reads calm",
                             node.host, format_stall_pct(io), now.saturating_sub(at) / 1000, io_settle_ms / 1000, others.join(", "),
@@ -6934,10 +6966,9 @@ impl JobEngine {
         } else {
             eligible.iter().collect()
         };
-        let gain = snapshot.settings.get(SPILL_FINISH_GAIN).or_else(|| self.config.extra.get(SPILL_FINISH_GAIN)).and_then(spill_finish_gain).unwrap_or(DEFAULT_SPILL_FINISH_GAIN);
         let open: Vec<&Candidate> = ranked.iter().copied().filter(|c| {
             c.spill_lpc <= 0.0 || !ranked.iter().any(|p| p.spill_lpc < c.spill_lpc && p.lpc_hundredths < c.spill_lpc
-                && !c.finish_s.zip(p.finish_s).is_some_and(|(there, here)| there < here * (1.0 - gain)))
+                && !c.finish_s.zip(p.finish_s).is_some_and(|(there, here)| there < here * (1.0 - SPILL_FINISH_GAIN)))
         }).collect();
         let kept_back: Vec<(String, f64)> = ranked.iter().filter(|c| !open.is_empty() && !open.iter().any(|o| o.host == c.host))
             .filter_map(|c| Some((c.host.clone(), c.finish_s?))).collect();
@@ -7062,11 +7093,11 @@ impl JobEngine {
                     .then_with(|| b.host.cmp(&a.host))
             }).unwrap_or(&best);
             let busier = choose(false);
-            let pick = if self.pack_sleepable_last(snapshot) { choose(true) } else { busier };
+            let pick = choose(true);
             let packed = pack && (pick.spill_lpc < best.spill_lpc || (pick.spill_lpc == best.spill_lpc && pick.lpc_hundredths > best.lpc_hundredths));
             let note = if pick.host != busier.host {
                 Some(format!(
-                    "near-tie: {}'s work {:.3} and {}'s {:.3} are within placement.rank_tie_margin {} of {}'s {:.3}; placement.pack_sleepable_last keeps {} free to sleep (class {}, {:.0}% used; {} {:.0}% used)",
+                    "near-tie: {}'s work {:.3} and {}'s {:.3} are within placement.rank_tie_margin {} of {}'s {:.3}; {} stays free to sleep (class {}, {:.0}% used; {} {:.0}% used)",
                     pick.host, pick.work, busier.host, busier.work, margin, best.host, best.work, busier.host, busier.spill_lpc, busier.lpc_hundredths, pick.host, pick.lpc_hundredths
                 ))
             } else if pick.host == best.host {
@@ -7140,7 +7171,7 @@ impl JobEngine {
             let words = if short > 0 { format!(" ({short} cores short)") } else { String::new() };
             (there < here).then(|| format!("{} in {} s on {cores} cores: {rule}{words}", node.host, there.ceil()))
         }).collect());
-        let kept_back = (!kept_back.is_empty() && !kept_back.iter().any(|(h, _)| *h == pick.host)).then(|| format!("overflow kept back ({SPILL_FINISH_GAIN} {gain}): {}",
+        let kept_back = (!kept_back.is_empty() && !kept_back.iter().any(|(h, _)| *h == pick.host)).then(|| format!("overflow kept back (not {:.0}% sooner): {}", SPILL_FINISH_GAIN * 100.0,
             kept_back.iter().map(|(h, s)| format!("{h} in {} s", s.ceil())).collect::<Vec<_>>().join(", ")));
         let sooner = (!sooner.is_empty()).then(|| format!("sooner but refused: {}", sooner.join(", ")));
         let refused = (land && (!refusals.is_empty() || !unmet_all.is_empty())).then(|| {
@@ -7165,9 +7196,8 @@ impl JobEngine {
         Placement::selected(pick.host.clone(), pick.fit.clone(), note, calm)
     }
 
-    /// Cores busy in `node`'s last reading that a land gate gets back without waiting for the next one: what live
-    /// borrowers hold of its land reserve's lent cores (reserve_yield_round takes them back once the gate waits short
-    /// there), the whole claim of a job already yielding, and the cores of attempts that ended there since the reading.
+    /// Cores busy in `node`'s last reading that a land gate gets back without waiting for the next one: the whole claim of a
+    /// job already yielding, and the cores of attempts that ended there since the reading.
     fn land_gives_back(&self, snap: &StoreSnapshot, node: &NodeRecord) -> u32 {
         let host = node.host.as_str();
         let live_ids = self.live_job_ids(snap);
@@ -7175,9 +7205,7 @@ impl JobEngine {
             .filter(|j| matches!(j.state, JobState::Dispatched | JobState::Running) && j.assigned_host.as_deref() == Some(host))
             .map(|j| {
                 let yielding = j.extra.get(crate::reserves::YIELD_KEY).is_some_and(|y| y.get("attempt").and_then(Value::as_str) == j.current_attempt_id.as_deref());
-                if yielding { return j.allocated_cores; }
-                self.loans_of(snap, j).filter(|(h, _, _)| h == host)
-                    .and_then(|(_, kinds, _)| kinds.get(&crate::reserves::Kind::Land).copied()).unwrap_or(0)
+                if yielding { j.allocated_cores } else { 0 }
             }).sum();
         live.saturating_add(Self::ended_since_reading(snap, node)).min(node.total_cores)
     }
@@ -7231,7 +7259,7 @@ impl JobEngine {
         let snap = store.snapshot();
         let floor_of = |j: &JobRecord| j.extra.get("min_core_speed_milli").and_then(Value::as_u64).filter(|&f| f > 0);
         let patience_ms = gcfg.timing_patience_s.saturating_mul(1000);
-        let land_gate = |j: &JobRecord| !(self.pin_hard(snap, j.strict, &j.extra) && j.pin_host.is_some()) && (j.land_priority || self.job_class(j) != "bulk")
+        let land_gate = |j: &JobRecord| !(self.pin_hard(j.strict, &j.extra) && j.pin_host.is_some()) && (j.land_priority || self.job_class(j) != "bulk")
             && (j.extra.contains_key(WALL_KEY) || floor_of(j).is_some());
         // The queue's head gate holds, the one waiting longest; one past its patience ends the hold rather than hand it to
         // the next.
@@ -7374,9 +7402,9 @@ impl JobEngine {
     /// which a smaller grant meets as admission counts a job's use past its grant as given back. First what each job
     /// uses past its grant, most first: its scope is held to its grant (`Executor::hold_attempt`, x
     /// `node_runner::hold_percent_per_core`). Then grants move toward their claim (their own least,
-    /// job.grant_release_floor_cores, a gate's width; a principal's size and an exact ask keep theirs), most room
-    /// first. At most placement.gate_reclaim_max_cores a round; never a stop, a requeue, a job a reserve is stopping,
-    /// land, p0 or quiet work. Each hold is recorded on the job (gate_calm::RECLAIM_KEY) and the gate
+    /// grant_release_floor_cores, a gate's width; a principal's size and an exact ask keep theirs), most room first. At
+    /// most placement.gate_reclaim_max_cores a round; never a stop, a requeue, a job a reserve is stopping, land, p0 or
+    /// quiet work. Each hold is recorded on the job (gate_calm::RECLAIM_KEY) and the gate
     /// (gate_calm::RECLAIMED_FOR_KEY), and the gate's runq read nets out the use it took until the node's next reading
     /// (`gate_held_back`). -> (the kept node while the gate needs anything there, whether any job was held).
     fn gate_reclaim_round(&self, moment_s: f64) -> (Option<String>, bool) {
@@ -7514,31 +7542,12 @@ impl JobEngine {
 
     /// Claim the cores a running attempt grows to, before its node is asked without the store lock: no start takes them
     /// meanwhile. `return_grow` gives them back when the node refuses or answers too late.
-    fn claim_grow(&self, store: &mut dyn FabStore, job_id: &str, cores: u32, why: Option<&str>, extra_borrow: Option<(&BTreeMap<crate::reserves::Kind, u32>, bool)>) -> Result<ClaimedGrow, FabError> {
+    fn claim_grow(&self, store: &mut dyn FabStore, job_id: &str, cores: u32, why: Option<&str>) -> Result<ClaimedGrow, FabError> {
         const TOUCHED: [&str; 3] = [crate::reserves::BORROW_KEY, "claimed_cores", "grant_move_why"];
         let gate_min = self.gate_minimum(store.snapshot());
         let job = store.snapshot_mut().jobs.get_mut(job_id).ok_or_else(|| FabError::not_found(format!("job '{job_id}' not found")))?;
         let grow = ClaimedGrow { attempt: job.current_attempt_id.clone(), held: job.allocated_cores, cores, extra: TOUCHED.map(|k| (k, job.extra.get(k).cloned())) };
         Self::apply_grant_resize(job, cores, None, gate_min);
-        if let (Some((added, add_least)), Some(host)) = (extra_borrow, job.assigned_host.clone()) {
-            use crate::reserves::{borrow_doc, borrow_of, BORROW_KEY};
-            let (mut kinds, mut least) = borrow_of(&job.extra)
-                .filter(|(h, _, _)| *h == host)
-                .map(|(_, k, l)| (k, l))
-                .unwrap_or_default();
-            let mut room = cores.saturating_sub(kinds.iter().filter(|(k, _)| !k.whole_node()).map(|(_, n)| *n).sum::<u32>());
-            for (&kind, &n) in added {
-                let take = n.min(room);
-                if take > 0 {
-                    *kinds.entry(kind).or_default() += take;
-                    room -= take;
-                }
-            }
-            least |= add_least;
-            if !kinds.is_empty() {
-                job.extra.insert(BORROW_KEY.to_owned(), borrow_doc(&host, &kinds, least));
-            }
-        }
         if let Some(why) = why {
             job.extra.insert("claimed_cores".to_owned(), json!(cores));
             job.extra.insert("grant_move_why".to_owned(), json!(why));
@@ -7651,17 +7660,13 @@ impl JobEngine {
     fn build_memory_props(&self, extra: &BTreeMap<String, Value>, node: Option<&NodeRecord>, tmp: Option<&crate::job_tmp::JobTmp>) -> Vec<String> {
         let ask = Self::extract_u64_extra(extra, "memory_ask_bytes", "memory_bytes")
             .or_else(|| extra.get("memory_bytes").and_then(Value::as_u64));
-        let hot_in_ram = if extra.contains_key("hot_in_ram") {
-            extra.get("hot_in_ram").and_then(Value::as_bool)
-        } else if extra.contains_key("mountinfo_path") { None } else { Some(false) };
         node_runner::memory_props(&MemoryPropsDoc {
-            root: self.config.data_dir.clone(), hot_in_ram,
-            mountinfo_path: extra.get("mountinfo_path").and_then(Value::as_str).map(PathBuf::from),
+            // The probe reads the store's file system on the node itself (crate::probe).
+            hot_in_ram: extra.get("hot_in_ram").and_then(Value::as_bool).unwrap_or_else(|| node.is_some_and(crate::node_gc::memory_backed)),
             memory_bytes_asked: ask,
             isolated_memory_bytes: Self::isolated_memory_on(extra, node),
             tmp_tmpfs_mb: tmp.map(|t| t.ram_mb + t.cache.as_ref().map_or(0, |c| c.mb)).or_else(|| node.and_then(declared_tmp_tmpfs_mb)).or_else(|| extra.get("tmp_tmpfs_mb").and_then(Value::as_u64)).or(Some(0)),
             unsandboxed: requirements::effective_unsandboxed(extra),
-            user_manager: requirements::effective_user_manager(extra),
             ..MemoryPropsDoc::default()
         })
     }
@@ -7727,7 +7732,7 @@ impl JobEngine {
     }
 
     /// Whether a job's grant can shrink for an outranking waiter: the grants `outranked_room` shrinks, a whole kind's apart (a core range whose least,
-    /// at least job.grant_release_floor_cores, is under its most; never an exact ask). A reserve lends such work the part of
+    /// at least grant_release_floor_cores, is under its most; never an exact ask). A reserve lends such work the part of
     /// its grant above its least (crate::reserves).
     fn shrinkable(&self, policy: &GrantReleasePolicy, land_priority: bool, min_cores: u32, max_cores: u32, strict: bool, extra: &BTreeMap<String, Value>) -> bool {
         let ask = self.grant_ask(policy, land_priority, min_cores, max_cores, strict, extra);
@@ -7770,9 +7775,8 @@ impl JobEngine {
     }
 
     fn young_pregate(&self, snap: &StoreSnapshot, job: &JobRecord, now: u64) -> bool {
-        let max_age_s = self.live_setting(snap, PREGATE_BUMP_MAX_AGE).and_then(Value::as_u64).unwrap_or(DEFAULT_PREGATE_BUMP_MAX_AGE_S);
         let started = job.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).map_or(now, |a| a.started_ms);
-        max_age_s > 0 && now.saturating_sub(started) <= max_age_s.saturating_mul(1000) && self.under_bump_max(snap, job)
+        now.saturating_sub(started) <= PREGATE_BUMP_MAX_AGE_S * 1000 && self.under_bump_max(snap, job)
             && self.kind_needs(snap, job).stop == Stop::Young && Self::stoppable(&self.grant_policy(snap), job.pin_host.as_deref(), job.land_priority, &job.priority, job.min_cores, job.max_cores, job.strict, &job.extra)
     }
 
@@ -7825,12 +7829,15 @@ impl JobEngine {
             .unwrap_or(ts_ms as f64 / 1000.0);
         let docker_grow = extra.get("docker").and_then(Value::as_bool) == Some(true)
             && extra.get(CORES_UNASKED_KEY).and_then(Value::as_bool) != Some(true);
+        let ever_shrunk = allocated_cores < placed
+            || extra.get("grant_shrunk").and_then(Value::as_bool) == Some(true)
+            || extra.get("grant_min_seen").and_then(Value::as_u64).is_some_and(|m| (m as u32) < placed);
         if let Ok(mut states) = self.grant_states.lock() {
             states.insert(job_id.to_owned(), RunningJobGrantState {
                 ask, granted: Some(allocated_cores), claim_placed: Some(placed), claim_ceiling: None, idle_floor: 0,
                 claim_core_s: None, claim_since_s: Some(now_s), running_since_s: Some(now_s),
                 grant_by: None, unmetered: Vec::new(), docker_metered: false, docker_grow,
-                unused_grow: grant_release::UnusedGrowState::default(),
+                unused_grow: grant_release::UnusedGrowState::default(), ever_shrunk,
             });
         }
         if let Ok(mut fh) = self.freed_hosts.lock() { fh.0.insert(job_id.to_owned(), host.to_owned()); }
@@ -7939,7 +7946,8 @@ impl JobEngine {
     }
 
     /// Feed `LOOKUP_SH` output into live `node_runner::NodeRunnerClaims` and the single durable disk-claim path.
-    pub fn apply_lookup_output(&self, output: &str) -> Result<(String, BTreeMap<String, LookupObservation>), FabError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn apply_lookup_output(&self, output: &str) -> Result<(String, BTreeMap<String, node_runner::LookupObservation>), FabError> {
         let (boot, obs) = self.memory_claims.lock().map_err(|_| FabError::internal("memory claims lock poisoned"))?.apply_lookup_output(output)?;
         if let Ok(mut guard) = self.store.lock() {
             let mut updated = false;
@@ -7999,11 +8007,9 @@ impl JobEngine {
         live_in(&self.config.extra, snap, key)
     }
 
-    /// The percent of `host`'s threads an elastic grant leaves idle: its own placement.admit_idle_floor_pcts word, else
-    /// placement.admit_idle_floor_pct.
-    fn idle_floor_pct(&self, snap: &StoreSnapshot, host: &str) -> f64 {
-        self.live_setting(snap, IDLE_FLOOR_PCTS).and_then(|v| parse_idle_floors(v).ok()).and_then(|floors| floors.get(host).copied())
-            .map_or_else(|| self.live_or(snap, IDLE_FLOOR_PCT, self.config.admit_idle_floor_pct), f64::from)
+    /// The percent of `host`'s threads an elastic grant leaves idle: placement.admit_idle_floor_pct.
+    fn idle_floor_pct(&self, snap: &StoreSnapshot) -> f64 {
+        self.live_or(snap, IDLE_FLOOR_PCT, self.config.admit_idle_floor_pct)
     }
 
     /// A number config.set holds now (judged as it was set), else what fabd started with.
@@ -8017,7 +8023,7 @@ impl JobEngine {
         use crate::job_tmp::{self, Ask, JobTmp, Learned, Room, Rules};
         let snap = store.snapshot();
         let never = if self.is_local_process_node(node) { Some("the node's executor mounts none") }
-            else if !sandboxed || needs.tmp_ask.user_manager { Some("no sandbox mounts one for it") }
+            else if !sandboxed { Some("no sandbox mounts one for it") }
             else if needs.tmp_ask.filled { Some("an attempt of this job filled its RAM tmp") }
             else if needs.kind.tmp == job_kinds::Tmp::Disk { Some("its kind takes it on disk (job.kinds tmp)") } else { None };
         let hold_ms = self.live_setting(snap, job_tmp::FULL_HOLD_S).and_then(Value::as_u64).unwrap_or(job_tmp::DEFAULT_FULL_HOLD_S).saturating_mul(1000);
@@ -8040,18 +8046,21 @@ impl JobEngine {
         let mut tmp = job_tmp::choose(&rules,
             &Ask { stated_bytes, grant_bytes: needs.mem_ask.max(needs.mem_need), learned, never },
             &Room { declared_mb, ram_bytes: node.memory_total_bytes, held_mb, free, limit_bytes });
+        if needs.tmp_ask.pnpm {
+            tmp.test_packages(node_runner::DEFAULT_JOB_TMP_MIN_MB, free.is_some() && node.memory_total_bytes > 0);
+        }
         // Its project's folder in this node's memory gets what its tmp leaves; a job held to a limit of its own has none.
-        if sandboxed && !needs.tmp_ask.user_manager && !self.is_local_process_node(node) && limit_bytes.is_none() {
+        if sandboxed && !self.is_local_process_node(node) && limit_bytes.is_none() {
             let room_mb = free.map_or(0, |r| (r.bytes / compiler_use::MIB).saturating_sub(tmp.ram_mb));
             tmp.cache = needs.finish.filter(|_| room_mb > 0).and_then(|f| crate::cache_ram::CacheRam::of(snap, f.project, room_mb));
         }
         tmp
     }
 
-    /// Whether this ask's pin binds hard (pin_binds_hard, placement.verb_pin_is_preference live): every placement reader
+    /// Whether this ask's pin binds hard (pin_binds_hard): every placement reader
     /// of a pin's strictness reads it here, so a verb pin is one preference everywhere.
-    pub fn pin_hard(&self, snap: &StoreSnapshot, strict: bool, extra: &BTreeMap<String, Value>) -> bool {
-        pin_binds_hard(strict, extra, verb_pin_soft(&snap.settings, Some(&self.config.extra)))
+    pub fn pin_hard(&self, strict: bool, extra: &BTreeMap<String, Value>) -> bool {
+        pin_binds_hard(strict, extra)
     }
 
     /// When the newest live job on `host` (other than `exclude_key`) started: its attempt's start, or `now` for one
@@ -8068,15 +8077,14 @@ impl JobEngine {
             .max()
     }
 
-    /// The I/O stall `host` is judged by in place of the one its probe read, with the small synced write's wait: the second-most stalled job's (`next_job_stall`), while its hot disk answers small synced writes quickly (placement.disk_stall_fsync_ms).
+    /// The I/O stall `host` is judged by in place of the one its probe read, with the small synced write's wait: the second-most stalled job's (`next_job_stall`), while its hot disk answers small synced writes quickly (DISK_STALL_FSYNC_MS).
     pub(crate) fn one_jobs_stall(&self, snap: &StoreSnapshot, host: &str, answer: &crate::probe::RemoteAnswer, now_ms: u64) -> Option<(f64, f64)> {
         let next = answer.io_next_job_pct.filter(|_| answer.stall_source.as_deref() == Some("fab"))?;
         if answer.io_pressure_full_pct? <= next { return None; }
-        let bar = self.live_setting(snap, DISK_STALL_FSYNC_MS).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(DEFAULT_DISK_STALL_FSYNC_MS);
         let bars = overflow_bars(&self.config.extra, self.config.reading_max_age_ms, snap);
-        if bar <= 0.0 || bars.file.is_empty() { return None; }
+        if bars.file.is_empty() { return None; }
         let (fsync_ms, _) = recent_fsync(&bars, &format!("{host}:{}", answer.hot_disk_mount.as_deref()?), now_ms).ok()?;
-        (fsync_ms <= bar).then_some((next, fsync_ms))
+        (fsync_ms <= DISK_STALL_FSYNC_MS).then_some((next, fsync_ms))
     }
 
     /// placement.admit_io_pressure_max_pct as it stands now: the value config.set wrote (validated 0..=100 there), else
@@ -8086,6 +8094,16 @@ impl JobEngine {
         self.live_setting(snap, "placement.admit_io_pressure_max_pct").and_then(Value::as_f64)
             .filter(|f| f.is_finite() && (0.0..=100.0).contains(f))
             .unwrap_or(self.config.admit_io_pressure_max_pct)
+    }
+
+    /// Whether `host` read stalled or busy at the end of an attempt that ran there, by the same bars placement refuses at ([`Self::stall_bar`], `placement.max_cpu_pressure_some_pct`).
+    fn box_busy_at_end(snap: &StoreSnapshot, started: &BTreeMap<String, Value>, host: &str) -> bool {
+        let Some(node) = snap.nodes.get(host) else { return false };
+        let bar = |k: &str, d: f64| live_in(started, snap, k).and_then(Value::as_f64)
+            .filter(|f| f.is_finite() && (0.0..=100.0).contains(f)).unwrap_or(d);
+        node_busy_at_end(node, bar("placement.admit_io_pressure_max_pct", DEFAULT_ADMIT_IO_PRESSURE_MAX_PCT),
+            bar("placement.admit_io_pressure_max_pct", DEFAULT_ADMIT_IO_PRESSURE_MAX_PCT),
+            bar("placement.max_cpu_pressure_some_pct", DEFAULT_MAX_CPU_PRESSURE_SOME_PCT))
     }
 
     /// Per node, the scratch a job of `key` whose `target` is a warm slot needs there when the slot its lease takes (`next_slots`) nets it under the any-node figure `cold` (ScratchBook::scratch_need_on); a node not in the map pays `cold`.
@@ -8132,7 +8150,7 @@ impl JobEngine {
         read(COLD_BUILD_KEY).unwrap_or(0).max(read("scratch_need_bytes").unwrap_or(0)).max(job.scratch_bytes)
     }
 
-    fn net_rule(&self, snap: &StoreSnapshot) -> Option<compiler_use::NetRule> {
+    fn net_rule(&self, snap: &StoreSnapshot) -> compiler_use::NetRule {
         compiler_use::NetRule::read(|k| self.live_setting(snap, k))
     }
 
@@ -8166,15 +8184,14 @@ impl JobEngine {
     /// (`growth_charge`, placement.disk_claim_measured): up at once for a job that outgrew its claim, by no more than
     /// node.expected_disk_gb, down once its readings settle, the difference in `given_up`.
     fn charged_disk(&self, snap: &StoreSnapshot, job: &JobRecord, slots: Option<&crate::probe::SlotNow>, now: u64) -> DiskClaim {
-        let credit_leases = self.credits_leases(snap);
-        let lease = Self::lease_of(job).filter(|l| credit_leases || !l.no_terms);
+        let lease = Self::lease_of(job);
         let mut c = Self::disk_claim_of(job, lease.as_ref(), slots);
         c.unpaid = c.claim;
         c.given_up = slot_pick::unsure_gave_up(job, lease.is_some());
         let mut written = 0;
         if self.live_setting(snap, CREDITS_WRITTEN).and_then(Value::as_bool).unwrap_or(DEFAULT_CREDITS_WRITTEN) {
             let df_at = job.assigned_host.as_deref().and_then(|h| snap.nodes.get(h)).and_then(crate::probe::SlotNow::of).map(|s| s.at_ms);
-            c.unpaid = self.unpaid_disk(job, &c, lease.as_ref(), credit_leases, self.net_rule(snap), df_at, now);
+            c.unpaid = self.unpaid_disk(job, &c, lease.as_ref(), self.net_rule(snap), df_at, now);
             written = self.fresh_room(job, df_at, now).saturating_add(match (&lease, c.slot_now) { (Some(l), Some(held)) => held.saturating_sub(l.lease_bytes), _ => 0 });
         }
         if job.state == JobState::Running && self.live_setting(snap, MEASURED_CLAIM).and_then(Value::as_bool).unwrap_or(DEFAULT_MEASURED_CLAIM) {
@@ -8202,20 +8219,16 @@ impl JobEngine {
             .filter(|l| job.current_attempt_id.as_deref() == Some(l.attempt.as_str()))
     }
 
-    fn credits_leases(&self, snap: &StoreSnapshot) -> bool {
-        self.live_setting(snap, CREDITS_LEASES).and_then(Value::as_bool).unwrap_or(DEFAULT_CREDITS_LEASES)
-    }
-
     /// What a live job still needs of the hot disk (placement.disk_claim_credits_written): its basis less what it
     /// already wrote, never under 0 and never over its claim.
     #[allow(clippy::too_many_arguments)]
-    fn unpaid_disk(&self, job: &JobRecord, c: &DiskClaim, lease: Option<&SlotLease>, credit_leases: bool, net: Option<compiler_use::NetRule>, df_at: Option<u64>, now: u64) -> u64 {
+    fn unpaid_disk(&self, job: &JobRecord, c: &DiskClaim, lease: Option<&SlotLease>, net: compiler_use::NetRule, df_at: Option<u64>, now: u64) -> u64 {
         let room = self.fresh_room(job, df_at, now);
         let written = room.saturating_add(c.slot_now.unwrap_or(0));
         let target = if lease.is_some() { ScratchTarget::LeasedSlot } else { ScratchTarget::ColdRoom };
         // A room's p90 is of what runs held at their end: raised as the claim is (NetRule::margin_pct).
         let p90 = self.scratch_book.lock().ok().and_then(|book| book.kind_p90(&Self::kind_key(job), target))
-            .map(|p| net.filter(|_| target == ScratchTarget::ColdRoom).map_or(p, |r| r.raised(p)));
+            .map(|p| if target == ScratchTarget::ColdRoom { net.raised(p) } else { p });
         let ask = (job.extra.get("scratch_explicit").and_then(Value::as_bool) == Some(true))
             .then(|| job.extra.get("scratch_ask_bytes").and_then(Value::as_u64)).flatten().filter(|&a| a > 0);
         let basis = match p90 {
@@ -8227,7 +8240,6 @@ impl JobEngine {
                     let grown = c.slot_now.map_or(0, |held| held.saturating_sub(l.lease_bytes));
                     let left = |claim: u64| claim.saturating_sub(room.saturating_add(grown));
                     return match (ask, c.slot_now) {
-                        _ if !credit_leases => c.claim,
                         (Some(ask), Some(held)) => left(l.terms.need(0, l.cold, l.lease_bytes, held)).max(ask.saturating_sub(written)).min(c.claim),
                         _ => left(c.claim),
                     };
@@ -8363,8 +8375,8 @@ impl JobEngine {
     /// judged it by the slot it expected this lease to take (`scratch_by_host`); the lease is the fact. `disk_claim_of`
     /// credits these terms only against the slot as the node probe reads it now. Once per attempt. When the book has no
     /// warm figure for its kind or its family, its placed claim is a build from nothing, slot included, so what the
-    /// slot does not hold of it is all it may still write; none with that off. True when it changed.
-    fn record_slot_lease(&self, job: &mut JobRecord, attempt: &str, obs: &DiskObservation, credit_leases: bool) -> bool {
+    /// slot does not hold of it is all it may still write. True when it changed.
+    fn record_slot_lease(&self, job: &mut JobRecord, attempt: &str, obs: &DiskObservation) -> bool {
         let Some(lease_bytes) = obs.lease_bytes.filter(|_| obs.target_kind == "slot") else { return false };
         if job.extra.get(SLOT_LEASE_KEY).and_then(|n| n.get("attempt")).and_then(Value::as_str) == Some(attempt) { return false; }
         let Some(host) = job.assigned_host.clone() else { return false };
@@ -8374,7 +8386,6 @@ impl JobEngine {
         let key = Self::slot_key(job);
         let known = self.scratch_book.lock().ok().and_then(|b| b.slot_terms(&key, &host));
         let no_terms = known.is_none();
-        if no_terms && !credit_leases { return false; }
         let terms = known.unwrap_or(compiler_use::SlotTerms { room: 0, growth: cold.saturating_sub(lease_bytes).min(need), full: 0 });
         job.extra.insert(SLOT_LEASE_KEY.to_owned(), json!(SlotLease { attempt: attempt.to_owned(), lease_bytes, terms, cold, ask, no_terms }));
         true
@@ -8397,7 +8408,7 @@ impl JobEngine {
     /// past its keep and claims (`hot_spare`) holds the slot's growth as the scratch book learned it, else a slot on the
     /// overflow volume. Any other job may take a slot that stands idle (SpillTarget::Idle, placement.spill_idle_warm): in place
     /// one the node's probe read idle (`idle_folders`), the emptiest whose refill fits; with no reading, a
-    /// slot holding job.target_slot_closest_min_pct of the kind's own, and the runner reads each slot under its lease.
+    /// slot holding SLOT_CLOSEST_MIN_PCT of the kind's own, and the runner reads each slot under its lease.
     fn spill_target(&self, snap: &StoreSnapshot, job: &JobRecord, host: &str, hot_spare: Option<u64>, slot: Option<&WarmNeed>) -> SpillTarget {
         if !matches!(CargoTarget::for_job(job), CargoTarget::Warm { .. }) { return SpillTarget::Cold; }
         let terms = || self.scratch_book.lock().ok()?.slot_terms(&Self::slot_key(job), host);
@@ -8405,7 +8416,7 @@ impl JobEngine {
         if self.job_class(job) == "bulk" {
             if !self.live_setting(snap, SPILL_IDLE_WARM).and_then(Value::as_bool).unwrap_or(DEFAULT_SPILL_IDLE_WARM) { return SpillTarget::Cold; }
             let in_place = hot_spare.zip(terms()).and_then(|(spare, t)| {
-                let guess = || slot.map(|w| w.held).filter(|&h| h > 0).unwrap_or_else(|| (t.full.saturating_mul(node_runner::slot_closest_min_pct(&self.config)) / 100).max(1));
+                let guess = || slot.map(|w| w.held).filter(|&h| h > 0).unwrap_or_else(|| (t.full.saturating_mul(node_runner::SLOT_CLOSEST_MIN_PCT) / 100).max(1));
                 let idle = Self::idle_folders(snap, job, host).unwrap_or_else(|| vec![guess()]);
                 idle.into_iter().map(|held| (t.slot_bytes(held, held), held)).find(|&(b, _)| b <= spare).map(|(hot_bytes, held)| SpillTarget::Idle { hot_bytes, held })
             });
@@ -8505,7 +8516,7 @@ impl JobEngine {
     /// program family's prior, when past its ask; a kind with no figure at all pays node.expected_disk_gb
     /// (placement.scratch_unseen_floor), never only its ask; placement.learned_scratch off charges the ask. An ask the
     /// submitter stated (`explicit`) stands over the family prior and the unseen floor (SCRATCH_ASK_STANDS). An ask it did
-    /// not state is charged by builds from nothing first (`ScratchBook::net_scratch`, placement.scratch_net_percentile). No
+    /// not state is charged by builds from nothing first (`ScratchBook::net_scratch`). No
     /// ask, stated or not, stands over what placement.learned_claim_runs such runs of its own kind wrote, raised by the
     /// margin: a job that needs more runs under another kind.
     fn scratch_need_for(&self, key: &KindKey, ask: u64, cu: CompilerUse, explicit: bool) -> Result<ScratchNeed, FabError> {
@@ -8513,16 +8524,22 @@ impl JobEngine {
         let (floor_on, ask_stands, net) = self.store.lock().ok().map(|g| {
             let on = |k: &str, default: bool| self.live_setting(g.snapshot(), k).and_then(Value::as_bool).unwrap_or(default);
             (on(SCRATCH_UNSEEN_FLOOR, DEFAULT_SCRATCH_UNSEEN_FLOOR), on(SCRATCH_ASK_STANDS, DEFAULT_SCRATCH_ASK_STANDS), self.net_rule(g.snapshot()))
-        }).unwrap_or((DEFAULT_SCRATCH_UNSEEN_FLOOR, DEFAULT_SCRATCH_ASK_STANDS, Some(compiler_use::NetRule::default())));
+        }).unwrap_or((DEFAULT_SCRATCH_UNSEEN_FLOOR, DEFAULT_SCRATCH_ASK_STANDS, compiler_use::NetRule::default()));
         let stands = explicit && ask > 0 && ask_stands;
-        let (admission, known, learned) = {
+        let (admission, known, learned, wrote) = {
             let book = self.scratch_book.lock().map_err(|_| FabError::internal("scratch book lock poisoned"))?;
             (book.admission_scratch(key, ask, cu, !stands), book.knows_scratch(key, cu),
-                net.filter(|_| learned_scratch_on).and_then(|rule| book.net_scratch(key, cu, &rule))
-                    .filter(|n| !stands || matches!(n, compiler_use::NetScratch::Kind { proven: true, .. })))
+                learned_scratch_on.then(|| book.net_scratch(key, cu, &net)).flatten()
+                    .filter(|n| !stands || matches!(n, compiler_use::NetScratch::Kind { proven: true, .. })),
+                (learned_scratch_on && stands).then(|| book.family_most(key, cu, SCRATCH_ASK_FAMILY_RUNS)).flatten().filter(|&most| past_most(most) < ask))
         };
-        // Only runs whose room was read while they ran prove that: one that cleans up ends holding little.
-        let ask = match learned { Some(compiler_use::NetScratch::Kind { bytes, proven: true }) => ask.min(bytes), _ => ask };
+        // Only runs whose room was read while they ran prove that: one that cleans up ends holding little. A stated ask
+        // its program's runs never came near is charged by them.
+        let ask = match (&learned, wrote) {
+            (Some(compiler_use::NetScratch::Kind { bytes, proven: true }), _) => ask.min(*bytes),
+            (_, Some(most)) => past_most(most),
+            _ => ask,
+        };
         let unseen_floor = (learned_scratch_on && !known && floor_on && !stands)
             .then(|| self.disk_policy.lock().map(|g| g.expected_disk_gb).unwrap_or(self.config.disk_policy.expected_disk_gb).saturating_mul(crate::BYTES_PER_GIB))
             .filter(|&floor| floor > ask);
@@ -8536,11 +8553,11 @@ impl JobEngine {
             (ask, None, false)
         };
         Ok(match learned {
-            None => ScratchNeed { ask, need, family, unseen, cold_build: need },
+            None => ScratchNeed { ask, need, family, unseen, cold_build: need, wrote },
             // Its own builds from nothing say what it writes.
-            Some(compiler_use::NetScratch::Kind { bytes, proven }) => ScratchNeed { ask, need: if proven { bytes.max(ask) } else { need.max(bytes) }, family: None, unseen: false, cold_build: need.max(bytes) },
+            Some(compiler_use::NetScratch::Kind { bytes, proven }) => ScratchNeed { ask, need: if proven { bytes.max(ask) } else { need.max(bytes) }, family: None, unseen: false, cold_build: need.max(bytes), wrote: None },
             Some(compiler_use::NetScratch::Prior { bytes, of }) =>
-                ScratchNeed { ask, need: bytes.max(ask), family: (bytes > ask).then_some(of), unseen: false, cold_build: need.max(bytes) },
+                ScratchNeed { ask, need: bytes.max(ask), family: (bytes > ask).then_some(of), unseen: false, cold_build: need.max(bytes), wrote },
         })
     }
 
@@ -8553,6 +8570,7 @@ impl JobEngine {
     /// Where a job's disk claim came from, as its record and a disk refusal name it.
     fn claim_source(need: &ScratchNeed, ask: u64) -> String {
         if let Some(fam) = &need.family { format!("family p90 {fam}") } else if need.unseen { "unseen kind: node.expected_disk_gb".to_owned() }
+        else if need.wrote.is_some() { CLAIM_FAMILY_MOST.to_owned() }
         else if ask > need.ask { "kind end use under its ask".to_owned() }
         else if need.need > ask { "kind end use".to_owned() } else { "ask".to_owned() }
     }
@@ -8712,6 +8730,9 @@ impl JobEngine {
         Ok(())
     }
 
+    /// `fab job top`'s reading of a running attempt ([`Executor::attempt_top`]); it waits out the sample, so no lock is held.
+    pub(crate) fn attempt_top(&self, attempt_id: &str, sample_s: f64) -> Result<Option<Value>, FabError> { self.executor.attempt_top(attempt_id, sample_s) }
+
     pub fn busy_of(&self, job_id: &str) -> Option<f64> {
         let all = self.cpu_samples.lock().ok()?;
         grant_release::window_rate(all.get(job_id)?)
@@ -8732,7 +8753,8 @@ impl JobEngine {
         }
     }
 
-    /// Record a live CPU usage sample for `job_id` (the `job.cpu_sample` RPC) into the busy window `sample_busy` keeps.
+    /// Inject a CPU reading into the same busy window as the live observer.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_job_cpu_sample(&self, job_id: &str, when_s: f64, cpu_usec: u64, running_since_s: Option<f64>) -> Result<(), FabError> {
         let policy = {
             let guard = self.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
@@ -8817,7 +8839,7 @@ impl JobEngine {
                 .find(|(r, id, _, h)| *r <= rank && h == host && id != job_id)
                 .map(|(_, id, p, _)| format!("{id} ({p}) reclaiming its least on {host}")));
         // The waiter whose wait stops a growth past the placed grant there, and the cause it counts under. One of equal urgency
-        // that has cores held on another node waits for those; one that waited long (placement.hold_after_wait_s) and holds none
+        // that has cores held on another node waits for those; one that waited long (reserves::HOLD_AFTER_WAIT_S) and holds none
         // stops no growth, or it would keep every node's jobs small for a turn that comes on one node.
         let waiter_first = |host: &str, rank: usize| waiters.iter()
             .find(|(r, _, _, hosts, held)| hosts.iter().any(|h| h == host) && (*r < rank || *r == rank && match held { WaiterHold::On(h) => h == host, WaiterHold::Nowhere => true, WaiterHold::WaitedLong => false }))
@@ -8880,7 +8902,6 @@ impl JobEngine {
                 }) { return false; }
                 let Some(running) = guard.snapshot().jobs.get(job_id) else { return false };
                 let (host, held, rank) = (running.assigned_host.clone().unwrap_or_default(), running.allocated_cores, crate::priority_rank(&running.priority));
-                let mut extra_borrow: Option<(BTreeMap<crate::reserves::Kind, u32>, bool)> = None;
                 if mv.direction == GrantDirection::Grow {
                     // A reserve is stopping this job, or a waiter that outranks it is reclaiming on its node or keeps what comes free there: never grow back.
                     if running.extra.contains_key(crate::reserves::YIELD_KEY) || reclaiming.get(&host).is_some_and(|&r| r < rank)
@@ -8911,24 +8932,16 @@ impl JobEngine {
                             mv.cores = fit;
                         }
                     }
-                    if let Some(gr) = guard.snapshot().jobs.get(job_id).and_then(|j| self.grow_room_plan(guard.as_ref(), j, Some(now_mono_s))) {
-                        if gr.cores < mv.cores {
-                            let fit = gr.cores.max(held);
-                            eprintln!("fabd: grant round: GROW {job_id} on {host} clamped from {} to {fit} cores: its node has room for {} beside its other claims and by what it reads free ({})", mv.cores, gr.cores, mv.why);
+                    if let Some(room) = guard.snapshot().jobs.get(job_id).and_then(|j| self.grow_room(guard.as_ref(), j, Some(now_mono_s))) {
+                        if room < mv.cores {
+                            let fit = room.max(held);
+                            eprintln!("fabd: grant round: GROW {job_id} on {host} clamped from {} to {fit} cores: its node has room for {} beside its other claims and by what it reads free ({})", mv.cores, room, mv.why);
                             if fit <= held {
                                 *held_back.entry("node full").or_default() += 1;
                                 return false;
                             }
                             mv.why = format!("{}; clamped to {fit} by its node's room", mv.why);
                             mv.cores = fit;
-                        }
-                        let delta = mv.cores.saturating_sub(gr.base_cores.max(held));
-                        if delta > 0 && gr.land_lent + gr.project_lent > 0 {
-                            let added = crate::reserves::attribute(delta, &[
-                                (crate::reserves::Kind::Land, gr.land_lent),
-                                (crate::reserves::Kind::Project, gr.project_lent),
-                            ]);
-                            if !added.is_empty() { extra_borrow = Some((added, gr.borrowed_least)); }
                         }
                     }
                 }
@@ -8954,8 +8967,7 @@ impl JobEngine {
                     return true;
                 }
                 let held_for_gate = att_id.as_deref().is_some_and(|aid| guard.snapshot().jobs.get(job_id).is_some_and(|j| Self::held_for_gate(j, aid)));
-                let borrow_ref = extra_borrow.as_ref().map(|(k, l)| (k, *l));
-                let Ok(grow) = self.claim_grow(guard.as_mut(), job_id, mv.cores, Some(&mv.why), borrow_ref) else { return false };
+                let Ok(grow) = self.claim_grow(guard.as_mut(), job_id, mv.cores, Some(&mv.why)) else { return false };
                 drop(guard);
                 let answer = att_id.as_deref().map_or(Ok(mv.cores), |aid| self.resize_or_hold(held_for_gate, aid, mv.cores));
                 let Ok(mut guard) = self.store.lock() else { return false };
@@ -8995,9 +9007,8 @@ impl JobEngine {
         type Holder = (u32, String, Option<String>, u32, u32, usize, bool);
         type HoldersByHost = BTreeMap<String, Vec<Holder>>;
         // Per waiter, the nodes it may reclaim on (None: any it is short on).
-        type Allowed = BTreeMap<String, Option<BTreeSet<String>>>;
         let short_less = |id: &str, host: &str, short: u32| short.saturating_sub(returned.get(&(host.to_owned(), id.to_owned())).copied().unwrap_or(0));
-        let (mut waits, mut by_host, allowed): (Vec<(String, ClaimWait)>, HoldersByHost, Allowed) = {
+        let (mut waits, mut by_host): (Vec<(String, ClaimWait)>, HoldersByHost) = {
             let Ok(guard) = self.store.lock() else { return (BTreeMap::new(), false) };
             let snap = guard.snapshot();
             let grants = self.grant_policy(snap);
@@ -9025,41 +9036,7 @@ impl JobEngine {
                     }
                 }
             }
-            let reserves = self.reserves_policy(snap);
-            let now = now_ms();
-            let allowed = waits.iter().filter(|(_, w)| !w.land).map(|(id, w)| (id.clone(), snap.jobs.get(id).and_then(|j| {
-                // The floors that can seat it (what its project's own work there leaves of the floor covers its least), by expected
-                // finish: the floor's yield (none once this round's returns cover it) plus its wall there.
-                let floors: Vec<(&String, u32)> = reserves.floors().iter()
-                    .filter(|r| r.owns(&w.project) && r.cores.saturating_sub(self.project_claims_on_host(snap, &r.host, r, id).1) >= w.least)
-                    .filter_map(|r| w.shorts.iter().find(|s| s.host == r.host).map(|s| (&s.host, s.cores)))
-                    .collect();
-                if floors.is_empty() { return None; }
-                let key = Self::kind_key(j);
-                let of = FinishOf { project: &j.project, repo: &j.repo, kind: Some(&key.kind), family: key.family.as_deref(), tests: key.tests.as_deref(), follow: false, wall_s: None, bound: false, retry: false };
-                let lean = self.family_lean(snap, &of, self.rank_by_finish_all(snap));
-                let speed_of = |host: &str| {
-                    let declared = snap.nodes.get(host).and_then(|n| n.catalog_speed_milli).filter(|&c| c > 0).unwrap_or(1000);
-                    self.measured_speed_now(snap, host, now).map_or(f64::from(declared), |m| f64::from(declared) * m.factor) / 1000.0
-                };
-                let cap = |host: &str| j.max_cores.min(snap.nodes.get(host).map_or(j.max_cores, |n| n.total_cores)).max(1);
-                let floor_finish = floors.iter().filter_map(|(h, n)| {
-                    let wait = if short_less(id, h, *n) == 0 { 0.0 } else { reserves.yield_s(crate::reserves::Kind::Project) as f64 };
-                    self.finish_wall_s(snap, &of, lean, h, cap(h), speed_of(h)).map(|(wall, _)| wait + wall)
-                }).min_by(f64::total_cmp);
-                let mut ok: BTreeSet<String> = floors.iter().map(|(h, _)| (*h).clone()).collect();
-                for Short { host: h, cores: n, .. } in &w.shorts {
-                    if ok.contains(h) { continue; }
-                    let speed = speed_of(h);
-                    let Some((wait, freed)) = self.release_wait_s(snap, h, w.least.saturating_sub(*n), w.least, speed, id, now as f64 / 1000.0) else { continue };
-                    let there = self.finish_wall_s(snap, &of, lean, h, freed.min(cap(h)), speed).map(|(wall, _)| wait + wall);
-                    if let (Some(there), Some(floor)) = (there, floor_finish) {
-                        if there < floor { ok.insert(h.clone()); }
-                    }
-                }
-                Some(ok)
-            }))).collect();
-            (waits, by_host, allowed)
+            (waits, by_host)
         };
         waits.sort_by(|a, b| a.1.rank.cmp(&b.1.rank).then(a.1.line_since_ms.cmp(&b.1.line_since_ms)).then(a.0.cmp(&b.0)));
         let room_on = |by_host: &BTreeMap<String, Vec<Holder>>, host: &str, rank: usize, uncovered_only: bool| -> u32 {
@@ -9069,14 +9046,13 @@ impl JobEngine {
         for (id, w) in waits {
             // What it was given on `host` since its short there was measured: a later short is net of the rest.
             let asked = |host: &str| w.asked.get(host).copied().unwrap_or(0);
-            let may = |host: &str| allowed.get(&id).and_then(Option::as_ref).is_none_or(|ok| ok.contains(host));
             // Land work takes what there is on the node it holds; where that cannot seat it and nothing was asked there yet, a
             // node whose shrinks seat it at once goes first, as for any other job.
             let held = w.hold_host().filter(|_| w.land).map(|s| (s.host.clone(), short_less(&id, &s.host, s.reclaim), s.reclaim_uncovered_only, s.reclaim));
             let stays = held.as_ref().is_some_and(|(h, n, uo, raw)| asked(h) > 0 || (*raw > 0 && (*n == 0 || room_on(&by_host, h, w.rank, *uo) >= *n)));
             let held = held.map(|(h, n, uo, _)| (h, n, uo));
             let pick = if stays { held } else {
-                w.shorts.iter().filter(|s| !reclaiming.contains_key(&s.host) && may(&s.host))
+                w.shorts.iter().filter(|s| !reclaiming.contains_key(&s.host))
                     .map(|s| (s.host.clone(), short_less(&id, &s.host, s.reclaim), s.reclaim_uncovered_only))
                     .filter(|(h, n, uo)| *n > 0 && room_on(&by_host, h, w.rank, *uo) >= n.saturating_sub(asked(h)))
                     .min_by_key(|(h, n, _)| (w.hold.as_ref().is_none_or(|held| held.host != *h), *n, h.clone()))
@@ -9141,9 +9117,8 @@ impl JobEngine {
     /// past its record's yield_s to the node's persisted attempt as well. -> whether any cores moved.
     fn reserve_yield_round(&self, moment_s: f64, now: u64, returned: &mut BTreeMap<(String, String), u32>) -> bool {
         use crate::reserves::{Kind, YIELD_KEY};
-        // `own`: the cores of its own project's floor here under its grant (`own_floor_cores`), no reserve's loan.
         // `past_width`: it gives back below the width a gate keeps (placement.gate_keeps_width), down to its stated least.
-        struct Loan { job: String, att: Option<String>, kinds: BTreeMap<Kind, u32>, least: bool, restartable: bool, own: u32, held: u32, started: u64, running: bool, yielding: Option<(String, u64)>, past_width: bool }
+        struct Loan { job: String, att: Option<String>, kinds: BTreeMap<Kind, u32>, least: bool, restartable: bool, held: u32, started: u64, running: bool, yielding: Option<(String, u64)>, past_width: bool }
         let (policy, grants, max_age_s, mut loans, needs, guaranteed_blocked_set, mut freed, woke, sent_back, booking_lacks) = {
             let Ok(guard) = self.store.lock() else { return false };
             let snap = guard.snapshot();
@@ -9156,26 +9131,12 @@ impl JobEngine {
             let yielding_of = |j: &JobRecord| j.extra.get(YIELD_KEY).filter(|y| y.get("attempt").and_then(Value::as_str) == j.current_attempt_id.as_deref())
                 .map(|y| (y.get("kind").and_then(Value::as_str).unwrap_or("").to_owned(), y.get("sent_ms").and_then(Value::as_u64).unwrap_or(0)));
             for j in live.iter(snap).filter(|j| matches!(j.state, JobState::Dispatched | JobState::Running)) {
-                let Some((host, mut kinds, least)) = self.loans_of(snap, j) else { continue };
+                let Some((host, kinds, least)) = crate::reserves::borrow_of(&j.extra) else { continue };
                 if j.assigned_host.as_deref() != Some(host.as_str()) { continue; }
-                // Its own project's floor here covers the first of its cores: only the rest is lent (in Kind::ALL order, as
-                // placement attributes them), and a stop would take the floor's cores too. A game still covers the whole grant.
-                let own = self.own_floor_cores(snap, &policy, &host, j);
-                if own > 0 {
-                    let mut over = kinds.iter().filter(|(k, _)| !k.whole_node()).map(|(_, n)| *n).sum::<u32>()
-                        .saturating_sub(j.allocated_cores.saturating_sub(own));
-                    for k in Kind::ALL.into_iter().filter(|k| !k.whole_node()) {
-                        let Some(n) = kinds.get_mut(&k) else { continue };
-                        let back = over.min(*n);
-                        (*n, over) = (*n - back, over - back);
-                    }
-                    kinds.retain(|_, n| *n > 0);
-                    if kinds.is_empty() { continue; }
-                }
-                let restartable = least && own == 0 && self.restartable(snap, j);
+                let restartable = least && self.restartable(snap, j);
                 let started = j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).map_or(now, |a| a.started_ms);
                 let yielding = yielding_of(j);
-                loans.entry(host).or_default().push(Loan { job: j.job_id.clone(), att: j.current_attempt_id.clone(), kinds, least, restartable, own, held: j.allocated_cores, started, running: j.state == JobState::Running, yielding, past_width: false });
+                loans.entry(host).or_default().push(Loan { job: j.job_id.clone(), att: j.current_attempt_id.clone(), kinds, least, restartable, held: j.allocated_cores, started, running: j.state == JobState::Running, yielding, past_width: false });
             }
             // A game's hold covers what runs there already, not only what borrowed from it since: a job placed before the game
             // began left no borrow record, so nothing shrank or stopped it. One fab may stop becomes the game's loan for this
@@ -9193,7 +9154,7 @@ impl JobEngine {
                     }
                     let started = j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).map_or(now, |a| a.started_ms);
                     list.push(Loan { job: j.job_id.clone(), att: j.current_attempt_id.clone(), kinds: BTreeMap::from([(Kind::Game, j.allocated_cores)]), least: true,
-                        restartable: true, own: 0, held: j.allocated_cores, started, running: j.state == JobState::Running, yielding: yielding_of(j), past_width: false });
+                        restartable: true, held: j.allocated_cores, started, running: j.state == JobState::Running, yielding: yielding_of(j), past_width: false });
                 }
                 let going = |l: &&Loan| l.yielding.is_some();
                 let need_of = |id: &str| here.iter().find(|j| j.job_id == id).map_or(0, |j| Self::memory_need_of(j));
@@ -9227,7 +9188,6 @@ impl JobEngine {
                 e.2 = e.2.min(who.map_or(now, |(_, since)| since));
                 if short > e.0 { (e.0, e.1) = (short, who.map(|(id, _)| id.to_owned())); }
             };
-            let floors = policy.floors().to_vec();
             // Admission by the reading counts every grant whole where it has none, so before a fresh fabd's first probe the
             // short it states is claims, not use, and nothing is taken back for it. A node still unread once fabd is older
             // than a reading may be (placement.reading_max_age_ms) goes by its claims: its owner never waits for a probe
@@ -9239,9 +9199,6 @@ impl JobEngine {
                 for (id, w) in waits.iter() {
                     if !snap.jobs.get(id).is_some_and(|j| j.state == JobState::Accepted && j.assigned_host.is_none()) { continue; }
                     if let Some(s) = w.hold_host().filter(|s| w.land_reserve && !unread(&s.host)) { want(&s.host, Kind::Land, s.cores, Some((id, w.line_since_ms))); }
-                    for r in floors.iter().filter(|r| r.owns(&w.project) && !unread(&r.host)) {
-                        if let Some(s) = w.shorts.iter().find(|s| s.host == r.host) { want(&s.host, Kind::Project, s.cores, Some((id, w.line_since_ms))); }
-                    }
                 }
             }
             for (host, list) in &loans {
@@ -9301,15 +9258,10 @@ impl JobEngine {
                     let bump = self.young_pregate(snap, j, now);
                     // The width a gate keeps (placement.gate_keeps_width) yields here (`past_width`): a core range is enough.
                     if !bump && !Self::elastic_range(&grants, &Self::core_ask_of(j.land_priority, j.min_cores, j.max_cores, j.strict, &j.extra)) { continue; }
-                    // Its own project's floor here is its, not the land reserve's: only the cores past it are lent, and a job with a
-                    // floor under it gives them back by a shrink, never a stop.
-                    let own = self.own_floor_cores(snap, &policy, &host, j);
-                    let lent = j.allocated_cores.saturating_sub(own);
-                    if lent == 0 { continue; }
                     let started = j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).map_or(now, |a| a.started_ms);
                     let yielding = yielding_of(j);
-                    loans.entry(host).or_default().push(Loan { job: j.job_id.clone(), att: j.current_attempt_id.clone(), kinds: BTreeMap::from([(Kind::Land, lent)]),
-                        least: own == 0, restartable: bump, own, held: j.allocated_cores, started, running: j.state == JobState::Running, yielding, past_width: !bump });
+                    loans.entry(host).or_default().push(Loan { job: j.job_id.clone(), att: j.current_attempt_id.clone(), kinds: BTreeMap::from([(Kind::Land, j.allocated_cores)]),
+                        least: true, restartable: bump, held: j.allocated_cores, started, running: j.state == JobState::Running, yielding, past_width: !bump });
                 }
             }
             // A waiter's short was read by the free-core count from the node's reading; where that reading predates the end of
@@ -9324,7 +9276,7 @@ impl JobEngine {
             let mut guaranteed_blocked_set: BTreeSet<(String, Kind)> = BTreeSet::new();
             if self.admit_by_measured(snap) {
                 for ((host, kind), (_, who, _)) in &needs {
-                    if !matches!(kind, Kind::Land | Kind::Project) { continue; }
+                    if *kind != Kind::Land { continue; }
                     let (Some(node), Some(waiter)) = (snap.nodes.get(host), who.as_deref().and_then(|id| snap.jobs.get(id))) else { continue };
                     let measured = Self::reading_age(&self.config, node, now).is_ok()
                         && node.measured_idle_pct.is_some_and(|p| p.is_finite())
@@ -9337,8 +9289,7 @@ impl JobEngine {
                     let node_res = Self::node_reserve_threads(node).min(node.total_cores);
                     let disk_calm = node.io_pressure_full_pct.is_some_and(|p| p.is_finite() && p <= stall_bar);
                     let threads_lent = if disk_calm { crate::reserves::lendable(node_res, 0.0, policy.share(Kind::Threads)) } else { 0 };
-                    let land_res = if self.job_takes_land_reserve(waiter) { 0 } else { self.land_reserve_unused(snap, host, &waiter.job_id, false).0.min(node.total_cores) };
-                    let keep = node_res.saturating_sub(threads_lent).saturating_add(sched).min(node.total_cores).max(land_res);
+                    let keep = node_res.saturating_sub(threads_lent).saturating_add(sched).min(node.total_cores);
                     let booked = snap.bookings.holding(host, now).filter(|b| !job_draws_booking(b, waiter))
                         .filter_map(|b| b.booked_cores().map(|c| self.undrawn_cores(snap, b, u32::try_from(c).unwrap_or(node.total_cores))))
                         .fold(0, u32::saturating_add);
@@ -9364,8 +9315,7 @@ impl JobEngine {
                     if let (Some(why), Some(att)) = (sent_back.get(&l.job), l.att.clone()) { stops.push((l.job.clone(), att, kind, why.clone(), None)); }
                 }
             }
-            // A single waiter may own both land and a project floor. Game loans overlay
-            // the entire original grant, so any confirmed shrink also reduces game demand.
+            // Game loans overlay the entire original grant, so any confirmed shrink also reduces game demand.
             let credit = who.as_ref().map(|id| (host.clone(), id.clone()));
             let paid = if kind.whole_node() {
                 mine.iter().map(|l| l.kinds[&kind].saturating_sub(l.held)).sum()
@@ -9373,8 +9323,8 @@ impl JobEngine {
                 credit.as_ref().and_then(|key| returned.get(key)).copied().unwrap_or(0)
             };
             let mut need = need.saturating_sub(paid);
-            // A waiter's short (land, a project floor) counts cores freed since the reading as busy: they are its already.
-            if matches!(kind, Kind::Land | Kind::Project) {
+            // A waiter's short counts cores freed since the reading as busy: they are its already.
+            if kind == Kind::Land {
                 if let Some(f) = freed.get_mut(&host) { let take = (*f).min(need); (*f, need) = (*f - take, need - take); }
             }
             if need == 0 { continue; }
@@ -9389,13 +9339,12 @@ impl JobEngine {
             let mut left = need.saturating_sub(mine.iter().filter(|l| pending(l)).map(|l| l.held).sum());
             mine.retain(|l| !pending(l));
             let age_cap_ms = policy.age_cap_s(kind, max_age_s).map(|s| s.saturating_mul(1000));
-            // A waiting job (land, a project floor's owner) starts only once its whole short is free: a stop that cannot seat
-            // it loses the borrower's work and starts nothing. Taking back what it can is for an owner with no job waiting (a
-            // game, a booking), whose load is the need.
+            // A waiting job starts only once its whole short is free: a stop that cannot seat it loses the borrower's work and
+            // starts nothing. Taking back what it can is for an owner with no job waiting (a game, a booking), whose load is
+            // the need.
             let owner_first = age_cap_ms.is_none() && who.is_none();
             let mut stops_for = if kind == Kind::Booking { booking_lacks.get(&host).copied().unwrap_or(0) } else { u32::MAX };
-            // A game or interactive loan covers the whole grant, but only that owner may stop a strict gate or take its
-            // own project floor. Other owners sharing the record can only shrink such work, even on legacy least loans.
+            // A game or interactive loan covers the whole grant, but only that owner may stop a strict gate. Other owners sharing the record can only shrink such work, even on legacy least loans.
             let lent_least = |l: &Loan| l.least && (kind.whole_node() || l.restartable);
             let age = |l: &Loan| now.saturating_sub(l.started);
             let waited = who.as_ref().map(|_| now.saturating_sub(since));
@@ -9405,11 +9354,9 @@ impl JobEngine {
                 let states = self.grant_states.lock().ok()?;
                 let st = states.get(&l.job).filter(|st| st.grant_by.is_none())?;
                 let (least, _) = grant_release::core_range(&st.ask, &grants)?;
-                // A job over its own floor gives back the cores past it by a shrink, not a stop, so the width a gate keeps
-                // (job.gate_keeps_width) yields to the floor: the stop it replaces took the whole grant. So does a pre-gate past
-                // the train's bump age (`past_width`): a shrink to its least is all the train may take, and the width alone would
-                // give it nothing.
-                let width = if l.own > 0 || l.past_width { 0 } else { grant_release::protected_width(st, &grants) };
+                // The width a gate keeps (job.gate_keeps_width) yields where a pre-gate is past the train's bump age
+                // (`past_width`): a shrink to its least is all the train may take, and the width alone would give it nothing.
+                let width = if l.past_width { 0 } else { grant_release::protected_width(st, &grants) };
                 Some(least.max(grants.grant_release_floor_cores).max(width))
             };
             // Each running loan's shrink room: down to its least, at most what this reserve lent it. Game loans stop whole
@@ -9475,7 +9422,7 @@ impl JobEngine {
                 rem_cover = rem_cover.saturating_sub(my_cover);
             }
             if left > 0 && cover < remaining {
-                eprintln!("fabd: reserve yield: {host}'s {} reserve stays short {left} of {need} cores: its borrowers can give back only {cover} (shrinks, and stops of work fab may stop under placement.preempt_max_age_s and placement.pregate_bump_max_age_s)", kind.word());
+                eprintln!("fabd: reserve yield: {host}'s {} reserve stays short {left} of {need} cores: its borrowers can give back only {cover} (shrinks, and stops of work fab may stop under placement.preempt_max_age_s, and of pre-gates under {PREGATE_BUMP_MAX_AGE_S} s old)", kind.word());
             }
         }
         // Mark each stop on its job before it is sent: the job keeps its claim until that attempt ends.
@@ -9573,87 +9520,54 @@ impl JobEngine {
             .map(|j| j.allocated_cores).sum()
     }
 
-    /// One of a project floor's owner jobs waits short of cores on `host` (its claim wait): the floor lends nothing new there.
-    fn project_waits_on(&self, host: &str, row: &crate::reserves::ProjectReserve) -> bool {
-        self.claim_waits.lock().is_ok_and(|w| w.values().any(|w| row.owns(&w.project) && w.shorts.iter().any(|s| s.host == host)))
-    }
-
-    /// The owner's (allocated, guaranteed) claims on `host`, excluding the ask under consideration.
     /// The cores outranked grants have given back to waiting job `job_id` on `host` (`wait_credit`): what admission credits
     /// an exact ask short by the reading.
     fn reclaimed_for(&self, job_id: &str, host: &str) -> u32 {
         self.wait_credit.lock().map_or(0, |a| a.get(&(job_id.to_owned(), host.to_owned())).copied().unwrap_or(0))
     }
 
-    /// The cores of its own project's floors on `host` (placement.reserves project records) that `job`'s grant holds as their
-    /// owner, never as another reserve's borrower: the floors' cores less what its project's jobs there that started before it
-    /// hold (earliest attempt first, then job id), at most its grant. The yield round lends and takes back only the rest.
-    fn own_floor_cores(&self, snap: &StoreSnapshot, policy: &crate::reserves::Policy, host: &str, job: &JobRecord) -> u32 {
-        let floor = policy.floors().iter().filter(|r| r.host == host && r.owns(&job.project)).fold(0u32, |n, r| n.saturating_add(r.cores));
-        if floor == 0 { return 0; }
-        let order = |j: &JobRecord| (j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).map_or(u64::MAX, |a| a.started_ms), j.job_id.clone());
-        let mine = order(job);
-        let live = self.live_job_ids(snap);
-        let before = live.iter(snap)
-            .filter(|j| j.job_id != job.job_id && j.assigned_host.as_deref() == Some(host) && j.project == job.project && order(j) < mine)
-            .fold(0u32, |n, j| n.saturating_add(j.allocated_cores));
-        floor.saturating_sub(before).min(job.allocated_cores)
-    }
-
-    fn project_claims_on_host(&self, snap: &StoreSnapshot, host: &str, row: &crate::reserves::ProjectReserve, exclude: &str) -> (u32, u32) {
-        let (gate_min, policy) = (self.gate_minimum(snap), self.grant_policy(snap));
-        let live = self.live_job_ids(snap);
-        live.iter(snap).filter(|j| j.job_id != exclude && j.assigned_host.as_deref() == Some(host) && row.owns(&j.project))
-            .fold((0u32, 0u32), |(held, guaranteed), j| (held.saturating_add(j.allocated_cores), guaranteed.saturating_add(self.guaranteed_of(snap, j, gate_min, &policy))))
-    }
-
     /// Wave 2 D: what the land and p0 jobs waiting short on `host` ask to be kept there: the leasts of those
-    /// that keep their cores there (`core_hold`), added up. The land reserve grows to it while they wait, so no new work but
-    /// land work takes the cores they wait for, and lends nothing new (live case 5: the reserve sized by what gates book).
+    /// that keep their cores there (`core_hold`), added up, so no new work but land work takes the cores they wait for.
     /// `first_only`: only a land job at a reserve priority (`ClaimWait::land_first`), what land work below it yields to.
-    /// With placement.land.hold_max_s 0, the largest least of those least short there.
     /// `long`: the hold of a job that waited long (`waited_long`) and is as urgent as `rank` or more so.
-    fn land_hold_on(&self, policy: &crate::reserves::Policy, host: &str, exclude: &str, first_only: bool, rank: usize) -> LandHold {
+    fn land_hold_on(&self, host: &str, exclude: &str, first_only: bool, rank: usize) -> LandHold {
         let Ok(waits) = self.claim_waits.lock() else { return LandHold::default() };
         let mine = waits.iter().filter(|(_, w)| if first_only { w.land_first } else { w.land_reserve || if w.land_first { w.rank < rank } else { w.rank <= rank && w.hold.is_some() } })
             .filter(|(id, _)| id.as_str() != exclude).map(|(_, w)| w);
-        if policy.land_hold_max_s == 0 {
-            return LandHold { cores: mine.filter(|w| (w.land_reserve || w.land_first) && w.least_short().is_some_and(|s| s.host == host)).map(|w| w.least).max().unwrap_or(0), ..LandHold::default() };
-        }
         mine.filter_map(|w| w.hold.as_ref().filter(|h| h.host == host).map(|h| (w.land_reserve, h))).fold(LandHold::default(), |sum, (land, h)| LandHold {
             cores: sum.cores.saturating_add(if land { h.cores } else { 0 }), long: sum.long.saturating_add(if land { 0 } else { h.cores }), past_floor: sum.past_floor || h.past_floor,
             fill_ms: match (sum.fill_ms, h.fill_ms) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) },
         })
     }
 
-    /// Whether `job`, neither land nor p0 work, has waited past placement.hold_after_wait_s, so that it keeps the cores that
-    /// come free on one node. A strict pin has its own hold, and background work never keeps cores from other work.
-    fn waits_long(&self, policy: &crate::reserves::Policy, job: &JobRecord, now: u64) -> bool {
-        policy.hold_after_wait_s > 0 && policy.land_hold_max_s > 0 && job.waited_ms(now) / 1000 >= policy.hold_after_wait_s && !self.serves_first(job)
-            && crate::priority_rank(&job.priority) <= crate::priority_rank(crate::DEFAULT_JOB_PRIORITY) && (policy.keeps_none || !Self::pinned(job))
+    /// Whether `job`, neither land nor p0 work, has waited past reserves::HOLD_AFTER_WAIT_S, so that it keeps the cores that
+    /// come free on one node. Background work never keeps cores from other work.
+    fn waits_long(&self, job: &JobRecord, now: u64) -> bool {
+        job.waited_ms(now) / 1000 >= crate::reserves::HOLD_AFTER_WAIT_S && !self.serves_first(job)
+            && crate::priority_rank(&job.priority) <= crate::priority_rank(crate::DEFAULT_JOB_PRIORITY)
     }
 
     fn pinned(job: &JobRecord) -> bool { job.strict && job.pin_host.is_some() }
 
     /// Whether `job` waited long (`waits_long`) and no other such job keeps any cores now: one hold in the whole pool, so the
     /// work turned away starts on the other nodes.
-    fn waited_long(&self, snap: &StoreSnapshot, policy: &crate::reserves::Policy, job: &JobRecord, now: u64) -> bool {
+    fn waited_long(&self, snap: &StoreSnapshot, job: &JobRecord, now: u64) -> bool {
         // A pin has one node to wait for, so its hold stands in the way of the holds there alone.
         let one_node = |j: &JobRecord, h: &str| !(Self::pinned(j) || Self::pinned(job)) || Self::pinned(job) && job.pin_host.as_deref() == Some(h);
-        self.waits_long(policy, job, now) && !self.live_job_ids(snap).iter(snap).any(|j| j.job_id != job.job_id && j.state == JobState::Accepted && !self.serves_first(j)
+        self.waits_long(job, now) && !self.live_job_ids(snap).iter(snap).any(|j| j.job_id != job.job_id && j.state == JobState::Accepted && !self.serves_first(j)
             && j.extra.get(CORE_HOLD_KEY).and_then(|v| CoreHold::deserialize(v).ok())
-                .is_some_and(|h| h.host.as_deref().is_some_and(|on| one_node(j, on)) && (Self::pinned(j) || now.saturating_sub(h.since_ms) / 1000 < policy.land_hold_max_s)))
+                .is_some_and(|h| h.host.as_deref().is_some_and(|on| one_node(j, on)) && (Self::pinned(j) || now.saturating_sub(h.since_ms) / 1000 < crate::reserves::LAND_HOLD_MAX_S)))
     }
 
     /// The one node whose freed cores stay with `job`, a land or p0 job this pass refused (or one that waited long:
     /// `waited_long`, on the node expected to free its least first, and only one that does within the time), for at most
-    /// placement.land.hold_max_s from its first hold. The node it holds stays while the job could still start there once
+    /// reserves::LAND_HOLD_MAX_S from its first hold. The node it holds stays while the job could still start there once
     /// cores come free (`pin_can_drain`, its hot disk, and this pass refused it there by a rule running jobs' ends lift);
     /// a change of node keeps the start of the first hold. Else the node expected to finish it first: its running jobs' ends (or
     /// placement.land.floor_wait_estimate_s) plus its run there; with no learned wall the one it is least short on, ties by
     /// name. The node kept calm for a land gate goes before both.
     ///
-    /// Land work below a reserve priority holds on at most placement.land.hold_normal_nodes nodes together.
+    /// Land work below a reserve priority holds no node.
     /// Jobs go in dispatch order, so what is held already is held for jobs before this one: beside them it takes a node only
     /// if the node is expected to free the sum within the time left, else the next one. It is asked again only when more is
     /// held before it than when it took the node (an estimate that lapses moves nobody).
@@ -9662,10 +9576,10 @@ impl JobEngine {
     fn core_hold(&self, store: &dyn FabStore, job: &JobRecord, shorts: &[Short], refused: &[(Option<String>, String, u32)], least: u32, past_floor: bool, now: u64) -> CoreHoldNow {
         let snap = store.snapshot();
         let policy = self.reserves_policy(snap);
-        let (max_s, first) = (policy.land_hold_max_s, self.land_first_job(job));
+        let max_s = crate::reserves::LAND_HOLD_MAX_S;
         let land = self.serves_first(job);
-        if max_s == 0 || !land && !self.waited_long(snap, &policy, job, now) { return CoreHoldNow::default(); }
-        let key = crate::reserves::LAND_HOLD_MAX_KEY;
+        let open = !land || self.land_first_job(job);
+        if self.wins_its_cores(snap, job) || !land && !self.waited_long(snap, job, now) { return CoreHoldNow::default(); }
         let prior = job.extra.get(CORE_HOLD_KEY).and_then(|v| CoreHold::deserialize(v).ok());
         let since_ms = prior.as_ref().map_or(now, |p| p.since_ms);
         // Nothing else lifts what keeps a strict pin waiting: were its hold to end, or to need the jobs there to end in time,
@@ -9674,18 +9588,16 @@ impl JobEngine {
         let pin = !land && Self::pinned(job);
         let left_s = if pin { u64::MAX } else { max_s.saturating_sub(now.saturating_sub(since_ms) / 1000) };
         if left_s == 0 {
-            let note = prior.and_then(|p| p.host).map(|host| format!("the {least} cores kept for it on {host} are given up after {max_s} s ({key}): new work may take them"));
+            let note = prior.and_then(|p| p.host).map(|host| format!("the {least} cores kept for it on {host} are given up after {max_s} s: new work may take them"));
             return CoreHoldNow { note, ..CoreHoldNow::default() };
         }
-        let (mut before, mut normal) = (BTreeMap::<String, u32>::new(), BTreeSet::<String>::new());
+        let mut before = BTreeMap::<String, u32>::new();
         if let Ok(waits) = self.claim_waits.lock() {
             for (_, w) in waits.iter().filter(|(id, _)| **id != job.job_id) {
                 let Some(h) = w.hold.as_ref().filter(|_| w.land_reserve || w.land_first || !land) else { continue };
                 *before.entry(h.host.clone()).or_default() += h.cores;
-                if w.land_reserve && !w.land_first { normal.insert(h.host.clone()); }
             }
         }
-        let open = |host: &str| first || !land || normal.contains(host) || (normal.len() as u64) < policy.land_hold_normal_nodes;
         let beside = |host: &str| before.get(host).copied().unwrap_or(0);
         let free = |host: &str| shorts.iter().find(|s| s.host == host).map_or(0, |s| least.saturating_sub(s.cores));
         let able = |host: &str| snap.nodes.get(host).is_some_and(|n| self.pin_can_drain(store, n, job, now) && self.hot_disk_seats(store, n, job, now));
@@ -9700,10 +9612,10 @@ impl JobEngine {
         let curable = |host: &str| shorts.iter().any(|s| s.host == host) || refused.iter()
             .any(|(h, rule, _)| h.as_deref() == Some(host) && crate::pass_overs::HOLD_CURABLE_RULES.contains(&rule.as_str()));
         let kept = prior.as_ref().and_then(|p| p.host.clone().map(|h| (h, p.beside)))
-            .filter(|(h, was)| !pin && open(h) && curable(h) && able(h) && (beside(h) <= *was || gives(h)));
+            .filter(|(h, was)| !pin && open && curable(h) && able(h) && (beside(h) <= *was || gives(h)));
         // One node for both holds of a land gate: the one kept to run calm for it (`calm_hold`) goes first.
         let calm = self.calm_kept.lock().ok().and_then(|k| k.get(&job.job_id).cloned())
-            .filter(|h| open(h) && curable(h) && able(h) && gives(h)).map(|h| { let was = beside(&h); (h, was) });
+            .filter(|h| open && curable(h) && able(h) && gives(h)).map(|h| { let was = beside(&h); (h, was) });
         let taken = calm.or(kept).or_else(|| {
             if pin {
                 let had = prior.as_ref().is_some_and(|p| p.host.is_some());
@@ -9720,7 +9632,7 @@ impl JobEngine {
             if near.iter().all(|s| s.run_s.is_some()) {
                 near.sort_by_cached_key(|s| s.run_s.unwrap_or(0) + fills(&s.host).map_or(policy.land_floor_wait_s, |w| w.ceil() as u64));
             }
-            near.into_iter().find(|s| open(&s.host) && able(&s.host) && gives(&s.host)).map(|s| (s.host.clone(), beside(&s.host)))
+            near.into_iter().find(|s| open && able(&s.host) && gives(&s.host)).map(|s| (s.host.clone(), beside(&s.host)))
         });
         let Some((host, beside)) = taken else {
             return CoreHoldNow { record: prior.map(|p| CoreHold { host: None, fill_ms: None, ..p }), ..CoreHoldNow::default() };
@@ -9729,7 +9641,7 @@ impl JobEngine {
         let fill_ms = [first, fills(&host).map(|s| now.saturating_add((s * 1000.0) as u64))].into_iter().flatten().min();
         CoreHoldNow {
             note: Some(format!("{least} cores that come free on {host} stay for it, {}; running work uses them until it starts",
-                if pin { format!("until it starts ({})", crate::reserves::HOLD_AFTER_WAIT_KEY) } else { format!("for at most {left_s} s more ({key})") })),
+                if pin { "until it starts".to_owned() } else { format!("for at most {left_s} s more") })),
             held: Some(HeldCores { host: host.clone(), cores: least, past_floor, fill_ms }),
             record: Some(CoreHold { host: Some(host), since_ms, beside, fill_ms }),
         }
@@ -9750,6 +9662,7 @@ impl JobEngine {
         Self::apply_grant_resize(j, applied, match target { ShrinkFor::Reserve(k) => Some(k), _ => None }, gate_min);
         j.extra.insert("claimed_cores".to_owned(), json!(applied));
         j.extra.insert("grant_move_why".to_owned(), json!(why));
+        if freed > 0 { j.extra.insert("grant_shrunk".to_owned(), json!(true)); }
         j.updated_ms = now_ms();
         j.revision = j.revision.saturating_add(1);
         if let Some(aid) = att { if let Some(a) = g.snapshot_mut().attempts.get_mut(aid) { a.cores = applied; } }
@@ -9816,19 +9729,13 @@ impl JobEngine {
     }
 
     /// The cores a running job's grant may grow to on its node: the more of its node's claim capacity (threads less applicable
-    /// reserves, bookings, project floors, game holds and outside demand) past its other claims, and of what the node reads
-    /// free (`measured_grow_room`). Manual resizes use `base_cores` so they never create stoppable reserve loans.
-    /// None when fabd has no record for the job's node.
-    fn grow_room(&self, store: &dyn FabStore, job: &JobRecord) -> Option<u32> {
-        self.grow_room_plan(store, job, None).map(|r| r.base_cores)
-    }
-
-    fn grow_room_plan(&self, store: &dyn FabStore, job: &JobRecord, now_s: Option<f64>) -> Option<GrowRoom> {
+    /// reserves, bookings, game holds and outside demand) past its other claims, and of what the node reads
+    /// free (`measured_grow_room`). None when fabd has no record for the job's node.
+    fn grow_room(&self, store: &dyn FabStore, job: &JobRecord, now_s: Option<f64>) -> Option<u32> {
         let host = job.assigned_host.as_deref()?;
         let snap = store.snapshot();
         let node = snap.nodes.get(host)?;
-        let plain = |cores: u32| GrowRoom { cores, base_cores: cores, land_lent: 0, project_lent: 0, borrowed_least: false };
-        if job.extra.contains_key(crate::reserves::YIELD_KEY) { return Some(plain(0)); }
+        if job.extra.contains_key(crate::reserves::YIELD_KEY) { return Some(0); }
         let now = now_ms();
         let (used, _) = self.used_cores_on_host_live(snap, host);
         let other = used.saturating_sub(job.allocated_cores);
@@ -9840,36 +9747,21 @@ impl JobEngine {
             }).fold(0, u32::saturating_add);
         let wanted = self.wanted_cores(host, now);
         let policy = self.reserves_policy(snap);
-        let mut project_cores = 0u32;
-        let mut project_lendable = 0u32;
-        for r in policy.floors().iter().filter(|r| r.host == host && !r.owns(&job.project)) {
-            let (owner_held, _) = self.project_claims_on_host(snap, host, r, &job.job_id);
-            let left = r.cores.saturating_sub(owner_held);
-            project_cores = project_cores.saturating_add(left).min(node.total_cores);
-            if policy.lend && !self.project_waits_on(host, r) {
-                let loan = crate::reserves::lendable(r.cores, f64::from(owner_held), policy.floor_share(r)).min(left);
-                project_lendable = project_lendable.saturating_add(loan).min(project_cores);
-            }
-        }
-        // A land or p0 job waiting short here is still kept the reserve, whatever its running fellows use.
-        let (land_unused, land_held) = self.land_reserve_unused(snap, host, &job.job_id, true);
-        let land_hold = self.land_hold_on(&policy, host, &job.job_id, false, 0).cores.min(self.land_reserve_on(snap, host));
-        let land = land_unused.max(land_hold);
         let own_keep = self.own_threads_held(snap, node, &policy);
-        let unbooked = self.unbooked_capacity(snap, node, job, land);
+        let unbooked = self.unbooked_capacity(snap, node);
         let mut capacity = unbooked;
-        let held_out = booked.saturating_add(project_cores).saturating_add(wanted);
+        let held_out = booked.saturating_add(wanted);
         if wanted > 0 && self.is_local_process_node(node) {
             capacity = capacity.min(node.total_cores.saturating_sub(self.local_reserve_threads()).max(1));
         }
-        capacity = capacity.saturating_sub(booked).saturating_sub(project_cores).saturating_sub(wanted);
+        capacity = capacity.saturating_sub(booked).saturating_sub(wanted);
         let game = snap.node_holds.get(host).is_some_and(|h| crate::node_drain::live(h, now) && policy.is_game_hold(h));
         if game {
             // The same borrowers placement lends a game's loan to (crate::reserves::Policy::game_borrower).
             let quiet = crate::gate_calm::asks_quiet(&job.extra);
             let kind = self.kind_needs(snap, job);
             let gate = kind.cores == Cores::Gate;
-            let borrower = kind.borrow && !self.job_takes_land_reserve(job) && job.priority != "p0" && self.restartable(snap, job);
+            let borrower = kind.borrow && !self.serves_first(job) && job.priority != "p0" && self.restartable(snap, job);
             let can_borrow_game = policy.game_borrower(borrower, gate, quiet)
                 && crate::reserves::borrow_of(&job.extra).is_some_and(|(h, kinds, _)| h == host && kinds.contains_key(&crate::reserves::Kind::Game));
             let game_cap = if can_borrow_game {
@@ -9891,7 +9783,7 @@ impl JobEngine {
                     .map(|idle| (100.0 - idle.clamp(0.0, 100.0)) / 100.0 * f64::from(node.total_cores))
                     .map_or(0, |b| crate::reserves::lendable(node.total_cores, (b - self.fab_busy_on_host(snap, host, crate::probe::idle_window_covered_at_ms(node), |_| false)).max(0.0), policy.share(crate::reserves::Kind::Interactive)))
             } else { 0 };
-            return Some(plain(capacity.min(cap).saturating_sub(other).min(p.job_cores_max)));
+            return Some(capacity.min(cap).saturating_sub(other).min(p.job_cores_max));
         }
         let job_tier = self.job_urgency_tier(job);
         let grant_policy = self.grant_policy(snap);
@@ -9899,77 +9791,17 @@ impl JobEngine {
         let (owed_debt, _) = self.owed_debt_on_host_at(snap, host, &job.job_id, job_tier, now_s);
         let guaranteed_others = self.guaranteed_on_host_for_at(snap, host, &job.job_id, Some(job_tier), now_s);
         // Other jobs that already borrowed from reserves held out of `capacity` sit inside those reserves, not beside them.
-        let land_above_own = node.total_cores.saturating_sub(unbooked).saturating_sub(own_keep);
-        let charged = land_above_own.saturating_add(booked).saturating_add(project_cores);
-        let loan = if !game && charged > 0 {
-            self.on_loan(snap, node, &job.job_id, charged, |k| match k {
-                crate::reserves::Kind::Land => land_above_own > 0,
-                crate::reserves::Kind::Booking => booked > 0,
-                crate::reserves::Kind::Project => project_cores > 0,
-                _ => false,
-            })
-        } else { OnLoan::default() };
+        let loan = if !game && booked > 0 { self.on_loan(snap, node, &job.job_id, booked, |k| k == crate::reserves::Kind::Booking) } else { OnLoan::default() };
         let base_owed = owed_target.map_or(0, |least| {
             least.min(capacity.saturating_sub(guaranteed_others.saturating_sub(loan.least)))
         });
         let base_measured = if game { None } else {
-            self.measured_grow_room(snap, node, job, own_keep, unbooked, held_out.saturating_add(owed_debt), booked.saturating_add(project_cores), loan.busy, now)
+            self.measured_grow_room(snap, node, job, own_keep, unbooked, held_out.saturating_add(owed_debt), booked, loan.busy, now)
         };
         // Speculative growth above a job's own owed_least never steals cores owed to same-or-higher-urgency busy peers.
-        let base_cores = capacity.saturating_sub(other.saturating_sub(loan.claimed)).saturating_sub(owed_debt)
+        Some(capacity.saturating_sub(other.saturating_sub(loan.claimed)).saturating_sub(owed_debt)
             .max(base_owed)
-            .max(base_measured.unwrap_or(0).min(capacity));
-        // A busy running job reclaiming its `owed_least` (< min_cores) may borrow the same lendable project or land
-        // reserve cores admission lends to eligible borrowers (tracked in `BORROW_KEY` on commit, never past `least`),
-        // so it does not stay clamped below `min_cores` while younger jobs start on those same lendable cores.
-        if let Some(least) = owed_target.filter(|&l| l > base_cores && !game && policy.lend) {
-            let kind = self.kind_needs(snap, job);
-            let restartable = self.restartable(snap, job);
-            let not_lent_here = self.least_not_lent_on(snap, job).iter().any(|h| h == host);
-            let lend_least = kind.borrow && restartable && !not_lent_here;
-            let already_project_least = crate::reserves::borrow_of(&job.extra)
-                .is_some_and(|(h, kinds, l)| h == host && l && kinds.contains_key(&crate::reserves::Kind::Project));
-            let project_lent = if lend_least || (kind.borrow && already_project_least) { project_lendable } else { 0 };
-            let land_lent = if lend_least && !self.job_takes_land_reserve(job) && land_hold == 0 {
-                crate::reserves::lendable(self.land_reserve_on(snap, host), f64::from(land_held), policy.share(crate::reserves::Kind::Land)).min(land)
-            } else { 0 };
-            if land_lent + project_lent > 0 {
-                let land_rem = land.saturating_sub(land_lent);
-                let project_rem = project_cores.saturating_sub(project_lent);
-                let lent_unbooked = self.unbooked_capacity(snap, node, job, land_rem);
-                let mut lent_cap = lent_unbooked;
-                if wanted > 0 && self.is_local_process_node(node) {
-                    lent_cap = lent_cap.min(node.total_cores.saturating_sub(self.local_reserve_threads()).max(1));
-                }
-                lent_cap = lent_cap.saturating_sub(booked).saturating_sub(project_rem).saturating_sub(wanted);
-                let rem_land_above_own = node.total_cores.saturating_sub(lent_unbooked).saturating_sub(own_keep);
-                let rem_charged = (if land_lent == 0 { rem_land_above_own } else { 0 })
-                    .saturating_add(booked)
-                    .saturating_add(if project_lent == 0 { project_rem } else { 0 });
-                let rem_loan = if rem_charged > 0 {
-                    self.on_loan(snap, node, &job.job_id, rem_charged, |k| match k {
-                        crate::reserves::Kind::Land => land_lent == 0 && rem_land_above_own > 0,
-                        crate::reserves::Kind::Booking => booked > 0,
-                        crate::reserves::Kind::Project => project_lent == 0 && project_rem > 0,
-                        _ => false,
-                    })
-                } else { OnLoan::default() };
-                let lent_owed = least.min(lent_cap.saturating_sub(guaranteed_others.saturating_sub(rem_loan.least)));
-                let lent_held_out = booked.saturating_add(project_rem).saturating_add(wanted).saturating_add(owed_debt);
-                let lent_measured = self.measured_grow_room(
-                    snap, node, job, own_keep, lent_unbooked, lent_held_out,
-                    booked.saturating_add(project_rem), rem_loan.busy, now,
-                );
-                let lent_cores = lent_cap.saturating_sub(other.saturating_sub(rem_loan.claimed)).saturating_sub(owed_debt)
-                    .max(lent_owed)
-                    .max(lent_measured.unwrap_or(0).min(lent_cap))
-                    .min(least);
-                if lent_cores > base_cores {
-                    return Some(GrowRoom { cores: lent_cores, base_cores, land_lent, project_lent, borrowed_least: true });
-                }
-            }
-        }
-        Some(plain(base_cores))
+            .max(base_measured.unwrap_or(0).min(capacity)))
     }
 
     /// The cores `job` may hold by what its node reads free, as a start is admitted (placement.admit_by_measured): what
@@ -9992,7 +9824,7 @@ impl JobEngine {
                 .filter(|j| states.get(&j.job_id).and_then(|s| s.claim_since_s).is_some_and(|s| s * 1000.0 >= at as f64))
                 .map(|j| (f64::from(j.allocated_cores) - samples.get(&j.job_id).and_then(|s| grant_release::latest_rate(s)).unwrap_or(0.0)).max(0.0)).sum()
         };
-        let idle_floor = self.idle_floor_pct(snap, host) / 100.0 * threads;
+        let idle_floor = self.idle_floor_pct(snap) / 100.0 * threads;
         let keep = f64::from(node.total_cores.saturating_sub(unbooked_cap)).max(idle_floor);
         let land_credit_cap = (keep - f64::from(own_keep).max(idle_floor)).max(0.0);
         let on_loan_busy = loan_busy.min(land_credit_cap + f64::from(reservable_held_out));
@@ -10051,11 +9883,7 @@ impl JobEngine {
         (min_cores, max_cores.max(min_cores))
     }
 
-    fn place_ask_lease_ms(&self, snap: &StoreSnapshot) -> u64 {
-        self.live_setting(snap, PLACE_ASK_LEASE_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_PLACE_ASK_LEASE_S).saturating_mul(1000)
-    }
-
-    fn place_ask_row(&self, snap: &StoreSnapshot, of: &str) -> Option<JobRecord> {
+        fn place_ask_row(&self, snap: &StoreSnapshot, of: &str) -> Option<JobRecord> {
         let live = self.live_job_ids(snap);
         live.iter(snap).find(|j| j.state == JobState::Accepted && PlaceAsk::on(j).is_some_and(|a| a.of == of)).cloned()
     }
@@ -10071,14 +9899,14 @@ impl JobEngine {
 
     /// End the asks whose sender stopped asking. -> whether any ended.
     fn lapse_place_asks(&self, snap: &mut StoreSnapshot, now: u64) -> bool {
-        let lease = self.place_ask_lease_ms(snap);
+        let lease = PLACE_ASK_LEASE_S * 1000;
         let lapsed: Vec<String> = {
             let live = self.live_job_ids(snap);
             live.iter(snap).filter(|j| j.state == JobState::Accepted && PlaceAsk::on(j).is_some_and(|a| now.saturating_sub(a.asked_ms) > lease))
                 .map(|j| j.job_id.clone()).collect()
         };
         for id in &lapsed {
-            self.end_place_ask(snap, id, &format!("its sender has not asked for {} s ({PLACE_ASK_LEASE_KEY}): it lost its place in line", lease / 1000), now);
+            self.end_place_ask(snap, id, &format!("its sender has not asked for {PLACE_ASK_LEASE_S} s: it lost its place in line"), now);
         }
         !lapsed.is_empty()
     }
@@ -10088,7 +9916,7 @@ impl JobEngine {
         let refusal = |why: String| grant_release::classify_preview_place_error(&PreviewPlaceError::NoNodeNow(why));
         let of = {
             let mut guard = self.lock_store().map_err(|e| refusal(e.message))?;
-            let of = place_ask_of(actor, req).filter(|_| self.place_ask_lease_ms(guard.snapshot()) > 0);
+            let of = place_ask_of(actor, req);
             if let Some(row) = of.as_deref().and_then(|of| self.place_ask_row(guard.snapshot(), of)) {
                 if let Some(j) = guard.snapshot_mut().jobs.get_mut(&row.job_id) { j.extra.insert(PLACE_ASK_KEY.to_owned(), json!(PlaceAsk { of: of.unwrap_or_default(), asked_ms: now_ms() })); }
                 self.commit_store(guard.as_mut()).map_err(|e| refusal(e.message))?;
@@ -10125,7 +9953,7 @@ impl JobEngine {
         if let Some((words, _)) = self.over_local_bound(guard.snapshot(), req) { return Err(grant_release::classify_preview_place_error(&PreviewPlaceError::Unsatisfiable(words))); }
         let (min_cores, max_cores, _) = self.effective_submit_core_bounds(guard.snapshot(), &policy, req, self.unasked_ceiling(guard.snapshot(), req));
         let kind = Self::submit_kind(req);
-        let light_io_bar = crate::write_rate::light_io_bar(&self.config, guard.snapshot(), &kind, now_ms());
+        let light_io_bar = crate::write_rate::light_io_bar(guard.snapshot(), &kind, now_ms());
         let learned = self.learned_width(guard.snapshot(), &kind, max_cores, now_ms());
         // Its kind as its record will read it.
         let kind_row = {
@@ -10142,7 +9970,7 @@ impl JobEngine {
             && kind_row.stop == Stop::Yes && Self::stoppable(&policy, req.pin_host.as_deref(), req.land_priority, priority, min_cores, max_cores, req.strict, &req.extra);
         let (land_work, owns_land) = self.preview_land_work(req);
         let needs = PlacementNeeds { crowds: None, pin: PinSide::Neither, job_kind: req.kind.as_deref(), rust: req.extra.get("compiler_use").and_then(Value::as_str) == Some("rust"), held_to: req.pin_host.as_deref().filter(|_| req.strict), learned: learned.as_ref().map(|(w, why)| (*w, why.as_str())), light_io_bar, scratch_ask, scratch_need: scratch_ask, scratch_family: None, scratch_unseen: false, mem_ask, mem_need, mem_family, exclude_key: "", tmp_ask: tmp_ask_from_extra(&req.extra, scratch_ask), min_core_speed_milli: Self::own_floor_milli(&req.extra), floor_hard: Self::floor_hard_of(&req.extra, req.strict), waited_s: 0, calm_waited_s: 0, requires, avoid: &avoided_hosts(&req.extra), pin_waited_ms, land_work, owns_land, kind: kind_row, finish: Some(FinishOf { project: &req.project, repo: &req.repo, kind: Some(&kind.kind), family: kind.family.as_deref(), tests: kind.tests.as_deref(), follow: follow_build(req.kind.as_deref(), &req.extra, &req.artifacts, &req.command), wall_s: Some(req.timeout_secs.filter(|&t| t > 0).unwrap_or(self.config.default_job_timeout_secs)), bound: declared_wall_ms(&req.extra).is_some(), retry: false }), quiet: crate::gate_calm::asks_quiet(&req.extra), scratch_by_host: None, elastic: self.shrinkable(&policy, req.land_priority, min_cores, max_cores, req.strict, &req.extra), restartable, least_not_lent_on: &[], executor: req.extra.get("executor").and_then(Value::as_str), drain_canary: req.extra.get(crate::node_drain::CANARY_KEY).and_then(Value::as_str), cores_unasked: req.max_cores.is_none(), booking: req.extra.get(BOOKING_KEY).and_then(Value::as_str) };
-        let hard = self.pin_hard(guard.snapshot(), req.strict, &req.extra);
+        let hard = self.pin_hard(req.strict, &req.extra);
         match self.plan_placement_with_needs(guard.as_ref(), actor, min_cores, max_cores, req.pin_host.as_deref(), hard, &req.exclude_hosts, req.land_priority, priority, needs) {
             PlacementDecision::Selected { host, .. } => Ok(PreviewAnswer { transport_host: host }),
             PlacementDecision::Blocked(b) => {
@@ -10214,13 +10042,14 @@ impl JobEngine {
         if let Some(t) = &tmp {
             env.insert(node_runner::JOB_TMPFS_ENV.to_owned(), t.ram_mb.to_string());
             if t.ram_mb == 0 { env.insert(node_runner::JOB_TMP_ON_DISK_ENV.to_owned(), t.why.clone()); }
+            if let Some(place) = t.pnpm { env.insert(node_runner::PNPM_TMP_ENV.to_owned(), place.to_owned()); }
             if let Some(c) = &t.cache { env.insert(crate::cache_ram::ENV.to_owned(), c.word()); }
         }
         if let Some(n) = links.jobs { env.insert("CARGO_BUILD_JOBS".to_owned(), n.to_string()); }
         if let Some(word) = links.slots { env.insert(LINK_SLOTS_ENV.to_owned(), word); }
         let ram_temps = self.live_setting(snap, RUSTC_RAM_TEMPS).and_then(Value::as_u64).unwrap_or(DEFAULT_RUSTC_RAM_TEMPS_MIN_GB);
         if ram_temps > 0 && Self::builds_rust(job) && crate::project_config::rustc_ram_temps(crate::project_config::in_force(snap.projects.get(&job.project)).as_ref()).unwrap_or(true) { env.insert(RUSTC_RAM_TEMPS_ENV.to_owned(), ram_temps.to_string()); }
-        if !requirements::effective_unsandboxed(&job.extra) && !requirements::effective_user_manager(&job.extra) && job.extra.get("docker").and_then(Value::as_bool) != Some(true) {
+        if !requirements::effective_unsandboxed(&job.extra) && job.extra.get("docker").and_then(Value::as_bool) != Some(true) {
             env.insert(node_runner::SPARE_CHECKOUTS_ENV.to_owned(), self.live_setting(snap, SPARE_CHECKOUTS).and_then(Value::as_u64).unwrap_or(DEFAULT_SPARE_CHECKOUTS).to_string());
         }
         if Self::builds_rust(job) {
@@ -10277,9 +10106,6 @@ impl JobEngine {
         }
     }
 
-    pub fn mark_artifacts_fetched(&self, host: &str, attempt_key: &str, manifest: &str) -> Result<bool, FabError> {
-        self.executor.mark_artifacts_fetched(host, attempt_key, manifest)
-    }
 
     pub fn mark_artifacts_fetched_at(
         &self,
@@ -10291,14 +10117,6 @@ impl JobEngine {
         self.executor.mark_artifacts_fetched_at(host, attempt_key, root, manifest)
     }
 
-    pub fn fetch_artifacts_tar(
-        &self,
-        host: &str,
-        attempt_key: &str,
-        max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, FabError> {
-        self.executor.fetch_artifacts_tar(host, attempt_key, max_bytes)
-    }
 
     pub fn fetch_artifacts_tar_at(
         &self,
@@ -10357,13 +10175,25 @@ impl JobEngine {
         Ok((declared_cu, classification))
     }
 
-    pub(crate) fn requested_requirements(&self, req: &SubmitRequest, rust: bool) -> Result<Vec<String>, FabError> {
+    /// A submit's requirements, and what put each of them there (requirements::Added): the caller's own `--require` or what
+    /// this repo read from its source, its env or its command.
+    pub(crate) fn requested_requirements(&self, req: &SubmitRequest, rust: bool) -> Result<(Vec<String>, requirements::AddedAsks), FabError> {
         let (repo_toolchain, test_needs) = {
             let store = self.lock_store()?;
             let on = |key| self.live_setting(store.snapshot(), key).and_then(Value::as_bool).unwrap_or(true);
             (rust && on(REQUIRE_REPO_TOOLCHAIN), on(REQUIRE_TEST_NEEDS))
         };
-        requirements::requested(req, &self.compiler_catalog, Duration::from_millis(self.config.probe_timeout_ms.max(5_000)), repo_toolchain, test_needs)
+        let (mut requires, added) = requirements::requested(req, &self.compiler_catalog, Duration::from_millis(self.config.probe_timeout_ms.max(5_000)), repo_toolchain, test_needs)?;
+        // Docker the grant alone put on the job: nobody asked for it, so it narrows the choice only while a usable box holds it
+        // with the job's other needs, and never refuses or queues the job where none does (a one-box install without docker).
+        if req.extra.get("docker").and_then(Value::as_bool) == Some(true) && !requires.iter().any(|r| r == requirements::DOCKER_ASK) {
+            let with: Vec<String> = requires.iter().cloned().chain([requirements::DOCKER_ASK.to_owned()]).collect();
+            let store = self.lock_store()?;
+            let held = self.takes_nodes(store.snapshot(), req).any(|n| requirements::supports(n, &with)
+                && !req.exclude_hosts.contains(&n.host) && !Self::too_small(n, req.min_cores.unwrap_or(1)));
+            if held { requires = with; }
+        }
+        Ok((requires, added))
     }
 
     fn job_executor_id(extra: &BTreeMap<String, Value>) -> &str {
@@ -10478,7 +10308,7 @@ impl JobEngine {
             let guard = self.lock_store()?;
             let unasked = self.unasked_ceiling(guard.snapshot(), &req);
             let (min_cores, max_cores, clamped_note) = self.effective_submit_core_bounds(guard.snapshot(), &self.grant_policy(guard.snapshot()), &req, unasked);
-            let hard = self.pin_hard(guard.snapshot(), req.strict, &req.extra);
+            let hard = self.pin_hard(req.strict, &req.extra);
             let never = self.over_local_bound(guard.snapshot(), &req)
                 .or_else(|| self.unplaceable_cores(guard.snapshot(), &req, min_cores, max_cores, hard))
                 .or_else(|| self.unplaceable_submit(guard.snapshot(), &req, min_cores, max_cores, 0, 0, &[], hard));
@@ -10500,7 +10330,7 @@ impl JobEngine {
         let explicit_wall_ms = declared_wall_ms(&req.extra);
         let effective_wall_ms = match explicit_wall_ms {
             Some(ms) => Some(ms),
-            None if keep_on_loss => Some(req.timeout_secs.map(|s| s.saturating_mul(1000)).unwrap_or_else(|| self.config.effective_client_kept_wall_ms())),
+            None if keep_on_loss => Some(req.timeout_secs.map(|s| s.saturating_mul(1000)).unwrap_or_else(|| crate::CLIENT_KEPT_WALL_MS)),
             None => None,
         };
         // A declared wall (fab test --wall-min) is the attempt's wall too: it raises a shorter timeout (a client's
@@ -10542,9 +10372,13 @@ impl JobEngine {
         let scratch_need = self.scratch_need_for(&scratch_key, scratch_ask, priced, scratch_explicit == Some(true))?;
         let claim_source = Self::claim_source(&scratch_need, scratch_ask);
         let asked = scratch_ask;
-        let ScratchNeed { ask: scratch_ask, need: scratch_need_bytes, family: scratch_family, unseen, cold_build } = scratch_need;
-        let requires = self.requested_requirements(&req, cu == CompilerUse::Rust)?;
-        let never = self.unplaceable_requires(self.lock_store()?.snapshot(), &req, &requires);
+        let ScratchNeed { ask: scratch_ask, need: scratch_need_bytes, family: scratch_family, unseen, cold_build, wrote } = scratch_need;
+        let charged_note = wrote.map(|most| {
+            let gib = |b: u64| (b as f64 / crate::BYTES_PER_GIB as f64 * 10.0).ceil() / 10.0;
+            format!("charged {} GiB of disk, not the {} asked: runs of this kind wrote at most {}{}. The job may still write what it asked", gib(scratch_need_bytes), gib(asked), gib(most), if cu == CompilerUse::Rust { ", build folder included" } else { "" })
+        });
+        let (requires, added) = self.requested_requirements(&req, cu == CompilerUse::Rust)?;
+        let never = self.unplaceable_requires(self.lock_store()?.snapshot(), &req, &requires, &added);
         if let Some((words, details)) = never {
             // A tool put there since the last reading: the next probe asks, so the same ask a few seconds later is placed.
             self.lock_store()?.snapshot_mut().nodes.values_mut().for_each(crate::probe::ask_tools_again);
@@ -10571,7 +10405,7 @@ impl JobEngine {
         if no_cargo { extra.insert(NO_CARGO_KEY.to_owned(), json!(true)); }
         if unseen { extra.insert(SCRATCH_UNSEEN_KEY.to_owned(), json!(true)); }
         if mem_ask > 0 { extra.insert("memory_ask_bytes".to_owned(), json!(mem_ask)); }
-        for k in ["isolated_memory_bytes", "hot_in_ram", "mountinfo_path", "tmp_tmpfs_mb", "job_class", "cores_exact", "is_gate", "cpu_min_millicores", "unsandboxed", "user_manager", AVOID_HOSTS_KEY] {
+        for k in ["isolated_memory_bytes", "hot_in_ram", "tmp_tmpfs_mb", "job_class", "cores_exact", "is_gate", "cpu_min_millicores", "unsandboxed", AVOID_HOSTS_KEY] {
             if let Some(v) = req.extra.get(k) { extra.insert(k.to_owned(), v.clone()); }
         }
         if req.extra.get("placement_quiet").and_then(Value::as_bool) == Some(true) {
@@ -10619,10 +10453,16 @@ impl JobEngine {
                     return Err(FabError::bad_request(format!("placement.work_kind {word:?} is no kind of job.kinds: {}", kinds.claimable().collect::<Vec<_>>().join(", "))));
                 }
             }
-            let (row, doc) = {
+            // Reuse the submit-time program scan. Never rescan the command on each queued pass.
+            // Builds may ship dependencies from the checkout; only test installs are disposable.
+            extra.remove("pnpm_test");
+            let (row, doc, pnpm) = {
                 let signs = self.kind_signs(&kinds, &self.grant_policy(guard.snapshot()), effective_land_priority, &priority, &req.command, &extra);
-                (kinds.needs(&signs), kinds.doc(&signs))
+                let pnpm = signs.verb == Some("TEST") && extra.get("isolated_home").and_then(Value::as_bool) != Some(false)
+                    && signs.families.iter().any(|p| matches!(p.as_ref(), "scripts/ci.sh" | "pnpm install" | "pnpm i"));
+                (kinds.needs(&signs), kinds.doc(&signs), pnpm)
             };
+            if pnpm { extra.insert("pnpm_test".to_owned(), Value::Bool(true)); }
             extra.insert(job_kinds::KIND_KEY.to_owned(), doc);
             row
         };
@@ -10647,7 +10487,7 @@ impl JobEngine {
         extra.insert("memory_props".to_owned(), json!(memory_props));
         let never_res = {
             let guard = self.lock_store()?;
-            let hard = self.pin_hard(guard.snapshot(), req.strict, &req.extra);
+            let hard = self.pin_hard(req.strict, &req.extra);
             self.unplaceable_submit(guard.snapshot(), &req, min_cores, max_cores, mem_need_bytes, scratch_ask, &requires, hard)
         };
         if let Some((words, details)) = never_res {
@@ -10713,7 +10553,7 @@ impl JobEngine {
                 }
             }
             let commit_seq = guard.snapshot().audit_seq.saturating_add(1);
-            let hard = self.pin_hard(guard.snapshot(), req.strict, &req.extra);
+            let hard = self.pin_hard(req.strict, &req.extra);
             let pass_over = if req.run_now && !hard {
                 self.check_pass_over(guard.snapshot(), &req.project, actor, None)
             } else {
@@ -10739,7 +10579,7 @@ impl JobEngine {
             } else {
                 self.plan_placement_with_needs_note(
                     guard.as_ref(), actor, min_cores, max_cores, req.pin_host.as_deref(), hard, &req.exclude_hosts, effective_land_priority, &priority,
-                    PlacementNeeds { crowds: None, pin: PinSide::Neither, job_kind: extra.get("kind").and_then(Value::as_str), rust: extra.get("compiler_use").and_then(Value::as_str) == Some("rust"), held_to: req.pin_host.as_deref().filter(|_| req.strict), learned: learned.as_ref().map(|(w, why)| (*w, why.as_str())), light_io_bar: crate::write_rate::light_io_bar(&self.config, guard.snapshot(), &kind_key, now_ms()), scratch_by_host: Some(&scratch_by_host), scratch_ask, scratch_need: scratch_need_bytes, scratch_family: scratch_family.as_deref(), scratch_unseen: unseen, mem_ask, mem_need: mem_need_bytes, mem_family: mem_family.as_deref(), exclude_key: &job_id, tmp_ask: tmp_ask_from_extra(&extra, scratch_ask), min_core_speed_milli: Self::own_floor_milli(&extra), floor_hard: Self::floor_hard_of(&extra, req.strict), waited_s: 0, calm_waited_s: ts.saturating_sub(calm_since_ms) / 1000, requires: &requires, avoid: &avoided_hosts(&extra), pin_waited_ms: 0, land_work: self.job_class_of(effective_land_priority, &extra) != "bulk", owns_land: self.takes_land_reserve(effective_land_priority, &priority, &extra), kind: kind_row, finish: Some(FinishOf { project: &req.project, repo: &req.repo, kind: Some(&kind_key.kind), family: kind_key.family.as_deref(), tests: kind_key.tests.as_deref(), follow: follow_build(req.kind.as_deref(), &req.extra, &req.artifacts, &req.command), wall_s: Some(timeout_secs), bound: explicit_wall_ms.is_some(), retry: false }), quiet: crate::gate_calm::asks_quiet(&extra), elastic: self.shrinkable(&self.grant_policy(guard.snapshot()), effective_land_priority, min_cores, max_cores, req.strict, &extra), restartable: kind_row.stop == Stop::Yes && Self::stoppable(&self.grant_policy(guard.snapshot()), req.pin_host.as_deref(), effective_land_priority, &priority, min_cores, max_cores, req.strict, &extra), least_not_lent_on: &[], executor: extra.get("executor").and_then(Value::as_str), drain_canary: extra.get(crate::node_drain::CANARY_KEY).and_then(Value::as_str), cores_unasked: req.max_cores.is_none(), booking: booking_id.as_deref() },
+                    PlacementNeeds { crowds: None, pin: PinSide::Neither, job_kind: extra.get("kind").and_then(Value::as_str), rust: extra.get("compiler_use").and_then(Value::as_str) == Some("rust"), held_to: req.pin_host.as_deref().filter(|_| req.strict), learned: learned.as_ref().map(|(w, why)| (*w, why.as_str())), light_io_bar: crate::write_rate::light_io_bar(guard.snapshot(), &kind_key, now_ms()), scratch_by_host: Some(&scratch_by_host), scratch_ask, scratch_need: scratch_need_bytes, scratch_family: scratch_family.as_deref(), scratch_unseen: unseen, mem_ask, mem_need: mem_need_bytes, mem_family: mem_family.as_deref(), exclude_key: &job_id, tmp_ask: tmp_ask_from_extra(&extra, scratch_ask), min_core_speed_milli: Self::own_floor_milli(&extra), floor_hard: Self::floor_hard_of(&extra, req.strict), waited_s: 0, calm_waited_s: ts.saturating_sub(calm_since_ms) / 1000, requires: &requires, avoid: &avoided_hosts(&extra), pin_waited_ms: 0, land_work: self.job_class_of(effective_land_priority, &extra) != "bulk", owns_land: self.takes_land_reserve(effective_land_priority, &priority, &extra), kind: kind_row, finish: Some(FinishOf { project: &req.project, repo: &req.repo, kind: Some(&kind_key.kind), family: kind_key.family.as_deref(), tests: kind_key.tests.as_deref(), follow: follow_build(req.kind.as_deref(), &req.extra, &req.artifacts, &req.command), wall_s: Some(timeout_secs), bound: explicit_wall_ms.is_some(), retry: false }), quiet: crate::gate_calm::asks_quiet(&extra), elastic: self.shrinkable(&self.grant_policy(guard.snapshot()), effective_land_priority, min_cores, max_cores, req.strict, &extra), restartable: kind_row.stop == Stop::Yes && Self::stoppable(&self.grant_policy(guard.snapshot()), req.pin_host.as_deref(), effective_land_priority, &priority, min_cores, max_cores, req.strict, &extra), least_not_lent_on: &[], executor: extra.get("executor").and_then(Value::as_str), drain_canary: extra.get(crate::node_drain::CANARY_KEY).and_then(Value::as_str), cores_unasked: req.max_cores.is_none(), booking: booking_id.as_deref() },
                 )
             };
             let placement_note = Self::note_with_kind(placement_note, &decision, kind_row, &extra);
@@ -10812,7 +10652,7 @@ impl JobEngine {
                     if let Some(hold) = &blocker.finish_hold { job.extra.insert(FINISH_HOLD_KEY.to_owned(), json!(hold)); }
                     blocker.keep_on(&mut job.extra);
                     self.checkout_provenance(&job, false)?;
-                    let ask_note = [p0_note(&job.extra), stated_least_note(&req, &job), small_box_note(&job.extra), self.pin_wait_note(guard.snapshot(), &req, hard, &job, ts), self.requires_wait_note(guard.as_ref(), &req, &requires, &job), land_key_note(&job.extra), blocker.booking_own.clone()].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
+                    let ask_note = [p0_note(&job.extra), stated_least_note(&req, &job), small_box_note(&job.extra), self.pin_wait_note(guard.snapshot(), &req, hard, &job, ts), self.requires_wait_note(guard.as_ref(), &req, &requires, &job), land_key_note(&job.extra), blocker.booking_own.clone(), charged_note.clone()].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
                     apply_supersede(guard.snapshot_mut(), &job);
                     let was_new = guard.snapshot_mut().jobs.insert(job_id.clone(), job.clone()).is_none();
                     self.sync_active_job(guard.snapshot(), &job_id, was_new);
@@ -10865,7 +10705,7 @@ impl JobEngine {
                     }
                     apply_supersede(guard.snapshot_mut(), &job);
                     let receipt_json = serde_json::to_string(&json!({ "outcome": "ACCEPTED", "receipt_id": receipt_id, "commit_seq": commit_seq, "job_id": job_id }))?;
-                    let ask_note = [p0_note(&job.extra), stated_least_note(&req, &job), small_box_note(&job.extra)].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
+                    let ask_note = [p0_note(&job.extra), stated_least_note(&req, &job), small_box_note(&job.extra), charged_note.clone()].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
                     let mut answer = json!({ "job": job_id, "project_id": req.project, "host": host, "tip": req.tip, "tree": req.tree, "replayed": false, "receipt": receipt_json, "ask_note": ask_note, "compiler_use": cu.as_str(), "compiler_note": compiler_note, "scratch_need_bytes": scratch_need_bytes, "target_slot_max_gb": slot_bound.gb, "memory_props": job.extra.get("memory_props").cloned().unwrap_or_else(|| json!(memory_props)) });
                     let was_new = guard.snapshot_mut().jobs.insert(job_id.clone(), job).is_none();
                     self.sync_active_job(guard.snapshot(), &job_id, was_new);
@@ -11178,11 +11018,11 @@ impl JobEngine {
                 dispatch.ring();
                 watchdog.ring();
             };
+            let mut confirmed = false;
             let run_result = if adopt {
                 // A restart's re-adoption (recover_orphans): the attempt is launched already, on its node.
                 // The first (startup) probe found a candidate. Only the node can confirm that the
                 // second probe and attach succeeded. Do not wait for the job to finish to report it.
-                let mut confirmed = false;
                 let result = executor.adopt_attempt(&exec_req, &mut || {
                     if confirmed { return; }
                     confirmed = true;
@@ -11197,11 +11037,19 @@ impl JobEngine {
                 });
                 if let Some(err) = result.as_ref().err().filter(|e| e.code != ErrorCode::Draining) {
                     let stage = if confirmed { "session lost after adoption" } else { "adoption failed" };
-                    eprintln!("fabd: restart: {stage}: {} attempt {} on {} ({:?})", exec_req.job_id, exec_req.attempt_id, exec_req.host, err.code);
+                    eprintln!("fabd: restart: {stage}: {} attempt {} on {} ({:?}: {})", exec_req.job_id, exec_req.attempt_id, exec_req.host, err.code, err.message);
                 }
                 result
             } else {
                 let mut isolation: Option<node_runner::JobIsolation> = None;
+                // Its git runs outside the store's lock.
+                let part = exec_req.source_bare_dir.as_deref().and_then(|bare| {
+                    let guard = store.lock().ok()?;
+                    let (snap, now) = (guard.snapshot(), now_ms());
+                    let job = snap.jobs.get(&exec_req.job_id)?;
+                    let doc = crate::project_config::in_force(snap.projects.get(&job.project));
+                    crate::reds_first::again(crate::reds_first::rules(doc.as_ref()).ok()?, job, snap.jobs.values(), now, bare)
+                }).and_then(|again| again.part());
                 if let Ok(guard) = store.lock() {
                     let snap = guard.snapshot();
                     let art_err_exit = crate::effective_artifact_error_exit(
@@ -11209,22 +11057,20 @@ impl JobEngine {
                         config.extra.get("artifact.error_exit"),
                     );
                     exec_req.env.insert(node_runner::INTERNAL_ARTIFACT_ERROR_EXIT_ENV.to_owned(), art_err_exit.to_string());
-                    let tasks = |key, default| crate::live_setting(&snap.settings, &config, key)
+                    let tasks = crate::live_setting(&snap.settings, &config, node_runner::TASKS_MAX)
                         .and_then(Value::as_u64)
                         .filter(|&n| n <= node_runner::MAX_TASKS_MAX)
-                        .unwrap_or(default);
+                        .unwrap_or(node_runner::DEFAULT_TASKS_MAX);
                     // The most cores it may hold on this box: a later grant grows into the bound it was born with.
                     let may_hold = snap.jobs.get(&exec_req.job_id).map_or(exec_req.cores, |j| j.max_cores);
                     let may_hold = snap.nodes.get(&exec_req.host).map(|n| n.total_cores).filter(|&c| c > 0).map_or(may_hold, |c| may_hold.min(c));
-                    let tasks_max = node_runner::task_bound(tasks(node_runner::TASKS_MAX, node_runner::DEFAULT_TASKS_MAX),
-                        tasks(node_runner::TASKS_PER_CORE, node_runner::DEFAULT_TASKS_PER_CORE), may_hold);
+                    let tasks_max = node_runner::task_bound(tasks, may_hold);
                     exec_req.env.insert(node_runner::INTERNAL_TASKS_MAX_ENV.to_owned(), tasks_max.to_string());
                     let sandbox = snap.settings.get("job.sandbox").and_then(Value::as_str).unwrap_or(&config.job_sandbox).to_owned();
                     let sandbox_net = snap.settings.get("job.sandbox_network").and_then(Value::as_str).unwrap_or(&config.job_sandbox_network).to_owned();
                     if let Some(job) = snap.jobs.get(&exec_req.job_id) {
                         let iso_net = job.extra.get("isolated_network").and_then(Value::as_str).map(str::to_owned);
                         let unsandboxed = requirements::effective_unsandboxed(&job.extra);
-                        let user_manager = requirements::effective_user_manager(&job.extra);
                         let docker = job.extra.get("docker").and_then(Value::as_bool).unwrap_or(false);
                         let is_land = job.extra.get("kind").and_then(Value::as_str) == Some("LAND");
                         let hub_ports: Vec<u16> = job.extra.get("hub_ports").and_then(Value::as_array)
@@ -11232,12 +11078,12 @@ impl JobEngine {
                         let exec_id = job.extra.get("executor").and_then(Value::as_str)
                             .or_else(|| snap.nodes.get(&exec_req.host).and_then(|nd| nd.executor.as_deref()))
                             .or_else(|| (exec_req.host == "local").then_some("local"));
-                        if let Some((_, why)) = node_runner::isolation_refusal(&sandbox, &sandbox_net, iso_net.as_deref(), exec_id, unsandboxed, user_manager, docker, &hub_ports, is_land) {
+                        if let Some((_, why)) = node_runner::isolation_refusal(&sandbox, &sandbox_net, iso_net.as_deref(), exec_id, unsandboxed, docker, &hub_ports, is_land) {
                             refuse(guard, &exec_req, format!("refused before launch: {why}"));
                             return;
                         }
                         // A visit's sandbox is the visited computer's own (crate::visit): a record of ours would be false.
-                        isolation = if executor.owns_host(&exec_req.host) { None } else { node_runner::job_isolation(&sandbox, &sandbox_net, iso_net.as_deref(), unsandboxed, user_manager).ok().flatten() };
+                        isolation = if executor.owns_host(&exec_req.host) { None } else { node_runner::job_isolation(&sandbox, &sandbox_net, iso_net.as_deref(), unsandboxed).ok().flatten() };
                         if let Some(ref iso) = isolation {
                             exec_req.env.insert("FAB_JOB_NETWORK".to_owned(), iso.network.clone());
                             exec_req.env.insert("FAB_JOB_PID".to_owned(), iso.pid.clone());
@@ -11246,6 +11092,7 @@ impl JobEngine {
                             exec_req.env.entry("FAB_CORE_SPEED".to_owned()).or_insert_with(|| core_speed_env(milli));
                         }
                         if job.extra.get("kind").and_then(Value::as_str) == Some("TEST") {
+                            crate::reds_first::to_the_end(job, &mut exec_req.command);
                             node_runner::with_pipefail(&mut exec_req.command);
                         }
                         if requirements::effective_own_kernel(&job.extra) { requirements::in_own_kernel(&mut exec_req.command); }
@@ -11270,9 +11117,7 @@ impl JobEngine {
                             }
                             exec_req.env.remove(node_runner::COMPILE_CACHE_ENV); // fab's own word, never a submitter's
                             if docker {
-                                let least = crate::live_setting(&snap.settings, &config, node_runner::DOCKER_LEAST_CPUS).and_then(Value::as_u64)
-                                    .unwrap_or(node_runner::DEFAULT_DOCKER_LEAST_CPUS);
-                                exec_req.env.insert(node_runner::DOCKER_LEAST_CPUS_ENV.to_owned(), least.to_string());
+                                exec_req.env.insert(node_runner::DOCKER_LEAST_CPUS_ENV.to_owned(), node_runner::DOCKER_LEAST_CPUS.to_string());
                             }
                             match node_runner::box_node_argv(
                                 &sandbox,
@@ -11284,14 +11129,13 @@ impl JobEngine {
                                 iso_net.as_deref(),
                                 unsandboxed,
                                 docker,
-                                user_manager,
                                 requirements::effective_userns(&job.extra).then(|| requirements::configured_userns_helper(&config.extra)),
                                 &exec_req.command,
                             ) {
                                 Ok(mut boxed) => {
                                     // A debugger prints locals: only ordinary isolated tests, never
                                     // gates, shared homes or privileged runs.
-                                    if sandbox == "bwrap" && isolated_home && !unsandboxed && !docker && !user_manager
+                                    if sandbox == "bwrap" && isolated_home && !unsandboxed && !docker
                                         && job.extra.get("kind").and_then(Value::as_str) == Some("TEST")
                                         && Self::class_under(&config, job.land_priority, &job.extra) == "bulk"
                                     {
@@ -11304,7 +11148,8 @@ impl JobEngine {
                                             // A program's own pass (serves.pass) has no reader who waits for the variables: its log only names the test.
                                             let own_pass = job.extra.get("serves").is_some_and(|s| s.get("pass").is_some());
                                             let tool = if own_pass { "" } else { tool };
-                                            let before = crate::reds_first::rules(doc.as_ref()).map(|r| crate::reds_first::before(r, job, snap.jobs.values(), now_ms())).unwrap_or_default();
+                                            let mut before = crate::reds_first::rules(doc.as_ref()).map(|r| crate::reds_first::before(r, job)).unwrap_or_default();
+                                            if let Some((script, say)) = part { (before.again, before.say) = (script, say); }
                                             node_runner::with_failure_debug(&mut boxed, exec_req.command.len(), tool, cap, deadline / 1000, before, &config);
                                         }
                                     }
@@ -11313,8 +11158,12 @@ impl JobEngine {
                                         let live = |k: &str| snap.settings.get(k).or_else(|| config.extra.get(k));
                                         if let Some(view) = crate::job_view::word(live(crate::job_view::MODE_KEY), live(crate::job_view::PATHS_KEY), job, docker) { exec_req.env.insert(crate::job_view::VIEW_ENV.to_owned(), view); }
                                     }
-                                    if sandbox == "bwrap" && !unsandboxed && !user_manager {
+                                    if sandbox == "bwrap" && !unsandboxed {
                                         let setting = |k: &str| snap.settings.get(k).or_else(|| config.extra.get(k)).and_then(Value::as_str).map(str::to_owned);
+                                        // A node whose jobs all run without a network fetches nothing either.
+                                        let offline = exec_req.env.get("CARGO_NET_OFFLINE").is_some_and(|v| v == "true");
+                                        let fetch = node_runner::cargo_fetch_word(&job.command, offline, iso_net.is_some(), exec_req.timeout_secs.unwrap_or(config.default_job_timeout_secs));
+                                        if let Some(word) = fetch.filter(|_| sandbox_net == "shared") { exec_req.env.insert(node_runner::CARGO_FETCH_ENV.to_owned(), word); }
                                         let checkout = setting("job.checkout_mount").unwrap_or_default();
                                         let root = setting("job.sccache_mount").unwrap_or_else(|| node_runner::DEFAULT_SCCACHE_MOUNT.to_owned());
                                         exec_req.env.extend(node_runner::fixed_mounts(&checkout, &root, &exec_req.cargo_target));
@@ -11324,7 +11173,9 @@ impl JobEngine {
                                         if let Some(what) = cached {
                                             let what = if crate::incremental::judges(job) { "outside" } else { what };
                                             let size = setting("job.sccache_cache_size").unwrap_or_else(|| node_runner::DEFAULT_SCCACHE_CACHE_SIZE.to_owned());
-                                            exec_req.env.insert(node_runner::COMPILE_CACHE_ENV.to_owned(), format!("{what} {size}"));
+                                            let huge = snap.settings.get(RUSTC_HUGE_PAGES_ON).or_else(|| config.extra.get(RUSTC_HUGE_PAGES_ON)).and_then(Value::as_array)
+                                                .is_some_and(|on| on.iter().any(|h| h.as_str() == Some(exec_req.host.as_str())));
+                                            exec_req.env.insert(node_runner::COMPILE_CACHE_ENV.to_owned(), format!("{what} {size}{}", if huge { " huge" } else { "" }));
                                         }
                                     }
                                 }
@@ -11416,8 +11267,8 @@ impl JobEngine {
             let allow_disk_requeue = disk_full_requeue.load(Ordering::SeqCst);
             // One read of the log's end, before the store's lock. A log that cannot be read says nothing.
             let log_says::EndLog {
-                wide: end_wide, lacks_tool, lacks_tool_move, box_refused, only_red, disk_full_hit, full_disk_end, reason: log_says, failed: log_says_failed, zero_tests_fail,
-                test_summary, tests_ran,
+                wide: end_wide, lacks_tool, lacks_tool_move, cut_at_wall, box_refused, again_of, red_tests, tests_red, clippy_warnings, disk_full_hit, full_disk_end, reason: log_says, failed: log_says_failed, zero_tests_fail,
+                test_summary, tests_ran, wall_word,
             } = log_says::EndLog::inspect(&run_result, &filters);
 
             let mut meter_sample = None;
@@ -11432,6 +11283,8 @@ impl JobEngine {
                     att.extra.insert(LAUNCH_WAIT_KEY.to_owned(), json!(w));
                 }
                 if let Some(node) = guard.snapshot_mut().nodes.get_mut(&exec_req.host).filter(|_| lacks_tool) { crate::probe::ask_tools_again(node); }
+                // A computer whose record says it has no docker is not asked to add --docker.
+                let no_docker_here = guard.snapshot().nodes.get(&exec_req.host).is_some_and(|n| requirements::evidence(n, requirements::DOCKER_ASK) == requirements::Evidence::Unsupported);
                 if let (Some((why, _)), Some(job)) = (&asked_to_wait, guard.snapshot_mut().jobs.get_mut(&exec_req.job_id)) {
                     job.extra.insert(crate::reserves::YIELD_KEY.to_owned(), json!({ "attempt": exec_req.attempt_id, "why": why }));
                 }
@@ -11455,6 +11308,8 @@ impl JobEngine {
                                         || Self::try_tmp_full_requeue(guard.snapshot_mut(), &exec_req, &output, &config, ts)
                                         || (box_refused && Self::try_box_setup_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts))
                                         || (lacks_tool_move && Self::try_lacks_tool_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts))))
+                                    // A test that filled the RAM tmp fab chose says nothing by ending 0 either.
+                                    || (output.exit_code == 0 && !output.cancelled && !output.overrun && Self::try_tmp_full_requeue(guard.snapshot_mut(), &exec_req, &output, &config, ts))
                             ));
                         // The one thing an attempt that runs again teaches: its kind fills a RAM tmp of that size.
                         tmp_filled = guard.snapshot().jobs.get(&exec_req.job_id).filter(|_| requeued).and_then(|j| {
@@ -11482,6 +11337,8 @@ impl JobEngine {
                                 log_says
                             };
                             let effective_exit = if log_failed || pids_max_failed { 1 } else { output.exit_code };
+                            let box_busy = Self::box_busy_at_end(guard.snapshot(), &config.extra, &exec_req.host);
+                            let cut_unnamed = !output.cancelled && !output.overrun && cut_at_wall;
                             let final_state = if output.cancelled {
                                 if is_silent { JobState::Failed } else { JobState::Cancelled }
                             } else if output.overrun || log_failed || pids_max_failed { JobState::Failed } else if effective_exit == 0 { JobState::Succeeded } else { JobState::Failed };
@@ -11510,8 +11367,11 @@ impl JobEngine {
                                     .or_else(|| (lacks_tool_move && matches!(effective_exit, 126 | 127)).then(|| format!("infra:lacks_tool on {} (exit {effective_exit}): the box may lack a tool. It is no verdict on the job", exec_req.host)))
                                     .filter(|_| own_end.is_none() && final_state == JobState::Failed && !output.cancelled && !output.overrun);
                                 resolved_failure_class = (final_state == JobState::Failed).then(|| {
-                                    if own_end.is_some() || log_failed { FailureClass::Test } else if node_end.is_some() || (output.cancelled && is_silent) || (output.overrun && !output.cancelled) {
+                                    if own_end.is_some() || log_failed { FailureClass::Test } else if node_end.is_some() {
                                         FailureClass::Infra
+                                    } else if (output.cancelled && is_silent) || (output.overrun && !output.cancelled) || cut_unnamed {
+                                        // The job's own hang, overrun or cut when its box was calm; fab's only under stall or busyness.
+                                        if box_busy { FailureClass::Infra } else { FailureClass::Test }
                                     } else {
                                         classify_failure(Some(effective_exit), existing_reason.as_deref())
                                     }
@@ -11525,7 +11385,7 @@ impl JobEngine {
                                 if output.overrun {
                                     let mut r = OVERRUN_REASON.to_owned();
                                     if let Some(hit) = pids_max_hit.as_ref() {
-                                        r.push_str(&format!("; met task bound of {} (job.tasks_max, job.tasks_per_core; pids.events max {})", hit.limit, hit.events));
+                                        r.push_str(&format!("; met task bound of {} (job.tasks_max; pids.events max {})", hit.limit, hit.events));
                                     }
                                     att.reason = Some(r);
                                 }
@@ -11539,14 +11399,15 @@ impl JobEngine {
                             if resolved_failure_class.is_none() && final_state == JobState::Failed {
                                 resolved_failure_class = Some(if log_failed {
                                     FailureClass::Test
-                                } else if (output.cancelled && is_silent) || (output.overrun && !output.cancelled) || full_disk_end.is_some() {
+                                } else if full_disk_end.is_some() {
                                     FailureClass::Infra
+                                } else if (output.cancelled && is_silent) || (output.overrun && !output.cancelled) || cut_unnamed {
+                                    if box_busy { FailureClass::Infra } else { FailureClass::Test }
                                 } else {
                                     classify_failure(Some(effective_exit), existing_reason.as_deref())
                                 });
                             }
-                            let (mut wall_meta, mut unmetered_run) = (None, false);
-                            let start_kept = StartRules::read(|k| guard.snapshot().settings.get(k).or_else(|| config.extra.get(k))).kept;
+                            let (mut wall_meta, mut unmetered_run, mut is_part) = (None, false, false);
                             if let Some(job) = guard.snapshot_mut().jobs.get_mut(&exec_req.job_id) {
                                 let why = if output.cancelled { "cancelled".to_owned() } else if output.overrun { OVERRUN_REASON.to_owned() } else { format!("exit {effective_exit}") };
                                 Self::record_attempt_end(job, &exec_req.attempt_id, &exec_req.host, &why, Some(effective_exit), ts, Self::attempt_history_max(&config));
@@ -11569,7 +11430,7 @@ impl JobEngine {
                                         let steps = if node_steps.is_empty() { &cargo_steps[..] } else { node_steps };
                                         let mut cost = job_kinds::use_doc(job, ts.saturating_sub(s) as f64 / 1000.0, held, cpu, steps);
                                         // A run stopped early says nothing of what it would have used.
-                                        if let Some(start) = start_use.lock().ok().and_then(|mut b| b.finish(&exec_req.job_id, &exec_req.attempt_id, job_kinds::kind_of(job), ts, cpu.filter(|_| !output.cancelled), start_kept)) {
+                                        if let Some(start) = start_use.lock().ok().and_then(|mut b| b.finish(&exec_req.job_id, &exec_req.attempt_id, job_kinds::kind_of(job), ts, cpu.filter(|_| !output.cancelled), StartRules::SHIPPED.kept)) {
                                             cost[job_kinds::START_KEY] = start;
                                         }
                                         job.extra.insert(job_kinds::USE_KEY.to_owned(), cost);
@@ -11591,6 +11452,7 @@ impl JobEngine {
                                     let wants_docker = final_state == JobState::Failed && !log_failed && own_end.is_none() && node_end.is_none()
                                         && job.extra.contains_key("isolation") && !job.extra.contains_key("isolated_network")
                                         && job.extra.get("docker").and_then(Value::as_bool) != Some(true);
+                                    let log_says = log_says.filter(|s| !(no_docker_here && s == log_says::ASK_DOCKER));
                                     if let Some(says) = log_says.filter(|_| log_failed || final_state == JobState::Succeeded || wants_docker) {
                                         job.extra.insert("reason".to_owned(), json!(says));
                                     }
@@ -11603,14 +11465,31 @@ impl JobEngine {
                                             reason.push_str(&format!("; stopped at {} min; its artifacts so far: fab job artifacts {}", wall_s.div_ceil(60), job.job_id));
                                         }
                                         if let Some(hit) = pids_max_hit.as_ref() {
-                                            reason.push_str(&format!("; met task bound of {} (job.tasks_max, job.tasks_per_core; pids.events max {})", hit.limit, hit.events));
+                                            reason.push_str(&format!("; met task bound of {} (job.tasks_max; pids.events max {})", hit.limit, hit.events));
+                                        }
+                                        if let Some(word) = wall_word.as_ref() {
+                                            reason.push_str(&format!("; stopped at the wall; {word}, see fab job log {} (no verdict)", job.job_id));
                                         }
                                         job.extra.insert("reason".to_owned(), json!(reason));
                                         job.allocated_cores = 0;
                                     }
-                                    match only_red {
-                                        Some(command) => { job.extra.insert(crate::reds_first::ONLY_RED_KEY.to_owned(), json!(command)); }
-                                        None => { job.extra.remove(crate::reds_first::ONLY_RED_KEY); }
+                                    is_part = again_of.is_some();
+                                    match again_of {
+                                        Some(from) => { job.extra.insert(crate::reds_first::AGAIN_KEY.to_owned(), json!(from)); }
+                                        None => { job.extra.remove(crate::reds_first::AGAIN_KEY); }
+                                    }
+                                    if !red_tests.is_empty() {
+                                        job.extra.insert(log_says::RED_TESTS_KEY.to_owned(), json!(red_tests));
+                                    } else {
+                                        job.extra.remove(log_says::RED_TESTS_KEY);
+                                    }
+                                    match tests_red {
+                                        Some(red) => { job.extra.insert(log_says::TESTS_RED_KEY.to_owned(), json!(red)); }
+                                        None => { job.extra.remove(log_says::TESTS_RED_KEY); }
+                                    }
+                                    match clippy_warnings {
+                                        Some(warnings) => { job.extra.insert(log_says::CLIPPY_WARNINGS_KEY.to_owned(), json!(warnings)); }
+                                        None => { job.extra.remove(log_says::CLIPPY_WARNINGS_KEY); }
                                     }
                                     match test_summary {
                                         Some(summary) => { job.extra.insert("test_summary".to_owned(), json!(summary)); }
@@ -11625,7 +11504,8 @@ impl JobEngine {
                                     job.updated_ms = ts; job.revision = job.revision.saturating_add(1);
                                 }
                             }
-                            if !output.cancelled {
+                            // A part of what was asked says nothing of the time all of it takes.
+                            if !output.cancelled && !is_part {
                                 if let (Some(start_ts), Some((project, repo, kind, expected_ms, family, cores))) = (started_ms, wall_meta) {
                                     let actual_ms = ts.saturating_sub(start_ts).max(1);
                                     // Its CPU over its wall, as the resource meter reads it (resource_meter::MeterRun::of): what a
@@ -11642,6 +11522,8 @@ impl JobEngine {
                             }
                         }
                     }
+                    // Its node does not say that it ended; or no session of this fabd held it, and it ended with the restart.
+                    Err(err) if (err.code == ErrorCode::ExecutorUnreachable || adopt && !confirmed && err.code == ErrorCode::Unavailable) && Self::end_without_exit(guard.snapshot_mut(), &exec_req, &err, &config, ts) => {}
                     // The box went away under the attempt: no verdict on the job, so it runs again once on another node.
                     Err(err) if (err.code == ErrorCode::Unavailable || crate::node_runner::input_not_laid_out(&err)) && Self::try_lost_node_requeue(guard.snapshot_mut(), &exec_req, &err, executor.as_ref(), &config, ts) => {}
                     Err(err) => Self::fail_attempt(guard.snapshot_mut(), &exec_req, err.message, ts, Self::attempt_history_max(&config)),
@@ -11674,7 +11556,8 @@ impl JobEngine {
                         eprintln!("fabd: resource meter: cannot write {}: {err}", path.display());
                     }
                 }
-                release(guard.snapshot(), &exec_req);
+                // A run that may live on keeps its claims (`stop_unconfirmed`).
+                if guard.snapshot().jobs.get(&exec_req.job_id).is_none_or(|j| !matches!(j.state, JobState::Unknown | JobState::CancelRequested) || j.assigned_host.is_none()) { release(guard.snapshot(), &exec_req); }
                 if let Ok(mut q) = job_quiet.lock() { q.remove(&exec_req.attempt_id); }
                 let ended = (guard.snapshot().jobs.get(&exec_req.job_id).cloned(), guard.snapshot().attempts.get(&exec_req.attempt_id).cloned(), ran.take());
                 if guard.commit().is_err() {
@@ -11776,12 +11659,12 @@ impl JobEngine {
         }
         let waits = |j: &JobRecord| j.state == JobState::Accepted && j.assigned_host.is_none() && j.strict && j.pin_host.as_deref() == Some(host);
         let ids: Vec<String> = self.lock_store().map_or_else(|_| Vec::new(), |g| g.snapshot().jobs.values().filter(|j| waits(j)).map(|j| j.job_id.clone()).collect());
-        for id in ids { self.stop_job_if(&id, why.to_owned(), |_, j| waits(j)); }
+        for id in ids { let _ = self.stop_job_if(&id, why.to_owned(), |_, j| waits(j)); }
     }
 
-    /// Stop a job a sweep judged outside the store lock, unless `still` no longer holds of it: whether it was stopped.
-    fn stop_job_if(&self, job_id: &str, reason: String, still: impl FnOnce(&StoreSnapshot, &JobRecord) -> bool) -> bool {
-        self.cancel_job_judged(job_id, |snap, job| still(snap, job).then_some((Some(reason), None))).is_ok_and(|stopped| stopped.is_some())
+    /// Stop a job a sweep judged outside the store lock, unless `still` no longer holds of it: whether it was stopped, or the `Err` that stopped it.
+    fn stop_job_if(&self, job_id: &str, reason: String, still: impl FnOnce(&StoreSnapshot, &JobRecord) -> bool) -> Result<bool, FabError> {
+        self.cancel_job_judged(job_id, |snap, job| still(snap, job).then_some((Some(reason), None))).map(|stopped| stopped.is_some())
     }
 
     /// Judge and name the stop under the launch lock: an accepted job can start between RPC authorization and here.
@@ -11879,11 +11762,15 @@ impl JobEngine {
                 }
                 let mut guard = self.lock_store()?;
                 let ts = now_ms();
+                let (host, is_silent) = guard.snapshot().jobs.get(job_id)
+                    .map(|j| (j.assigned_host.clone().unwrap_or_default(),
+                        j.extra.get("reason").and_then(Value::as_str).is_some_and(|r| r.starts_with(crate::SILENT_REASON_PREFIX))))
+                    .unwrap_or_default();
+                let box_busy = is_silent && Self::box_busy_at_end(guard.snapshot(), &self.config.extra, &host);
                 if let Some(job) = guard.snapshot_mut().jobs.get_mut(job_id) {
                     if job.state == JobState::CancelRequested {
-                        let is_silent = job.extra.get("reason").and_then(Value::as_str).is_some_and(|r| r.starts_with(crate::SILENT_REASON_PREFIX));
                         job.state = if is_silent { JobState::Failed } else { JobState::Cancelled };
-                        job.set_failure_class(is_silent.then_some(FailureClass::Infra));
+                        job.set_failure_class(match (is_silent, box_busy) { (true, true) => Some(FailureClass::Infra), (true, false) => Some(FailureClass::Test), _ => None });
                         job.finished_ms = Some(ts);
                         job.assigned_host = None;
                         job.allocated_cores = 0;
@@ -12011,7 +11898,7 @@ impl JobEngine {
             if let Some(att) = job.current_attempt_id.clone() {
                 // The node answers without the store lock, on the claim it was asked with: a grow's cores are claimed first.
                 let (gate_held, held) = (Self::held_for_gate(&job, &att), job.allocated_cores);
-                let grow = if n > held { Some(self.claim_grow(guard.as_mut(), job_id, n, None, None)?) } else { None };
+                let grow = if n > held { Some(self.claim_grow(guard.as_mut(), job_id, n, None)?) } else { None };
                 drop(guard);
                 let answer = self.resize_or_hold(gate_held, &att, n);
                 guard = self.lock_store()?;
@@ -12128,7 +12015,7 @@ impl JobEngine {
                     if let Some(waiter) = self.kept_for_more_urgent(guard.snapshot(), host, crate::priority_rank(&job.priority)) {
                         return Err(FabError::conflict(format!("no growth on {host} now: the more urgent {waiter} waits for the cores that come free there")));
                     }
-                    let max_allowed = self.grow_room(guard, job).unwrap_or(0);
+                    let max_allowed = self.grow_room(guard, job, None).unwrap_or(0);
                     if requested_cores > max_allowed {
                         return Err(FabError::conflict(format!(
                             "node '{host}' only has {max_allowed} cores available for resize (requested {requested_cores})"
@@ -12208,35 +12095,31 @@ impl JobEngine {
         self.job_class_of(job.land_priority, &job.extra)
     }
 
-    /// The owner of the cores `fab.land_reserve` keeps (crate::reserves): a land class (`job_class_of` not bulk) or a
-    /// job at a reserve priority. It takes the reserve, and no other work borrows it while such work waits short of
-    /// cores. The ask says it, never the word one landing program puts in its key: a project that lands by its own
-    /// program asks p0 as well. While the key decided, one such project's checks waited 150 minutes over 58 runs, 52
-    /// over 153 before; on a recorded morning it cost them three times the wait and gave the others' landing 30 s. The
-    /// disk `fab.land_disk_reserve_gb` keeps cannot be taken back, so it stays open to any p0 (`serves_first`).
+    /// A land class (`job_class_of` not bulk) or a job at a reserve priority: the cores that come free stay with it at
+    /// once while it waits (`core_hold`), and no cores or disk are kept from it for other land work. The ask says it,
+    /// never the word one landing program puts in its key: a project that lands by its own program asks p0 as well.
+    /// While the key decided, one such project's checks waited 150 minutes over 58 runs, 52 over 153 before; on a
+    /// recorded morning it cost them three times the wait and gave the others' landing 30 s.
     fn takes_land_reserve(&self, land_priority: bool, priority: &str, extra: &BTreeMap<String, Value>) -> bool {
         self.job_class_of(land_priority, extra) != "bulk"
             || is_reserve_job(land_priority, priority, &self.config.reserve_priorities)
     }
 
-    /// Land work or any p0: cores that come free stay with it at once while it waits (`core_hold`).
-    fn serves_first(&self, job: &JobRecord) -> bool { self.land_first_job(job) || self.job_class(job) != "bulk" }
-
     /// Work at a reserve priority (fab.reserve_priorities, p0, or land_priority: the land queue's train gate, a release build
-    /// asked at release.follow.build_priority p0): the land reserve's first owner, served before land work below that
+    /// asked at release.follow.build_priority p0): served before land work below that
     /// priority (crate::reserves::LAND_FIRST_KEY).
     fn land_first_job(&self, job: &JobRecord) -> bool {
         is_reserve_job(job.land_priority, &job.priority, &self.config.reserve_priorities)
     }
 
-    /// Land work below a reserve priority (the land queue's normal pre-gates and preflights): it takes the land reserve only
-    /// while no `land_first_job` waits on it there (crate::reserves::LAND_FIRST_KEY).
+    /// Land work below a reserve priority (the land queue's normal pre-gates and preflights): it takes the cores kept for land work only
+    /// while no `land_first_job` waits on them there (crate::reserves::LAND_FIRST_KEY).
     fn below_land_first(&self, land_priority: bool, priority: &str, land_work: bool) -> bool {
         land_work && !is_reserve_job(land_priority, priority, &self.config.reserve_priorities)
     }
 
     /// `takes_land_reserve` of a recorded job.
-    fn job_takes_land_reserve(&self, job: &JobRecord) -> bool {
+    fn serves_first(&self, job: &JobRecord) -> bool {
         self.takes_land_reserve(job.land_priority, &job.priority, &job.extra)
     }
 
@@ -12258,14 +12141,9 @@ impl JobEngine {
         "bulk"
     }
 
-    /// client.lost_grace_s as it stands now: a live config.set over the start-up policy.
-    pub(crate) fn client_lost_grace_s(&self, snap: &StoreSnapshot) -> u64 {
-        self.live_setting(snap, "client.lost_grace_s").and_then(Value::as_u64).unwrap_or(self.config.client_lost_grace_s)
-    }
-
     fn client_lost_reason(&self, snap: &StoreSnapshot, job: &JobRecord, now: u64, grace: u64, keep_kinds: &[String]) -> Option<String> {
         // A waiting job (ACCEPTED) costs its absent client nothing and is never ended for it.
-        if grace == 0 || !job.state.is_live() || job.state == JobState::Accepted || job.extra.get("custody").and_then(Value::as_str) != Some("attached") {
+        if !job.state.is_live() || job.state == JobState::Accepted || job.extra.get("custody").and_then(Value::as_str) != Some("attached") {
             return None;
         }
         let (active, last) = self.followers.lock().ok()
@@ -12279,30 +12157,31 @@ impl JobEngine {
         if gone_s < grace { return None; }
         let cls = self.job_class(job);
         if keep_kinds.iter().any(|k| k == cls) { return None; }
-        Some(format!("CLIENT_LOST: client lost for {gone_s}s (client.lost_grace_s {grace}); kind {cls} not in client.keep_kinds"))
+        Some(format!("CLIENT_LOST: client lost for {gone_s}s, over the {grace}s it may be; kind {cls} not in client.keep_kinds"))
     }
 
     pub fn reap_client_lost(&self) -> Result<Vec<String>, FabError> {
-        let grace = self.client_lost_grace_s(self.lock_store()?.snapshot());
-        if grace == 0 { return Ok(Vec::new()); }
+        let grace = self.config.client_lost_grace_s;
         let now = now_ms();
         if let Ok(mut map) = self.followers.lock() {
             let cutoff = now.saturating_sub(grace.saturating_mul(1000));
             map.retain(|_, (active, last)| *active > 0 || last.is_some_and(|t| t >= cutoff));
         }
-        let keep_kinds = self.config.effective_client_keep_kinds();
-        let victims: Vec<(String, String)> = {
+        let (keep_kinds, victims) = {
             let guard = self.lock_store()?;
             let snap = guard.snapshot();
+            let keep_kinds = self.config.client_keep_kinds_now(&snap.settings);
             let live = self.live_job_ids(snap);
-            live.iter(snap)
+            let victims: Vec<(String, String)> = live.iter(snap)
                 .filter_map(|j| self.client_lost_reason(snap, j, now, grace, &keep_kinds).map(|r| (j.job_id.clone(), r)))
-                .collect()
+                .collect();
+            (keep_kinds, victims)
         };
         let mut reaped = Vec::with_capacity(victims.len());
         for (job_id, reason) in victims {
             // Each stop before this one waited for its node: this job's client may be back.
-            if self.stop_job_if(&job_id, reason, |snap, j| self.client_lost_reason(snap, j, now_ms(), grace, &keep_kinds).is_some()) {
+            // fail-open-allow: one job whose client came back after all must not cost the others their reap.
+            if self.stop_job_if(&job_id, reason, |snap, j| self.client_lost_reason(snap, j, now_ms(), grace, &keep_kinds).is_some()).unwrap_or(false) {
                 reaped.push(job_id);
             }
         }
@@ -12339,6 +12218,48 @@ impl JobEngine {
         job.set_failure_class(None);
     }
 
+    /// `job`'s attempt ended with a restart of fabd: back to the queue, or UNKNOWN for `job.reconcile` where
+    /// `job.restart_requeue` is off. -> the reason.
+    fn ended_with_restart(job: &mut JobRecord, ts: u64, config: &FabConfig) -> &'static str {
+        let why = if config.restart_requeue {
+            Self::requeue_job_record(job, ts, config.default_job_timeout_secs, None);
+            job.current_attempt_id = None;
+            RESTART_REQUEUED_REASON
+        } else {
+            job.state = JobState::Unknown;
+            (job.assigned_host, job.allocated_cores) = (None, 0);
+            RESTART_UNKNOWN_REASON
+        };
+        job.attempt_count = job.attempt_count.saturating_sub(1); // the restart's, not the job's: never toward max_job_attempts
+        job.extra.insert("last_reason".to_owned(), json!(why));
+        why
+    }
+
+    /// A run that may live keeps its node and cores. A requested cancel must survive a silent node:
+    /// UNKNOWN would let a later reconcile start it again. The node's next answer settles both (`settle_silent`).
+    fn stop_unconfirmed(job: &mut JobRecord) -> &'static str {
+        if job.state != JobState::CancelRequested { job.state = JobState::Unknown; }
+        job.extra.insert("last_reason".to_owned(), json!(RESTART_STOP_UNCONFIRMED_REASON));
+        RESTART_STOP_UNCONFIRMED_REASON
+    }
+
+    /// An attempt whose node was silent for as long as it keeps a run without fabd (`ExecutorUnreachable`: `stop_unconfirmed`),
+    /// or one a restarted fabd came to take over and that is gone (`ended_with_restart`, as for one the restart's first look
+    /// found gone). -> false when the job moved on without it.
+    fn end_without_exit(snap: &mut StoreSnapshot, req: &ExecutionRequest, err: &FabError, config: &FabConfig, ts: u64) -> bool {
+        let Some(job) = snap.jobs.get_mut(&req.job_id).filter(|j| j.current_attempt_id.as_ref() == Some(&req.attempt_id)) else { return false };
+        let silent = err.code == ErrorCode::ExecutorUnreachable;
+        if !(job.state == JobState::Running || silent && job.state == JobState::CancelRequested) { return false; }
+        let why = if silent { Self::stop_unconfirmed(job) } else { Self::ended_with_restart(job, ts, config) };
+        Self::record_attempt_end(job, &req.attempt_id, &req.host, why, None, ts, Self::attempt_history_max(config));
+        (job.updated_ms, job.revision) = (ts, job.revision.saturating_add(1));
+        if let Some(att) = snap.attempts.get_mut(&req.attempt_id).filter(|a| !a.state.is_terminal()) {
+            (att.state, att.reason, att.finished_ms) = (JobState::Unknown, Some(format!("{why}; {}", err.message)), Some(ts));
+        }
+        if !silent { Self::refund_attempt(&mut snap.attempts, &req.attempt_id); }
+        true
+    }
+
     pub fn recover_orphans(&self) -> Result<Value, FabError> {
         let plans: Vec<restart_ask::Plan> = {
             let guard = self.lock_store()?;
@@ -12362,7 +12283,7 @@ impl JobEngine {
         let ts = now_ms();
         let (mut requeued, mut unknown, mut cancelled, mut freed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut adopted: Vec<(ExecutionRequest, JobRecord, u32)> = Vec::new();
-        let mut left: Vec<PathBuf> = Vec::new();
+        let mut left: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (job_id, _, _) in &plans {
             let snap = guard.snapshot_mut();
             let Some(job) = snap.jobs.get_mut(job_id) else { continue };
@@ -12401,10 +12322,8 @@ impl JobEngine {
                     (JobState::Unknown, RESTART_PRIOR_ATTEMPT_REASON)
                 }
                 (JobState::Running | JobState::CancelRequested, true, false) => {
-                    job.state = JobState::Unknown;
-                    job.extra.insert("last_reason".to_owned(), json!(RESTART_STOP_UNCONFIRMED_REASON));
                     unknown.push(job_id.clone());
-                    (JobState::Unknown, RESTART_STOP_UNCONFIRMED_REASON)
+                    (JobState::Unknown, Self::stop_unconfirmed(job))
                 }
                 (JobState::Dispatched, true, _) => {
                     job.state = JobState::Accepted;
@@ -12416,27 +12335,15 @@ impl JobEngine {
                     freed.push(job_id.clone());
                     (JobState::Cancelled, RESTART_WITHDRAWN_REASON)
                 }
-                (_, true, true) if self.config.restart_requeue => {
-                    Self::requeue_job_record(job, ts, self.config.default_job_timeout_secs, None);
-                    job.current_attempt_id = None;
-                    job.attempt_count = job.attempt_count.saturating_sub(1); // the restart's, not the job's: never toward max_job_attempts
-                    job.extra.insert("last_reason".to_owned(), json!(RESTART_REQUEUED_REASON));
-                    requeued.push(job_id.clone());
-                    freed.push(job_id.clone());
-                    (JobState::Unknown, RESTART_REQUEUED_REASON)
-                }
                 (_, true, true) => {
-                    job.state = JobState::Unknown;
-                    (job.assigned_host, job.allocated_cores) = (None, 0);
-                    job.attempt_count = job.attempt_count.saturating_sub(1);
-                    job.extra.insert("last_reason".to_owned(), json!(RESTART_UNKNOWN_REASON));
-                    unknown.push(job_id.clone());
+                    let why = Self::ended_with_restart(job, ts, &self.config);
+                    if job.state == JobState::Accepted { requeued.push(job_id.clone()); } else { unknown.push(job_id.clone()); }
                     freed.push(job_id.clone());
-                    (JobState::Unknown, RESTART_UNKNOWN_REASON)
+                    (JobState::Unknown, why)
                 }
                 _ => continue,
             };
-            if let Some(a) = attempt.as_deref().filter(|_| stop_confirmed) { left.push(self.config.data_dir.join("results").join(job_id).join(format!("scratch-{a}"))); }
+            if let Some(a) = attempt.as_deref().filter(|_| stop_confirmed) { left.push((self.config.data_dir.join("results").join(job_id).join(format!("scratch-{a}")), local_group_file(&self.config.data_dir, a)?)); }
             if let Some(a) = attempt.as_deref() { Self::record_attempt_end(job, a, &ended_on, why, None, ts, Self::attempt_history_max(&self.config)); }
             job.updated_ms = ts;
             job.revision = job.revision.saturating_add(1);
@@ -12464,7 +12371,7 @@ impl JobEngine {
             self.claim_tmp(&req.host, &job.job_id, crate::job_tmp::JobTmp::of(job, Some(&req.attempt_id)).as_ref());
         }
         drop(guard);
-        for scratch in &left { clear_left_input(scratch); }
+        for (scratch, group_file) in &left { clear_left_input(scratch, group_file); }
         for (req, _, _) in adopted { self.spawn_attempt(req, true); }
         Ok(json!({ "pending_adoption": candidates, "unconfirmed_probes": failed_probes, "requeued": requeued, "unknown": unknown, "cancelled": cancelled }))
     }
@@ -12502,7 +12409,8 @@ impl JobEngine {
 
     /// Reconcile `Unknown` / overrun / displaced `Accepted` jobs by attempting re-placement (`job.reconcile`). An UNKNOWN
     /// job's old run may live on where fabd lost sight of it, so its node is asked first: a run that ended by itself gives its
-    /// exit (`adopted` in the answer), any other is told to stop, and the job starts again only once the node says that run is
+    /// exit, and one whose node was silent and answers again is taken over as `settle_silent` does it, which may come first
+    /// (`adopted` in the answer). Any other is told to stop, and the job starts again only once the node says that run is
     /// stopped or absent. One whose node does not answer, or is not known, stays UNKNOWN (`kept`) for the next reconcile or a
     /// cancel. One no node has room for goes back to the queue.
     pub fn reconcile_jobs(&self) -> Result<Value, FabError> {
@@ -12511,7 +12419,9 @@ impl JobEngine {
         let unknown: Vec<(JobRecord, Option<PersistedStopTarget>)> = {
             let guard = self.lock_store()?;
             let snap = guard.snapshot();
-            snap.jobs.values().filter(|j| j.state == JobState::Unknown && self.may_be_placed(j)).cloned().map(|mut j| {
+            snap.jobs.values().filter(|j| {
+                (j.state == JobState::Unknown && self.may_be_placed(j)) || (j.state == JobState::CancelRequested && stop_was_unconfirmed(j))
+            }).cloned().map(|mut j| {
                 // The stuck sweep gave its cores back and its host with them: its attempt still names the node.
                 if j.assigned_host.is_none() {
                     j.assigned_host = j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).map(|a| a.host.clone());
@@ -12521,7 +12431,7 @@ impl JobEngine {
             }).collect()
         };
         // Without the store lock, and a node that does not answer is asked once.
-        let (mut ended, mut exited, mut kept, mut silent) = (BTreeMap::new(), Vec::new(), Vec::new(), BTreeMap::<String, String>::new());
+        let (mut ended, mut found, mut kept, mut silent) = (BTreeMap::new(), Vec::new(), Vec::new(), BTreeMap::<String, String>::new());
         for (job, target) in unknown {
             let (job_id, att) = (job.job_id.clone(), job.current_attempt_id.clone());
             let Some((host, keys, executor)) = target else {
@@ -12530,25 +12440,35 @@ impl JobEngine {
                 }
                 continue;
             };
+            if job.state == JobState::CancelRequested && !silent.contains_key(&host) {
+                // Repeat the stop, not the run. Do not overwrite the original sender or cancel receipt.
+                match self.cancel_job_judged(&job_id, |_, current| {
+                    (current.current_attempt_id == att && current.state == JobState::CancelRequested && current.assigned_host.as_ref() == Some(&host)).then_some((None, None))
+                }) {
+                    Ok(_) => continue,
+                    Err(e) => { silent.insert(host.clone(), e.message); }
+                }
+            }
             if !silent.contains_key(&host) {
                 // Only an attempt its node knows by its own id alone has the log and the exit an adoption reads (`restart_may_adopt`).
                 let own = att.as_deref().filter(|a| keys == [*a]);
                 let seen = own.map_or(Ok(PersistedAttempt::Unsupported), |a| self.executor.probe_persisted_attempt(&host, a, executor.as_deref()));
                 let stopped = match seen {
-                    Ok(PersistedAttempt::Exited(_)) => { exited.push((job_id, att, host)); continue; }
+                    Ok(PersistedAttempt::Exited(_)) => { found.push((job_id, att, host)); continue; }
+                    Ok(PersistedAttempt::Alive | PersistedAttempt::Ended) if stop_was_unconfirmed(&job) => { found.push((job_id, att, host)); continue; }
                     Ok(_) => keys.iter().try_for_each(|key| self.executor.cancel_persisted_attempt(&host, key, executor.as_deref()).map(|_| ())),
                     Err(e) => Err(e),
                 };
                 if let Err(e) = stopped { silent.insert(host.clone(), e.message); }
             }
             if let Some(why) = silent.get(&host) {
-                eprintln!("fabd: reconcile: {job_id} stays UNKNOWN: its old run on {host} is not known to have ended: {why}");
+                eprintln!("fabd: reconcile: {job_id} stays {:?}: its old run on {host} is not known to have ended: {why}", job.state);
                 kept.push(json!({ "job_id": job_id, "host": host, "reason": format!("its old run is not known to have ended: {why}") }));
                 continue;
             }
             ended.insert(job_id, att);
         }
-        let adopted = self.adopt_exited(exited)?;
+        let adopted = self.adopt_lost(found)?;
         let mut placed = self.place_queued(Some(&ended))?;
         self.requeue_ended(&ended)?;
         if !kept.is_empty() { placed["kept"] = json!(kept); }
@@ -12556,13 +12476,13 @@ impl JobEngine {
         Ok(placed)
     }
 
-    /// UNKNOWN jobs whose run ended by itself on its node (job, attempt, host): RUNNING again for as long as its adoption
-    /// takes to read the exit and the log, by the one path that ends every attempt.
-    fn adopt_exited(&self, exited: Vec<(String, Option<String>, String)>) -> Result<Vec<String>, FabError> {
-        if exited.is_empty() { return Ok(Vec::new()); }
+    /// UNKNOWN jobs whose node answers for their run (job, attempt, host): RUNNING again while its adoption reads the exit and the
+    /// log of a run that ended, or follows one that goes on, by the one path that ends every attempt.
+    fn adopt_lost(&self, lost: Vec<(String, Option<String>, String)>) -> Result<Vec<String>, FabError> {
+        if lost.is_empty() { return Ok(Vec::new()); }
         let (ts, mut found) = (now_ms(), Vec::new());
         let mut guard = self.lock_store()?;
-        for (job_id, att, host) in exited {
+        for (job_id, att, host) in lost {
             let snap = guard.snapshot_mut();
             let cores = att.as_ref().and_then(|a| snap.attempts.get(a)).map(|a| a.cores);
             let Some(job) = snap.jobs.get_mut(&job_id).filter(|j| j.state == JobState::Unknown && j.current_attempt_id == att) else { continue };
@@ -12676,13 +12596,18 @@ impl JobEngine {
                 if let (Some(rate), Ok(mut book)) = (rate, self.start_use.lock()) { book.note(&job_id, &att_id, age_ms as f64 / 1000.0, now, cpu_usec, rate, grant); }
             }
             if let Some(ask) = self.executor.door_ask(&att_id) { self.answer_door_ask(&job_id, &att_id, &ask); }
-            // A wait holds the watch off as long as the longest quiet a job may declare. The first look after it starts a window anew.
-            let held = obs.waiting_on.is_some();
-            let limit = silence_limit_s(silence_s, declared_max_s, if held { Some(u64::MAX) } else { obs.expect_min });
+            let limit = silence_limit_s(silence_s, declared_max_s, match obs.waiting_on.as_deref() {
+                Some("file-lock") => Some(u64::MAX),
+                Some(_) => Some(obs.expect_min.unwrap_or(u64::MAX)),
+                None => obs.expect_min,
+            });
+            // A wait that begins or ends is a new stretch: the wait is when the job stood still, and the quiet of what
+            // follows it starts there, not at the last look before it.
+            let waiting = obs.waiting_on.is_some();
             let quiet_ms = self.job_quiet.lock().map_or(0, |mut q| match q.get(&att_id).copied() {
-                Some((prev_log, prev_cpu, since, was_held)) if was_held == held && prev_log == obs.log_bytes && cpu_usec.abs_diff(prev_cpu) < busy_usec => now.saturating_sub(since),
+                Some((prev_log, prev_cpu, since, was_waiting)) if was_waiting == waiting && prev_log == obs.log_bytes && cpu_usec.abs_diff(prev_cpu) < busy_usec => now.saturating_sub(since),
                 _ => {
-                    q.insert(att_id.clone(), (obs.log_bytes, cpu_usec, now, held));
+                    q.insert(att_id.clone(), (obs.log_bytes, cpu_usec, now, waiting));
                     0
                 }
             });
@@ -12695,9 +12620,19 @@ impl JobEngine {
                 let why = format!("ended: SERVICE_IDLE, {held}; it serves and did nothing for {}s (job.service_idle_held_s {idle_held_s}). Asked again, it waits in the queue until the node is free", quiet_ms / 1000);
                 victims.push((job_id, att_id, why, true));
             } else if limit > 0 && quiet_ms > limit.saturating_mul(1000) {
+                // Where it stood: the test its own program last named with no verdict after it, beside what it waits on.
+                let standing = self.executor.attempt_log_tail(&att_id).as_deref().and_then(standing_test_name);
+                let stood = standing.map(|t| format!(" where it stood: test {t}").to_owned()).unwrap_or_default();
                 let why = match &obs.waiting_on {
-                    Some(what) => format!("{}: no output and no CPU for {limit}s while it waited ({what}): a wait holds the watch off no longer than job.silence_declared_max_s", crate::SILENT_REASON_PREFIX),
-                    None => silent_reason_text(silence_s, declared_max_s, obs.expect_min, &job_id),
+                    Some(what) => format!("{}: no output and no CPU for {limit}s while it waited ({what}){stood}", crate::SILENT_REASON_PREFIX),
+                    // The reason already opens with the SILENT prefix: the standing clause goes inside it, never before it.
+                    None => {
+                        let base = silent_reason_text(silence_s, declared_max_s, obs.expect_min, &job_id);
+                        match base.split_once("; ") {
+                            Some((head, rest)) => format!("{head}{stood}; {rest}"),
+                            None => format!("{base}{stood}"),
+                        }
+                    }
                 };
                 victims.push((job_id, att_id, why, false));
             }
@@ -12726,7 +12661,7 @@ impl JobEngine {
                 }
             }
             if let Ok(mut q) = self.job_quiet.lock() { q.remove(&att_id); }
-            if self.stop_job_if(&job_id, reason, |snap, j| j.current_attempt_id.as_ref() == Some(&att_id) && (!for_node || crate::node_drain::waits_out(snap, j, now).is_some())) {
+            if self.stop_job_if(&job_id, reason, |snap, j| j.current_attempt_id.as_ref() == Some(&att_id) && (!for_node || crate::node_drain::waits_out(snap, j, now).is_some())).unwrap_or(false) {
                 stopped.push(job_id);
             }
         }
@@ -12742,7 +12677,6 @@ impl JobEngine {
         for (job_id, att, obs) in writes {
             updated |= crate::write_rate::observe(guard.snapshot_mut(), job_id, att, obs, now);
         }
-        let credit_leases = self.credits_leases(guard.snapshot());
         for (job_id, att, obs) in readings {
             let df_at = {
                 let snap = guard.snapshot();
@@ -12750,7 +12684,7 @@ impl JobEngine {
             };
             if let Some(job) = guard.snapshot_mut().jobs.get_mut(job_id).filter(|j| j.state == JobState::Running && j.current_attempt_id.as_deref() == Some(att.as_str())) {
                 updated |= Self::record_disk_reading(job, att, obs, df_at, now);
-                updated |= self.record_slot_lease(job, att, obs, credit_leases);
+                updated |= self.record_slot_lease(job, att, obs);
             }
         }
         if updated { let _ = guard.commit(); }
@@ -12787,7 +12721,7 @@ impl JobEngine {
 
     pub fn run_dispatch_loop(engine: std::sync::Weak<Self>) {
         let Some((wake, poll)) = engine.upgrade().map(|e| {
-            let poll_ms = if e.config.placement_health.enabled && e.config.placement_health.interval_s > 0 {
+            let poll_ms = if e.config.placement_health.enabled {
                 e.config.dispatch_poll_ms.min(e.config.placement_health.interval_s.saturating_mul(1000))
             } else { e.config.dispatch_poll_ms };
             (Arc::clone(&e.dispatch_wake), Duration::from_millis(poll_ms.max(10)))
@@ -12901,7 +12835,7 @@ impl JobEngine {
     /// Whether a node `job` may use reads the cores for its least, one to spare, and its memory free, whatever rule held it.
     fn room_beside(&self, snap: &StoreSnapshot, job: &JobRecord, refusals: &[(Option<String>, String, u32)], now: u64) -> bool {
         let need = job.extra.get("memory_need_bytes").and_then(Value::as_u64).unwrap_or(0).saturating_add(4 * crate::BYTES_PER_GIB);
-        let pin = job.pin_host.as_deref().filter(|_| self.pin_hard(snap, job.strict, &job.extra));
+        let pin = job.pin_host.as_deref().filter(|_| self.pin_hard(job.strict, &job.extra));
         snap.nodes.values().filter(|n| n.status == NodeStatus::Online && pin.is_none_or(|p| p == n.host) && !job.exclude_hosts.contains(&n.host))
             .filter(|n| Self::reading_age(&self.config, n, now).is_ok() && n.memory_available_bytes >= need)
             .filter(|n| n.measured_idle_pct.is_some_and(|idle| idle / 100.0 * f64::from(n.total_cores) - f64::from(Self::node_reserve_threads(n)) >= f64::from(job.min_cores.max(1) + 1)))
@@ -13038,7 +12972,7 @@ impl JobEngine {
         let (mut replaced, mut to_spawn, mut refused, mut pass_over_updated, mut source_less_receipts) = (Vec::new(), Vec::new(), false, false, None);
         let last_hold = {
             let mut guard = self.lock_store()?;
-            let mut holds = self.begin_holds(guard.snapshot());
+            let mut holds = self.begin_holds();
             // Only this placement pass can establish a core-short wait. A still-queued job may now be
             // passed over by a cap or a shadow withdrawal instead of being eligible for those cores.
             let mut previous = self.claim_waits.lock().map(|mut waits| std::mem::take(&mut *waits)).unwrap_or_default();
@@ -13149,7 +13083,7 @@ impl JobEngine {
                     job_kind: job.extra.get("kind").and_then(Value::as_str),
                     rust: Self::builds_rust(&job), held_to: job.pin_host.as_deref().filter(|_| job.strict),
                     learned: learned.as_ref().map(|(w, why)| (*w, why.as_str())),
-                    light_io_bar: crate::write_rate::light_io_bar(&self.config, guard.snapshot(), &job_kind, now_cur),
+                    light_io_bar: crate::write_rate::light_io_bar(guard.snapshot(), &job_kind, now_cur),
                     scratch_ask, scratch_need: scratch_cold, scratch_family: job.extra.get("scratch_family_prior").and_then(Value::as_str),
                     scratch_unseen: job.extra.get(SCRATCH_UNSEEN_KEY).and_then(Value::as_bool).unwrap_or(false),
                     mem_ask, mem_need, mem_family: job.extra.get("memory_family_prior").and_then(Value::as_str),
@@ -13161,7 +13095,7 @@ impl JobEngine {
                     waited_s: now_cur.saturating_sub(queued_base) / 1000,
                     calm_waited_s: now_cur.saturating_sub(calm_since(&job)) / 1000,
                     land_work: self.job_class(&job) != "bulk",
-                    owns_land: self.job_takes_land_reserve(&job),
+                    owns_land: self.serves_first(&job),
                     kind,
                     finish: Some(FinishOf { project: &job.project, repo: &job.repo, kind: Some(&job_kind.kind), family: job_kind.family.as_deref(), tests: job_kind.tests.as_deref(), follow: follow_build(job.extra.get("kind").and_then(Value::as_str), &job.extra, &job.artifacts, &job.command),
                         wall_s: Some(self.wall_left_s(&job, now_cur)), bound: job.extra.contains_key(WALL_KEY), retry: job.attempt_count > 0 || job.extra.contains_key(WALL_BY_KEY) }),
@@ -13176,7 +13110,7 @@ impl JobEngine {
                     booking: job.extra.get(BOOKING_KEY).and_then(Value::as_str),
                 };
                 let eff_land = Self::effective_land_priority(&job);
-                let hard_pin = self.pin_hard(guard.snapshot(), job.strict, &job.extra);
+                let hard_pin = self.pin_hard(job.strict, &job.extra);
                 let Placement { decision, note: placement_note, calm, borrow, spill, hot_spare, tmp } = self.plan_placement_with_needs_note(
                     guard.as_ref(), &job.submitted_by, job.min_cores, job.max_cores, job.pin_host.as_deref(), hard_pin, &job.exclude_hosts, eff_land, &job.priority, needs,
                 );
@@ -13222,9 +13156,9 @@ impl JobEngine {
                                     reclaim_asks, asked: BTreeMap::new(),
                                     rank: crate::priority_rank(&job.priority), priority: job.priority.clone(), line_since_ms: job.line_since_ms(),
                                     shorts: std::mem::take(&mut blocker.claims_short),
-                                    land: job.land_priority || self.job_class(&job) != "bulk", land_reserve: self.job_takes_land_reserve(&job),
+                                    land: job.land_priority || self.job_class(&job) != "bulk", land_reserve: self.serves_first(&job),
                                     least, hold: held,
-                                    long: self.waits_long(&self.reserves_policy(guard.snapshot()), &job, now_cur),
+                                    long: self.waits_long(&job, now_cur),
                                     land_first: self.land_first_job(&job),
                                     project: job.project.clone(),
                                 });
@@ -13233,7 +13167,7 @@ impl JobEngine {
                         if let Some(host) = job.pin_host.as_deref().filter(|_| hard_pin && job.queued_ms != 0) {
                             let snap = guard.snapshot();
                             let waited = now_cur.saturating_sub(job.queued_ms);
-                            if let Some(drain) = self.pin_drain(snap).filter(|d| waited >= d.patience_ms && (self.lands(&job) || !self.keeps_none(snap))) {
+                            if let Some(drain) = self.pin_drain(snap).filter(|d| waited >= d.patience_ms && self.lands(&job)) {
                                 if drain.ended(waited) || snap.nodes.get(host).is_some_and(|n| self.pin_can_drain(guard.as_ref(), n, &job, now_cur)) {
                                     blocker.reason.push_str(PIN_NOTE);
                                     blocker.reason.push_str(&drain.words(host, waited, job.min_cores.max(1)));
@@ -13374,16 +13308,6 @@ impl JobEngine {
         })
     }
 
-    /// What `owner`'s live fab jobs on `host` hold resident, as each one's last lookup read it (`observed_memory_bytes`). Work
-    /// outside fab is no fab job, so nothing attributes its memory. Only draws on this booking return bytes.
-    fn holder_resident_bytes(snap: &StoreSnapshot, booking: &NodeBooking) -> u64 {
-        snap.jobs.values()
-            .filter(|j| j.state.is_live() && j.assigned_host.as_deref() == Some(booking.host.as_str()))
-            .filter(|j| job_draws_booking(booking, j))
-            .filter_map(|j| j.extra.get("observed_memory_bytes").and_then(Value::as_u64))
-            .fold(0u64, u64::saturating_add)
-    }
-
     fn booking_hours(b: &NodeBooking) -> u64 {
         b.extra.get("hours").and_then(Value::as_u64).unwrap_or_else(|| b.ttl_secs.div_ceil(3600).max(1))
     }
@@ -13397,7 +13321,7 @@ impl JobEngine {
         doc.insert("hours".to_owned(), json!(Self::booking_hours(b)));
         doc.insert("prio".to_owned(), json!(b.extra.get("prio").and_then(Value::as_u64).unwrap_or(0)));
         doc.insert("purpose".to_owned(), json!(b.extra.get("purpose").and_then(Value::as_str).unwrap_or("")));
-        for key in ["cores", "fixed", "fixed_cpus", "fixed_use", "mem_gb", "whole", "start", "started", "yielded", "lent", "touched", "touchwhy", "touched_by",
+        for key in ["cores", "fixed", "fixed_cpus", "fixed_use", "mem_gb", booked_memory::UNITS_KEY, "whole", "start", "started", "yielded", "lent", "touched", "touchwhy", "touched_by",
                     crate::placement_health::BOOKED_BY_KEY, crate::placement_health::BOOKED_FROM_KEY, crate::placement_health::IDLE_WARNED_KEY] {
             if let Some(v) = b.extra.get(key) { doc.insert(key.to_owned(), v.clone()); }
         }
@@ -13473,6 +13397,10 @@ impl JobEngine {
                     Some(v) => Some(v.as_u64().filter(|&n| n >= 1).ok_or_else(|| FabError::bad_request("--mem-gb must be a whole number of GiB from 1"))?),
                     None => None,
                 };
+                let units = booked_memory::asked_units(params)?;
+                if mem_gb.is_none() && !units.is_empty() {
+                    return Err(FabError::bad_request("--unit names the programs that hold the booking's memory: book that with --mem-gb N"));
+                }
                 let whole = match params.get("whole").filter(|v| !v.is_null()) {
                     Some(v) => {
                         let s = v.as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -13541,7 +13469,6 @@ impl JobEngine {
                 };
                 if let Some(c) = cores {
                     if total_cores > 0 && c > total_cores { return Err(FabError::bad_request(format!("--cores {c} is more than {host}'s {total_cores} CPUs (threads)"))); }
-                    if !started && !fixed { self.booking_beside_land(guard.snapshot(), &guard.snapshot().nodes[host], c)?; }
                 }
                 if let (Some(m), Some(ram)) = (mem_gb, ram_gb) {
                     if m > ram { return Err(FabError::bad_request(format!("--mem-gb {m} is more than {host}'s {ram} GB of RAM"))); }
@@ -13593,6 +13520,7 @@ impl JobEngine {
                 } else if started { extra.insert("started".to_owned(), json!(now_s)); }
                 if let Some(c) = cores { extra.insert("cores".to_owned(), json!(c)); }
                 if let Some(m) = mem_gb { extra.insert("mem_gb".to_owned(), json!(m)); }
+                booked_memory::add_units(&mut extra, units);
                 if let Some(w) = whole { extra.insert("whole".to_owned(), json!(w)); }
                 let from: serde_json::Map<String, Value> = ["seat", "session"].iter().filter_map(|k| Some(((*k).to_owned(), json!(params["from"].get(*k)?.as_str()?.chars().take(200).collect::<String>())))).collect();
                 if !from.is_empty() { extra.insert(crate::placement_health::BOOKED_FROM_KEY.to_owned(), Value::Object(from)); }
@@ -13643,7 +13571,21 @@ impl JobEngine {
                 guard.commit()?;
                 if fixed && started {
                     drop(guard);
-                    return self.book_node_action(host, actor, &json!({ "action": "started", "id": booking.key() }));
+                    // Asked to run now on cores of its own and refused them, it holds nothing: as a count it kept others off for no
+                    // run.
+                    return self.book_node_action(host, actor, &json!({ "action": "started", "id": booking.key(), "holder": booking.owner })).map_err(|mut e| {
+                        let gone = self.lock_store().and_then(|mut guard| {
+                            Self::end_active_booking(guard.snapshot_mut(), host, &booking, "fabd/node.book", "its fixed cores were refused", "own", now_ms());
+                            guard.commit()
+                        });
+                        self.note_host_freed(host);
+                        self.ring_dispatch();
+                        e.message.push_str(&match gone {
+                            Ok(_) => "; nothing is booked".to_owned(),
+                            Err(why) => format!("; its booking {} may still stand, giving it back was not written ({}): fab book {host} end --id {}", booking.key(), why.message, booking.key()),
+                        });
+                        e
+                    });
                 }
                 let book = Self::booking_doc(&booking);
                 Ok(json!({ "ok": true, "node": host, "host": host, "until": expires_ms / 1000, "booking": booking, "book": book, "jobs": jobs, "drain_until": ts.saturating_add(self.booking_drain_max_ms()) / 1000 }))
@@ -13669,11 +13611,13 @@ impl JobEngine {
                 Ok(json!({ "ok": true, "node": host, "host": host, "until": updated.expires_ms / 1000, "booking": updated, "book": book }))
             }
             "started" => {
+                let units = booked_memory::asked_units(params)?;
                 let key = Self::pick_booking(self.lock_store()?.snapshot(), host, "mark started", params, actor, false, ts)?;
                 let held = self.take_fixed(host, &key)?;
                 let mut guard = self.lock_store()?;
                 let booking = guard.snapshot_mut().bookings.find_mut(host, &key).ok_or_else(|| FabError::not_found(format!("{host} has no booking {key}")))?;
                 booking.extra.extend(held);
+                booked_memory::add_units(&mut booking.extra, units);
                 booking.extra.entry("started".to_owned()).or_insert_with(|| json!(now_s));
                 let updated = booking.clone();
                 guard.commit()?;
@@ -14042,7 +13986,7 @@ impl JobEngine {
                 let n: usize = samples.values().map(Vec::len).sum();
                 r.entries(n).bytes((shallow_tree(samples) + samples.values().map(|v| shallow_vec(v)).sum::<usize>()) as u64)
             }),
-            Reading::new("fab.engine.start_use", "engine.rs:JobEngine::start_use", "running jobs and placement.start_learned_kept runs a kind and age").read(&self.start_use, |r, b| r.entries(b.len())),
+            Reading::new("fab.engine.start_use", "engine.rs:JobEngine::start_use", "running jobs and start_use KEPT runs a kind and age").read(&self.start_use, |r, b| r.entries(b.len())),
             Reading::new("fab.engine.quarantined", "engine.rs:JobEngine::quarantined_nodes", "nodes").read(&self.quarantined_nodes, |r, q| r.of(q.len(), q)),
         ]
     }
@@ -14785,7 +14729,7 @@ mod overflow_spill_tests {
             "node-f:/": { "samples": [{ "ms": 3.2, "load_per_cpu": 0.8, "io_psi_some10": 0.0 }, 2.5, { "ms": 6.9 }], "at": now_s - 60 },
             "node-g:/": { "samples": [{ "load_per_cpu": 0.8 }], "at": now_s - 60 },
         }).to_string()).unwrap();
-        let bars = OverflowBars { fsync_ms: 20.0, io_full_pct: 20.0, file: file.to_string_lossy().into_owned(), max_age_s: 900, io_max_age_ms: 60_000 };
+        let bars = OverflowBars { fsync_ms: 20.0, file: file.to_string_lossy().into_owned(), io_max_age_ms: 60_000 };
         let work = json!({ "size_bytes": 1, "avail_bytes": 1, "dev": 2066, "mount": "/" });
         let calm = json!({ "pct": 1.5, "at_ms": now_ms - 1000 });
         let judge = |host: &str, work: &serde_json::Value, io: Option<&serde_json::Value>| overflow_health(&bars, host, Some(work), io, now_ms);
@@ -14796,14 +14740,14 @@ mod overflow_spill_tests {
         let slow = judge("node-a", &work, Some(&calm)).unwrap_err();
         assert!(slow.contains("p50 over its last 3 samples (node-a:/) is 120 ms, past placement.overflow_max_fsync_ms 20"), "{slow}");
         let stale = judge("node-c", &work, Some(&calm)).unwrap_err();
-        assert!(stale.contains("is stale: taken 3600 s ago, past placement.overflow_health_max_age_s 900"), "{stale}");
+        assert!(stale.contains("is stale: taken 3600 s ago, past 900 s"), "{stale}");
         let unstamped = judge("node-d", &work, Some(&calm)).unwrap_err();
         assert!(unstamped.contains("says no time it was taken"), "{unstamped}");
         let none = judge("node-e", &work, Some(&calm)).unwrap_err();
         assert!(none.contains("holds no 4 KiB + fsync reading of node-e:/"), "{none}");
         // The node-wide I/O stall: past its bar, stale, or unread, no new room either way.
         let busy = judge("node-b", &work, Some(&json!({ "pct": 32.0, "at_ms": now_ms - 1000 }))).unwrap_err();
-        assert!(busy.contains("node-wide I/O full stall avg60 32% is past placement.overflow_max_io_full_pct 20"), "{busy}");
+        assert!(busy.contains("node-wide I/O full stall avg60 32% is past 20%"), "{busy}");
         let old_io = judge("node-b", &work, Some(&json!({ "pct": 1.0, "at_ms": now_ms - 120_000 }))).unwrap_err();
         assert!(old_io.contains("stale (120000 ms old, past reading_max_age_ms 60000)"), "{old_io}");
         assert!(judge("node-b", &work, None).unwrap_err().contains("node-wide I/O full stall is unread"));
@@ -15087,7 +15031,7 @@ mod overflow_spill_tests {
             "node-neg:/": { "samples": [-5.0, -1.0, -2.0], "at": now_s - 30 },
             "node-ok:/": { "samples": [1.0, 2.0, 1.5], "at": now_s - 30 },
         }).to_string()).unwrap();
-        let bars = OverflowBars { fsync_ms: 20.0, io_full_pct: 20.0, file: file.to_string_lossy().into_owned(), max_age_s: 900, io_max_age_ms: 60_000 };
+        let bars = OverflowBars { fsync_ms: 20.0, file: file.to_string_lossy().into_owned(), io_max_age_ms: 60_000 };
         let work = json!({ "size_bytes": 1, "avail_bytes": 1, "dev": 2066, "mount": "/" });
         let calm = json!({ "pct": 1.0, "at_ms": now_ms - 1000 });
         assert!(overflow_health(&bars, "node-corrupt", Some(&work), Some(&calm), now_ms).is_err(), "corrupt recent samples must fail closed");

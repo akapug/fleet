@@ -1,7 +1,7 @@
-//! A guest's own work: its pushed branch tested on a build machine, its jobs followed, its branch handed in. The caller names a
+//! A guest's own work: its pushed branch tested on a build machine, its jobs followed. The caller names a
 //! branch of the project's own remote and nothing else: no folder, no other remote, no option.
 
-use super::{caller_gone, clip, id_of, run_of, Gate, Reply, Run};
+use super::{caller_gone, clip, run_of, Gate, Reply};
 use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::text::web_links;
 use serde_json::Value;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 /// The first fetch of a project brings all of it.
 pub(super) const FETCH: Duration = Duration::from_secs(240);
-const PLACE: Duration = Duration::from_secs(150);
+pub(super) const PLACE: Duration = Duration::from_secs(150);
 const WAIT_MAX_S: u64 = 1500;
 /// `fab job wait --timeout` says with it that the job still runs.
 const STILL_RUNS: i32 = 124;
@@ -68,29 +68,32 @@ fn ident_key(name: &str, address: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase() + &format!(" <{address}>")
 }
 
-/// The declared identities of a project: the project's own settings list, then the host's (`_global`), read the way the push check reads it (checks/pushed_words.go declaredIdentities: `identity_guard.allowed_identities`).
-pub(super) fn declared_identities(global: &Path, project: &str) -> (BTreeSet<String>, Vec<String>) {
-    let layers: Vec<PathBuf> = vec![
-        global.join(".fab").join(project).join("settings.json"),
-        global.join(".fab").join("_global").join("settings.json"),
-    ];
-    for path in layers {
+/// The declared identities of a project (`identity_guard.allowed_identities`): the host's (`_global`) list under the project's own, a list in either replacing what is beneath it and `{add, drop}` changing it, as `fab settings get` answers.
+pub(super) fn declared_identities(fab_home: &Path, project: &str) -> (BTreeSet<String>, Vec<String>) {
+    let mut originals: Vec<String> = Vec::new(); // fab ships this list empty
+    for layer in ["_global", project] {
+        let path = fab_home.join(layer).join("settings.json");
         let Ok(bytes) = read_regular(&path) else { continue }; // fail-open-allow: no list here, the next layer reads
         let Ok(doc) = fleetd_infra::json::decode_strict(&bytes) else { continue };
-        let Some(list) = doc.get(IDENTITY_SETTING).and_then(Value::as_array) else { continue };
-        let originals: Vec<String> = list.iter().filter_map(Value::as_str).filter(|w| !w.trim().is_empty()).map(|s| s.trim().to_owned()).collect();
-        let set: BTreeSet<String> = originals.iter()
-            .map(|who| {
-                let (name, rest) = who.split_once('<').unwrap_or((who, ""));
-                let address = rest.split('>').next().unwrap_or("");
-                ident_key(name.trim(), address.trim())
-            })
-            .collect();
-        if !set.is_empty() {
-            return (set, originals);
+        let Some(set) = doc.get(IDENTITY_SETTING) else { continue };
+        let words = fleetd_infra::settings_keyed::resolve_delta(&originals, set).or_else(|| {
+            set.as_array()?
+                .iter()
+                .map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect()
+        });
+        if let Some(words) = words {
+            originals = words.into_iter().map(|w| w.trim().to_owned()).collect();
         }
     }
-    (BTreeSet::new(), Vec::new())
+    let set: BTreeSet<String> = originals.iter()
+        .map(|who| {
+            let (name, rest) = who.split_once('<').unwrap_or((who, ""));
+            let address = rest.split('>').next().unwrap_or("");
+            ident_key(name.trim(), address.trim())
+        })
+        .collect();
+    (set, originals)
 }
 
 impl Gate {
@@ -107,28 +110,43 @@ impl Gate {
 
     /// The clone that is the gate's alone, its origin the project's own remote; one call at a time works in it.
     pub(super) fn clone_of(&self) -> Result<(PathBuf, LockGuard), String> {
-        let clone = self.base.with_extension("clone");
-        let held = LockGuard::exclusive_until(&self.base.with_extension("clone.lock"), Instant::now() + FETCH, Duration::from_millis(200))
-            .map_err(|_| "another fetch of this seat runs; ask again")?;
-        let (_, url) = self.git(self.cwd.as_ref(), &["config", "--get", "remote.origin.url"], super::LIMIT)?;
-        if url.is_empty() || url.starts_with('-') {
-            return Err(format!("{} has no remote here to fetch a branch from", self.project));
+        self.clone_at(&self.base, &self.project, self.cwd.as_ref())
+    }
+
+    /// The clone beside `base` of the project whose checkout here is `from`: its origin is that checkout's.
+    pub(super) fn clone_at(&self, base: &Path, project: &str, from: &Path) -> Result<(PathBuf, LockGuard), String> {
+        let clone = base.with_extension("clone");
+        let held = LockGuard::exclusive_until(&base.with_extension("clone.lock"), Instant::now() + FETCH, Duration::from_millis(200))
+            .map_err(|_| "another fetch of it runs; ask again")?;
+        let (status, url) = self.git(from, &["config", "--get", "remote.origin.url"], super::LIMIT)?;
+        if status != 0 || url.is_empty() || url.starts_with('-') {
+            return Err(format!("{project} has no remote here to fetch a branch from"));
         }
         if !clone.join(".git").is_dir() {
             std::fs::create_dir_all(&clone).map_err(|e| format!("no clone could be made ({e})"))?;
             // Its own branch has a name no push has, so a pushed branch is never the one git calls checked out.
-            self.git(&clone, &["init", "-q", "-b", "none"], super::LIMIT)?;
+            if self.git(&clone, &["init", "-q", "-b", "none"], super::LIMIT)?.0 != 0 {
+                return Err(format!("could not initialize the clone of {project}"));
+            }
         }
-        self.git(&clone, &["config", "remote.origin.url", &url], super::LIMIT)?;
+        if self.git(&clone, &["config", "remote.origin.url", &url], super::LIMIT)?.0 != 0 {
+            return Err(format!("could not set the origin of {project}"));
+        }
         Ok((clone, held))
     }
 
+    /// The commit of the branch as this seat, and no other, pushed it here (push).
+    pub(super) fn pushed(&self, clone: &Path, name: &str) -> Result<Option<String>, String> {
+        let at = format!("refs/heads/{}^{{commit}}", self.own_name(branch(name)?));
+        let (code, commit) = self.git(clone, &["rev-parse", "-q", "--verify", &at], super::LIMIT)?;
+        Ok((code == 0).then_some(commit))
+    }
+
     /// The branch as this seat pushed it here (push), else as the project's own remote has it now: (clone, commit).
-    fn fetched(&self, name: &str) -> Result<(PathBuf, String), String> {
+    pub(super) fn fetched(&self, name: &str) -> Result<(PathBuf, String), String> {
         let name = branch(name)?;
         let (clone, _held) = self.clone_of()?;
-        let (code, commit) = self.git(&clone, &["rev-parse", "-q", "--verify", &format!("refs/heads/{}^{{commit}}", self.own_name(name))], super::LIMIT)?;
-        if code == 0 {
+        if let Some(commit) = self.pushed(&clone, name)? {
             return Ok((clone, commit));
         }
         let refs = format!("+refs/heads/{name}:refs/remotes/origin/{name}");
@@ -174,20 +192,65 @@ impl Gate {
         if mine { Ok(job) } else { Err(format!("{} is no job this seat started", clip(job))) }
     }
 
+    /// A job this seat may read (`job status`, `job wait`, `job log`): `(job, own)` where `own` is true for a job this
+    /// seat started itself (which keeps the plain `fab` call without `--project`, since `test()` submits by clone repo),
+    /// and false for another seat's job whose record in fab names this gate's project (never from a word of the caller).
+    /// A record that does not read or names no project is refused.
+    fn project_job<'a>(&self, job: &'a str) -> Result<(&'a str, bool), String> {
+        let nope = || format!("{} is no job of your project", clip(job));
+        if !job_id(job) {
+            return Err(nope());
+        }
+        if self.own_job(job).is_ok() {
+            return Ok((job, true));
+        }
+        let (code, out, _) = self.run(&run_of(&["fab", "job", "get", job, "--project", &self.project]))?;
+        let record: Value = serde_json::from_str(&out).unwrap_or_default();
+        if code != 0 || record["job_id"] != job {
+            return Err(nope());
+        }
+        let Some(project) = record["project"].as_str().map(str::trim).filter(|p| !p.is_empty()) else {
+            return Err(nope());
+        };
+        let canonical_id = project.strip_prefix("prj_").is_some_and(|hex| {
+            hex.len() == 24 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        if !canonical_id && project != self.project {
+            return Err(nope());
+        }
+        Ok((job, false))
+    }
+
     pub(super) fn job(&self, words: &[&str]) -> Result<Reply, String> {
-        let run = |argv: &[&str]| self.run(&run_of(argv)).map(|(code, out, err)| Reply { err, ..Reply::said(code, out) });
+        let run = |base: &[&str], own: bool| {
+            let mut argv = base.to_vec();
+            if !own {
+                argv.extend(["--project", self.project.as_str()]);
+            }
+            self.run(&run_of(&argv)).map(|(code, out, err)| Reply { err, ..Reply::said(code, out) })
+        };
         match words {
-            ["status", job] => run(&["fab", "job", "state", self.own_job(job)?]),
+            ["status", job] => {
+                let (job, own) = self.project_job(job)?;
+                run(&["fab", "job", "state", job], own)
+            }
             ["stop", job] => self.job_stop(job),
-            ["log", job] => run(&["fab", "log", self.own_job(job)?, "-n", "200"]),
-            ["log", job, n] if n.parse::<u16>().is_ok_and(|n| (1..=2000).contains(&n)) => run(&["fab", "log", self.own_job(job)?, "-n", n]),
+            ["log", job] => {
+                let (job, own) = self.project_job(job)?;
+                run(&["fab", "log", job, "-n", "200"], own)
+            }
+            ["log", job, n] if n.parse::<u16>().is_ok_and(|n| (1..=2000).contains(&n)) => {
+                let (job, own) = self.project_job(job)?;
+                run(&["fab", "log", job, "-n", n], own)
+            }
             ["wait", job, more @ ..] if more.len() <= 1 || matches!(more, [_, "--full"]) => {
                 let full = more.last() == Some(&"--full");
                 let secs = match &more[..more.len() - usize::from(full)] {
                     [] => WAIT_MAX_S,
                     [secs, ..] => secs.parse::<u64>().ok().filter(|s| (1..=WAIT_MAX_S).contains(s)).ok_or(format!("SECS is 1 to {WAIT_MAX_S}"))?,
                 };
-                self.job_wait(self.own_job(job)?, secs, full)
+                let (job, own) = self.project_job(job)?;
+                self.job_wait(job, own, secs, full)
             }
             _ => Err("job status JOB | job wait JOB [SECS] [--full] | job log JOB [LINES, at most 2000] | job stop JOB".into()),
         }
@@ -208,7 +271,7 @@ impl Gate {
             return Err(nobody_elses(format!("{job} is no job this seat started")));
         }
         if record["terminal"] == true {
-            return Ok(Reply::said(0, format!("nothing to stop, it has ended: {}", self.job_line(job, &record))));
+            return Ok(Reply::said(0, format!("nothing to stop, it has ended: {}", self.job_line(job, &record, true))));
         }
         let (code, out, err) = self.run(&run_of(&["fab", "job", "cancel", job, "--reason", &format!("{} stopped its own job", self.seat)]))?;
         Ok(match out.trim() {
@@ -220,7 +283,7 @@ impl Gate {
     }
 
     /// The end of a job in one line: its result, its seconds, the first test it names as failed, and where the rest is.
-    fn job_line(&self, job: &str, record: &Value) -> String {
+    fn job_line(&self, job: &str, record: &Value, own: bool) -> String {
         let state = record["state"].as_str().unwrap_or("UNKNOWN");
         let mut line = format!("{job} {state}");
         if let Some(exit) = record["exit_code"].as_i64().filter(|exit| *exit > 0) {
@@ -230,7 +293,7 @@ impl Gate {
         if let (Some(began), Some(ended)) = (began, record["finished_ms"].as_u64()) {
             line += &format!(" in {} s", ended.saturating_sub(began).div_ceil(1000));
         }
-        let red = if state == "SUCCEEDED" { None } else { self.first_red(job) };
+        let red = if state == "SUCCEEDED" { None } else { self.first_red(job, own) };
         let why = red.map(|name| format!("first red: {name}")).or_else(|| record["reason"].as_str().filter(|why| !why.is_empty()).map(str::to_owned));
         for more in [record["test_summary"].as_str().map(str::to_owned), why].into_iter().flatten() {
             line += &format!("; {}", more.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>());
@@ -238,13 +301,17 @@ impl Gate {
         format!("{line}; its log: job log {job}; its record: job wait {job} --full\n")
     }
 
-    fn first_red(&self, job: &str) -> Option<String> {
-        let (_, log, _) = self.run(&run_of(&["fab", "log", job, "-n", LOG_LINES])).ok()?;
+    fn first_red(&self, job: &str, own: bool) -> Option<String> {
+        let mut argv = vec!["fab", "log", job, "-n", LOG_LINES];
+        if !own {
+            argv.extend(["--project", &self.project]);
+        }
+        let (_, log, _) = self.run(&run_of(&argv)).ok()?;
         log.lines().find_map(|line| fleetd_infra::text::failed_test(line.trim())).map(str::to_owned)
     }
 
     /// Asked in short waits, so it ends soon after its caller does or when the guest is let out.
-    fn job_wait(&self, job: &str, secs: u64, full: bool) -> Result<Reply, String> {
+    fn job_wait(&self, job: &str, own: bool, secs: u64, full: bool) -> Result<Reply, String> {
         let start = Instant::now();
         let gate = self.base.with_extension("json");
         loop {
@@ -252,7 +319,13 @@ impl Gate {
                 return Err("this seat is not let in here".into());
             }
             let left = secs.saturating_sub(start.elapsed().as_secs());
-            let (code, out, err) = self.run(&run_of(&["fab", "job", "wait", job, "--timeout", &left.clamp(1, 20).to_string()]))?;
+            let timeout = left.clamp(1, 20).to_string();
+            let mut argv = vec!["fab", "job", "wait", job, "--timeout", &timeout];
+            if !own {
+                argv.extend(["--project", &self.project]);
+            }
+            argv.push("--json");
+            let (code, out, err) = self.run(&run_of(&argv))?;
             if !gate.is_file() {
                 return Err("this seat is not let in here".into());
             }
@@ -265,7 +338,7 @@ impl Gate {
             // An answer that is no record says why, and goes out as it is.
             let record = serde_json::from_str::<Value>(&out).ok().filter(|record| !full && record["job_id"] == job);
             return Ok(match record {
-                Some(record) => Reply::said(code, self.job_line(job, &record)),
+                Some(record) => Reply::said(code, self.job_line(job, &record, own)),
                 None => Reply { err, ..Reply::said(code, out) },
             });
         }
@@ -311,7 +384,7 @@ impl Gate {
         };
         // Counted before it is filed: a count that cannot be kept files nothing.
         count(&today.iter().map(|at| format!("{at}\n")).collect::<String>())?;
-        let place = node.as_deref().unwrap_or("another computer");
+        let place = "another computer";
         let (code, out, err) = self.run(&run_of(&["fleet", "asks", "add", line, "--needs", "your own look", "--do", "look at it",
             "--where", place, "--takes", "a minute", "--if-not", "nothing happens", "--source", &self.seat]))?;
         // Fleet's other words here quote what the owner said before: none of them leaves this computer but a refusal's.
@@ -335,52 +408,15 @@ impl Gate {
         "your count of today's wishes is not readable; ask who runs this fleet".into()
     }
 
-    /// `land BRANCH`: asks the project's lead to take the branch in, in one row of the project's room. Nothing is merged or pushed here.
-    pub(super) fn land(&self, name: &str) -> Result<Reply, String> {
-        match self.land_by.as_str() {
-            "ask" => {}
-            "off" => return Err(format!("{} takes no branch in this way", self.project)),
-            other => return Err(format!("the gate file's \"land\" is {:?}; ask and off are what there is", clip(other))),
-        }
-        if matches!(branch(name)?, "main" | "master") {
-            return Err("name your own branch".into());
-        }
-        let lead = match &self.lead {
-            Some(lead) => lead.clone(),
-            None => crate::duty::project_lead(&self.global, &self.project)?.ok_or_else(|| format!("{} has no lead to ask; who runs this fleet names one", self.project))?,
-        };
-        let (clone, commit) = self.fetched(name)?;
-        self.authors_of(&clone, &commit)?;
-        let (_, words) = self.git(&clone, &["log", "-1", "--format=%B", &commit], super::LIMIT)?;
-        if !says_ready(&words) {
-            return Err(format!("the last commit of {name} ({commit}) does not end with the line \"Ready: yes\"; add it when the branch is ready"));
-        }
-        if let Some(asked) = self.asked(&commit) {
-            return Ok(Reply::said(0, format!("asked already: row {asked}; its answer comes with news, wait or inbox\n")));
-        }
-        let own = self.own_name(name);
-        let place = if self.git(&clone, &["rev-parse", "-q", "--verify", &format!("refs/heads/{own}")], super::LIMIT)?.0 == 0 {
-            format!(" It is on no remote: git fetch {} {own}.", clone.display())
-        } else {
-            String::new()
-        };
-        let text = format!("@{lead} [ACT] {name} at {commit} is ready to go in (its last commit says Ready: yes).{place} Please read it and take it in, or answer here what is missing.");
-        let run = Run { stdin: Some(text), ..run_of(&["fleet", "chat", "post", "--room", &self.room, "--stdin"]) };
-        let (code, out, err) = self.run(&run)?;
-        let more = if code == 0 { "\nNothing is merged yet: the lead's answer comes with news, wait or inbox.\n" } else { "" };
-        Ok(Reply { err, ..Reply::said(code, format!("{out}{more}")) })
+    fn fab_home(&self) -> Option<PathBuf> {
+        fleetd_infra::fabhome::fab_home_in(&|key| self.env.iter().rfind(|(k, _)| *k == key).map(|(_, v)| v.clone()))
     }
 
-    /// This seat's own row that asked for `commit`, if it did.
-    fn asked(&self, commit: &str) -> Option<String> {
-        let rows = read_regular(&self.chat.join(format!("{}.jsonl", self.room))).ok()?;
-        String::from_utf8_lossy(&rows).lines().filter(|l| l.contains(commit)).filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .find(|row| row["from"].as_str() == Some(&self.seat) && row["text"].as_str().is_some_and(|t| t.contains(" is ready to go in ")))
-            .map(|row| id_of(&row).to_owned())
-    }
-
-    fn authors_of(&self, clone: &std::path::Path, commit: &str) -> Result<(), String> {
-        let (keys, originals) = declared_identities(&self.global, &self.project);
+    pub(super) fn authors_of(&self, clone: &std::path::Path, commit: &str) -> Result<(), String> {
+        let Some(fab_home) = self.fab_home() else {
+            return Ok(()); // fail-open-allow: neither FAB_HOME, FLEET_HOME nor HOME names a fab home
+        };
+        let (keys, originals) = declared_identities(&fab_home, &self.project);
         if keys.is_empty() {
             return Ok(()); // fail-open-allow: a project that declares no identity is not judged on one
         }
@@ -403,7 +439,7 @@ impl Gate {
     }
 
     /// The project's trunk in the clone: fetched from its own remote, as [pull](super::pull::Gate::pull) reads it.
-    fn trunk_of(&self, clone: &std::path::Path) -> Result<String, String> {
+    pub(super) fn trunk_of(&self, clone: &std::path::Path) -> Result<String, String> {
         let name = match self.git(self.cwd.as_ref(), &["config", "--get", "fab.trunkRef"], super::LIMIT)?.1.strip_prefix("refs/heads/") {
             Some(name) => Some(name.to_owned()),
             None => {

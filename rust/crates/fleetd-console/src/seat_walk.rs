@@ -21,7 +21,7 @@ const ORCA_CACHE_MAX_ENTRIES: usize = 8;
 /// Maximum seconds a live `/proc` Orca snapshot is reused while runtime/tag stamps and live PIDs hold.
 const ORCA_CACHE_TTL_S: f64 = 300.0;
 
-pub const ASSISTANT_BIN_DIRS_KEY: &str = "assistant.bin_dirs";
+const ASSISTANT_BIN_DIRS: &[&str] = &["~/.local/bin"];
 
 #[derive(Clone, Debug, Default)]
 pub struct WalkResult {
@@ -58,6 +58,13 @@ pub struct SeatChildren {
 /// Live child-session census seam bound by `fleetd-front` over `fleetd_planner::census::Census`.
 pub trait ChildCensus: Send + Sync {
     fn snapshot(&self, sessions: &BTreeMap<String, (String, PathBuf)>, now: f64) -> BTreeMap<String, SeatChildren>;
+    /// The running helpers of a seat of another program than Claude, by its record and its live processes.
+    fn of_program(&self, _record: &Map<String, Value>, _pids: &[i32]) -> SeatChildren {
+        SeatChildren { agents: Vec::new(), why: Some("UNKNOWN: this harness has no bound child census".into()) }
+    }
+    /// The helpers fleet itself started, `(seat, helper)` each, for all seats at once: a seat's running count holds them,
+    /// and no conversation or process of the seat names them.
+    fn started(&self) -> Result<Vec<(String, Value)>, String> { Ok(Vec::new()) }
 }
 
 pub type SeatHealthReader = Arc<dyn Fn() -> Result<Map<String, Value>, String> + Send + Sync>;
@@ -105,7 +112,7 @@ impl SeatWalk for LiveWalk {
         let hs_dir = self.state_root.join("harness-sessions");
         old_orca_daemon_seats_with_sessions(&*self.settings, &self.proc_root, records, Some(&hs_dir), now)
     }
-    fn show_claimed_faces(&self) -> bool { self.settings.get("face.show_console").ok().and_then(|v| v.as_bool()).unwrap_or(true) }
+    fn show_claimed_faces(&self) -> bool { true }
     fn cache_ttl(&self) -> Duration {
         if self.proc_root == Path::new("/proc") { WALK_CACHE_TTL } else { Duration::ZERO }
     }
@@ -131,16 +138,10 @@ impl SeatWalk for LiveWalk {
             .ok()
             .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
             .unwrap_or_default();
-        let bin_dirs: Vec<String> = self
-            .settings
-            .get(ASSISTANT_BIN_DIRS_KEY)
-            .ok()
-            .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
-            .unwrap_or_default();
         let home = global_dir.parent().and_then(Path::parent);
         let assistant_on_path = assistant.first().is_some_and(|name| {
             std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| is_executable_file(&d.join(name))))
-                || bin_dirs.iter().any(|dir| {
+                || ASSISTANT_BIN_DIRS.iter().any(|dir| {
                     let dir = fleetd_infra::fs::configwrite::expand_path(dir.trim(), home);
                     is_executable_file(&dir.join(name))
                 })
@@ -255,7 +256,7 @@ fn read_orca_cached(look: &fleetd_seats::versionlag::OrcaLook<'_>, now: f64) -> 
 /// resolve leaves the reading UNKNOWN (`why`), never a guessed bar.
 pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path, now: f64) -> Value {
     use fleetd_seats::versionlag::{judge_clients, judge_orca, read_clients, ClientRule, LagBound, OrcaLook, CLIENT_DIR_KEY, CLIENT_PAIRS_KEY,
-                                   CLIENT_STALE_KEY, LAG_DAYS_KEY, LAG_RELEASES_KEY, RELEASE_TAG_KEY, RUNTIME_KEY};
+                                   CLIENT_STALE_S, LAG_DAYS_KEY, LAG_RELEASES_KEY, RELEASE_TAG_KEY, RUNTIME_KEY};
     use std::os::unix::fs::MetadataExt as _;
     let num = |key: &str| settings.get(key).ok().and_then(|v| v.as_u64());
     let harness: Map<String, Value> = fleetd_seats::harnessver::readings(global_dir).into_iter().collect();
@@ -289,9 +290,9 @@ pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path
         // every client UNKNOWN, never a guessed rule.
         let pairs: Option<Vec<String>> = settings.get(CLIENT_PAIRS_KEY).ok()
             .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()));
-        let rule = match (pairs, num(CLIENT_STALE_KEY)) {
-            (Some(pairs), Some(stale_s)) => Ok(ClientRule { pairs, stale_s }),
-            _ => Err(format!("{CLIENT_PAIRS_KEY} or {CLIENT_STALE_KEY} did not resolve")),
+        let rule = match pairs {
+            Some(pairs) => Ok(ClientRule { pairs, stale_s: CLIENT_STALE_S }),
+            None => Err(format!("{CLIENT_PAIRS_KEY} did not resolve")),
         };
         if let Some(dir) = path(CLIENT_DIR_KEY) {
             judge_clients(&mut out["orca"], &read_clients(&dir), now, rule);
@@ -667,12 +668,9 @@ mod assistant_bin_dirs_tests {
         let path = std::env::var_os("PATH").unwrap_or_default();
         assert!(!std::env::split_paths(&path).any(|d| d == install), "control: {install:?} must not be on PATH");
 
-        let walk = |bin_dirs: Option<Value>| {
+        let walk = |cmd: &str| {
             let mut map = BTreeMap::new();
-            map.insert("assistant.command".to_owned(), json!(["astool", "pa"]));
-            if let Some(dirs) = bin_dirs {
-                map.insert(ASSISTANT_BIN_DIRS_KEY.to_owned(), dirs);
-            }
+            map.insert("assistant.command".to_owned(), json!([cmd, "pa"]));
             let walk = LiveWalk {
                 global_dir: global.clone(),
                 state_root: global.join("fleetd-front"),
@@ -683,11 +681,11 @@ mod assistant_bin_dirs_tests {
             walk.walk(&[]).culture.expect("the walk reads its culture keys")
         };
 
-        let culture = walk(Some(json!(["~/.local/bin"])));
-        assert!(culture.assistant_on_path, "assistant.bin_dirs names {install:?}, so astool reads present");
+        let culture = walk("astool");
+        assert!(culture.assistant_on_path, "~/.local/bin holds {install:?}, so astool reads present");
         assert_eq!(culture.assistant_name, "astool", "the configured first word is the assistant's name");
 
-        let culture = walk(None);
-        assert!(!culture.assistant_on_path, "control: with no bin dirs and PATH bare, astool reads absent: the badge says neither named nor on PATH");
+        let culture = walk("missing-astool");
+        assert!(!culture.assistant_on_path, "control: missing binary reads absent");
     }
 }

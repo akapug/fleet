@@ -20,5 +20,5 @@ serde_json = "=1.0.154"
 [dev-dependencies]
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 # No fleetd-front here: with it these tests are checked last at every change, after all the front stands on. A test that
-# starts a front stands in fleetd-front tests/planner.
+# starts a front stands in fleetd-front-tests tests/planner.
 fleetd-chat = { path = "../fleetd-chat" }

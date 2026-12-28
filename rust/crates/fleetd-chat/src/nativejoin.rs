@@ -119,8 +119,10 @@ fn orphaned(row: &Map<String, Value>, enrolled: &dyn Fn(&str) -> bool) -> bool {
     held_binding(row).and_then(|h| mstr(h, "public_key_hex")).is_some_and(|k| !k.is_empty() && !enrolled(k))
 }
 
+const SESSION_VETO_DIR: &str = "register-session-vetoes";
+
 fn veto_path(store: &ChatStore, session: &str) -> Result<PathBuf, String> {
-    let name = store.settings().text("seats.session_veto_dir");
+    let name = SESSION_VETO_DIR;
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) { return Err("session veto directory is UNKNOWN".into()); }
     Ok(store.global_dir.join(".state").join(name).join(format!("{}.json", token(session))))
 }
@@ -152,7 +154,8 @@ pub(crate) fn write_veto(store: &ChatStore, session: &str, active: bool, seat: &
     };
     let mut history: Vec<Value> = prior.get("history").and_then(Value::as_array).cloned().unwrap_or_default();
     history.push(json!({"at": crate::store::now_ts(), "active": active, "seat": seat, "by": "native join/bind"}));
-    let kept = usize::try_from(store.settings().int("seats.session_veto_history_kept").max(1)).unwrap_or(1);
+    const SESSION_VETO_HISTORY_KEPT: usize = 8;
+    let kept = SESSION_VETO_HISTORY_KEPT;
     let history = history.split_off(history.len().saturating_sub(kept));
     let generation = prior.get("gen").and_then(Value::as_i64).unwrap_or(0) + 1;
     let doc = json!({"v": 1, "session": session, "active": active, "seat": seat, "gen": generation, "history": history});
@@ -208,7 +211,8 @@ fn decide(store: &ChatStore, ctx: &Context, req: &Request, rows: &Map<String, Va
     }
     let mut sessions: Vec<String> = row.get("sessions").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).filter(|s| *s != sid).map(str::to_string).collect()).unwrap_or_default();
     sessions.push(sid.clone());
-    let kept = store.settings().usize("chat.join_sessions_kept").max(1);
+    const JOIN_SESSIONS_KEPT: usize = 8;
+    let kept = JOIN_SESSIONS_KEPT;
     let sessions: Vec<String> = sessions[sessions.len().saturating_sub(kept)..].to_vec();
     let mut runtimes: Map<String, Value> = row.get("runtime_sessions").and_then(Value::as_object).map(|m| m.iter().filter(|(s, _)| sessions.contains(s)).map(|(s, v)| (s.clone(), v.clone())).collect()).unwrap_or_default();
     let joined_at = runtimes.get(&sid).and_then(|r| r.get("joined_at")).filter(|v| v.is_number()).cloned().unwrap_or_else(|| json!(now));
@@ -256,7 +260,7 @@ pub(crate) fn roster_write(store: &ChatStore, seat: &str, authority: RosterAutho
     let deadline = cutoff.map_or(base, |c| base.min(c));
     let roster = store.state_path(crate::store::LOCK_FAMILY, ROSTER_LOCK);
     std::fs::create_dir_all(roster.parent().expect("roster lock has a directory"))?;
-    let poll = Duration::from_millis(store.settings().usize("chat.lock_poll_ms") as u64);
+    let poll = crate::settings::LOCK_POLL;
     loop {
         let writer = LockGuard::exclusive_until(&roster, deadline, poll)?;
         let (rows, failed) = roster_checked(store);

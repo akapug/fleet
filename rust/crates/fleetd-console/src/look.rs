@@ -24,11 +24,6 @@ pub(crate) fn strip(title: Heading<'_>, links: &[(String, &str, bool)]) -> Strin
     format!("<div class=\"tabhead\">{title}<div class=\"chips tabs\">{tabs}</div></div>")
 }
 
-/// A long row of choices in one line that says which is on; one press opens the rest. `open` when choosing is the page's first act.
-pub(crate) fn pick(what: &str, on: &str, chips: &str, open: bool) -> String {
-    format!("<details class=\"pick\"{}><summary>{}: <b>{}</b></summary><div class=\"chips\">{chips}</div></details>", if open { " open" } else { "" }, esc(what), esc(on))
-}
-
 /// One of a row of choices (`.ctl`): the one that is on is a word, every other a link to its own address, escaped already.
 pub(crate) fn choice(on: bool, href: &str, word: &str) -> String {
     if on { format!("<b aria-current=\"true\">{}</b>", esc(word)) } else { format!("<a href=\"{href}\">{}</a>", esc(word)) }
@@ -469,7 +464,9 @@ pub(crate) fn span_axis(from: f64, to: f64) -> String {
         let left = (at as f64 - from) / span * 100.0;
         if (ROOM..=100.0 - ROOM).contains(&left) {
             let wall = Wall::at(&zone, at);
-            let word = if step >= 86_400 || (wall.hour == 0 && wall.minute == 0) { wall.date_word() } else if wall.minute == 0 { wall.hour_word() } else { wall.clock() };
+            let time = if wall.minute == 0 { wall.hour_word() } else { wall.clock() };
+            // The first label carries its date: a phone, which keeps every other one, may show no other that does.
+            let word = if step >= 86_400 || (wall.hour == 0 && wall.minute == 0) { wall.date_word() } else if k == 0 { format!("{} {time}", wall.date_word()) } else { time };
             let _ = write!(out, "<b{} style=\"left:{left:.1}%\">{word}</b>", if k % 2 == 1 { " class=\"six\"" } else { "" });
             k += 1;
         }

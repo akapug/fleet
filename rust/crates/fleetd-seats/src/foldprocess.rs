@@ -9,10 +9,6 @@ use std::path::Path;
 
 pub type Record = (i64, Value);
 
-pub fn load(path: &Path) -> Result<Vec<Record>, String> {
-    snapshot(path).map(|(recs, _)| recs)
-}
-
 /// The bytes one read of the source holds at a time: the reader's buffer, never the file.
 const READ_CHUNK: usize = 1 << 20;
 

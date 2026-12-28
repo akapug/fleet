@@ -199,11 +199,12 @@ pub enum PageStep {
     Send { key: String, episode: String, escalated: bool, first_at: i64, retry_text: Option<String> },
 }
 
-/// How long main has waited when one episode is paged a second and last time: release.lag_escalate_x times the time bar.
-pub fn escalate_after(page_after_s: u64, escalate_x: f64) -> i64 {
-    let x = if escalate_x.is_finite() { escalate_x.max(1.0) } else { 1.0 };
-    let v = x * page_after_s as f64;
-    if v >= i64::MAX as f64 { i64::MAX } else { v as i64 }
+/// The second and last page of an episode comes at twice the bar: the first one was not answered.
+const ESCALATE_X: u64 = 2;
+
+/// How long main has waited when one episode is paged a second and last time: ESCALATE_X times the time bar.
+pub fn escalate_after(page_after_s: u64) -> i64 {
+    i64::try_from(page_after_s.saturating_mul(ESCALATE_X)).unwrap_or(i64::MAX)
 }
 
 /// ONE PAGE AN EPISODE: the time backstop since one standing release, one stuck cause of one live release, or one silence. It
@@ -219,7 +220,7 @@ pub fn plan_page(lag: &LagRecord, last: Option<&PageMemory>, now: i64, recipient
             if l.escalated || lag.waiting_s < escalate_after_s {
                 return PageStep::Held(format!("paged this episode {}s ago; {}", now.saturating_sub(l.at),
                     if l.escalated { "and its one escalation".to_owned() } else {
-                        format!("it pages once more when main has waited {escalate_after_s}s (release.lag_escalate_x times {}s)", lag.page_after_s)
+                        format!("it pages once more when main has waited {escalate_after_s}s ({ESCALATE_X} times {}s)", lag.page_after_s)
                     }));
             }
             (true, None)

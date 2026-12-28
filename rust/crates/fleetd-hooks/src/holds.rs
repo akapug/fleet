@@ -213,10 +213,6 @@ pub fn nested(settings: &BTreeMap<String, Value>, payload: &Map<String, Value>) 
     }
 }
 
-pub fn document(settings: &BTreeMap<String, Value>) -> Value {
-    document_for(armed(settings), budget(settings))
-}
-
 fn document_for(is_armed: bool, budget: Budget) -> Value {
     let mut holds = Vec::new();
     if is_armed {

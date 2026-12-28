@@ -27,7 +27,9 @@ var masterUnit = func() []string {
 	return []string{run, "--user", "--scope", "--quiet", "--collect", "--slice=" + masterSlice, "--"}
 }
 
-// masterSlice holds those scopes: the tier the tools' own work runs in. go/fabclient's gateway.go says why this one.
+// masterSlice holds those scopes: the tier the tools' own work runs in, with its CPU class and memory line. With no slice
+// named systemd puts a scope beside the desktop's apps, where the tier guard froze each connection and moved it here.
+// The slice itself and not one below it: a slice below it ends with its last scope, and a scope asked for meanwhile is refused.
 const masterSlice = "agents-tools.slice"
 
 // masterUnitOff is set once a scope was refused in this process: its next masters are made without one.
@@ -82,6 +84,7 @@ func startSSH(door *Door, path string, there, errf *os.File) (*exec.Cmd, string,
 		argv := append(append(unit[:len(unit):len(unit)], sshPath), sshArgv(door, path)...)
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = "/", there, there, errf
+		cmd.Env = askingNobody()
 		return cmd, cmd.Start()
 	}
 	if limit := doorSetting(door, "master_unit_s"); path != "" && limit > 0 && !masterUnitOff.Load() && !masterStands(path) {

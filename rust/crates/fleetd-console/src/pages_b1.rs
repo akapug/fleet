@@ -1,14 +1,12 @@
-//! Dedicated HTML renderers for Batch 1 (17 console pages).
+//! Dedicated HTML renderers for Batch 1.
 //!
 //! Every renderer consumes the same `PageData` used by `?format=json`, escapes dynamic strings via
 //! `render::escape_into`, reports unreadable sources as `UNKNOWN`, and draws owner write controls
 //! only as links onto the owner door's origin (`door`), never as dead JS-less buttons.
 
-use crate::{backing::PageData, decisions::free_text, look, navplan, pages_b2::{form_link, kept_query, qenc, row_window}, registry::Page, render::esc, signed::{self, Column, SIGN_IN}};
+use crate::{backing::PageData, decisions::free_text, pages_b2::{form_link, qenc, row_window}, registry::Page, render::esc, signed::{self, Column, SIGN_IN}};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-
-pub(crate) const FIRE_TABS: [(&str, &str); 2] = [("now", "Now"), ("trajectories", "Trajectories")];
 
 fn sv<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
 fn sv2<'a>(v: &'a Value, a: &str, b: &str) -> &'a str { let x = sv(v, a); if x.is_empty() { sv(v, b) } else { x } }
@@ -63,7 +61,12 @@ fn land_link(r: &Value) -> String {
 fn land_cell(r: &Value) -> String {
     let (link, project) = (land_link(r), esc(sv2(r, "project", "repo")));
     match sv(r, "subject") {
-        "" => format!("{link}<p class=\"sub\">{project}</p>"),
+        "" => {
+            let branch = sv(r, "lane").strip_prefix("lane/").unwrap_or(sv(r, "lane"));
+            let branch = branch.split('~').next().unwrap_or(branch);
+            if branch.is_empty() { format!("{link}<p class=\"sub\">{project}</p>") }
+            else { format!("{}<p class=\"sub\">{link} {project}</p>", esc(&branch.replace('-', " "))) }
+        }
         said => format!("{}<p class=\"sub\">{link} {project}</p>", esc(&crate::look_home::clipped(said, 72))),
     }
 }
@@ -246,14 +249,8 @@ pub(crate) fn unread_why(data: &PageData) -> String {
 }
 
 pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, write: bool, door: Option<&str>) -> Option<String> {
-    if !matches!(page.key, "actuators" | "big-asks" | "burndown" | "configs" | "drives" | "experts" | "features" | "fire" | "landed" | "lanes" | "loop" | "models" | "morning-trend") { return None; }
+    if !matches!(page.key, "actuators" | "burndown" | "configs" | "drives" | "experts" | "features" | "fire" | "landed" | "lanes" | "models" | "morning-trend") { return None; }
     if data.state == "unknown" {
-        if page.key == "fire" {
-            let on = look::tab_on(&FIRE_TABS, query);
-            let keep = kept_query(query, &["page", "cures"]);
-            let strip = navplan::experimental_strip("fire", "/fire", navplan::Here { route: "/fire", on: Some(on), keep: &keep });
-            return Some(format!(r#"{strip}{}"#, look::sheet(on, &format!(r#"<p class="notice warn"><span class="pill warn">UNKNOWN</span> {}</p>"#, esc(&unread_why(data))))));
-        }
         return Some(format!(r#"<h1>{}</h1><p class="notice warn">UNKNOWN: {}</p>"#, esc(page.title), esc(&unread_why(data))));
     }
     let d = data.facts.get("document").unwrap_or(&Value::Null);
@@ -275,17 +272,6 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 if write { o.push_str(&format!(r#"<div class="sampling"><label>Review %<input type="number" id="sample-rate" name="sample-rate" min="0" max="100" step="1" value="{}"> of acts</label> <label>Because <input id="sample-why" name="sample-why" placeholder="why this rate"></label> <button type="button" data-actuators="rate">Set the rate</button></div>"#, esc(&rate))); }
             }
             o
-        }
-        "big-asks" => {
-            let mut items: Vec<&Value> = av_any(d, &["asks", "items", "rows"]).iter().collect();
-            // What is still open stands before what is finished.
-            items.sort_by_key(|r| matches!(sv2(r, "status", "state"), "done" | "dropped" | "closed"));
-            let body = if items.is_empty() { format!("<pre>{}</pre>", esc(&serde_json::to_string_pretty(d).unwrap_or_default())) } else {
-                let detail = |r| signed::said(withheld, r, &["why", "measured"]);
-                let col = Column::of("Detail", items.iter().copied().map(detail));
-                col.line() + &mktr("", &col.row(vec!["ID", "Ask", "Status", "Owner", "Detail"], 4), items.iter().copied(), |r| { let st = sv2(r, "status", "state"); col.row(vec![format!(r#"<span style="white-space:nowrap">{}</span>"#, code(sv(r, "id"))), esc(sv2(r, "title", "ask")), pill(if st == "done" { "ok" } else { "warn" }, st), esc(sv(r, "owner")), esc(detail(r).unwrap_or("none"))], 4) })
-            };
-            format!(r#"<h1>Big asks <small>{} tracked</small></h1>{body}"#, items.len())
         }
         "burndown" => {
             let (hours, open) = (uv(d, "hours"), uv(d, "open_now"));
@@ -490,43 +476,18 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             format!(r#"<h1>Features <small>{total} rows of FEATURES.md</small></h1><div class="tiles">{tiles}</div>{unsaid}{secs}"#)
         }
         "fire" => {
-            let rows = av_any(d, &["rows", "trajectories"]);
-            // A record of this fleetd names no state; whether it is over is not said here, so it is not called unfinished.
-            let is_live = |r: &&Value| !matches!(sv(r, "state"), "" | "done" | "failed" | "declined");
-            let mut ordered: Vec<&Value> = rows.iter().rev().filter(is_live).collect();
-            let live_n = ordered.len();
-            ordered.extend(rows.iter().rev().filter(|r| !is_live(r)));
-            let (shown, nav) = row_window(&ordered, query, "page", "/fire", 15);
-            let procs: String = if withheld && d.get("alive").is_none() { format!("<li>{SIGN_IN}</li>") } else { av(d, "alive").iter().filter_map(Value::as_str).map(|a| format!("<li>{}</li>", crate::decisions::free_text(a))).collect() };
-            // The newest three stops; the older ones behind one press, so the trajectories are on the first screens.
-            let all: Vec<String> = av(d, "stops").iter().rev().map(|x| format!("<li>{}: {} {} by {}, {}</li>", crate::decisions::free_text(sv(x, "id")), crate::decisions::free_text(sv(x, "scope")), crate::decisions::free_text(sv(x, "target")), crate::decisions::free_text(sv(x, "by")), crate::decisions::free_text(signed::said(withheld, x, &["why"]).unwrap_or("no reason given")))).collect();
-            let (new, old) = all.split_at(all.len().min(3));
-            let stops = if all.is_empty() { "<li>none</li>".to_owned() } else { new.concat() };
-            let older = if old.is_empty() { String::new() } else { format!("<details><summary>{} older stops in force</summary><ul>{}</ul></details>", old.len(), old.concat()) };
             let cures = av(d, "cures");
-            let (cures_shown, cures_nav) = row_window(cures, query, "cures", "/fire", 12);
+            let (shown, nav) = row_window(cures, query, "cures", "/fire", 12);
             let proven = cures.iter().filter(|c| sv(c, "state") == "patch proven").count();
             let lane = |c| signed::said(withheld, c, &["lane"]);
-            let lanes = Column::of("Branch", cures_shown.iter().map(lane));
-            let cured = if cures.is_empty() { String::new() } else { format!("<h2>Cures of red landings <small>{proven} of the last {} failing changes have a tested fix</small></h2>{cures_nav}{}{}", cures.len(), lanes.line(), mktr("cures", &lanes.row(vec!["Began", "Branch", "Answer", "Read"], 1), cures_shown.iter(), |c| {
+            let lanes = Column::of("Branch", shown.iter().map(lane));
+            let table = mktr("cures", &lanes.row(vec!["Began", "Branch", "Answer"], 1), shown.iter(), |c| {
                 let (state, why) = (sv(c, "state"), signed::said(withheld, c, &["job", "why"]).unwrap_or(""));
                 let kind = match state { "patch proven" => "ok", "no patch" => "", _ => "warn" };
-                lanes.row(vec![when(sv(c, "at")), esc(lane(c).unwrap_or("not named")), format!("{}<p class=\"sub\">{}</p>", pill(kind, state), crate::decisions::free_text(why)), code(&format!("fleet fire list --tree {}", sv(c, "id")))], 1)
-            })) };
-            let total = d.get("total").and_then(Value::as_u64).filter(|n| *n > rows.len() as u64).map_or_else(|| rows.len().to_string(), |n| format!("the newest {} of {n}", rows.len()));
-            let on = look::tab_on(&FIRE_TABS, query);
-            let keep = kept_query(query, &["page", "cures"]);
-            let strip = navplan::experimental_strip("fire", "/fire", navplan::Here { route: "/fire", on: Some(on), keep: &keep });
-            let body = match on {
-                "trajectories" => {
-                    let detail = |r| signed::said(withheld, r, &["line", "state"]);
-                    let col = Column::of("Details", shown.iter().map(|r| detail(r)));
-                    format!(r#"<h2>Trajectories</h2>{nav}{}{}"#, col.line(), mktr("", &col.row(vec!["Trajectory", "Details", "Read / stop"], 1), shown.iter().copied(), |r| { let id = sv(r, "id"); col.row(vec![code(id), esc(detail(r).unwrap_or("none")), format!("<details><summary>Read / stop</summary><div>{0}<br>{1}</div></details>", code(&format!("fleet fire list --tree {id}")), code(&format!("fleet fire stop {id}")))], 1) }))
-                }
-                _ => format!(r#"{cured}<h2>Processes</h2><ul>{}</ul><h2>Stops in force</h2><ul>{stops}</ul>{older}"#, if procs.is_empty() { "<li>none</li>" } else { &procs }),
-            };
-            let folder = if withheld || sv(d, "home").is_empty() { String::new() } else { format!(r#"<details><summary>the folder and the commands</summary><div>{}<br>{}</div></details>"#, code(sv(d, "home")), code("fleet fire list --tree ID; fleet fire stop ID")) };
-            format!(r#"{strip}<p class="meta">{total} trajectories, {} not finished</p>{folder}{}"#, live_n, look::sheet(on, &body))
+                lanes.row(vec![when(sv(c, "at")), esc(lane(c).unwrap_or("not named")), format!("{}<p class=\"sub\">{}</p>", pill(kind, state), crate::decisions::free_text(why))], 1)
+            });
+            let lead = if cures.is_empty() { "no failing change has asked for a fix".to_owned() } else { format!("{proven} of the last {} failing changes have a tested fix", cures.len()) };
+            format!(r#"<h1>Fire <small>fixes the local model tries for failing changes</small></h1><p class="lead">{lead}</p>{nav}{}{table}<p class="sub">To stop them: {}</p>"#, lanes.line(), code("fleet settings set fire.cure_red false"))
         }
         "landed" => {
             let (rows, sel, mut projs) = (fa(data, "rows"), qv(query, "project"), BTreeMap::<&str, usize>::new());
@@ -555,7 +516,10 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 }
                 None => String::new(),
             };
-            format!(r#"<h1>Land record</h1>{delivery}{}<div class="chips">{chips}</div>{receipts}{nav}{}"#, data.facts.get("stopped").and_then(Value::as_str).map_or_else(String::new, |s| format!(r#"<p class="notice warn">{}</p>"#, esc(s))), mktr("lands", &heads, shown.iter().copied(), |r| vec![when(sv(r, "ts")), land_cell(r), lane_cell(sv(r, "lane")), esc(sv2(r, "author", "by")), esc(if sv(r, "notary").is_empty() { "UNKNOWN" } else { sv(r, "notary") }), r.get("trunk_red").and_then(Value::as_u64).map_or_else(String::new, |n| format!("{n} red"))].into_iter().zip(keep).filter_map(|(cell, on)| on.then_some(cell)).collect()))
+            let none = rows.iter().filter(|r| sv(r, "subject").is_empty()).count();
+            let untitled = if none == 0 { String::new() } else { format!(r#"<p class="sub">{none} of these {} changes stand here without a title: theirs did not read.</p>"#, rows.len()) };
+            let flow = crate::land_flow::draw_facts(&data.facts, rows, sel, withheld);
+            format!(r#"<h1>Land record</h1>{flow}{delivery}{}<div class="chips">{chips}</div>{receipts}{untitled}{nav}{}"#, data.facts.get("stopped").and_then(Value::as_str).map_or_else(String::new, |s| format!(r#"<p class="notice warn">{}</p>"#, esc(s))), mktr("lands", &heads, shown.iter().copied(), |r| vec![when(sv(r, "ts")), land_cell(r), lane_cell(sv(r, "lane")), esc(sv2(r, "author", "by")), esc(if sv(r, "notary").is_empty() { "UNKNOWN" } else { sv(r, "notary") }), r.get("trunk_red").and_then(Value::as_u64).map_or_else(String::new, |n| format!("{n} red"))].into_iter().zip(keep).filter_map(|(cell, on)| on.then_some(cell)).collect()))
         }
         "lanes" => {
             let (projs, sel, held) = (av(d, "projects"), qv(query, "project"), qv(query, "held") == "1");
@@ -566,17 +530,11 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 let mut unread: Vec<&Value> = projs.iter().filter(|p| lanes_of(p).is_none()).collect();
                 unread.sort_by(|a, b| sv(a, "project").cmp(sv(b, "project")));
                 let row = |p: &&Value| {
-                    let (nm, wt, wt_why, lanes, lanes_why) = (sv(p, "project"), p.get("worktrees").and_then(Value::as_u64), p.get("worktrees_why").and_then(Value::as_str), p.get("lanes"), p.get("lanes_why").and_then(Value::as_str));
+                    let (nm, wt, wt_why) = (sv(p, "project"), p.get("worktrees").and_then(Value::as_u64), p.get("worktrees_why").and_then(Value::as_str));
                     let wt_why = signed::said(withheld, p, &["worktrees_why"]).or(wt_why);
-                    let lanes_why = signed::said(withheld, p, &["lanes_why"]).or(lanes_why);
                     let wt_cell = wt.map_or_else(|| wt_why.map_or_else(|| "UNKNOWN".into(), |w| format!("UNKNOWN ({})", esc(w))), |n| format!("{n} worktree{}", if n == 1 { "" } else { "s" }));
-                    let lanes_cell = match lanes.and_then(Value::as_array) {
-                        Some(l) => {
-                            let held_n = l.iter().filter(|x| bv(x, "held")).count();
-                            crate::pages_ops_supply::lanes_words(Some(held_n as u64), Some(l.len() as u64))
-                        }
-                        None => lanes_why.map_or_else(|| "not read".into(), |w| format!("not read ({})", esc(w))),
-                    };
+                    let (held_n, lanes_len) = lanes_of(p).unwrap_or((0, 0));
+                    let lanes_cell = crate::pages_ops_supply::lanes_words(Some(held_n as u64), Some(lanes_len as u64));
                     vec![format!(r#"<a href="?project={}"><b>{}</b></a>"#, esc(&qenc(nm)), esc(nm)), wt_cell, lanes_cell]
                 };
                 let heads = ["Project", "Worktrees", "Branches"];
@@ -616,17 +574,6 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 };
                 format!(r#"<h1>Branches <small>{}</small></h1>{nav}{}"#, esc(sel), body)
             }
-        }
-        "loop" => {
-            let seat = if !qv(query, "seat").is_empty() { qv(query, "seat") } else { sv(d, "seat") };
-            let chips: String = av(d, "seats").iter().map(|x| { let s = sv(x, "seat"); chip(s == seat, &format!("/loop?seat={}", qenc(s)), s) }).collect();
-            let body = match d.get("views").and_then(|m| m.get(seat)).or_else(|| d.get("view")) {
-                Some(v) if sv(v, "state") == "observed" => format!(r#"<div class="tiles">{}{}{}{}{}</div><p class="sub">{}</p>{}"#, tile("#", "Requests", &uv(v, "requests").to_string(), "measured", false), tile("#", "Compactions", &uv(v, "compactions").to_string(), "measured", false), tile("#", "Context now", &uv(v, "ctx_now").to_string(), "tokens", false), tile("#", "Median floor", &uv(v, "floor_median").to_string(), "tokens", false), tile("#", "Window", &uv(v, "window_estimate").to_string(), "estimate", false), esc(sv(v, "injected")),
-                    if sv(v, "transcript").is_empty() { String::new() } else { format!(r#"<details class="sub"><summary>Technical details</summary><p>Session {}, transcript {} ({} bytes)</p></details>"#, code(sv(v, "session")), code(sv(v, "transcript")), uv(v, "bytes")) }),
-                Some(v) => format!(r#"<p class="notice">{}</p>"#, esc(sv(v, "why"))),
-                None => r#"<p class="sub">Choose an agent to see how much of its conversation it still holds.</p>"#.into(),
-            };
-            format!(r#"<h1>Loop <small>one seat's context loop</small></h1>{}{body}"#, crate::look::pick("Agent", if seat.is_empty() { "none chosen" } else { seat }, &chips, false))
         }
         "models" => {
             let (roles, assigns, props, camps, tree) = (av(d, "roles"), d.get("assignments").and_then(Value::as_object), av(d, "proposals"), d.get("evals").map_or(&[][..], |e| av(e, "campaigns")), av(d, "review_tree"));

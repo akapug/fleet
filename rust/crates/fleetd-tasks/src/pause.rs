@@ -9,7 +9,8 @@ use serde_json::{Map, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: fleet pause list [--json] | add ITEM --reason TEXT --resume-when TEXT --owner SEAT [--due WHEN] | resume ITEM [--note TEXT]   (WHEN: +8h, 90m, 2d or an ISO time; default pause.default_due_h; never past pause.max_due_h)";
+/// `fleet pause` usage line.
+const USAGE: &str = "usage: fleet pause list [--json] | add ITEM --reason TEXT --resume-when TEXT --owner SEAT [--due WHEN] | resume ITEM [--note TEXT]   (WHEN: +8h, 90m, 2d or an ISO time; default 24h; never past pause.max_due_h)";
 const GREEN: &str = "GREEN";
 const RED: &str = "RED";
 const UNKNOWN: &str = "UNKNOWN";

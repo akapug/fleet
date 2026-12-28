@@ -70,9 +70,12 @@ and proceed.
   outage isn't your bug.
 
 **Build on what's there**
-- No hardcodes: anything a team, project or host might change (a limit, a
-  timeout, who may do what, a vendor like GitHub) is a setting with a named
-  default, in code AND in the spec you hand a builder.
+- No hardcodes — a setting needs somebody who would set it; else a named
+  constant beside the code that uses it, with its reason. Keep identity,
+  owner policy, vendors, and real user/team choices (guards, rights,
+  logins, money, publishing, tuned knobs) as live settings; internal
+  thresholds and retry/buffer bounds stay named constants with a comment,
+  and related tunables hang on one key.
 - Match the surrounding code's style/idiom; don't import a new one.
 - Ship the full intended version, not a stub or placeholder; a 2-line typo or missing
   import → fix it now, don't file it.

@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use fleetd_infra::filecache::{AppendLogCache, FileStamp};
 use fleetd_infra::fs::read_regular;
 use fleetd_infra::regex::{python, Regex};
-use fleetd_infra::shell::{is_py_space, normpath};
+use fleetd_infra::shell::is_py_space;
 use serde_json::{Map, Value};
 
 use super::py_str;
-use crate::facts::ownerwords::{content_words as oa_content_words, fold_char as oa_fold_char, withdrawn_path as oa_withdrawn_path};
+use crate::facts::ownerwords::{content_words as oa_content_words, fold_char as oa_fold_char};
 use crate::facts::truthy;
 
 /// The effective settings a settlement reads.
@@ -33,11 +34,6 @@ fn oa_py_int(v: &Value) -> Option<i64> {
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
-}
-
-/// `pk.read_json(path, None)`: a regular file's JSON, or None.
-fn oa_read_json(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&read_regular(path).ok()?).ok()
 }
 
 /// `owneraskprompt.published_path(seat)`.
@@ -74,73 +70,17 @@ pub(crate) fn publish(env: &super::record::Env<'_>, s: &super::Settlement, seat:
     let _ = fleetd_infra::fs::replace_atomic(&path, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o644 });
 }
 
-fn oa_expanduser(path: &str, home_dir: Option<&str>) -> String {
-    let Some(rest) = path.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/')) else {
-        return path.to_string();
-    };
-    let home = home_dir.filter(|h| !h.is_empty()).map(str::to_string).or_else(|| std::env::var("HOME").ok());
-    match home { Some(h) if !h.is_empty() => format!("{h}{rest}"), _ => path.to_string() }
-}
-
-/// `os.path.abspath`: a relative path joins the process cwd, then normpath.
-fn oa_abspath(path: &str) -> String {
-    if path.starts_with('/') {
-        return normpath(path);
-    }
-    let joined = std::env::current_dir()
-        .map(|cwd| format!("{}/{}", cwd.to_string_lossy().trim_end_matches('/'), path))
-        .unwrap_or_else(|_| path.to_string());
-    normpath(&joined)
-}
-
-/// `registry.project_for_cwd(cwd, projects)` fail-open (`record_for_cwd`'s
-/// try swallows every trouble into None): the (len, rank) winner of
-/// `scope_match_records` answered as `str(rec.name or key)`.
-fn oa_project_for_cwd(cwd: &str, projects: &Map<String, Value>, home_dir: Option<&str>) -> Option<String> {
-    let want = oa_abspath(&oa_expanduser(cwd, home_dir));
-    let mut best: Option<((usize, i32), String)> = None;
-    for (key, rec) in projects {
-        let obj = rec.as_object()?;
-        let prefixes_v = match obj.get("cv_scope").filter(|v| truthy(v)) {
-            Some(v) => v.as_object()?.get("cwd_prefixes").filter(|p| truthy(p)),
-            None => None,
-        };
-        let pres: Vec<String> = match prefixes_v {
-            Some(Value::Array(items)) => items.iter().map(|v| oa_str_or_empty(Some(v))).collect(),
-            Some(Value::String(s)) => s.chars().map(|c| c.to_string()).collect(),
-            Some(Value::Object(m)) => m.keys().cloned().collect(),
-            Some(_) => return None,
-            None => vec![oa_str_or_empty(obj.get("path"))],
-        };
-        let own = oa_str_or_empty(obj.get("path")).trim_end_matches('/').to_string();
-        for pre_raw in pres {
-            let pre = pre_raw.trim_end_matches('/');
-            if pre.is_empty() { continue; }
-            for (cand, rank) in [(pre.to_string(), if pre == own.as_str() { 2 } else { 1 }), (format!("{pre}-wt"), 0)] {
-                if want == cand || want.starts_with(&format!("{cand}/")) {
-                    let score = (cand.chars().count(), rank);
-                    if best.as_ref().is_none_or(|(b, _)| score > *b) {
-                        let name = obj.get("name").filter(|v| truthy(v)).map(py_str).unwrap_or_else(|| key.clone());
-                        best = Some((score, name));
-                    }
-                }
-            }
-        }
-    }
-    best.map(|(_, name)| name)
-}
-
 /// `owneraskcites.project_root(seat, registry, registry.project_for_cwd(cwd))`.
 fn ownerask_project_root(state_root: &Path, seat: &str, cwd: Option<&str>, home_dir: Option<&str>) -> Result<Option<PathBuf>, ()> {
-    let reg = fleetd_infra::fs::shared_target(&state_root.join("registry.json")).ok().and_then(|p| oa_read_json(&p))
-        .filter(Value::is_object)
-        .unwrap_or_else(|| Value::Object(Map::new()));
+    let reg = fleetd_infra::fs::shared_target(&state_root.join("registry.json")).ok().and_then(|p| read_regular(&p).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .unwrap_or_default();
     let empty = Map::new();
     let projects: &Map<String, Value> = match reg.get("projects") {
         Some(v) if truthy(v) => v.as_object().ok_or(())?,
         _ => &empty,
     };
-    let mut name = cwd.filter(|c| !c.is_empty()).and_then(|c| oa_project_for_cwd(c, projects, home_dir));
+    let mut name = cwd.and_then(|c| fleetd_store::ProjectLens::new(state_root).project_for_cwd(c));
     if name.as_deref().is_none_or(str::is_empty) && !seat.is_empty() {
         name = projects
             .keys()
@@ -150,83 +90,24 @@ fn ownerask_project_root(state_root: &Path, seat: &str, cwd: Option<&str>, home_
     }
     let Some(name) = name.filter(|n| !n.is_empty()) else { return Ok(None) };
     let path = projects.get(name.as_str()).and_then(Value::as_object).and_then(|o| o.get("path")).and_then(Value::as_str).filter(|p| !p.is_empty());
-    Ok(path.map(|p| PathBuf::from(oa_expanduser(p, home_dir))))
+    Ok(path.map(|p| fleetd_infra::fs::configwrite::expand_path(p, home_dir.filter(|h| !h.is_empty()).map(Path::new))))
 }
 
-fn oa_is_hex_oid(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+/// The commit a clone's `HEAD` names, read off its files; None where they alone do not say.
+fn head_now(repo: &Path) -> Option<String> {
+    fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(repo, "HEAD")
 }
 
-fn oa_safe_git_ref(r: &str) -> bool {
-    use std::path::Component;
-    r.starts_with("refs/")
-        && !r.contains(['\\', '\0'])
-        && Path::new(r).components().all(|c| matches!(c, Component::Normal(_)))
-}
-
-/// `owneraskcites._stamp`: what moves when a clone's HEAD moves (HEAD itself, and either its loose ref or packed-refs).
-fn ownerask_stamp(repo: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let git = repo.join(".git");
-    let head = String::from_utf8(read_regular(&git.join("HEAD")).ok()?).ok()?.trim().to_string();
-    let mut parts = vec![head.clone()];
-    if let Some(raw_ref) = head.strip_prefix("ref: ") {
-        let r = raw_ref.trim();
-        if !oa_safe_git_ref(r) {
-            return None;
-        }
-        match fs::symlink_metadata(git.join(r)).ok().filter(|st| st.file_type().is_file()) {
-            Some(st) => {
-                // In Git a loose ref always shadows packed-refs; omit packed-refs so unrelated ref packing
-                // never triggers false rescans while HEAD is unchanged.
-                let ns = st.mtime().saturating_mul(1_000_000_000).saturating_add(st.mtime_nsec());
-                parts.push(format!("{r}|{}|{ns}|{}", st.ino(), st.size()));
-            }
-            None => {
-                parts.push(format!("{r}|-"));
-                match fs::symlink_metadata(git.join("packed-refs")).ok().filter(|st| st.file_type().is_file()) {
-                    Some(st) => {
-                        let ns = st.mtime().saturating_mul(1_000_000_000).saturating_add(st.mtime_nsec());
-                        parts.push(format!("packed-refs|{}|{ns}|{}", st.ino(), st.size()));
-                    }
-                    None => parts.push("packed-refs|-".to_string()),
-                }
-            }
-        }
-    }
-    Some(parts.join("\n"))
-}
-
-/// Resolve `HEAD` to its exact commit OID without spawning `git` when `.git/HEAD` is detached or names a loose ref.
+/// [`head_now`], or git's word where the files do not say.
 fn ownerask_head_oid(repo: &Path) -> Option<String> {
-    let git = repo.join(".git");
-    if let Some(head_str) = read_regular(&git.join("HEAD")).ok().and_then(|b| String::from_utf8(b).ok()) {
-        let head = head_str.trim();
-        if oa_is_hex_oid(head) {
-            return Some(head.to_string());
-        }
-        if let Some(raw_ref) = head.strip_prefix("ref: ") {
-            let r = raw_ref.trim();
-            if !oa_safe_git_ref(r) {
-                return None;
-            }
-            if let Some(ref_str) = read_regular(&git.join(r)).ok().and_then(|b| String::from_utf8(b).ok()) {
-                let oid = ref_str.trim();
-                if oa_is_hex_oid(oid) {
-                    return Some(oid.to_string());
-                }
-            }
-        }
-    }
-    let (rc, out) = ownerask_git(repo, &["rev-parse", "--verify", "HEAD^{commit}"], None)?;
-    if rc != 0 {
-        return None;
-    }
-    let oid = String::from_utf8_lossy(&out).trim().to_string();
-    oa_is_hex_oid(&oid).then_some(oid)
+    head_now(repo).or_else(|| {
+        let (rc, out) = ownerask_git(repo, &["rev-parse", "--verify", "HEAD^{commit}"], None)?;
+        let oid = String::from_utf8_lossy(&out).trim().to_string();
+        (rc == 0 && crate::facts::git::is_full_oid(&oid)).then_some(oid)
+    })
 }
 
-/// `owneraskcites._git`: `git -C repo ARGS` with optional stdin, global config hidden, no optional locks, 10 s bound.
+/// `owneraskcites._git`: `git -C repo ARGS` with optional stdin, 10 s bound ([`crate::facts::git::hardened`]).
 fn ownerask_git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Option<(i32, Vec<u8>)> {
     ownerask_git_with_timeout(repo, args, input, Duration::from_secs(10))
 }
@@ -257,29 +138,7 @@ fn test_git_stats_for(repo: &Path) -> TestGitStats {
 
 fn ownerask_git_with_timeout(repo: &Path, args: &[&str], input: Option<&[u8]>, timeout: Duration) -> Option<(i32, Vec<u8>)> {
     const OWNERASK_GIT_MAX_BYTES: usize = 16 << 20;
-    let mut cmd = std::process::Command::new("git");
-    for (name, _) in std::env::vars_os() {
-        let n = name.to_string_lossy();
-        if n.starts_with("GIT_") && n != "GIT_CEILING_DIRECTORIES" {
-            cmd.env_remove(&name);
-        }
-    }
-    cmd.arg("-C")
-        .arg(repo)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "protocol.ext.allow=never",
-        ])
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1");
-    let got = fleetd_infra::child::capped(&mut cmd, input, timeout, OWNERASK_GIT_MAX_BYTES).ok()?;
+    let got = fleetd_infra::child::capped(crate::facts::git::hardened("git", repo).args(args), input, timeout, OWNERASK_GIT_MAX_BYTES).ok()?;
     #[cfg(test)]
     {
         let mut map = test_git_stats_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -359,7 +218,7 @@ pub(crate) struct OaSite {
 type OaConfigKey = (i64, String, Vec<String>);
 
 /// One project's held doc read: the ask sites of every clone, its settings key, and each clone's
-/// stamp when read (`sites_now`'s `_SITES[root]`).
+/// HEAD when read (`sites_now`'s `_SITES[root]`).
 struct OaHeld {
     config_key: OaConfigKey,
     sites: Vec<OaSite>,
@@ -834,7 +693,7 @@ fn ownerask_read(settings: &Settings, root: &Path) -> Option<OaHeld> {
             }
         }
     }
-    let stamps = clones.iter().map(|c| (c.clone(), ownerask_stamp(c))).collect();
+    let stamps = clones.iter().map(|c| (c.clone(), head_now(c))).collect();
     Some(OaHeld { config_key: (limit, rx_pattern, globs), sites, stamps })
 }
 
@@ -855,7 +714,7 @@ pub(crate) fn ownerask_sites_now(settings: &Settings, root: &Path, wait: bool) -
     let held = ownerask_held().lock().ok()?.0.get(root).map(|h| (h.config_key.clone(), h.sites.clone(), h.stamps.clone()));
     let (stale, sites) = match held {
         Some((key, s, stamps)) => (
-            want_key.as_ref().is_some_and(|wk| *wk != key) || stamps.iter().any(|(c, st)| ownerask_stamp(c) != *st),
+            want_key.as_ref().is_some_and(|wk| *wk != key) || stamps.iter().any(|(c, st)| head_now(c) != *st),
             Some(s),
         ),
         None => (true, None),
@@ -893,37 +752,12 @@ fn oa_site_words(kt: &str, kp: &str) -> BTreeSet<String> {
     out
 }
 
-/// `ownerwords.Index._add`'s `seen`: unstemmed content words of the raw record row.
-fn oa_index_seen(text: &str) -> BTreeSet<String> {
-    let flat: String = text.chars().map(oa_fold_char).collect();
-    oa_content_words(&flat.to_lowercase())
-}
+/// The latest row of each card or ask, by id.
+type Cards = Arc<Map<String, Value>>;
 
-type OaStamp = (u64, u64, u64, i64, i64, i64, i64);
-const OA_FOLD_PROBE_BYTES: usize = 64;
-struct OaFoldEntry {
-    stamp: OaStamp,
-    parsed_end: u64,
-    tail_probe: Vec<u8>,
-    bytes: usize,
-    value: Arc<dyn std::any::Any + Send + Sync>,
-}
-type OaHeldFolds = HashMap<(PathBuf, std::any::TypeId), OaFoldEntry>;
-const OA_HELD_FOLDS_MAX: usize = 16;
-
-static OA_FOLDS: OnceLock<Mutex<OaHeldFolds>> = OnceLock::new();
-static OA_INDEX: OnceLock<Mutex<Option<OaIndexHeld>>> = OnceLock::new();
-
-fn oa_value_bytes(v: &Value) -> usize {
-    match v {
-        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        Value::String(s) => s.capacity(),
-        Value::Array(a) => a.capacity() * std::mem::size_of::<Value>() + a.iter().map(oa_value_bytes).sum::<usize>(),
-        Value::Object(m) => {
-            m.len() * (std::mem::size_of::<String>() + std::mem::size_of::<Value>() + 32)
-                + m.iter().map(|(k, val)| k.capacity() + oa_value_bytes(val)).sum::<usize>()
-        }
-    }
+fn cards_cache() -> &'static AppendLogCache<Cards> {
+    static OA_FOLDS: OnceLock<AppendLogCache<Cards>> = OnceLock::new();
+    OA_FOLDS.get_or_init(|| AppendLogCache::new(16))
 }
 
 fn oa_site_bytes(s: &OaSite) -> usize {
@@ -931,16 +765,6 @@ fn oa_site_bytes(s: &OaSite) -> usize {
         set.len() * (std::mem::size_of::<String>() + 24) + set.iter().map(String::capacity).sum::<usize>()
     };
     s.where_str.capacity() + s.text.capacity() + set_bytes(&s.cited) + set_bytes(&s.words)
-}
-
-fn oa_record_rows_bytes(r: &OaRecordRows) -> usize {
-    r.ids.capacity() * std::mem::size_of::<String>()
-        + r.ids.iter().map(String::capacity).sum::<usize>()
-        + r.rows.capacity() * std::mem::size_of::<(String, Box<[u32]>)>()
-        + r.rows.iter().map(|(id, words)| id.capacity() + 4 * words.len()).sum::<usize>()
-        + r.words.capacity() * std::mem::size_of::<Arc<str>>()
-        + r.words.iter().map(|w| w.len() + 16).sum::<usize>()
-        + r.places.capacity() * std::mem::size_of::<(Arc<str>, u32)>()
 }
 
 fn oa_doc_ask_bytes(a: &OaDocAsk) -> usize {
@@ -1000,84 +824,7 @@ fn oa_scans_entries_and_bytes(scans: &(HashMap<PathBuf, OaHeld>, BTreeSet<PathBu
     (sites, bytes)
 }
 
-fn oa_folds_bytes(f: &OaHeldFolds) -> usize {
-    f.capacity() * std::mem::size_of::<((PathBuf, std::any::TypeId), OaFoldEntry)>()
-        + f.iter()
-            .map(|((p, _), e)| p.as_os_str().len().saturating_add(e.tail_probe.capacity()).saturating_add(e.bytes))
-            .sum::<usize>()
-}
-
-fn oa_index_entries_and_bytes(g: &Option<OaIndexHeld>) -> (usize, u64) {
-    match g.as_ref() {
-        Some((_, _, idx)) => {
-            let df_bytes = idx.1.capacity() * std::mem::size_of::<(String, u64)>()
-                + idx.1.keys().map(String::capacity).sum::<usize>();
-            (idx.1.len(), df_bytes as u64)
-        }
-        None => (0, 0),
-    }
-}
-
-/// Non-blocking heap census of `hooks.ownerask.{scans,folds,index}` with exact non-null byte totals.
-pub(crate) fn cache_census() -> (Value, Value, Value) {
-    let scans = match ownerask_held().try_lock() {
-        Ok(g) => {
-            let (sites, bytes) = oa_scans_entries_and_bytes(&g);
-            serde_json::json!({
-                "entries": sites,
-                "roots": g.0.len(),
-                "bytes": bytes as u64,
-                "bound": OA_HELD_SCANS_MAX,
-                "skipped": false,
-            })
-        }
-        Err(_) => serde_json::json!({"entries": 0, "roots": 0, "bytes": 0, "bound": OA_HELD_SCANS_MAX, "skipped": true}),
-    };
-    let folds = match OA_FOLDS.get() {
-        Some(m) => match m.try_lock() {
-            Ok(f) => serde_json::json!({
-                "entries": f.len(),
-                "bytes": oa_folds_bytes(&f) as u64,
-                "bound": OA_HELD_FOLDS_MAX,
-                "skipped": false,
-            }),
-            Err(_) => serde_json::json!({"entries": 0, "bytes": 0, "bound": OA_HELD_FOLDS_MAX, "skipped": true}),
-        },
-        None => serde_json::json!({"entries": 0, "bytes": 0, "bound": OA_HELD_FOLDS_MAX, "skipped": false}),
-    };
-    let index = match OA_INDEX.get() {
-        Some(m) => match m.try_lock() {
-            Ok(g) => {
-                let (entries, bytes) = oa_index_entries_and_bytes(&g);
-                serde_json::json!({"entries": entries, "bytes": bytes, "bound": 1, "skipped": false})
-            }
-            Err(_) => serde_json::json!({"entries": 0, "bytes": 0, "bound": 1, "skipped": true}),
-        },
-        None => serde_json::json!({"entries": 0, "bytes": 0, "bound": 1, "skipped": false}),
-    };
-    (scans, folds, index)
-}
-
-/// Non-blocking heap census of `hooks.ownerask.repo_scans` with exact non-null byte totals.
-pub(crate) fn repo_scans_cache_census() -> Value {
-    match OA_REPO_SCANS.get() {
-        Some(m) => match m.try_lock() {
-            Ok(g) => {
-                let (entries, bytes) = oa_repo_scans_entries_and_bytes(&g);
-                serde_json::json!({
-                    "entries": entries,
-                    "bytes": bytes as u64,
-                    "bound": OA_REPO_SCANS_MAX,
-                    "skipped": false,
-                })
-            }
-            Err(_) => serde_json::json!({"entries": 0, "bytes": 0, "bound": OA_REPO_SCANS_MAX, "skipped": true}),
-        },
-        None => serde_json::json!({"entries": 0, "bytes": 0, "bound": OA_REPO_SCANS_MAX, "skipped": false}),
-    }
-}
-
-/// The owner-ask scans held per project root, per-repo HEAD-OID scan cache, held record folds, and owner-words DF index, all with exact bytes.
+/// The owner-ask scans held per project root, per-repo HEAD-OID scan cache, and held record folds, all with exact bytes.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::Reading;
     let scans = Reading::new("hooks.ownerask.scans", "settle/ownerask.rs:HELD", "OA_HELD_SCANS_MAX")
@@ -1095,248 +842,8 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
         }),
         None => repo_scans_base.entries(0).bytes(0),
     };
-    let folds_base = Reading::new("hooks.ownerask.folds", "settle/ownerask.rs:OA_FOLDS", "OA_HELD_FOLDS_MAX")
-        .bound(OA_HELD_FOLDS_MAX);
-    let folds = match OA_FOLDS.get() {
-        Some(m) => folds_base.read(m, |r, f| r.entries(f.len()).bytes(oa_folds_bytes(f) as u64)),
-        None => folds_base.entries(0).bytes(0),
-    };
-    let index_base = Reading::new("hooks.ownerask.index", "settle/ownerask.rs:OA_INDEX", "single active owner-words index")
-        .bound(1);
-    let index = match OA_INDEX.get() {
-        Some(m) => index_base.read(m, |r, g| {
-            let (entries, bytes) = oa_index_entries_and_bytes(g);
-            r.entries(entries).bytes(bytes)
-        }),
-        None => index_base.entries(0).bytes(0),
-    };
-    vec![scans, repo_scans, folds, index]
-}
-
-fn oa_stamp_of(meta: &fs::Metadata) -> OaStamp {
-    use std::os::unix::fs::MetadataExt;
-    (meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
-}
-
-/// `f(&mut state, lines)` of the open regular file version at `path`, held until that version changes and advanced
-/// incrementally on append-only growth (`(dev, ino)` unchanged, `size > prev_size`, 64-byte tail probe verified),
-/// with exact byte accounting. On rotate/truncate/shrink/same-len mtime change, resets and re-reads from byte 0.
-/// On symlink/non-regular/error, evicts and returns `None`.
-fn oa_held_fold<T: Clone + Default + Send + Sync + 'static>(
-    path: &Path,
-    f: impl Fn(&mut T, &mut dyn Iterator<Item = String>),
-    bytes_of: impl FnOnce(&T) -> usize,
-) -> Option<Arc<Option<T>>> {
-    let key = (path.to_path_buf(), std::any::TypeId::of::<T>());
-    let held = OA_FOLDS.get_or_init(Default::default);
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => m,
-        _ => {
-            held.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-            return None;
-        }
-    };
-    let stamp = oa_stamp_of(&meta);
-    let append_candidate = {
-        let mut map = held.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(&key) {
-            if entry.stamp == stamp {
-                if let Ok(folded) = entry.value.clone().downcast::<Option<T>>() {
-                    return Some(folded);
-                }
-            }
-            if entry.stamp.0 == stamp.0
-                && entry.stamp.1 == stamp.1
-                && stamp.2 > entry.stamp.2
-                && entry.parsed_end <= stamp.2
-            {
-                Some((entry.stamp, entry.parsed_end, entry.tail_probe.clone(), entry.value.clone()))
-            } else {
-                map.remove(&key);
-                None
-            }
-        } else {
-            None
-        }
-    };
-
-    // fail-open-allow: the held fold needs the opened version's stamp beside its bytes; unopened, nothing is published
-    let file = match fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true) {
-        Ok(f) => f,
-        Err(_) => {
-            held.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-            return None;
-        }
-    };
-    let Ok(fmeta) = file.metadata() else {
-        held.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-        return None;
-    };
-    if !fmeta.is_file() {
-        held.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-        return None;
-    }
-    let fstamp = oa_stamp_of(&fmeta);
-    let probe_fh = file.try_clone().ok()?;
-
-    let (start_offset, mut val, prev_probe) = match append_candidate {
-        Some((prev_stamp, prev_end, prev_probe, prev_any))
-            if fstamp.0 == prev_stamp.0 && fstamp.1 == prev_stamp.1 && fstamp.2 >= prev_end =>
-        {
-            let probe_ok = if prev_probe.is_empty() {
-                prev_end == 0
-            } else {
-                prev_end
-                    .checked_sub(prev_probe.len() as u64)
-                    .and_then(|at| fleetd_infra::lines::read_span(&probe_fh, at, prev_probe.len() as u64).ok())
-                    .is_some_and(|got| got == prev_probe)
-            };
-            if probe_ok {
-                match prev_any.downcast::<Option<T>>() {
-                    Ok(prev_arc) => match prev_arc.as_ref() {
-                        Some(prev_val) => (prev_end, prev_val.clone(), prev_probe),
-                        None => (0, T::default(), Vec::new()),
-                    },
-                    Err(_) => (0, T::default(), Vec::new()),
-                }
-            } else {
-                (0, T::default(), Vec::new())
-            }
-        }
-        _ => (0, T::default(), Vec::new()),
-    };
-
-    let mut lines = fleetd_infra::lines::Lines::from_offset(file, start_offset).ok()?;
-    let mut failed = false;
-    let mut parsed_end = start_offset;
-    let mut each = std::iter::from_fn(|| loop {
-        match lines.next_line() {
-            Err(_) => {
-                failed = true;
-                return None;
-            }
-            Ok(None) => return None,
-            Ok(Some(line)) if line.terminated => {
-                parsed_end = line.at.saturating_add(line.len);
-                if !line.over_long && !line.bytes().is_empty() {
-                    if let Ok(text) = std::str::from_utf8(line.bytes()) {
-                        return Some(text.to_string());
-                    }
-                }
-            }
-            Ok(Some(_)) => {}
-        }
-    });
-    f(&mut val, &mut each);
-    if failed {
-        return None;
-    }
-    let tail_probe = if parsed_end > start_offset {
-        let keep = (OA_FOLD_PROBE_BYTES as u64).min(parsed_end);
-        fleetd_infra::lines::read_span(&probe_fh, parsed_end - keep, keep).ok()?
-    } else {
-        prev_probe
-    };
-    let val_bytes = std::mem::size_of::<Option<T>>().saturating_add(bytes_of(&val));
-    let folded = Arc::new(Some(val));
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && oa_stamp_of(&m) == fstamp) {
-        let mut map = held.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= OA_HELD_FOLDS_MAX && !map.contains_key(&key) {
-            map.clear();
-        }
-        map.insert(
-            key,
-            OaFoldEntry {
-                stamp: fstamp,
-                parsed_end,
-                tail_probe,
-                bytes: val_bytes,
-                value: folded.clone() as Arc<dyn std::any::Any + Send + Sync>,
-            },
-        );
-    }
-    Some(folded)
-}
-
-/// The ids a withdrawal stands on now (`Withdrawals.lines`/`ids`).
-fn oa_withdrawn_ids(record: &Path) -> Arc<Option<HashSet<String>>> {
-    static ABSENT: OnceLock<Arc<Option<HashSet<String>>>> = OnceLock::new();
-    oa_held_fold(
-        &oa_withdrawn_path(record),
-        |withdrawn: &mut HashSet<String>, lines| {
-            for line in lines {
-                let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&line) else { continue };
-                let (Some(id), Some(act)) = (obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()), obj.get("act").and_then(Value::as_str)) else { continue };
-                match act {
-                    "withdraw" => { withdrawn.insert(id.to_string()); }
-                    "restore" => { withdrawn.remove(id); }
-                    _ => {}
-                }
-            }
-        },
-        |set| set.capacity() * std::mem::size_of::<String>() + set.iter().map(String::capacity).sum::<usize>(),
-    )
-    .unwrap_or_else(|| ABSENT.get_or_init(|| Arc::new(None)).clone())
-}
-
-#[derive(Clone, Default)]
-struct OaRecordRows {
-    ids: HashSet<String>,
-    /// Each word once; a row names its words by their place here.
-    words: Vec<Arc<str>>,
-    places: HashMap<Arc<str>, u32>,
-    rows: Vec<(String, Box<[u32]>)>,
-}
-
-impl OaRecordRows {
-    fn take(&mut self, id: &str, text: &str) {
-        if !self.ids.insert(id.to_owned()) { return; }
-        let of = oa_index_seen(text).into_iter().map(|w| match self.places.get(w.as_str()) {
-            Some(at) => *at,
-            None => {
-                let (word, at) = (Arc::<str>::from(w), self.words.len() as u32);
-                self.words.push(Arc::clone(&word));
-                self.places.insert(word, at);
-                at
-            }
-        }).collect();
-        self.rows.push((id.to_owned(), of));
-    }
-}
-type OaIndexHeld = (Arc<Option<OaRecordRows>>, Arc<Option<HashSet<String>>>, Arc<(usize, HashMap<String, u64>)>);
-
-/// `(len(index.rows), index.df)` of `ownerwords.current()`, held per (record, withdrawals) version.
-pub(crate) fn oa_index(settings: &Settings, state_root: &Path, home_dir: Option<&str>) -> Arc<(usize, HashMap<String, u64>)> {
-    let path = fleetd_infra::ownerwords::record_path(state_root, settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str), home_dir);
-    let withdrawn = oa_withdrawn_ids(&path);
-    let Some(record) = oa_held_fold(
-        &path,
-        |rec: &mut OaRecordRows, lines| {
-            for line in lines {
-                let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&line) else { continue };
-                let (Some(id), Some(text)) = (obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()), obj.get("text").and_then(Value::as_str)) else { continue };
-                rec.take(id, text);
-            }
-        },
-        oa_record_rows_bytes,
-    ) else { return Arc::new((0, HashMap::new())) };
-    let mut held = OA_INDEX.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((r, w, index)) = held.as_ref() {
-        if Arc::ptr_eq(r, &record) && Arc::ptr_eq(w, &withdrawn) { return index.clone(); }
-    }
-    let (mut df, mut n) = (HashMap::<String, u64>::new(), 0usize);
-    if let Some(rows) = record.as_ref() {
-        let mut counts = vec![0u64; rows.words.len()];
-        for (id, words) in &rows.rows {
-            if withdrawn.as_ref().as_ref().is_some_and(|w| w.contains(id)) { continue; }
-            n += 1;
-            for w in words { counts[*w as usize] += 1; }
-        }
-        df = rows.words.iter().zip(counts).filter(|(_, c)| *c > 0).map(|(w, c)| (w.to_string(), c)).collect();
-    }
-    let index = Arc::new((n, df));
-    *held = Some((record, withdrawn, index.clone()));
-    index
+    let folds = cards_cache().census(Reading::new("hooks.ownerask.folds", "settle/ownerask.rs:OA_FOLDS", "16 ledgers"), |cards| fleetd_infra::heap::json_object_bytes_unsampled(cards));
+    vec![scans, repo_scans, folds]
 }
 
 fn oa_recipient_matches(seat: &str, asker: Option<&Value>) -> bool {
@@ -1379,7 +886,7 @@ fn oa_waits(global_dir: &Path, seat: &str) -> Vec<OaWait> {
     let mut out = Vec::new();
     for (ledger, card) in [("owner-decisions.jsonl", true), ("owner-asks.jsonl", false)] {
         let held = oa_cards(global_dir, ledger);
-        for (rid, row) in held.as_ref().iter().flatten() {
+        for (rid, row) in held.as_deref().into_iter().flatten() {
             let Some(obj) = row.as_object() else { continue };
             let text = |key: &str| oa_str_or_empty(obj.get(key));
             let mine = oa_recipient_matches(seat, obj.get(if card { "asker" } else { "source" }))
@@ -1454,37 +961,19 @@ fn oa_stale(cards: &Map<String, Value>, sites: &[OaSite], seat: &str, now: f64, 
 }
 
 /// `owneraskprompt.read_cards`: `{id: latest row}` over one of his two ledgers under the global dir.
-fn oa_cards(global_dir: &Path, ledger: &str) -> Arc<Option<Map<String, Value>>> {
-    let path = global_dir.join(ledger);
-    if !fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
-        return Arc::new(None);
-    }
-    oa_held_fold(
-        &path,
-        |out: &mut Map<String, Value>, lines| {
-            for line in lines {
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                let Some(obj) = v.as_object() else { continue };
-                let kind_ok = matches!(obj.get("kind"), None | Some(Value::Null)) || obj.get("kind").and_then(Value::as_str) == Some("decision");
-                if let Some(idv) = obj.get("id").filter(|id| kind_ok && !id.is_null()) { out.insert(py_str(idv), v); }
-            }
-        },
-        |cards| {
-            cards.len() * (std::mem::size_of::<String>() + std::mem::size_of::<Value>() + 32)
-                + cards.iter().map(|(k, v)| k.capacity() + oa_value_bytes(v)).sum::<usize>()
-        },
-    )
-    .unwrap_or_else(|| Arc::new(None))
+pub(crate) fn oa_cards(global_dir: &Path, ledger: &str) -> Option<Cards> {
+    // fail-open-allow: a ledger that does not read has no card to show
+    cards_cache().fold(&global_dir.join(ledger), |cards, line| {
+        let Ok(row) = serde_json::from_slice::<Value>(line.bytes()) else { return };
+        let kind_ok = matches!(row.get("kind"), None | Some(Value::Null)) || row["kind"] == "decision";
+        if let Some(id) = row.get("id").filter(|id| kind_ok && !id.is_null()).map(py_str) { Arc::make_mut(cards).insert(id, row); }
+    }).ok()
 }
 
 /// `owneraskprompt._ledger_stamp`: `[size, mtime_ns]` of the decision ledger, or null.
 fn oa_ledger_stamp(global_dir: &Path) -> Value {
     let Ok(meta) = fs::metadata(global_dir.join("owner-decisions.jsonl")) else { return Value::Null };
-    #[cfg(unix)]
-    let mtime_ns = { use std::os::unix::fs::MetadataExt; meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec()) };
-    #[cfg(not(unix))]
-    let mtime_ns = 0i64;
-    Value::Array(vec![Value::from(meta.len()), Value::from(mtime_ns)])
+    Value::Array(vec![Value::from(meta.len()), Value::from(FileStamp::from_meta(&meta).mtime_ns() as i64)])
 }
 
 /// `owneraskprompt.published(payload)`: the whole snapshot, or `None` where Python would raise.
@@ -1496,20 +985,22 @@ pub(crate) fn build_ownerask_doc(
     let ledger = oa_ledger_stamp(state_root);
     let cards_held = oa_cards(state_root, "owner-decisions.jsonl");
     let no_cards = Map::new();
-    let cards: &Map<String, Value> = cards_held.as_ref().as_ref().unwrap_or(&no_cards);
+    let cards: &Map<String, Value> = cards_held.as_deref().unwrap_or(&no_cards);
     let root = ownerask_project_root(state_root, seat, cwd, home_dir).ok()?;
     let sites = root.as_ref().and_then(|r| ownerask_sites_now(settings, r, false)).unwrap_or_default();
-    let stale_days = fleetd_infra::json::py_float(oa_setting(settings, "owner_asks.stale_days").as_ref())?;
+    let stale_days = 14.0_f64;
     let due_h = fleetd_infra::json::py_float(oa_setting(settings, "owner_asks.update_due_h").as_ref()).unwrap_or(24.0);
     let (stale, stale_meta) = oa_stale(cards, &sites, seat, at, stale_days, due_h);
     let candidates: Vec<OaCandidate> = sites.iter().filter(|s| s.cited.is_empty()).map(|s| OaCandidate {
         where_str: s.where_str.clone(), text: s.text.clone(), words: s.words.clone(),
     }).collect();
-    let min_idf = fleetd_infra::json::py_float(oa_setting(settings, "owner_asks.match_min_idf").as_ref())?;
+    let min_idf = 3.5_f64;
     let (mut asks, mut ask_meta) = (Vec::new(), Vec::new());
     if !candidates.is_empty() {
-        let index = oa_index(settings, state_root, home_dir);
-        let (nf, df) = (index.0 as f64, &index.1);
+        let record = fleetd_infra::ownerwords::record_path(state_root, settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str), home_dir);
+        let wanted = candidates.iter().flat_map(|c| &c.words).flat_map(|w| [w.clone(), format!("{w}s")]).collect();
+        let (n, df) = crate::facts::ownerwords::word_counts(&record, settings, &wanted);
+        let nf = n as f64;
         for cand in &candidates {
             let (mut kept_words, mut idf_map) = (Vec::new(), Map::new());
             for w in &cand.words {
@@ -1523,7 +1014,7 @@ pub(crate) fn build_ownerask_doc(
             }
         }
     }
-    let min_shared = oa_py_int(&oa_setting(settings, "owner_asks.match_min_shared")?)?;
+    let min_shared = 2_i64;
     let mut doc = Map::from_iter([
         ("v".into(), Value::from(1)), ("seat".into(), Value::String(seat.to_string())), ("at".into(), Value::from(at)),
         ("ledger".into(), ledger), ("stale".into(), Value::from(stale)), ("min_shared".into(), Value::from(min_shared)),
@@ -1666,7 +1157,7 @@ fn current_publication(ctx: &crate::facts::LiveFactContext, seat: &str) -> Resul
         .ok_or("unpublished")?;
     if doc.get("v").and_then(Value::as_i64) != Some(1) || doc.get("seat").and_then(Value::as_str) != Some(seat) { return Err("unpublished"); }
     let at = doc.get("at").and_then(Value::as_f64).ok_or("unpublished")?;
-    let max_age = oa_setting(&ctx.settings, "owner_asks.published_max_age_s").and_then(|v| v.as_f64()).unwrap_or(900.0);
+    let max_age = 900.0_f64;
     if !(0.0..=max_age).contains(&(ctx.now_epoch - at)) { return Err("publication_old"); }
     if doc.get("ledger").cloned().unwrap_or(Value::Null) != oa_ledger_stamp(&ctx.global_dir) { return Err("cards_moved"); }
     Ok((*doc).clone())
@@ -1727,10 +1218,7 @@ mod tests {
         let mut settings = Settings::new();
         settings.insert("owner_asks.enabled".into(), Value::from(true));
         settings.insert("owner_asks.ask_pattern".into(), Value::from(r"\?"));
-        settings.insert("owner_asks.stale_days".into(), Value::from("1_0.5"));
         settings.insert("owner_asks.update_due_h".into(), Value::from("2_4.0"));
-        settings.insert("owner_asks.match_min_idf".into(), Value::from("1_0.5"));
-        settings.insert("owner_asks.match_min_shared".into(), Value::from(2));
         let doc = build_ownerask_doc(&dir, &settings, "lead", 100.0, None, None);
         assert!(doc.is_some(), "shared py_float must accept Python underscored float strings in settings");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1777,7 +1265,7 @@ mod ledger_stream_tooth {
         let d = dir();
         tooth_ledger(&d.join("owner-decisions.jsonl"), &line()).unwrap();
         let (got, held) = peak(|| oa_cards(&d, "owner-decisions.jsonl"));
-        assert!(got.as_ref().as_ref().is_some_and(Map::is_empty), "no line is a card");
+        assert!(got.is_some_and(|cards| cards.is_empty()), "no line is a card");
         assert!(held < TOOTH_PEAK_MAX, "oa_cards held {held} bytes over a 64 MiB ledger");
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -1799,29 +1287,22 @@ mod hardening_tests {
     }
 
     #[test]
-    fn ownerask_stamp_rejects_head_ref_traversal_and_symlink() {
-        let dir = fresh_dir("stamp-traversal");
+    fn a_head_that_leaves_the_clone_or_is_a_link_names_no_commit() {
+        let dir = fresh_dir("head-traversal");
         let outside = dir.join("outside.txt");
-        fs::write(&outside, "secret").unwrap();
-
-        let repo = dir.join("repo");
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(repo.join(".git").join("HEAD"), "ref: ../../outside.txt\n").unwrap();
-        let traversal_stamp = ownerask_stamp(&repo);
-
-        let repo_link = dir.join("repo-link");
-        let refs_heads = repo_link.join(".git").join("refs").join("heads");
-        fs::create_dir_all(&refs_heads).unwrap();
-        fs::write(repo_link.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        symlink(&outside, refs_heads.join("main")).unwrap();
-        let link_stamp = ownerask_stamp(&repo_link);
-
+        fs::write(&outside, "0123456789abcdef0123456789abcdef01234567").unwrap();
+        let clone = |name: &str, head: &str| {
+            let repo = dir.join(name);
+            fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
+            fs::write(repo.join(".git/HEAD"), head).unwrap();
+            repo
+        };
+        let traversal = clone("repo", "ref: ../../outside.txt\n");
+        let link = clone("repo-link", "ref: refs/heads/main\n");
+        symlink(&outside, link.join(".git/refs/heads/main")).unwrap();
+        let got = [&traversal, &link].map(|repo| ownerask_head_oid(repo));
         let _ = fs::remove_dir_all(&dir);
-        assert!(traversal_stamp.is_none(), "traversal ref in .git/HEAD must be rejected, got {traversal_stamp:?}");
-        assert!(
-            link_stamp.as_deref().is_some_and(|s| s.contains("refs/heads/main|-") && !s.contains("|6")),
-            "symlinked ref must not be followed, got {link_stamp:?}"
-        );
+        assert_eq!(got, [None, None]);
     }
 
     #[test]
@@ -1846,7 +1327,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn g2_oa_held_fold_incremental_append_and_at_rest_zero_read() {
+    fn g2_word_counts_incremental_append_and_at_rest_zero_read() {
         use std::io::Write as _;
         let dir = fresh_dir("g2-oa-fold");
         fs::create_dir_all(dir.join(".state")).unwrap();
@@ -1861,39 +1342,43 @@ mod hardening_tests {
         let file_len = fs::metadata(&record).unwrap().len();
         assert!(file_len > 900_000, "fixture should be ~1 MiB, got {file_len}");
         let settings = Settings::new();
+        let counts = |record: &Path| {
+            let words = ["quuxincremental", "xylophonefresh"].map(str::to_owned).into();
+            crate::facts::ownerwords::word_counts(record, &settings, &words)
+        };
 
-        let idx1 = oa_index(&settings, &dir, None);
+        let idx1 = counts(&record);
         assert_eq!(idx1.0, 2000);
 
-        // At rest: 3 repeat oa_index calls must read 0 bytes.
+        // At rest: 3 repeat word_counts calls must read 0 bytes.
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for _ in 0..3 {
-            let hit = oa_index(&settings, &dir, None);
+            let hit = counts(&record);
             assert_eq!(hit.0, 2000);
         }
         let rest_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        assert!(rest_rchar < 1024, "at-rest oa_index must read 0 file bytes (only procfs self-read), got {rest_rchar}");
+        assert!(rest_rchar < 1024, "at-rest word_counts must read 0 file bytes (only procfs self-read), got {rest_rchar}");
 
-        // Append 1 new row: oa_held_fold must read only the appended delta, not re-read the entire 1 MiB file.
+        // Append 1 new row: the index must read only the appended delta, not re-read the entire 1 MiB file.
         {
             let mut f = fs::OpenOptions::new().append(true).open(&record).unwrap();
             writeln!(f, "{}", serde_json::json!({"id": "oa-appended", "text": "quuxincremental token"})).unwrap();
         }
         let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let idx2 = oa_index(&settings, &dir, None);
+        let idx2 = counts(&record);
         let append_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
         assert_eq!(idx2.0, 2001);
         assert_eq!(idx2.1.get("quuxincremental"), Some(&1));
         assert!(
             append_rchar < 128 << 10,
-            "incremental append in oa_held_fold must read < 128 KiB (not full {file_len} B), got {append_rchar}"
+            "incremental append in the index must read < 128 KiB (not full {file_len} B), got {append_rchar}"
         );
 
         // Truncate/replace inode: must reset and re-read from byte 0.
         let tmp_rep = dir.join(".state/owner-words.tmp");
         fs::write(&tmp_rep, format!("{}\n", serde_json::json!({"id": "oa-fresh", "text": "xylophonefresh"}))).unwrap();
         fs::rename(&tmp_rep, &record).unwrap();
-        let idx3 = oa_index(&settings, &dir, None);
+        let idx3 = counts(&record);
         assert_eq!(idx3.0, 1);
         assert_eq!(idx3.1.get("xylophonefresh"), Some(&1));
         assert_eq!(idx3.1.get("quuxincremental"), None);
@@ -1901,12 +1386,7 @@ mod hardening_tests {
         // Symlink fails closed.
         let link = dir.join(".state/link-words.jsonl");
         symlink(&record, &link).unwrap();
-        let mut link_settings = Settings::new();
-        link_settings.insert(
-            fleetd_infra::ownerwords::RECORD_KEY.to_string(),
-            Value::String(link.to_string_lossy().into_owned()),
-        );
-        let idx_link = oa_index(&link_settings, &dir, None);
+        let idx_link = counts(&link);
         assert_eq!(idx_link.0, 0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -1964,11 +1444,12 @@ Ship policy is pending the owner (decide:a1b2c3d4).
         assert_eq!(st_repeat.total_calls, st_cold.total_calls, "unchanged HEAD must spawn 0 git processes: {st_cold:?} -> {st_repeat:?}");
         assert_eq!(st_repeat.cat_file_calls, st_cold.cat_file_calls, "unchanged HEAD must run 0 cat-file calls");
 
-        // 3. packed-refs churn while loose refs/heads/main is unchanged: stamp must NOT change and scan spawns 0 git procs.
-        let stamp_before = ownerask_stamp(&repo);
+        // 3. packed-refs churn while loose refs/heads/main is unchanged: HEAD must NOT change and scan spawns 0 git procs.
+        let head_before = head_now(&repo);
         fs::write(repo.join(".git/packed-refs"), "# pack-refs with: peeled fully-peeled sorted \n0123456789abcdef0123456789abcdef01234567 refs/remotes/origin/unrelated\n").unwrap();
-        let stamp_after = ownerask_stamp(&repo);
-        assert_eq!(stamp_before, stamp_after, "packed-refs churn must not invalidate a repo with a loose HEAD ref");
+        let head_after = head_now(&repo);
+        assert!(head_after.is_some());
+        assert_eq!(head_before, head_after, "packed-refs churn must not invalidate a repo with a loose HEAD ref");
         let s3 = ownerask_sites_now(&settings, &repo, true).expect("after packed-refs churn");
         assert_eq!(s3, s1);
         let st_packed_churn = test_git_stats_for(&repo);
@@ -1978,7 +1459,7 @@ Ship policy is pending the owner (decide:a1b2c3d4).
         fs::write(repo.join("code.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
         git(&["add", "code.rs"]);
         git(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "code only"]);
-        assert_ne!(ownerask_stamp(&repo), stamp_after, "new commit must move ownerask_stamp");
+        assert_ne!(head_now(&repo), head_after, "new commit must move HEAD");
         let s4 = ownerask_sites_now(&settings, &repo, true).expect("after code-only commit");
         assert_eq!(s4, s1);
         let st_code_only = test_git_stats_for(&repo);

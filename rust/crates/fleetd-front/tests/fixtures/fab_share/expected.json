@@ -27,8 +27,8 @@
         "runaway node-a ninfer.service: 21.5 cores outside fab (busiest pid 4242 ninfer); fab bookings on node-a hold 0 cores (bar 8 unbooked)",
         "runaway node-b x.scope: 14.0 cores outside fab (busiest pid 77 python3); fab bookings on node-b hold 4 cores (bar 8 unbooked)",
         "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 8 unbooked)",
-        "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (median of 12; bar 2x): cargo test -p x",
-        "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (median of 12; bar 2x): argv UNKNOWN",
+        "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (p90 of 12; bar 2x): cargo test -p x",
+        "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (p90 of 12; bar 2x): argv UNKNOWN",
         "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab; job_d1 seat unknown; job_d2 seat unknown): cargo build"
       ],
       "table": [
@@ -69,8 +69,8 @@
         "load node-a: load5 48.7 (load1 40.0) on 32 threads is 152% (bar 100%); no PSI on this node, judged by load",
         "runaway node-b x.scope: 14.0 cores outside fab (busiest pid 77 python3); fab bookings on node-b hold 4 cores (bar 8 unbooked)",
         "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 8 unbooked)",
-        "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (median of 12; bar 2x): cargo test -p x",
-        "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (median of 12; bar 2x): argv UNKNOWN",
+        "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (p90 of 12; bar 2x): cargo test -p x",
+        "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (p90 of 12; bar 2x): argv UNKNOWN",
         "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab; job_d1 seat unknown; job_d2 seat unknown): cargo build",
         "cleared: load node-z"
       ]
@@ -101,8 +101,8 @@
         "runaway node-b x.scope: 14.0 cores outside fab (busiest pid 77 python3); fab bookings on node-b hold 4 cores (bar 2.5 unbooked)",
         "runaway node-b y.scope: 9.5 cores outside fab (busiest pid 78 node); fab bookings on node-b hold 4 cores (bar 2.5 unbooked)",
         "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 2.5 unbooked)",
-        "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (median of 12; bar 1.5x): cargo test -p x",
-        "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (median of 12; bar 1.5x): argv UNKNOWN",
+        "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (p90 of 12; bar 1.5x): cargo test -p x",
+        "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (p90 of 12; bar 1.5x): argv UNKNOWN",
         "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab; job_d1 seat unknown; job_d2 seat unknown): cargo build"
       ],
       "table": [
@@ -371,7 +371,7 @@
         "project": "proj-a",
         "node": "node-a",
         "kind": "cargo-build",
-        "since": 1796980000,
+        "since": 1796980000.0,
         "argv": "cargo build --release"
       },
       {
@@ -387,12 +387,12 @@
         "project": null,
         "node": "node-b",
         "kind": "lint",
-        "since": 1796989000,
+        "since": 1796989000.0,
         "argv": null
       },
       {
         "usual": "cargo-build",
-        "s": 600.0,
+        "s": 1200.0,
         "n": 3
       },
       {

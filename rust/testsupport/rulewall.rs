@@ -10,6 +10,7 @@ use fleetd_hooks::duty::HooksDuty;
 use fleetd_hooks::quickjs::{QuickJsConfig, QuickJsLimits, WALL_BUDGET_KEY};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const ANSWER_WALL_US: u64 = 60_000_000;
@@ -57,10 +58,24 @@ pub fn lift(mut settings: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
     settings
 }
 
-/// `ChainConfig::for_global(global)`, its rules under the answer wall.
+/// `ChainConfig::for_global(global)`, its rules under the answer wall, and its settings read from that home ALONE.
 pub fn chain(global: impl Into<PathBuf>) -> ChainConfig {
-    let mut chain = ChainConfig::for_global(global);
+    let global = global.into();
+    let mut chain = ChainConfig::for_global(global.clone());
+    // Bind the release root FIRST and lift AFTER: `with_release_root` re-reads settings from disk and overwrites
+    // `chain.settings` outright (fleetd-hooks chains.rs:214-217), so a lift done before it was dropped and the wall
+    // ran at the shipped 50000 us instead of the answering one.
+    chain = chain.with_release_root(Some(&private_release(&global)));
     chain.settings = lift(std::mem::take(&mut chain.settings));
     chain.quickjs_config = answering();
     chain
+}
+
+/// An empty release root of its own, beside the home: nothing in it to read, and no walk out of the home.
+fn private_release(global: &Path) -> PathBuf {
+    let dir = global.join("release");
+    if !dir.is_dir() {
+        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create private release root {}: {e}", dir.display()));
+    }
+    dir
 }

@@ -1,0 +1,32 @@
+{
+  "name": "courtroom",
+  "places": {
+    "person": "The People",
+    "chief": "Chief Justice",
+    "lead": "Presiding Judge",
+    "expert": "Expert Witness",
+    "reviewer": "Prosecutor",
+    "builder": "Barrister",
+    "worker": "Law Clerk",
+    "helper": "Page",
+    "front door": "Court Usher"
+  },
+  "areas": {
+    "console": "Court Reporter",
+    "change to main": "Clerk of the Court",
+    "landing": "Clerk of the Court",
+    "accounts": "Bailiff",
+    "rules": "Keeper of Statutes",
+    "boxes": "Court Facilities",
+    "local models": "Junior Chambers",
+    "memory": "Court Archivist",
+    "cv search": "Court Archivist",
+    "orca": "Stenographer",
+    "seat guides": "Bench Book Editor",
+    "chat": "Court Interpreter",
+    "voice": "Court Interpreter",
+    "tasks": "Docket Clerk",
+    "planning": "Listing Officer",
+    "review": "Court of Appeal"
+  }
+}

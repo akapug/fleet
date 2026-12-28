@@ -68,6 +68,7 @@ impl Main {
             started_ms: NOW,
             ended_ms: NOW,
             core_ms: 1,
+            tests_ms: 0,
         }
     }
 
@@ -233,8 +234,7 @@ fn a_deciding_answer_in_a_hunting_round_proceeds_and_calls_off_the_slow_neighbou
                 job: "first_red".into(),
                 started_ms: NOW.saturating_sub(1_000_000),
                 ended_ms: NOW.saturating_sub(1_000_000),
-                core_ms: 1,
-            }),
+                core_ms: 1, tests_ms: 0 }),
         )
         .unwrap();
 
@@ -301,7 +301,7 @@ fn red_again_ignores_failures_on_other_commits_or_same_runner() {
     };
     let since = main.log.append(1, Event::Landed(land(3, "a", None))).unwrap();
     // Failure on a different commit and failure on the same runner must not confirm place(3).
-    let fail = |n, r: &str| Event::Answered(Proof { check: Check::Test(tid()), place: place(n), answer: Answer::Failed, inputs: None, runner: r.into(), job: format!("j_{n}_{r}"), started_ms: NOW, ended_ms: NOW, core_ms: 1 });
+    let fail = |n, r: &str| Event::Answered(Proof { check: Check::Test(tid()), place: place(n), answer: Answer::Failed, inputs: None, runner: r.into(), job: format!("j_{n}_{r}"), started_ms: NOW, ended_ms: NOW, core_ms: 1 , tests_ms: 0 });
     main.log.append(2, fail(2, "b2")).unwrap();
     main.log.append(3, fail(3, "b0")).unwrap();
     let engine = Engine { conf, enter: &main, follow: &|| Ok(()), shop: &main, types: &main, types_wall_ms: 60_000, lints: false, trees: &main, reach: &main, log: &main.log, time: &main, over: &|| false, say: &|_| {} };

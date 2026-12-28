@@ -5,6 +5,7 @@
 //!   least `watch_sustain_s` long, more cores than `watch_cores_ceiling`, whatever its calls;
 //! - its look loop stands: past its start-up, the board that loop writes every 30 s is older than `watch_board_age_s` on two
 //!   readings in a row ([`board`]). Such a front answers every call and does none of the work its clock starts;
+//! - it refuses one of our own services that the versions before it served ([`crate::release_follow_callers`]);
 //! - its hooks unanswered, its latency, its refusals, and its units' crashes and cores (the judges below).
 //!
 //! What a call costs takes no release back. A cost is compared with the version before, kind by kind, and the kind
@@ -47,6 +48,9 @@ pub struct WatchSettings {
     /// Its age (s) at which the land lead is told, with a watch open or not (`release.follow.board_page_s`); 0 tells nobody.
     #[serde(default)]
     pub board_page_s: u64,
+    /// The recorder's table of callers ([`crate::release_follow_callers`]); None asks nobody.
+    #[serde(default)]
+    pub callers: Option<PathBuf>,
     #[serde(default)]
     pub unit_cores_max: f64,
     /// The least span (s) of one release unit's samples its cores are read over; a shorter over-limit span keeps the watch open.
@@ -141,7 +145,7 @@ impl WatchSettings {
     /// No watch: the shape a test or a channel that arms none builds.
     pub fn off() -> Self {
         Self { window_s: 0, whole_every_s: 0, revert: false, cores_max: 0.0, sustain_s: 300, warm_s: 420, cost: CostBars::default(), baseline_s: 60, unanswered_ticks: 0,
-            look_board: None, board_age_s: 0, board_page_s: 0, unit_cores_max: 0.0, unit_sustain_s: 300, unit_warm_s: 420, unit_crashes: 0, answer_samples: 0, answer_sample_s: 60, answer_min_calls: 100,
+            look_board: None, board_age_s: 0, board_page_s: 0, callers: None, unit_cores_max: 0.0, unit_sustain_s: 300, unit_warm_s: 420, unit_crashes: 0, answer_samples: 0, answer_sample_s: 60, answer_min_calls: 100,
             answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, health: HealthBars::off(), notice_room: "release".to_owned(),
             own_unit: None, unit_map: None }
     }
@@ -1261,7 +1265,7 @@ mod tests {
     const PREV: &str = "d5752c5c2b659da335b4b5f6057157f20511d42e";
 
     fn on() -> WatchSettings {
-        WatchSettings { window_s: 1200, whole_every_s: 0, revert: true, cores_max: 0.8, sustain_s: 300, warm_s: 420, cost: CostBars { ceiling: 4.0, x: 1.5, min_calls: 100, min_cores: 0.05 }, baseline_s: 60, unanswered_ticks: 2, look_board: Some(PathBuf::from("/board")), board_age_s: 180, board_page_s: 300, unit_cores_max: 0.8, unit_sustain_s: 300, unit_warm_s: 420, unit_crashes: 1, answer_samples: 3, answer_sample_s: 60, answer_min_calls: 100, answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, health: HealthBars::default(), notice_room: "release".to_owned(), own_unit: None, unit_map: None }
+        WatchSettings { window_s: 1200, whole_every_s: 0, revert: true, cores_max: 0.8, sustain_s: 300, warm_s: 420, cost: CostBars { ceiling: 4.0, x: 1.5, min_calls: 100, min_cores: 0.05 }, baseline_s: 60, unanswered_ticks: 2, look_board: Some(PathBuf::from("/board")), board_age_s: 180, board_page_s: 300, callers: None, unit_cores_max: 0.8, unit_sustain_s: 300, unit_warm_s: 420, unit_crashes: 1, answer_samples: 3, answer_sample_s: 60, answer_min_calls: 100, answer_x: 2.0, answer_points: 5.0, answer_unanswered_per_min: 3.0, health: HealthBars::default(), notice_room: "release".to_owned(), own_unit: None, unit_map: None }
     }
 
     #[test]

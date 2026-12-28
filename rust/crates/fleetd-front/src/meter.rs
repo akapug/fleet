@@ -568,11 +568,11 @@ mod tests {
     #[test]
     fn caller_left_wait_ops_do_not_count_unanswered() {
         let m = Meter::default();
-        for op in ["chat.wait", "chat.rapid_wait", "replica.since"] {
+        for op in ["chat.wait", "replica.since"] {
             m.record_abandoned(op, Duration::from_millis(25_000), None);
         }
         let report = m.report();
-        for op in ["chat.wait", "chat.rapid_wait", "replica.since"] {
+        for op in ["chat.wait", "replica.since"] {
             assert_eq!(report["ops"][op]["calls"], 1, "{op}: {report}");
             assert_eq!(report["ops"][op]["abandoned"], 1, "{op}: {report}");
             assert_eq!(report["ops"][op]["refused"], 0, "{op}: {report}");

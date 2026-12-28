@@ -17,12 +17,25 @@ pub const OWNER_HEADER: &str = "(the owner, typed in the signed-in console; reco
 /// What stands beside his name on what he said by phone: it is his word, never one he typed ([`crate::needs_act::PHONE_ORIGIN`]).
 pub const PHONE_MARK: &str = "(by phone)";
 
-/// The owner's header at the start of `body`, its record id with it; "" when none stands there.
-pub fn owner_header(body: &str) -> &str {
-    let id = body.strip_prefix(OWNER_HEADER).and_then(|rest| rest.split_once(") ")).map_or("", |(id, _)| id);
+/// What the header of a seat's row that quotes him opens with, when his own record holds the quote
+/// (`ownerproof::quoted_record`): then the start of that record's id and [`CHECKED`]. The rest of the row stays the seat's
+/// own words. A line for its reader: no program takes a right from it.
+pub const QUOTING_HEADER: &str = "(a peer seat, quoting the owner's own word, record ";
+/// What closes that header.
+pub const CHECKED: &str = ", checked by fleet) ";
+
+/// `open`, a record id and `close` at the start of `body`; "" when they do not stand there.
+fn with_id<'a>(body: &'a str, open: &str, close: &str) -> &'a str {
+    let id = body.strip_prefix(open).and_then(|rest| rest.split_once(close)).map_or("", |(id, _)| id);
     let is_id = !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
-    if is_id { &body[..OWNER_HEADER.len() + id.len() + 2] } else { "" }
+    if is_id { &body[..open.len() + id.len() + close.len()] } else { "" }
 }
+
+/// The owner's header at the start of `body`, its record id with it; "" when none stands there.
+pub fn owner_header(body: &str) -> &str { with_id(body, OWNER_HEADER, ") ") }
+
+/// The header of a seat's row that quotes him, at the start of `body`; "" when none stands there.
+pub fn quoting_header(body: &str) -> &str { with_id(body, QUOTING_HEADER, CHECKED) }
 
 /// names.py _SEAT_TOKEN: `[A-Za-z0-9._-]{1,64}`, what an @mention can say.
 pub fn is_seat_token(s: &str) -> bool {
@@ -132,10 +145,10 @@ mod tests {
 
     #[test]
     fn suggest_is_difflibs_nearest() {
-        let names = vec!["fleet-demosb-claude".to_string(), "seat-b".to_string(), "seat-a".to_string()];
+        let names = vec!["fleet-demotb-claude".to_string(), "seat-b".to_string(), "seat-a".to_string()];
         assert_eq!(fleetd_infra::argv::suggest("seat-c", &names), " — did you mean 'seat-b'?");
         assert_eq!(fleetd_infra::argv::suggest("zzzz", &names), "");
-        assert_eq!(fleetd_infra::argv::suggest("claude", &names), " — did you mean 'fleet-demosb-claude'?");
+        assert_eq!(fleetd_infra::argv::suggest("claude", &names), " — did you mean 'fleet-demotb-claude'?");
     }
 
     #[test]

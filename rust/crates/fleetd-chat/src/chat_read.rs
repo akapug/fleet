@@ -191,7 +191,7 @@ pub(crate) fn serve_review(
 /// Bare `fleet chat seats [--all] [--room R]`.
 pub fn serve_seats(
     store: &ChatStore,
-    settings: &Settings,
+    _settings: &Settings,
     seats_side: Option<&dyn SeatSide>,
     args: &[String],
 ) -> CliAnswer {
@@ -235,9 +235,11 @@ pub fn serve_seats(
         return CliAnswer::out(0, lines);
     }
 
+    const ROSTER_FRESH_S: f64 = 120.0;
+    const ROSTER_QUIET_S: f64 = 900.0;
     let now = now_epoch() as f64;
-    let fresh_s = settings.number("chat.roster_fresh_s");
-    let quiet_s = settings.number("chat.roster_quiet_s");
+    let fresh_s = ROSTER_FRESH_S;
+    let quiet_s = ROSTER_QUIET_S;
     let shared = shared_sessions(&rows);
 
     let mut seat_names: Vec<String> = rows.keys().cloned().collect();

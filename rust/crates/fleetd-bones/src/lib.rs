@@ -96,8 +96,8 @@ impl Bones {
         Bones::start_in(state_root, &|k: &str| std::env::var(k).ok())
     }
 
-    /// `start` for the front: under `bones.hold_runs_until_serving` (on by default) nothing runs until the front serves
-    /// (`Duty::serving`), so composing the server (each mount waits on the clock's answer) never waits on a pass's run.
+    /// `start` for the front: nothing runs until the front serves (`Duty::serving`), so composing the server (each
+    /// mount waits on the clock's answer) never waits on a pass's run.
     pub fn start_held(state_root: &Path) -> Result<Bones, String> {
         Bones::start_with(state_root, &|k: &str| std::env::var(k).ok(), true)
     }
@@ -117,7 +117,7 @@ impl Bones {
     }
 
     /// `start` for the front with `retro-complete`'s paging door already bound before the clock starts
-    /// (zero race even when `held` is false or `bones.hold_runs_until_serving` is off).
+    /// (zero race even when `held` is false).
     pub fn start_with_retro_tell(state_root: &Path, held: bool, retro_tell: bnw::Tell) -> Result<Bones, String> {
         Bones::build(state_root, &|k: &str| std::env::var(k).ok(), held, false, Some(retro_tell))
     }
@@ -127,7 +127,7 @@ impl Bones {
     }
 
     /// The one build behind `start*` and `compose*`: `muted` books the shared half with no clock thread (clock::compose);
-    /// otherwise the clock starts, held back under `bones.hold_runs_until_serving` when `held`.
+    /// otherwise the clock starts held back until the front serves when `held`.
     fn build(
         state_root: &Path,
         env: &dyn Fn(&str) -> Option<String>,
@@ -136,7 +136,6 @@ impl Bones {
         retro_tell: Option<bnw::Tell>,
     ) -> Result<Bones, String> {
         let settings = settings::Settings::load(state_root)?;
-        let held = held && settings.hold_runs_until_serving;
         let regs = registry::registrations()?;
         let services = registry::job_services()?;
         let mut jobs = BTreeMap::new();
@@ -186,8 +185,8 @@ impl Bones {
             error: None,
             running: Default::default(),
         };
-        let outcomes = state_root.join(&settings.outcomes_file);
-        let lock_wait = (settings.outcomes_lock_wait, settings.outcomes_lock_poll);
+        let outcomes = state_root.join(settings::OUTCOMES_FILE);
+        let lock_wait = (settings::OUTCOMES_LOCK_WAIT, settings::OUTCOMES_LOCK_POLL);
         let kernel = Arc::new(Kernel::open(
             outcomes,
             kernel::registered_remedies(&regs),
@@ -202,10 +201,7 @@ impl Bones {
         };
         let reader_settings = loops::settings_from(
             &shared.settings.values,
-            (
-                shared.settings.outcomes_lock_wait,
-                shared.settings.outcomes_lock_poll,
-            ),
+            (settings::OUTCOMES_LOCK_WAIT, settings::OUTCOMES_LOCK_POLL),
         );
         let machine = loops::machine_user(env);
         let fab = fleetd_infra::fabhome::fab_home_in(env).map(|h| h.join("_global"));
@@ -228,7 +224,7 @@ impl Bones {
         };
         tails::mount(&bones, fold.as_ref(), healing.as_ref(), fab.as_deref(), machine.as_deref(), &reader_settings)?;
         work_passes::mount_retro(&bones)?;
-        bones.mount(clock::FILE_WATCH, clock::file_watch(bones.settings().secs("fleetd.watch_revalidate_s")))?;
+        bones.mount(clock::FILE_WATCH, clock::file_watch(clock::WATCH_REVALIDATE))?;
         Ok(bones)
     }
 
@@ -597,6 +593,13 @@ impl Opener {
         deliver: impl FnMut(&say::Delivery<'_>) -> Result<(), String>,
     ) -> Result<say::SayOutcome, String> {
         self.kernel.say(kind, about, to, text, still, deliver)
+    }
+
+    /// An obligation is as old as what it is about, not as the process that opened it (a restart opens it anew).
+    pub fn opened_since(&self, id: &str, at: std::time::SystemTime) {
+        if let Some(held) = hold(&self.kernel.held).get_mut(id) {
+            held.opened_at = held.opened_at.min(at);
+        }
     }
 
     /// [`Opener::obligate`], over a discharged obligation of the same id that is still held for the record: for an id

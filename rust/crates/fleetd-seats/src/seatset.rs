@@ -10,7 +10,8 @@ use std::path::Path;
 pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --role WORD [--with-rights] | --drop-right CAPABILITY --why TEXT | --area TEXT|none | --effort LEVEL|none | --cwd PATH [--move] | --directory PATH \
 | --external-proxy-port PORT [--unit UNIT] | --pane-host NAME | --qualified N --why TEXT [--until T] [--pool ID] \
 | --until T|none | --repo PATH | --model M | --launcher PATH|none | --engine-held TEXT|none [--until T] \
-| --chats-to-training TEXT|true|false|none | (--env KEY=VALUE | --unset-env KEY)...\n\
+| --chats-to-training TEXT|true|false|none | --test none --because WHY | (--env KEY=VALUE | --unset-env KEY)...\n\
+--test none takes a test mark off an agent that stays: no end refuses its starts, and its next start says no TEST.\n\
 --role WORD records the role and names the rights it would bring (seats.role_grants) without giving one;\n\
 --with-rights on the same call gives them to the seat's key.\n\
 --drop-right CAPABILITY takes that one right from the seat's key and leaves its others, the key and its id.\n\
@@ -54,7 +55,7 @@ same assignment (KEY with the same old value). KEY is [A-Z_][A-Z0-9_]*; a VALUE 
 it and may hold no NUL or line break. A KEY naming KEY, TOKEN, SECRET, PASS or AUTH has its values printed as\n\
 <redacted>. A record with no agent_cmd refuses.";
 
-const LEGS: [&str; 17] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
+const LEGS: [&str; 18] = ["--test", "--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
     "--qualified", "--repo", "--model", "--launcher", "--engine-held", "--role", "--effort", "--chats-to-training", "--area", "--drop-right"];
 
 pub(super) fn unchanged(subject: &str, state: &str) -> CliAnswer {
@@ -96,7 +97,7 @@ pub(super) fn not_served(note: String) -> CliAnswer { CliAnswer { lines: Vec::ne
 
 pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let mut valued: Vec<&str> = LEGS.to_vec();
-    valued.extend(["--until", "--why", "--pool", "--unit"]);
+    valued.extend(["--until", "--why", "--pool", "--unit", "--because"]);
     let (rest, env) = match env_asks(rest) {
         Ok(got) => got,
         Err(answer) => return answer,
@@ -113,11 +114,11 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     let until_companion = has("--qualified") || has("--engine-held");
     if has("--until") && !until_companion { legs.push("--until"); }
     if !env.is_empty() { legs.push("--env"); }
-    let extras = (has("--why") && !has("--drop-right")) || has("--pool");
+    let extras = (has("--why") && !has("--drop-right")) || has("--pool") || (has("--because") && !has("--test"));
     if words.len() != 1 || !record::valid_name(&words[0]) || legs.len() != 1 || (extras && !has("--qualified")) || (has("--unit") && !has("--external-proxy-port")) || (has("--move") && !has("--cwd")) || (has("--with-rights") && !has("--role")) {
         return CliAnswer::refuse(2, format!("fleet seat set: one seat and one of --project NAME, --node ALIAS, --family WORD, --role WORD [--with-rights], --drop-right CAPABILITY --why TEXT, --area TEXT|none, --cwd PATH [--move], \
 --directory PATH, --external-proxy-port PORT [--unit UNIT], --pane-host NAME, --qualified N --why TEXT, --until T|none, --repo PATH, --model M, \
---launcher PATH|none, --engine-held TEXT|none or (--env KEY=VALUE | --unset-env KEY)...\n{USAGE}"));
+--launcher PATH|none, --engine-held TEXT|none, --test none --because WHY or (--env KEY=VALUE | --unset-env KEY)...\n{USAGE}"));
     }
     let seat = words[0].as_str();
     if !until_companion && (has("--until") || has("--repo") || has("--model")) { return set_driver(duty, call, seat, &flags); }
@@ -138,6 +139,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         "--engine-held" => set_engine_held(duty, call, seat, &flags),
         "--chats-to-training" => set_chats_to_training(duty, call, seat, &val("--chats-to-training")),
         "--env" => set_env(duty, call, seat, &env),
+        "--test" => end_test(duty, call, seat, &val("--test"), &val("--because")),
         _ => set_project(duty, call, seat, &val("--project")),
     }
 }
@@ -219,7 +221,12 @@ fn set_project(duty: &SeatsDuty, call: &Call<'_>, seat: &str, project: &str) -> 
     if !names.iter().any(|n| n == project) {
         return refuse(format!("--project {} names no registered project (`fleet projects list` names them)", crate::pytext::py_repr(project)));
     }
-    put_one(duty, seat, "project", "project", json!(project), Map::new())
+    let mut answer = put_one(duty, seat, "project", "project", json!(project), Map::new());
+    let folder = duty.register().get_map(seat).ok().flatten().and_then(|rec| rec.get("worktree").and_then(Value::as_str).map(str::to_owned));
+    if let Some(folder) = folder.filter(|_| answer.rc == 0) {
+        answer.lines.push(format!("fleet seat set: {seat} still works in {folder}; `fleet seat set {seat} --cwd PATH --move` moves it to a folder of {project}"));
+    }
+    answer
 }
 
 pub(crate) fn node_alias(node: &str) -> bool {
@@ -459,6 +466,71 @@ pub(crate) fn pending_to(rec: &Map<String, Value>) -> Option<String> {
     rec.get(PENDING_MOVE).and_then(|p| p.get("to")).and_then(Value::as_str).filter(|t| is_abs_path(t)).map(str::to_owned)
 }
 
+/// Whether a Claude seat's own home trusts the folder a room move would start it in: `.claude.json` `projects` holding `hasTrustDialogAccepted: true` for `to` or for the repository that holds it.
+fn move_untrusted(rec: &Map<String, Value>, from: &str, to: &str, repo: Option<&Path>) -> Option<String> {
+    if !crate::duty::claude_harness(rec) {
+        return None;
+    }
+    let home = rec.get("config_home").and_then(Value::as_str).filter(|h| is_abs_path(h))?;
+    let doc = match crate::home::read_trust_doc(&Path::new(home).join(crate::home::CLAUDE_STATE)) {
+        Ok(doc) => doc,
+        Err(err) => return Some(format!("{to} is not trusted in this home ({err}); the move waits")),
+    };
+    let mut probes: Vec<std::path::PathBuf> = vec![Path::new(to).to_path_buf(), crate::home::future_realpath(Path::new(to))];
+    probes.extend(repo.map(Path::to_path_buf));
+    for room in [from, to] {
+        if let Some((repo, _)) = crate::home::proven_checkout(Path::new(room)) {
+            probes.push(repo);
+        }
+    }
+    if probes.iter().any(|p| crate::home::trusted(&doc, p)) {
+        None
+    } else {
+        Some(format!("{to} is not trusted in this home; the move waits"))
+    }
+}
+
+/// One row to who asked for a move that waits on the trust of the seat's own home, keyed so one ask tells once.
+fn tell_move_waits(duty: &SeatsDuty, seat: &str, to: &str, by: &str, asked: &str, why: &str) {
+    let settings = super::read_settings_map(&duty.global_dir).unwrap_or_default();
+    let who = (record::valid_name(by) && !by.eq_ignore_ascii_case("owner")).then(|| by.to_owned()).or_else(|| {
+        let rec = duty.register().get_map(seat).ok().flatten().unwrap_or_default();
+        crate::realms::keeper_of(duty.global(), None, &[crate::here!()])
+            .filter(|k| !k.eq_ignore_ascii_case(seat))
+            .or_else(|| {
+                rec.get("project").and_then(Value::as_str).filter(|p| !p.is_empty()).and_then(|p| crate::standin::lead_now(&duty.global_dir, p, record::now_epoch()).ok().flatten())
+                    .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case(seat))
+            })
+            .or_else(|| duty.lead_candidates(&rec, &|k| settings.get(k).cloned()).into_iter().find(|l| !l.eq_ignore_ascii_case(seat)))
+            .or_else(|| {
+                ["seats.integrator_seat", "tasks.trunk_keeper.escalation_seat"].iter()
+                    .find_map(|k| settings.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+            })
+    });
+    if let (Some(tell), Some(who)) = (&duty.seat_tell, who) {
+        let body = format!("[ACT] @{who} {seat}'s room move to {to} waits: {why}. It keeps starting in its old room until this home trusts {to} or the repository that holds it; `fleet seat status {seat}` shows the move, and `fleet seat set {seat} --cwd OLD --move` withdraws it");
+        let _ = tell(&who, &body, &format!("seats/pending-move-trust/{seat}@{asked}"));
+    }
+}
+
+/// A move asked into a folder this seat's own Claude home does not trust: the move waits on its record (pending_move) and
+/// who asked is told once; the seat keeps starting in its old room. None: the home trusts the folder (or another
+/// harness, or no home named), so the move goes on as before.
+fn wait_for_trust(duty: &SeatsDuty, seat: &str, rec: &Map<String, Value>, old: &str, new: &str, by: &str, repo: Option<&Path>) -> Option<Result<String, CliAnswer>> {
+    let why = move_untrusted(rec, old, new, repo)?;
+    if pending_from(rec, old) && pending_to(rec).as_deref().is_some_and(|w| same_target_path(w, new)) {
+        return Some(Err(unchanged(&format!("fleet seat set {seat}"), &format!("waiting to move to {new} at its next relaunch or start ({why})"))));
+    }
+    let asked = record::now_ts();
+    let mut after = rec.clone();
+    after.insert(PENDING_MOVE.into(), json!({"from": old, "to": new, "asked_at": asked, "by": by}));
+    if let Err(e) = record::put_map(&duty.register(), seat, &mut after) {
+        return Some(Err(refuse(format!("{seat}'s record did not write ({e})"))));
+    }
+    tell_move_waits(duty, seat, new, by, &asked, &why);
+    Some(Ok(format!("fleet seat set: {seat}'s move from {old} to {new} waits on its record ({PENDING_MOVE}): {why}. Nothing moved now; it starts in {old} until this home trusts {new} or the repository that holds it, and its next relaunch or start applies the move then; `fleet seat set {seat} --cwd {old} --move` withdraws the move")))
+}
+
 /// What `fleet seat status` says of a pending move.
 pub(crate) fn pending_phrase(rec: &Map<String, Value>) -> Option<String> {
     let to = pending_to(rec)?;
@@ -549,6 +621,14 @@ fn room_move(duty: &SeatsDuty, seat: &str, new: &str, asker: Option<&str>) -> Re
 and a room is never made, its transcript folder moved or its record rebound under a running seat, so nothing was made or written; \
 ask again once it rests (`fleet seat stop {seat}` ends it)")));
         }
+        if let Some(by) = asker {
+            // Only when the fresh room could be made (else room_make names the cure for the plan or the claim).
+            if let Ok(plan) = crate::seattree::plan_room_make(new) {
+                if destination_claimed(duty, seat, &plan.new).is_none() {
+                    if let Some(w) = wait_for_trust(duty, seat, &rec, &old, new, by, Some(&plan.main)) { return w; }
+                }
+            }
+        }
         return room_make(duty, seat, &rec, &old, new);
     }
     if same_existing_room(&old, new) {
@@ -570,6 +650,7 @@ ask again once it rests (`fleet seat stop {seat}` ends it)")));
         if let Some(conflict) = destination_claimed(duty, seat, &made.new) { return Err(refuse(format!("{seat}'s room cannot move: {conflict}"))); }
         cwd_fields(seat, &rec, &made.new)?;
         transcript_move(&rec, &old, &made.new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
+        if let Some(w) = wait_for_trust(duty, seat, &rec, &old, &made.new, by, Some(&made.main)) { return w; }
         return pend(duty, seat, &rec, &crate::seattree::RoomMove { main: made.main, old, new: made.new, nested: Vec::new() }, by, &reads);
     }
     let plan = crate::seattree::plan_room_move(&old, new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
@@ -578,6 +659,9 @@ ask again once it rests (`fleet seat stop {seat}` ends it)")));
     }
     let (fields, said) = cwd_fields(seat, &rec, &plan.new)?;
     let mut talk = transcript_move(&rec, &plan.old, &plan.new).map_err(|why| refuse(format!("{seat}'s room cannot move: {why}")))?;
+    if let Some(by) = asker {
+        if let Some(w) = wait_for_trust(duty, seat, &rec, &plan.old, &plan.new, by, Some(&plan.main)) { return w; }
+    }
     if let (Some(by), Some(reads)) = (asker, runs) {
         return pend(duty, seat, &rec, &plan, by, &reads);
     }
@@ -712,6 +796,14 @@ one starts, and a move that fails there starts it in {} with the move still pend
 pub(super) fn apply_pending_move(duty: &SeatsDuty, seat: &str) -> Result<Option<(String, bool)>, String> {
     let Ok(Some(rec)) = duty.register().get_map(seat) else { return Ok(None) };
     let Some(to) = pending_to(&rec) else { return Ok(None) };
+    let old_room = rec.get("worktree").and_then(Value::as_str).unwrap_or("").to_owned();
+    let repo_hint = crate::seattree::plan_room_make(&to).ok().map(|p| p.main);
+    if let Some(why) = move_untrusted(&rec, &old_room, &to, repo_hint.as_deref()) {
+        let p = &rec[PENDING_MOVE];
+        let (by, asked) = (p.get("by").and_then(Value::as_str).unwrap_or("").to_owned(), p.get("asked_at").and_then(Value::as_str).unwrap_or("").to_owned());
+        tell_move_waits(duty, seat, &to, &by, &asked, &why);
+        return Err(format!("its pending move to {to} waits: {why}"));
+    }
     if rec.get("worktree").and_then(Value::as_str).is_some_and(|w| same_existing_room(w, &to)) {
         // Another hand already put the room there: the field is withdrawn through the verb's own path, and nothing moves.
         let line = room_move(duty, seat, &to, None).unwrap_or_else(|a| a.lines.join(" "));
@@ -741,8 +833,24 @@ fn note_failed_move(duty: &SeatsDuty, seat: &str, to: &str, why: &str) {
     rec.insert(PENDING_MOVE.into(), Value::Object(p));
     let _ = record::put_map(&duty.register(), seat, &mut rec);
     let settings = super::read_settings_map(&duty.global_dir).unwrap_or_default();
-    let lead = ["seats.integrator_seat", "tasks.trunk_keeper.escalation_seat"].iter()
-        .find_map(|k| settings.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned));
+    let from_project = rec
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .and_then(|p| crate::standin::lead_now(&duty.global_dir, p, record::now_epoch()).ok().flatten())
+        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case(seat));
+    let lead = crate::realms::keeper_of(duty.global(), None, &[crate::here!()])
+        .filter(|k| !k.eq_ignore_ascii_case(seat))
+        .or(from_project)
+        .or_else(|| {
+            duty.lead_candidates(&rec, &|k| settings.get(k).cloned())
+                .into_iter()
+                .find(|l| !l.eq_ignore_ascii_case(seat))
+        })
+        .or_else(|| {
+            ["seats.integrator_seat", "tasks.trunk_keeper.escalation_seat"].iter()
+                .find_map(|k| settings.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+        });
     if let (Some(tell), Some(lead)) = (&duty.seat_tell, lead) {
         let body = format!("[ACT] @{lead} {seat}'s pending room move to {to} did not apply at its start ({why}); it started in its old room \
 and the move stays pending for its next relaunch or start. `fleet seat status {seat}` shows it; `fleet seat set {seat} --cwd OLD --move` withdraws it");
@@ -980,6 +1088,22 @@ fn set_engine_held(duty: &SeatsDuty, call: &Call<'_>, seat: &str, flags: &BTreeM
 nothing is stopped; `fleet seat set {seat} --engine-held none` ends it", until.as_f64().map(|u| format!(", until {}", fleetd_infra::time::epoch_ts(u as i64))).unwrap_or_default())]),
         Err(answer) => answer,
     }
+}
+
+/// `--test none --because WHY`: the agent proved itself and stays, so its test mark comes off. A new end is a start's to
+/// set (`fleet seat start --test`). The reason is kept in the seat's relaunch log.
+fn end_test(duty: &SeatsDuty, call: &Call<'_>, seat: &str, value: &str, because: &str) -> CliAnswer {
+    if let Some(no) = denied(duty, call, seat) { return no; }
+    if value != "none" { return refuse(format!("--test takes none; `fleet seat start {seat} --test --test-until T` sets a new end")); }
+    if because.trim().is_empty() { return refuse("--test none needs --because WHY"); }
+    let done = fenced_put(duty, seat, |rec| {
+        if rec.get("test").is_none_or(Value::is_null) { return Err(unchanged(&format!("fleet seat set {seat}"), "no test")); }
+        Ok(Map::from_iter([("test".to_owned(), Value::Null)]))
+    });
+    if let Err(answer) = done { return answer; }
+    let by = call.caller_text("name").unwrap_or("caller");
+    crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &format!("test mark taken off by {by}: {}", because.trim()));
+    CliAnswer::out(0, vec![format!("fleet seat set: {seat} is no test any more: no end refuses its starts, and its next start says no TEST")])
 }
 
 fn set_chats_to_training(duty: &SeatsDuty, call: &Call<'_>, seat: &str, raw: &str) -> CliAnswer {

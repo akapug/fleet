@@ -10,7 +10,8 @@ is no fault here, and nothing comes back of a job that gave way to the person or
 
 The command runs in macOS's sandbox (sandbox-exec, PROFILE below): it reads the programs of macOS and Xcode and its own
 folder, and writes only there. /Users, other disks, other programs' processes, settings and windows are closed to it. That
-is shown before every job with a file outside its folder; when the job could read that, nothing runs. It has no network
+is shown before every job with a file outside its folder, with each folder of the person's home, and with a made-up home in
+its own folder, which that same rule must shut too; when the job could read or write there, nothing runs. It has no network
 without --loopback (this Mac only) or --network. --network opens more than the internet: also what listens on the Mac, every
 device of the network the Mac is in, and what the Mac may reach over a VPN, this machine's own ports too.
 
@@ -70,6 +71,8 @@ PROFILE = r'''(version 1)
 (deny file-write-setugid)
 (allow network-bind network-inbound (local unix-socket (subpath (param "W"))))
 (allow network-outbound (remote unix-socket (subpath (param "W"))))
+; The person's home, all of it, for reading and writing: said last, for the last rule that fits is the one that counts.
+(deny file* (subpath (param "PERSON")))
 '''
 LOOPBACK = r'''(allow network-bind network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
@@ -171,7 +174,7 @@ for d in "$dev/Toolchains/XcodeDefault.xctoolchain/usr/bin" "$dev/usr/bin"; do [
 for d in "$dev/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" "$dev/SDKs/MacOSX.sdk"; do [ ! -d "$d" ] || sdk=$d; done
 box=(env -i "HOME=$w/home" "TMPDIR=$w/tmp" "CLANG_MODULE_CACHE_PATH=$w/tmp/modules" "USER=${USER:-}" "LOGNAME=${USER:-}" LANG=en_US.UTF-8 TERM=dumb "PATH=$path" ${sdk:+"SDKROOT=$sdk"}
     GIT_CONFIG_NOSYSTEM=1 PYTHONDONTWRITEBYTECODE=1 "MAC_JOB_OUT=$w/out" "MAC_JOB_CORES=$cores" "CARGO_BUILD_JOBS=$cores"
-    sandbox-exec -D "W=$w" -D "ROOT=$root" -f "$root/profile")
+    sandbox-exec -D "W=$w" -D "ROOT=$root" -D "PERSON=$(cd "$HOME" && pwd -P)" -f "$root/profile")
 
 [ "$(uname -s)" = Darwin ] || { say "this is no Mac; nothing ran"; word "ended 70"; exit 70; }
 if person; then refuse "somebody used this Mac $idle_s s ago (MAC_JOB_IDLE_MIN $idle_min)"; fi
@@ -222,10 +225,22 @@ wall_broken=
 [ "$(cat "$root/canary")" = canary ] && [ "$("${box[@]}" cat "$w/tmp/inside" 2>/dev/null)" = inside ] || wall_broken="a job cannot read its own folder"
 if "${box[@]}" cat "$root/canary" >/dev/null 2>&1; then wall_broken="a job reads outside its folder"; fi
 if "${box[@]}" touch "$root/written" >/dev/null 2>&1 || [ -e "$root/written" ]; then wall_broken="a job writes outside its folder"; fi
-for d in "$HOME" /Users /Volumes; do
+for d in /Users /Volumes; do
     if "${box[@]}" test -r "$d" 2>/dev/null; then wall_broken="a job reads $d"; fi
 done
-rm -f "$w/tmp/inside"
+for d in "$HOME" "$HOME"/* "$HOME/Library/LaunchAgents"; do
+    if "${box[@]}" test -r "$d" 2>/dev/null || "${box[@]}" test -w "$d" 2>/dev/null; then wall_broken="a job reads or writes in the person's home"; fi
+done
+# The rule for the home by itself, over the one that opens the job's folder: a made-up home in there is open to the job, and shut once it is called the person's.
+made=$w/person
+as_home=("${box[@]/#PERSON=*/PERSON=$made}")
+for d in "$made/app-data" "$made/Library/LaunchAgents"; do
+    mkdir -p "$d" && echo theirs >"$d/file"
+    [ "$("${box[@]}" cat "$d/file" 2>/dev/null)" = theirs ] || wall_broken="the made-up home shows nothing"
+    if "${as_home[@]}" cat "$d/file" >/dev/null 2>&1; then wall_broken="a job reads a file in a made-up home"; fi
+    if "${as_home[@]}" touch "$d/new" >/dev/null 2>&1 || [ -e "$d/new" ]; then wall_broken="a job writes in a made-up home"; fi
+done
+rm -rf -- "$w/tmp/inside" "$made"
 [ -z "$wall_broken" ] || { say "the sandbox does not hold: $wall_broken; nothing ran"; code=70; bye; }
 
 caffeinate -i -s -w "$$" </dev/null >/dev/null 2>&1 &

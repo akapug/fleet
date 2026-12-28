@@ -22,8 +22,7 @@ pub const OWNER_SUFFIX: &str = ".owner.txt";
 pub const MARK_SUFFIX: &str = ".mark.txt";
 /// The fallback's generation in its WITNESS line: it is published ahead of any fold, so it names none.
 pub const EPOCH: &str = "fallback";
-/// `carry.seed_scan_bytes`: the transcript bytes one sweep (or one prompt's refresh) may read for owner words.
-pub const SCAN_SETTING: &str = "carry.seed_scan_bytes";
+/// Default transcript bytes one sweep (or one prompt's refresh) may read for owner words.
 const SCAN_DEFAULT: u64 = 32 * 1024 * 1024;
 /// `_FALLBACK_KEEP_S`: a published file of another session older than this is removed when a publish writes.
 const KEEP: Duration = Duration::from_secs(7 * 86_400);
@@ -170,13 +169,7 @@ pub fn publish(
         match snap {
             Some(snap) => {
                 let knobs = Knobs::new(global_dir, settings).with_state_root(state_root);
-                // What the harness hands the model of a hook's answer; the client prints both files in one.
-                let kept = crate::answer_limit::limit(settings, crate::answer_limit::CLAUDE).unwrap_or(usize::MAX);
-                let cap = match knobs.inline_max_bytes(seat) {
-                    0 => kept,
-                    n => n.min(kept),
-                };
-                let room = cap.saturating_sub(recovery_line(session).len() + 1 + FRAME_BYTES).max(1024);
+                let room = owner_room(global_dir, settings, Some(state_root), session, seat);
                 let manifest = json!({"session_id": session, "seat": seat.unwrap_or(""), "compact_epoch": EPOCH,
                                       "carry_attempt": "", "witness_sha": ""});
                 let manifest = manifest.as_object().cloned().unwrap_or_default();
@@ -235,6 +228,13 @@ pub fn publish(
                     None if heard.older.is_empty() => all,
                     None => format!("{}\n{all}", heard.older),
                 };
+                // The plugin shortens the long pastes of his older words (register.ts shortOldPastes), never of one still open.
+                let open: Vec<String> = crate::facts::ownerwords::shown_directives(global_dir, settings, now, seat, session);
+                let open: Vec<&str> = open.iter().map(|id| super::render::short_id(id)).collect();
+                let all = match (open.is_empty(), all.split_once(super::render::OWNER_HEAD)) {
+                    (false, Some((before, words))) => format!("{before}HIS OPEN DIRECTIVES among these words, by id: {}\n{}{words}", open.join(", "), super::render::OWNER_HEAD),
+                    _ => all,
+                };
                 let turn = HeadTurn::take();
                 let head = turn.head(global_dir, Some(state_root), settings, seat);
                 let all = headed(&head, &all);
@@ -247,7 +247,7 @@ pub fn publish(
                     // cut that heard something newer leaves the file without it, so the shortage is noted.
                     // The head is not the cut's: what he granted or took back since is written all the same.
                     Ok(None) => {
-                        turn.refresh(Some(state_root), global_dir, session, &head);
+                        turn.refresh(Some(state_root), global_dir, settings, session, seat, &head);
                         if heard.short.is_some() && super::held_of(all.as_bytes()).newest > super::cached_held(&whole).newest {
                             super::lineage::note_heard(global_dir, session, seat, &heard);
                         }
@@ -256,9 +256,38 @@ pub fn publish(
                     // Not on disk: the publish is not whole, so a sweep marks nothing and the next one writes it again.
                     Err(_) => out.whole = false,
                 }
-                let budgets = (budgets.0, budgets.1, Some(room.saturating_sub(head.len() + 2).max(1024)));
-                let (block, _) = super::attach::render_manifest_ref(&manifest, &words, budgets, Some(&whole), frame.as_deref(), None);
-                match super::write_text_checked(&owner_path, &format!("{}\n", headed(&head, &block))) {
+                let (grants_head, rules_head, settled_head) = super::attach::split_head_with_settled(&head);
+                let owner_text = if rules_head.is_empty() {
+                    let budgets = (budgets.0, budgets.1, Some(room.saturating_sub(head.len() + 2).max(1024)));
+                    let (block, _) = super::attach::render_manifest_ref(&manifest, &words, budgets, Some(&whole), frame.as_deref(), None);
+                    headed(&head, &block)
+                } else {
+                    let part = |s: &str| if s.is_empty() { 0 } else { s.len() + 2 };
+                    let avail = if part(grants_head) < room { room - part(grants_head) } else { room };
+                    let rules_need = part(rules_head) + part(settled_head);
+                    let rules_reserve = rules_need.min(avail / 2);
+                    let owner_cap = avail.saturating_sub(rules_reserve).max(1);
+                    let (mut block, missing) = super::attach::render_manifest_ref(
+                        &manifest,
+                        &words,
+                        (budgets.0, budgets.1, Some(owner_cap)),
+                        Some(&whole),
+                        frame.as_deref(),
+                        None,
+                    );
+                    if missing == words.len() && !words.is_empty() && avail > owner_cap {
+                        (block, _) = super::attach::render_manifest_ref(
+                            &manifest,
+                            &words,
+                            (budgets.0, budgets.1, Some(avail)),
+                            Some(&whole),
+                            frame.as_deref(),
+                            None,
+                        );
+                    }
+                    format_owner_carry(&head, &block, room, &whole)
+                };
+                match super::write_text_checked(&owner_path, &format!("{owner_text}\n")) {
                     Ok(w) => out.wrote |= w,
                     Err(_) => out.whole = false,
                 }
@@ -293,16 +322,77 @@ pub fn write_whole(path: &Path, text: &str) -> std::io::Result<Option<bool>> {
     super::write_text_checked(path, text).map(Some)
 }
 
+fn owner_room(global_dir: &Path, settings: &BTreeMap<String, Value>, state_root: Option<&Path>, session: &str, seat: Option<&str>) -> usize {
+    let mut knobs = Knobs::new(global_dir, settings);
+    if let Some(root) = state_root {
+        knobs = knobs.with_state_root(root);
+    }
+    let kept = crate::answer_limit::limit(settings, crate::answer_limit::CLAUDE).unwrap_or(usize::MAX);
+    let cap = match knobs.inline_max_bytes(seat) {
+        0 => kept,
+        n => n.min(kept),
+    };
+    cap.saturating_sub(recovery_line(session).len() + 1 + FRAME_BYTES).max(1024)
+}
+
+fn format_owner_carry(head: &str, block: &str, room: usize, whole: &Path) -> String {
+    let (grants_head, rules_head, settled_head) = super::attach::split_head_with_settled(head);
+    if rules_head.is_empty() {
+        return headed(head, block);
+    }
+    let part = |s: &str| if s.is_empty() { 0 } else { s.len() + 2 };
+    let avail = if part(grants_head) < room { room - part(grants_head) } else { room };
+    let rules_need = part(rules_head) + part(settled_head);
+    if rules_need + block.len() <= avail {
+        return headed(head, block);
+    }
+    let rules_avail = avail.saturating_sub(block.len() + 2);
+    let fitted_rules = super::attach::fit_standing_rules(rules_head, rules_avail, whole);
+    let settled_avail = rules_avail.saturating_sub(part(&fitted_rules));
+    let fitted_settled = if settled_head.is_empty() {
+        String::new()
+    } else if settled_head.len() <= settled_avail {
+        settled_head.to_string()
+    } else {
+        let ptr = fleetd_seats::settled::pointer(settled_head);
+        if ptr.len() <= settled_avail { ptr.to_string() } else { String::new() }
+    };
+    [grants_head, block, fitted_rules.as_str(), fitted_settled.as_str()]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// `carry` under `head` (super::attach::standing_head + seat's SETTLED list) in place of the head it opens with, if any.
 /// The short mark stays first (super::held_of).
 fn headed(head: &str, carry: &str) -> String {
+    let (mark, body) = split_carry_body(carry);
+    if head.is_empty() { format!("{mark}{body}") } else { format!("{mark}{head}\n\n{body}") }
+}
+
+fn split_carry_body(carry: &str) -> (String, &str) {
     let (mark, body) = match carry.split_once('\n') {
         Some((mark, body)) if mark.starts_with(super::lineage::SHORT_MARK) => (format!("{mark}\n"), body),
         _ => (String::new(), carry),
     };
     let body = fleetd_store::grants::without_head(body);
     let body = fleetd_seats::settled::without_block(body);
-    if head.is_empty() { format!("{mark}{body}") } else { format!("{mark}{head}\n\n{body}") }
+    (mark, without_trailing_rules(body))
+}
+
+/// Strips any tight-room trailing `HIS STANDING RULES` block placed after `WITNESS:` so a head refresh never leaves
+/// withdrawn rules at the bottom of `.owner.txt`.
+fn without_trailing_rules(body: &str) -> &str {
+    let Some(w) = body.rfind("\nWITNESS:") else { return body };
+    let Some(after) = body[w + 1..].find('\n').map(|n| w + 1 + n) else { return body };
+    let tail = &body[after..];
+    for marker in [fleetd_store::grants::RULES_TITLE, "HIS STANDING RULES:"] {
+        if let Some(at) = tail.find(&format!("\n\n{marker}")) {
+            return &body[..after + at];
+        }
+    }
+    body
 }
 
 /// One publish at a time, from the read of his grants and rules to the last file they are written to: the start sweep and a
@@ -323,17 +413,29 @@ impl HeadTurn {
     }
 
     /// Both files on disk under `head`, their words untouched. An absent or blank (OWED) file stays as it is.
-    fn refresh(&self, state_root: Option<&Path>, global_dir: &Path, session: &str, head: &str) {
+    fn refresh(&self, state_root: Option<&Path>, global_dir: &Path, settings: &BTreeMap<String, Value>, session: &str, seat: Option<&str>, head: &str) {
         if !valid_session(session) {
             return;
         }
+        let whole = carry_path(global_dir, session);
         let owner = state_root.map(|root| folder(root).join(format!("{session}{OWNER_SUFFIX}")));
+        let room = owner_room(global_dir, settings, state_root, session, seat);
         let _one = WHOLE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-        for path in owner.into_iter().chain([carry_path(global_dir, session)]) {
-            let Ok(carry) = fleetd_infra::fs::read_regular(&path).map(|b| String::from_utf8_lossy(&b).into_owned()) else { continue };
+        if let Some(path) = owner {
+            if let Ok(carry) = fleetd_infra::fs::read_regular(&path).map(|b| String::from_utf8_lossy(&b).into_owned()) {
+                if !carry.trim().is_empty() {
+                    let (mark, body) = split_carry_body(carry.trim_end_matches('\n'));
+                    let now = format!("{mark}{}\n", format_owner_carry(head, body, room, &whole));
+                    if now != carry {
+                        let _ = super::write_text_checked(&path, &now);
+                    }
+                }
+            }
+        }
+        if let Ok(carry) = fleetd_infra::fs::read_regular(&whole).map(|b| String::from_utf8_lossy(&b).into_owned()) {
             let now = headed(head, &carry);
             if !carry.trim().is_empty() && now != carry {
-                let _ = super::write_text_checked(&path, &now);
+                let _ = super::write_text_checked(&whole, &now);
             }
         }
     }
@@ -342,7 +444,7 @@ impl HeadTurn {
 /// Both published files under his grants and rules as they stand now.
 pub(super) fn refresh_head(state_root: Option<&Path>, global_dir: &Path, settings: &BTreeMap<String, Value>, session: &str, seat: Option<&str>) {
     let turn = HeadTurn::take();
-    turn.refresh(state_root, global_dir, session, &turn.head(global_dir, state_root, settings, seat));
+    turn.refresh(state_root, global_dir, settings, session, seat, &turn.head(global_dir, state_root, settings, seat));
 }
 
 /// Refresh every published carry file of `seat`'s active session(s) in place after a `fleet seat settled` write, so
@@ -383,7 +485,7 @@ pub fn refresh_head_for_seat(
     let turn = HeadTurn::take();
     let head = turn.head(global_dir, state_root, settings, Some(seat));
     for sid in &sessions {
-        turn.refresh(state_root, global_dir, sid, &head);
+        turn.refresh(state_root, global_dir, settings, sid, Some(seat), &head);
     }
 }
 
@@ -408,8 +510,8 @@ fn prune(dir: &Path, session: &str) {
 }
 
 /// The scan bound from `carry.seed_scan_bytes` (a positive int), else its named default.
-pub fn scan_bytes(settings: &BTreeMap<String, Value>) -> u64 {
-    settings.get(SCAN_SETTING).filter(|v| !v.is_boolean()).and_then(Value::as_i64).filter(|v| *v > 0).map_or(SCAN_DEFAULT, |v| v as u64)
+pub fn scan_bytes(_settings: &BTreeMap<String, Value>) -> u64 {
+    SCAN_DEFAULT
 }
 
 fn inject_enabled(settings: &BTreeMap<String, Value>) -> bool {
@@ -602,49 +704,15 @@ fn save_seen(state_root: &Path, marks: &HashMap<String, Mark>) {
     let _ = super::write_text_checked(&seen_file(state_root), &text);
 }
 
-fn rules_written_census_of(lock: &Mutex<Option<HashMap<PathBuf, u64>>>) -> Value {
-    match lock.try_lock() {
-        Ok(guard) => match guard.as_ref() {
-            Some(map) => {
-                let bytes: usize = map.capacity() * std::mem::size_of::<(PathBuf, u64)>()
-                    + map.keys().map(|p| p.as_os_str().len()).sum::<usize>();
-                json!({"entries": map.len(), "bytes": bytes as u64, "bound": RULES_WRITTEN_MAX, "skipped": false})
-            }
-            None => json!({"entries": 0, "bytes": 0, "bound": RULES_WRITTEN_MAX, "skipped": false}),
-        },
-        Err(std::sync::TryLockError::Poisoned(p)) => match p.into_inner().as_ref() {
-            Some(map) => {
-                let bytes: usize = map.capacity() * std::mem::size_of::<(PathBuf, u64)>()
-                    + map.keys().map(|p| p.as_os_str().len()).sum::<usize>();
-                json!({"entries": map.len(), "bytes": bytes as u64, "bound": RULES_WRITTEN_MAX, "skipped": false})
-            }
-            None => json!({"entries": 0, "bytes": 0, "bound": RULES_WRITTEN_MAX, "skipped": false}),
-        },
-        Err(std::sync::TryLockError::WouldBlock) => {
-            json!({"entries": 0, "bytes": 0, "bound": RULES_WRITTEN_MAX, "skipped": true})
-        }
-    }
-}
-
-fn seen_census_locked(map: &HashMap<String, Mark>) -> Value {
-    let bytes: usize = map.capacity() * std::mem::size_of::<(String, Mark)>()
-        + map.keys().map(String::capacity).sum::<usize>();
-    json!({"entries": map.len(), "bytes": bytes as u64, "bound": SEEN_MAX, "skipped": false})
-}
-
-fn seen_census_of(lock: &Mutex<HashMap<String, Mark>>) -> Value {
-    match lock.try_lock() {
-        Ok(map) => seen_census_locked(&map),
-        Err(std::sync::TryLockError::Poisoned(p)) => seen_census_locked(&p.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            json!({"entries": 0, "bytes": 0, "bound": SEEN_MAX, "skipped": true})
-        }
-    }
-}
-
-/// Non-blocking heap census of `hooks.fallback.rules_written` and `hooks.fallback.seen`.
-pub(crate) fn cache_census() -> (Value, Value) {
-    (rules_written_census_of(&RULES_WRITTEN), seen_census_of(published()))
+/// What `hook.stats` says of the rules files written and of the marks held.
+pub(crate) fn stats_census() -> [fleetd_infra::heap::Reading; 2] {
+    use fleetd_infra::heap::Reading;
+    [
+        Reading::new("hooks.fallback.rules_written", "powercompact/fallback.rs:RULES_WRITTEN", "RULES_WRITTEN_MAX")
+            .bound(RULES_WRITTEN_MAX)
+            .read(&RULES_WRITTEN, |r, held| r.of(held.as_ref().map_or(0, HashMap::len), held)),
+        Reading::new("hooks.fallback.seen", "powercompact/fallback.rs:SEEN", "SEEN_MAX").bound(SEEN_MAX).read(published(), |r, held| r.of(held.len(), held)),
+    ]
 }
 
 /// The opted-in seats' registered sessions the last sweep found, for the census bound (0 until a sweep).
@@ -747,32 +815,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_seen_cache_is_bounded_and_reports_exact_bytes() {
-        let local = Mutex::new(HashMap::new());
-        {
-            let mut map = local.lock().unwrap();
-            for i in 0..(SEEN_MAX + 64) {
-                record_published_in(
-                    &mut map,
-                    format!("sess-cap-{i}"),
-                    Mark { transcript: (1, i as u64, 128, 1_000), global_withdrawn: None, session_withdrawn: None },
-                );
-            }
+    fn fallback_seen_cache_is_bounded() {
+        let mut map = HashMap::new();
+        for i in 0..(SEEN_MAX + 64) {
+            record_published_in(
+                &mut map,
+                format!("sess-cap-{i}"),
+                Mark { transcript: (1, i as u64, 128, 1_000), global_withdrawn: None, session_withdrawn: None },
+            );
         }
-        let seen = seen_census_of(&local);
-        assert_eq!(seen["skipped"], json!(false), "{seen}");
-        let entries = seen["entries"].as_u64().unwrap() as usize;
-        assert!(entries > 0 && entries <= SEEN_MAX, "{seen}");
-        assert!(seen["bytes"].as_u64().unwrap() > 0, "{seen}");
-        assert_eq!(seen["bound"].as_u64(), Some(SEEN_MAX as u64));
-
-        // Contended lock must stay non-blocking and report skipped: true.
-        let _guard = local.lock().unwrap();
-        let skipped = seen_census_of(&local);
-        assert_eq!(skipped["skipped"], json!(true), "{skipped}");
-        assert_eq!(skipped["entries"], json!(0), "{skipped}");
-        assert_eq!(skipped["bytes"], json!(0), "{skipped}");
-        assert_eq!(skipped["bound"].as_u64(), Some(SEEN_MAX as u64));
+        assert!(!map.is_empty() && map.len() <= SEEN_MAX, "{}", map.len());
     }
 
     /// A sweep keeps only the sessions the opted-in seats register, and the census names that bound.

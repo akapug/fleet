@@ -40,6 +40,14 @@ nav a.on,.experimental:has(a.on)>summary{background:var(--soft);color:var(--acce
 .notice.warn{border-color:var(--warn)}
 .button{display:inline-block;padding:8px 14px;border:1px solid var(--accent);border-radius:9px;color:var(--accent)}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(14.5rem,1fr));gap:10px}
+.way{display:flex;align-items:flex-start;gap:8px;margin:10px 0}.way-arrow{color:var(--mut);padding-top:10px}
+.way-facts{display:contents}
+.way .way-item{flex:1 1 0;min-width:0;margin:0;padding:10px 12px;background:var(--card);border:1px solid var(--line);border-radius:9px;overflow-wrap:anywhere}
+.way .way-item[open]{flex-grow:3}
+.way-item summary span{font-size:var(--t-sm);color:var(--mut)}.way-item summary b{display:block;font-size:var(--t-lg)}.way-item summary small{display:block;min-height:1.2em}
+.way .way-facts .way-item:first-child{margin-left:16px}.way-item .lines{font-weight:400}
+@media (max-width:960px){.way{display:block}.way-arrow{display:none}.way-facts{display:block;border-top:2px solid var(--line2)}.way .way-facts .way-item:first-child{margin-left:0}
+ .way .way-item{border-width:0 0 1px;border-radius:0;padding:3px 2px;background:none}.way-item summary b{display:inline;font-size:var(--t-base);margin:0 4px}.way-item summary small{display:inline}}
 .tile{display:flex;flex-direction:column;gap:2px;padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:9px;min-width:0}
 .tile:hover{border-color:var(--line2);background:var(--hover)}
 .lab{font-size:var(--t-sm);color:var(--mut)}.big{font-size:var(--t-xl);font-weight:600;line-height:1.15}.big small{font-size:var(--t-sm)}
@@ -106,7 +114,6 @@ main .me{margin:0 0 16px;font-size:var(--t-sm);color:var(--mut)}.me b{color:var(
 #owner-sign-out{padding:6px 8px;font:inherit;color:var(--mut);background:none;border:0;text-decoration:underline;cursor:pointer}
 .mwrite{margin:8px 0}.mwrite label{margin-right:8px}.mwrite :is(input,select){padding:4px 6px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}button[data-models],tr[data-model] :is(input,select){padding:4px 6px;margin:0 4px 0 0;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}button[data-models]{border-color:var(--accent);border-radius:8px;cursor:pointer}button[data-models]:hover{background:var(--hover)}
 .nodes+.tiles,.tiles+.nodes{margin-top:10px}
-.spark{display:block;overflow:visible}.spark polyline{fill:none;stroke:var(--accent);stroke-width:1.5}.spark circle{fill:var(--accent)}.spark .cap{stroke:var(--line2);stroke-dasharray:2 3}
 .burndown{display:block;width:100%;height:160px;overflow:visible}.burndown .count{fill:none;stroke:var(--accent);stroke-width:2}.burndown .mark{stroke:var(--warn,var(--line2));stroke-width:1;stroke-dasharray:4 3}.burndown .axis{stroke:var(--line2);fill:var(--mut);font-size:var(--t-xs)}.burndown rect.opened{fill:var(--accent);opacity:.55}.burndown rect.closed{fill:var(--ok,var(--accent));opacity:.35}
 .seatcard{padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:9px;min-width:0}.seatcard ul{margin:6px 0 0;padding-left:18px}.seatcard li{overflow-wrap:anywhere}.seatcard details{margin:8px 0 0}
 body.basic .cli{display:none}
@@ -157,7 +164,6 @@ main{padding-top:10px}
 .sheet>h1:first-child{margin-top:0}
 .sheet .node,.sheet .tile{background:var(--bg)}
 .sheet details{margin:8px 0}
-.pick>summary{padding:4px 2px;font-size:var(--t-sm);font-weight:500}.pick>summary b{color:var(--accent)}
 .lines details{margin:2px 0}.lines summary{font-size:var(--t-sm);font-weight:400;color:var(--mut)}
 /* A finger's target on a phone and a tablet: a chip, a button drawn as one, or a fold is 24 px tall or more. */
 @media (max-width:960px){main :is(a,button).pill:not([hidden]){display:inline-flex;align-items:center;min-height:24px}main summary{min-height:24px}}

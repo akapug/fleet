@@ -22,10 +22,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub const TIER_BRIEFS_KEY: &str = "tasks.tier_briefs";
-pub const GRACE_H_KEY: &str = "tasks.tier_brief_grace_h";
-pub const MIN_PCT_KEY: &str = "tasks.tier_brief_min_pct";
 
+/// Hours older open rows stand on "needs a brief" before fleet stops starting them (formerly `tasks.tier_brief_grace_h`).
 pub const DEFAULT_GRACE_H: f64 = 48.0;
+/// Daily floor (%) of tier 2/3 code jobs begun with a brief before alerting the keeper (formerly `tasks.tier_brief_min_pct`).
 pub const DEFAULT_MIN_PCT: u64 = 80;
 
 pub const LIVE_FILE: &str = "tier-brief-live.json";
@@ -53,22 +53,14 @@ pub fn tier_brief_words(values: &Map<String, Value>) -> Vec<String> {
         .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_words(TIER_BRIEFS_KEY))
 }
 
-/// Read `tasks.tier_brief_grace_h` from a settings map.
-pub fn grace_hours(values: &Map<String, Value>) -> f64 {
-    values
-        .get(GRACE_H_KEY)
-        .and_then(Value::as_f64)
-        .filter(|h| h.is_finite() && *h >= 0.0)
-        .unwrap_or(DEFAULT_GRACE_H)
+/// Shipped grace window in hours for older open rows under the tier-brief gate.
+pub fn grace_hours(_values: &Map<String, Value>) -> f64 {
+    DEFAULT_GRACE_H
 }
 
-/// Read `tasks.tier_brief_min_pct` from a settings map.
-pub fn min_pct(values: &Map<String, Value>) -> u64 {
-    values
-        .get(MIN_PCT_KEY)
-        .and_then(Value::as_u64)
-        .map(|n| n.min(100))
-        .unwrap_or(DEFAULT_MIN_PCT)
+/// Shipped daily floor (%) of tier 2/3 code jobs begun with a brief.
+pub fn min_pct(_values: &Map<String, Value>) -> u64 {
+    DEFAULT_MIN_PCT
 }
 
 fn family_matches(family: &str, pat: &str) -> bool {
@@ -302,6 +294,16 @@ fn is_read_count_list_in(row: &Map<String, Value>, blocks: &[String]) -> bool {
     {
         return true;
     }
+    // A row that opens by saying it only reads keeps that, whatever a later word reads like.
+    if [&title, &next].iter().any(|text| {
+        let mut t = text.as_str();
+        while let Some((_, rest)) = t.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            t = rest.trim_start();
+        }
+        t.starts_with("read-only") || t.starts_with("read only")
+    }) {
+        return true;
+    }
     let edit_verbs = [
         "fix ", "add ", "implement ", "wire ", "refactor ", "delete ", "remove ",
         "patch ", "enforce ", "refuse ", "change ", "rename ", "migrate ",
@@ -334,13 +336,15 @@ fn is_system_actor(by: &str) -> bool {
 
 /// Collect trusted text blocks on the row (`title`, `next`, `note`, `criterion`, `criteria`, `check`, `comments`),
 /// ignoring comments/notes authored by a seat whose own family needs a brief unless a stronger seat answered
-/// after them on the row. Returns `(blocks, self_brief_ignored)`.
+/// after them on the row. With `owner_counts` the row owner's own lines are read too. Returns `(blocks, self_brief_ignored)`.
 fn row_text_blocks_filtered(
     row: &Map<String, Value>,
     target_family: Option<&str>,
     words: &[String],
     author_family: &mut dyn FnMut(&str) -> Option<String>,
+    owner_counts: bool,
 ) -> (Vec<String>, bool) {
+    let owners = |by: Option<&Value>| owner_counts && by.and_then(Value::as_str).is_some_and(|b| b.trim().eq_ignore_ascii_case(row.get("owner").and_then(Value::as_str).unwrap_or("").trim()));
     let row_owner = row.get("owner").and_then(Value::as_str).map(str::trim).unwrap_or("");
     let target_is_brief = policy_for_family(target_family, words) == Policy::Brief;
     let mut is_cheap_author = |by: &str| -> bool {
@@ -382,9 +386,12 @@ fn row_text_blocks_filtered(
             blocks.push(t.to_owned());
         }
     }
+    if let Some(shape) = stored_same_shape(row) {
+        blocks.push(format!("same shape: {shape}"));
+    }
     if let Some(note) = row.get("note").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         let note_by = row.get("by").and_then(Value::as_str).unwrap_or("");
-        if is_cheap_author(note_by) && last_stronger_idx.is_none() {
+        if is_cheap_author(note_by) && last_stronger_idx.is_none() && !owners(row.get("by")) {
             self_brief_ignored = true;
         } else {
             blocks.push(note.to_owned());
@@ -402,7 +409,7 @@ fn row_text_blocks_filtered(
             let Some(t) = c.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            if comment_cheap[i] && last_stronger_idx.is_none_or(|strong_i| strong_i <= i) {
+            if comment_cheap[i] && last_stronger_idx.is_none_or(|strong_i| strong_i <= i) && !owners(c.get("by")) {
                 self_brief_ignored = true;
                 continue;
             }
@@ -651,14 +658,23 @@ fn same_shape_matches<'a>(
         .collect()
 }
 
-/// Up to `limit` open tasks nearest in meaning to `row`, ranked by the existing ask reader
-/// (`fleetd_chat::askedbefore::nearest_texts`). Always a note, never a refusal; silent when none match.
-pub fn same_shape_note<'a>(
+/// The up-to `limit` open tasks nearest in meaning to `row`, ranked by the existing ask reader (`fleetd_chat::askedbefore::nearest_texts`), as `(id, priority, title, shared words)`.
+pub fn same_shape_hits<'a>(
     row: &Map<String, Value>,
     open_rows: impl IntoIterator<Item = &'a Map<String, Value>>,
     limit: usize,
-) -> Option<String> {
-    let hits = same_shape_matches(row, open_rows, limit);
+) -> Vec<(String, String, String, Vec<String>)> {
+    same_shape_matches(row, open_rows, limit)
+}
+
+pub fn same_shape_ids(hits: &[(String, String, String, Vec<String>)]) -> Option<String> {
+    if hits.is_empty() {
+        return None;
+    }
+    Some(hits.iter().map(|(id, _, _, _)| id.as_str()).collect::<Vec<_>>().join(", "))
+}
+
+pub fn same_shape_note_from_hits(hits: &[(String, String, String, Vec<String>)]) -> Option<String> {
     if hits.is_empty() {
         return None;
     }
@@ -669,6 +685,13 @@ pub fn same_shape_note<'a>(
         lines.push(format!("  {id} [{pri}] {title} (shares: {})", shared.join(", ")));
     }
     Some(lines.join("\n"))
+}
+
+pub fn stored_same_shape(row: &Map<String, Value>) -> Option<&str> {
+    row.get("same_shape")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 pub fn same_shape_line<'a>(
@@ -761,8 +784,12 @@ fn inspect_with_authors(
     words: &[String],
     author_family: &mut dyn FnMut(&str) -> Option<String>,
 ) -> BriefCheck {
-    let (blocks, self_brief_ignored) = row_text_blocks_filtered(row, target_family, words, author_family);
+    let (mut blocks, mut self_brief_ignored) = row_text_blocks_filtered(row, target_family, words, author_family, false);
+    // Read or code is judged without the owner's own lines; only a job that reads may then brief itself.
     let read_only = is_read_count_list_in(row, &blocks);
+    if read_only && self_brief_ignored {
+        (blocks, self_brief_ignored) = row_text_blocks_filtered(row, target_family, words, author_family, true);
+    }
     let refs: Vec<&str> = row
         .get("refs")
         .and_then(Value::as_array)
@@ -1012,14 +1039,7 @@ pub fn owed_by(
 
 /// Compact human-readable age (e.g. `12m`, `3h`, `2d`).
 pub fn format_age(secs: f64) -> String {
-    let s = secs.max(0.0).floor() as u64;
-    if s < 3600 {
-        format!("{}m", (s / 60).max(1))
-    } else if s < 86_400 {
-        format!("{}h", s / 3600)
-    } else {
-        format!("{}d", s / 86_400)
-    }
+    fleetd_infra::time::ago_words((secs as u64).max(60))
 }
 
 /// Hand-off note when handing a row to `to` (family `family`), or None when `Policy::None`/`Off`
@@ -1516,8 +1536,14 @@ mod tests {
         assert!(inspect(&with_shape).has_same_shape);
         assert!(text_has_same_shape("Work row task/9007\nsame shape: task/9002"));
         assert!(!text_has_same_shape("Work row task/9007\nno shape line here"));
-        let near = same_shape_note(&with_shape, [&briefed, &readonly], 3).unwrap();
-        assert!(near.contains("task/9002") && !near.contains("task/9003"), "{near}");
+        let filed = row_map(json!({"id": "task/9008", "kind": "task", "title": "Fix timeout bug", "next": "update parser", "same_shape": "task/9002"}));
+        assert!(inspect(&filed).has_same_shape, "a row carrying same_shape must read as naming its shape");
+        let hits = same_shape_hits(&filed, [&briefed, &readonly], 3);
+        let ids = same_shape_ids(&hits).unwrap();
+        assert!(ids.contains("task/9002") && !ids.contains("task/9003"), "{ids}");
+        let note = same_shape_note_from_hits(&hits).unwrap();
+        assert!(note.contains("same shape? open tasks nearest in meaning") && note.contains("task/9002"), "{note}");
+        assert_eq!(same_shape_note_from_hits(&hits).unwrap(), note, "one search serves the note and the ids");
         let inline = same_shape_line(&with_shape, [&briefed, &readonly], 3).unwrap();
         assert!(!inline.contains('\n') && inline.contains("task/9002") && !inline.contains("task/9003"), "{inline}");
 
@@ -1588,9 +1614,9 @@ mod tests {
     #[test]
     fn draft_only_comment_markers_and_frontier_digit_families() {
         let words = tier_brief_words(&Map::new());
-        // Frontier digit-suffixed families (e.g. live demobd seat, gpt5) stay tier 1 (Policy::None),
+        // Frontier digit-suffixed families (e.g. live demold seat, gpt5) stay tier 1 (Policy::None),
         // while gptoss must NOT match gpt and stays Policy::Brief.
-        assert_eq!(policy_for_family(Some("demobd"), &words), Policy::None);
+        assert_eq!(policy_for_family(Some("demold"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gpt5"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gptoss"), &words), Policy::Brief);
 
@@ -1625,7 +1651,7 @@ mod tests {
             "id": "task/25058",
             "kind": "task",
             "state": "open",
-            "owner": "fleet-demojc-qwen-2",
+            "owner": "fleet-demonc-qwen-2",
             "priority": "P2",
             "created": now,
             "title": "Switches that ship off, first 35: does the help text say what ends that?",
@@ -1633,7 +1659,7 @@ mod tests {
             "criterion": "python3 /srv/fleet/journal/2026-12-25-qwen-supply/grade.py 08-off-switches-a ends with both parts kept, and one comment on task/24079 names the findings file and the counts",
             "refs": ["task/24079"],
             "comments": [{
-                "by": "fleet-demorc-expert",
+                "by": "fleet-demoxc-expert",
                 "at": now,
                 "text": "ROW: task/25058. task/24079 waits: 71 overdue switches, \"end\" = check whether it has happened, \"nothing\" = delete or turn on.\n\
 INPUT: /srv/fleet/journal/2026-12-25-qwen-supply/jobs/08-off-switches-a/input.md, 35 items in parts A and B. All you need stands in it; run none of the commands in it.\n\
@@ -1654,7 +1680,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let kind_read_ok = row_map(json!({
             "id": "task/25059",
             "kind": "task",
-            "owner": "fleet-demojc-qwen-2",
+            "owner": "fleet-demonc-qwen-2",
             "created": now,
             "title": "Classify 40 items",
             "next": "follow comment",
@@ -1670,7 +1696,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let kind_read_missing_stuck = row_map(json!({
             "id": "task/25060",
             "kind": "task",
-            "owner": "fleet-demojc-qwen-2",
+            "owner": "fleet-demonc-qwen-2",
             "created": now,
             "title": "Classify 40 items",
             "next": "follow comment",
@@ -1699,29 +1725,29 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let self_briefed = row_map(json!({
             "id": "task/25061",
             "kind": "task",
-            "owner": "fleet-demojc-qwen-2",
+            "owner": "fleet-demonc-qwen-2",
             "created": now,
             "title": "Fix parser",
             "next": "patch it",
             "comments": [{
-                "by": "fleet-demojc-qwen-2",
+                "by": "fleet-demonc-qwen-2",
                 "at": now + 1.0,
                 "text": "wrong: parser drops blank lines\ncause: rust/crates/foo/src/bar.rs:42\nkeep: CLI flags must not change\nrun: cargo test -p foo\nstuck: if schema differs"
             }]
         }));
         let (ck_self, v_self) = gate_row(&dir, &self_briefed, Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(ck_self.self_brief_ignored, "cheap seat self-briefing must set self_brief_ignored");
-        assert!(v_self.blocks_start(), "fleet-demojc-qwen-2 writing the 5 labels on its own row must STILL stop: {v_self:?}");
-        let self_note = handoff_note("task/25061", &self_briefed, "fleet-demojc-qwen-2", Some("qwen4"), &words, "lead-a").unwrap();
+        assert!(v_self.blocks_start(), "fleet-demonc-qwen-2 writing the 5 labels on its own row must STILL stop: {v_self:?}");
+        let self_note = handoff_note("task/25061", &self_briefed, "fleet-demonc-qwen-2", Some("qwen4"), &words, "lead-a").unwrap();
         assert!(
             self_note.contains("do not count until a stronger seat answers"),
             "handoff note must explain why cheap-seat lines did not count: {self_note}"
         );
 
-        // Once a stronger seat answers on the row AFTER fleet-demojc-qwen-2's brief comment, it counts and passes!
+        // Once a stronger seat answers on the row AFTER fleet-demonc-qwen-2's brief comment, it counts and passes!
         let mut endorsed = self_briefed.clone();
         endorsed.get_mut("comments").unwrap().as_array_mut().unwrap().push(json!({
-            "by": "fleet-demorc-expert",
+            "by": "fleet-demoxc-expert",
             "at": now + 5.0,
             "text": "confirmed, go ahead"
         }));
@@ -1739,7 +1765,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let now = 1_800_000_000.0;
         let _ = live_since(&dir, now - 60.0);
         let mk = |id: &str, crit: Option<&str>, by: &str, text: &str| {
-            let mut m = json!({"id": id, "kind": "task", "owner": "fleet-demojc-qwen-2", "created": now,
+            let mut m = json!({"id": id, "kind": "task", "owner": "fleet-demonc-qwen-2", "created": now,
                 "title": "Fix parser timeout", "next": "patch parser", "comments": [{"by": by, "at": now, "text": text}]});
             if let Some(c) = crit { m["criterion"] = json!(c); }
             row_map(m)
@@ -1747,9 +1773,9 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
 
         // (1) Prose criterion alone must stop code jobs; concrete command in criterion passes.
         let base_txt = "wrong: loops on trailing bytes\ncause: rust/crates/foo/src/bar.rs:42\nkeep: CLI flags\nask: if schema differs";
-        let (ck1, v1) = gate_row(&dir, &mk("task/25062", Some("parser stops timing out"), "fleet-demorc-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck1, v1) = gate_row(&dir, &mk("task/25062", Some("parser stops timing out"), "fleet-demoxc-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(!ck1.read_only && v1.blocks_start() && ck1.missing() == vec!["the test or command that decides"]);
-        let (ck1_ok, v1_ok) = gate_row(&dir, &mk("task/25062", Some("cargo test -p fleetd-tasks passes"), "fleet-demorc-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck1_ok, v1_ok) = gate_row(&dir, &mk("task/25062", Some("cargo test -p fleetd-tasks passes"), "fleet-demoxc-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(!ck1_ok.read_only && ck1_ok.complete() && !v1_ok.blocks_start());
 
         // (2) KIND: cure/long-build, change:, or "no build on the hub" must stay a CODE job; KIND: read (no build) stays read.
@@ -1760,11 +1786,11 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
             ("task/25066", "change: update bar.rs\nINPUT: /srv/jobs/bar.rs\nRUN: fab test -p fleetd-tasks (no build on the hub)\nSTUCK: ask"),
             ("task/25069", "wrong: bug\ncause: rust/crates/foo/src/bar.rs:42\nrun: fab test -p foo (no build on the hub)\nask: if unclear"),
         ] {
-            let (ck, v) = gate_row(&dir, &mk(id, None, "fleet-demorc-expert", body), Some("qwen4"), &words, 48.0, now + 10.0);
+            let (ck, v) = gate_row(&dir, &mk(id, None, "fleet-demoxc-expert", body), Some("qwen4"), &words, 48.0, now + 10.0);
             assert!(!ck.read_only && v.blocks_start(), "{id} must stay a stopped CODE job: {ck:?} {v:?}");
         }
         let read_txt = "KIND: read (no build)\nINPUT: /srv/jobs/items.md\nDONE WHEN: counts printed\nSTUCK: ask";
-        let (ck_rp, v_rp) = gate_row(&dir, &mk("task/25067", None, "fleet-demorc-expert", read_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck_rp, v_rp) = gate_row(&dir, &mk("task/25067", None, "fleet-demoxc-expert", read_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(ck_rp.read_only && ck_rp.complete() && !v_rp.blocks_start());
 
         // (3) PassCache reads each author seat at most once per pass (and pre-seeded hits memory directly).
@@ -1798,7 +1824,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let claude_seat = dir.join("seats").join("claude-writer.json");
         std::fs::write(&claude_seat, json!({"seat": "claude-writer", "family": "anthropic"}).to_string()).unwrap();
         let claude_row = row_map(json!({
-            "id": "task/25167", "kind": "task", "owner": "fleet-demojc-qwen-2", "created": now,
+            "id": "task/25167", "kind": "task", "owner": "fleet-demonc-qwen-2", "created": now,
             "title": "Fix parser", "next": "patch it",
             "comments": [{"by": "claude-writer", "at": now + 1.0, "text": brief}]
         }));
@@ -1812,7 +1838,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let qwen_seat = dir.join("seats").join("qwen-writer.json");
         std::fs::write(&qwen_seat, json!({"seat": "qwen-writer", "family": "qwen4"}).to_string()).unwrap();
         let qwen_row = row_map(json!({
-            "id": "task/25168", "kind": "task", "owner": "fleet-demojc-qwen-2", "created": now,
+            "id": "task/25168", "kind": "task", "owner": "fleet-demonc-qwen-2", "created": now,
             "title": "Fix parser", "next": "patch it",
             "comments": [{"by": "qwen-writer", "at": now + 1.0, "text": brief}]
         }));
@@ -1825,6 +1851,27 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
     }
 
     #[test]
+    fn a_read_only_row_is_a_read_job_and_its_owners_brief_counts() {
+        let words = tier_brief_words(&Map::new());
+        let row = |title: &str, next: &str, text: &str| {
+            row_map(json!({"id": "task/25723", "kind": "task", "owner": "fleet-demonc-qwen-2", "title": title, "next": next,
+                "comments": [{"by": "fleet-demonc-qwen-2", "text": text}]}))
+        };
+        let check = |r: &Map<String, Value>| inspect_with_authors(r, Some("qwen4"), &words, &mut |_| None);
+        let read = check(&row(
+            "[probe] t15703 pile-3 batch 1/33: twenty kept branches with a part missing on main, ranks 1-20 newest first",
+            "read-only triage of twenty kept pile-3 branches of task/25703, branches with a part missing on main, ranks 1-20 newest first by tip committer date. For each branch: (1) the missing part; (2) does main do it today another way, with file:line; (3) still wanted by an open task or a word of the owner, yes or no and why. MUST NOT CHANGE: no branch deleted, nothing landed, read only.",
+            "input: /home/op/journal/t15703/piles.tsv (pile==3, status==kept), read only.\ncheck: twenty lines with a sha each\nask: the lead when a branch holds something that looks lost and good",
+        ));
+        assert!(read.read_only && read.complete() && !read.self_brief_ignored, "{read:?}");
+        // Behind its tags, and with a later word that reads like an edit, the title still says read.
+        assert!(check(&row("[probe] Read only: which rows would we delete or change first", "see the comment", "")).read_only);
+        // The owner's own comment never makes its code job a read job.
+        let code = check(&row("Fix parser", "patch it", "KIND: read\ninput: /srv/a.md\ncheck: one line\nask: if unclear"));
+        assert!(!code.read_only && code.self_brief_ignored && code.missing().len() == 5, "{code:?}");
+    }
+
+    #[test]
     fn finished_rows_pass_brief_gate_without_second_done_test() {
         let words = tier_brief_words(&Map::new());
         let dir = std::env::temp_dir().join(format!("brief-finished-gate-{}", std::process::id()));
@@ -1833,25 +1880,25 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let _ = live_since(&dir, now - 60.0);
 
         let held_close = row_map(json!({
-            "id": "task/25071", "kind": "task", "state": "open", "owner": "fleet-demojc-qwen-2", "project": "proj",
+            "id": "task/25071", "kind": "task", "state": "open", "owner": "fleet-demonc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [], "comments": [],
-            "ev": "close_proposal", "by": "fleet-demojc-qwen-2", "at": now,
-            "close_proposal": {"by": "fleet-demojc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
+            "ev": "close_proposal", "by": "fleet-demonc-qwen-2", "at": now,
+            "close_proposal": {"by": "fleet-demonc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
         }));
         assert!(matches!(gate_row(&dir, &held_close, Some("qwen4"), &words, 48.0, now + 10.0).1, GateVerdict::Allow));
 
         let superseded = row_map(json!({
-            "id": "task/25072", "kind": "task", "state": "open", "owner": "fleet-demojc-qwen-2", "project": "proj",
+            "id": "task/25072", "kind": "task", "state": "open", "owner": "fleet-demonc-qwen-2", "project": "proj", "lead": "lead-a",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [],
             "ev": "comment", "by": "lead-a", "at": now + 5.0,
             "comments": [{"by": "lead-a", "at": now + 5.0, "text": "needs fix"}],
-            "close_proposal": {"by": "fleet-demojc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
+            "close_proposal": {"by": "fleet-demonc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
         }));
         assert!(gate_row(&dir, &superseded, Some("qwen4"), &words, 48.0, now + 10.0).1.blocks_start());
 
         let sha = "c".repeat(40);
         let cured = row_map(json!({
-            "id": "task/25073", "kind": "task", "state": "open", "owner": "fleet-demojc-qwen-2", "project": "proj",
+            "id": "task/25073", "kind": "task", "state": "open", "owner": "fleet-demonc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [], "comments": [],
             "observed": {"by": "trunk-meter", "rank": "measured", "ts": now,
                          "commit": {"repo": "/repo", "sha": sha, "trunk": "origin/main"}},

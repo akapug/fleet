@@ -8,6 +8,7 @@ use crate::clock::{iso, now, parse_duration, parse_stamp};
 use crate::owner::{posture, py, truthy};
 use crate::record::{closed, s, Expect, Record, Row};
 use crate::settings::Settings;
+use fleetd_infra::intent::PRIORITIES;
 use crate::text::{self, field, repr};
 use crate::verbs::{self, said, Say};
 use crate::Tasks;
@@ -17,7 +18,7 @@ use std::path::Path;
 
 pub(crate) const GOAL_USAGE: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--do TEXT --where TEXT --takes TEXT --if-not TEXT --tried TEXT] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.";
 pub(crate) const GOAL_HELP: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--do TEXT --where TEXT --takes TEXT --if-not TEXT --tried TEXT] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.\nusage: fab goal add TITLE... --owner SEAT --words-ref REF (--act TEXT (--due WHEN|--recheck DUR) | --from ID) [--why TEXT] [--project NAME] [--priority RANK] [--force-new --because TEXT]\n       fab goal propose ID | revise ID | measure ID KEY --pass VALUE|--fail VALUE --how CMD [--ref REF]\n       fab goal report ID POST | supersede ID --owner-ref REF [--by ID]\n       fab goal show ID [--json] | list --criteria [--all|--done] [--json] | cycle [--since WHEN|--days N] [--json] | sync\n       fab goal reconcile --cursor SHA256 (admitted seats.manage operator; completes only a proved durable intent)\nadd reads WORDS: then CRITERIA: on stdin. Each criterion is '- outcome :: proof'; exactly one '-!' tests his why.\nrevise reads CRITERIA: only. Approval, evidence after that approval, closed children and an actual report are required for done.";
-pub(crate) const STEP_USAGE: &str = "usage: fleet step TASK --act TEXT [--owner SEAT [--force --reason TEXT [--apply]]] [--priority P0-P3] (--due WHEN | --recheck DUR) [--dry-run] | fleet step TASK [--done EVIDENCE [--open-children-stay] | --abandon WHY | --clear] [--dry-run] | fleet step --list [--json] | fleet step --import PATH [--dry-run]";
+pub(crate) const STEP_USAGE: &str = "usage: fleet step TASK --act TEXT [--owner SEAT [--force --reason TEXT [--apply]]] [--priority P0-P3] (--due WHEN | --recheck DUR) [--waits-for TEXT] [--dry-run] | fleet step TASK [--done EVIDENCE [--open-children-stay] | --abandon WHY | --clear] [--dry-run] | fleet step --list [--json] | fleet step --import PATH [--dry-run]";
 
 const GOAL_FLAGS: [Flag; 31] = [
     Flag("--do", "do", Arity::Value),
@@ -63,10 +64,11 @@ const OBSERVED_USAGE: &str = "fab goal observed: use goal/N --evidence EVIDENCE 
 /// commit is refused by name rather than taken on trust.
 const COMMIT_PROOF_REFUSED: &str = "a cited commit is proven by the commit-proof door (crate::commitproof: resolved, an ancestor of the trunk, touching the row's paths), which `fab goal` does not yet thread a checkout into; prove it with `fab task observed`, or describe the outcome without a sha; nothing was recorded";
 
-const STEP_FLAGS: [Flag; 19] = [
+const STEP_FLAGS: [Flag; 20] = [
     Flag("--act", "next", Arity::Value),
     Flag("--owner", "owner", Arity::Value),
     Flag("--due", "due", Arity::Value),
+    Flag("--waits-for", "waits_for", Arity::Value),
     Flag("--recheck", "recheck", Arity::Value),
     Flag("--done", "done", Arity::Value),
     Flag("--abandon", "abandon", Arity::Value),
@@ -95,6 +97,7 @@ pub(crate) enum Stop {
         rid: String,
         why: String,
         qa: String,
+        state: String,
     },
 }
 
@@ -127,16 +130,13 @@ fn done(mut say: Say, what: &str, held_what: &str, got: Result<Row, Stop>, notes
         }
         Err(Stop::No(why)) => return say.fail(1, &format!("{what}: {why}")),
         Err(Stop::Same(line)) => {
-            let mut out = say_lines(Say::default(), [line]);
-            if out.lines().iter().any(|l| l.contains("NOT closed")) {
-                out.code = 2;
-            }
-            return out;
+            return say_lines(Say::default(), [line]);
         }
-        Err(Stop::Held { rid, why, qa }) => {
+        Err(Stop::Held { rid, why, qa, state }) => {
             let label = if qa.is_empty() { "held" } else { qa.as_str() };
             let (command, who) = verbs::qa_remedy(&rid);
-            return say.fail(2, &format!("{held_what}: {rid} is {label}, NOT closed: {why}; {who}: `{command}`"));
+            say.code = 3;
+            say.err(&format!("{held_what}: {rid} is {label}, not closed: {why}; the record reads back: {state}; {who}: `{command}`"));
         }
     }
     say
@@ -279,7 +279,7 @@ fn goal_verb(
             fields.insert("title".into(), Value::from(words.join(" ")));
             return (done(say, "fab goal add", "fab goal", create(r, "goal", None, &fields, by, roster, false), &[]), None);
         }
-        "list" => return (list(r, say, None, verbs::switch(&fields, "all"), verbs::switch(&fields, "json")), None),
+        "list" => return (list(r, say, None, verbs::switch(&fields, "all"), verbs::switch(&fields, "json"), verbs::flag(&fields, "project")), None),
         "observed" => {
             let evidence = verbs::flag(&fields, "evidence").unwrap_or("");
             if words.len() != 1 || evidence.is_empty() {
@@ -352,7 +352,7 @@ fn goal_verb(
                 }
             }
             if fields.contains_key("add_label") || fields.contains_key("remove_label") {
-                if let Err(why) = crate::update::validate_labels(&mut fields, &r.settings) {
+                if let Err(why) = crate::update::validate_labels(&mut fields) {
                     return (say.fail(2, &format!("fab goal revise: {why}")), None);
                 }
             }
@@ -443,7 +443,7 @@ pub(crate) fn step(t: &Tasks, args: &[String], seat: Option<&str>, roster: &dyn 
     let task_word = if words.len() == 1 && !listed && !verbs::goal_id(&words[0]) {
         match t.with_record(|r| {
             r.refresh()?;
-            Ok(verbs::resolve_task_id(&words[0], r, t.root(), None))
+            Ok(verbs::resolve_task_id(&words[0], r, &verbs::Asker { root: t.root(), state: t.root(), seat: None, cwd: None }))
         }) {
             Ok(Ok(rid)) => Some(rid),
             Ok(Err(why)) => return say.fail(2, &format!("fleet step: {why}")),
@@ -476,7 +476,7 @@ pub(crate) fn step(t: &Tasks, args: &[String], seat: Option<&str>, roster: &dyn 
     let (out, state_change) = t.with_record(|r| {
         r.refresh()?;
         if listed {
-            return Ok((list(r, say, Some("task"), false, as_json), None));
+            return Ok((list(r, say, Some("task"), false, as_json, None), None));
         }
         if !one_task {
             return Ok((say.fail(2, STEP_USAGE), None));
@@ -756,11 +756,12 @@ fn import_answer(mut say: Say, got: Result<Imported, String>, dry: bool) -> Say 
     say
 }
 
-fn list(r: &Record, mut say: Say, kind: Option<&str>, include_closed: bool, as_json: bool) -> Say {
+fn list(r: &Record, mut say: Say, kind: Option<&str>, include_closed: bool, as_json: bool, project: Option<&str>) -> Say {
     let rows: Vec<&Row> = r
         .items(include_closed)
         .into_iter()
         .filter(|rec| kind.is_none_or(|k| s(rec, "kind") == k))
+        .filter(|rec| project.is_none_or(|p| verbs::tagged_project(rec) == Some(p)))
         .collect();
     if as_json {
         if include_closed {
@@ -1067,7 +1068,7 @@ pub(crate) fn revised(
     notes: &mut Vec<String>,
 ) -> Result<Row, Stop> {
     let rid = s(rec, "id");
-    verbs::guard_text_over_bound(&r.settings, fields)?;
+    verbs::guard_text_over_bound(fields)?;
     let mut new = rec.clone();
     let text_of = |k: &str| verbs::flag(fields, k).map(field);
     if let Some(title) = text_of("title") {
@@ -1101,10 +1102,10 @@ pub(crate) fn revised(
         new.insert("criteria".into(), Value::Array(criteria));
     }
     if let Some(p) = verbs::flag(fields, "priority") {
-        if !r.settings.priorities.iter().any(|rank| rank == p) {
+        if !PRIORITIES.contains(&p) {
             return Err(Stop::No(format!(
                 "--priority is one of {}",
-                r.settings.priorities.join(", ")
+                PRIORITIES.join(", ")
             )));
         }
         new.insert("priority".into(), Value::from(p));
@@ -1150,6 +1151,11 @@ pub(crate) fn revised(
         }
         for k in ["waits_for", "because"] {
             if let Some(v) = fields.get(k) { clock.insert(k.into(), v.clone()); }
+        }
+        if let Some(waits) = verbs::flag(fields, "waits_for") {
+            let waits = waits.trim();
+            if waits == "none" { new.remove("waits_for"); }
+            else if !waits.is_empty() { new.insert("waits_for".into(), Value::from(waits.to_owned())); }
         }
         let verbs::Clocks { due, recheck, near } = verbs::clock_of(r, &clock, now)?;
         if let Some(said) = near {
@@ -1338,8 +1344,7 @@ fn may_abandon_row(root: &Path, settings: &Settings, rec: &Row, by: &str) -> Res
         return Ok(());
     }
     if ownerwait::is_owner_ask(rec, &ownerwait::Knobs::of(&values(root)).label) {
-        let late = if crate::duetruth::owes_cause(rec, now()) { " --cause WORD" } else { "" };
-        return Err(format!("{rid} is the owner's own ask, so only he ends it: his words close it, fab task close {rid} 'owner-withdrawn \"<quote>\"'{late}"));
+        return Err(format!("{rid} is the owner's own ask, so only he ends it: his words close it, fab task close {rid} 'owner-withdrawn \"<quote>\"'"));
     }
     if !crate::handoff::may_move(root, settings, rec, by) {
         return Err(format!("only {rid}'s owner seat, its project's lead or the integrator may end it as no longer needed; put the reason to them: fab task comment {rid} TEXT"));
@@ -1348,6 +1353,11 @@ fn may_abandon_row(root: &Path, settings: &Settings, rec: &Row, by: &str) -> Res
 }
 
 fn may_abandon(r: &Record, rec: &Row, by: &str) -> Result<(), String> {
+    let id = crate::record::s(rec, "id");
+    let maker = r.maker(id);
+    if crate::update::filer_may_correct(maker, rec, by, "end") {
+        return Ok(());
+    }
     may_abandon_row(r.root(), &r.settings, rec, by)
 }
 
@@ -1485,7 +1495,7 @@ pub(crate) fn close(
         if text::commit_cited(&words) {
             return Err(Stop::No(COMMIT_PROOF_REFUSED.into()));
         }
-        qa = r.settings.qa_label.clone();
+        qa = crate::settings::QA_LABEL.to_owned();
         children = verbs::open_children(r, rid);
         held = if qa.is_empty() {
             None
@@ -1511,6 +1521,7 @@ pub(crate) fn close(
         }
         new.insert("labels".into(), Value::Array(labels));
         new.insert("qa_close".into(), json!({"reason": words, "why": why, "ts": now(), "by": by, "open_children_stay": open_children_stay}));
+        let read_back = match s(&new, "state") { "" => s(&new, "status").to_owned(), st => st.to_owned() };
         let row = append(
             r,
             new,
@@ -1527,6 +1538,7 @@ pub(crate) fn close(
             rid: rid.to_owned(),
             why,
             qa,
+            state: read_back,
         });
     }
     new.insert("state".into(), Value::from(state));
@@ -1582,7 +1594,8 @@ fn observe(
     let asked = verbs::obj(&rec, "qa_close").cloned().unwrap_or_default();
     if asked.is_empty() && land.is_empty() && !same {
         return Err(Stop::No(format!(
-            "{rid} does not owe a QA observation; use fab goal done to request a close"
+            "{rid} does not owe a QA observation; use fab goal done to request a close. To add evidence first: \
+             fab goal revise {rid} --next '<what is next>' --because '<why>'"
         )));
     }
     let author = r
@@ -1612,7 +1625,7 @@ fn observe(
         return Err(Stop::No(COMMIT_PROOF_REFUSED.into()));
     }
     let now = now();
-    let qa = r.settings.qa_label.clone();
+    let qa = crate::settings::QA_LABEL.to_owned();
     let mut new = rec.clone();
     new.insert(
         "observed".into(),
@@ -1732,11 +1745,8 @@ fn verify_host_known(root: &Path, check: Option<&Value>) -> Result<(), String> {
     else {
         return Ok(());
     };
-    let timeout_s = vals
-        .get("console.fabd_timeout_s")
-        .and_then(Value::as_f64)
-        .unwrap_or(2.0)
-        .clamp(0.1, 30.0);
+    const FABD_TIMEOUT_S: f64 = 30.0;
+    let timeout_s = FABD_TIMEOUT_S;
     let mut cmd = std::process::Command::new("fab");
     cmd.args(["nodes", "--json", "--client-root", client_root]);
     let Ok(ran) = fleetd_infra::child::capped(

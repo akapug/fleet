@@ -18,7 +18,6 @@
     "scripts::land-handover-test": 181,
     "scripts::land-revert-test": 98,
     "scripts::land-takeback-test": 52,
-    "go::go/fabclient": 35,
     "go::go/replay": 36
   },
   "run_other": {

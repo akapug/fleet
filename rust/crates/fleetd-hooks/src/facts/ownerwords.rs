@@ -1,26 +1,40 @@
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const IDLE_TTL: Duration = fleetd_infra::filecache::DEFAULT_IDLE_TTL;
 
 use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::fs::open_no_follow;
 use fleetd_infra::regex::{python as py_regex, Regex};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 
 use super::{catalog_default, is_py_space, LiveFactContext, LiveReader};
-use crate::settle::owner_provenance::Ledgers;
+use crate::settle::owner_provenance::{opens_a_machine_envelope, paste_inner, poster_mark, upkeep_prompt, Ledgers};
 use fleetd_chat::askedbefore::Whose;
 
 pub(crate) static READERS: &[(&str, LiveReader)] = &[("ownerwords.find", read_find), ("ownerwords.nearest", read_nearest), ("ownerwords.asked", read_asked), ("ownerwords.names", read_names)];
 
-const K_CONTEXT: &str = "quote_check.context_chars";
-const K_MISS_MB: &str = "quote_check.miss_scan_mb";
-const K_SUBJECT: &str = "quote_check.subject_words";
+/// Excerpt width around a matched owner-words hit (formerly `quote_check.context_chars`).
+const QUOTE_CONTEXT_CHARS: usize = 300;
+/// Maximum MiB read from the active transcript tail on a record miss (formerly `quote_check.miss_scan_mb`).
+const QUOTE_MISS_SCAN_MB: i64 = 8;
+/// Phrases attributing speech to the owner (formerly `quote_check.subject_words`).
+const QUOTE_SUBJECT_WORDS: &[&str] = &[
+    "owner", "per the owner", "his ruling", "his rule", "his word", "his words", "his correction",
+    "his line", "his cap", "his limit", "his call", "his order", "his ask", "his decision",
+    "his veto", "his goal", "his request", "he said", "he says", "he set", "he ruled", "he wants",
+    "he asked", "he told", "he decided", "he repeated", "he wrote", "he approved", "your ruling",
+    "your correction", "you ruled", "you said",
+];
 /// Record paths one process holds an index for (tests open many estates).
 const HELD_MAX: usize = 16;
 const HUMAN: &[u8] = b"\"turnOrigin\":\"human\"";
@@ -87,7 +101,8 @@ fn words(text: &str) -> BTreeSet<String> {
 }
 
 pub(crate) use fleetd_infra::ownerwords::{fold, fold_char, withdrawn_path};
-use fleetd_infra::ownerwords::{STOP, excerpt, lower_in_place, strip_pasted, Span, WordIndex};
+use crate::secondtime::Message;
+use fleetd_infra::ownerwords::{STOP, excerpt, lower_in_place, strip_pasted, word_hash, Span, WordIndex};
 
 fn cite(id: &str) -> String {
     let short: String = id.chars().take(8).collect();
@@ -124,36 +139,86 @@ fn read_at(file: &mut File, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Compact storage of a row's own text: when `his_own(text)` matches `flat` verbatim (the common case for
-/// prompts without pasted or quoted blocks), avoid storing a second heap copy of the text.
-enum OwnText {
-    None,
-    SameAsFlat,
-    Distinct(Box<str>),
+/// What the record's row holds besides what is read as his.
+struct Kept {
+    /// The row's whole text where a program's part is left out of his words.
+    entire: Option<Box<str>>,
+    /// The transcript and the byte in it the row was read at.
+    place: Option<(Box<str>, u64)>,
 }
 
-impl fleetd_infra::heap::HeapSize for OwnText {
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Distinct(s) => s.len(),
-            Self::None | Self::SameAsFlat => 0,
+fleetd_infra::heap_size!(Kept; entire, place);
+
+fn is_already_flat(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return true;
+    }
+    if !s.is_ascii() || b[0] == b' ' || b[b.len() - 1] == b' ' {
+        return false;
+    }
+    let mut prev_space = false;
+    for &c in b {
+        if c == b' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else if c.is_ascii_control() {
+            return false;
+        } else {
+            prev_space = false;
         }
     }
+    true
 }
 
-/// Compact storage of `lower_in_place(body())`: when `body()` is already lowercase, reuse it without a copy.
-enum LowText {
-    SameAsBody,
-    Distinct(Box<str>),
+fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    if n > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last = hay.len() - n;
+    let mut i = 0;
+    while i <= last {
+        if hay[i].to_ascii_lowercase() == first && hay[i..i + n].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
-impl fleetd_infra::heap::HeapSize for LowText {
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Distinct(s) => s.len(),
-            Self::SameAsBody => 0,
+fn longest_ascii_alnum(piece: &str) -> Option<&[u8]> {
+    let b = piece.as_bytes();
+    let (mut best, mut i) = (&b[0..0], 0usize);
+    while i < b.len() {
+        if !(b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        if i - start > best.len() {
+            best = &b[start..i];
         }
     }
+    (!best.is_empty()).then_some(best)
+}
+
+/// Where a held row stands. A row read off a live transcript is not in the record: what asks for the record leaves it out.
+#[derive(Clone, Copy, PartialEq)]
+enum Stands {
+    Record,
+    Transcript,
+    /// The record gave the row since, further on.
+    Replaced,
 }
 
 /// Sorted unique interned content-word IDs for one row (4 bytes/word instead of a per-row `BTreeSet<String>`).
@@ -175,98 +240,138 @@ impl fleetd_infra::heap::HeapSize for SeenIds {
     }
 }
 
-/// Process-local content-word interner for one `Index`, replacing per-row `BTreeSet<String>` and `String`-keyed `df`.
+/// Process-local content-word interner for one `Index`, keyed by 64-bit word hash (zero key string heap).
 #[derive(Default)]
 struct WordVocab {
-    ids: HashMap<Box<str>, u32>,
+    ids: HashMap<u64, u32>,
 }
 
 impl WordVocab {
     fn intern(&mut self, word: &str) -> u32 {
-        if let Some(&id) = self.ids.get(word) {
+        let h = word_hash(word);
+        if let Some(&id) = self.ids.get(&h) {
             return id;
         }
         let id = u32::try_from(self.ids.len()).unwrap_or(u32::MAX);
-        self.ids.insert(word.into(), id);
+        self.ids.insert(h, id);
         id
     }
 
     fn get(&self, word: &str) -> Option<u32> {
-        self.ids.get(word).copied()
+        self.ids.get(&word_hash(word)).copied()
     }
 
     fn len(&self) -> usize {
         self.ids.len()
     }
+
+    fn shrink_to_fit(&mut self) {
+        self.ids.shrink_to_fit();
+    }
 }
 
 fleetd_infra::heap_size!(WordVocab; ids);
 
-struct Row {
-    id: Box<str>,
-    at: Box<str>,
+/// A row's seat, its session and the message.
+pub(crate) type HisRow = (Option<String>, Option<String>, Message);
+
+pub(crate) struct Row {
+    stands: Stands,
+    pub(crate) id: Box<str>,
+    pub(crate) at: Box<str>,
+    /// `at` in seconds.
+    pub(crate) epoch: Option<f64>,
     seat: Option<Box<str>>,
     session: Option<Box<str>>,
     /// The seat he sent it to from his console (`fleetd_infra::ownerwords::sent_to`).
     to: Option<Box<str>>,
-    /// Who typed it, as the record names them, and his own words in it: pasted and quoted text left out.
-    speakers: Vec<String>,
-    own: OwnText,
-    /// The whole prompt folded: what names it (`twin_key`), never what a lookup reads as his.
-    flat: Box<str>,
-    /// `body()` lowered: what he pasted is another's text, so no quote is found in it.
-    low: LowText,
-    /// Folded text with `<pasted_content ...>...</pasted_content>` removed when present; `None` matches `flat`.
-    body_no_paste: Option<Box<str>>,
+    /// Who typed it, as the record names them.
+    speakers: Box<[String]>,
+    /// The one kept text copy (attributed text when proven, else whole text); `flat()`, `body()`, `low()`, and
+    /// `own()` derive from this on demand instead of holding 4-5 redundant copies per row.
+    text: Box<str>,
     /// The interned content words of `own`, sorted unique, which the nearest record is looked for by.
     seen: SeenIds,
+    /// The same of the whole row, pasted text and a program's part included; `None` matches `seen`.
+    every_word: Option<SeenIds>,
+    kept: Option<Box<Kept>>,
+    /// Another speaker's name stands on it (`speaker_by` "tag").
+    tagged: bool,
+    /// The record's byte just past the row (0: not in the record).
+    end: u64,
+    /// Said to a seat or in a session, and neither blank, nor another's private message, nor a machine's text.
+    pub(crate) heard: bool,
+    /// A heard row whose words correct something (`powercompact::owners::is_correction`).
+    pub(crate) corrects: bool,
     /// A DM he typed in the console (fleetd_infra::ownerwords::private): the seat that has it may quote it, no other is shown it.
     private: bool,
+    /// He typed it in his console (`speaker_by`), which is no pane.
+    console: bool,
     /// A trusted source gives the words to a person (`fleetd_infra::ownerwords::attributed`); without one they are no order.
     proven: bool,
 }
 
 impl Row {
+    /// What `Whose::doubt` judges. An agent's text is put into a pane, never into his console: there, what he wrote is
+    /// his even where it holds his own name or a seat's opening words.
+    fn judged(&self) -> Option<String> {
+        self.own().map(|own| if self.console { String::new() } else { own })
+    }
+
+    /// His words as he typed them, when a trusted source gives them to him or a program's list holds them.
+    pub(crate) fn words(&self) -> Option<&str> {
+        (self.proven || self.id.starts_with(fleetd_infra::ownerwords::LISTED_ID)).then(|| self.typed())
+    }
+
+    fn typed(&self) -> &str {
+        &self.text
+    }
+
+    /// The seat the words were said at: the one he sent them to, else the one the row names.
+    pub(crate) fn said_at(&self) -> Option<&str> {
+        self.to.as_deref().or(self.seat.as_deref())
+    }
+
+    pub(crate) fn session(&self) -> &str {
+        self.session.as_deref().unwrap_or("")
+    }
+
     /// `width` characters of his words around `at`, or that they are private.
     fn shown(&self, at: usize, width: usize) -> String {
-        if self.private { "(a private message, not shown)".to_string() } else { excerpt(self.body(), at, width) }
+        if self.private { "(a private message, not shown)".to_string() } else { excerpt(&self.body(), at, width) }
     }
 
-    fn body(&self) -> &str {
-        self.body_no_paste.as_deref().unwrap_or(&self.flat)
+    fn flat(&self) -> Cow<'_, str> {
+        if is_already_flat(&self.text) { Cow::Borrowed(&self.text) } else { Cow::Owned(fold(&self.text)) }
     }
 
-    fn low(&self) -> &str {
-        match &self.low {
-            LowText::SameAsBody => self.body(),
-            LowText::Distinct(s) => s,
+    fn body(&self) -> Cow<'_, str> {
+        if self.text.contains("<pasted_content") { Cow::Owned(fold(&strip_pasted(&self.text))) } else { self.flat() }
+    }
+
+    fn low(&self) -> Cow<'_, str> {
+        let body = self.body();
+        if body.is_ascii() && !body.bytes().any(|b| b.is_ascii_uppercase()) {
+            body
+        } else {
+            Cow::Owned(lower_in_place(&body))
         }
     }
 
-    fn own(&self) -> Option<&str> {
-        match &self.own {
-            OwnText::None => None,
-            OwnText::SameAsFlat => Some(&self.flat),
-            OwnText::Distinct(s) => Some(s),
-        }
+    fn own(&self) -> Option<String> {
+        fleetd_chat::askedbefore::his_own(&self.text)
     }
-}
 
-/// The ids a withdrawal stands on now, beside `record` (crate::secondtime reads none of them back to a model).
-pub(crate) fn withdrawn_ids(record: &std::path::Path) -> std::collections::BTreeSet<String> {
-    let mut gone = Withdrawals::new(withdrawn_path(record));
-    gone.refresh();
-    gone.ids.iter().cloned().collect()
-}
-
-/// [`withdrawn_ids`] of a sidecar that read whole, else why it did not: a caller that hands the owner's words to a model
-/// must not take "none withdrawn" from a file it could not read.
-pub(crate) fn withdrawn_ids_read(record: &std::path::Path) -> Result<std::collections::BTreeSet<String>, String> {
-    let mut gone = Withdrawals::new(withdrawn_path(record));
-    gone.refresh();
-    match gone.why {
-        Some(why) => Err(why),
-        None => Ok(gone.ids.into_iter().collect()),
+    fn clear_replaced(&mut self) {
+        self.stands = Stands::Replaced;
+        self.text = "".into();
+        self.seen = SeenIds(Box::new([]));
+        self.every_word = None;
+        self.kept = None;
+        self.speakers = Box::new([]);
+        self.seat = None;
+        self.session = None;
+        self.to = None;
     }
 }
 
@@ -351,9 +456,9 @@ impl Withdrawals {
 /// A transcript's read position: its (dev, inode), the offset read up to, and whether a line in it did not parse.
 type Active = ((u64, u64), u64, bool);
 
-struct Index {
+pub(crate) struct Index {
     path: PathBuf,
-    ino: Option<(u64, u64)>,
+    stamp: Option<FileStamp>,
     offset: u64,
     head: Vec<u8>,
     every: Vec<Row>,
@@ -361,15 +466,24 @@ struct Index {
     rows: Vec<usize>,
     /// Which of `every` hold a word, by position.
     held: WordIndex,
-    ids: HashSet<Box<str>>,
+    /// Each id's row, by position in `every`.
+    ids: HashMap<Box<str>, usize>,
+    /// The id in a last line the record has not ended yet.
+    torn: Option<String>,
     vocab: WordVocab,
     /// Document frequency per interned word id (`df[word_id as usize]`).
     df: Vec<u32>,
     why: Option<String>,
+    /// Why the last read of the record gave nothing.
+    unread: Option<(ErrorKind, String)>,
+    /// What was held when the record went away: what he said does not change with it.
+    before: Option<Box<Index>>,
     corrupt: bool,
     active: HashMap<PathBuf, Active>,
     gone: Withdrawals,
     gone_seen: Option<u64>,
+    /// Both files have been read at least once.
+    whole: bool,
 }
 
 impl Index {
@@ -377,20 +491,24 @@ impl Index {
         let gone = Withdrawals::new(withdrawn_path(&path));
         Index {
             path,
-            ino: None,
+            stamp: None,
             offset: 0,
             head: Vec::new(),
             every: Vec::new(),
             rows: Vec::new(),
             held: WordIndex::default(),
-            ids: HashSet::new(),
+            ids: HashMap::new(),
+            torn: None,
             vocab: WordVocab::default(),
             df: Vec::new(),
             why: None,
+            unread: None,
+            before: None,
             corrupt: false,
             active: HashMap::new(),
             gone,
             gone_seen: None,
+            whole: false,
         }
     }
 
@@ -406,9 +524,37 @@ impl Index {
         *self = Index::new(std::mem::take(&mut self.path));
     }
 
-    fn refresh(&mut self) {
-        self.read();
+    pub(crate) fn refresh(&mut self, settings: &BTreeMap<String, Value>) {
+        self.read(settings);
         self.withdraw();
+    }
+
+    /// The rows the record holds that stand, oldest first.
+    pub(crate) fn recorded(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter().map(|n| &self.every[*n]).filter(|r| r.stands == Stands::Record)
+    }
+
+    /// [`Self::recorded`] with the withdrawn ones: they name their session's seat too.
+    pub(crate) fn every_recorded(&self) -> impl Iterator<Item = &Row> {
+        self.every.iter().filter(|r| r.stands == Stands::Record)
+    }
+
+    /// The index to answer the words of earlier sessions from, and why it does not read when none can: a record that is
+    /// away or unreadable leaves what was read of it before. `had`: words were found in it before, so its absence is a loss.
+    pub(crate) fn earlier(&self, had: bool) -> Result<&Index, String> {
+        let why = match &self.unread {
+            None => self.gone.why.clone(),
+            Some((ErrorKind::NotFound, _)) if self.before.is_none() && !had => None,
+            Some((_, e)) => Some(format!("the owner-words record {} does not read ({e})", self.path.display())),
+        };
+        let held = self.before.as_deref().unwrap_or(self);
+        why.filter(|_| !held.whole).map_or(Ok(held), Err)
+    }
+
+    /// The record did not read, for `io_class` `class` and in the system's own words `e`.
+    fn not_read(&mut self, kind: ErrorKind, class: &str, e: String) {
+        self.why = Some(format!("the record did not read ({class})"));
+        self.unread = Some((kind, e));
     }
 
     fn withdraw(&mut self) {
@@ -420,7 +566,7 @@ impl Index {
             if self.df.len() < self.vocab.len() {
                 self.df.resize(self.vocab.len(), 0);
             }
-            for (n, row) in self.every.iter().enumerate() {
+            for (n, row) in self.every.iter().enumerate().filter(|(_, r)| r.stands != Stands::Replaced) {
                 if !self.gone.ids.contains(row.id.as_ref()) {
                     self.rows.push(n);
                     for &w in row.seen.iter() {
@@ -432,41 +578,38 @@ impl Index {
                 }
             }
         }
+        self.whole |= self.unread.is_none() && self.gone.why.is_none();
         if self.why.is_none() {
             self.why = self.gone.why.clone();
         }
     }
 
-    fn read(&mut self) {
+    fn read(&mut self, settings: &BTreeMap<String, Value>) {
         let mut file = match open_no_follow(&self.path, OpenOptions::new().read(true), true) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => {
+                let before = self.before.take().or_else(|| self.stamp.is_some().then(|| Box::new(std::mem::replace(self, Index::new(self.path.clone())))));
                 self.restart();
+                self.before = before;
+                self.not_read(e.kind(), "", e.to_string());
                 self.why = Some(format!("no record yet at {}", self.path.display()));
                 return;
             }
-            Err(e) => {
-                self.why = Some(format!("the record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
-                return;
-            }
+            Err(e) => return self.not_read(e.kind(), fleetd_infra::unit_census::io_class(&e), e.to_string()),
         };
-        let meta = match file.metadata() {
-            Ok(m) if m.is_file() => m,
-            Ok(_) => {
-                self.why = Some("the record did not read (IsADirectoryError)".to_string());
-                return;
-            }
-            Err(e) => {
-                self.why = Some(format!("the record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
-                return;
-            }
+        let stamp = match file.metadata() {
+            Ok(m) if m.is_file() => FileStamp::from_meta(&m),
+            Ok(_) => return self.not_read(ErrorKind::Other, "IsADirectoryError", "it is no file".to_string()),
+            Err(e) => return self.not_read(e.kind(), fleetd_infra::unit_census::io_class(&e), e.to_string()),
         };
-        let key = (meta.dev(), meta.ino());
-        if self.ino != Some(key) || meta.len() < self.offset {
+        (self.before, self.unread) = (None, None);
+        let held = self.stamp;
+        if held.is_none_or(|h| (h.dev, h.ino) != (stamp.dev, stamp.ino) || stamp.len < self.offset || (stamp.len == h.len && stamp != h)) {
             self.restart();
-            self.ino = Some(key);
         }
-        if meta.len() == self.offset {
+        self.stamp = Some(stamp);
+        if stamp.len == self.offset {
+            self.torn = None;
             self.why = self.corrupt.then(|| "corrupt owner record".to_string());
             return;
         }
@@ -476,38 +619,38 @@ impl Index {
                 Ok(probe) if probe == self.head => {}
                 Ok(_) => {
                     self.restart();
-                    self.ino = Some(key);
+                    self.stamp = Some(stamp);
                 }
-                Err(e) => {
-                    self.why = Some(format!("the record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
-                    return;
-                }
+                Err(e) => return self.not_read(e.kind(), fleetd_infra::unit_census::io_class(&e), e.to_string()),
             }
         }
-        let data = match read_at(&mut file, self.offset, meta.len() - self.offset) {
+        let data = match read_at(&mut file, self.offset, stamp.len - self.offset) {
             Ok(d) => d,
-            Err(e) => {
-                self.why = Some(format!("the record did not read ({})", fleetd_infra::unit_census::io_class(&e)));
-                return;
-            }
+            Err(e) => return self.not_read(e.kind(), fleetd_infra::unit_census::io_class(&e), e.to_string()),
         };
         let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1); // a torn tail waits for its newline
         let cold = self.offset == 0;
         if cold {
             self.head = data[..end.min(64)].to_vec();
         }
-        for (_, raw) in lines(&data, end).filter(|(_, l)| !l.is_empty()) {
+        for (at, raw) in lines(&data, end).filter(|(_, l)| !l.is_empty()) {
+            let n = self.every.len();
             let added = match serde_json::from_slice::<Value>(raw) {
-                Ok(Value::Object(row)) => self.add(&row),
+                Ok(Value::Object(row)) => self.add(&row, settings, Stands::Record),
                 _ => false,
             };
             self.corrupt |= !added;
+            if let Some(row) = self.every.get_mut(n) { row.end = self.offset + (at + raw.len() + 1) as u64; }
         }
         if cold {
             self.every.shrink_to_fit();
             self.rows.shrink_to_fit();
             self.df.shrink_to_fit();
+            self.held.shrink_to_fit();
+            self.vocab.shrink_to_fit();
+            self.ids.shrink_to_fit();
         }
+        self.torn = serde_json::from_slice::<Value>(&data[end..]).ok().and_then(|l| l.get("id").and_then(Value::as_str).map(str::to_owned));
         self.offset += end as u64;
         self.why = if self.corrupt {
             Some("corrupt owner record".to_string())
@@ -518,37 +661,41 @@ impl Index {
         };
     }
 
-    fn add(&mut self, row: &Map<String, Value>) -> bool {
-        let (Some(id), Some(text)) = (row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()), row.get("text").and_then(Value::as_str))
+    fn add(&mut self, row: &Map<String, Value>, settings: &BTreeMap<String, Value>, stands: Stands) -> bool {
+        let (Some(id), Some(whole)) = (row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()), row.get("text").and_then(Value::as_str))
         else {
             return false;
         };
-        if !self.ids.insert(id.into()) {
-            return true;
+        if let Some(&n) = self.ids.get(id) {
+            if (self.every[n].stands, stands) != (Stands::Transcript, Stands::Record) {
+                return true;
+            }
+            self.every[n].clear_replaced();
+            self.gone_seen = None; // the rows and their word counts are taken again
         }
+        self.ids.insert(id.into(), self.every.len());
         let given = fleetd_infra::ownerwords::attributed(row);
         let proven = given.is_ok();
         // Only what he typed of it is read as his; a prompt that is not his is held whole, and named for what it is.
-        let text = given.as_deref().unwrap_or(text);
-        let flat = fold(text);
-        let body_no_paste = text.contains("<pasted_content").then(|| fold(&strip_pasted(text)));
-        let body = body_no_paste.as_deref().unwrap_or(&flat);
-        let low_str = lower_in_place(body);
-        self.held.add(self.every.len() as u32, &low_str);
-        let low = if low_str == body { LowText::SameAsBody } else { LowText::Distinct(low_str.into_boxed_str()) };
-        let own_opt = fleetd_chat::askedbefore::his_own(text);
-        let mut seen_ids: Vec<u32> = words(own_opt.as_deref().unwrap_or(""))
-            .into_iter()
-            .map(|w| self.vocab.intern(&w))
-            .collect();
-        seen_ids.sort_unstable();
-        seen_ids.dedup();
-        let seen = SeenIds(seen_ids.into_boxed_slice());
-        let own = match own_opt {
-            None => OwnText::None,
-            Some(ref s) if s == &flat => OwnText::SameAsFlat,
-            Some(s) => OwnText::Distinct(s.into_boxed_str()),
+        let text = given.as_deref().unwrap_or(whole);
+        let body = if text.contains("<pasted_content") {
+            Cow::Owned(fold(&strip_pasted(text)))
+        } else if is_already_flat(text) {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(fold(text))
         };
+        let low_str = lower_in_place(&body);
+        self.held.add(self.every.len() as u32, &low_str);
+        let own_opt = fleetd_chat::askedbefore::his_own(text);
+        let mut seen_of = |text: &str| {
+            let mut ids: Vec<u32> = words(text).into_iter().map(|w| self.vocab.intern(&w)).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            SeenIds(ids.into_boxed_slice())
+        };
+        let seen = seen_of(own_opt.as_deref().unwrap_or(""));
+        let every_word = Some(seen_of(whole)).filter(|w| w.0 != seen.0);
         let at: Box<str> = row.get("at").and_then(Value::as_str).unwrap_or("").into();
         let seat: Option<Box<str>> = row.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(Into::into);
         let session: Option<Box<str>> = row.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(Into::into);
@@ -559,21 +706,30 @@ impl Index {
             }
         }
         let to: Option<Box<str>> = fleetd_infra::ownerwords::sent_to(row).map(Into::into);
-        let mut speakers = fleetd_chat::askedbefore::speakers(row);
-        speakers.shrink_to_fit();
+        let private = fleetd_infra::ownerwords::private(row);
+        let heard = (to.is_some() || session.is_some() && !private) && !whole.trim().is_empty() && !machine(whole, settings);
+        let speakers = fleetd_chat::askedbefore::speakers(row).into_boxed_slice();
+        let place = row.get("place").and_then(|place| Some((place["file"].as_str()?.into(), place["offset"].as_u64()?)));
+        let kept = Kept { entire: (text != whole).then(|| whole.into()), place };
         self.every.push(Row {
+            stands,
+            kept: (kept.entire.is_some() || kept.place.is_some()).then(|| kept.into()),
+            tagged: row.get("speaker_by").and_then(Value::as_str) == Some("tag"),
+            end: 0,
             id: id.into(),
+            epoch: UtcTimestamp::parse_iso_utc(&at).map(UtcTimestamp::as_unix_f64),
             at,
             seat,
             session,
             to,
             speakers,
-            own,
-            flat: flat.into_boxed_str(),
-            low,
-            body_no_paste: body_no_paste.map(String::into_boxed_str),
+            text: text.into(),
             seen,
-            private: fleetd_infra::ownerwords::private(row),
+            every_word,
+            heard,
+            corrects: heard && crate::powercompact::owners::is_correction(text),
+            private,
+            console: row.get("speaker_by").and_then(Value::as_str) == Some("console"),
             proven,
         });
         true
@@ -586,7 +742,7 @@ impl Index {
         settings: &BTreeMap<String, Value>,
         reader: &Ledgers<'_>,
     ) {
-        self.refresh();
+        self.refresh(settings);
         let Some(path) = transcript.filter(|t| !t.is_empty()).map(PathBuf::from) else { return };
         let unreadable = |e: &std::io::Error| Some(format!("active transcript unreadable ({})", fleetd_infra::unit_census::io_class(e)));
 
@@ -710,7 +866,7 @@ impl Index {
             };
             match reader.backfill_row(&record) {
                 Ok(Some(row)) => {
-                    self.add(&row);
+                    self.add(&row, settings, Stands::Transcript);
                 }
                 Ok(None) => {}
                 Err(()) => {
@@ -732,10 +888,23 @@ impl Index {
     /// [`Self::find`] among the rows `keep` admits.
     fn find_where(&self, span: &str, keep: &dyn Fn(&Row) -> bool) -> Option<(&Row, usize)> {
         let span = Span::of(span);
+        // Any ASCII alphanumeric/underscore run in the first piece must appear verbatim (case-insensitively)
+        // in `row.text` because `strip_pasted`, `fold`, and `lower_in_place` never synthesize ASCII alphanumerics
+        // (save Unicode U+212A Kelvin sign -> 'k'). Rejects non-matching rows with zero allocations.
+        let prefilter = span.first_piece().and_then(longest_ascii_alnum);
+        let has_k = prefilter.is_some_and(|n| n.contains(&b'k'));
         let at = |n: usize| {
             let row = &self.every[n];
+            if row.stands == Stands::Replaced || self.gone.ids.contains(row.id.as_ref()) || !keep(row) {
+                return None;
+            }
+            if let Some(needle) = prefilter {
+                if (!has_k || !row.text.contains('\u{212a}')) && !contains_ascii_ci(row.text.as_bytes(), needle) {
+                    return None;
+                }
+            }
             let low = row.low();
-            let at = span.within(low).filter(|_| !self.gone.ids.contains(row.id.as_ref()) && keep(row))?;
+            let at = span.within(&low)?;
             Some((row, low[..at].chars().count()))
         };
         match self.held.may_hold(&span) {
@@ -775,12 +944,15 @@ impl Index {
         for row in self.rows.iter().map(|n| &self.every[*n]).filter(|r| !r.private) {
             let mut got: f64 = want_ids.iter().filter(|(id, _, _)| row.seen.contains(*id)).map(|(_, _, s)| *s).sum();
             if got > 0.0 {
-                let low = own_low(row);
-                got += pairs.iter().filter(|(pair, _)| low.contains(pair.as_str())).map(|(_, s)| s).sum::<f64>();
-            }
-            // The proof is asked of a row that would be shown, never of the whole record.
-            if got >= score && got > 0.0 && whose.doubt(&row.speakers, row.own()).is_none() {
-                (best, score) = (Some(row), got); // rows run oldest first, so a tie goes to the newer record
+                let own = row.own();
+                if !pairs.is_empty() {
+                    let low = lower_in_place(own.as_deref().unwrap_or(""));
+                    got += pairs.iter().filter(|(pair, _)| low.contains(pair.as_str())).map(|(_, s)| s).sum::<f64>();
+                }
+                // The proof is asked of a row that would be shown, never of the whole record.
+                if got >= score && whose.doubt(&row.speakers, row.judged().as_deref()).is_none() {
+                    (best, score) = (Some(row), got); // rows run oldest first, so a tie goes to the newer record
+                }
             }
         }
         let best = best?;
@@ -794,23 +966,106 @@ impl Index {
     }
 }
 
-fleetd_infra::heap_size!(Row; id, at, seat, session, to, speakers, own, flat, low, body_no_paste, seen);
+fleetd_infra::heap_size!(Row; id, at, seat, session, to, speakers, text, seen, every_word, kept);
 fleetd_infra::heap_size!(Withdrawals; path, ids, why);
-fleetd_infra::heap_size!(Index; path, head, every, rows, held, ids, vocab, df, why, active, gone);
+fleetd_infra::heap_size!(Index; path, head, every, rows, held, ids, torn, vocab, df, why, before, active, gone);
 
-/// His own words in a row, lowered one character for one.
-fn own_low(row: &Row) -> String {
-    lower_in_place(row.own().unwrap_or(""))
+static INDEX_HELD: OnceLock<Mutex<HashMap<PathBuf, (Instant, Index)>>> = OnceLock::new();
+
+fn prune_idle_map<V>(held: &mut HashMap<PathBuf, (Instant, V)>, now: Instant) {
+    held.retain(|_, (at, _)| now.saturating_duration_since(*at) < IDLE_TTL);
 }
 
-static INDEX_HELD: OnceLock<Mutex<HashMap<PathBuf, Index>>> = OnceLock::new();
-
-fn with_index<R>(path: PathBuf, f: impl FnOnce(&mut Index) -> R) -> R {
+pub(crate) fn with_index<R>(path: PathBuf, f: impl FnOnce(&mut Index) -> R) -> R {
+    let now = Instant::now();
     let mut held = INDEX_HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    prune_idle_map(&mut held, now);
     if !held.contains_key(&path) && held.len() >= HELD_MAX {
         held.clear();
     }
-    f(held.entry(path.clone()).or_insert_with(|| Index::new(path)))
+    let entry = held.entry(path.clone()).or_insert_with(|| (now, Index::new(path)));
+    entry.0 = now;
+    f(&mut entry.1)
+}
+
+/// Whether the record holds `id`, withdrawn or not; an error when it does not read, for a writer must not guess.
+pub(crate) fn recorded(record: &std::path::Path, settings: &BTreeMap<String, Value>, id: &str) -> Result<bool, ()> {
+    with_index(record.to_path_buf(), |idx| {
+        idx.refresh(settings);
+        match idx.unread {
+            Some((kind, _)) if kind != ErrorKind::NotFound => Err(()),
+            _ => Ok(idx.torn.as_deref() == Some(id) || idx.ids.get(id).is_some_and(|n| idx.every[*n].stands == Stands::Record)),
+        }
+    })
+}
+
+/// Whether he has a proven word in the record from `since` on, typed in `session` or sent to `seat` from his console, a
+/// withdrawn one too: he was here. None when the record does not read; one that is not there holds no word.
+pub(crate) fn spoke_since(record: &std::path::Path, settings: &BTreeMap<String, Value>, session: &str, seat: Option<&str>, since: f64) -> Option<bool> {
+    with_index(record.to_path_buf(), |idx| {
+        idx.refresh(settings);
+        if idx.unread.as_ref().is_some_and(|(kind, _)| *kind != ErrorKind::NotFound) {
+            return None;
+        }
+        let here = |r: &Row| r.session() == session || seat.is_some_and(|s| r.to.as_deref() == Some(s));
+        Some(idx.every_recorded().any(|r| r.proven && r.epoch.is_some_and(|at| at >= since) && here(r)))
+    })
+}
+
+/// When he last typed anything to anybody; None where the record holds no word of his or does not read. The held index
+/// reads only what was appended, so a prompt pays a stat.
+pub(crate) fn newest_word(record: &std::path::Path, settings: &BTreeMap<String, Value>) -> Option<f64> {
+    with_index(record.to_path_buf(), |idx| {
+        idx.refresh(settings);
+        idx.every.iter().rev().find(|r| r.stands == Stands::Record && r.proven && r.heard && !r.tagged).and_then(|r| r.epoch)
+    })
+}
+
+pub(crate) fn word_counts(record: &std::path::Path, settings: &BTreeMap<String, Value>, wanted: &BTreeSet<String>) -> (usize, HashMap<String, u64>) {
+    with_index(record.to_path_buf(), |idx| {
+        idx.refresh(settings);
+        let mut counts: HashMap<u32, u64> = wanted.iter().filter_map(|w| Some((idx.vocab.get(w)?, 0))).collect();
+        let mut n = 0;
+        for row in idx.recorded() {
+            n += 1;
+            for id in row.every_word.as_ref().unwrap_or(&row.seen).iter() {
+                if let Some(c) = counts.get_mut(id) { *c += 1; }
+            }
+        }
+        (n, wanted.iter().filter_map(|w| Some((w.clone(), counts[&idx.vocab.get(w)?]))).collect())
+    })
+}
+
+/// The rows of the record that stand and hold words of his own, oldest first, each with its seat and session, and the byte the
+/// record was read to.
+pub(crate) fn his_rows(record: &std::path::Path, settings: &BTreeMap<String, Value>) -> Result<(Vec<HisRow>, u64), String> {
+    let (mut rows, read_to) = with_index(record.to_path_buf(), |idx| {
+        idx.refresh(settings);
+        if let Some((_, e)) = &idx.unread {
+            return Err(format!("the owner's record does not read: {e}"));
+        }
+        let rows = idx.recorded().filter(|r| !r.tagged && !r.at.is_empty()).map(|r| {
+            let kept = r.kept.as_deref();
+            let words = kept.and_then(|k| k.entire.as_deref()).unwrap_or(r.typed()).to_owned();
+            let place = kept.and_then(|k| k.place.as_ref()).map(|(file, at)| (file.to_string(), *at));
+            let said = Message { id: r.id.to_string(), at: r.at.to_string(), words, end: r.end, private: r.private, place };
+            (r.seat.as_deref().map(str::to_owned), r.session.as_deref().map(str::to_owned), said)
+        });
+        Ok((rows.collect::<Vec<_>>(), idx.offset))
+    })?;
+    // His words are cut out of a copy, the index free for the next caller.
+    rows.retain_mut(|(.., said)| {
+        said.words = strip_pasted(&said.words).split_whitespace().collect::<Vec<_>>().join(" ");
+        !said.words.is_empty()
+    });
+    Ok((rows, read_to))
+}
+
+/// The record still holds rows an older reader took for the owner's (a relaunch's first turn, a beacon's pasted line): the
+/// carry's own readers refuse them, so a row is asked again.
+fn machine(words: &str, settings: &BTreeMap<String, Value>) -> bool {
+    let one = |w: &str| opens_a_machine_envelope(w) || poster_mark(w) || upkeep_prompt(w, settings);
+    one(words) || paste_inner(words).is_some_and(one)
 }
 
 fn setting<'a>(ctx: &'a LiveFactContext, key: &str) -> Option<&'a Value> {
@@ -825,10 +1080,6 @@ fn s_int(settings: &BTreeMap<String, Value>, key: &str, default: i64) -> i64 {
     s_get(settings, key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(default)
 }
 
-fn setting_int(ctx: &LiveFactContext, key: &str, default: i64) -> i64 {
-    setting(ctx, key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(default)
-}
-
 fn record_path(ctx: &LiveFactContext) -> PathBuf {
     fleetd_infra::ownerwords::record_path(&ctx.global_dir, ctx.settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str), None)
 }
@@ -839,31 +1090,31 @@ fn miss_cap_bytes(mb: i64) -> u64 {
     (mb.clamp(1, MAX_MISS_MB) as u64) << 20
 }
 
-fn miss_cap(ctx: &LiveFactContext) -> u64 {
-    miss_cap_bytes(setting_int(ctx, K_MISS_MB, 8))
+fn miss_cap(_ctx: &LiveFactContext) -> u64 {
+    miss_cap_bytes(QUOTE_MISS_SCAN_MB)
 }
 
 fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let span = args.get(0).and_then(Value::as_str).ok_or("ownerwords.find wants [span, transcript]")?;
     let transcript = args.get(1).and_then(Value::as_str);
-    let width = setting_int(ctx, K_CONTEXT, 300).max(0) as usize;
+    let width = QUOTE_CONTEXT_CHARS;
     let reader = Ledgers::new(&ctx.global_dir, &ctx.settings);
     let whose = Whose::of(&ctx.global_dir);
     // The words stand in his own prompt before another's, however new that one is.
     let look = |idx: &Index| -> Option<Value> {
-        let his = |row: &Row| whose.doubt(&row.speakers, row.own()).is_none();
+        let his = |row: &Row| whose.doubt(&row.speakers, row.judged().as_deref()).is_none();
         // A row that holds the span but is not proven his is ANSWERED as what it is, never read past for another row: the
         // question is whether these words are presented as his, and a row of another's standing in the record is the
         // answer to it. Only a row no one holds is a miss, and a miss is `{hit: null, why: null}`, never the reading of a
         // row that could not be read.
         let (row, at) = idx.find_where(span, &his).or_else(|| idx.find(span))?;
-        let doubt = whose.doubt(&row.speakers, row.own());
+        let doubt = whose.doubt(&row.speakers, row.judged().as_deref());
         let excerpt = if doubt.is_none() { row.shown(at, width) } else { String::new() };
         Some(json!({"id": row.id, "at": row.at, "excerpt": excerpt, "cite": cite(&row.id), "doubt": doubt,
-                    "his": his(row), "unnamed": row.speakers.is_empty()}))
+                    "his": doubt.is_none(), "unnamed": row.speakers.is_empty()}))
     };
     Ok(with_index(record_path(ctx), |idx| {
-        idx.refresh();
+        idx.refresh(&ctx.settings);
         let mut hit = if idx.rows.is_empty() { None } else { look(idx) };
         if hit.is_none() || idx.why.is_some() {
             idx.refresh_miss(transcript, miss_cap(ctx), &ctx.settings, &reader);
@@ -885,9 +1136,9 @@ fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     }))
 }
 
-fn ignore_words(ctx: &LiveFactContext) -> HashSet<String> {
+fn ignore_words(_ctx: &LiveFactContext) -> HashSet<String> {
     let mut ignore = HashSet::from(["per".to_string()]);
-    for word in setting(ctx, K_SUBJECT).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+    for word in QUOTE_SUBJECT_WORDS {
         let word = word.trim_matches(is_py_space).to_lowercase();
         if !word.is_empty() && !word.contains(' ') {
             ignore.insert(format!("{word}'s"));
@@ -915,7 +1166,9 @@ fn read_nearest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
             match idx.nearest(sentence, &ignore, &whose) {
                 None => " No record of his shares a rare word with it.".to_string(),
                 Some((row, shared)) => {
-                    let low = own_low(row);
+                    let own = row.own();
+                    let own_str = own.as_deref().unwrap_or("");
+                    let low = lower_in_place(own_str);
                     let at = shared.iter().find_map(|w| low.find(w.as_str())).map_or(0, |b| low[..b].chars().count());
                     let short: String = row.id.chars().take(8).collect();
                     let names: Vec<&str> = shared.iter().take(4).map(String::as_str).collect();
@@ -923,7 +1176,7 @@ fn read_nearest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
                         " Nearest record of his (shares {}): record {short} ({}): \"{}\"",
                         names.join(", "),
                         when(&row.at),
-                        excerpt(row.own().unwrap_or(""), at, width)
+                        excerpt(own_str, at, width)
                     )
                 }
             }
@@ -935,15 +1188,31 @@ fn read_nearest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
 
 const K_DIR_ENABLED: &str = "owner_directives.enabled";
 const K_DIR_SHOWN: &str = "owner_directives.max_shown";
-const K_DIR_QUOTE: &str = "owner_directives.quote_chars";
-const K_DIR_CHARS: &str = "owner_directives.inject_chars";
-const K_DIR_MIN: &str = "owner_directives.min_chars";
 const K_DIR_AGE: &str = "owner_directives.max_age_h";
-const K_DIR_ASK: &str = "owner_directives.ask_pattern";
-const K_DIR_NARROW: &str = "owner_directives.narrow_words";
-const K_DIR_BROAD: &str = "owner_directives.broad_words";
-const K_SHELL_ACTS: &str = "quote_check.shell_acts";
-const K_SPAWN_TOOLS: &str = "quote_check.spawn_tools";
+/// Character cap per quoted open owner directive excerpt.
+const DIR_QUOTE_CHARS: usize = 200;
+/// Total character budget for the injected open owner directives block.
+const DIR_INJECT_CHARS: usize = 1000;
+/// Minimum character length for an owner message to qualify as an open directive.
+const DIR_MIN_CHARS: usize = 60;
+/// Regex matching directive-like asks in owner messages.
+const DIR_ASK_PATTERN: &str = r"(?i)\b(?:you (?:need|should|must|have) to|need you to|please|make sure|go ahead|do(?:n'?t| not)|dont|never|always|stop|start|keep|use|build|fix|port|rewrite|ship|land|cut|delete|remove|add|run|try|switch|move|make|finish|spec|meld)\b";
+/// Phrases indicating a seat may be narrowing an owner directive's scope.
+const DIR_NARROW_WORDS: &[&str] = &[
+    "start with two small", "start small", "only", "defer", "deferred",
+    "post-0.1", "after 0.1", "later", "for now", "just a narrow",
+    "narrow port", "small safe", "minimal", "limited",
+];
+/// Phrases indicating the owner asked for broad/ambitious scope.
+const DIR_BROAD_WORDS: &[&str] = &[
+    "dont be timid", "don't be timid", "do not be timid", "use your whole team",
+    "dont limit yourself", "don't limit yourself", "be ambitious", "ambitious",
+    "it's a big one", "dont keep things", "don't keep things", "far fewer",
+];
+/// Shell command prefixes that speak to peers/store (formerly `quote_check.shell_acts`).
+const QUOTE_SHELL_ACTS: &[&str] = &["fleet chat post", "fleet chat dm", "fleet dm", "fleet store add", "fleet settings set"];
+/// Subagent spawn tool names whose briefs are scanned (formerly `quote_check.spawn_tools`).
+const QUOTE_SPAWN_TOOLS: &[&str] = &["Agent", "Task", "Workflow"];
 const DIR_TAG: &str = "[fleet owner]";
 
 use fleetd_infra::ownerwords::acts_path;
@@ -1073,29 +1342,40 @@ impl DirectivesActs {
 fleetd_infra::heap_size!(RelayRec; source_id, recipient, by, at, row_id);
 fleetd_infra::heap_size!(DirectivesActs; path, sessions, slugs, closed, relays);
 
-static ACTS_HELD: OnceLock<Mutex<HashMap<PathBuf, DirectivesActs>>> = OnceLock::new();
+static ACTS_HELD: OnceLock<Mutex<HashMap<PathBuf, (Instant, DirectivesActs)>>> = OnceLock::new();
 
 fn with_acts<R>(path: PathBuf, f: impl FnOnce(&mut DirectivesActs) -> R) -> R {
+    let now = Instant::now();
     let mut held = ACTS_HELD.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    prune_idle_map(&mut held, now);
     if !held.contains_key(&path) && held.len() >= HELD_MAX {
         held.clear();
     }
-    f(held.entry(path.clone()).or_insert_with(|| DirectivesActs::new(path)))
+    let entry = held.entry(path.clone()).or_insert_with(|| (now, DirectivesActs::new(path)));
+    entry.0 = now;
+    f(&mut entry.1)
 }
 
 /// Non-blocking heap census readings of `facts/ownerwords.rs` (`INDEX_HELD` and `ACTS_HELD`).
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::Reading;
-    let idx_base = Reading::new("hooks.ownerwords.index", "facts/ownerwords.rs:INDEX_HELD", "HELD_MAX")
+    let now = Instant::now();
+    let idx_base = Reading::new("hooks.ownerwords.index", "facts/ownerwords.rs:INDEX_HELD", "HELD_MAX (10m idle TTL)")
         .bound(HELD_MAX);
     let idx = match INDEX_HELD.get() {
-        Some(m) => idx_base.read(m, |r, held| r.of(held.len(), held)),
+        Some(m) => idx_base.read_mut(m, |r, held| {
+            prune_idle_map(held, now);
+            r.of(held.len(), held)
+        }),
         None => idx_base.entries(0).bytes(0),
     };
-    let acts_base = Reading::new("hooks.ownerwords.acts", "facts/ownerwords.rs:ACTS_HELD", "HELD_MAX")
+    let acts_base = Reading::new("hooks.ownerwords.acts", "facts/ownerwords.rs:ACTS_HELD", "HELD_MAX (10m idle TTL)")
         .bound(HELD_MAX);
     let acts = match ACTS_HELD.get() {
-        Some(m) => acts_base.read(m, |r, held| r.of(held.len(), held)),
+        Some(m) => acts_base.read_mut(m, |r, held| {
+            prune_idle_map(held, now);
+            r.of(held.len(), held)
+        }),
         None => acts_base.entries(0).bytes(0),
     };
     vec![idx, acts]
@@ -1259,7 +1539,7 @@ pub(crate) fn newest_here(ctx: &LiveFactContext, seat: &str) -> Option<(String, 
     let record = record_path(ctx);
     let sidecar = acts_path(&record);
     with_index(record, |idx| {
-        idx.refresh();
+        idx.refresh(&ctx.settings);
         with_acts(sidecar, |acts| {
             acts.refresh();
             idx.rows.iter().map(|&pos| &idx.every[pos])
@@ -1267,7 +1547,7 @@ pub(crate) fn newest_here(ctx: &LiveFactContext, seat: &str) -> Option<(String, 
                 .filter_map(|row| Some((row, UtcTimestamp::parse_iso_utc(&row.at)?.as_unix_f64())))
                 .filter(|(_, at)| (-300.0..=horizon).contains(&(ctx.now_epoch - at)))
                 .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(row, at)| (take_chars(&row.id, SHOWN_ID), at, row.body().to_string()))
+                .map(|(row, at)| (take_chars(&row.id, SHOWN_ID), at, row.body().into_owned()))
         })
     })
 }
@@ -1280,14 +1560,13 @@ fn open_directives(
     session: Option<&str>,
 ) -> (Vec<OpenDirective>, bool) {
     let horizon = s_int(settings, K_DIR_AGE, 24).max(1) as f64 * 3600.0;
-    let min_chars = s_int(settings, K_DIR_MIN, 60).max(0) as usize;
+    let min_chars = DIR_MIN_CHARS;
     let max_shown = s_int(settings, K_DIR_SHOWN, 3).max(0) as usize;
-    let ask_pat = s_get(settings, K_DIR_ASK).and_then(Value::as_str).unwrap_or("");
-    let ask_re = py_regex(ask_pat).ok();
+    let ask_re = py_regex(DIR_ASK_PATTERN).ok();
     let sidecar = acts_path(&rec_path);
 
     with_index(rec_path, |idx| {
-        idx.refresh();
+        idx.refresh(settings);
         with_acts(sidecar, |acts| {
             acts.refresh();
             let bind_needed = match (seat, session) {
@@ -1298,7 +1577,7 @@ fn open_directives(
             let mut by_id: HashMap<&str, &Row> = HashMap::new();
             // One owner prompt the record holds twice (fleetd_infra::ownerwords::twin_key: its stamp and words, in one
             // session or replayed into a resumed one) is one directive: a close of either row closes it, and it is shown once.
-            let twin = |row: &Row| fleetd_infra::ownerwords::twin_key(&row.at, &row.flat);
+            let twin = |row: &Row| fleetd_infra::ownerwords::twin_key(&row.at, &row.flat());
             let closed_twins: HashSet<String> = idx
                 .rows
                 .iter()
@@ -1325,7 +1604,7 @@ fn open_directives(
                     }
                 }
                 let words = row.body();
-                if ask_re.as_ref().is_some_and(|re| asks(words, min_chars, re)) {
+                if ask_re.as_ref().is_some_and(|re| asks(&words, min_chars, re)) {
                     let slug = acts
                         .slugs
                         .get(row.id.as_ref())
@@ -1334,7 +1613,7 @@ fn open_directives(
                     found.push(OpenDirective {
                         id: row.id.to_string(),
                         at,
-                        words: words.to_string(),
+                        words: words.into_owned(),
                         slug,
                         relay: None,
                     });
@@ -1364,7 +1643,7 @@ fn open_directives(
                     found.push(OpenDirective {
                         id: rid.clone(),
                         at,
-                        words: words.to_string(),
+                        words: words.into_owned(),
                         slug,
                         relay: Some(Relay {
                             by: rec.by.clone(),
@@ -1394,14 +1673,13 @@ pub(crate) fn directives_prompt_lines(ctx: &LiveFactContext, seat: Option<&str>)
 /// own pattern that no act closed (crate::secondtime asks whether a repeat is one of them), in a row a trusted source gives
 /// to him (`fleetd_infra::ownerwords::attributed`), as the readers beside it ask.
 pub(crate) fn open_directive_ids(settings: &BTreeMap<String, Value>, record: &std::path::Path) -> std::collections::BTreeSet<String> {
-    let min_chars = s_int(settings, K_DIR_MIN, 60).max(0) as usize;
-    let pattern = s_get(settings, K_DIR_ASK).or_else(|| crate::facts::catalog_default(K_DIR_ASK)).and_then(Value::as_str).unwrap_or("");
-    let Ok(re) = py_regex(pattern) else { return Default::default() };
+    let min_chars = DIR_MIN_CHARS;
+    let Ok(re) = py_regex(DIR_ASK_PATTERN) else { return Default::default() };
     with_index(record.to_path_buf(), |idx| {
-        idx.refresh();
+        idx.refresh(settings);
         with_acts(acts_path(record), |acts| {
             acts.refresh();
-            idx.rows.iter().map(|&pos| &idx.every[pos]).filter(|row| row.proven && !acts.closed.contains(row.id.as_ref()) && asks(row.body(), min_chars, &re))
+            idx.rows.iter().map(|&pos| &idx.every[pos]).filter(|row| row.proven && !acts.closed.contains(row.id.as_ref()) && asks(&row.body(), min_chars, &re))
                 .map(|row| row.id.to_string()).collect()
         })
     })
@@ -1456,6 +1734,12 @@ pub(crate) fn open_directives_verbatim(
     open_directives(&settings, rec, now, seat, session).0.into_iter().map(|d| (d.slug, d.id, d.at, d.words)).collect()
 }
 
+/// The ids of his own directives the prompt shows this seat as open, newest first.
+pub(crate) fn shown_directives(global_dir: &std::path::Path, settings: &BTreeMap<String, Value>, now: f64, seat: Option<&str>, session: &str) -> Vec<String> {
+    let max = s_int(settings, K_DIR_SHOWN, 3).max(0) as usize;
+    open_directives_verbatim(global_dir, settings, now, seat, Some(session), max).into_iter().map(|d| d.1).filter(|id| !id.starts_with("rel-")).collect()
+}
+
 fn directives_text(
     settings: &BTreeMap<String, Value>,
     rec_path: PathBuf,
@@ -1467,15 +1751,9 @@ fn directives_text(
     if shown.is_empty() {
         return json!({ "text": "", "ids": [], "bind": bind_needed });
     }
-    let cap = s_int(settings, K_DIR_CHARS, 1000).max(0) as usize;
-    let quote_chars = s_int(settings, K_DIR_QUOTE, 200).max(40) as usize;
-    let broad: Vec<String> = s_get(settings, K_DIR_BROAD)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
+    let cap = DIR_INJECT_CHARS;
+    let quote_chars = DIR_QUOTE_CHARS;
+    let broad: Vec<String> = DIR_BROAD_WORDS.iter().map(|s| (*s).to_owned()).collect();
     let head = format!(
         "{DIR_TAG} Open directives, his words, newest first; your passive headline names each [slug] with its state. Close with evidence: fleet store get hook:owner-directives."
     );
@@ -1562,7 +1840,7 @@ fn act_text(ctx: &LiveFactContext) -> Option<String> {
     let tool = ctx.scalars.tool.as_str()?;
     let tin = ctx.payload.get("tool_input").and_then(Value::as_object);
     if matches!(tool, "Bash" | "Monitor") {
-        let acts = setting_words(ctx, K_SHELL_ACTS);
+        let acts = QUOTE_SHELL_ACTS;
         if acts.is_empty() {
             return None;
         }
@@ -1592,8 +1870,7 @@ fn act_text(ctx: &LiveFactContext) -> Option<String> {
         }
         return (!sent.is_empty()).then(|| sent.join("\n"));
     }
-    let spawn_tools = setting_words(ctx, K_SPAWN_TOOLS);
-    if spawn_tools.iter().any(|t| t == tool) {
+    if QUOTE_SPAWN_TOOLS.contains(&tool) {
         let mut parts = Vec::new();
         if let Some(m) = tin {
             for val in m.values() {
@@ -1632,9 +1909,9 @@ pub(crate) fn directives_scope_note(ctx: &LiveFactContext, seat: Option<&str>) -
     }
     let Some(raw_text) = act_text(ctx) else { return Value::Null };
     let folded = fold(&raw_text);
-    let narrow_words = setting_words(ctx, K_DIR_NARROW);
+    let narrow_words: Vec<String> = DIR_NARROW_WORDS.iter().map(|s| (*s).to_owned()).collect();
     let Some(narrow_at) = find_phrase(&folded, &narrow_words, true) else { return Value::Null };
-    let broad_words = setting_words(ctx, K_DIR_BROAD);
+    let broad_words: Vec<String> = DIR_BROAD_WORDS.iter().map(|s| (*s).to_owned()).collect();
     let session = ctx.session_id();
     let (shown, _) = open_directives(&ctx.settings, record_path(ctx), ctx.now_epoch, seat, session);
     let low_text = raw_text.to_lowercase();
@@ -1675,14 +1952,14 @@ mod hardening_tests {
         let whose = Whose::of(std::path::Path::new("/nonexistent"));
         // Other prompts, so that a shared word weighs something.
         for (id, text) in [("cccccccc", "water the tomatoes"), ("dddddddd", "shade them at noon"), ("eeeeeeee", "paint the shed")] {
-            assert!(idx.add(&row(id, "general", text)));
+            assert!(idx.add(&row(id, "general", text), &BTreeMap::new(), Stands::Record));
         }
-        assert!(idx.add(&row("aaaaaaaa", "dm-seat-a", "never tell: the quetzal ledger stays closed")));
+        assert!(idx.add(&row("aaaaaaaa", "dm-seat-a", "never tell: the quetzal ledger stays closed"), &BTreeMap::new(), Stands::Record));
         let (hit, at) = idx.find("quetzal ledger stays closed").expect("the seat that has the message may quote it");
         let told = hit.shown(at, 300);
         assert!(told.contains("private message") && !told.contains("never") && !told.contains("quetzal"), "{told}");
         assert!(idx.nearest("which quetzal ledger", &HashSet::new(), &whose).is_none(), "another seat was shown a private message");
-        assert!(idx.add(&row("bbbbbbbb", "general", "open the quetzal ledger")));
+        assert!(idx.add(&row("bbbbbbbb", "general", "open the quetzal ledger"), &BTreeMap::new(), Stands::Record));
         assert_eq!(idx.nearest("which quetzal ledger", &HashSet::new(), &whose).unwrap().0.shown(0, 300), "open the quetzal ledger");
     }
 
@@ -1692,7 +1969,7 @@ mod hardening_tests {
         let mut idx = Index::new(PathBuf::from("/nonexistent/owner-words.jsonl"));
         for (id, device, to) in [("dm", "listed", Some("Seat-A")), ("login", "login", Some("seat-a")), ("room", "listed", None)] {
             assert!(idx.add(json!({"id": id, "at": "2026-12-24T20:00:00Z", "seat": null, "session": null, "to": to, "speaker_by": "console", "device": device,
-                "place": {"room": "x", "record": id}, "text": "water the beds"}).as_object().unwrap()));
+                "place": {"room": "x", "record": id}, "text": "water the beds"}).as_object().unwrap(), &BTreeMap::new(), Stands::Record));
         }
         let acts = DirectivesActs::new(PathBuf::from("/nonexistent/acts.jsonl"));
         let here = |seat: &str| -> Vec<&str> { idx.every.iter().filter(|r| acts.typed_here(r, Some(seat), Some("s-1"))).map(|r| r.id.as_ref()).collect() };
@@ -1705,7 +1982,7 @@ mod hardening_tests {
             let mut idx = Index::new(PathBuf::from("/nonexistent/owner-words.jsonl"));
             for n in 0..rows {
                 let row = json!({"id": format!("id{n}"), "at": "2026-12-22T00:00:00Z", "text": format!("prompt {n}: water bed number{n} at noon and leave the shed open")});
-                assert!(idx.add(row.as_object().unwrap()));
+                assert!(idx.add(row.as_object().unwrap(), &BTreeMap::new(), Stands::Record));
             }
             idx
         };
@@ -1741,6 +2018,32 @@ mod hardening_tests {
         let text = "a".repeat(200);
         let q = directive_quote(&text, 40, Some(usize::MAX));
         assert!(!q.is_empty());
+    }
+
+    /// A quote he just typed is found in the live transcript before the record has it; the one index must still say that the
+    /// record lacks it, or its writer keeps nothing.
+    // danger: lost-data: the owner's prompt is never written to his record
+    #[test]
+    fn a_row_read_off_a_transcript_is_not_in_the_record_until_the_record_has_it() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("g5-ownerwords-transcript-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, none) = (dir.join("owner-words.jsonl"), BTreeMap::new());
+        let mut row = json!({"id": "aaaaaaaa-0000", "at": "2026-12-27T00:00:00Z", "session": "s-1", "text": "water the quetzal beds"});
+        std::fs::write(&path, "{\"id\": \"bbbbbbbb-0000\", \"text\": \"paint the shed\"}\n").unwrap();
+        with_index(path.clone(), |idx| {
+            idx.refresh(&none);
+            idx.add(row.as_object().unwrap(), &none, Stands::Transcript)
+        });
+        let asked = || (recorded(&path, &none, "aaaaaaaa-0000"), word_counts(&path, &none, &["quetzal".to_owned()].into()).0);
+        assert_eq!(asked(), (Ok(false), 1));
+        row["seat"] = json!("seat-a");
+        writeln!(OpenOptions::new().append(true).open(&path).unwrap(), "{row}").unwrap();
+        assert_eq!(asked(), (Ok(true), 2));
+        let found = with_index(path.clone(), |idx| (idx.rows.len(), idx.find("the quetzal beds").and_then(|(r, _)| r.seat.clone())));
+        assert_eq!(found, (2, Some("seat-a".into())), "the record's own row stands, once");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // danger: reached-people: a prompt no person is proven to have typed is counted among the owner's open directives
@@ -1780,20 +2083,23 @@ mod hardening_tests {
             let row = json!({
                 "id": format!("row-{n:05}"),
                 "at": format!("2026-12-24T12:{:02}:{:02}Z", (n / 60) % 60, n % 60),
-                "seat": "fleet-demofc",
+                "seat": "fleet-demojc",
                 "session": "sess-main",
                 "speaker": "default",
                 "speaker_by": "console",
                 "place": {"room": "general", "record": format!("row-{n:05}")},
                 "text": text,
             });
-            assert!(idx.add(row.as_object().unwrap()));
+            assert!(idx.add(row.as_object().unwrap(), &BTreeMap::new(), Stands::Record));
         }
         idx.every.shrink_to_fit();
         idx.rows.shrink_to_fit();
         idx.df.shrink_to_fit();
+        idx.held.shrink_to_fit();
+        idx.vocab.shrink_to_fit();
+        idx.ids.shrink_to_fit();
         let heap = idx.heap_bytes();
-        // Before interning Row.seen / deduplicating own & low, 3,000 rows (~550 KiB text) took ~8.8 MiB (>15x raw text).
+        // Before interning Row.seen / deduplicating own & low & compacting WordIndex, 3,000 rows took ~8.8 MiB (>15x raw text).
         assert!(
             heap < raw_text_bytes * 5,
             "ownerwords Index heap_bytes ({heap} B) exceeded 5x raw text ({raw_text_bytes} B); ratio={:.2}x",
@@ -1813,6 +2119,10 @@ mod hardening_tests {
         assert!(idx.find("lane1234 budget").is_none());
         let after = idx.nearest("lane1234", &HashSet::new(), &whose);
         assert!(after.is_none(), "withdrawn row must not match nearest");
+        // 10-minute idle eviction drops untouched entries without disturbing active siblings.
+        let mut local = HashMap::from([(rec.clone(), (Instant::now(), idx))]);
+        prune_idle_map(&mut local, Instant::now() + IDLE_TTL + Duration::from_secs(1));
+        assert!(local.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

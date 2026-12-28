@@ -53,6 +53,14 @@ fn is_valid_release_name(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// What the sender of a row is told of a recipient that is down. A row that quotes the owner comes from a seat that
+/// passes his words on; it reads out what stands here, and it once tried to start the other seat itself, so it is
+/// told the one thing it can say to him.
+fn down_line(seat: &str, state: &str, when: &str, verb: &str, relays: bool) -> String {
+    let then = if relays { "they read it when they are awake".into() } else { format!("relaunch: fleet seat {verb} {seat}") };
+    format!("RECIPIENT DOWN: {seat} {state} since {when}; {then}")
+}
+
 impl ChatDuty {
     pub const WAIT_SHARE_MS: u64 = 27_000;
 
@@ -246,11 +254,12 @@ impl ChatDuty {
                 },
             };
             let verb = if saved == Some(false) { "spawn" } else { "resume" };
-            out.push(format!("RECIPIENT DOWN: {seat} {state} since {when}; relaunch: fleet seat {verb} {seat}"));
+            out.push(down_line(&seat, &state, &when, verb, stored.contains_key(crate::ownerproof::FIELD)));
         }
         out
     }
 
+    /// `chat.pending`: what the seat owes, its sent rows as one line (`outbound` lists them), or a withdraw of some of those.
     pub(crate) fn op_pending(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let me = resolve_seat(call)?;
         let req = call.request;
@@ -302,13 +311,17 @@ impl ChatDuty {
             });
         }
         let auth = crate::duty::pending_seat_owed(self, &me, &seat, call)?;
-        let lines = view.render_authorized(&auth);
-        let (lines, omitted) = crate::readop::fit(
+        let outbound = req.get("outbound").and_then(Value::as_bool).unwrap_or(false);
+        let mut lines = view.render_authorized(&auth, outbound);
+        // `fit` leaves off the front: the owed rows stand there unless the sent list was asked for, so then cut the end.
+        if !outbound { lines.reverse(); }
+        let (mut lines, omitted) = crate::readop::fit(
             lines,
             self.settings
                 .usize("fleetd.max_response_bytes")
                 .saturating_sub(4096),
         );
+        if !outbound { lines.reverse(); }
         let mut out = crate::readop::answer(lines, Vec::new(), 0);
         out.insert("omitted".into(), json!(omitted));
         // The clocks of the asks this seat sent (crate::reach): each review ask's wait and each row not yet seen past chat.reach_s.
@@ -330,22 +343,10 @@ impl ChatDuty {
         };
         let note = text("note")?;
         let session = text("session")?;
-        let for_others = args.iter().any(|a| a == crate::ackbreakglass::FLAG);
-        let (lines, notes, rc) = if for_others {
-            let clean: Vec<String> = args.into_iter().filter(|a| a != crate::ackbreakglass::FLAG).collect();
-            let ctx = crate::ackbreakglass::CallerContext { name: seat.clone(), principal_id: call.caller_text("principal_id").map(str::to_string),
-                seated: call.caller_text("seat_id").is_some_and(|s| !s.trim().is_empty()),
-                public_key_hex: call.caller_text("public_key_hex").map(str::to_string) };
-            let hooks = crate::ackbreakglass::DefaultHooks { store: &self.store };
-            crate::ackbreakglass::serve(&self.store, &self.settings, &ctx, &clean, note, session, &hooks)
-        } else {
-            let store = self.store_for(call);
-            let acker = crate::ackop::Acker { store: &store, settings: &self.settings };
-            acker.render_with(&args, &seat, note, session, Some(&self.wake), None)
-        };
-        if rc == 0 && for_others {
-            self.wake.notify();
-        } else if rc == 0 {
+        let store = self.store_for(call);
+        let acker = crate::ackop::Acker { store: &store, settings: &self.settings };
+        let (lines, notes, rc) = acker.render_rows(&args, &seat, note, session, Some(&self.wake), None, self.rows.as_deref());
+        if rc == 0 {
             self.wake.notify_seat(crate::roster::aliases_for(&self.store, &seat));
         }
         Ok(Value::Object(crate::readop::answer(lines, notes, rc)))
@@ -472,7 +473,7 @@ impl ChatDuty {
         let sym = row.get("react").and_then(Value::as_str).unwrap_or(&expanded);
         let mut notes = Vec::new();
         let (acked, ack_note) = if !un && !no_ack {
-            match acker.ack_on_react(&room, &target, sym, &seat, session, &evidence, Some(&self.wake)) {
+            match acker.ack_on_react(&room, &target, sym, &seat, session, &evidence, Some(&self.wake), self.rows.as_deref()) {
                 Ok(res) => {
                     if let Some(w) = res.warn { notes.push(w); }
                     (res.acked, res.note)
@@ -605,7 +606,7 @@ impl ChatDuty {
                 ),
             },
         };
-        let kind = (settings.text("chat.wait_takeover") != "seat").then(|| if follow { "follow" } else { "once" }.to_string());
+        let kind = Some(if follow { "follow" } else { "once" }.to_string());
         let fence = authority.filter(|_| !follow).map(|a| WaitFence::for_caller(&self.store, a)).transpose()?.flatten();
         let session = fence.as_ref().map(|f| f.session.clone()).or(session);
         if let Some(doc) = session.as_deref().and_then(|s| fleetd_seats::foldswitch::keeper_of(&self.store.global_dir, &seat, s)) {
@@ -613,7 +614,7 @@ impl ChatDuty {
         }
         let req = WaitRequest {
             seat, session, primary, ambient, follow, kind, token, release, hold_ms,
-            pid, start, rings_max: settings.usize("chat.wait_rings_max").max(1),
+            pid, start, rings_max: crate::settings::WAIT_RINGS_MAX,
         };
         if let Some(why) = crate::look::rest_refusal(&self.store, &req.seat, crate::readop::now_epoch_f64()) {
             return Err(Refusal::with("resting", why));
@@ -710,7 +711,8 @@ impl ChatDuty {
         crate::beacons::end_wait(&self.store.global_dir, &req.seat, pid, how, now).map_err(map_err)?;
         if how == "superseded" {
             let why = Some("a newer wait of this seat took over");
-            crate::beacons::record_stopped(&self.store.global_dir, &req.seat, pid, how, why, None, &[], now).map_err(map_err)?;
+            // A superseded wait proves nothing about the seat's program: no `gone_at` stamp.
+            crate::beacons::record_stopped(&self.store.global_dir, &req.seat, pid, how, why, None, &[], now, None).map_err(map_err)?;
         }
         Ok(())
     }
@@ -719,7 +721,9 @@ impl ChatDuty {
     pub(crate) fn op_rung(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let seat = resolve_seat(call)?;
         let ring = req_str(call.request, "ring")?;
-        let moved = self.wake.rung(&self.store_for(call), &seat, ring).map_err(map_err)?;
+        let agy = self.seat_side().is_some_and(|s| fleetd_seats::recipe::arm_names(&s.record(&seat)).iter().any(|n| n == "agy"));
+        let (store, wake) = (self.store_for(call), &self.wake);
+        let moved = if agy { wake.rung_handed(&store, &seat, ring, true) } else { wake.rung(&store, &seat, ring) }.map_err(map_err)?;
         Ok(json!({ "moved": moved, "ring": ring }))
     }
 
@@ -768,19 +772,6 @@ impl ChatDuty {
         Ok(json!({ "seat": seat, "release": release, "waits": waits }))
     }
 
-    pub(crate) fn op_rapid_wait(&self, call: &Call<'_>) -> Result<Value, Refusal> {
-        let seat = resolve_seat(call)?;
-        let invalid = || Refusal::with("invalid_request", "chat.rapid_wait: a room, and hold_ms a count");
-        let room = call.request.get("room").and_then(Value::as_str).filter(|r| !r.is_empty()).ok_or_else(invalid)?;
-        let held = match call.request.get("hold_ms") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or_else(invalid)?),
-        };
-        let label = call.request.get("client").and_then(|c| c.get("label")).and_then(Value::as_str).filter(|l| !l.is_empty());
-        let (lines, notes, rc) = meld::rapid_wait(&self.store, &self.settings, &self.wake, &seat, label, room, held, call.deadline);
-        Ok(Value::Object(crate::readop::answer(lines, notes, rc)))
-    }
-
     /// `chat.rows`: raw room-row feed past an anchor ID with DM-lane isolation and byte budget.
     pub(crate) fn op_rows(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let seat = resolve_seat(call)?;
@@ -794,7 +785,7 @@ impl ChatDuty {
                     "chat.rows requires rooms: {room: after_id_or_null}",
                 )
             })?;
-        let rooms_max = self.settings.usize("chat.rows_rooms_max");
+        let rooms_max = crate::settings::ROWS_ROOMS_MAX;
         if rooms_obj.len() > rooms_max {
             return Err(Refusal::with(
                 "invalid_request",
@@ -802,8 +793,8 @@ impl ChatDuty {
             ));
         }
         let page_bytes = opt_usize(call.request, "page_bytes")?
-            .unwrap_or(self.settings.usize("chat.rows_page_bytes"))
-            .max(self.settings.usize("chat.rows_page_floor_bytes"));
+            .unwrap_or(crate::settings::ROWS_PAGE_BYTES)
+            .max(crate::settings::ROWS_PAGE_FLOOR_BYTES);
         let marks = call.request.get("redacted").and_then(Value::as_object);
         let own_lanes = crate::readop::own_dm_lanes(&self.store, &seat);
 
@@ -964,7 +955,7 @@ impl ChatDuty {
         };
         let sub = BlockSubmission { room, seat, author, tree, text, key, project, repo, agreement_v, patch };
         agreement::validate_block_submission_coded(&ctx, &sub).map_err(|(c, m)| Refusal::with(c, m))?;
-        let reply = agreement::submit_block_with(&self.store, &self.root, &ctx, &sub, Some(self.agreement_publisher())).map_err(map_err)?;
+        let reply = agreement::submit_block_with(&self.store, &self.root, &ctx, &sub).map_err(map_err)?;
         if let Some(key) = &sub.key {
             let mut fields = Map::new();
             for (k, v) in [("room", json!(sub.room)), ("author", json!(sub.author)), ("tree", json!(sub.tree)), ("block", json!(sub.text)), ("key", json!(key))] {
@@ -992,7 +983,7 @@ impl ChatDuty {
             project_id: call.caller_text("project_id"),
             repo_id: call.caller_text("repo_id"),
         };
-        let reply = agreement::room_agreement_with(&self.store, &self.root, &ctx, room, Some(self.agreement_publisher())).map_err(map_err)?;
+        let reply = agreement::room_agreement_with(&self.store, &self.root, &ctx, room).map_err(map_err)?;
         serde_json::to_value(&reply).map_err(|e| Refusal::with("internal_error", e.to_string()))
     }
 

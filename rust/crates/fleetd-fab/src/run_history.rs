@@ -18,14 +18,13 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-/// `placement.run_history_max_bytes`: the most memory the finished runs may take, the oldest going first past it. It is the
+/// The most memory the finished runs may take, the oldest going first past it. It is the
 /// guard against a flood of kinds, not the rule: about 14,000 runs, a day of them, take about 7 MB.
-pub(crate) const RUN_HISTORY_MAX_BYTES: &str = "placement.run_history_max_bytes";
-const DEFAULT_RUN_HISTORY_MAX_BYTES: u64 = 16 << 20;
+const RUN_HISTORY_MAX_BYTES: u64 = 16 << 20;
 /// How long a finish reads a run: a day and a quarter, so that a kind that runs once a day finds its last run. Replayed over
 /// 60 h, the newest 512 runs of everything against this: 830 against 656 minutes lost to a box that was not the quickest.
 const FINISH_KEPT_MS: u64 = 30 * 3_600_000;
-/// How many half-lives (placement.measured_speed_half_life_s) a comparison is kept for: past them it weighs under 1/16.
+/// How many half-lives (MEASURED_SPEED_HALF_LIFE_S) a comparison is kept for: past them it weighs under 1/16.
 const SPEED_HALF_LIVES: u64 = 4;
 /// The newest runs of a program family read on one node. A family pools every kind of its program, thousands of runs, and
 /// stands in only for a kind with too few of its own.
@@ -42,12 +41,12 @@ impl Keep {
         let live = |key: &str| snap.settings.get(key).or_else(|| config.extra.get(key)).and_then(Value::as_u64);
         let count = |key: &str, set: usize| live(key).and_then(|n| usize::try_from(n).ok()).unwrap_or(set);
         Self {
-            age_ms: learned_fresh_ms(config, snap).max(FINISH_KEPT_MS).max(config.measured_speed_half_life_s.saturating_mul(1000 * SPEED_HALF_LIVES)),
-            per_node: config.finish_runs_kept
+            age_ms: learned_fresh_ms(config, snap).max(FINISH_KEPT_MS).max(crate::MEASURED_SPEED_HALF_LIFE_S * 1000 * SPEED_HALF_LIVES),
+            per_node: crate::FINISH_RUNS_KEPT
                 .max(count("placement.learned_claim_runs", config.book_policy.learned_claim_runs))
                 .max(count("placement.finish_runs_min", config.finish_runs_min))
                 .max(count(crate::light_node::CLASS_RUNS_MIN_KEY, crate::light_node::DEFAULT_CLASS_RUNS_MIN as usize)).max(1),
-            max_bytes: live(RUN_HISTORY_MAX_BYTES).unwrap_or(DEFAULT_RUN_HISTORY_MAX_BYTES),
+            max_bytes: RUN_HISTORY_MAX_BYTES,
         }
     }
 }
@@ -56,10 +55,6 @@ impl Keep {
 pub(crate) fn learned_fresh_ms(config: &FabConfig, snap: &StoreSnapshot) -> u64 {
     snap.settings.get(LEARNED_CLAIM_PRIOR_FRESH_S).or_else(|| config.extra.get(LEARNED_CLAIM_PRIOR_FRESH_S)).and_then(Value::as_u64)
         .unwrap_or(DEFAULT_LEARNED_CLAIM_PRIOR_FRESH_S).max(1).saturating_mul(1000)
-}
-
-pub(crate) fn validate(key: &str, v: &Value) -> Result<(), String> {
-    if v.as_u64().is_some_and(|n| n > 0) { Ok(()) } else { Err(format!("policy.{key} must be a whole number of bytes >= 1")) }
 }
 
 #[derive(Debug)]

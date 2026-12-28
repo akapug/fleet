@@ -347,9 +347,9 @@ struct Families<'a> {
 }
 
 impl Families<'_> {
-    /// Whether `seat` leads a project (its register `role`): a front door hands reviews out and reads none carried to it.
-    fn leads(&self, seat: &str) -> bool {
-        self.records.and_then(|r| r.get(&fold(seat))).and_then(|r| r.get("role")).and_then(Value::as_str).is_some_and(|r| r.eq_ignore_ascii_case("lead"))
+    /// Whether `seat` leads its project: a front door hands reviews out and reads none carried to it.
+    fn leads(&self, global: &Path, seat: &str) -> bool {
+        self.records.and_then(|r| r.get(&fold(seat))).is_some_and(|r| fleetd_seats::duty::leads(global, seat, r))
     }
 
     fn of(&self, seat: &str) -> Option<String> {
@@ -404,15 +404,20 @@ fn asleep_candidate(states: &BTreeMap<String, String>, name: &str) -> bool {
     states.get(&fold(name)).is_some_and(|st| !AWAKE.iter().any(|w| w.eq_ignore_ascii_case(st.trim())))
 }
 
+/// Seconds a pane-woken seat gets to open a turn after a wake line is typed before lead notice (prior default `beacons.pane_answer_s`).
+pub const PANE_ANSWER_S: f64 = 1800.0;
+/// Seconds an [ACT]/[ASK] may stand seen-unanswered before one redelivery line is typed into the seat's pane (prior default `beacons.a2a_redeliver_s`).
+pub const A2A_REDELIVER_S: i64 = 300;
+
 /// THE TYPED LINE THAT OPENED NO TURN. A Claude Code pane takes a line whatever stands in it as far as the host
 /// says, and a ring moves its cursor, so a seat at a page nobody recorded read reached and covered, and only the
-/// asker heard, an hour later. An [ACT] the sweep typed, still owed, with no turn opened `beacons.pane_answer_s`
-/// after it, is told to the seat's lead once. A hookless seat is the beacon census's (`beaconcensus::pane_reach`,
-/// the same bar). A seat held or resting on purpose is not told of, and its time starts again when the hold ends; a
+/// asker heard, an hour later. An [ACT] the sweep typed, still owed, with no turn opened [`PANE_ANSWER_S`] after
+/// it, is told to the seat's lead once. A hookless seat is the beacon census's (`beaconcensus::pane_reach`, the
+/// same bar). A seat held or resting on purpose is not told of, and its time starts again when the hold ends; a
 /// turn clock that does not read proves nothing.
-fn no_turn_notes(store: &ChatStore, settings: &Settings, latch: &mut Map<String, Value>, now: f64, seams: &dyn crate::deafwake::Seams) -> usize {
+fn no_turn_notes(store: &ChatStore, _settings: &Settings, latch: &mut Map<String, Value>, now: f64, seams: &dyn crate::deafwake::Seams) -> usize {
     use fleetd_seats::{state, walldoor::{wall_state, Records, WallState}};
-    let bar = settings.number("beacons.pane_answer_s");
+    let bar = PANE_ANSWER_S;
     let (mut told, mut states) = (0, BTreeMap::new());
     for (key, held) in latch.iter_mut() {
         let Some(at) = held["at"].as_f64().filter(|at| now - at >= bar) else { continue };
@@ -703,7 +708,6 @@ fn compute_clocks(
                         if !hold {
                             let room_slug = room.get_or_insert_with(|| slug(&owe.room));
                             out.reach_overdue.push(json!({
-                                "quiet": quiet_row(store, settings, &owe.row, &owe.room, &cf),
                                 "id": owe.rid, "room": room_slug.as_str(), "from": from, "seat": shown, "age_s": age_s, "threshold_s": reach_s,
                                 "mechanism": mechanism_with(settings, roster::seat_row(&shown, rows), &shown), "text": text,
                             }));
@@ -714,15 +718,6 @@ fn compute_clocks(
         }
     }
     out
-}
-
-/// Whether the reach clock leaves a row the doorbell holds as quiet (`doorbell::record`): it asks the seat nothing and
-/// does not bear the owner's name. The name, proven or not, only orders and wakes; it gives no authority.
-fn quiet_row(store: &ChatStore, settings: &Settings, row: &Map<String, Value>, room: &str, seat: &str) -> bool {
-    let names: Vec<String> = roster::aliases_for(store, seat).into_iter().collect();
-    settings.int("chat.wake_coalesce_s") > 0
-        && !crate::needs_act::bears_owner_name(row, &crate::needs_act::owner_names(settings))
-        && crate::needs_act::asks_nothing(settings, row, room, &names)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -738,7 +733,7 @@ fn compute_clocks_swept(
 ) -> Clocks {
     let (reroute_s, reach_s) = (settings.int("chat.review_reroute_s").max(0), settings.int("chat.reach_s").max(0));
     let max_age_s = settings.int("chat.reach_max_age_s").max(0);
-    let answer_s = settings.int("beacons.a2a_redeliver_s").max(0);
+    let answer_s = A2A_REDELIVER_S;
     let owners = crate::needs_act::owner_names(settings);
     let known_answer_since = latch.get(ANSWER_SINCE).and_then(|v| v["at"].as_f64());
     let mut out = Clocks {
@@ -770,6 +765,7 @@ fn compute_clocks_swept(
             let maybe_reach_eligible = !owe.frm.trim().is_empty()
                 && !owe.frm.eq_ignore_ascii_case(ASK_CLOSE)
                 && !owe.closed_meld_outcome
+                && !owe.room_meld_closed
                 && !(owe.declared_fyi_only && !owners.iter().any(|o| o.eq_ignore_ascii_case(&owe.frm)));
             let can_reach_or_unanswered = reach_s > 0
                 && age_s >= reach_s as f64
@@ -828,7 +824,7 @@ fn compute_clocks_swept(
                     }));
                 }
             }
-            if reach_s > 0 && age_s >= reach_s as f64 && !latch.contains_key(&format!("{}:{}", owe.rid, fold(&shown))) {
+            if reach_s > 0 && age_s >= reach_s as f64 && !owe.room_meld_closed && !latch.contains_key(&format!("{}:{}", owe.rid, fold(&shown))) {
                 let eligible = *reach.get_or_insert_with(|| reach_eligible(settings, &row));
                 if !eligible {
                     continue;
@@ -853,7 +849,6 @@ fn compute_clocks_swept(
                     if !crate::deliverable::hold_row(settings, &row, &owe.room, &names) {
                         let room_slug = room.get_or_insert_with(|| slug(&owe.room));
                         out.reach_overdue.push(json!({
-                        "quiet": quiet_row(store, settings, &row, &owe.room, &cf),
                             "id": owe.rid, "room": room_slug.as_str(), "from": from, "seat": shown, "age_s": age_s, "threshold_s": reach_s,
                             "mechanism": mechanism_with(settings, roster::seat_row(&shown, rows), &shown), "text": text,
                         }));
@@ -895,6 +890,7 @@ fn compute_clocks_for_sender(
         if !owe.is_review_ask {
             if !past_reach
                 || owe.closed_meld_outcome
+                || owe.room_meld_closed
                 || owe.frm.eq_ignore_ascii_case(ASK_CLOSE)
                 || (owe.declared_fyi_only && !sender_is_owner)
             {
@@ -934,12 +930,11 @@ fn compute_clocks_for_sender(
                     "queue_position": place, "text": text,
                 }));
             }
-            if past_reach {
+            if past_reach && !owe.room_meld_closed {
                 let eligible = *reach.get_or_insert_with(|| reach_eligible(settings, &row));
                 if eligible && !reached_meta(store, &owe.room, owe.dev, owe.ino, owe.end, &shown, &mut caches) {
                     let room_slug = room.get_or_insert_with(|| slug(&owe.room));
                     out.reach_overdue.push(json!({
-                        "quiet": quiet_row(store, settings, &row, &owe.room, &cf),
                         "id": owe.rid, "room": room_slug.as_str(), "from": from, "seat": shown, "age_s": age_s, "threshold_s": reach_s,
                         "mechanism": mechanism_with(settings, roster::seat_row(&shown, rows), &shown), "text": text,
                     }));
@@ -1050,7 +1045,7 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
     // A supersede latch (`supersede:<row>:<seat>`) lives as long as its ask, as the review latch does.
     latch.retain(|k, _| k == ANSWER_SINCE || k.starts_with(PAGE) || clocks.owed_keys.contains(["review:", "supersede:", REFUSED, UNREAD].iter().find_map(|p| k.strip_prefix(p)).unwrap_or(k)));
     // The answer clock's start: dated on its first pass, dropped while it is off.
-    let answer_since = if settings.int("beacons.a2a_redeliver_s") > 0 {
+    let answer_since = if A2A_REDELIVER_S > 0 {
         let known = latch.get(ANSWER_SINCE).and_then(|v| v["at"].as_f64());
         if known.is_none() {
             latch.insert(ANSWER_SINCE.into(), json!({"at": now, "act": "began"}));
@@ -1082,6 +1077,7 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
     // One reach wake per seat a pass, its oldest unseen row first: a seat behind on many rows is typed once a pass, not
     // once a row, and the next pass carries the next.
     let mut woke: BTreeSet<String> = BTreeSet::new();
+    let owners = crate::needs_act::owner_names(settings);
     for item in &clocks.reach_overdue {
         let (id, room, from, seat, text) = (
             item["id"].as_str().unwrap_or(""), item["room"].as_str().unwrap_or(""), item["from"].as_str().unwrap_or(""),
@@ -1097,7 +1093,9 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
             continue;
         }
         let held_s = settings.int("chat.pair_fyi_wake_window_s") as f64;
-        if item["quiet"] == true && item["age_s"].as_f64().is_some_and(|age| age < held_s) && parked(seat) {
+        if item["age_s"].as_f64().is_some_and(|age| age < held_s) && parked(seat) && !owners.iter().any(|o| o.eq_ignore_ascii_case(from))
+            && crate::doorbell::load(store, seat).is_ok_and(|st| st.unrung.iter().any(|e| truthy(e.get("fyi")) && e.get("id").and_then(Value::as_str) == Some(id)))
+        {
             continue;
         }
         if !woke.insert(fold(seat)) {
@@ -1133,7 +1131,8 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
         let rkey = format!("{REFUSED}{key}");
         let mut told = latch.get(&rkey).is_some_and(|v| v["told"].as_bool() == Some(true));
         let since = why.contains(fleetd_seats::host::BOX_UNKNOWN).then(|| latch.get(&rkey).and_then(|v| v["no_box_since"].as_f64()).unwrap_or(now));
-        if !told && since.is_none_or(|since| now - since >= settings.int("chat.reach_no_box_s") as f64) {
+        const REACH_NO_BOX_S: f64 = 600.0;
+        if !told && since.is_none_or(|since| now - since >= REACH_NO_BOX_S) {
             let at = seams.lead(seat).map(|l| format!("@{l} ")).unwrap_or_default();
             let note = format!("{at}{REACH} row {id} in #{room} from {from} has not reached {seat} in {age}s (chat.reach_s) and its wake was refused: {why}. It is tried again each pass until it goes in; {seat} stays reachable with {how}");
             told = seams.post(&note, &format!("reach:{id}:{}", fold(seat))).unwrap_or(false);
@@ -1192,10 +1191,13 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
     }
     save_latch(&path, &latch)?;
     let reroute_s = settings.int("chat.review_reroute_s").max(0);
-    let verdict_ends = settings.flag("chat.review_reroute_verdict_ends");
-    let busy_s = settings.int("chat.review_reroute_busy_s").max(0) as f64;
+    const REVIEW_REROUTE_VERDICT_ENDS: bool = true;
+    const REVIEW_REROUTE_BUSY_S: f64 = 3_600.0;
+    let verdict_ends = REVIEW_REROUTE_VERDICT_ENDS;
+    let busy_s = REVIEW_REROUTE_BUSY_S;
+    const REVIEW_REROUTE_NONE_TO_LEAD: bool = true;
     let cross_project = settings.flag("chat.review_reroute_cross_project");
-    let none_to_lead = settings.flag("chat.review_reroute_none_to_lead");
+    let none_to_lead = REVIEW_REROUTE_NONE_TO_LEAD;
     // The seats that lend lanes to every project: the pull's own fleet-wide list (fleetd-tasks custody.any_project_seats),
     // read here as the custody door reads it, so one list says which seats serve any project.
     let lenders: BTreeSet<String> = settings.lookup("custody.any_project_seats").and_then(|v| v.as_array().cloned()).unwrap_or_default()
@@ -1357,7 +1359,7 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
         let target = match &carried {
             Some((to, _)) => Some(to.clone()),
             None => reviewer(&rows, &families, authors, stalled, &active, states, &|name: &str| {
-                held(name) || families.leads(name) || !in_scope(name) || (routine && passed.borrow_mut().over(rations, name))
+                held(name) || !in_scope(name) || families.leads(store.fleet_global(), name) || (routine && passed.borrow_mut().over(rations, name))
             }),
         };
         let mut passed = passed.into_inner();

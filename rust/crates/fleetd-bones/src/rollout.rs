@@ -9,8 +9,8 @@
 //!
 //! Projection `rollout` (`fleet q rollout`, [`PROJECTION`]): folds `routes.counted` into [`RolloutState`]
 //! (`ops_passes::rollout`), and the query reports the count and its change over the
-//! window, the old counts by land, or UNKNOWN with why / stale / suspect past `sensors.counter_freshness_s`,
-//! `sensors.counter_min_observations` and `sensors.counter_stuck_s`.
+//! window, the old counts by land, or UNKNOWN with why / stale / suspect past the counter freshness,
+//! min-observations, and stuck bounds.
 
 use crate::clock::{Body, Ctx, Input, Mount, Outcome};
 use crate::ops_passes::rollout::{count, RolloutConfig, RolloutState, KEPT};
@@ -47,19 +47,29 @@ pub struct Knobs {
     pub stuck_s: f64,
 }
 
+/// Seconds between route-rollout counter ticks.
+const ROUTES_LOOK_S: f64 = 60.0;
+/// Window in minutes over which route-rollout compares main's old-route count.
+const ROUTES_WINDOW_MIN: f64 = 60.0;
+/// Route status values counted as old-generation in routes.json.
+const OLD_ROUTE_VALUES: &[&str] = &["old", "not-yet"];
+
+/// Seconds past which a counter observation reads stale.
+const COUNTER_FRESHNESS_S: f64 = 300.0;
+/// Minimum observations before judging a counter stuck.
+const COUNTER_MIN_OBSERVATIONS: usize = 3;
+/// Seconds without movement before judging a counter stuck.
+const COUNTER_STUCK_S: f64 = 172_800.0;
+
 impl Knobs {
-    pub fn of(s: &Settings) -> Knobs {
+    pub fn of(_s: &Settings) -> Knobs {
         Knobs {
-            look_s: s.num("bones.pulse.routes_look_s"),
-            window_s: s.num("bones.pulse.routes_window_min") * 60.0,
-            old_values: s.words("bones.pulse.old_route_values").into_iter().collect(),
-            freshness_s: s.num("sensors.counter_freshness_s"),
-            min_observations: s
-                .value("sensors.counter_min_observations")
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_usize("sensors.counter_min_observations")),
-            stuck_s: s.num("sensors.counter_stuck_s"),
+            look_s: ROUTES_LOOK_S,
+            window_s: ROUTES_WINDOW_MIN * 60.0,
+            old_values: OLD_ROUTE_VALUES.iter().map(|v| (*v).to_owned()).collect(),
+            freshness_s: COUNTER_FRESHNESS_S,
+            min_observations: COUNTER_MIN_OBSERVATIONS,
+            stuck_s: COUNTER_STUCK_S,
         }
     }
 
@@ -202,7 +212,7 @@ pub fn mount(bones: &Bones, lands: Lands, show: Show) -> Result<(), String> {
             inputs: Vec::new(),
             due_in: None,
             at_start: true,
-            doc: "old-generation routes on main's newest land and the land bones.pulse.routes_window_min before it, once per commit".into(),
+            doc: "old-generation routes on main's newest land and the land one window (60m) before it, once per commit".into(),
             body: Box::new(Tick { lands, show, old_values: BTreeSet::new(), counted: (BTreeMap::new(), VecDeque::new()) }),
         },
     )

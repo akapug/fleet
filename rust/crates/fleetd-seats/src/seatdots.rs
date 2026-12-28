@@ -36,15 +36,15 @@ use std::sync::Arc;
 pub const RECORD: &str = "seat-dots.json";
 /// The event every remedy and page is filed as.
 pub const EVENT: &str = "seat.dot";
-/// Seconds between two looks at the dots.
-pub const LOOK_KEY: &str = "seats.dot_look_s";
-/// The default of [`LOOK_KEY`]: two looks and the read between them fit in the five minutes a broken cell has to be told.
+/// Seconds between two looks at the dots: two looks and the read between them fit in five minutes.
 pub const LOOK_S: f64 = 120.0;
 /// The act's switch.
 pub const ENABLED_KEY: &str = "seats.dot_remedies";
 pub const UNREAD_TELL_KEY: &str = "seats.dot_unread_tell";
 /// Seconds a sign may stay unread after a start before the reader is told of; 0: such a sign is counted like any other.
 pub const FIRST_READ_KEY: &str = "seats.dots.first_read_s";
+/// Seconds a heard-from guest may run on out-of-step skills/rules before its keeper is paged.
+const OUT_OF_STEP_S: f64 = 7200.0;
 /// The default of [`FIRST_READ_KEY`].
 const FIRST_READ_S: f64 = 900.0;
 /// Who hears of a dot, or a stale binary, that its remedy did not move.
@@ -90,25 +90,23 @@ pub type Over<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
 /// Ack, in `to`'s DM, each open ask of this pass that `over` says is over, with its why.
 pub type CloseAsks = Arc<dyn Fn(&str, &Over<'_>) -> Result<(), String> + Send + Sync>;
 
-/// The seat a stuck dot or a stuck stale binary is paged to: its own setting, else the estate's lead, else the trunk keeper's
-/// escalation seat.
-fn page_seat(s: &crate::bodies::Setting) -> Option<String> {
-    crate::relaunchwatch::escalation_seat(s, &[PAGE_SEAT_KEY])
+fn page_seat(global: &Path, s: &crate::bodies::Setting) -> Option<String> {
+    crate::relaunchwatch::escalation_seat(global, s, &[PAGE_SEAT_KEY], crate::here!())
 }
 
 /// One [ACT] row to that seat, under `key`, which says it once: who was paged, or why nobody was.
-pub(crate) fn page(seams: &Seams, said: &str, key: &str) -> Result<String, String> {
-    let (Some(tell), Some(to)) = (&seams.tell, page_seat(&seams.setting)) else {
-        return Err(format!("no page target ({PAGE_SEAT_KEY}, seats.integrator_seat, tasks.trunk_keeper.escalation_seat) or no delivery is bound"));
+pub(crate) fn page(global: &Path, seams: &Seams, said: &str, key: &str) -> Result<String, String> {
+    let (Some(tell), Some(to)) = (&seams.tell, page_seat(global, &seams.setting)) else {
+        return Err(format!("no page target ({PAGE_SEAT_KEY}, the keeper of {}, seats.integrator_seat, tasks.trunk_keeper.escalation_seat) or no delivery is bound", crate::here!()));
     };
     tell(&to, &format!("[ACT] @{to} {said}"), key).map_err(|e| format!("page to {to} not delivered ({e})"))?;
     Ok(to)
 }
 
 /// One [FYI] row to that seat, under `key`.
-pub(crate) fn tell_recovered(seams: &Seams, said: &str, key: &str) -> Result<String, String> {
-    let (Some(tell), Some(to)) = (&seams.tell, page_seat(&seams.setting)) else {
-        return Err(format!("no page target ({PAGE_SEAT_KEY}, seats.integrator_seat, tasks.trunk_keeper.escalation_seat) or no delivery is bound"));
+pub(crate) fn tell_recovered(global: &Path, seams: &Seams, said: &str, key: &str) -> Result<String, String> {
+    let (Some(tell), Some(to)) = (&seams.tell, page_seat(global, &seams.setting)) else {
+        return Err(format!("no page target ({PAGE_SEAT_KEY}, the keeper of {}, seats.integrator_seat, tasks.trunk_keeper.escalation_seat) or no delivery is bound", crate::here!()));
     };
     tell(&to, &format!("[FYI] @{to} {said}"), key).map_err(|e| format!("word to {to} not delivered ({e})"))?;
     Ok(to)
@@ -202,7 +200,7 @@ impl Watch {
 
     fn look(&mut self, read: &DotsFn, now: f64) -> Result<Vec<Emitted>, String> {
         let s = self.seams.setting.clone();
-        let (tries, look_s) = (num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64, num(&s, LOOK_KEY, LOOK_S));
+        let (tries, look_s) = (num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64, LOOK_S);
         let unread_tell = on(&s, UNREAD_TELL_KEY);
         let path = self.duty.fleet_global().join(".state").join(RECORD);
         let (mut book, mut asks): (Map<String, Value>, Map<String, Value>) = match read_record(&path).map_err(|e| format!("{RECORD} {e}"))? {
@@ -330,6 +328,10 @@ impl Watch {
         }
         let mut told: Vec<(&Bad, &str, Option<&String>, String)> = Vec::new();
         let (guests, stuck): (Vec<&Bad>, Vec<&Bad>) = stuck.into_iter().partition(|dot| of_a_guest(&dot.dot));
+        // A member fetches new skills by itself: its keeper hears only of one heard from and out of step for this long.
+        let behind_s = OUT_OF_STEP_S;
+        let too_soon = |dot: &&Bad| dot.dot == CULTURE_SIGN && book[&format!("{}/{}", dot.seat, dot.dot)]["since"].as_f64().is_some_and(|at| now - at < behind_s);
+        let guests: Vec<&Bad> = guests.into_iter().filter(|dot| !too_soon(dot)).collect();
         for dot in guests {
             match self.tell_keeper(dot, now) {
                 Ok(to) => told.push((dot, "page", None, to)),
@@ -407,7 +409,7 @@ impl Watch {
         let why: Vec<String> = reasons.iter().map(|(why, dots)| format!("{}: {why}", dots.iter().cloned().collect::<Vec<_>>().join(", "))).collect();
         let body = format!("{} sign(s) of {} agent(s) on the Agents page have not been read once in {} minutes, so nothing is known of them. What did not read: {}",
                            due.len(), agents.len(), (first_read / 60.0).round(), why.join(" | "));
-        match page(&self.seams, &body, &format!("bones/seat-dots/unread/{}/{}", started as i64, now as i64)) {
+        match page(self.duty.fleet_global(), &self.seams, &body, &format!("bones/seat-dots/unread/{}/{}", started as i64, now as i64)) {
             Ok(_) => {
                 for (seat, dot) in due {
                     if let Some(unread) = self.never_read.get_mut(&seat).and_then(|never| never.get_mut(&dot)) {
@@ -439,11 +441,11 @@ impl Watch {
             .filter_map(|by| crate::lead::reached(global, self.duty.chat_dir(), &by, now))
             .find(other)
             .or_else(|| self.duty.lead_candidates(&record, &setting).into_iter().find(other))
-            .or_else(|| page_seat(&self.seams.setting))
+            .or_else(|| page_seat(global, &self.seams.setting))
             .ok_or_else(|| format!("{} has a sign and no keeper: nobody who let it in, no lead", dot.seat))?;
         let seat = &dot.seat;
         let (what, then) = if dot.dot == CULTURE_SIGN {
-            ("works by other skills than today's", "have it fetch them (`fleet-call culture tar`, or run its setup again)")
+            ("works by other skills than today's", "look what `fleet seat-sync` answers there")
         } else {
             ("is not heard from", "look whether its computer and its session are up")
         };
@@ -560,14 +562,14 @@ impl Watch {
                            stuck.len(), lines.join(" | "));
         let first = stuck[0];
         let key = format!("bones/seat-dots/stuck/{}/{}/{}/{}", first.seat, first.dot, entry(first)["since"].as_f64().unwrap_or(0.0) as i64, stuck.len());
-        let to = page(&self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) stay bad, and {why}", stuck.len()))?;
+        let to = page(self.duty.fleet_global(), &self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) stay bad, and {why}", stuck.len()))?;
         Ok(Paged { text: format!("[ACT] @{to} {body}"), to, key })
     }
 
     fn close_asks(&mut self, asks: &Map<String, Value>, book: &Map<String, Value>, gone: &BTreeMap<String, f64>) {
         let Some(close) = self.duty.ask_close().cloned() else { return };
         let mut tos: BTreeSet<String> = asks.values().filter_map(|a| a["to"].as_str().map(str::to_owned)).collect();
-        if let Some(to) = page_seat(&self.seams.setting) {
+        if let Some(to) = page_seat(self.duty.fleet_global(), &self.seams.setting) {
             tos.insert(to);
         }
         let mut failed = Vec::new();
@@ -587,7 +589,7 @@ impl Watch {
         let body = format!("{} sign(s) on the Agents page are held on purpose, not asked: {reason}: {}. Said again only when the reason changes.",
                            dots.len(), lines.join(", "));
         let since = book[&format!("{}/{}", dots[0].seat, dots[0].dot)]["since"].as_f64().unwrap_or(0.0) as i64;
-        tell_recovered(&self.seams, &body, &format!("bones/seat-dots/held/{}/{}/{since}/{reason}", dots[0].seat, dots[0].dot))
+        tell_recovered(self.duty.fleet_global(), &self.seams, &body, &format!("bones/seat-dots/held/{}/{}/{since}/{reason}", dots[0].seat, dots[0].dot))
     }
     /// ONE row for every previously-paged dot that returned to green on this look.
     fn page_recovered(&self, recovered: &[&Recovered]) -> Result<String, String> {
@@ -597,7 +599,7 @@ impl Watch {
         let body = format!("{} sign(s) on the Agents page are good again: {}", recovered.len(), lines.join(" | "));
         let first = recovered[0];
         let key = format!("bones/seat-dots/green/{}/{}/{}/{}", first.seat, first.dot, first.paged as i64, recovered.len());
-        tell_recovered(&self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) returned to green, and {why}", recovered.len()))
+        tell_recovered(self.duty.fleet_global(), &self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) returned to green, and {why}", recovered.len()))
     }
 }
 

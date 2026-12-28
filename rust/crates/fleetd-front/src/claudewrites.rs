@@ -92,14 +92,6 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn setting_f64(&self, key: &str) -> Option<f64> {
-        match self.setting(key)? {
-            SettingValue::Number(n) => n.as_f64().filter(|f| f.is_finite()),
-            SettingValue::String(s) => s.trim().parse().ok(),
-            _ => None,
-        }
-    }
-
     fn setting_str(&self, key: &str) -> Option<String> {
         match self.setting(key)? {
             SettingValue::String(s) => Some(s),
@@ -441,8 +433,8 @@ fn budget_floor(doc: &Py, ctx: &Ctx<'_>) -> Option<f64> {
     }
     let front: HashSet<String> = ctx.setting_str_list("skills.front")?.into_iter().collect();
     let rest = ctx.setting_str("skills.rest_listing")?;
-    let bundled = ctx.setting_i64("seatconfig.skill_listing_bundled_chars")?;
-    let headroom = ctx.setting_f64("seatconfig.skill_listing_headroom")?;
+    let bundled = fleetd_seats::harnesskeys::SKILL_LISTING_BUNDLED_CHARS;
+    let headroom = fleetd_seats::harnesskeys::SKILL_LISTING_HEADROOM;
     if let Some(cur) = doc.get("skillOverrides") {
         if !matches!(cur, Py::Null | Py::Object(_)) {
             return None;
@@ -844,7 +836,7 @@ const WRITERS: &[WriterDef] = &[
         key: "skillListingBudgetFraction",
         file: "settings.json",
         homes: Some("seatconfig.claude_homes"),
-        setting: Some("seatconfig.skill_listing_bundled_chars"),
+        setting: Some("skills.front"),
         why: "The skill-listing budget is sized from the shipped descriptions so the front's descriptions are not dropped.",
         reader: ReaderKind::PerHome(read_budget),
     },
@@ -980,7 +972,7 @@ const WRITERS: &[WriterDef] = &[
         file: "claude argv",
         homes: None,
         setting: Some("seat.launch_permission_mode"),
-        why: "Every fleet-launched seat starts with this permission mode; the default is bypassPermissions.",
+        why: "Every fleet-launched seat starts with this permission mode; the default is bypassPermissions, and dontAsk for a home that has not accepted its page.",
         reader: ReaderKind::Machine(read_permission),
     },
     WriterDef {

@@ -60,15 +60,15 @@ pub const GC_USAGE: &str = concat!(
     "  --only LIST (a file, one entry path a line) writes those rows of a finished dry pass as a manifest of their own and\n",
     "  prints its path and sha256: what a reviewer agrees to and --apply --manifest takes, when only part of a pass may go.\n",
     "  memory-gc is report-only and refuses --apply. seat-archive archives stopped seats idle past\n",
-    "  seats.archive_sweep.idle_days (a scheduled pass only reports while seats.archive_sweep.report_only is on).\n",
+    "  7 days (a scheduled pass only reports while seats.archive_sweep.report_only is on).\n",
     "  settings-lapse writes each --until dose whose deadline passed out of the fleet and fab overrides, back to the\n",
     "  value it replaced, one settings-changes ledger row a key.\n",
     "  orca-projects removes each Orca project whose folder is gone through Orca's own remove call (a scheduled pass\n",
     "  only reports unless seats.orca_prune_missing_projects is on; off reads nothing).\n",
     "  devin-stores counts each Devin session store's size, conversations and dead-unnamed-idle sessions once a day,\n",
-    "  read-only; past devin.stores.alarm_gb or devin.stores.dead_alarm one line goes to the store's seat lead; once a\n",
+    "  read-only; past 10 GB or 8 dead conversations one line goes to the store's seat lead; once a\n",
     "  month (devin.stores.clean_every_days) it makes a verified copy and deletes unnamed conversations idle\n",
-    "  devin.stores.clean_idle_days or more.\n",
+    "  30 days or more.\n",
     "  config-read walks the registered repos' shared `.git/config` and asks git whether it can still read it;\n",
     "  on failure it names the offending line to the repo's keeper.\n",
     "  his-asks keeps the file behind the console page of what the owner asked: `<global>/.state/his-asks.jsonl`,\n",
@@ -519,6 +519,8 @@ pub struct GcHome {
     /// his-asks' reader and devin-stores' owner push, handed in by the program above; a step without its own refuses.
     pub ask_route: Option<Arc<crate::his_asks::AskRouteFn>>,
     pub owner_push: Option<crate::devin_stores::OwnerPushDoor>,
+    /// his-asks' reader of which words were answered, handed in the same way.
+    pub answered: Option<Arc<crate::his_asks::AnsweredFn>>,
     pub proven: ProvenLedgers,
 }
 
@@ -539,6 +541,7 @@ impl GcHome {
             post: None,
             ask_route: None,
             owner_push: None,
+            answered: None,
             proven: load_proven(&fleet_global),
         }
     }
@@ -958,8 +961,8 @@ impl GcHome {
                 }
             }
             crate::devin_stores::STEP => {
-                // Daily read-only count (devin.stores.count_every_s) plus monthly clean with verified backup first
-                // (devin.stores.clean_every_days, devin.stores.clean_idle_days). `apply` persists, cleans when due,
+                // Daily read-only count (every 24h) plus monthly clean with verified backup first
+                // (devin.stores.clean_every_days, idle >= 30d). `apply` persists, cleans when due,
                 // and posts; a dry look recounts read-only and touches nothing.
                 let prev = self.step_record(crate::devin_stores::STEP).get("devin_stores").cloned();
                 if let Some(push) = &self.owner_push {
@@ -1014,7 +1017,7 @@ impl GcHome {
                 // it holds nothing, read the record of his words past its cursor, ask a different-family reader whether
                 // each new word is an ask, and set each row's state from the task that names its record.
                 if let Some(ask) = &self.ask_route {
-                    let got = crate::his_asks::run_at(&self.global, &self.chat_root, now, apply, settings, ask.as_ref());
+                    let got = crate::his_asks::run_at(&self.global, &self.chat_root, now, apply, settings, ask.as_ref(), self.answered.as_deref());
                     out.lines = got.lines;
                     // The rows themselves stay in the file: the pass record says only how many and how they stand.
                     out.extra.insert("rows".into(), json!(got.rows.len()));
@@ -1022,9 +1025,8 @@ impl GcHome {
                     out.extra.insert("added".into(), json!(got.added));
                     out.extra.insert("joined".into(), json!(got.joined));
                     out.extra.insert("restated".into(), json!(got.restated));
-                    if got.errors > 0 {
-                        out.error = Some(format!("{} of the his-asks pass did not read", got.errors));
-                    }
+                    out.extra.insert("registed".into(), json!(got.registed));
+                    out.error = (got.errors > 0).then(|| format!("{} of the his-asks pass did not read", got.errors)).or(got.unread);
                 } else {
                     out.error = Some("no reader (superfan::ask_route) was handed to this step: nothing read or written".into());
                 }

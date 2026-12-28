@@ -490,7 +490,7 @@ fn add_place(duty: &SeatsDuty, docs: &mut [&mut Value]) {
 }
 
 /// `fleet seat land-rate`'s usage.
-const LAND_RATE_USAGE: &str = "usage: fleet seat land-rate <seat> [--json]   (the seat's land share over land.seat_rate.window_s; under land.seat_rate.read_first_below it asks for another family's read first; always exits 0)";
+const LAND_RATE_USAGE: &str = "usage: fleet seat land-rate <seat> [--json]   (the seat's land share over the last 12 hours; under land.seat_rate.read_first_below it asks for another family's read first; always exits 0)";
 
 /// `fleet seat land-rate <seat> [--json]`: in one line the seat's land share over the window, and under the bar an
 /// ask to have another model family read the tip first. The share is the console's (fleetd-console

@@ -39,10 +39,6 @@ pub fn ask(by: &str, reason: Option<&str>, door: &str) -> Result<Force, String> 
     })
 }
 
-pub fn policy(allowed: &[String]) -> Vec<String> {
-    allowed.to_vec()
-}
-
 pub fn authorize(
     force: &Force,
     project: Option<&str>,
@@ -83,22 +79,6 @@ pub fn authorize(
         py_list(allowed),
         POLICY
     ))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn check(
-    by: &str,
-    reason: Option<&str>,
-    door: &str,
-    project: Option<&str>,
-    allowed: &[String],
-    lead: Option<&str>,
-    owner_names: &[String],
-    manage: bool,
-) -> Result<(Force, Option<String>), String> {
-    let force = ask(by, reason, door)?;
-    authorize(&force, project, allowed, lead, owner_names, manage)?;
-    Ok((force, lead.map(str::to_owned)))
 }
 
 pub fn notice(rec: &Value) -> String {

@@ -4,7 +4,7 @@ use crate::address;
 use crate::deliverable;
 use crate::delivery;
 use crate::names::{canonical, clip, recipient_matches, seat_label};
-use crate::pending::{ack_acts_shared, is_ask, recipients, record, Act, ASK_CLOSE};
+use crate::pending::{ack_acts, is_ask, recipients, record, Act, ASK_CLOSE};
 use crate::post;
 use crate::render::{ack_ids, launder, py_repr, truthy, Row};
 use crate::roster;
@@ -21,7 +21,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const USAGE: &str = "usage: fleet chat ack <id> [<id> ...] [done|blocked] [--reply ROWID|--sha SHA|--task ID] [--break-glass] [--note ...] [--seat S]  (a done on an [ACT] ask names its evidence; --note goes last, it takes the rest of the line)";
+const USAGE: &str = "usage: fleet chat ack <id> [<id> ...] [done|blocked] [--reply ROWID|--sha SHA|--task ID] [--note ...] [--seat S]  (a done on an [ACT] ask names its evidence; --note goes last, it takes the rest of the line)";
 const RELAY_USAGE: &str =
     "usage: fleet chat ack <rel-id|owner-directive-id> done --sha SHA|--task ID|--reply TEXT | reopen | slug WORD";
 const EVIDENCE: [(&str, &str); 3] = [("--reply", "reply"), ("--sha", "sha"), ("--task", "task")];
@@ -145,7 +145,7 @@ type Answer = (Vec<String>, Vec<String>, i64);
 fn rstr<'a>(m: &'a Row, k: &str) -> Option<&'a str> { m.get(k).and_then(Value::as_str) }
 fn rstr_or<'a>(m: &'a Row, k: &str, d: &'a str) -> &'a str { rstr(m, k).unwrap_or(d) }
 fn row_id(m: &Row) -> String { m.get("id").map(crate::render::py_str).unwrap_or_default() }
-fn short_id(s: &str) -> String { s.chars().take(8).collect() }
+pub(crate) fn short_id(s: &str) -> String { s.chars().take(8).collect() }
 
 fn err_ans(msg: impl Into<String>, usage: Option<&str>, rc: i64) -> Answer {
     let mut notes = vec![msg.into()];
@@ -170,7 +170,7 @@ pub fn recut_led_names(global_dir: &Path, seat: &str) -> Vec<String> {
         let Some(name) = fname.strip_suffix(".json") else {
             continue;
         };
-        let Some(doc) = fleetd_seats::foldswitch::read_cached(global_dir, name) else {
+        let Some(doc) = fleetd_seats::foldswitch::read(global_dir, name) else {
             continue;
         };
         if fleetd_seats::foldswitch::active(Some(&doc))
@@ -187,7 +187,7 @@ pub fn recut_led_names(global_dir: &Path, seat: &str) -> Vec<String> {
 /// `recut.old_labels`: active led names plus `<seat>.keeper` when a recut record proves the move.
 pub fn recut_old_labels(global_dir: &Path, seat: &str) -> Vec<String> {
     let mut names = recut_led_names(global_dir, seat);
-    if fleetd_seats::foldswitch::read_cached(global_dir, seat).is_some() {
+    if fleetd_seats::foldswitch::read(global_dir, seat).is_some() {
         names.push(keeper_name(seat));
     }
     names
@@ -215,7 +215,7 @@ fn hexrun(v: &str, lo: usize, hi: usize) -> bool {
 fn shape_ok(field: &str, v: &str) -> bool {
     match field {
         "reply" => hexrun(v, 6, 12),
-        "sha" => hexrun(v, 7, 40),
+        "sha" => hexrun(v, 7, 40) && !v.bytes().all(|b| b == b'0'),
         _ => fleetd_infra::taskid::row_id(v).is_some(),
     }
 }
@@ -550,13 +550,43 @@ pub fn tell_ask_state(
     Ok(inserted)
 }
 
-/// `ack.py _tell_asker`: post one keyed, signed `ask-close` machine row telling the asker their ask was closed with `words`.
-fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str, wake: Option<&WakePlane>) -> Option<String> {
+/// Every `task/N` `text` names.
+fn tasks_named(text: &str) -> BTreeSet<String> {
+    text.match_indices("task/")
+        .filter(|(at, _)| !text[..*at].ends_with(|c: char| c.is_ascii_alphanumeric()))
+        .filter_map(|(at, mark)| {
+            let n: String = text[at + mark.len()..].chars().take_while(char::is_ascii_digit).collect();
+            (!n.is_empty()).then(|| format!("{mark}{n}"))
+        })
+        .collect()
+}
+
+/// A done's proof as both ends read it: `words` is what the record holds, `said` says what each one is, `tasks` is the
+/// tasks it names, `read` whether every one could be read, and `note` the words sent with the done.
+struct Proof { words: String, said: String, tasks: BTreeSet<String>, read: bool, note: String }
+
+/// The sentence the asker is sent and the one who acks is answered with.
+fn close_sentence(seat: &str, ask: &Row, proof: &Proof) -> String {
+    let (seat, asked) = (seat_label(seat), tasks_named(rstr_or(ask, "text", "")));
+    let mut text = format!("{seat} closed your ask {}: {}; {seat} chose this proof", row_id(ask), proof.said);
+    if proof.read && !asked.is_empty() && asked.is_disjoint(&proof.tasks) {
+        let asked: Vec<String> = asked.into_iter().collect();
+        text.push_str(&format!(" (your ask names {}, this does not)", asked.join(", ")));
+    }
+    if !proof.note.is_empty() {
+        text.push_str(&format!("; its note: \"{}\"", proof.note));
+    }
+    text
+}
+
+/// `ack.py _tell_asker`: post one keyed, signed `ask-close` machine row telling the asker their
+/// ask was closed, and with what. Returns the sentence sent (none for a helper's row), or the warning on failure.
+fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, proof: &Proof, wake: Option<&WakePlane>) -> Result<Option<String>, String> {
     if crate::deliverable::is_helper_dm(ask) {
-        return None;
+        return Ok(None);
     }
     let (aid, asker) = (row_id(ask), rstr_or(ask, "from", ""));
-    let text = format!("{} closed your ask {aid}: {words}", seat_label(seat));
+    let (words, text) = (proof.words.as_str(), close_sentence(seat, ask, proof));
     let target_room = if room.starts_with(DM_PREFIX) { dm_room(asker) } else { room.to_string() };
     let res = (|| -> crate::error::Result<String> {
         let (seed, resolved, ts) = (crate::machinekey::ensure(&store.global_dir)?, store.resolve_dm_target(&target_room)?, now_ts());
@@ -588,9 +618,9 @@ fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str,
     match res {
         Ok(resolved) => {
             if let Some(plane) = wake { plane.notify_room(&resolved); }
-            None
+            Ok(Some(format!("fleet chat: @{} is told: {text}", launder(asker))))
         }
-        Err(exc) => Some(format!(
+        Err(exc) => Err(format!(
             "fleet chat: the ack of {} is recorded, but @{} was not told (ChatError: {}); tell them yourself",
             short_id(&aid), launder(asker), launder(&exc.to_string())
         )),
@@ -671,7 +701,7 @@ impl Acker<'_> {
             if let Some(v) = ev_get(ev, field).filter(|v| !shape_ok(field, v)) {
                 let what = match field {
                     "reply" => "a row id (hex, as fleet chat read prints it)",
-                    "sha" => "a commit sha (7-40 hex)",
+                    "sha" => "a commit sha (7-40 hex, not all zeros), or --task ID, --reply ROWID",
                     _ => "a task id (N, task/N or a project's own, as avo/N)",
                 };
                 return Err(format!("{flag} {} is not {what}", py_repr(&json!(v))));
@@ -718,6 +748,15 @@ impl Acker<'_> {
         &self, args: &[String], seat: &str, note: Option<&str>, session: Option<&str>,
         wake: Option<&WakePlane>, shadow: Option<&ShadowTap>,
     ) -> Answer {
+        self.render_rows(args, seat, note, session, wake, shadow, None)
+    }
+
+    /// [`Self::render_with`] with the task record a `--task` proof is described from.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_rows(
+        &self, args: &[String], seat: &str, note: Option<&str>, session: Option<&str>,
+        wake: Option<&WakePlane>, shadow: Option<&ShadowTap>, rows: Option<&crate::whose::RowReader>,
+    ) -> Answer {
         let relay = args.first().is_some_and(|a| a.starts_with("rel-"));
         let (args, evidence) = match evidence_flags(args) {
             Ok(got) => got,
@@ -752,7 +791,7 @@ impl Acker<'_> {
             Err(e) => return err_ans(format!("fleet chat: {e} — nothing was acked"), None, 1),
         };
         let state = states.first().copied().unwrap_or("done");
-        match self.ack_many(&tids, state, note, seat, session, evidence, wake, shadow) {
+        match self.ack_many(&tids, state, note, seat, session, evidence, wake, shadow, rows) {
             Err(e) => err_ans(format!("fleet chat: {e} — nothing was acked"), None, 1),
             Ok((results, skipped, told)) => self.lines(results, skipped, told, state, note, seat),
         }
@@ -762,6 +801,7 @@ impl Acker<'_> {
     fn ack_many(
         &self, tids: &[String], state: &str, note: Option<&str>, seat: &str, session: Option<&str>,
         evidence: EvidencePairs, wake: Option<&WakePlane>, shadow: Option<&ShadowTap>,
+        record: Option<&crate::whose::RowReader>,
     ) -> Result<(Vec<(String, Vec<Row>, Vec<String>, Vec<String>)>, Vec<Skip>, Vec<String>), String> {
         let mut note = note.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
         let scf = canonical(seat).unwrap_or_default();
@@ -837,13 +877,14 @@ impl Acker<'_> {
             let ids = asks.iter().map(|(_, m)| short_id(&row_id(m))).collect::<Vec<_>>().join(", ");
             return Err(format!("a done closes ONE [ACT] ask with its own evidence; this call names {} ({ids}): ack each with its own --reply/--sha/--task", asks.len()));
         }
-        let mut words = String::new();
+        let said = note.as_deref().map(|n| clip(&launder(n), 400)).unwrap_or_default();
         let evidence = if !evidence.is_empty() && state == "done" {
             self.checked_evidence(&evidence, &mine, &asks)?;
-            words = evidence_words(&evidence);
-            note = Some(format!("evidence: {words}{}", note.as_deref().map(|n| format!("; {n}")).unwrap_or_default()));
+            note = Some(format!("evidence: {}{}", evidence_words(&evidence), note.as_deref().map(|n| format!("; {n}")).unwrap_or_default()));
             evidence
         } else { Vec::new() };
+        // Read before any room lock: git and the task record answer outside it.
+        let proof = (!asks.is_empty() && !shadow.is_some_and(|s| s.dry_run)).then(|| Proof { note: said, ..self.proof(&evidence, &mine, record) });
         let delegated = delivery::delegate_marked(self.settings, self.store, session);
         let stamp: Option<String> = session.filter(|s| !s.is_empty() && !delegated).map(|s| short_id(&slug(s)));
         let (dry, mut out, mut told) = (shadow.is_some_and(|s| s.dry_run), Vec::new(), Vec::new());
@@ -851,7 +892,7 @@ impl Acker<'_> {
             let lock = self.store.room_lock(&room).map_err(|e| format!("the ack in #{room} was not recorded (the room stayed locked: {e}); nothing in that room was acked, retry"))?;
             let ids: Vec<String> = targets.iter().map(row_id).collect();
             let ((acts, _), legacy_acks) = (
-                ack_acts_shared(self.store, &room),
+                ack_acts(self.store, &room),
                 crate::span_index::legacy_ack_rows_for_ids_fast(self.store, &room, &ids)
                     .unwrap_or_default(),
             );
@@ -878,7 +919,11 @@ impl Acker<'_> {
                 for (ask_room, m) in &asks {
                     let aid = row_id(m);
                     if *ask_room == room && (fresh.contains(&aid) || already.contains(&aid)) {
-                        if let Some(warn) = tell_asker(self.store, seat, &room, m, &words, wake) { told.push(warn); }
+                        let Some(proof) = &proof else { continue };
+                        match tell_asker(self.store, seat, &room, m, proof, wake) {
+                            Ok(line) => told.extend(line.filter(|_| fresh.contains(&aid))),
+                            Err(warn) => told.push(warn),
+                        }
                     }
                 }
                 for (ask_room, m) in &blocked_asks {
@@ -908,6 +953,64 @@ impl Acker<'_> {
         Ok((out, skipped, told))
     }
 
+    /// What each evidence pair is, read once for the call: a commit by its subject, a task by its title and state, a
+    /// reply by its first words.
+    fn proof(&self, ev: &[(String, String)], mine: &[String], rows: Option<&crate::whose::RowReader>) -> Proof {
+        let quoted = |s: &str| format!("\"{}\"", clip(&launder(s.trim()), 80));
+        let (mut said, mut tasks, mut read) = (Vec::new(), BTreeSet::new(), true);
+        for (_, field) in EVIDENCE {
+            let Some(v) = ev_get(ev, field) else { continue };
+            said.push(match field {
+                "sha" => match crate::landing::message_of(&self.store.global_dir, self.settings, v) {
+                    Some(message) => {
+                        let subject = message.lines().next().unwrap_or("");
+                        let named = tasks_named(&message);
+                        let task = match named.iter().find(|t| !subject.contains(t.as_str())) {
+                            Some(t) => format!(" (names {t})"),
+                            None if named.is_empty() => " (names no task)".into(),
+                            None => String::new(),
+                        };
+                        tasks.extend(named);
+                        format!("sha {v} {}{task}", quoted(subject))
+                    }
+                    None => {
+                        read = false;
+                        format!("sha {v} (no project checkout here shows it)")
+                    }
+                },
+                "task" => {
+                    let id = task_named(v);
+                    tasks.insert(id.clone());
+                    match rows.and_then(|rows| rows(&id)) {
+                        Some(row) => {
+                            let text = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+                            let state = text("state").or_else(|| text("status")).unwrap_or("state unknown");
+                            format!("{id} {} ({})", quoted(text("title").unwrap_or("")), launder(state))
+                        }
+                        None => id,
+                    }
+                }
+                _ => {
+                    let seat_hint = mine.first().map(String::as_str).unwrap_or("");
+                    let row = crate::locate::locate_rows_for_seat(self.store, &[v.to_string()], "ack", seat_hint)
+                        .into_iter().next().and_then(Result::ok)
+                        .and_then(|(rid, room)| self.row_of(&rid, &room));
+                    match row {
+                        Some(row) => {
+                            tasks.extend(tasks_named(rstr_or(&row, "text", "")));
+                            format!("reply {v} {}", quoted(&row_words(&row)))
+                        }
+                        None => {
+                            read = false;
+                            format!("reply {v}")
+                        }
+                    }
+                }
+            });
+        }
+        Proof { words: evidence_words(ev), said: said.join(", "), tasks, read, note: String::new() }
+    }
+
     /// Validate evidence pairs (`reply`, `sha`, `task`) against the same shape and authorship checks as `chat.ack`.
     pub(crate) fn validate_evidence(&self, ev: &[(String, String)], seat: &str) -> Result<(), String> {
         let mine = mine_names(self.store, seat);
@@ -926,6 +1029,7 @@ impl Acker<'_> {
         session: Option<&str>,
         evidence: &[(String, String)],
         wake: Option<&WakePlane>,
+        rows: Option<&crate::whose::RowReader>,
     ) -> Result<ReactAck, String> {
         let mine = mine_names(self.store, seat);
         let (known, rfailed) = roster::roster_checked(self.store);
@@ -984,19 +1088,17 @@ impl Acker<'_> {
                 warn: None,
             });
         }
-        let (words, note_text) = if !evidence.is_empty() {
+        let note_text = if !evidence.is_empty() {
             self.checked_evidence(evidence, &mine, std::slice::from_ref(&(room.to_string(), target.clone())))?;
-            let w = evidence_words(evidence);
-            let n = format!("evidence: {w}; react {emoji}");
-            (w, n)
+            format!("evidence: {}; react {emoji}", evidence_words(evidence))
         } else {
-            (String::new(), format!("react {emoji}"))
+            format!("react {emoji}")
         };
         let delegated = delivery::delegate_marked(self.settings, self.store, session);
         let stamp: Option<String> = session.filter(|s| !s.is_empty() && !delegated).map(|s| short_id(&slug(s)));
         let lock = self.store.room_lock(room).map_err(|e| format!("the ack in #{room} was not recorded (room lock: {e})"))?;
         let ((acts, _), legacy_acks) = (
-            ack_acts_shared(self.store, room),
+            ack_acts(self.store, room),
             crate::span_index::legacy_ack_rows_for_ids_fast(self.store, room, std::slice::from_ref(&aid))
                 .unwrap_or_default(),
         );
@@ -1028,7 +1130,11 @@ impl Acker<'_> {
         }
         drop(lock);
         let warn = if is_evidenced_act {
-            tell_asker(self.store, seat, room, target, &words, wake)
+            let proof = self.proof(evidence, &mine, rows);
+            match tell_asker(self.store, seat, room, target, &proof, wake) {
+                Ok(told) => told.filter(|_| !already),
+                Err(warn) => Some(warn),
+            }
         } else {
             None
         };

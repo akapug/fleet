@@ -302,6 +302,14 @@ fn fit(text: &str, cap: usize) -> String {
     format!("{}…", cut[..end].trim_end_matches([' ', ',', ';', ':']))
 }
 
+/// What a prompt whisper renders for `e` when its gloss is empty, truncated at the default 240-byte line cap.
+pub(crate) fn fallback_prompt_line(e: &StoreEntry) -> String {
+    const DEFAULT_LINE_CAP: usize = 240;
+    let mut cleared = e.clone();
+    cleared.gloss.clear();
+    fit(&rule_line(&cleared), DEFAULT_LINE_CAP)
+}
+
 fn size(value: &Value) -> usize {
     // The settings catalog validates types and bounds before readback.
     value.as_u64().expect("act integer setting") as usize

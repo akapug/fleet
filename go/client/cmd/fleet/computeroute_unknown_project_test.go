@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,14 +16,17 @@ import (
 func TestAReadOfAnUnknownProjectSaysSoAndNeverOnboards(t *testing.T) {
 	client := buildClient(t)
 	table := testTable("new")
-	routes := map[string]string{}
+	routes := map[string]string{"fleet projects": routeNew}
 	for _, verb := range []string{"test", "job", "nodes", "status", "capacity", "config", "book", "whoami"} {
 		routes["fab "+verb] = routeNew
 	}
 	table["routes"] = routes
 	estate, entry := plantPair(t, client, table)
 	release := filepath.Join(estate, "releases", testNew)
-	catalog, err := os.ReadFile(filepath.Join("..", "..", "..", "fleetd", "fab-defaults.json"))
+	catalog, err := os.ReadFile(filepath.Join(testdir.Dir(t), "fleetd", "fab-defaults.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +58,12 @@ func TestAReadOfAnUnknownProjectSaysSoAndNeverOnboards(t *testing.T) {
 		t.Fatalf("git init fresh: %v %s", err, out)
 	}
 	var onboardSeen bool
+	var renamed []any
 	stub := fabdtest.New(t, func(op string, fields map[string]any) map[string]any {
+		if op == "project.rename" {
+			renamed = append(renamed, fields["project"], fields["name"])
+			return map[string]any{"ok": true, "renamed": true, "project": "prj_1"}
+		}
 		if op == "project.onboard" {
 			onboardSeen = true
 			return map[string]any{"ok": true, "onboarded": true}
@@ -67,8 +77,13 @@ func TestAReadOfAnUnknownProjectSaysSoAndNeverOnboards(t *testing.T) {
 	own := filepath.Join(home, "proj", "fabd-client")
 	box := filepath.Join(home, "_global", "fabd-client")
 	boxConf, _ := json.Marshal(map[string]string{"socket": stub.Socket, "token_file": token, "project": "box", "repo": "box"})
+	boxproj := filepath.Join(t.TempDir(), "boxproj")
+	if out, err := exec.Command(gitBin, "init", "-q", boxproj).CombinedOutput(); err != nil {
+		t.Fatalf("git init boxproj: %v %s", err, out)
+	}
 	registry, _ := json.Marshal(map[string]any{"projects": map[string]any{
-		"proj": map[string]any{"name": "proj", "path": checkout, "kind": "git"}}})
+		"proj":    map[string]any{"name": "proj", "path": checkout, "kind": "git"},
+		"boxproj": map[string]any{"name": "boxproj", "path": boxproj, "kind": "git"}}})
 	for path, body := range map[string]string{
 		filepath.Join(own, routeClientFile):             "{}",
 		filepath.Join(box, routeClientFile):             string(boxConf),
@@ -115,6 +130,29 @@ func TestAReadOfAnUnknownProjectSaysSoAndNeverOnboards(t *testing.T) {
 		}
 	}
 
+	authored := filepath.Join(home, "_global", "registry-authored.json")
+	if err := os.MkdirAll(filepath.Dir(authored), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(authored, []byte(`{"projects":{"proj":{"aliases":["wasproj"]}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, _ := run(outside, "job", "list", "--project", "wasproj"); strings.Contains(stderr, "no project named") {
+		t.Errorf("fab job list --project wasproj: an alias was refused as unknown: %q", stderr)
+	}
+	front := func(args ...string) (string, int) {
+		cmd := exec.Command(entry, args...)
+		cmd.Dir, cmd.Env = outside, append(env, "FABD_CLIENT_ROOT="+box)
+		said, _ := cmd.CombinedOutput()
+		return string(said), cmd.ProcessState.ExitCode()
+	}
+	if said, code := front("projects", "rename", "wasproj", "proj", "--at-fab"); code != 0 || len(renamed) != 0 {
+		t.Errorf("rename without --apply: exit %d, sent %v: %q", code, renamed, said)
+	}
+	if said, code := front("projects", "rename", "wasproj", "proj", "--at-fab", "--apply"); code != 0 || fmt.Sprint(renamed) != "[wasproj proj]" {
+		t.Errorf("rename --apply: exit %d, sent %v: %q", code, renamed, said)
+	}
+
 	// The release follower names its project by id (prj_...): fabd answers for an id, this check never does.
 	for _, verb := range []string{"wait", "get"} {
 		args := []string{"job", verb, "--project", "prj_f624ff0d4ac94bbe60390c6f", "job_0123456789abcdef01234567"}
@@ -123,11 +161,17 @@ func TestAReadOfAnUnknownProjectSaysSoAndNeverOnboards(t *testing.T) {
 		}
 	}
 
-	// A read of a KNOWN project is not refused by this check (it binds and runs).
+	// A read of a KNOWN project is not refused by this check (it binds and runs), and a known
+	// project bound through the box root NEVER triggers `project.onboard` on `fab config get`.
 	onboardSeen = false
 	_, stderr, code := run(checkout, "config", "get", "--project", "proj")
 	if code == 2 && strings.Contains(stderr, "no project named") {
 		t.Errorf("fab config get --project proj (known): refused as unknown: exit %d err %q", code, stderr)
+	}
+	onboardSeen = false
+	out, stderr, code := run(outside, "config", "get", "--project", "boxproj")
+	if code != 0 || onboardSeen {
+		t.Errorf("fab config get --project boxproj (known box-root): code=%d onboardSeen=%v out=%q err=%q", code, onboardSeen, out, stderr)
 	}
 
 	// A first fab test in a new repository still onboards: the write path is unchanged, and never hits the

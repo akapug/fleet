@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 
 /// The Duty 9 ops answered natively by [`ChatDuty`].
 /// `ledger/routes-duty1.jsonl` marks exactly these rows `"serve":"duty"`.
-pub const SERVED_OPS: [&str; 32] = [
+pub const SERVED_OPS: [&str; 31] = [
     "chat.ack",
     "chat.activity",
     "chat.caught_up",
@@ -32,7 +32,6 @@ pub const SERVED_OPS: [&str; 32] = [
     "chat.pending",
     "chat.post",
     "chat.post_prepare",
-    "chat.rapid_wait",
     "chat.react",
     "chat.read",
     "chat.redact",
@@ -59,7 +58,6 @@ pub struct ChatDuty {
     pub(crate) store: ChatStore,
     pub(crate) wake: Arc<WakePlane>,
     pub(crate) watch: OnceLock<crate::wake::RoomWatch>,
-    pub(crate) publisher: OnceLock<crate::agreement::Publisher>,
     pub(crate) root: PathBuf,
     pub(crate) settings: Settings,
     /// `fleet beacons`: the seat-reachability census, once the front binds duty 2's reads ([`ChatDuty::with_census`]).
@@ -91,9 +89,6 @@ pub const VERBS: [&str; 13] = [
 
 impl Drop for ChatDuty {
     fn drop(&mut self) {
-        if let Some(publisher) = self.publisher.get() {
-            publisher.stop();
-        }
         if let Some(outbox) = self.outbox.get() {
             outbox.stop();
         }
@@ -102,12 +97,11 @@ impl Drop for ChatDuty {
 }
 
 impl ChatDuty {
-    fn build(chat_dir: &Path, root: &Path, publisher: OnceLock<crate::agreement::Publisher>) -> Self {
+    fn build(chat_dir: &Path, root: &Path) -> Self {
         Self {
             store: ChatStore::new(chat_dir, root),
             wake: Arc::new(WakePlane::new()),
             watch: OnceLock::new(),
-            publisher,
             root: root.to_path_buf(),
             settings: Settings::new(root),
             census: None,
@@ -119,11 +113,7 @@ impl ChatDuty {
     }
 
     pub fn new(chat_dir: &Path, root: &Path) -> Self {
-        let publisher = OnceLock::new();
-        if root.join(crate::agreement::SENT_FILE).is_file() {
-            let _ = publisher.set(crate::agreement::Publisher::new(root));
-        }
-        Self::build(chat_dir, root, publisher)
+        Self::build(chat_dir, root)
     }
 
     /// Bind the task record for the post door's whose-area line ([`crate::whose`]).
@@ -199,7 +189,7 @@ impl ChatDuty {
                             || r.get("text").and_then(Value::as_str).is_some_and(|t| (!q.ask_id.is_empty() && t.contains(q.ask_id)) || (!q.row_id.is_empty() && t.contains(q.row_id))))
                 }) { return Ok(Some(to_reply(hit, ""))); }
             }
-            for act in crate::pending::ack_acts_shared(&store, q.room).0.iter().rev() {
+            for act in crate::pending::ack_acts(&store, q.room).0.iter().rev() {
                 if act.get("ackstate").and_then(Value::as_str) != Some("done") || !readop::is_dm_sender(&target_aliases, act)
                     || !crate::render::ack_ids(act).iter().any(|id| id == q.row_id) { continue; }
                 if let Some(rid) = act.get("evidence").and_then(|e| e.get("reply")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -256,19 +246,6 @@ impl ChatDuty {
     /// this duty serves no census.
     pub fn seat_side(&self) -> Option<Arc<dyn crate::beaconcensus::SeatSide>> {
         self.census.as_ref().map(|c| Arc::clone(c.seats()))
-    }
-
-    /// Construct with an explicit [`crate::agreement::Publisher`] (for tests or shared resident wiring).
-    pub fn with_publisher(chat_dir: &Path, root: &Path, publisher: crate::agreement::Publisher) -> Self {
-        let cell = OnceLock::new();
-        let _ = cell.set(publisher);
-        Self::build(chat_dir, root, cell)
-    }
-
-    /// Lazily initialized off-request-path agreement publisher owned by this duty.
-    pub fn agreement_publisher(&self) -> &crate::agreement::Publisher {
-        self.publisher
-            .get_or_init(|| crate::agreement::Publisher::new(&self.root))
     }
 
     pub fn room_watch(&self) -> &crate::wake::RoomWatch {
@@ -393,17 +370,16 @@ impl Duty for ChatDuty {
             outbox.stop();
         }
         crate::rotate::settle();
+        if let Err(e) = crate::positionkeep::Keeper::new().keep(&self.store) {
+            eprintln!("fleet chat: read positions not kept at the stop: {e}");
+        }
     }
 
-    /// The chat duty's resident state: the rooms held parsed, the row-id index parses, the wake plane, the agreement
-    /// publisher and the beacon census. The crate's other process-wide memos are crate::heap_census's.
+    /// The chat duty's resident state: the rooms held parsed, the wake plane
+    /// and the beacon census. The crate's other process-wide memos are crate::heap_census's.
     fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
         let mut out = crate::rows::census(&self.store);
-        out.extend(crate::rowindex::census(&self.store));
         out.extend(self.wake.census());
-        if let Some(publisher) = self.publisher.get() {
-            out.extend(publisher.census());
-        }
         if let Some(beacons) = &self.census {
             out.extend(beacons.heap_census());
         }
@@ -464,7 +440,7 @@ impl Duty for ChatDuty {
             "chat.disown" => self.op_disown(call),
             "chat.rename" => self.op_rename(call),
             "chat.log_flush" => self.op_log_flush(call),
-            "chat.restore_journal" => self.op_restore_journal(),
+            "chat.restore_journal" => self.op_restore_journal(call),
             "chat.post_prepare" => self.op_post_prepare(call),
             "chat.post" => self.op_post(call),
             "chat.ack" => self.op_ack(call),
@@ -476,7 +452,6 @@ impl Duty for ChatDuty {
             "chat.rung" => self.op_rung(call),
             "chat.wait_down" => self.op_wait_down(call),
             "chat.wait_carry" => self.op_wait_carry(call),
-            "chat.rapid_wait" => self.op_rapid_wait(call),
             "chat.rows" => self.op_rows(call),
             "chat.activity" => self.op_activity(call),
             "chat.seat_day" => self.op_seat_day(call),
@@ -573,7 +548,9 @@ impl ChatDuty {
         };
         let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
         let auth = readop::authorize_room_read(&self.reader(&me), &room, any)?;
-        let window_s = self.settings.number("chat_signing.window_s").clamp(60.0, 604_800.0);
+        /// Default lookback window in seconds for `chat.verify`.
+        const CHAT_SIGNING_WINDOW_S: f64 = 3_600.0;
+        let window_s = CHAT_SIGNING_WINDOW_S;
         let now = fleetd_infra::time::UtcTimestamp::now()
             .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
             .unwrap_or(0.0);
@@ -676,8 +653,9 @@ impl ChatDuty {
         self.wake.notify_seat(roster::aliases_for(&self.store, &me));
         let banner_room = entry.extra.get("home_room").and_then(Value::as_str).filter(|r| !r.is_empty())
             .or(room).unwrap_or("main").to_string();
+        const JOIN_BUDGET_MS: u128 = 250;
         let spent_ms = started.elapsed().as_millis();
-        let budget_ms = self.store.settings().usize("chat.join_budget_ms") as u128;
+        let budget_ms = JOIN_BUDGET_MS;
         let notes = (spent_ms > budget_ms).then(|| {
             format!("fleet chat: note: this join took {spent_ms} ms, past chat.join_budget_ms ({budget_ms})")
         }).into_iter().collect::<Vec<_>>();
@@ -750,7 +728,13 @@ impl ChatDuty {
         Ok(out)
     }
 
-    fn op_restore_journal(&self) -> Result<Value, Refusal> {
+    /// Only `--apply` writes; every other word is the read-only digest's, or refused there.
+    fn op_restore_journal(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let words = opt_args(call.request)?;
+        if words != ["--apply"] {
+            let ans = crate::bootsettle::serve_restore_journal(&self.store, &words);
+            return Ok(Value::Object(readop::answer(ans.lines, ans.notes, i64::from(ans.rc))));
+        }
         to_json(&rotate_flush::restore_journal(&self.store).map_err(map_err)?)
     }
 }
@@ -768,7 +752,7 @@ pub(crate) fn pending_seat_owed(
     readop::authorize_pending_seat(&duty.reader(me), seat, any)
 }
 
-const HELD_PILOT_OPS: &[&str] = &["chat.rapid_wait", "chat.rung", "chat.wait"];
+const HELD_PILOT_OPS: &[&str] = &["chat.rung", "chat.wait"];
 
 fn not_a_held_pilot_seat() -> Refusal {
     Refusal::with("op_not_native", "a held pilot op is served only for a verified seat (a non-blank name and seat_id)")
@@ -981,13 +965,8 @@ mod tests {
         );
         // The rule is the held class, not chat.wait alone: the other long polls refuse the same caller the same way.
         let seatless = json!({"principal_id": "p-named", "name": "pilot-seat"});
-        for (op, req) in [
-            ("chat.rapid_wait", json!({"room": "main", "hold_ms": 0})),
-            ("chat.rung", json!({"ring": "no-such-ring"})),
-        ] {
-            let err = run_call(&duty, op, req, Some(&seatless)).expect_err(op);
-            assert_eq!(err.reason, "op_not_native", "{op}: {err:?}");
-        }
+        let err = run_call(&duty, "chat.rung", json!({"ring": "no-such-ring"}), Some(&seatless)).expect_err("chat.rung");
+        assert_eq!(err.reason, "op_not_native", "{err:?}");
     }
 
     /// The identity store keys a seat by a fresh id beside its name (fleetd-seats identity/store/write.rs): a caller
@@ -1105,23 +1084,23 @@ mod tests {
         let caller = json!({"principal_id": "p-bob", "name": "bob"});
 
         // Default posture ("signed"): keyed sender's unsigned row within window is a finding (rc != 0)
-        std::fs::write(dir.join("settings.json"), json!({"chat_signing.posture": "signed", "chat_signing.window_s": 3600}).to_string()).unwrap();
+        std::fs::write(dir.join("settings.json"), json!({"chat_signing.posture": "signed"}).to_string()).unwrap();
         let signed_ver = run_call(&duty, "chat.verify", json!({"room": "ops"}), Some(&caller)).unwrap();
         assert_eq!(signed_ver["rc"], crate::RC_FINDING, "{signed_ver}");
 
         // Posture "unsigned": keyed sender's unsigned row is the declared state, not a finding
-        std::fs::write(dir.join("settings.json"), json!({"chat_signing.posture": "unsigned", "chat_signing.window_s": 3600}).to_string()).unwrap();
+        std::fs::write(dir.join("settings.json"), json!({"chat_signing.posture": "unsigned"}).to_string()).unwrap();
         let unsigned_ver = run_call(&duty, "chat.verify", json!({"room": "ops"}), Some(&caller)).unwrap();
         assert_eq!(unsigned_ver["rc"], crate::RC_CLEAN, "{unsigned_ver}");
 
-        // Unsigned row older than chat_signing.window_s is outside the window even under "signed" posture
+        // Unsigned row older than 3600s is outside the window even under "signed" posture
         let old_ts = (fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64() - 7200.0).floor() as i64;
         let old_iso = fleetd_infra::time::UtcTimestamp::from_unix_parts(old_ts, 0).unwrap().format_utc_seconds();
         std::fs::write(
             chat_dir.join("ops.jsonl"),
             format!("{}\n", json!({"id": "u-old", "from": "bob", "ts": old_iso, "text": "old unsigned row"})),
         ).unwrap();
-        std::fs::write(dir.join("settings.json"), json!({"chat_signing.posture": "signed", "chat_signing.window_s": 120}).to_string()).unwrap();
+        std::fs::write(dir.join("settings.json"), json!({"chat_signing.posture": "signed"}).to_string()).unwrap();
         let outside_win = run_call(&duty, "chat.verify", json!({"room": "ops"}), Some(&caller)).unwrap();
         assert_eq!(outside_win["rc"], crate::RC_CLEAN, "{outside_win}");
 
@@ -1139,9 +1118,9 @@ mod tests {
         let (seats, chat) = (fleetd_seats::SeatsDuty::new(&global, &state_root, Some(chat_dir.clone())), ChatDuty::new(&chat_dir, &state_root).with_settings_root(&global));
         chat.bind_expert_chat(&seats);
         let sid = "c0de1234-0000-4000-8000-000000000009";
-        std::fs::write(state_root.join("seats/fleet-demovb-codex.json"), json!({"seat": "fleet-demovb-codex", "harness": "vendor-cli", "family": "codex", "model": "gpt-6.3-astra", "session": sid}).to_string()).unwrap();
+        std::fs::write(state_root.join("seats/fleet-demoxb-codex.json"), json!({"seat": "fleet-demoxb-codex", "harness": "vendor-cli", "family": "codex", "model": "gpt-6.3-astra", "session": sid}).to_string()).unwrap();
         std::fs::write(global.join("settings.json"), json!({"chat.owner_names": ["owner-chief"]}).to_string()).unwrap();
-        std::fs::write(global.join(fleetd_seats::experts::FILE), json!({(sid): {"domain": "codex-ops", "topic": "codex-ops", "state": "warm", "harness": "codex", "seat": "fleet-demovb-codex"}}).to_string()).unwrap();
+        std::fs::write(global.join(fleetd_seats::experts::FILE), json!({(sid): {"domain": "codex-ops", "topic": "codex-ops", "state": "warm", "harness": "codex", "seat": "fleet-demoxb-codex"}}).to_string()).unwrap();
 
         let call_seats = |words: &[&str], caller: &Value| {
             let req = json!({"op": WORDS_OP, "words": words});
@@ -1151,15 +1130,15 @@ mod tests {
             let lines: Vec<&str> = ans["lines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
             serde_json::from_str(&lines.join("\n")).unwrap()
         };
-        let asker = json!({"principal_id": "p-neon", "name": "fleet-demofc", "seat_id": "fleet-demofc"});
+        let asker = json!({"principal_id": "p-neon", "name": "fleet-demojc", "seat_id": "fleet-demojc"});
         let asked = call_seats(&["expert", "ask", "codex-ops", "why is lane 4 stuck?", "--json"], &asker);
         assert_eq!(asked["rc"], json!(0), "{asked}");
         let doc = parse_json(&asked);
         let (ask_id, row_id) = (doc["ask_id"].as_str().unwrap().to_owned(), doc["row_id"].as_str().unwrap().to_owned());
-        let target_dm = chat.store().resolve_dm_target(&dm_room("fleet-demovb-codex")).unwrap();
+        let target_dm = chat.store().resolve_dm_target(&dm_room("fleet-demoxb-codex")).unwrap();
         let dm_rows = crate::read::read_room_all(chat.store(), &target_dm).unwrap();
         assert_eq!((&doc["room"], dm_rows.len(), dm_rows[0].id.as_deref()), (&json!(target_dm), 1, Some(row_id.as_str())));
-        assert!(dm_rows[0].text.as_deref().unwrap_or("").starts_with("[ACT] @fleet-demovb-codex ") && dm_rows[0].text.as_deref().unwrap_or("").contains(&ask_id));
+        assert!(dm_rows[0].text.as_deref().unwrap_or("").starts_with("[ACT] @fleet-demoxb-codex ") && dm_rows[0].text.as_deref().unwrap_or("").contains(&ask_id));
 
         // Third-party and unnamed callers are refused (ask, open --goal, and --status while running), posting no row.
         assert_eq!(call_seats(&["expert", "ask", "--status", &ask_id, "--json"], &json!({"principal_id": "p-other", "name": "other-seat"}) )["rc"], json!(1));
@@ -1172,7 +1151,7 @@ mod tests {
         assert_eq!(crate::read::read_room_all(chat.store(), &target_dm).unwrap().len(), 1);
 
         // Target replies via DM; asker and signed-in owner both read it, and signed-in owner can ask/open as itself.
-        crate::post::dm(chat.store(), "fleet-demofc", "fleet-demovb-codex", &format!("[expert-ask {ask_id}] lock held by build-9"), &crate::post::PostOptions::default()).unwrap();
+        crate::post::dm(chat.store(), "fleet-demojc", "fleet-demoxb-codex", &format!("[expert-ask {ask_id}] lock held by build-9"), &crate::post::PostOptions::default()).unwrap();
         let status = call_seats(&["expert", "ask", "--status", &ask_id, "--json"], &asker);
         assert_eq!(status["rc"], json!(0), "{status}");
         let status_doc = parse_json(&status);
@@ -1182,8 +1161,8 @@ mod tests {
         // Reply posted in the pair's standing room (where `fleet chat dm` routes between paired seats) is read too, with the same caller guard.
         let asked2 = call_seats(&["expert", "ask", "codex-ops", "what about standing room?", "--json"], &asker);
         let ask_id2 = parse_json(&asked2)["ask_id"].as_str().unwrap().to_owned();
-        let standing = crate::meld::standing::room_for("fleet-demofc", "fleet-demovb-codex");
-        crate::post::post(chat.store(), &standing, "fleet-demovb-codex", &format!("[expert-ask {ask_id2}] standing room answer"), &crate::post::PostOptions::default()).unwrap();
+        let standing = crate::meld::standing::room_for("fleet-demojc", "fleet-demoxb-codex");
+        crate::post::post(chat.store(), &standing, "fleet-demoxb-codex", &format!("[expert-ask {ask_id2}] standing room answer"), &crate::post::PostOptions::default()).unwrap();
         assert_eq!(call_seats(&["expert", "ask", "--status", &ask_id2], &json!({"principal_id": "p-other", "name": "other-seat"}))["rc"], json!(1));
         let st2 = parse_json(&call_seats(&["expert", "ask", "--status", &ask_id2, "--json"], &asker));
         assert!(st2["status"] == json!("done") && st2["answer"].as_str().unwrap_or("").contains("standing room answer"), "{st2}");

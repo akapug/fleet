@@ -312,6 +312,7 @@ fn fingerprinted(label: &str, real: &str) -> String {
     format!("{keep}-{stamp}")
 }
 
+/// own-stamp: fold: the minted cache folds the identity inside its reader
 /// parts/home.py _minted: {real path: project} from the registry beside the store.
 /// Cached per state root (max 32 roots, 30s TTL) while both the link (`lstat`) and target (`stat`)
 /// of `<root>/registry.json` stand at settled stamps, avoiding 84 KB JSON parses and ~290 `canonicalize`
@@ -554,6 +555,19 @@ fn lane_of(seat: &str, req: &Map<String, Value>) -> Option<(String, bool)> {
     None
 }
 
+fn tell(r: &Reader, told: &crate::ownerread::Told, room: &str, row: &Row, text: &mut String) {
+    if slug(room) != dm_room(r.seat) || crate::render::truthy(row.get("react")) { return; }
+    let said = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    let to = said("dm").trim_start_matches('@').to_lowercase();
+    if !recipient_matches(said("from"), r.seat) || !crate::needs_act::owner_names(r.settings).contains(&to) { return; }
+    let word = format!(" {}", told.word(said("id"), said("ts")));
+    let ts = said("ts");
+    let stamp = crate::ownerclock::OwnerClock::of(r.settings).stamp(ts).unwrap_or_else(|| crate::render::day_stamp(ts));
+    // The name stands right after the stamp; with no stamp to find, the head of the line is the only place left.
+    let at = text.find(stamp.as_str()).map_or(0, |at| at + stamp.len());
+    text.insert_str(at, &word);
+}
+
 /// delivery.py receipt: what a read's printed rows can later claim.
 pub(crate) fn receipt(printed: &[(usize, &Row, Option<Line>)]) -> Value {
     let had = !printed.is_empty();
@@ -625,7 +639,7 @@ impl AuthorizedSeat {
 }
 
 /// All DM lane slugs (`dm-*`) belonging to `seat` via its own name and historical rename/alias lineage.
-pub(crate) fn own_dm_lanes(store: &ChatStore, seat: &str) -> std::collections::BTreeSet<String> {
+pub fn own_dm_lanes(store: &ChatStore, seat: &str) -> std::collections::BTreeSet<String> {
     crate::roster::aliases_for(store, seat)
         .into_iter()
         .map(|name| dm_room(&name))
@@ -1062,8 +1076,9 @@ pub fn read_answer(
         let line = cut_line(&run, &prefix, use_idx, run_line(&run, &prefix, use_idx, &v), flag(req, "full"), r.settings, &v);
         let shown = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { room.clone() };
         let mut out = format!("fleet chat [{shown}] {}", line.text);
+        const FULL_WRAP_COLS: usize = 160;
         if flag(req, "full") && !line.partial {
-            out = crate::render::wrap(&out, r.settings.usize("chat.full_wrap_cols"));
+            out = crate::render::wrap(&out, FULL_WRAP_COLS);
         }
         let printed = vec![(i, here, Some(Line { text: out.clone(), partial: line.partial }))];
         let receipts = if own {
@@ -1252,18 +1267,23 @@ pub fn read_answer(
     let mut printed: Vec<(usize, &Row, Option<Line>)> = Vec::new();
     let full = flag(req, "full");
     let mut stop = total;
+    let mut next_page = String::new();
     let runs = ack_runs(&selected);
+    let told = crate::ownerread::Told::of(r.store);
     let cite_at = cite_root(r, req, &room);
     let mut cites = CitationNotes::new(cite_at.as_deref());
     let owed = reads_short(r, req).then(|| Owed::of(r, &room, &room_path, session));
     let shortened = std::cell::RefCell::new(BTreeSet::new());
     let render = |run: &[(usize, &Row)]| {
-        if let Some(line) = owed.as_ref().filter(|o| !o.keeps(run[0].1)).and_then(|_| short_line(run, &prefix, Some(&idx), &v)) {
+        if let Some(mut line) = owed.as_ref().filter(|o| !o.keeps(run[0].1)).and_then(|_| short_line(run, &prefix, Some(&idx), &v)) {
             shortened.borrow_mut().insert(run[0].0);
+            if let [(_, row)] = run { tell(r, &told, &room, row, &mut line.text); }
             return line;
         }
         let rendered = run_line(run, &prefix, Some(&idx), &v);
-        cut_line(run, &prefix, Some(&idx), rendered, full, r.settings, &v)
+        let mut line = cut_line(run, &prefix, Some(&idx), rendered, full, r.settings, &v);
+        if let [(_, row)] = run { tell(r, &told, &room, row, &mut line.text); }
+        line
     };
     if tail_fit {
         let mut kept = Vec::new();
@@ -1353,7 +1373,8 @@ pub fn read_answer(
             spell.extend(["--recent".into(), spec.clone()]);
         }
         let left = selected_total.saturating_sub(printed.len());
-        lines.push(page.more(left, "row", &spell.join(" ")));
+        next_page = spell.join(" ");
+        lines.push(page.more(left, "row", &next_page));
     }
     let cut = printed.iter().filter(|(i, _, line)| line.is_some() && shortened.borrow().contains(i)).count();
     if cut > 0 {
@@ -1363,11 +1384,28 @@ pub fn read_answer(
         ));
     }
     let _ = asked;
+    if flag(req, "json") {
+        let mut rows: Vec<Value> = printed.iter().map(|(_, m, _)| json_row(&room, m)).collect();
+        if stop < total {
+            let left = total - printed.len();
+            rows.push(json!({"unprinted": left, "next": next_page}));
+        }
+        lines = rows.into_iter().map(|o| o.to_string()).collect();
+    }
     let receipts = if own { json!([{"room": room, "receipt": receipt(&printed)}]) } else { json!([]) };
     Ok(with(
         answer(lines, notes, 0),
         &[("total", json!(total)), ("fault", json!(fault)), ("room", json!(room)), ("receipts", receipts)],
     ))
+}
+
+/// One row as `fleet chat read --json` answers it: its id, the room, who said it, when, its words, what it replies to and
+/// whom its lead acts on. The row's own fields, nothing inferred from how they render.
+fn json_row(room: &str, m: &Row) -> Value {
+    let text = field(m, "text", "");
+    let (act, fyi) = crate::address::lead_act_fyi(&text);
+    json!({"id": field(m, "id", ""), "room": room, "from": field(m, "from", ""), "at": field(m, "ts", ""),
+           "text": text, "reply-to": m.get("reply_to").cloned().unwrap_or(Value::Null), "acts": {"act": act, "fyi": fyi}})
 }
 
 /// parts/short.py mode: `--short` asks, `--full` refuses, and with neither a reader whose model family chat.short_read_families
@@ -1572,9 +1610,11 @@ fn read_row(
                 if off > raw.len() || (off < raw.len() && raw[off] & 0xc0 == 0x80) {
                     return Ok(refused(format!("fleet chat: --offset {offset} is past {id} or not a UTF-8 byte boundary; use the printed boundary")));
                 }
-                let (body, dropped, _) = crate::render::clip(&canonical[off..], None, Some(r.settings.usize("chat.read_full_row_preview_bytes")));
+                /// Preview byte cap for a single full-row read slice.
+                const READ_FULL_ROW_PREVIEW_BYTES: usize = 4096;
+                let (body, dropped, _) = crate::render::clip(&canonical[off..], None, Some(READ_FULL_ROW_PREVIEW_BYTES));
                 let tail = if dropped > 0 {
-                    crate::render::cut_tail(id, dropped, "bytes", true, Some("chat.read_full_row_preview_bytes"))
+                    crate::render::cut_tail(id, dropped, "bytes", true, None)
                 } else {
                     format!("\n\u{2026} [sha256={}, {} bytes total]", fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::sha256(&[raw])), raw.len())
                 };
@@ -1615,9 +1655,11 @@ fn read_row(
                 if off > raw.len() || (off < raw.len() && raw[off] & 0xc0 == 0x80) {
                     return Ok(refused(format!("fleet chat: --offset {offset} is past {id} or not a UTF-8 byte boundary; use the printed boundary")));
                 }
-                let (body, dropped, _) = crate::render::clip(&canonical[off..], None, Some(r.settings.usize("chat.read_full_row_preview_bytes")));
+                /// Preview byte cap for a single full-row read slice.
+                const READ_FULL_ROW_PREVIEW_BYTES: usize = 4096;
+                let (body, dropped, _) = crate::render::clip(&canonical[off..], None, Some(READ_FULL_ROW_PREVIEW_BYTES));
                 let tail = if dropped > 0 {
-                    crate::render::cut_tail(id, dropped, "bytes", true, Some("chat.read_full_row_preview_bytes"))
+                    crate::render::cut_tail(id, dropped, "bytes", true, None)
                 } else {
                     format!("\n\u{2026} [sha256={}, {} bytes total]", fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::sha256(&[raw])), raw.len())
                 };
@@ -1637,8 +1679,10 @@ fn read_row(
         }
         let shown = if room.starts_with(DM_PREFIX) { "dm".to_string() } else { room.clone() };
         let mut out = format!("fleet chat [{shown}] {}", line.text);
+        tell(r, &crate::ownerread::Told::of(r.store), room, &here, &mut out);
+        const FULL_WRAP_COLS: usize = 160;
         if full && !line.partial {
-            out = crate::render::wrap(&out, r.settings.usize("chat.full_wrap_cols"));
+            out = crate::render::wrap(&out, FULL_WRAP_COLS);
         }
         if !page.admit(&out) {
             left = resolved_items[k..].iter().map(|(id, _, _, _)| id.clone()).collect();
@@ -1646,7 +1690,7 @@ fn read_row(
         }
         lines.push(out.clone());
         if let Some(proof) = offset.is_none().then(|| crate::ownerproof::shown(r.store, r.settings, &here, &may)).flatten() {
-            let proof = if full { crate::render::wrap(&proof, r.settings.usize("chat.full_wrap_cols")) } else { proof };
+            let proof = if full { crate::render::wrap(&proof, FULL_WRAP_COLS) } else { proof };
             // One row's proof is always printed; in a list it takes its place in the page as a row does.
             if resolved_items.len() == 1 || page.admit(&proof) {
                 lines.push(proof);

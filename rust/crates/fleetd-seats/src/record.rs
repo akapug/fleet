@@ -227,6 +227,7 @@ pub const RELEASE_COMMIT_FIELD: &str = "release_commit";
 /// The record field naming the seat's pane for good: the host's lasting name of its place in the window
 /// (the pane host's `Pane::pane_key`), where `handle` is new after every restart of the host. A start goes back into it.
 pub const PANE_KEY: &str = "pane_key";
+pub const OPENED_BY: &str = "opened_by";
 /// The record field that remembers which group of its window the seat's tab was in, and whether a hand put it there
 /// (`duty/tiergroup.rs`).
 pub const TAB_GROUP: &str = "tab_group";
@@ -804,6 +805,18 @@ impl Register {
         Ok(Some(shaped(seat, self.legacy_fields(seat, &family, Path::new(&directory), old.as_ref()))))
     }
 
+    /// Whether `<records>/<seat>.json` holds a seat of its own — `false` for the stub a read imported from a renamed
+    /// seat's folder, which keeps the file but is no seat of the name it sits under. A caller asking "does a record
+    /// still hold this name" (fleetd-land's teams_of, whose bare `Path::exists` answered yes for the stub and closed
+    /// the former name to the teams of the name the seat has now) asks here rather than the filesystem. An own record
+    /// that will not read is `Err`, never false.
+    pub fn own_seat(&self, seat: &str) -> Result<bool, Error> {
+        if !valid_name(seat) {
+            return Ok(false);
+        }
+        self.own_record(seat).map(|own| own.is_some())
+    }
+
     /// What stands where `fleet seat add` would write `seat`: `Held` (a record, or an old folder's `spawn.json`, which
     /// IS one), or `Folder` (a folder with no record: a bare folder, or the stub a read imported from one and no start
     /// has touched since), carrying the facts the folder gives, or `Free`. A folder is never a record.
@@ -1275,7 +1288,9 @@ fn read_dir_sorted(path: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
     Ok(entries)
 }
 
-fn read_dir_names(path: &Path) -> Result<Vec<String>, Error> {
+/// The names of the records in `path` (a seat's name from its file name). Public because a reader of another crate
+/// asks whether a register stands there before it reads it (`seat_projects_of`).
+pub fn read_dir_names(path: &Path) -> Result<Vec<String>, Error> {
     match read_dir_sorted(path) {
         Ok(entries) => {
             let mut out: Vec<String> = entries
@@ -1629,33 +1644,8 @@ fn parse_family_pairs<'a>(words: impl IntoIterator<Item = &'a str>) -> BTreeMap<
     }).collect()
 }
 
-/// names.py `table`: `{key: word}` from `seats.name_families`, falling back to `DEFAULT_NAME_FAMILIES` when unset.
 pub fn name_families_table(global_dir: &Path) -> BTreeMap<String, String> {
-    match read_json_file(&global_dir.join("settings.json")) {
-        Ok(Some(map)) => {
-            let words = map.get(NAME_FAMILIES_KEY).and_then(serde_json::Value::as_array).map(|items| {
-                items.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect::<Vec<_>>()
-            });
-            match words {
-                Some(over) => name_families_of(Some(&serde_json::Value::Array(
-                    keyed_merge_one(NAME_FAMILIES_KEY, &over).into_iter().map(serde_json::Value::String).collect(),
-                ))),
-                None => name_families_of(map.get(NAME_FAMILIES_KEY)),
-            }
-        }
-        // No settings file at all: the shipped catalog's own default, merged over nothing. The table is never empty
-        // here — a site that writes no settings still names every family the catalog ships.
-        _ => name_families_of(Some(&serde_json::Value::Array(
-            keyed_merge_one(NAME_FAMILIES_KEY, &[]).into_iter().map(serde_json::Value::String).collect(),
-        ))),
-    }
-}
-
-fn keyed_merge_one(key: &str, over: &[String]) -> Vec<String> {
-    let catalog = fleetd_infra::json::compiled_in(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")));
-    let Some(base) = catalog["keys"][key]["default"].as_array() else { return over.to_vec() };
-    let base: Vec<String> = base.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect();
-    fleetd_infra::settings_keyed::merge_words(&base, over)
+    name_families_of(Some(&fleetd_infra::settings_read::ShippedSettings::load(global_dir).value(NAME_FAMILIES_KEY)))
 }
 
 /// The same table from a settings value already read (a caller holding its effective settings, as the hooks do):
@@ -1910,6 +1900,182 @@ fn check_owner_name(global_dir: &Path, name: &str) -> Result<Option<String>, Err
     Ok(fleetd_infra::owner_wait::no_agents_name(settings.as_ref().and_then(|s| s.get("chat.owner_names")), name))
 }
 
+/// Why `seat` cannot be given out as a new seat name:
+/// - Another existing seat in `register` already carries `seat` in another case;
+/// - Chat's roster holds a case-variant live row or resolves `seat` (in any case) to another seat (`renamed_to`);
+/// - The rename lineage (`actors.json`) maps `seat` (case-insensitively) to a seat still in `register` / `roster`;
+/// - `<global>/seats/<seat>/.renamed-to` (or a case-variant / legacy instance folder's `.renamed-to`) names a seat
+///   that still exists (directly or through a further rename in `actors.json`);
+/// - Another existing seat in `register` has `config_home` or `directory` pointing at or under `<global>/seats/<seat>`
+///   (case-insensitively on the seat name, or legacy `<global>/seats/<family>/instances/<seat>`).
+pub(crate) fn add_name_refusal(
+    global_dir: &Path,
+    register: &Register,
+    seat: &str,
+    roster: Option<&RosterView>,
+) -> Result<Option<String>, Error> {
+    let existing = register.names()?;
+    if let Some(held) = existing.iter().find(|name| name.as_str() != seat && name.eq_ignore_ascii_case(seat)) {
+        return Ok(Some(format!(
+            "{seat}: a seat record already names {held}, which {seat} matches whatever the case; take another name"
+        )));
+    }
+    if let Some(roster) = roster {
+        if let Some(other) = roster.live.iter().find(|name| name.as_str() != seat && name.eq_ignore_ascii_case(seat)) {
+            return Ok(Some(format!(
+                "{seat}: chat roster already holds {other}, which {seat} matches whatever the case; take another name"
+            )));
+        }
+        if let Some(target) = renamed_to(global_dir, seat, roster)? {
+            if !target.eq_ignore_ascii_case(seat) {
+                return Ok(Some(format!(
+                    "{seat} is a former name of {target} (active chat rename alias / lineage); take another name"
+                )));
+            }
+        }
+    }
+    let (doc, _) = read_lineage_pub(&lineage_path(global_dir))?;
+    let current = current_names_of(&doc);
+    let is_present = |name: &str| {
+        existing.iter().any(|n| n.eq_ignore_ascii_case(name))
+            || roster.is_some_and(|r| r.live.iter().any(|n| n.eq_ignore_ascii_case(name)))
+    };
+    if let Some(target) = current.get(&seat.to_lowercase()) {
+        if !target.eq_ignore_ascii_case(seat) && is_present(target) {
+            return Ok(Some(format!(
+                "{seat} is a former name of {target} in the rename lineage ({}); take another name",
+                lineage_path(global_dir).display()
+            )));
+        }
+    }
+    if let Some(why) = renamed_mark_refusal(global_dir, seat, &current, &is_present)? {
+        return Ok(Some(why));
+    }
+    let seats_root = global_dir.join("seats");
+    let canon_root = fs::canonicalize(&seats_root).ok();
+    for other in &existing {
+        if other == seat {
+            continue;
+        }
+        let Some(rec) = register.peek_map(other).ok().flatten() else { continue };
+        for field in ["config_home", "directory"] {
+            let Some(raw) = rec.get(field).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if path_under_seat_folder(Path::new(raw), &seats_root, canon_root.as_deref(), seat) {
+                return Ok(Some(format!(
+                    "{seat}: seat {other} still uses {raw} ({field}) under {}; reusing {seat} would steal its folder; take another name",
+                    seats_root.join(seat).display()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn renamed_mark_refusal(
+    global_dir: &Path,
+    seat: &str,
+    current: &BTreeMap<String, String>,
+    is_present: &dyn Fn(&str) -> bool,
+) -> Result<Option<String>, Error> {
+    let seats_root = global_dir.join("seats");
+    let entries = match read_dir_sorted(&seats_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::unreadable(format!("{} unreadable ({})", seats_root.display(), io_error_class(&e)))),
+    };
+    let mut marks = Vec::new();
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if name.eq_ignore_ascii_case(seat) {
+            marks.push(path.join(RENAMED_MARK));
+        }
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let instances = path.join(INSTANCES);
+            match read_dir_sorted(&instances) {
+                Ok(subs) => {
+                    for sub in subs {
+                        if sub.file_name().to_string_lossy().eq_ignore_ascii_case(seat) {
+                            marks.push(sub.path().join(RENAMED_MARK));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::unreadable(format!("{} unreadable ({})", instances.display(), io_error_class(&e)))),
+            }
+        }
+    }
+    for mark in marks {
+        match fleetd_infra::fs::read_no_follow(&mark, 4096, false) {
+            Ok((raw, _)) => {
+                let to = String::from_utf8_lossy(&raw).trim().to_owned();
+                if !to.is_empty() && !to.eq_ignore_ascii_case(seat) {
+                    let resolved = current.get(&to.to_lowercase()).map(String::as_str).unwrap_or(to.as_str());
+                    if is_present(&to) || is_present(resolved) {
+                        let folder = mark.parent().unwrap_or(&mark);
+                        return Ok(Some(format!(
+                            "{seat}: {} still belongs to renamed seat {resolved} ({}); take another name",
+                            folder.display(),
+                            mark.display()
+                        )));
+                    }
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(e) => return Err(Error::unreadable(format!("{} unreadable ({})", mark.display(), io_error_class(&e)))),
+        }
+    }
+    Ok(None)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => { out.pop(); }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_under_seat_folder(path: &Path, seats_root: &Path, canon_root: Option<&Path>, seat: &str) -> bool {
+    let matches_rel = |rel: &Path| -> bool {
+        let mut comps = rel.components().filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        });
+        let Some(first) = comps.next() else { return false };
+        if first.eq_ignore_ascii_case(seat) {
+            return true;
+        }
+        matches!((comps.next(), comps.next()), (Some(INSTANCES), Some(inst)) if inst.eq_ignore_ascii_case(seat))
+    };
+    let lex_root = normalize_lexical(seats_root);
+    let lex_path = normalize_lexical(path);
+    if lex_path.strip_prefix(&lex_root).is_ok_and(matches_rel) {
+        return true;
+    }
+    if let Some(canon_root) = canon_root {
+        if lex_path.strip_prefix(canon_root).is_ok_and(matches_rel) {
+            return true;
+        }
+        if let Ok(canon_path) = fs::canonicalize(path) {
+            if canon_path.strip_prefix(canon_root).is_ok_and(matches_rel) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn admit_new_seat_mode(global_dir: &Path, register: &Register, seat: &str, record: &mut Map, dry_run: bool, replace: bool) -> Result<(), Error> {
     if !valid_name(seat) { return Err(Error::refused(format!("{seat:?} is not a seat name"))); }
     if let Some(why) = owner_name_refusal(global_dir, seat) { return Err(Error::refused(format!("fleet seat add: {why}"))); }
@@ -1940,6 +2106,9 @@ pub fn admit_new_seat_mode(global_dir: &Path, register: &Register, seat: &str, r
             *record = base;
         }
         AddSlot::Free => {}
+    }
+    if let Some(why) = add_name_refusal(global_dir, register, seat, None)? {
+        return Err(Error::refused(format!("fleet seat add: {why}. Nothing was recorded")));
     }
     let mut peers = Vec::new();
     for name in register.names()? {
@@ -2129,6 +2298,18 @@ pub fn former_names_with_lineage(
 pub fn former_names(global_dir: &Path, seat: &str, roster: &RosterView) -> Vec<String> {
     let doc = read_lineage_opt(global_dir);
     former_names_with_lineage(seat, roster, doc.as_ref())
+}
+
+/// The folder under `seats_root` that holds `seat`'s `kept` (a path inside a seat folder): the seat's own, else a former
+/// name's (newest first, by the rename lineage). A rename moves no folder, so what a program keeps by the seat's name
+/// stays under the old one. With none, the seat's own.
+pub fn kept_dir(global_dir: &Path, seats_root: &Path, seat: &str, kept: &str) -> PathBuf {
+    let own = seats_root.join(seat);
+    if own.join(kept).exists() {
+        return own;
+    }
+    former_names(global_dir, seat, &RosterView::default()).iter().filter(|name| valid_name(name))
+        .map(|name| seats_root.join(name)).find(|dir| dir.join(kept).exists()).unwrap_or(own)
 }
 
 /// Each name the rename lineage holds (casefolded) whose actor is now called something else, mapped to that current
@@ -2648,6 +2829,7 @@ fn vendor_comm_cache() -> &'static std::sync::Mutex<VendorCommCache> {
     VENDOR_COMM_CACHE.get_or_init(Default::default)
 }
 
+/// own-stamp: a fold in seconds as f64 beside the identity, for the vendor's own clock
 fn vendor_comm_stamp(meta: &fs::Metadata, now: f64) -> Option<(VendorCommStamp, bool)> {
     use std::os::unix::fs::MetadataExt as _;
     if !meta.file_type().is_file() {
@@ -2735,6 +2917,63 @@ pub fn vendor_comms_census() -> Vec<fleetd_infra::heap::Reading> {
     })]
 }
 
+/// The projects a seat of today names as its own: the records of the seat register this home keeps, those put away
+/// left out, each by the seat's name for it and by the registry's key. A record that does not read names none;
+/// None: the list does not read.
+///
+/// A caller with a routed state root passes it here; a caller with none takes [`seat_projects_of`], which finds the
+/// register the seats duty itself reads.
+pub fn seat_projects(state_root: &Path, global: &Path) -> Option<BTreeSet<String>> {
+    let records = state_root.join("seats");
+    // No register stands there: no list, never an empty one. `own_names` reads a missing directory as an empty list,
+    // and `shelved` would take that for a project nobody works on (`fleetd_seats::team::shelved`).
+    if !holds_records(&records) {
+        return None;
+    }
+    let register = Register::new(records, global.join("seats")).with_global_dir(global.to_path_buf());
+    seat_projects_by(&register, global)
+}
+
+/// Whether a register's records directory holds seats.
+fn holds_records(records: &Path) -> bool {
+    read_dir_names(records).map(|names| !names.is_empty()).unwrap_or(false)
+}
+
+/// [`seat_projects`] over the one seat register this home keeps. [`crate::carryoptin::record_of`] reads a seat's
+/// record in the same order.
+///
+/// A register stands on its records: a directory that holds none answers as none.
+pub fn seat_projects_of(global: &Path) -> Option<BTreeSet<String>> {
+    seat_projects_at(global, global)
+}
+
+/// [`seat_projects_of`] over a state root that is not the global dir: the register stands under `state_root`
+/// (`<state_root>/fleetd-front`, then `<state_root>`), while the registry's names and rename lineage read from
+/// `global`, where they live. The console's own store is this shape (`BackingStore::root` and `global_dir`).
+pub fn seat_projects_at(state_root: &Path, global: &Path) -> Option<BTreeSet<String>> {
+    let front = state_root.join("fleetd-front");
+    // A tree stands where its records stand: a directory holding none answers as none, never as the empty list
+    // `own_names` gives for a missing one, which the shelf would take for a project nobody works on.
+    if holds_records(&front.join("seats")) {
+        return seat_projects(&front, global);
+    }
+    seat_projects(state_root, global)
+}
+
+/// The projects of one register: every seat it names that is not put away, each by its own word for the project and
+/// by the registry's key for that word. The register's own names answer.
+fn seat_projects_by(register: &Register, global: &Path) -> Option<BTreeSet<String>> {
+    let registry = crate::team::registered(global).unwrap_or_default();
+    let here = register
+        .members_map()
+        .ok()?
+        .into_values()
+        .filter(|r| !["retired", "archived"].iter().any(|k| r.get(*k).and_then(serde_json::Value::as_bool) == Some(true)));
+    let named: Vec<String> = here.filter_map(|r| r.get("project")?.as_str().map(str::to_owned)).collect();
+    let keys: Vec<String> = named.iter().filter_map(|n| crate::team::registered_as(&registry, n)).map(|(key, _)| key.clone()).collect();
+    Some(named.into_iter().chain(keys).collect())
+}
+
 #[cfg(test)]
 mod hardening_w2_tests {
     use super::*;
@@ -2774,9 +3013,11 @@ mod model_family_tests {
     /// danger: release: a public release goes out on one family's word
     #[test]
     fn the_family_is_the_models_and_an_unknown_model_has_none() {
-        let words = name_families_of(Some(&serde_json::Value::Array(
-            keyed_merge_one(NAME_FAMILIES_KEY, &["morph-ds=deepseek".to_owned()]).into_iter().map(serde_json::Value::String).collect(),
-        )));
+        let dir = std::env::temp_dir().join(format!("g5-families-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"seats.name_families":{"add":["morph-ds=deepseek"]}}"#).unwrap();
+        let words = name_families_table(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
         for (model, family) in [
             ("claude-opus-5-5", Some("claude")),
             ("claude-opus-5-5-medium", Some("claude")),

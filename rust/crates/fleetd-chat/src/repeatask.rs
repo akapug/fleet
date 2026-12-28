@@ -117,6 +117,11 @@ fn routine_re() -> &'static regex::Regex {
     RE.get_or_init(|| regex::python(r"(?i)\[(fyi|apply|ok|info|note)\]").expect("the routine-tag pattern compiles"))
 }
 
+fn ended_at_re() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::python(r"^\S+ ended at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$").expect("the ended-at pattern compiles"))
+}
+
 /// The counted-zero guard: stale-bot's "0 row(s) untouched past 3d" is a clean bill, not STALE news.
 fn zero_re() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -360,8 +365,10 @@ fn program_news(sender: &str, text: &str) -> Option<Line> {
         }
         "fab-queue-alarm-native" => {
             let body: Vec<&str> = text.lines().skip(1).map(str::trim).filter(|l| !l.is_empty()).collect();
-            if !body.is_empty() && body.iter().all(|l| l.starts_with("CLEARED:")) {
-                return Some(Line::Clear);
+            if let Some((clear, rest)) = body.split_first() {
+                if clear.starts_with("CLEARED:") && rest.iter().all(|l| l.starts_with("CLEARED:") || ended_at_re().is_match(l)) {
+                    return Some(Line::Clear);
+                }
             }
             if first.contains("FAB ALARM") {
                 return Some(bad_line("ALARM", "fab-alarm", ids_or_first(first)));
@@ -1191,16 +1198,15 @@ mod tests {
         assert_eq!(acts(&store, "ops").len(), 1);
     }
 
-    /// chat.repeat_ask_shadow (default on until the classifier cure): the earned ask is written to
+    /// chat.repeat_ask_shadow (explicitly enabled): the earned ask is written to
     /// .state/repeat-ask-shadow.jsonl, nothing posts, and the streak still latches so one episode writes one line.
     /// danger: reached-people: a shadow regression posts false [ACT] asks to seats, or drops the latch and floods the record
     #[test]
     fn shadow_mode_records_the_ask_and_posts_nothing() {
         let (scratch, store, _settings) = setup_store("shadow");
-        // No chat.repeat_ask_shadow override: the catalog default (on) applies.
         std::fs::write(
             scratch.0.join("settings.json"),
-            json!({"seats.integrator_seat": "lead-seat"}).to_string(),
+            json!({"seats.integrator_seat": "lead-seat", "chat.repeat_ask_shadow": true}).to_string(),
         )
         .unwrap();
         let settings = Settings::new(&scratch.0);
@@ -1357,8 +1363,8 @@ mod tests {
         append(
             &path,
             &[
-                line("r-1", "auto-land", "2026-12-24T21:00:00Z", "fleet land read, fleet: fleet-demofc (gemini-agy) has read deadbeef00, which is not handed in yet: the door finds this when it comes: fail-closed guards audited clean"),
-                line("r-2", "auto-land", "2026-12-24T21:05:00Z", "fleet land read, project-b: fleet-demofc (gemini-agy) has read cafe1234, which is not handed in yet: job_5f85c1976f2f green; fail-closed path audited"),
+                line("r-1", "auto-land", "2026-12-24T21:00:00Z", "fleet land read, fleet: fleet-demojc (gemini-agy) has read deadbeef00, which is not handed in yet: the door finds this when it comes: fail-closed guards audited clean"),
+                line("r-2", "auto-land", "2026-12-24T21:05:00Z", "fleet land read, project-b: fleet-demojc (gemini-agy) has read cafe1234, which is not handed in yet: job_5f85c1976f2f green; fail-closed path audited"),
                 line("r-3", "stale-bot", "2026-12-24T21:10:00Z", "fleet stale sweep: 2 row(s) untouched past 3d (no owner recorded)\n  alpha/16 139d \"stale title one\"\n  beta/3 133d \"stale title two\""),
                 line("r-4", "stale-bot", "2026-12-24T21:15:00Z", "fleet stale sweep: 1 row(s) untouched past 3d (no owner recorded)\n  hub/7 140d \"another stale title\""),
                 line("r-5", "stale-bot", "2026-12-24T21:20:00Z", "fleet stale sweep: 0 row(s) untouched past 3d\n  1 row(s) whose number stands in a commit on the trunk"),
@@ -1368,6 +1374,8 @@ mod tests {
                 line("r-9", "box-booking", "2026-12-24T21:40:00Z", "box-booking marked the whole-box hold on node-d started (node-red: gates first while node-c and node-e are out for hardware): still live"),
                 line("r-10", "fab-queue-alarm-native", "2026-12-24T21:45:00Z", "FAB ALARM (native site reader):\n\nCLEARED: cost:suite:clippy"),
                 line("r-11", "fab-queue-alarm-native", "2026-12-24T21:50:00Z", "FAB ALARM (native site reader):\n\nCLEARED: cost:suite:mac-check, land-basket:parted"),
+                line("eef8da26541f", "fab-queue-alarm-native", "2026-12-27T16:32:00Z", "FAB ALARM (native site reader):\n\nCLEARED: idle-box:node-a\nidle-box:node-a ended at 2026-12-27T16:22Z"),
+                line("3c681109f14b", "fab-queue-alarm-native", "2026-12-27T17:46:00Z", "FAB ALARM (native site reader):\n\nCLEARED: idle-box:node-a\nidle-box:node-a ended at 2026-12-27T17:36Z"),
             ],
         );
         let out = pass(NOW);
@@ -1629,7 +1637,7 @@ mod tests {
     #[test]
     fn cooldown_shadow_records_nothing_for_a_held_ask() {
         let (scratch, store, _settings) = setup_store("coolshadow");
-        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_cooldown_s": 3600}));
+        let settings = settings_over(&scratch.0, json!({"chat.repeat_ask_shadow": true, "chat.repeat_ask_cooldown_s": 3600}));
         let path = store.room_path("ops");
         std::fs::write(&path, line("n-0", "chat", T0, "room opens")).unwrap();
         let pass = |now: f64| sweep(&store, &settings, &scratch.0, now).unwrap();

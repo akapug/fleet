@@ -104,11 +104,13 @@ pub struct StackItem {
     pub bar: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owes: Option<(String, i64, String)>,
 }
 
 impl StackItem {
     pub fn new(item: impl Into<String>, state: LayerState, reading: impl Into<String>, bar: impl Into<String>) -> Self {
-        Self { item: item.into(), state, reading: reading.into(), bar: bar.into(), source: String::new() }
+        Self { item: item.into(), state, reading: reading.into(), bar: bar.into(), source: String::new(), owes: None }
     }
 
     /// The same item, read from `source` (kept out of the reading).

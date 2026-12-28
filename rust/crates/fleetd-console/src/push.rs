@@ -11,6 +11,7 @@
 //! only — an explicit `test` press is the owner's own diagnostic and answers regardless.
 
 use crate::sessions;
+use fleetd_infra::curlcfg::curl_quote;
 use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, LockGuard, ReplaceOptions, ReplaceError};
 use fleetd_infra::json::{decode, encode};
 use fleetd_infra::pushproof;
@@ -26,8 +27,9 @@ use std::time::{Duration, Instant};
 /// The one write route push subscriptions use; it is in `console.write_routes`' shipped default,
 /// so the owner-device write gate admits it exactly like every other page write.
 pub const PATH: &str = "/api/owner/push";
-/// The worker's "I showed it": the one action on [`PATH`] that is no write of the owner's and leaves no receipt of one.
+/// The worker's "I showed it" and "he tapped it": actions on [`PATH`] that leave no owner-write receipt or session renewal.
 pub const SHOWN: &str = "shown";
+pub const OPENED: &str = "opened";
 
 const STORE_FILE: &str = "run/owner-push.json";
 const VAPID_FILE: &str = "run/owner-push-vapid.p8";
@@ -136,7 +138,11 @@ impl PushHub {
     fn live_settings(&self) -> Result<Map<String, Value>, String> {
         match crate::owner_reads::read_json_opt(&self.global.join("settings.json"), 1 << 20)? {
             None => Ok(Map::new()),
-            Some((Value::Object(map), _)) => Ok(fleetd_infra::settings_until::until_view(&map, self.now_s())),
+            Some((Value::Object(map), _)) => {
+                let mut view = fleetd_infra::settings_until::until_view(&map, self.now_s());
+                fleetd_infra::settings_keyed::merge_shipped(&mut view, fleetd_infra::settings_read::shipped_fleet_json());
+                Ok(view)
+            }
             Some(_) => Err("settings.json is not a JSON object".to_owned()),
         }
     }
@@ -241,8 +247,8 @@ impl PushHub {
     pub fn handle_post(&self, device: &str, phone: bool, fields: &Map<String, Value>) -> (u16, Value) {
         let action = fields.get("action").and_then(Value::as_str).unwrap_or("");
         let endpoint = fields.get("endpoint").and_then(Value::as_str).unwrap_or("");
-        if action == SHOWN {
-            return self.shown(device, phone, fields.get("id").and_then(Value::as_str).unwrap_or(""));
+        if action == SHOWN || action == OPENED {
+            return self.receipt(device, phone, action == OPENED, fields.get("id").and_then(Value::as_str).unwrap_or(""));
         }
         if !matches!(action, "subscribe" | "renew" | "test" | "remove") {
             return (400, json!({"error": "action is subscribe, renew, test or remove"}));
@@ -324,7 +330,7 @@ impl PushHub {
         };
         // Its id is on record like any push's, so the device's "shown" of it counts.
         let id = fleetd_infra::crypto::random_bytes::<6>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_default();
-        let _ = pushproof::note_sent(&self.global, pushproof::Sent { id: id.clone(), kind: "test".to_owned(), at: self.now_s(), owed: None });
+        let _ = pushproof::note_sent(&self.global, pushproof::Sent { id: id.clone(), kind: "test".to_owned(), at: self.now_s(), owed: None, devices: vec![device.to_owned()] });
         match self.deliver(&row, json!({"kind": "test", "id": id}).to_string().as_bytes()) {
             Ok(status) if (200..300).contains(&status) => (200, json!({"ok": true})),
             Ok(status) if status == 404 || status == 410 => {
@@ -336,9 +342,14 @@ impl PushHub {
         }
     }
 
-    /// The device's worker showed the push `id`. A machine's receipt: it opens nothing and is no press of the owner.
-    fn shown(&self, device: &str, phone: bool, id: &str) -> (u16, Value) {
-        match pushproof::note_shown(&self.global, id, device, phone, self.now_s()) {
+    /// The device's worker showed or opened the push `id`. Never renews the session; "opened" proves nothing about `notify.phone`.
+    fn receipt(&self, device: &str, phone: bool, opened: bool, id: &str) -> (u16, Value) {
+        let res = if opened {
+            pushproof::note_opened(&self.global, id, device, phone, self.now_s())
+        } else {
+            pushproof::note_shown(&self.global, id, device, phone, self.now_s())
+        };
+        match res {
             Ok(known) => (200, json!({"ok": true, "known": known})),
             Err(e) => (503, json!({"error": format!("the receipt could not be saved: {e}")})),
         }
@@ -359,12 +370,17 @@ impl PushHub {
         kinds.extend(book.phone.keys().chain(book.shown.keys()).map(String::as_str).filter(|k| *k != "test"));
         let chosen = settings.get(fleetd_infra::parts::PHONE).and_then(Value::as_str);
         let web = settings.get("console.push_enabled").and_then(Value::as_bool) == Some(true) && fleetd_infra::parts::phone_web(chosen);
-        let days = pushproof::days(settings.get(pushproof::SHOWN_DAYS_KEY));
+        let days = pushproof::SHOWN_DAYS_DEFAULT;
         let now = self.now_s();
         let rows: String = kinds.iter().map(|kind| {
             let last = |answers: &std::collections::BTreeMap<String, pushproof::Shown>| answers.get(*kind).map_or_else(|| "never".to_owned(), |s| {
-                let node = s.device.rsplit('/').next().unwrap_or("");
-                format!("{} ago, {}", crate::render::ago_words((now - s.at).max(0.0) as u64), crate::render::esc(node))
+                let node = crate::render::esc(s.device.rsplit('/').next().unwrap_or(""));
+                let ago = |t: f64| format!("{} ago", crate::render::ago_words((now - t).max(0.0) as u64));
+                match (s.at > 0.0, s.tapped_at) {
+                    (true, Some(tap)) => format!("shown {}, tapped {}, {node}", ago(s.at), ago(tap)),
+                    (false, Some(tap)) => format!("tapped {}, {node}", ago(tap)),
+                    _ => format!("{}, {node}", ago(s.at)),
+                }
             });
             let (phone, other) = (last(&book.phone), last(&book.shown));
             let way = if !reaching.contains(kind) { "held for the digest" }
@@ -420,6 +436,10 @@ impl PushHub {
         let rows = self.card_rows()?;
         if rows.is_empty() {
             return Err("no signed-in owner device is subscribed".to_owned());
+        }
+        if let Some(id) = message.get("id").and_then(Value::as_str) {
+            let targets: Vec<String> = rows.iter().map(|r| r.device.clone()).collect();
+            let _ = pushproof::note_devices(&self.global, id, &targets);
         }
         let answers: Vec<Result<u16, String>> = std::thread::scope(|scope| {
             let sends: Vec<_> = rows.iter().map(|row| scope.spawn(|| fleetd_infra::dutyio::fold("console-push", || self.deliver(row, &payload)))).collect();
@@ -505,22 +525,6 @@ fn device_enrolled(settings: &Map<String, Value>, device: &str) -> bool {
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_ANSWER_CAP: usize = 4096;
-
-fn curl_quote(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(b'"');
-    for &b in bytes {
-        match b {
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            b'\x0b' => out.extend_from_slice(b"\\v"),
-            _ => out.push(b),
-        }
-    }
-    out.push(b'"');
-}
 
 /// POST the sealed body to the push endpoint. Only the status matters — the answer's bytes are
 /// dropped (`output = /dev/null`), so a response body can never be mistaken for part of the
@@ -900,5 +904,21 @@ mod tests {
                 bad
             ), "{bad}");
         }
+    }
+
+    #[test]
+    fn live_settings_resolves_delta_enrollment_lists() {
+        let (_state, global, hub) = hub();
+        let doc = json!({
+            "console.push_enabled": true,
+            "console.owner_devices": {"add": ["owner/phone"], "drop": []},
+            "console.worker_devices": {"add": ["build/worker"], "drop": []},
+        });
+        fs::write(global.0.join("settings.json"), doc.to_string()).unwrap();
+        let live = hub.live_settings().expect("live settings load");
+        assert!(
+            device_enrolled(&live, "owner/phone"),
+            "delta-encoded owner_devices/worker_devices must enroll: {live:?}"
+        );
     }
 }

@@ -2,7 +2,7 @@
 use super::{
     heaviest_project, line, memo_path, proxylog, read_memo, records, sources, split_text,
     transcript::NodeReader, verdict, walls, Held, Journal, JournalFollower, Reader, Row, Rows,
-    BREACH, COUNT_KEY, FLOOR_KEY, OVERLOAD, SHARE_KEY, SUSTAIN_KEY, TAIL_KEY, WINDOW_KEY,
+    BREACH, OVERLOAD, SHARE_KEY,
 };
 use crate::agentcost::Tell;
 use crate::settings::Settings;
@@ -19,14 +19,15 @@ use std::time::{Duration, UNIX_EPOCH};
 pub(crate) const PASS_ID: &str = "timer:kernel:tick:key-429";
 pub(crate) const PASS_DOC: &str = "the key 429 alarm: each upstream key's 429 rate over a sliding window, paging a named seat on breach, pushing the owner when it holds, stating dated quota walls, and writing .state/key429.json";
 
-fn leads(dirs: &[PathBuf]) -> BTreeMap<String, String> {
+fn leads(global: &Path, dirs: &[PathBuf]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (seat, rec) in records(dirs) {
-        let role = rec["role"].as_str().map(|r| r.trim().to_lowercase());
         let project = rec["project"].as_str().filter(|p| !p.is_empty());
-        if role.as_deref() == Some("lead") {
-            if let Some(project) = project {
-                out.entry(project.to_owned()).or_insert(seat);
+        if let Some(project) = project {
+            if let Some(rec_obj) = rec.as_object() {
+                if fleetd_seats::duty::leads(global, &seat, rec_obj) {
+                    out.entry(project.to_owned()).or_insert(seat);
+                }
             }
         }
     }
@@ -283,10 +284,13 @@ impl Pass {
         if journal_on && self.journal.as_ref().is_none_or(|(t, _)| t != &templates) {
             self.journal = Some((templates.clone(), JournalFollower::new(proxylog::real_run(), &templates, true)));
         }
+        /// Node census runs once every N key429 samples.
+        const KEY429_NODE_EVERY: f64 = 3.0;
+        /// SSH timeout in seconds for each node proxy-log read.
+        const KEY429_NODE_TIMEOUT_S: u64 = 15;
         let nodes_on = s.flag("bones.key429.nodes");
-        let every_s = s.number("bones.key429.node_every").unwrap_or(3.0).max(1.0)
-            * s.number("bones.key429.sample_s").unwrap_or(60.0).max(1.0);
-        let timeout_s = s.number("bones.key429.node_timeout_s").unwrap_or(15.0).max(1.0) as u64;
+        let every_s = KEY429_NODE_EVERY * s.number("bones.key429.sample_s").unwrap_or(60.0).max(1.0);
+        let timeout_s = KEY429_NODE_TIMEOUT_S;
         let ssh = {
             let v = s.text("seats.node_census_ssh");
             if v.is_empty() { "ssh".to_owned() } else { v }
@@ -314,17 +318,19 @@ impl Pass {
         if let Some(why) = &self.memo_unread {
             return Err(why.clone());
         }
-        if !s.flag("bones.key429.enabled") || !s.own_proxy() {
+        if !s.own_proxy() {
             return Ok(false);
         }
-        let window = s.number(WINDOW_KEY).unwrap_or(10.0) as i64;
+        let window: i64 = 10;
         let default_share = s.number(SHARE_KEY).unwrap_or(0.01);
-        let floor = s.number(FLOOR_KEY).unwrap_or(100.0) as u64;
-        let min_429 = s.number(COUNT_KEY).unwrap_or(10.0) as u64;
-        let sustain = (s.number(SUSTAIN_KEY).unwrap_or(3.0) as i64).max(1);
-        let clear_s = s.number("bones.key429.clear_after_s").unwrap_or(600.0);
+        let floor: u64 = 100;
+        let min_429: u64 = 10;
+        let sustain: i64 = 3;
+        let clear_s: f64 = 600.0;
         let owner_s = s.number("bones.key429.phone_after_s").unwrap_or(1800.0);
-        let tail_bytes = s.number(TAIL_KEY).unwrap_or((8 << 20) as f64) as u64;
+        /// Maximum tail bytes read per proxy log on a key429 pass.
+        const KEY429_TAIL_BYTES: u64 = 8_388_608;
+        let tail_bytes = KEY429_TAIL_BYTES;
         let mut read = match self.read_hook.as_mut() {
             Some(hook) => hook(now),
             None => self.read_live(s, now, window, tail_bytes),
@@ -336,12 +342,13 @@ impl Pass {
         let mut changed = walls.iter().any(|w| w.stated);
         let mut leads_cache: Option<BTreeMap<String, String>> = None;
         let dirs = self.dirs(s);
+        let root = self.root.clone();
         let page_fallback = {
             let p = s.text("bones.key429.page_seat");
             if !p.is_empty() { Some(p) } else { let l = s.text("incidents.lead_seat"); (!l.is_empty()).then_some(l) }
         };
         let mut pick_who = |row: &Row| -> (Option<String>, Option<String>) {
-            let map = leads_cache.get_or_insert_with(|| leads(&dirs));
+            let map = leads_cache.get_or_insert_with(|| leads(&root, &dirs));
             let project = heaviest_project(row);
             let seat = project.as_ref().and_then(|p| map.get(p)).cloned().or_else(|| page_fallback.clone());
             (project, seat)
@@ -517,11 +524,6 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut doc = serde_json::Map::new();
-        doc.insert("bones.key429.enabled".into(), json!(true));
-        doc.insert(WINDOW_KEY.into(), json!(1_000_000_000_000_000i64));
-        doc.insert(SUSTAIN_KEY.into(), json!(1_000_000_000_000_000i64));
-        doc.insert(FLOOR_KEY.into(), json!(10));
-        doc.insert(COUNT_KEY.into(), json!(5));
         doc.insert(SHARE_KEY.into(), json!(0.01));
         let s = Settings::from_doc(doc);
 

@@ -1184,8 +1184,9 @@ fn body_spawns(
                         cwd_reached: Vec::new(),
                         cwd_need: Vec::new(),
                         cwd_unknown_cd: None,
-                        cwd_unknown_may_stay: false,
+                        cwd_unknown_may_stay: false, made_dirs: Vec::new(),
                         stdout_redirected: false,
+                        before_opaque: false,
                     });
                     continue;
                 }
@@ -1261,8 +1262,9 @@ pub fn spawned_commands(body: &str, cwd: Option<&str>, home: &str, max_bytes: us
         cwd_reached: Vec::new(),
         cwd_need: Vec::new(),
         cwd_unknown_cd: None,
-        cwd_unknown_may_stay: false,
+        cwd_unknown_may_stay: false, made_dirs: Vec::new(),
         stdout_redirected: false,
+        before_opaque: false,
     };
     body_spawns(body, &owner, &env, max_bytes).ok()
 }

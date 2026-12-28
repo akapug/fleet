@@ -409,19 +409,6 @@ func DialWaitForHook(primarySock, event string, hello, patience, step time.Durat
 	return DialWait(primarySock, hello, patience, step, mayWait)
 }
 
-// DialWaitForOp tries the explicit native endpoint first when `op` is in
-// phase1NativeReadOps and in the live route's ops, falling back to
-// DialWait on `primarySock` ONLY on pre-byte unavailable-socket errors
-// (ENOENT/ECONNREFUSED). Once connected to the native socket, handshake
-// failures return NativePostConnectError immediately without retrying or
-// falling back.
-func DialWaitForOp(primarySock, op string, hello, patience, step time.Duration, mayWait func() bool) (*Client, time.Duration, int, error) {
-	if nativeSock := ResolveNative(primarySock, op); nativeSock != "" {
-		return dialWaitNative(primarySock, nativeSock, hello, patience, step, mayWait)
-	}
-	return DialWait(primarySock, hello, patience, step, mayWait)
-}
-
 func dialWaitNative(primarySock, nativeSock string, hello, patience, step time.Duration, mayWait func() bool) (*Client, time.Duration, int, error) {
 	tryHello := hello
 	if patience > 0 && tryHello > patience {

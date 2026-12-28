@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use fleetd_infra::json::truthy;
 
-const POLICY_KEYS: [&str; 13] = [
+/// Filename of the published common capacity snapshot under `<global>/.state/` (matches `fleetd_planner::publisher::SNAPSHOT_NAME`).
+const SNAPSHOT_NAME: &str = "even-pace.json";
+
+const POLICY_KEYS: [&str; 8] = [
     "actuators.enabled",
     "subagent_cap.default",
     "subagent_cap.by_family",
@@ -24,12 +27,7 @@ const POLICY_KEYS: [&str; 13] = [
     "capacity.provider_families",
     "vendorread.antigravity_model_groups",
     "stopguard.slots_memo_s",
-    "evenpace.snapshot_name",
     "custody.headroom_floor_pct",
-    "plan.reliability_low",
-    "plan.reliability_window_s",
-    "plan.reliability_weights",
-    "plan.reliability_floor",
 ];
 
 const CLAIM_KEYS: [&str; 1] = ["custody.any_project_seats"];
@@ -631,7 +629,7 @@ fn board_key(row: &Value, st: &Settings) -> BoardKey {
             &empty
         }
     };
-    let (rank, sort) = record::rank_key(map, &st.priorities, &st.rank);
+    let (rank, sort) = record::rank_key(map, &st.labels);
     let filed = filed_epoch(row);
     let filed_part = match filed {
         Some(at) => (0u8, at),
@@ -671,8 +669,8 @@ fn ordered(rows: Vec<Value>, st: &Settings) -> Vec<Value> {
         .enumerate()
         .map(|(i, r)| {
             let rank = match r.as_object() {
-                Some(map) => record::rank_key(map, &st.priorities, &st.rank).0,
-                None => record::rank_key(&Map::new(), &st.priorities, &st.rank).0,
+                Some(map) => record::rank_key(map, &st.labels).0,
+                None => record::rank_key(&Map::new(), &st.labels).0,
             };
             let not_owner = st.owner_first && origin_of(&r) != Some("owner");
             ((rank, not_owner), i, r)
@@ -955,18 +953,32 @@ pub(crate) fn has_registry(root: &Path) -> bool {
 
 /// Resolve a project label, alias, retired successor, checkout path/worktree, or unique checkout directory basename to its canonical registered project id over `<root>/registry.json` (plus sibling `registry-authored.json` when present).
 pub fn project_key(root: &Path, label: Option<&str>) -> Option<String> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<ProjectCacheEntry>>> =
-        std::sync::OnceLock::new();
     let label = label?.trim();
     if label.is_empty() {
         return None;
     }
+    project_index(root)?.resolve(label)
+}
+
+/// Every `(old name, the project that leads it on)` pair the registry records; an old name two projects claim is none.
+pub(crate) fn led_on(root: &Path) -> Vec<(String, String)> {
+    let Some(index) = project_index(root) else { return Vec::new() };
+    index.aliases.iter().filter_map(|(old, now)| Some((old.clone(), now.clone()?))).collect()
+}
+
+fn project_index(root: &Path) -> Option<std::sync::Arc<ProjectIndex>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<ProjectCacheEntry>>> =
+        std::sync::OnceLock::new();
     let Ok(registry) = fleetd_infra::fs::shared_target(&root.join("registry.json")) else {
         return None;
     };
+    // The authored layer lies beside the registry where one folder holds both, else in the fab home's `_global` (the hub),
+    // paired with the registry's own folder so a front's link to `<fleet>/_global/registry.json` reads `<fab>/_global`.
     let authored = registry
         .parent()
         .map(|dir| dir.join("registry-authored.json"))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .or_else(|| Some(fleetd_infra::fabhome::for_global(registry.parent().unwrap_or(root)).join("_global/registry-authored.json")))
         .and_then(|p| fleetd_infra::fs::shared_target(&p).ok());
     let reg_stat = fleetd_infra::filecache::settled_file(&registry);
     let auth_stat = match authored.as_deref() {
@@ -1003,7 +1015,7 @@ pub fn project_key(root: &Path, label: Option<&str>) -> Option<String> {
             parsed
         }
     };
-    index.resolve(label)
+    Some(index)
 }
 
 pub fn slots_memo(
@@ -1036,59 +1048,17 @@ pub fn slots_memo_at(root: &Path, seat: &str) -> Option<f64> {
 /// A slots memo doc that names its seat, with its `at` when the doc is v1.
 type NamedMemo = (std::sync::Arc<Value>, Option<f64>);
 
-/// The seat's slots memo doc when it reads as an object naming this seat, with its `at` when the doc is v1; Err: why it
-/// did not, and the memo state word (`missing` or `other`).
+/// The seat's slots memo doc when it reads as an object naming this seat, with its `at` when the doc is v1; Err: why it did not, and the memo state word (`missing` or `other`).
 fn named_slots_memo(root: &Path, seat: &str) -> Result<NamedMemo, (String, &'static str)> {
     if seat.is_empty() || seat == "." || seat == ".." || seat.contains(['/', '\\', '\0']) {
         return Err((format!("the resident slots memo for {seat} did not read"), "other"));
     }
-    const SLOTS_MEMO_CACHE_CAP: usize = 512;
-    type SlotsMemoCache = std::collections::HashMap<PathBuf, (FileStamp, std::sync::Arc<Value>)>;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<SlotsMemoCache>> =
-        std::sync::OnceLock::new();
-    let path = root
-        .join(".state")
-        .join(format!("stopguard-slots-{seat}.json"));
-    let before = fleetd_infra::filecache::settled_file(&path);
-    let cache = CACHE.get_or_init(Default::default);
-    let doc: Option<std::sync::Arc<Value>> = if let Some((stamp, true)) = before {
-        let held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        held.get(&path).and_then(|(s, v)| (*s == stamp).then(|| std::sync::Arc::clone(v)))
-    } else {
-        None
-    };
-    let doc: Option<std::sync::Arc<Value>> = match doc {
-        Some(v) => Some(v),
-        None => {
-            let parsed: Option<Value> = fleetd_infra::fs::read_no_follow(&path, 65536, false)
-                .ok()
-                .and_then(|(bytes, _)| json::decode(&bytes).ok())
-                .filter(|d: &Value| d.is_object());
-            match parsed {
-                Some(d) => {
-                    let arc = std::sync::Arc::new(d);
-                    if let Some((stamp, true)) = before {
-                        if fleetd_infra::filecache::settled_file(&path).is_some_and(|(after, settled)| settled && after == stamp) {
-                            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-                            if held.len() >= SLOTS_MEMO_CACHE_CAP && !held.contains_key(&path) {
-                                held.clear();
-                            }
-                            held.insert(path.clone(), (stamp, std::sync::Arc::clone(&arc)));
-                        } else {
-                            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
-                        }
-                    } else {
-                        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
-                    }
-                    Some(arc)
-                }
-                None => {
-                    cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
-                    None
-                }
-            }
-        }
-    };
+    let path = crate::lane_census::slots_memo_file(&root.join(".state"), seat);
+    let doc: Option<std::sync::Arc<Value>> = fleetd_infra::fs::read_no_follow(&path, 65536, false)
+        .ok()
+        .and_then(|(bytes, _)| json::decode(&bytes).ok())
+        .filter(|d: &Value| d.is_object())
+        .map(std::sync::Arc::new);
     let Some(doc) = doc else {
         return Err(if std::fs::symlink_metadata(&path).is_ok() {
             (format!("the resident slots memo for {seat} did not read"), "other")
@@ -1482,12 +1452,7 @@ fn reading(estate: &Estate) -> Result<Value, String> {
         seats.insert(name, body);
     }
     let rows = estate.project_rows(&view);
-    let snapshot_name = doc
-        .get("evenpace.snapshot_name")
-        .and_then(Value::as_str)
-        .unwrap_or("even-pace.json")
-        .to_owned();
-    let (pools, pools_why) = pools_reading(&estate.root, now, &snapshot_name);
+    let (pools, pools_why) = pools_reading(&estate.root, now, SNAPSHOT_NAME);
     let mut policy = Map::new();
     for key in POLICY_KEYS.iter().chain(CLAIM_KEYS.iter()) {
         policy.insert(key.to_string(), setting_value(&st, &doc, key));
@@ -1998,6 +1963,37 @@ mod hardening_w3_tests {
         assert_eq!(state, "other", "dangling symlink must be reported as other, not missing");
     }
 
+    /// A changed, turned over or cut memo is answered as it reads now: the doc a seat's file holds, never a copy of what it held before, and a deleted memo answers missing.
+    #[test]
+    fn slots_memo_answers_a_changed_and_a_deleted_memo_as_they_read_now() {
+        let root = std::env::temp_dir().join(format!("g5-custody-w3-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join(".state");
+        std::fs::create_dir_all(&state).unwrap();
+        let memo = |seat: &str, free: i64, at: f64| {
+            json!({"v": 1, "seat": seat, "project": "alpha", "family": "claude",
+                   "running": 1, "effective": 4, "free": free, "at": at}).to_string()
+        };
+        std::fs::write(state.join("stopguard-slots-lead.json"), memo("lead", 3, 970.0)).unwrap();
+        let (doc, _why, state_word) = slots_memo(&root, "lead", 1000.0, 300.0);
+        assert_eq!(state_word, "fresh");
+        assert_eq!(doc.expect("doc")["free"], json!(3));
+
+        // An atomic replace is answered as the new file reads: free 3 becomes 0 at once.
+        let tmp = state.join("stopguard-slots-lead.tmp");
+        std::fs::write(&tmp, memo("lead", 0, 1000.0)).unwrap();
+        std::fs::rename(&tmp, state.join("stopguard-slots-lead.json")).unwrap();
+        let (doc, _why, state_word) = slots_memo(&root, "lead", 1000.0, 300.0);
+        assert_eq!(state_word, "fresh");
+        assert_eq!(doc.expect("replaced doc")["free"], json!(0), "a replaced memo must be answered as it reads now");
+
+        // A deleted memo answers missing, never the doc it held.
+        std::fs::remove_file(state.join("stopguard-slots-lead.json")).unwrap();
+        let (doc, _why, state_word) = slots_memo(&root, "lead", 1000.0, 300.0);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(doc.is_none() && state_word == "missing", "a deleted memo must answer missing, got {state_word}");
+    }
+
     fn seed_outbox_fixture(tag: &str, rows: usize) -> (PathBuf, PathBuf, PathBuf, PathBuf, f64) {
         let dir = std::env::temp_dir().join(format!("g5-custody-w3-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2183,7 +2179,7 @@ mod hardening_w3_tests {
         seed_claims_book(
             &global,
             &[
-                ("worktree:repo:helper-fleet-demojc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
+                ("worktree:repo:helper-fleet-demonc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
                 ("worktree:other:someone-else", "bob", None, t + 600.0),
             ],
         );
@@ -2195,7 +2191,7 @@ mod hardening_w3_tests {
         let row = &rows[0];
         assert_eq!(row["agent"].as_str(), Some("alice"), "{row:#?}");
         assert_eq!(row["row"].as_str(), Some("task/25102"), "{row:#?}");
-        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demojc-qwen-2-task-15102"), "{row:#?}");
+        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demonc-qwen-2-task-15102"), "{row:#?}");
         assert_eq!(row["running"].as_bool(), Some(true), "{row:#?}");
         assert!(alice["execution_why"].is_null(), "a read book leaves no why: {alice}");
         let _ = std::fs::remove_dir_all(&dir);

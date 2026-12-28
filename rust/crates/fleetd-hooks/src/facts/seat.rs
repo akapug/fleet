@@ -2,7 +2,6 @@
 //! owed-asks, chat-delivery and per-session state fact readers (said-done's are facts/saiddone.rs, mood-ask's facts/mood.rs).
 
 use fleetd_infra::filecache::FileStamp;
-use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -31,6 +30,7 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("owedasks.reviews", read_owed_source), ("owedasks.invites", read_owed_source),
     ("chatdelivery.entry", read_chatdelivery_entry), ("chatdelivery.heads", read_chatdelivery_heads),
     ("chatdelivery.rest", read_chatdelivery_rest), ("saecho.pending", read_saecho_pending),
+    ("chatdelivery.helper_line", read_chatdelivery_helper_line),
     ("saiddone.turn", super::saiddone::read_turn), ("saiddone.state", super::saiddone::read_state),
     ("saiddone.clock_due_at", super::saiddone::read_clock_sentence_due_at),
     ("state.session", read_state_session),
@@ -51,20 +51,55 @@ fn read_seat_fresh_start_drain(ctx: &LiveFactContext, args: &Value) -> Result<Va
         .unwrap_or(rq::FRESH_START_DRAIN_DEFAULT_H);
     let primary = ctx.front_state_root().join("seats");
     let fallback = ctx.global_dir.join("fleetd-front/seats");
-    let found = rq::fresh_start_drain(&primary, seat, ctx.now_epoch, bound_h).or_else(|| {
-        (primary != fallback)
-            .then(|| rq::fresh_start_drain(&fallback, seat, ctx.now_epoch, bound_h))
-            .flatten()
-    });
-    Ok(match found {
-        None => Value::Null,
-        Some(FreshStartDrain::Draining { why, since, bound_h }) => {
-            json!({"state": "draining", "why": why, "since": since, "bound_h": bound_h})
+    let Some(doc) = rq::read(&primary, seat)
+        .or_else(|| (primary != fallback).then(|| rq::read(&fallback, seat)).flatten())
+    else {
+        return Ok(Value::Null);
+    };
+    let since_iso_of = |since: Option<f64>| {
+        since
+            .and_then(fleetd_seats::record::epoch_ts)
+            .or_else(|| doc.get("at").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+    };
+    if rq::is_fresh_start(&doc) {
+        return Ok(match rq::fresh_start_drain_of(&doc, ctx.now_epoch, bound_h) {
+            None => Value::Null,
+            Some(FreshStartDrain::Draining { why, since, bound_h }) => {
+                json!({"state": "draining", "why": why, "since": since, "since_iso": since_iso_of(since), "bound_h": bound_h})
+            }
+            Some(FreshStartDrain::Expired { why, since, bound_h }) => {
+                json!({"state": "expired", "why": why, "since": Some(since), "since_iso": since_iso_of(Some(since)), "bound_h": bound_h})
+            }
+        });
+    }
+    if ![&primary, &fallback].into_iter().any(|dir| fleetd_seats::helperdoor::pauses(dir, seat)) {
+        return Ok(Value::Null);
+    }
+    let why = relaunch_why(&doc);
+    let since = rq::queued_epoch(&doc);
+    Ok(json!({"state": "draining", "why": why, "since": since, "since_iso": since_iso_of(since), "bound_h": bound_h}))
+}
+
+fn relaunch_why(doc: &Map<String, Value>) -> String {
+    let args: Vec<&str> = doc
+        .get("args")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    for pair in args.windows(2) {
+        if pair[0] == "--why" && !pair[1].trim().is_empty() {
+            return pair[1].trim().to_owned();
         }
-        Some(FreshStartDrain::Expired { why, since, bound_h }) => {
-            json!({"state": "expired", "why": why, "since": since, "bound_h": bound_h})
-        }
-    })
+    }
+    if let Some(why) = doc.get("why").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return why.to_owned();
+    }
+    if let Some(by) = doc.get("by").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("relaunch asked by {by}");
+    }
+    "queued relaunch".to_owned()
 }
 
 /// `seat.holder`: the seat whose live record names pane `handle` (`<front state root>/seats/<seat>.json`'s `handle`), else
@@ -177,11 +212,25 @@ pub(crate) fn roster_seat(chat_dir: &std::path::Path, session: &str) -> Option<S
     fleetd_chat::roster::seat_for_session(chat_dir, session)
 }
 
+/// `chatdelivery.helper_line`: whether a helper-to-helper row of `seat`'s lane waits, un-seen, for helper `agent`
+/// (`fleetd_chat::boundary::helper_line_waits`, the one read the boundary pass says the row with). `chat_delivery.ts`
+/// answers a call carrying `agent_id` from it, so the deferral that runs the pass stands only where a line waits: every
+/// other tool call of the estate takes the abstain it took before. Args `{seat, agent}`.
+fn read_chatdelivery_helper_line(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let field = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let (Some(seat), Some(agent)) = (field("seat"), field("agent")) else {
+        return Err("chatdelivery.helper_line wants {seat, agent}".to_string());
+    };
+    let store = fleetd_chat::store::ChatStore::new(ctx.chat_dir(), &ctx.global_dir);
+    Ok(json!({ "waits": fleetd_chat::boundary::helper_line_waits(&store, seat, agent) }))
+}
+
 #[cfg(test)]
 pub(crate) fn rest_sig(global_dir: &std::path::Path, seat: &str) -> Result<Option<String>, ()> {
     rest_sig_at(global_dir, &global_dir.join("fleetd-front"), seat)
 }
 
+/// own-stamp: a signature string of dev, ino, len and both times for the seat's own record
 fn stat_sig(path: &std::path::Path) -> Result<Option<String>, ()> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
@@ -272,74 +321,25 @@ const SEAT_RECORD_CACHE_MAX_BYTES: usize = 16 << 20;
 const SEAT_RECORD_ENTRY_MAX_BYTES: usize = 256 << 10;
 const SEAT_RECORD_MAX_BYTES: u64 = 1 << 20;
 
-type SeatStamp = fleetd_infra::filecache::FileStamp;
-type SeatRecordSlot = (u64, SeatStamp, usize, Arc<Value>, bool);
-
-#[derive(Default)]
-struct SeatRecordCache {
-    tick: u64,
-    total_bytes: usize,
-    entries: HashMap<PathBuf, SeatRecordSlot>,
-    order: BTreeMap<u64, PathBuf>,
-}
-
-impl SeatRecordCache {
-    fn entry_bytes(path: &Path, val: &Value) -> usize {
-        use fleetd_infra::heap::bytes_of;
-        let path_bytes = bytes_of(path) as usize;
-        let val_bytes = bytes_of(val) as usize;
-        let slot_overhead = std::mem::size_of::<(PathBuf, SeatRecordSlot)>()
-            + std::mem::size_of::<(u64, PathBuf)>();
-        path_bytes
-            .saturating_mul(2)
-            .saturating_add(val_bytes)
-            .saturating_add(slot_overhead)
-    }
-
-    fn remove_path(&mut self, path: &Path) {
-        if let Some((old_tick, _, old_bytes, _, _)) = self.entries.remove(path) {
-            self.order.remove(&old_tick);
-            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn insert_bounded(
-        &mut self,
-        path: PathBuf,
-        stamp: SeatStamp,
-        arc: Arc<Value>,
-        self_written: bool,
-        max_entries: usize,
-        max_total_bytes: usize,
-        max_entry_bytes: usize,
-    ) -> bool {
-        self.remove_path(&path);
-        let cost = Self::entry_bytes(&path, &arc);
-        if cost > max_entry_bytes || cost > max_total_bytes || max_entries == 0 {
-            return false;
-        }
-        while self.entries.len() >= max_entries
-            || self.total_bytes.saturating_add(cost) > max_total_bytes
-        {
-            let Some((_, oldest)) = self.order.pop_first() else { break };
-            if let Some((_, _, old_bytes, _, _)) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
-            }
-        }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.order.insert(tick, path.clone());
-        self.entries.insert(path, (tick, stamp, cost, arc, self_written));
-        self.total_bytes = self.total_bytes.saturating_add(cost);
-        true
-    }
-}
+type SeatRecordCache = fleetd_infra::filecache::StatCache<PathBuf, (Arc<Value>, bool)>;
 
 static SEAT_RECORD_CACHE: OnceLock<Mutex<SeatRecordCache>> = OnceLock::new();
 
 fn seat_record_cache() -> &'static Mutex<SeatRecordCache> {
-    SEAT_RECORD_CACHE.get_or_init(Default::default)
+    SEAT_RECORD_CACHE.get_or_init(|| {
+        Mutex::new(
+            fleetd_infra::filecache::StatCache::new(SEAT_RECORD_CACHE_MAX)
+                .with_max_bytes(SEAT_RECORD_CACHE_MAX_BYTES)
+                .with_max_item_bytes(SEAT_RECORD_ENTRY_MAX_BYTES),
+        )
+    })
+}
+
+fn seat_record_entry_bytes(path: &Path, val: &Value) -> usize {
+    use fleetd_infra::heap::bytes_of;
+    (bytes_of(path) as usize)
+        .saturating_add(bytes_of(val) as usize)
+        .saturating_add(128)
 }
 
 /// Bounded seat-record, live-settings, vendor-comms, and waiter-hint caches for the front's heap census.
@@ -355,7 +355,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
             .bound(SEAT_RECORD_CACHE_MAX)
             .bound_bytes(SEAT_RECORD_CACHE_MAX_BYTES as u64)
             .read(cache, |r, held| {
-                r.entries(held.entries.len()).bytes(held.total_bytes as u64)
+                r.entries(held.len()).bytes(held.total_bytes() as u64)
             }));
     }
     if let Some(cache) = LIVE_SETTINGS_CACHE.get() {
@@ -371,7 +371,6 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     }
     out.extend(fleetd_seats::record::vendor_comms_census());
     out.extend(fleetd_seats::census::waiter_hint_census());
-    out.extend(fleetd_seats::foldswitch::census());
     out.extend(super::state_claim::host_dts_census());
     out.extend(crate::settle::runtime_session::census());
     out.extend(crate::settle::counters_census());
@@ -389,49 +388,31 @@ pub(crate) fn read_json_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
 pub(crate) fn cache_json_written(path: &Path, val: Value) {
     let Some(stamp) = fleetd_infra::filecache::FileStamp::of_file(path) else {
         if let Ok(mut guard) = seat_record_cache().lock() {
-            guard.remove_path(path);
+            guard.remove(path);
         }
         return;
     };
     if let Ok(mut guard) = seat_record_cache().lock() {
         if stamp.len as usize > SEAT_RECORD_ENTRY_MAX_BYTES {
-            guard.remove_path(path);
+            guard.remove(path);
         } else {
-            guard.insert_bounded(
-                path.to_path_buf(),
-                stamp,
-                Arc::new(val),
-                true,
-                SEAT_RECORD_CACHE_MAX,
-                SEAT_RECORD_CACHE_MAX_BYTES,
-                SEAT_RECORD_ENTRY_MAX_BYTES,
-            );
+            let cost = seat_record_entry_bytes(path, &val);
+            guard.put(path.to_path_buf(), stamp, (Arc::new(val), true), cost);
         }
     }
 }
 
 fn read_seat_record_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
+    use fleetd_infra::filecache::FileStamp;
     let pre_stamp = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => SeatStamp::from_meta(&m),
+        Ok(m) if m.file_type().is_file() => FileStamp::from_meta(&m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         _ => return Err(()),
     };
     let settled = pre_stamp.settled();
     if let Ok(mut guard) = seat_record_cache().lock() {
-        if let Some((old_tick, cached_stamp, _, cached_val, self_written)) = guard.entries.get_mut(path) {
-            if *cached_stamp == pre_stamp && (settled || *self_written) {
-                let prev = *old_tick;
-                let hit = Arc::clone(cached_val);
-                guard.tick = guard.tick.wrapping_add(1);
-                let next = guard.tick;
-                if let Some(entry) = guard.entries.get_mut(path) {
-                    entry.0 = next;
-                }
-                if let Some(p) = guard.order.remove(&prev) {
-                    guard.order.insert(next, p);
-                }
-                return Ok(Some(hit));
-            }
+        if let Some((cached_val, _)) = guard.get_if(path, |s, (_, self_written)| *s == pre_stamp && (settled || *self_written)) {
+            return Ok(Some(Arc::clone(cached_val)));
         }
     }
     let (bytes, _, meta) = match fleetd_infra::fs::read_no_follow_meta(path, SEAT_RECORD_MAX_BYTES, false) {
@@ -441,21 +422,14 @@ fn read_seat_record_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
     };
     let val: Value = fleetd_infra::json::decode(&bytes).map_err(|_| ())?;
     let arc = Arc::new(val);
-    let post_stamp = SeatStamp::from_meta(&meta);
+    let post_stamp = FileStamp::from_meta(&meta);
     if bytes.len() > SEAT_RECORD_ENTRY_MAX_BYTES || !meta.file_type().is_file() || !post_stamp.settled() {
         if let Ok(mut guard) = seat_record_cache().lock() {
-            guard.remove_path(path);
+            guard.remove(path);
         }
     } else if let Ok(mut guard) = seat_record_cache().lock() {
-        guard.insert_bounded(
-            path.to_path_buf(),
-            post_stamp,
-            Arc::clone(&arc),
-            false,
-            SEAT_RECORD_CACHE_MAX,
-            SEAT_RECORD_CACHE_MAX_BYTES,
-            SEAT_RECORD_ENTRY_MAX_BYTES,
-        );
+        let cost = seat_record_entry_bytes(path, &arc);
+        guard.put(path.to_path_buf(), post_stamp, (Arc::clone(&arc), false), cost);
     }
     Ok(Some(arc))
 }
@@ -612,8 +586,9 @@ pub(crate) fn live_carry_settings(global_dir: &Path, loaded: &std::collections::
     let doc = live_settings_doc(global_dir);
     match doc.as_ref().and_then(|d| d.as_object()) {
         Some(doc) => for k in LIVE {
+            // A list kept as `{add, drop}` is read over the shipped one, as `fleet settings get` answers it.
             match doc.get(k) {
-                Some(v) => out.insert(k.to_string(), v.clone()),
+                Some(v) => out.insert(k.to_string(), fleetd_infra::settings_keyed::resolve_delta(&fleetd_infra::settings_read::fleet_default_words(k), v).map_or_else(|| v.clone(), |w| json!(w))),
                 None => out.remove(k),
             };
         },
@@ -921,8 +896,8 @@ fn read_refocus_turn(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
     let cap = live_setting(ctx, "compaction.owner_last_chars").and_then(|v| v.as_i64()).unwrap_or(2000).max(0) as usize;
     let resolved = super::refocus_goal::resolve_goal(ctx, sid, transcript, scan, cap);
     let owed = resolved_seat(ctx).and_then(|s| {
-        let max = live_setting(ctx, "refocus.owed_line_chars").and_then(|v| v.as_i64()).unwrap_or(700).max(0) as usize;
-        super::owed_by::owed_by(&ctx.global_dir, &ctx.chat_dir(), &ctx.settings, &s, ctx.now_epoch).line(max)
+        const OWED_LINE_CHARS: usize = 700;
+        super::owed_by::owed_by(&ctx.global_dir, &ctx.chat_dir(), &ctx.settings, &s, ctx.now_epoch).line(OWED_LINE_CHARS)
     });
     let goal_line = resolved.goal.as_ref().map(|g| g.line.clone());
     let line = [goal_line, owed].into_iter().flatten().collect::<Vec<_>>().join("\n");
@@ -1611,7 +1586,7 @@ mod keeper_step {
         assert_eq!(big_val["kind"], "oversized");
         {
             let guard = super::seat_record_cache().lock().unwrap_or_else(|e| e.into_inner());
-            assert!(!guard.entries.contains_key(&oversized), "values > 256 KiB must not be kept in SEAT_RECORD_CACHE");
+            assert!(guard.get_entry(&oversized).is_none(), "values > 256 KiB must not be kept in SEAT_RECORD_CACHE");
         }
 
         for (idx, p) in paths.iter().enumerate() {
@@ -1622,21 +1597,21 @@ mod keeper_step {
         {
             let guard = super::seat_record_cache().lock().unwrap_or_else(|e| e.into_inner());
             assert!(
-                guard.total_bytes <= super::SEAT_RECORD_CACHE_MAX_BYTES,
+                guard.total_bytes() <= super::SEAT_RECORD_CACHE_MAX_BYTES,
                 "total_bytes={} exceeded cap {}",
-                guard.total_bytes,
+                guard.total_bytes(),
                 super::SEAT_RECORD_CACHE_MAX_BYTES
             );
             assert!(
-                guard.total_bytes > 14 << 20,
+                guard.total_bytes() > 14 << 20,
                 "expected cache filled near 16 MiB bound, got {} bytes",
-                guard.total_bytes
+                guard.total_bytes()
             );
             // Siblings read their own records through this cache: only this test's files are counted.
-            let kept = paths.iter().filter(|p| guard.entries.contains_key(*p)).count();
+            let kept = paths.iter().filter(|p| guard.get_entry(p.as_path()).is_some()).count();
             assert!(kept < count, "byte bound must evict before 512-entry cap: kept={kept} count={count}");
-            assert!(!guard.entries.contains_key(&paths[0]), "oldest entry must be evicted first");
-            assert!(guard.entries.contains_key(&paths[count - 1]), "newest entry must remain cached");
+            assert!(guard.get_entry(&paths[0]).is_none(), "oldest entry must be evicted first");
+            assert!(guard.get_entry(&paths[count - 1]).is_some(), "newest entry must remain cached");
         }
 
         let rec = crate::census_row::of("hooks.seat.records", super::census);

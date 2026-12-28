@@ -62,29 +62,34 @@ fab test -- sh -c 'echo hello from fab; ls'
 
 Run one line at a time. `add` tells you what it chose, such as the program, the folder and the room, and the flag that changes it. `--first-turn` is a prompt for the agent. Each seat needs its own key to identify itself to Fleet. If `add` says the key **is owed** (not issued yet) instead of `ENROLLED`, run the command it prints before `spawn`. If it prints a `fleet team set` command and Fleet has more than this one project, run that too: it lets the agent land here. `fleet seat boot-brief` tells an agent who it is and how to hear messages.
 
+The author commits. With these default permissions it can do that only in the folder it starts in, so it starts in a *lane*, a separate folder and branch for this change; the first line makes it.
+
 ```sh
+fab work claim quickstart
+cd "$(git rev-parse --show-toplevel)-wt/quickstart"
 fleet seat add demo-claude --approve-start
 fleet seat spawn demo-claude --first-turn 'Run fleet seat boot-brief, then run fleet chat post --room demo "author ready" and wait for the task.'
+cd "$HOME/fleet-demo/demo"
 fleet seat add demo-claude-2 --approve-start
 fleet seat spawn demo-claude-2 --first-turn 'Run fleet seat boot-brief, then run fleet chat post --room demo "reviewer ready" and wait for a review request.'
 ```
 
-**Type `/login` in each window**: each agent has settings of its own, so each signs in; then send it its first message again. (`--approve-start` lets the agent trust the folder and work without asking; without it `spawn` refuses.) From terminal 2:
+**Type `/login` in each window**: each agent has settings of its own, so each signs in; then send it its first message again. (`--approve-start` lets the agent trust the folder; without it `spawn` refuses. What the agent may then do without a person's yes is in [step 4 of the README](../README.md#quickstart).) From terminal 2:
 
 - **tmux:** run `tmux attach -t seat-demo-claude`. Detach with Ctrl-b then d. Repeat with `tmux attach -t seat-demo-claude-2` and detach again.
 - **Orca:** run `fleet seat where demo-claude`. The saved tab ID can appear even if the live status is `UNKNOWN`. Copy the value after `orca handle` and substitute it for `HANDLE` in `orca-ide terminal switch --terminal HANDLE` to focus the tab. Repeat with `fleet seat where demo-claude-2` and the second handle.
 
 Look for `author ready` and `reviewer ready` in Chat (sign in with `fleet door` first) or run `fleet chat read --room demo` in terminal 2. If either line is missing one minute after sign-in, check that agent's window for a prompt or error. If the agent is idle, paste its `--first-turn` instructions into that window. Wait for **both** lines.
 
-**5. Post the task.** `[ACT]` marks a message that stays open until it is answered. This one sends the author to a *lane*, a separate folder and branch for this change:
+**5. Post the task.** `[ACT]` marks a message that stays open until it is answered. This one gives the author its job:
 
 ```sh
-fleet chat post --room demo '[ACT] @demo-claude: claim a lane with fab work claim quickstart. In that folder, add a line to README.md explaining how to run the tests. Commit, run fab test -- make test, then ask @demo-claude-2 to review that commit in a meld. After you agree, run fleet land enter. Both report here with the landed commit or the exact error.'
+fleet chat post --room demo '[ACT] @demo-claude: in the folder you are in, a lane of your own, add a line to README.md explaining how to run the tests. Commit, run fab test -- make test, then ask @demo-claude-2 to review that commit in a meld. After you agree, run fleet land enter. Both report here with the landed commit or the exact error.'
 ```
 
 One message sets all of this in motion, and you can watch it in the room:
 
-1. The author claims its lane with `fab work claim quickstart` and commits the change there.
+1. The author commits the change in its lane.
 2. It asks the reviewer to check that exact commit in a *meld*, a room for one review: `fleet chat meld invite demo-claude-2 'review the change' --tip <commit>`.
 3. Both agree on the commit with `fleet chat meld agree ROOM SHA`, where the invite names the room, and each adds what it checked itself. (The [new agent guide](fleet/NEW_AGENT_GUIDE.md) has the whole line.) The agreement is a record; landing does not check it.
 4. The author runs `fleet land enter`. Fleet merges the lane with the newest `main`, runs `make test` on the result and pushes only if it passes. The answer names the commit on `main` and the command that takes it out again.

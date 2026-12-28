@@ -1,0 +1,222 @@
+package main
+
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/akapug/fleet/client/internal/fabd"
+)
+
+// laneC holds what a fab test line asked of lane C's words.
+type laneC struct {
+	again        string // --again JOB: rerun JOB's commit and tree on the node that ran it
+	againNamed   bool
+	jobID        string // --job-id: the runner's name for a run, the key when --key is not named
+	control      string // --control main: observe the configured trunk, not the snapshot
+	controlNamed bool
+	cacheResults bool   // --cache-results: record native observations
+	rerunSince   string // --rerun-since REF
+	rerunNamed   bool
+	state        string // --state NAME: a state home
+}
+
+// againConflictWords are the options --again refuses (client.py AGAIN_CONFLICTS), each changing what is rerun or where;
+// any --gate-* counts too.
+var againConflictWords = []string{"--patch", "--ref", "--tree", "--host", "--strict", "--fallback", "--control",
+	"--push-qualification-json"}
+
+// take reads a lane C word at args[i] (flagName its name, needVal its value reader) into c; false when the word is not
+// lane C's, and ok false when its value is missing.
+func (c *laneC) take(flagName string, needVal func(string) (string, bool), needBool func() bool) (taken, ok bool) {
+	val := func(set func(string)) (bool, bool) {
+		v, ok := needVal(flagName)
+		if ok {
+			set(v)
+		}
+		return true, ok
+	}
+	switch flagName {
+	case "--again":
+		return val(func(v string) { c.again, c.againNamed = v, true })
+	case "--job-id":
+		return val(func(v string) { c.jobID = v })
+	case "--control":
+		return val(func(v string) { c.control, c.controlNamed = v, true })
+	case "--rerun-since":
+		return val(func(v string) { c.rerunSince, c.rerunNamed = v, true })
+	case "--state":
+		return val(func(v string) { c.state = v })
+	case "--cache-results":
+		if !needBool() {
+			return true, false
+		}
+		c.cacheResults = true
+		return true, true
+	}
+	return false, true
+}
+
+func (c *laneC) argRefusal(named []string) string {
+	if c.againNamed {
+		for _, word := range named {
+			if slices.Contains(againConflictWords, word) || strings.HasPrefix(word, "--gate-") {
+				return fmt.Sprintf("fab: --again conflicts with %s: the rerun takes its commit, tree and node from %s; drop one",
+					word, c.again)
+			}
+		}
+	}
+	if c.controlNamed && c.control != "main" {
+		return "fab: control must be main (the configured land target, not a guessed branch)"
+	}
+	return ""
+}
+
+// observes is true when the line asks native observations of the snapshot (client.py: a clean committed checkout).
+func (c *laneC) observes() bool {
+	return (c.cacheResults || c.rerunNamed) && c.control == ""
+}
+
+// rerun is what --again JOB reruns (client.py again_source): JOB's node, commit, tree, argv, kind, suite, placement asks,
+// asked cores and recorded memory/scratch/wall limits in wire units.
+type rerun struct {
+	node, tip, tree, kind, suite, role, executor string
+	argv, requires                               []string
+	resources                                    map[string]any
+}
+
+// refusal is a line client.py raised as SystemExit: said on stderr, exit 1, nothing submitted.
+type refusal string
+
+func (r refusal) Error() string { return string(r) }
+
+func strs(v any) []string {
+	var out []string
+	if list, ok := v.([]any); ok {
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func againSource(b *fabd.Binding, project, jobID, repoDir string) (*rerun, error) {
+	job, err := fabd.JobGet(b, project, jobID)
+	var refused *fabd.Refused
+	var un *fabd.Unreachable
+	switch {
+	case errors.As(err, &refused):
+		rec, held := fabd.LookupJobRoot(jobID)
+		var other *fabd.Binding
+		if held {
+			other, err = fabd.BindRecordedJobRoot(rec)
+		}
+		if other == nil || err != nil {
+			return nil, refusal(fmt.Sprintf("fab: --again %s: fabd has no such job in project %s (%s), and no client root on this"+
+				" host reads it; `fab job list` names this project's jobs", jobID, project, refused))
+		}
+		where := other.Project
+		if job, err = fabd.JobGet(other, where, jobID); err != nil {
+			return nil, refusal(fmt.Sprintf("fab: --again %s: the recorded root for project %s could not read it (%v)", jobID, where, err))
+		}
+		got := fabd.Str(job["project_id"])
+		if got == "" {
+			got = "?"
+		}
+		if where != project {
+			fmt.Fprintf(os.Stderr, "fab: again: %s is in project %s (%s), not %s; read through %s's client root, rerun in %s\n",
+				jobID, where, got, project, where, project)
+		}
+	case errors.As(err, &un):
+		return nil, refusal(fmt.Sprintf("fab: --again %s: no answer from fabd reading the job (%v); nothing was submitted", jobID, un))
+	case err != nil:
+		return nil, err
+	}
+	if !fabd.Truthy(job["terminal"]) {
+		return nil, refusal(fmt.Sprintf("fab: --again %s: the job is %s, not finished; rerun it after it ends, or follow this run"+
+			" with `fab job wait %s`", jobID, fabd.PyStr(job["state"]), jobID))
+	}
+	node := fabd.Str(job["node"])
+	if node == "" {
+		attempts, _ := job["attempts"].([]any)
+		for i := len(attempts) - 1; i >= 0 && node == ""; i-- {
+			if a, ok := attempts[i].(map[string]any); ok {
+				node = fabd.Str(a["node"])
+			}
+		}
+	}
+	if node == "" {
+		return nil, refusal(fmt.Sprintf("fab: --again %s: the job never ran on a node (%s), so there is no node to rerun it on",
+			jobID, fabd.PyStr(job["state"])))
+	}
+	tip, tree := fabd.Str(job["tip"]), fabd.Str(job["tree"])
+	if tip == "" || tree == "" {
+		missing := "tree"
+		if tip == "" {
+			missing = "tip"
+		}
+		return nil, refusal(fmt.Sprintf("fab: --again %s: the job's record names no %s, so there is no snapshot to rerun", jobID, missing))
+	}
+	if fabd.Str(job["kind"]) == "LAND" {
+		return nil, refusal(fmt.Sprintf("fab: --again %s: the job is a LAND; a rerun would land again, so --again reruns only"+
+			" tests, builds and runs", jobID))
+	}
+	if input := fabd.Str(job["input"]); input != "" {
+		return nil, refusal(fmt.Sprintf("fab: --again %s: the job ran with an --input (%s), and this verb does not retain or"+
+			" re-ship inputs; rerun it with `fab test --ref %s --host %s --strict WHY --input DIR`", jobID, input[:min(12, len(input))],
+			tip, node))
+	}
+	if _, err := fabd.Git(repoDir, "rev-parse", "-q", "--verify", tip+"^{commit}"); repoDir == "" || err != nil {
+		where := repoDir
+		if where == "" {
+			where = "(none)"
+		}
+		return nil, refusal(fmt.Sprintf("fab: --again %s: the checkout %s does not hold its tip %s; fetch that commit there, or"+
+			" name a checkout that holds it with --repo DIR", jobID, where, tip))
+	}
+	resources, _ := job["resources"].(map[string]any)
+	placement, _ := job["placement"].(map[string]any)
+	pick := func(name string) any {
+		if v, ok := placement[name]; ok && v != nil {
+			return v
+		}
+		return job[name]
+	}
+	for _, value := range []any{placement["volumes"], job["volumes"]} {
+		volumes, list := value.([]any)
+		if value != nil && (!list || len(volumes) > 0) {
+			return nil, refusal(fmt.Sprintf("fab: --again %s: cannot guarantee the recorded placement.volumes; nothing was submitted", jobID))
+		}
+	}
+	argv := strs(job["argv"])
+	if words, _ := job["argv"].([]any); len(argv) != len(words) || len(argv) > 0 && argv[0] == "" {
+		argv = nil // A malformed record must not make a different command by dropping words.
+	}
+	r := &rerun{node: node, tip: tip, tree: tree, argv: argv, kind: fabd.Str(job["kind"]),
+		suite: fabd.Str(job["suite"]), role: fabd.Str(pick("role")), executor: fabd.Str(pick("executor")),
+		requires: strs(pick("requires")), resources: map[string]any{}}
+	asked := resources["cpu_millicores_asked"]
+	if !fabd.Truthy(asked) {
+		asked = resources["cpu_millicores"]
+	}
+	if fabd.Truthy(job["cores_unasked"]) {
+		asked = nil // Its submit named no core count: the figure is the server's own most, for the server to choose again.
+	}
+	if milli, ok := fabd.NumIntOK(asked); ok && milli > 0 {
+		r.resources["cpu_millicores"] = milli
+		if least, ok := fabd.NumIntOK(resources["cpu_min_millicores"]); ok && least > 0 && least < milli {
+			r.resources["cpu_min_millicores"] = least
+		}
+	}
+	for _, name := range []string{"memory_bytes", "scratch_bytes", "wall_ms"} {
+		if v, ok := resources[name]; ok {
+			r.resources[name] = v
+		}
+	}
+	return r, nil
+}

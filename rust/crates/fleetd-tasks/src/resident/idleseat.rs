@@ -298,7 +298,7 @@ impl BlockerAcks {
 
     fn latest_ack_states(&self, seat: &str) -> Result<BTreeMap<String, String>, String> {
         let room = self.dm_room_for(seat);
-        let (acts, fault) = fleetd_chat::pending::ack_acts_shared(&self.store, &room);
+        let (acts, fault) = fleetd_chat::pending::ack_acts(&self.store, &room);
         if let Some(why) = fault {
             return Err(why);
         }
@@ -520,7 +520,7 @@ struct Knobs {
     retry_s: f64,
     /// `bones.idleseat.advisory_modes` words as `(family, modes)`; empty is no advisory order.
     advisory: Vec<(String, Vec<String>)>,
-    /// `tasks.standdown.principal_lift_max_h` in seconds, as [`crate::actuator::standdown_hold`] takes it: the one bound
+    /// `idleassigned::STANDDOWN_LIFT_S`, as [`crate::actuator::standdown_hold`] takes it: the one bound
     /// the idle-assigned sweep and the lane-fill door read for the same hold (task/6062).
     lift_s: f64,
     /// `bones.lanefill.stop_after_unchanged`: max unchanged under-cap wakes before stopping and paging the lead once (0 = off).
@@ -549,7 +549,7 @@ impl Knobs {
             stale_s: (hours > 0.0).then_some(hours * 3600.0),
             retry_s: number(v, "bones.idleseat.retry_s", 60.0, 1.0, 86_400.0)?,
             advisory,
-            lift_s: super::idleassigned::standdown_lift_s(v),
+            lift_s: super::idleassigned::STANDDOWN_LIFT_S,
             stop_after: count(v, "bones.lanefill.stop_after_unchanged", 2, 0, 100)?,
         })
     }
@@ -606,6 +606,8 @@ struct Watch {
     proj: IdleSeatState,
     brief: Option<Brief>,
     undercap: BTreeMap<String, UnderCapEntry>,
+    /// The seat's last wake, whatever rows it named: a new episode (the waiting set changed) waits it out too.
+    undercap_last_woken: BTreeMap<String, f64>,
     undercap_wakes: BTreeMap<String, (i64, Vec<i64>)>,
     undercap_cleared_rows: BTreeMap<String, BTreeSet<String>>,
 }
@@ -735,6 +737,7 @@ impl Body for Tick {
                     &seat_aliases,
                     |a, b| a == b || canon(a) == canon(b),
                     |proj, by| crate::actuator::is_lead_unblocker(root, proj, by),
+                    |proj, by| crate::actuator::is_project_lead_with_aliases(root, proj, by, &seat_aliases),
                 )
             },
             )
@@ -822,6 +825,7 @@ impl Body for Tick {
         if let Some(ix) = index {
             if candidates.is_empty() && w.undercap.is_empty() {
                 w.undercap_wakes.clear();
+                w.undercap_last_woken.clear();
             } else if let Ok(room) = (self.headroom)() {
                 let mut brief = Brief { at: now, ..Brief::default() };
                 let mut seen_undercap = BTreeSet::new();
@@ -921,6 +925,7 @@ impl Body for Tick {
                 }
                 w.undercap.retain(|seat, _| seen_undercap.contains(seat));
                 w.undercap_wakes.retain(|seat, _| seen_undercap.contains(seat));
+                w.undercap_last_woken.retain(|seat, _| seen_undercap.contains(seat));
                 w.brief = Some(brief);
             }
         }
@@ -1030,7 +1035,8 @@ impl Body for Wake {
                     .episode(UNDERCAP_SAY_KIND, &about)
                     .and_then(|ep| ep.last_sent)
                     .filter(|last| now >= *last);
-                let cooldown_due = last_sent.map(|last| last + wait);
+                let last_woken = w.undercap_last_woken.get(seat).copied().filter(|last| now >= *last);
+                let cooldown_due = last_sent.into_iter().chain(last_woken).reduce(f64::max).map(|last| last + wait);
                 let at = cooldown_due.map_or(since_due, |cd| since_due.max(cd));
                 if now >= at {
                     let prior_wakes = w
@@ -1237,6 +1243,7 @@ impl Body for Wake {
                 match self.opener.obligate(ob) {
                     Ok(true) => {
                         let mut w = hold(&self.watch);
+                        w.undercap_last_woken.insert(seat.clone(), now);
                         let entry = w.undercap_wakes.entry(seat.clone()).or_insert_with(|| (since, Vec::new()));
                         if entry.0 != since {
                             *entry = (since, vec![wake_us]);

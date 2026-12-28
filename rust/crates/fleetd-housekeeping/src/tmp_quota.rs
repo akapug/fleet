@@ -38,7 +38,7 @@ pub struct TmpQuotaConfig {
     pub remedy_max_bytes: f64,
     pub page_after_remedies: i64,
     pub protected_paths: Vec<String>,
-    /// `tmp_quota.read_timeout_s`: the bound on each df or quota child one path's reading runs.
+    /// Default per-read timeout on each df or quota child one path's reading runs (10 s).
     pub read_timeout_s: f64,
     /// `stack.hub.disk_paths`: filesystems owned by the hub disk check (their blocks are exempt here).
     #[serde(default)]
@@ -57,34 +57,56 @@ impl Default for TmpQuotaConfig {
     }
 }
 
+const WRITE_PROBE_BYTES: usize = 4096;
+const STALE_S: f64 = 259_200.0;
+const KEEP_PREFIXES: &[&str] = &[
+    "claude-",
+    "tmux-",
+    "ssh-",
+    "systemd-private",
+    ".X",
+    ".ICE",
+    ".font",
+    "pulse-",
+    "fab-jobs-",
+    "orca",
+    "snap-private",
+    ".mount_",
+    ".tmp-quota-probe-",
+];
+const WALK_MAX_ENTRIES: u64 = 20_000;
+const REMEDY_MAX_BYTES: f64 = 8_589_934_592.0;
+const PAGE_AFTER_REMEDIES: i64 = 2;
+const READ_TIMEOUT_S: f64 = 10.0;
+
 impl TmpQuotaConfig {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             paths: s.words("tmp_quota.paths"),
             max_pct: s.number("tmp_quota.max_pct"),
             max_inode_pct: s.number("tmp_quota.max_inode_pct"),
-            write_probe_bytes: s.int("tmp_quota.write_probe_bytes").max(0) as usize,
+            write_probe_bytes: WRITE_PROBE_BYTES,
             remedy_paths: s.words("tmp_quota.remedy_paths"),
-            stale_s: s.number("tmp_quota.stale_s"),
+            stale_s: STALE_S,
             trash_dir: s.text("tmp_quota.trash_dir"),
-            keep_prefixes: s.words("tmp_quota.keep_prefixes"),
-            walk_max_entries: s.int("tmp_quota.walk_max_entries").max(0) as u64,
-            remedy_max_bytes: s.number("tmp_quota.remedy_max_bytes"),
-            page_after_remedies: s.int("tmp_quota.page_after_remedies"),
+            keep_prefixes: KEEP_PREFIXES.iter().map(|p| (*p).to_owned()).collect(),
+            walk_max_entries: WALK_MAX_ENTRIES,
+            remedy_max_bytes: REMEDY_MAX_BYTES,
+            page_after_remedies: PAGE_AFTER_REMEDIES,
             protected_paths: s.words("gc.protected_paths"),
-            read_timeout_s: s.number("tmp_quota.read_timeout_s"),
+            read_timeout_s: READ_TIMEOUT_S,
             disk_paths: s.words("stack.hub.disk_paths"),
             disk_free_min_pct: s.number("stack.hub.disk_free_min_pct"),
             bin_dir: None,
         }
     }
 
-    /// The per-read bound; a non-positive or non-finite value falls back to the catalog default.
+    /// The per-read bound; a non-positive or non-finite value falls back to [`READ_TIMEOUT_S`].
     pub fn read_timeout(&self) -> Duration {
         let s = if self.read_timeout_s.is_finite() && self.read_timeout_s > 0.0 {
             self.read_timeout_s
         } else {
-            Settings::default().number("tmp_quota.read_timeout_s")
+            READ_TIMEOUT_S
         };
         fleetd_infra::time::safe_duration_secs(s)
     }
@@ -125,7 +147,7 @@ fn join_str(dir: &str, name: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Probes (zero libc: `df -P`, `quota` under `tmp_quota.read_timeout_s`, and safe `OpenOptions` write probe)
+// Probes (zero libc: `df -P`, `quota` under `READ_TIMEOUT_S`, and safe `OpenOptions` write probe)
 // ---------------------------------------------------------------------------
 
 fn parse_df_pct_from_counts(used: f64, avail_or_total: f64, is_avail: bool) -> f64 {
@@ -169,7 +191,7 @@ fn read_child(program: &str, args: &[&str], path: &str, timeout: Duration) -> Re
     let got = child::bounded(cmd.args(args), None, timeout).map_err(|e| os_error(&e, Some(path)))?;
     if !got.finished() {
         return Err(format!(
-            "{program} did not answer for '{path}' within {:.1}s (tmp_quota.read_timeout_s)",
+            "{program} did not answer for '{path}' within {:.1}s",
             timeout.as_secs_f64()
         ));
     }
@@ -542,6 +564,7 @@ fn isdir(path: &str) -> bool {
     fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
 }
 
+/// own-stamp: a value of one number (the later time in seconds as f64) for the quota, not an identity
 /// Left as it is on purpose: this returns the newest timestamp *value* (max of mtime/ctime in
 /// seconds) for a quota age comparison, not a file-stamp copy.
 fn meta_stamp(st: &fs::Metadata) -> f64 {
@@ -786,11 +809,11 @@ pub fn remedy_with_held(
         }
         if over > 0 {
             said.push(format!(
-                "{path}: {over} stale entr(ies) kept past tmp_quota.remedy_max_bytes"
+                "{path}: {over} stale entr(ies) kept past remedy byte cap"
             ));
         } else if moved == 0.0 {
             said.push(format!(
-                "{path}: nothing stale past tmp_quota.stale_s {} s to move",
+                "{path}: nothing stale past {} s to move",
                 trunc_i64(conf.stale_s)
             ));
         }

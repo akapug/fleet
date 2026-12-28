@@ -27,14 +27,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const TICK: &str = "timer:kernel:tick:owner-wait";
-pub const PAGE: &str = "tasks.owner_wait.page";
-pub const GRACE_S: &str = "tasks.owner_wait.grace_s";
+/// Owner-wait pager runs enabled by default (formerly `tasks.owner_wait.page`).
+pub const PAGE_DEFAULT: bool = true;
+/// One-hour grace past due before paging the project lead (formerly `tasks.owner_wait.grace_s`).
 pub const GRACE_S_DEFAULT: f64 = 3600.0;
-pub const LOOK_S: &str = "tasks.owner_wait.look_s";
+/// Five-minute cadence between owner-wait passes (formerly `tasks.owner_wait.look_s`).
 pub const LOOK_S_DEFAULT: f64 = 300.0;
-/// The console keys the page and this pass both read, so the two never disagree on what an owner's ask is.
+/// The console key the page and this pass both read, so the two never disagree on what an owner's ask is.
 const LABEL: &str = "console.owner_ask_label";
-pub(super) const PHRASES: &str = "console.owner_wait_phrases";
 
 /// Whether the owner has answered the row since he was last asked (`crate::owner::answered`).
 pub type Answered = Arc<dyn Fn(&Map<String, Value>) -> Result<bool, String> + Send + Sync>;
@@ -61,15 +61,11 @@ pub struct Knobs {
 
 impl Knobs {
     pub fn of(v: &Map<String, Value>) -> Self {
-        let num = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(d);
-        let phrases = match v.get(PHRASES).and_then(Value::as_array) {
-            Some(a) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
-            None => fleetd_infra::owner_wait::DEFAULT_PHRASES.iter().map(|s| (*s).to_owned()).collect(),
-        };
+        let phrases = fleetd_infra::owner_wait::DEFAULT_PHRASES.iter().map(|s| (*s).to_owned()).collect();
         Self {
-            page: v.get(PAGE).and_then(Value::as_bool).unwrap_or(true),
-            grace_s: num(GRACE_S, GRACE_S_DEFAULT).max(0.0),
-            look_s: num(LOOK_S, LOOK_S_DEFAULT).max(1.0),
+            page: PAGE_DEFAULT,
+            grace_s: GRACE_S_DEFAULT,
+            look_s: LOOK_S_DEFAULT,
             label: v.get(LABEL).and_then(Value::as_str).unwrap_or("owner-ask").trim().to_owned(),
             owner: fleetd_infra::owner_wait::owner_name(v),
             phrases,
@@ -232,12 +228,8 @@ mod tests {
     }
 
     #[test]
-    fn the_pager_is_off_and_on_by_its_setting_and_its_grace_is_a_setting() {
-        let Value::Object(v) = json!({"tasks.owner_wait.page": false, "tasks.owner_wait.grace_s": 90.0}) else { unreachable!() };
-        let k = Knobs::of(&v);
-        assert!(!k.page);
-        assert_eq!(k.grace_s, 90.0);
+    fn the_pager_uses_its_shipped_defaults_and_reads_console_label() {
         let d = Knobs::of(&Map::new());
-        assert!(d.page && d.grace_s == GRACE_S_DEFAULT && d.label == "owner-ask");
+        assert!(d.page && d.grace_s == GRACE_S_DEFAULT && d.look_s == LOOK_S_DEFAULT && d.label == "owner-ask");
     }
 }

@@ -258,6 +258,7 @@ fn capture_replay(
         return Ok(CaptureReceipt::default());
     }
     let own = routes(&entry.keywords);
+    let is_reply = own.contains("arrival.reply") && !own.iter().any(|r| r.starts_with("sensor."));
     let mut settings = None;
     let parsed: Vec<_> = capture
         .fires
@@ -267,21 +268,39 @@ fn capture_replay(
         .map(|(raw, want)| Ok((raw, want, capture_case(raw, &own, &mut settings, state_root, now)?)))
         .collect::<Result<_, VerbError>>()?;
     let needs_lane = parsed.iter().any(|(_, _, c)| matches!(c, CaptureCase::Text(_)));
-    let lane_ctx = needs_lane.then(|| {
+    let text_ctx = needs_lane.then(|| {
         let mut rows = load_all_rows(state_root, project, now);
         rows.retain(|e| !(e.entry_type == entry.entry_type && e.slug == entry.slug));
         rows.push(entry.clone());
         store_resolve::link_gates(&mut rows, now);
         let generic = Generic::new(&host_generic_words(state_root));
-        (Lane::new(&rows, project, &generic, now), Census::load(state_root), store_resolve::rank_multi(state_root))
+        let lane = (!is_reply).then(|| Lane::new(&rows, project, &generic, now));
+        (
+            rows,
+            generic,
+            lane,
+            Census::load(state_root),
+            store_resolve::rank_multi(state_root),
+            store_resolve::reply_max_chars(state_root),
+        )
     });
     for (raw, want, case) in parsed {
         let fired = match case {
             CaptureCase::Text(text) => {
-                let (lane, census, multi) = lane_ctx.as_ref().expect("lane built for text cases");
-                lane.resolve(text, census, *multi, store_jit::DEFAULT_RESOLVE_CAP)
-                    .iter()
-                    .any(|(e, _)| e.entry_type == entry.entry_type && e.slug == entry.slug)
+                let (rows, generic, lane, census, multi, max_chars) =
+                    text_ctx.as_ref().expect("context built for text cases");
+                if is_reply {
+                    store_resolve::resolve_arrival_reply(
+                        rows, project, generic, census, *multi, *max_chars, now, text,
+                    )
+                    .is_some_and(|e| e.entry_type == entry.entry_type && e.slug == entry.slug)
+                } else {
+                    lane.as_ref()
+                        .expect("lane built for non-reply text cases")
+                        .resolve(text, census, *multi, store_jit::DEFAULT_RESOLVE_CAP)
+                        .iter()
+                        .any(|(e, _)| e.entry_type == entry.entry_type && e.slug == entry.slug)
+                }
             }
             CaptureCase::Act(hit) => hit,
         };
@@ -759,6 +778,51 @@ mod fail_closed_read_tests {
         let doc = doctor(&dir, None, false);
         assert!(!doc.ok, "doctor must flag symlinked entry as unreadable");
         assert_eq!(doc.unreadable_files.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: refusal: capture replay for route:arrival.reply must match live stop-reply (answer:<marker>, is_report, cap=1) or --fires/--quiet lie
+    #[test]
+    fn capture_replay_arrival_reply_honors_answer_marker_and_is_report() {
+        let dir = std::env::temp_dir().join(format!("g5-verbs-reply-replay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("premises")).unwrap();
+        let req = AddRequest {
+            entry_type: "prior".into(),
+            id: "no-handback-replay-test".into(),
+            statement: "check owner words before handing back".into(),
+            keywords: "route:arrival.reply, answer:asked, your call".into(),
+            gloss: String::new(),
+            gates: String::new(),
+            load_class: String::new(),
+            status: "live".into(),
+            confidence: 0.9,
+            pin: false,
+            project: None,
+            valid_until: String::new(),
+            body: String::new(),
+        };
+        let ok_cap = Capture {
+            fires: vec!["Summary line.\nYour call on this.".into()],
+            quiet: vec![
+                "Summary line.\nASKED: checked owner-words.\nYour call on this.".into(),
+                "Your call on this.".into(),
+            ],
+        };
+        let (_, _, receipt) = add_captured_with_options(&dir, req.clone(), &ok_cap, &[], false, 1_800_000_000.0)
+            .expect("multi-line without ASKED fires; ASKED and single-line stay quiet");
+        assert_eq!((receipt.fires, receipt.quiet), (1, 2));
+        let bad_cap = Capture { fires: vec!["Your call on this.".into()], quiet: vec![] };
+        let err = add_captured_with_options(
+            &dir,
+            AddRequest { id: "no-handback-replay-test-2".into(), ..req },
+            &bad_cap,
+            &[],
+            false,
+            1_800_000_000.0,
+        )
+        .expect_err("single-line --fires must fail when answer:asked requires is_report");
+        assert!(format!("{err:?}").contains("--fires case did not reach"), "{err:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -114,11 +114,11 @@ const RESTART_RECHECK_S: f64 = 15.0;
 
 pub fn restarting(store: &ChatStore, seat: &str) -> bool {
     let primary = store.global_dir.join("seats");
-    if fleetd_seats::relaunchqueue::promised(&primary, seat) {
+    if fleetd_seats::helperdoor::pauses(&primary, seat) {
         return true;
     }
     let fallback = store.settings_root().join("fleetd-front").join("seats");
-    fallback != primary && fleetd_seats::relaunchqueue::promised(&fallback, seat)
+    fallback != primary && fleetd_seats::helperdoor::pauses(&fallback, seat)
 }
 
 /// Whether `row` is fleet's own notice telling a long-running turn to end for its queued restart (`tell_long_turn`).

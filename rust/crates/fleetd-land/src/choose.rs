@@ -10,7 +10,6 @@ use crate::seams::{Choice, Choose, Past, Picked};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Fast non-cryptographic hasher (FNV-1a 64-bit) for internal in-memory indices over repo test ids and paths.
@@ -78,19 +77,6 @@ pub struct Before {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Known {
     pub test: TestId,
-}
-
-/// The project's rules.json, and the reds kept from before there was a log: reds.json, if there is one.
-pub fn load(dir: &Path) -> Result<(Rules, Vec<Before>), Fault> {
-    let reds = dir.join("reds.json");
-    Ok((parse(&dir.join("rules.json"))?, if reds.is_file() { parse(&reds)? } else { Vec::new() }))
-}
-
-fn parse<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Fault> {
-    let fault = |why: String| Fault(format!("{}: {why}", path.display()));
-    // fail-open-allow: it does not; the error goes to the caller with the path
-    let bytes = std::fs::read(path).map_err(|e| fault(e.to_string()))?;
-    serde_json::from_slice(&bytes).map_err(|e| fault(e.to_string()))
 }
 
 struct Row {
@@ -250,6 +236,13 @@ impl Chooser {
             list.push(n);
         } else {
             self.by_program.insert(program, vec![n]);
+        }
+        // A name of the form SUITE/PATH (the Go runner's "TestSuites/<path>", go/suites/suites_test.go) is known under
+        // PATH too, so a change of that file scores the test's own file, as one whose program is the file does.
+        if let Some((_, path)) = name.split_once('/') {
+            if !path.is_empty() {
+                self.by_program.entry(path.to_owned()).or_default().push(n);
+            }
         }
 
         // Index distinct lower-case words (len > 3) of `name`; avoid allocating new Strings for words already in `word_index`.

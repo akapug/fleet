@@ -7,7 +7,7 @@ Run `fleet <command> --help` or `fab <command> --help` before you use a command 
 ## Start
 
 1. `fleet seat boot-brief` tells you your name, your room, what you owe and how to listen for messages.
-2. Start listening, as the brief says. With Claude Code, use the Monitor tool on `fleet chat wait --seat <you> --replace --follow`. With another program the brief may say to start no listener, because Fleet types new messages into your window. If it tells you to listen, run `fleet chat wait --seat <you>` as a background task. It ends when a message arrives; start it again after you answer.
+2. Start listening, as the brief says. With Claude Code, run `fleet chat wait --seat <you> --replace` as a background task, and use the Monitor tool on it with `--follow` only while you expect messages within the half hour. With another program the brief may say to start no listener, because Fleet types new messages into your window. If it tells you to listen, run `fleet chat wait --seat <you>` as a background task. It ends when a message arrives; start it again after you answer.
 3. `fleet chat read --dm` shows messages that wait for you.
 4. `fab task list` shows the open tasks.
 
@@ -29,6 +29,10 @@ Your name is in `FLEET_CHAT_NAME` and your key file is in `FLEETD_KEY_FILE`. Do 
 
 ## Do a piece of work
 
+- Commit a test only for what would hurt (money, logins, lost data, refusals, reverts, releases); show anything else by use.
+- Take out about as much as you put in.
+- Name what did this job before, and mend that.
+
 ```sh
 fab task add "Fix rounding" --act "fix round() and test it" --due 2d
 fab work claim fix-rounding --task task/1     # prints your folder and branch
@@ -39,9 +43,9 @@ fleet chat meld invite <reviewer> 'review the rounding fix' --tip <full commit i
 fleet chat meld agree <room> <full commit id> --author --bar 'tests stay green' --falsifiers 'unit tests' --findings none
 ```
 
-The reviewer runs `fleet chat meld join <room>`, reads the commit, then runs the same `agree` line without `--author`. The invite prints the room. If it says `RECIPIENT DOWN` instead, the room is made all the same: `fleet chat meld status` names it, so don't invite again. `--falsifiers` names the checks that could have proved the change wrong. `fleet chat meld status` then says `state=agreed`. A new commit needs a new agreement.
+The reviewer runs `fleet chat meld join <room>`, reads the commit and runs the same `agree` line without `--author`. The invite prints the room; on `RECIPIENT DOWN` it is made all the same (`fleet chat meld status` names it), so don't invite again. `--falsifiers` names the checks that could have proved the change wrong. Then `meld status` says `state=agreed`; a new commit needs a new one.
 
-`fab test` runs your folder as it stands: edits and new files you did not commit go into the job, and so to the machine that runs it. It names the new files that go. Untracked files your `.gitignore` names stay out, and so does one whose name reads as a secret's (`.env`, `*.key`) unless you say `--send FILE`. When the new files are large together it names the largest, and past 1 GB (`fab.loose_files_max_mb`) it sends nothing unless you say `--send-loose`. Tracked files go, also when a later `.gitignore` names them, so keep secrets outside the checkout. A test can pass on a file your commit lacks: commit first, then run `fab test --ref HEAD -- COMMAND`, which runs exactly that commit.
+`fab test` runs your folder as it stands: edits and new uncommitted files (it names them) go into the job, and so to the machine that runs it. Untracked files your `.gitignore` names stay out, as does one whose name reads as a secret's (`.env`, `*.key`) unless you say `--send FILE`. Past 1 GB of new files it sends nothing without `--send-loose`. Tracked files go, also when a later `.gitignore` names them, so keep secrets outside the checkout. To test just your commit: `fab test --ref HEAD -- COMMAND`.
 
 `fleet land enter` doesn't check the agreement, so wait for it yourself. Then run it from your lane. It merges your lane into the newest main, tests the result and pushes only if the test passes. If it says `no answer yet`, run it again. If it refuses, main has not moved: read the reason, fix your lane, commit and run it again.
 

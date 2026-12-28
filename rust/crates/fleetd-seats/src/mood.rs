@@ -13,6 +13,12 @@ use serde_json::{json, Map, Value};
 
 pub const USAGE: &str = "usage: fleet seat mood [SEAT] [--json] [--all]\n       fleet seat mood set <word> [--rating 1-5] [--why \"...\"] [--win \"...\"] [--blocker \"...\"] [--lane NAME]\n                          [--axis <axis>=<1-100> --evidence <axis>=\"<one line>\"]...\n       fleet seat mood kudos <seat> <sticker> [--for <task/N|sha|row>] [--why \"...\"]\n       fleet seat mood rank [--days N] [--json]";
 
+/// Shipped happy mood words (`mood.happy_words`).
+pub const HAPPY_WORDS_DEFAULT: &[&str] = &[
+    "happy", "great", "good", "glad", "fine", "ok", "okay", "smooth", "flowing", "satisfied",
+    "relieved", "productive", "content",
+];
+
 /// level -> (word, face): the page's drawing, not policy (`mood.LEVELS`, `NO_READING`). The console's Home tile and Seats
 /// column draw the same faces (fleetd-console roster.rs `mood_rollup`).
 pub const LEVELS: [(i64, &str, &str); 5] = [
@@ -34,6 +40,7 @@ const KUDOS_KIND: &str = "kudos";
 const LIMIT_KIND: &str = "limit";
 /// A `--blocker` that says there is none: recorded as none, so it pages nobody.
 const NO_BLOCKER: [&str; 5] = ["none", "no", "nothing", "n/a", "-"];
+const NO_BLOCKER_OPENS: [&str; 4] = ["nothing blocking", "nothing is blocking", "no blocker", "no blockers"];
 /// One seat file read whole, and one history file (the live one or its `.1` roll), as the hooks' reader bounds them.
 const SEAT_FILE_MAX: u64 = 1 << 20;
 const HISTORY_MAX: u64 = 32 << 20;
@@ -59,6 +66,9 @@ pub struct Knobs {
     pub stickers: Vec<String>,
 }
 
+/// Lock wait timeout in milliseconds for mood ledger writes.
+const MOOD_LOCK_WAIT_MS: u64 = 1000;
+
 impl Knobs {
     pub fn read(settings: &Map<String, Value>) -> Knobs {
         let int = |key: &str, default: i64, min: i64, max: i64| {
@@ -71,9 +81,9 @@ impl Knobs {
         Knobs {
             enabled: settings.get("alive.mood") != Some(&Value::Bool(false)),
             fresh_s: int("mood.fresh_s", 86400, 60, 2_592_000) as f64,
-            lock_wait: Duration::from_millis(int("mood.lock_wait_ms", 1000, 10, 30000) as u64),
-            roll_bytes: (int("mood.ledger_roll_bytes", 262_144, 65536, 67_108_864) as u64).min(ROLL_MAX),
-            happy: words("mood.happy_words", &["happy", "great", "good", "glad", "fine", "ok", "okay", "smooth", "flowing", "satisfied", "relieved", "productive", "content"]),
+            lock_wait: Duration::from_millis(MOOD_LOCK_WAIT_MS),
+            roll_bytes: 262_144_u64.min(ROLL_MAX),
+            happy: HAPPY_WORDS_DEFAULT.iter().map(|s| (*s).to_owned()).collect(),
             unhappy: words("mood.unhappy_words", &["stuck", "blocked", "frustrated", "walled", "annoyed", "angry", "lost", "confused", "unhappy", "sad", "tired", "chagrined"]),
             measured_levels: crate::moodsub::measured_levels(&words("mood.measured_levels", &["flowing=4", "grinding=2", "stuck=1", "idle=4", "walled=3", "blocked-on-owner=3"])),
             axes: words("mood.axes", &["landing", "hooks", "guards", "delegation", "release", "test-speed", "owner-surface", "seat-health", "ledger-reads", "review", "agent-chat"]),
@@ -317,7 +327,7 @@ fn set_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
     };
     let get = |k: &str| values.get(k).map(String::as_str);
     let checked = check(&words[0], get("--rating"), get("--why"), get("--win")).and_then(|mut fields| {
-        fields.blocker = line(get("--blocker").filter(|b| !b.is_empty()), "--blocker")?.filter(|b| !NO_BLOCKER.contains(&b.to_lowercase().trim_end_matches('.')));
+        fields.blocker = line(get("--blocker").filter(|b| !b.is_empty()), "--blocker")?.filter(|b| !says_no_blocker(b));
         fields.axes = check_axes(&axis_specs, &evidence_specs, &ctx.knobs.axes)?;
         match get("--lane") {
             Some(lane) if !is_lane(lane) => Err("--lane is one token of 64 characters or fewer (letters, digits, . _ / -)".to_owned()),
@@ -1211,7 +1221,18 @@ fn pains_of(text: &str) -> BTreeSet<String> {
             None => i += 1,
         }
     }
+    out.remove("slug");
     out
+}
+
+fn says_no_blocker(b: &str) -> bool {
+    let lowered = b.to_lowercase();
+    let trimmed = lowered.trim_end_matches('.');
+    if NO_BLOCKER.contains(&trimmed) {
+        return true;
+    }
+    let starts = NO_BLOCKER_OPENS.iter().any(|p| trimmed.starts_with(p));
+    starts && pains_of(trimmed).is_empty()
 }
 
 /// `mood.PainRank.rank`: the slugs check-ins named inside [since, now], most first, then by name; and why a history file
@@ -1331,9 +1352,9 @@ mod tests {
 
     #[test]
     fn the_roll_ceiling_keeps_the_ledger_readable() {
-        let knobs = |n: u64| Knobs::read(serde_json::json!({"mood.ledger_roll_bytes": n}).as_object().unwrap()).roll_bytes;
-        assert!(knobs(67_108_864) + SEAT_FILE_MAX <= HISTORY_MAX, "a roll past HISTORY_MAX leaves a ledger no reader reads");
-        assert_eq!(knobs(1 << 20), 1 << 20, "a roll under the ceiling is the setting's");
+        let roll = Knobs::read(serde_json::json!({}).as_object().unwrap()).roll_bytes;
+        assert_eq!(roll, 262_144);
+        assert!(roll + SEAT_FILE_MAX <= HISTORY_MAX, "a roll past HISTORY_MAX leaves a ledger no reader reads");
     }
 
     #[test]

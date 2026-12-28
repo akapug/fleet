@@ -370,12 +370,13 @@ pub fn tier_of(seat: &str, record: &Map<String, Value>, order: &[String]) -> usi
         .any(|p| names.iter().any(|n| crate::recipe::fnmatch_case(n, p)))).unwrap_or(order.len())
 }
 
-/// The return order: by tier, a lead before the rest of its tier, then by name.
-pub fn return_order(seats: &[String], records: &BTreeMap<String, Map<String, Value>>, order: &[String]) -> Vec<String> {
+/// The return order: by tier, a lead before the rest of its tier, then by name. Whether a seat leads is asked of its
+/// project's team (`crate::duty::leads`), the record's role answering only where there is no team.
+pub fn return_order(global: &Path, seats: &[String], records: &BTreeMap<String, Map<String, Value>>, order: &[String]) -> Vec<String> {
     let empty = Map::new();
     let mut keyed: Vec<(usize, bool, String)> = seats.iter().map(|s| {
         let rec = records.get(s).unwrap_or(&empty);
-        (tier_of(s, rec, order), rec.get("role").and_then(Value::as_str) != Some("lead"), s.clone())
+        (tier_of(s, rec, order), !crate::duty::leads(global, s, rec), s.clone())
     }).collect();
     keyed.sort();
     keyed.into_iter().map(|(_, _, s)| s).collect()
@@ -599,7 +600,7 @@ pub fn request_return(ports: &mut dyn Ports, global: &Path, node: &str, asked: O
     report.lines.push(format!("fleet seat return --node {node}: gen {} (epoch {}), {} seat(s) down{}", m.gen, m.epoch, down.len(), if dry { " - plan, nothing changed" } else { "" }));
     let now = ports.now();
     let empty = Map::new();
-    for (i, seat) in return_order(&down, &records, &cfg.order).iter().enumerate() {
+    for (i, seat) in return_order(global, &down, &records, &cfg.order).iter().enumerate() {
         let tier = tier_of(seat, records.get(seat).unwrap_or(&empty), &cfg.order);
         let member = m.member(seat).cloned().unwrap_or_default();
         let held = !ours(&ports.rest(seat), node, &m.gen, member.rest_at, now);
@@ -735,7 +736,7 @@ pub fn step(ports: &mut dyn Ports, global: &Path, node: &str, cfg: &Config) -> V
         }
         let down: Vec<String> = m.members.iter().filter(|x| x.state == HELD_DOWN).map(|x| x.seat.clone()).collect();
         let checking: Vec<String> = m.members.iter().filter(|x| x.state == CHECKING).map(|x| x.seat.clone()).collect();
-        let ordered = return_order(&down, &records, &cfg.order);
+        let ordered = return_order(global, &down, &records, &cfg.order);
         // A HOLD THAT IS NOT THIS DRAIN'S STARTS NOTHING: a newer or unversioned hold taken after the return was asked
         // (a replacement maintenance) keeps every seat not yet started down, said once.
         let refusal = if ordered.is_empty() { None } else { return_refusal(node, &gen, &ports.hold(node)) };

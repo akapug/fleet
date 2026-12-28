@@ -1,5 +1,5 @@
 
-use crate::capacity::{Cap, Door, Inputs, Limit};
+use crate::capacity::{Cap, Door, Inputs, Limit, Raised};
 use crate::settings;
 use crate::words::{self, State};
 use crate::Verb;
@@ -47,6 +47,24 @@ fn ceiling_levers(inputs: &Inputs, door: &Door, asked: i64) -> Option<String> {
     Some(format!(
         "  holds at {holds}: {held}; move it with fleet settings set {} --drop '{word}' --add '{name}={asked}:valid_until={end}' --because TEXT",
         crate::capacity::CEILING_KEY,
+    ))
+}
+
+/// A hand-set hard ceiling (`subagent_cap.ceiling` written by a person, not by the capacity probe: no
+/// `premise=capacity-rule-*`) over `seat` that stands under the count just asked, said as the word that holds it.
+fn hand_ceiling_under(inputs: &Inputs, name: &str, asked: i64) -> Option<String> {
+    let asked = (asked >= 0).then_some(asked)?;
+    let held = inputs
+        .ceilings
+        .get(name)
+        .filter(|w| w.premise.as_deref().is_none_or(|p| !p.starts_with("capacity-rule-")))
+        .filter(|w| w.state != State::Expired)
+        .filter(|w| w.cap.is_some_and(|cap| cap < asked))?;
+    let today = inputs.clock.today();
+    let end = held.valid_until.as_deref().unwrap_or(today.as_str());
+    Some(format!(
+        "  the hand-set ceiling {}={} holds this seat under the count asked (cap {}); it goes with fleet capacity set {name} --ceiling {asked} --because TEXT, or ends by itself at {end}",
+        crate::capacity::CEILING_KEY, held.word, held.cap?
     ))
 }
 
@@ -313,7 +331,9 @@ pub fn parse_rule(word: &str) -> Result<Value, String> {
     )
 }
 
-/// `capacity set`: write or remove one cap word, then say what the spawn door now enforces, from the one resolver.
+/// `capacity set`: write or remove one cap word, then say what the spawn door now enforces, from the spawn door's own
+/// reading ([`Inputs::spawn_door`]); the seat filter above it still asks [`Inputs::resolve`], which names the seats a
+/// word sets by its source's text, not the width a start is held to.
 pub(crate) fn set(call: &Verb, rest: &[String]) -> CliAnswer {
     set_in(call, rest, None)
 }
@@ -484,6 +504,11 @@ a seat's own word and a scoped grant ({SCOPED_CAP}) each cover one word in {BY_F
             "  clamped: asked {value}, the family's budget is {budget} ({source})"
         ));
     }
+    if !ceiling {
+        if let Some(line) = hand_ceiling_under(&inputs, name, n.unwrap_or(-2)) {
+            out.push(line);
+        }
+    }
     // What the door enforces now, read back through the one resolver: for a seat, that seat; for a family, provider or
     // pool word, every seat whose cap it now sets.
     let after = Inputs::load(call.state_root, call.now);
@@ -497,7 +522,7 @@ a seat's own word and a scoped grant ({SCOPED_CAP}) each cover one word in {BY_F
             .collect(),
     };
     for seat in named {
-        let door = after.door(&seat);
+        let door = after.spawn_door(&seat);
         if let (Some(word), Ok(d)) = (n, &door) {
             if seat == name {
                 if let Limit::Lanes(cap) = d.cap {
@@ -507,7 +532,7 @@ a seat's own word and a scoped grant ({SCOPED_CAP}) each cover one word in {BY_F
                 }
             }
         }
-        out.push(enforced_line(&seat, &after.resolve(&seat)));
+        out.push(enforced_line(&seat, &spawn_cap(&door)));
         if let Some(words) = door.as_ref().ok().and_then(|d| d.evidence["qualification"]["words"].as_array()).filter(|w| !w.is_empty()) {
             let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
             out.push(format!("    its width words: {}", words.join("; ")));
@@ -546,7 +571,7 @@ fn repeat_lines(name: &str, n: Option<i64>, inputs: &Inputs) -> Vec<String> {
     let Some(asked) = n else {
         return vec![format!("fleet capacity set {name}: already at the default precedence: {UNCHANGED_TAIL}")];
     };
-    let door = match inputs.door(name) {
+    let door = match inputs.spawn_door(name) {
         Ok(d) => d,
         Err(r) if r.kind == "FamilyUnknown" => {
             return vec![format!("fleet capacity set {name}: already cap {asked} as asked: {UNCHANGED_TAIL}")]
@@ -588,7 +613,18 @@ fn repeat_lines(name: &str, n: Option<i64>, inputs: &Inputs) -> Vec<String> {
     if let Some(line) = ceiling_levers(inputs, &door, asked) {
         out.push(line);
     }
+    if let Some(line) = hand_ceiling_under(inputs, name, asked) {
+        out.push(line);
+    }
     out
+}
+
+/// The width a start is really held to, from the spawn door's own reading ([`Inputs::spawn_door`]): the published measured ceiling (seat-facts.json `lanes_ceiling`) bounds it, and the cap's source says the ceiling and where it comes from.
+fn spawn_cap(read: &Result<Door, Raised>) -> Cap {
+    match read {
+        Ok(door) => door.cap(),
+        Err(raised) => Cap { limit: Limit::Unknown, source: raised.text.clone() },
+    }
 }
 
 /// The line `set` ends with: what the spawn door enforces for `seat` now.

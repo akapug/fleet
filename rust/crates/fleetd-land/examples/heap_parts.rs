@@ -144,7 +144,7 @@ fn main() {
             let mut c = Clocks::default();
             c.read(&all);
             let tests = c.all().count();
-            let all_reads: Vec<&String> = c.listed().filter_map(|t| c.reads(t)?.as_ref()).collect();
+            let all_reads: Vec<&fleetd_land::kinds::Digest> = c.listed().filter_map(|t| c.reads(t)?.as_ref()).collect();
             let (red, last_red) = (c.all().filter(|(_, k)| k.first_red().is_some()).count(), c.all().filter(|(_, k)| k.last_red.is_some()).count());
             println!("SIZES {tests} clocks, {} listed, digests {} of them {} different, open red {red}, last red {last_red}", c.listed().count(), all_reads.len(), all_reads.iter().collect::<BTreeSet<_>>().len());
         }

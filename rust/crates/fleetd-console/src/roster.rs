@@ -18,6 +18,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
@@ -136,7 +137,8 @@ type ParsedSlotRow = (f64, String, SeatMemo);
 type SlotFileEntry = (String, PathBuf);
 type CachedSlotDir = (u64, FileStamp, Vec<SlotFileEntry>);
 
-type ParsedUnansweredRow = (Option<f64>, String);
+/// When, which agent, and whether the server's own absence explains the miss.
+type ParsedUnansweredRow = (Option<f64>, String, bool);
 type ParsedMoodsMap = HashMap<String, (String, f64, bool)>;
 
 #[derive(Default)]
@@ -315,25 +317,45 @@ fn parsed_slot_file(path: &Path, stem: &str) -> Option<ParsedSlotRow> {
 
 /// Free-slots memos from legacy `<chat_dir>/seats.jsonl` and live `<global>/.state/stopguard-slots-<seat>.json`.
 fn read_seats_memos(global_dir: Option<&Path>, chat_dir: &Path, now: f64, fresh_s: f64) -> HashMap<String, SeatMemo> {
+    read_seats_memos_pair(global_dir, chat_dir, now, fresh_s, fresh_s).0
+}
+
+fn read_seats_memos_pair(
+    global_dir: Option<&Path>,
+    chat_dir: &Path,
+    now: f64,
+    fresh_s: f64,
+    team_fresh_s: f64,
+) -> (HashMap<String, SeatMemo>, HashMap<String, SeatMemo>) {
     #[cfg(test)]
     TEST_SEATS_MEMOS_CALLS.with(|c| c.set(c.get() + 1));
     let mut out = HashMap::new();
+    let mut team = HashMap::new();
+    let max_s = fresh_s.max(team_fresh_s);
     for (at, seat, memo) in parsed_seats_jsonl(&chat_dir.join("seats.jsonl")) {
-        if at.is_some_and(|t| now - t > fresh_s) {
+        if at.is_some_and(|t| now - t > max_s) {
             continue;
         }
-        out.insert(seat, memo);
+        if !at.is_some_and(|t| now - t > fresh_s) {
+            out.insert(seat.clone(), memo);
+        }
+        if !at.is_some_and(|t| now - t > team_fresh_s) {
+            team.insert(seat, memo);
+        }
     }
     if let Some(g) = global_dir {
         for (stem, path) in list_stopguard_slot_files(&g.join(".state")) {
             let Some((at, seat, memo)) = parsed_slot_file(&path, &stem) else { continue };
-            if !(0.0..fresh_s).contains(&(now - at)) {
-                continue;
+            let age = now - at;
+            if (0.0..fresh_s).contains(&age) {
+                out.insert(seat.clone(), memo);
             }
-            out.insert(seat, memo);
+            if (0.0..team_fresh_s).contains(&age) {
+                team.insert(seat, memo);
+            }
         }
     }
-    out
+    (out, team)
 }
 
 /// Where the mood files live: `<global>/.state` when its history or seat files are there, else the front's own state root
@@ -522,6 +544,7 @@ fn enrich_team_with_memos(
     let (mut proved, mut by_canonical) = (BTreeMap::<String, (String, PathBuf)>::new(), HashMap::<PathBuf, Vec<String>>::new());
     let (mut reasons, mut trees) = (HashMap::<String, String>::new(), HashMap::<String, Vec<Value>>::new());
     let mut down_clean = std::collections::HashSet::<String>::new();
+    let mut of_program = BTreeMap::new();
 
     for rec in records.iter() {
         let Some(obj) = rec.as_object() else { continue };
@@ -544,7 +567,8 @@ fn enrich_team_with_memos(
         } else {
             let root = by_pid[&root_pids[0]];
             if root.cli != "claude" {
-                Some("this harness has no bound child census")
+                of_program.insert(seat.clone(), cc.of_program(obj, &root_pids));
+                None
             } else if root.session_shared || root.session_via != Some("harness") || root.session.as_deref().unwrap_or("").is_empty() {
                 Some("the live session identity is not proved by the harness")
             } else if root.home.as_deref().unwrap_or("").is_empty() || root.cwd.as_deref().unwrap_or("").is_empty() {
@@ -581,7 +605,9 @@ fn enrich_team_with_memos(
         }
     }
 
-    let snap = if proved.is_empty() { BTreeMap::new() } else { cc.snapshot(&proved, now) };
+    let mut snap = if proved.is_empty() { BTreeMap::new() } else { cc.snapshot(&proved, now) };
+    snap.append(&mut of_program);
+    let started = cc.started();
     for rec in records.iter_mut() {
         let Some(obj) = rec.as_object_mut() else { continue };
         let seat = obj.get("seat").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -601,6 +627,12 @@ fn enrich_team_with_memos(
                 obj.insert("session".into(), Value::String(sid.clone()));
                 obj.insert("transcript".into(), Value::String(tpath.display().to_string()));
             }
+        }
+        match &started {
+            Ok(rows) => if let Some(Value::Array(agents)) = obj.get_mut("agents") {
+                agents.extend(rows.iter().filter(|(of, _)| of.eq_ignore_ascii_case(&seat)).map(|(_, row)| row.clone()));
+            },
+            Err(why) => { obj.entry("agents_why").or_insert_with(|| json!(format!("UNKNOWN: the helpers fleet started did not read ({why})"))); }
         }
     }
 }
@@ -1179,7 +1211,33 @@ struct UnansweredStats {
     recent: u64,
     total: u64,
     newest_ts: f64,
-    has_ts: bool,
+    /// The newest miss that was the server's absence and not the agent's; 0 is none.
+    away_ts: f64,
+}
+
+/// A dial nobody answered is the server away, not the agent's fault, when this many agents missed one within
+/// [`AWAY_WITHIN_S`] of it (a planned stop, a crash, a switch of version). One agent that cannot dial alone is its own.
+const AWAY_AGENTS: usize = 3;
+const AWAY_WITHIN_S: f64 = 60.0;
+
+fn mark_server_away(rows: &mut [ParsedUnansweredRow]) {
+    let mut dials: Vec<(f64, usize)> = rows.iter().enumerate().filter_map(|(i, r)| r.2.then_some((r.0?, i))).collect();
+    dials.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let away: Vec<bool> = rows.iter().map(|r| {
+        let Some(at) = r.0.filter(|_| r.2) else { return false };
+        let from = dials.partition_point(|d| d.0 < at - AWAY_WITHIN_S);
+        let mut agents: Vec<&str> = Vec::new();
+        dials[from..].iter().take_while(|d| d.0 <= at + AWAY_WITHIN_S).any(|d| {
+            let seat = rows[d.1].1.as_str();
+            if !agents.contains(&seat) {
+                agents.push(seat);
+            }
+            agents.len() >= AWAY_AGENTS
+        })
+    }).collect();
+    for (row, away) in rows.iter_mut().zip(away) {
+        row.2 = away;
+    }
 }
 
 fn parsed_unanswered_rows(path: &Path) -> Vec<ParsedUnansweredRow> {
@@ -1208,14 +1266,18 @@ fn parsed_unanswered_rows(path: &Path) -> Vec<ParsedUnansweredRow> {
             }
             let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else { continue };
             let ev = obj.get("event").and_then(Value::as_str).unwrap_or("");
-            if crate::unanswered::is_cli_verb_event(ev) {
+            if crate::unanswered::is_cli_verb_event(ev)
+                || obj.get("why").and_then(Value::as_str) == Some(crate::unanswered::CLIENT_REFUSED)
+            {
                 continue;
             }
             if let Some(seat) = non_empty(&obj, "seat") {
-                rows.push((field_epoch_s(&obj, &["at", "ts"]), seat.to_owned()));
+                let dial = obj.get("why").and_then(Value::as_str) == Some("dial_failed");
+                rows.push((field_epoch_s(&obj, &["at", "ts"]), seat.to_owned(), dial));
             }
         }
     }
+    mark_server_away(&mut rows);
     if let Some(st) = stamp {
         if settled_file_stamp(path) == Some(st) {
             if let Ok(mut c) = memo_cache().lock() {
@@ -1231,20 +1293,21 @@ fn parsed_unanswered_rows(path: &Path) -> Vec<ParsedUnansweredRow> {
 fn read_unanswered(state_root: &Path, now: f64) -> HashMap<String, UnansweredStats> {
     let mut out: HashMap<String, UnansweredStats> = HashMap::new();
     let floor = now - RULES_WINDOW_S;
-    for (ts_opt, seat) in parsed_unanswered_rows(&state_root.join("hooks-unanswered.jsonl")) {
+    for (ts_opt, seat, away) in parsed_unanswered_rows(&state_root.join("hooks-unanswered.jsonl")) {
         let ts = ts_opt.unwrap_or(now);
         if ts < floor {
             continue;
         }
         let e = out.entry(seat).or_default();
+        if away {
+            e.away_ts = e.away_ts.max(ts);
+            continue;
+        }
         e.total += 1;
         if age_since(now, ts) < RECENT_UNANSWERED_S {
             e.recent += 1;
         }
-        if !e.has_ts || ts > e.newest_ts {
-            e.newest_ts = ts;
-            e.has_ts = true;
-        }
+        e.newest_ts = e.newest_ts.max(ts);
     }
     out
 }
@@ -2057,8 +2120,13 @@ fn plain_rules_cache() -> &'static Mutex<PlainRulesCache> {
     })
 }
 
-fn store_plain_rules_entry(path: PathBuf, mut entry: PlainRulesEntry) {
+fn store_plain_rules_entry(path: PathBuf, mut entry: PlainRulesEntry, state_root: Option<&Path>) {
+    let can_inc = entry.can_inc;
+    let offset = entry.offset;
+    let payload = can_inc.then(|| plain_ckpt_payload(&entry));
+    let mut cursor_moved = true;
     if let Ok(mut c) = plain_rules_cache().lock() {
+        cursor_moved = c.entries.get(&path).is_none_or(|old| plain_cursor_moved(old, &entry));
         if !c.entries.contains_key(&path) {
             while c.entries.len() >= TRANSCRIPT_RULES_CACHE_MAX {
                 let Some(oldest) = c.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
@@ -2069,8 +2137,163 @@ fn store_plain_rules_entry(path: PathBuf, mut entry: PlainRulesEntry) {
         }
         c.tick = c.tick.wrapping_add(1);
         entry.tick = c.tick;
-        c.entries.insert(path, entry);
+        c.entries.insert(path.clone(), entry);
     }
+    // The on-disk cursor is written only when the append state moved: a delta of zero bytes proves
+    // nothing new, so the checkpoint keeps its bytes (and its mtime) instead of rewriting per look.
+    if can_inc && cursor_moved {
+        if let (Some(root), Some(payload)) = (state_root, payload) {
+            save_plain_rules_ckpt(root, &path, offset, &payload);
+        }
+    }
+}
+
+/// Never beside the transcript: that folder is Claude Code's, and a file made in it moves its mtime, which the
+/// session index reads as "read every copy in here again".
+fn plain_rules_ckpt_path(state_root: &Path, path: &Path) -> PathBuf {
+    let name = fleetd_infra::crypto::sha256_hex(path.as_os_str().as_encoded_bytes());
+    state_root.join("plain-rules").join(format!("{name}.ckpt"))
+}
+
+/// Remove checkpoints not rewritten for 7 days (their transcript is gone or idle), at most once an hour.
+// writes: fleet's own
+fn sweep_plain_rules_ckpts(dir: &Path) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = now_s() as u64;
+    if now < NEXT.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT.store(now + 3600, Ordering::Relaxed);
+    for file in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let age = file.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age.as_secs() > 7 * 86_400) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
+/// The persisted half of [`PlainRulesEntry`]: everything the append-delta gate and the id sets need,
+/// minus the per-process tick, the settled stamp (re-proven live on resume) and the view-layer fields the
+/// next delta recomputes. `call` flattens to `(repl, at)` for serde.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PlainRulesCkpt {
+    v: u32,
+    dev: u64,
+    ino: u64,
+    offset: u64,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    found: Vec<String>,
+    after: bool,
+    compact_at: Option<f64>,
+    cut: bool,
+    call: Option<(bool, f64)>,
+}
+
+fn plain_ckpt_payload(entry: &PlainRulesEntry) -> Vec<u8> {
+    let ck = PlainRulesCkpt {
+        v: 1,
+        dev: entry.dev,
+        ino: entry.ino,
+        offset: entry.offset,
+        head: entry.head_mark.clone(),
+        tail: entry.tail_mark.clone(),
+        found: entry.found_ids.iter().cloned().collect(),
+        after: entry.after_compaction,
+        compact_at: entry.compact_at,
+        cut: entry.cut,
+        call: entry.call.map(|c| (c.repl, c.at)),
+    };
+    serde_json::to_vec(&ck).unwrap_or_default()
+}
+
+/// Whether the append cursor `new` would hand the next front differs from `old`'s — the fields the
+/// checkpoint carries. A delta of zero bytes moves none of them.
+fn plain_cursor_moved(old: &PlainRulesEntry, new: &PlainRulesEntry) -> bool {
+    old.offset != new.offset
+        || old.head_mark != new.head_mark
+        || old.tail_mark != new.tail_mark
+        || old.found_ids != new.found_ids
+        || old.after_compaction != new.after_compaction
+        || old.compact_at != new.compact_at
+        || old.cut != new.cut
+        || old.call != new.call
+}
+
+/// Write `payload` as `path`'s scan checkpoint through the one atomic private checkpoint port, one cursor
+/// naming the file's device, inode, length and times. Best-effort is the caller's policy: a checkpoint
+/// that cannot be written costs the next front a whole window read, never a wrong one.
+fn save_plain_rules_ckpt(state_root: &Path, path: &Path, offset: u64, payload: &[u8]) {
+    let Some(stamp) = FileStamp::of_file(path) else { return };
+    let cursor = fleetd_infra::checkpoint::Cursor {
+        path: path.to_string_lossy().into_owned(),
+        identity: vec![
+            stamp.dev as i64,
+            stamp.ino as i64,
+            stamp.len as i64,
+            stamp.mtime,
+            stamp.mtime_nsec,
+            stamp.ctime,
+            stamp.ctime_nsec,
+        ],
+        offset,
+        sha256: None,
+    };
+    let kept = plain_rules_ckpt_path(state_root, path);
+    let Some(dir) = kept.parent() else { return };
+    if fleetd_infra::fs::create_private_dirs(dir).is_err() {
+        return;
+    }
+    sweep_plain_rules_ckpts(dir);
+    let _ = fleetd_infra::checkpoint::save(&kept, "console.roster.plain_rules", &[cursor], payload);
+}
+
+/// `path`'s checkpoint cursor when it still names this file — same device and inode, no shorter than the
+/// offset it folded to — as the entry to resume from. Anything else is no checkpoint and the scan reads
+/// the window whole, never a wrong state; the incremental gate re-proves the byte marks before any delta
+/// is read, so a stale or planted checkpoint can only cost a full scan, never a wrong answer.
+fn plain_rules_ckpt_entry(state_root: &Path, path: &Path) -> Option<PlainRulesEntry> {
+    const MAX_PAYLOAD: u64 = 1 << 20;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let (dev, ino, flen) = (meta.dev(), meta.ino(), meta.len());
+    let cp = fleetd_infra::checkpoint::load(&plain_rules_ckpt_path(state_root, path)).ok()?;
+    if cp.payload.len() as u64 > MAX_PAYLOAD {
+        return None;
+    }
+    let cursor = cp.cursors.iter().find(|c| c.path == path.to_string_lossy().as_ref())?;
+    if cursor.identity.len() < 2 || cursor.identity[0] != dev as i64 || cursor.identity[1] != ino as i64 {
+        return None;
+    }
+    let ck: PlainRulesCkpt = serde_json::from_slice(&cp.payload).ok()?;
+    if ck.v != 1 || ck.dev != dev || ck.ino != ino || ck.offset != cursor.offset || flen < ck.offset {
+        return None;
+    }
+    let call = ck.call.map(|(repl, at)| OwnCall { repl, at });
+    Some(PlainRulesEntry {
+        tick: 0,
+        stamp: None,
+        dev,
+        ino,
+        can_inc: true,
+        offset: ck.offset,
+        head_mark: ck.head,
+        tail_mark: ck.tail,
+        found_ids: ck.found.into_iter().collect(),
+        after_compaction: ck.after,
+        compact_at: ck.compact_at,
+        cut: ck.cut,
+        call,
+        trailing_resets: false,
+        trailing_ids: BTreeSet::new(),
+        view_after_compaction: ck.after,
+        view_compact_at: ck.compact_at,
+        view_cut: ck.cut,
+        view_call: call,
+        mtime_s: None,
+    })
 }
 
 fn extract_ids_into_set(chunk: &[u8], ids: &mut BTreeSet<String>, saturated: &mut bool) {
@@ -2349,7 +2572,13 @@ fn scan_plain_disjoint_reverse(
     })
 }
 
+#[cfg(test)]
 fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptRulesHit, String> {
+    scan_transcript_rules_kept(path, expected, None)
+}
+
+/// `state_root` is where a plain transcript's cursor is kept across fronts; with none, none is kept.
+fn scan_transcript_rules_kept(path: &Path, expected: &[String], state_root: Option<&Path>) -> Result<TranscriptRulesHit, String> {
     let stamp = settled_file_stamp(path);
     let key_hash = ids_hash(expected);
     let key = (path.to_path_buf(), key_hash);
@@ -2464,7 +2693,8 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
             c.tick = tick;
             Some(out)
         });
-        if let Some(prev) = cached {
+        let prev = cached.or_else(|| plain_rules_ckpt_entry(state_root?, path));
+        if let Some(prev) = prev {
             if let Some(st) = stamp {
                 if prev.stamp == Some(st) {
                     let found_mask = mask_expected_in_plain(&prev, expected);
@@ -2604,7 +2834,7 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
                                 mtime_s,
                                 call: view_call,
                             };
-                            store_plain_rules_entry(path.to_path_buf(), entry);
+                            store_plain_rules_entry(path.to_path_buf(), entry, state_root);
                             if verified_stamp.is_some() {
                                 store_transcript_rules_entry(
                                     key,
@@ -2786,7 +3016,7 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
                 call: scan.view_call,
             };
             if verified_stamp.is_some() || entry.can_inc {
-                store_plain_rules_entry(path.to_path_buf(), entry);
+                store_plain_rules_entry(path.to_path_buf(), entry, state_root);
             }
             if verified_stamp.is_some() {
                 store_transcript_rules_entry(
@@ -2965,17 +3195,18 @@ fn agy_newest_request(rec: &Map<String, Value>, session: &str, user_home: Option
     let wal = db.with_extension("db-wal");
     let written = if wal.is_file() { &wal } else { &db };
     let (stamp, key) = (settled_file_stamp(written), (db.clone(), ids_hash(ids)));
-    if let Some(hit) = transcript_rules_cache().lock().ok().filter(|_| stamp.is_some())
-        .and_then(|c| c.entries.get(&key).filter(|e| e.stamp == stamp).map(|e| e.hit.clone())) { return Ok(hit); }
     let mtime_s = fs::metadata(written).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs_f64());
+    let still = |hit: &TranscriptRulesHit| hit.found > 0 && hit.mtime_s.zip(mtime_s).is_some_and(|(read, now)|
+        now - read < fleetd_infra::filecache::IDLE.as_secs_f64() && seat_started_at(rec).is_none_or(|start| read >= start));
+    if let Some(hit) = transcript_rules_cache().lock().ok()
+        .and_then(|c| c.entries.get(&key).filter(|e| stamp.is_some() && e.stamp == stamp || still(&e.hit)).map(|e| e.hit.clone())) { return Ok(hit); }
     let data = fleetd_seats::agy_signin::newest_request(&db)?;
     let mut found_mask = vec![false; ids.len()];
     scan_chunk_into_mask(&data, ids, &mut found_mask);
     let found = found_mask.iter().filter(|&&b| b).count();
     let hit = TranscriptRulesHit { found, found_mask, after_compaction: false, compact_at: None, over_window: false, mtime_s, call: None };
-    if let Some(s) = stamp {
-        store_transcript_rules_entry(key, TranscriptRulesEntry { tick: 0, stamp, dev: s.dev, ino: s.ino, inc: None, hit: hit.clone() });
-    }
+    let (dev, ino) = stamp.map_or((0, 0), |s| (s.dev, s.ino));
+    store_transcript_rules_entry(key, TranscriptRulesEntry { tick: 0, stamp, dev, ino, inc: None, hit: hit.clone() });
     Ok(hit)
 }
 
@@ -3308,10 +3539,16 @@ fn check_mcps_dot(rec: &Map<String, Value>, limit: u64, settings: &dyn RecipeSet
     let (Some(cwd), true) = (non_empty_any(rec, &["worktree", "cwd"]), non_empty(rec, "config_home").is_some()) else {
         return dot_obj("unknown", "record names no config home or working directory", None);
     };
-    match fleetd_seats::mcp::inventory(rec, Path::new(cwd), limit, settings, global_dir) {
+    match fleetd_seats::mcp::shown_inventory(rec, Path::new(cwd), limit, settings, global_dir) {
         Ok(inv) => { let n = inv.servers.len(); dot_obj(if n > 0 { "trusted" } else { "partial" }, format!("{n} server{} declared", if n == 1 { "" } else { "s" }), None) }
         Err(why) => dot_obj("unknown", format!("MCP config refused: {why}"), None),
     }
+}
+
+fn add_note(cell: &mut Map<String, Value>, note: String) {
+    let base = cell.get("reading").and_then(Value::as_str).unwrap_or("");
+    let joined = if base.is_empty() { note } else { format!("{base}; {note}") };
+    cell.insert("reading".into(), json!(joined));
 }
 
 /// This many unanswered hook calls in the last hour are a sign; fewer are one only while the newest call is among them.
@@ -3323,9 +3560,9 @@ fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: Unan
     let answered = record.as_ref().and_then(|r| r.as_ref().ok()?.as_ref()).and_then(|c| {
         ["call-at", "helper-call-at", "turn-opened-at", "turn-ended-at"].iter().filter_map(|k| field_epoch_s(c, &[*k])).reduce(f64::max)
     });
-    let newest_silent = dropped.has_ts && answered.is_some_and(|at| dropped.newest_ts > at);
+    let newest_silent = answered.is_some_and(|at| dropped.newest_ts > at);
     if dropped.recent >= SILENT_HOOKS_SIGN || (dropped.recent > 0 && newest_silent) {
-        let age = dropped.has_ts.then(|| age_since(now, dropped.newest_ts));
+        let age = Some(age_since(now, dropped.newest_ts));
         let mut reading = format!("{} of its safety checks got no answer in the last hour", dropped.recent);
         if dropped.total > dropped.recent {
             reading.push_str(&format!(" ({} in 24h)", dropped.total));
@@ -3358,20 +3595,18 @@ fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: Unan
         dot_obj("unknown", "seat record names no session", None)
     };
     if dropped.total > 0 {
-        let old_age = dropped.has_ts.then(|| age_since(now, dropped.newest_ts));
+        let old_age = age_since(now, dropped.newest_ts);
         if let Some(obj) = cell.as_object_mut() {
             obj.insert("unanswered_recent".into(), json!(dropped.recent));
             obj.insert("unanswered_total".into(), json!(dropped.total));
-            if let Some(a) = old_age {
-                obj.insert("unanswered_age_s".into(), json!(a));
-            }
-            let note = match old_age {
-                Some(a) => format!("{} hook call(s) unanswered {} ago", dropped.total, crate::render::ago_words(a)),
-                None => format!("{} hook call(s) unanswered earlier today", dropped.total),
-            };
-            let base = obj.get("reading").and_then(Value::as_str).unwrap_or("").to_owned();
-            let joined = if base.is_empty() { note } else { format!("{base}; {note}") };
-            obj.insert("reading".into(), json!(joined));
+            obj.insert("unanswered_age_s".into(), json!(old_age));
+            add_note(obj, format!("{} hook call(s) unanswered {} ago", dropped.total, crate::render::ago_words(old_age)));
+        }
+    }
+    if dropped.away_ts > 0.0 && age_since(now, dropped.away_ts) < RECENT_UNANSWERED_S {
+        if let Some(obj) = cell.as_object_mut() {
+            let at = fleetd_infra::time::Zone::local().clock_12h(dropped.away_ts as i64);
+            add_note(obj, format!("the server was away {at}, not this agent"));
         }
     }
     cell
@@ -3386,14 +3621,14 @@ pub(crate) fn enrich_roster(
     child_census: Option<&dyn ChildCensus>,
 ) {
     let now = now_s();
-    let memo_fresh_s = sources.settings.number("stopguard.slots_memo_s").ok().filter(|&v| v > 0.0).unwrap_or(MEMO_FRESH_S);
-    let memos = read_seats_memos(Some(&sources.global_dir), &sources.chat_dir, now, memo_fresh_s);
-    let team_memos = if (memo_fresh_s - MEMO_FRESH_S).abs() < f64::EPSILON {
-        None
-    } else {
-        Some(read_seats_memos(Some(&sources.global_dir), &sources.chat_dir, now, MEMO_FRESH_S))
-    };
-    enrich_team_with_memos(data, census, child_census, team_memos.as_ref().unwrap_or(&memos), now);
+    let memo_fresh_s = sources
+        .settings
+        .number("stopguard.slots_memo_s")
+        .ok()
+        .filter(|&v| v > 0.0)
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("stopguard.slots_memo_s"));
+    let (memos, team_memos) = read_seats_memos_pair(Some(&sources.global_dir), &sources.chat_dir, now, memo_fresh_s, MEMO_FRESH_S);
+    enrich_team_with_memos(data, census, child_census, &team_memos, now);
     let Some(records) = data.facts.get_mut("records").and_then(Value::as_array_mut) else { return };
     let chat_store = ChatStore::new(&sources.chat_dir, &sources.global_dir);
     let (chat_roster, chat_failed) = fleetd_chat::roster::roster_checked_shared(&chat_store);
@@ -3403,7 +3638,7 @@ pub(crate) fn enrich_roster(
     let unanswered = read_unanswered(state_root, now);
     let moods = read_moods(state_root, &sources.global_dir);
     let mood_old_s = sources.settings.number("mood.old_s").ok().filter(|&v| v > 0.0).unwrap_or(DEFAULT_MOOD_OLD_S);
-    let mcp_limit = sources.settings.count("mcp.document_bytes").ok().and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0).unwrap_or(DEFAULT_MCP_LIMIT);
+    let mcp_limit = DEFAULT_MCP_LIMIT;
     let recipe_settings = HostToRecipe(&*sources.settings);
     let rest_dir = fleetd_seats::lifecycle::rest_dir(&sources.global_dir);
     let wall_held = fleetd_seats::walldoor::Door::new(&sources.global_dir).held_shared();
@@ -3478,7 +3713,7 @@ pub(crate) fn enrich_roster(
         // One read of the seat's conversation, for the rules dot and the Code Mode dot.
         let code_mode = code_mode_set(obj, &seat, &code_mode_seats);
         let talk = (obj.get("harness").and_then(Value::as_str) == Some("claude-native") || (!rules_off && !expected_rules.is_empty()))
-            .then(|| resolve_seat_transcript(obj, &session, user_home).map(|p| scan_transcript_rules(&p, expected_ids)))
+            .then(|| resolve_seat_transcript(obj, &session, user_home).map(|p| scan_transcript_rules_kept(&p, expected_ids, Some(state_root))))
             .flatten();
         // A conversation that uses it is right whatever the home says: a switch to another account changes the home under it.
         let used = code_mode_talk(talk.as_ref(), obj.get("started_at").and_then(Value::as_f64), now);
@@ -4110,6 +4345,10 @@ mod seat_check_tests {
         let bad = doc["bad"].as_array().unwrap();
         assert_eq!(bad.len(), 1, "only the health dot is not green: {bad:?}");
         assert_eq!(bad[0], json!(["stuck", "stuck", "bad", "looks stuck: seat health: sensor firing"]));
+        let mut empty = row;
+        empty["dots"]["health"]["reading"] = json!("its credit is empty: the vendor refuses each request");
+        let doc = seat_check_doc(&page_data(json!([empty])), "alpha");
+        assert_eq!(doc["bad"], json!([["credit", "credit", "bad", "its credit is empty: seat health: its credit is empty: the vendor refuses each request"]]));
     }
 
     #[test]
@@ -4368,7 +4607,7 @@ mod seat_check_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Build a valid single-frame uncompressed zstd stream (matching `sensors::packed_tests::stored_frame`),
+    /// Build a valid single-frame uncompressed zstd stream,
     /// splitting payloads into raw blocks <= 128 KiB so multi-MiB `.jsonl.zst` fixtures decode cleanly.
     fn stored_zst_blocks(bytes: &[u8]) -> Vec<u8> {
         // Zstd frame header: magic (4B) + FHD=0x00 (single_segment=0, no dict, no fcs) + window descriptor 0x38.
@@ -4526,7 +4765,10 @@ mod seat_check_tests {
         let root = std::env::temp_dir().join(format!("fleet-roster-plain-ids-{}-{nanos}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let path = root.join("sess.jsonl");
+        let (talk, state) = (root.join("talk"), root.join("state"));
+        fs::create_dir_all(&talk).unwrap();
+        let scan_transcript_rules = |p: &Path, ids: &[String]| scan_transcript_rules_kept(p, ids, Some(&state));
+        let path = talk.join("sess.jsonl");
         let pad = "p".repeat(4000);
         let mut f = fs::File::create(&path).unwrap();
         writeln!(f, "{}", json!({"type":"system","content":"PREMISE rule-a: alpha"})).unwrap();
@@ -4570,6 +4812,21 @@ mod seat_check_tests {
         drop(app);
         let post = scan_transcript_rules(&path, &["rule-a".into(), "rule-d".into()]).unwrap();
         assert_eq!((post.found, post.after_compaction), (1, true));
+        assert!(plain_rules_ckpt_path(&state, &path).is_file(), "a can_inc scan keeps its cursor in the state folder");
+        assert_eq!(fs::read_dir(&talk).unwrap().count(), 1, "nothing new stands in the transcript's folder");
+
+        evict_rules_path(&path);
+        let mut app = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(app, "{}", json!({"type":"system","content":"MOVE rule-a: again"})).unwrap();
+        drop(app);
+        let b2 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let resumed = scan_transcript_rules(&path, &["rule-a".into(), "rule-d".into()]).unwrap();
+        let resumed_read = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b2);
+        assert_eq!((resumed.found, resumed.after_compaction), (2, true));
+        assert!(
+            resumed_read < 64 * 1024,
+            "restart resume via the kept checkpoint must read only the appended delta (< 64 KiB), read {resumed_read} B"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

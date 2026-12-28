@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// danger: stuck: an agent starts the server its owner has just stopped, or, after a crash, takes it for stopped on purpose
+// danger: refusal: an agent starts the server its owner has just stopped, or, after a crash, takes it for stopped on purpose
 // and nobody starts it again.
 func TestAServerStoppedOnPurposeIsNotStartedByAnAgent(t *testing.T) {
 	const since = 1798272000.5
@@ -55,6 +55,9 @@ func TestAServerStoppedOnPurposeIsNotStartedByAnAgent(t *testing.T) {
 				}
 				if strings.Contains(said, at) != tc.stopped || strings.Contains(said, "do not start it") != (tc.stopped && !person) {
 					t.Errorf("person %v: %s", person, said)
+				}
+				if strings.Contains(said, "a person") {
+					t.Errorf("names somebody the record does not know: %s", said)
 				}
 				if strings.Contains(said, "connect:") {
 					t.Errorf("a raw socket error: %s", said)

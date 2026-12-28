@@ -1,11 +1,9 @@
 package main
 
 import (
-	"archive/tar"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -373,6 +371,49 @@ func TestRunJobVerbs(t *testing.T) {
 	}
 }
 
+// danger: reached-people: the job list names the project it lists in its first line, so a reader off one checkout is not
+// told another project's jobs. The line goes on stderr in BOTH forms: --json stdout stays the clean doc (the output of
+// --json must not change), and the plain form's stdout stays the JSON array. --project wins and is what is said.
+func TestJobListNamesTheProjectItLists(t *testing.T) {
+	c := &canned{t: t, jobID: "job_1", project: "proj_env"}
+	s := setupEnv(t, c.handle)
+	// Plain form: the project is named on stderr, stdout stays the JSON array.
+	code, out, errout := captureLogCommand(t, "job", "list")
+	if code != 0 {
+		t.Fatalf("job list exit = %d, stderr=%q", code, errout)
+	}
+	if !strings.Contains(errout, "project proj_env") {
+		t.Fatalf("plain job list does not name the project: %q", errout)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(out), "[") {
+		t.Fatalf("plain job list stdout is not the JSON array: %q", out)
+	}
+	// --json form: the project is still named on stderr, and stdout stays the clean doc.
+	code, out, errout = captureLogCommand(t, "job", "list", "--json")
+	if code != 0 {
+		t.Fatalf("job list --json exit = %d, stderr=%q", code, errout)
+	}
+	if !strings.Contains(errout, "project proj_env") {
+		t.Fatalf("--json job list does not name the project: %q", errout)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("--json job list stdout is not clean JSON: %v (%q)", err, out)
+	}
+	if _, has := doc["jobs"]; !has {
+		t.Fatalf("--json job list doc has no jobs: %q", out)
+	}
+	// --project wins: the named project is what is said.
+	code, _, errout = captureLogCommand(t, "job", "list", "--project", "chosen")
+	if code != 0 {
+		t.Fatalf("job list --project exit = %d, stderr=%q", code, errout)
+	}
+	if !strings.Contains(errout, "project chosen") {
+		t.Fatalf("--project does not win in the first line: %q", errout)
+	}
+	_ = s
+}
+
 func TestJobListRunningAsksLiveAndRefusesOtherWords(t *testing.T) {
 	c := &canned{t: t, jobID: "job_1", project: "proj_env"}
 	s := setupEnv(t, c.handle)
@@ -650,6 +691,7 @@ func TestAllEightNativeTestOptions(t *testing.T) {
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			repo := makeGitRepo(t)
+			addProgram(t, repo, "run.sh", "#!/bin/sh\nexit 0\n")
 			c := &canned{t: t, jobID: "job_options", project: "proj_env"}
 			s := setupEnv(t, func(op string, fields map[string]any) map[string]any {
 				if op == "job.submit" && fields["dry_run"] == true {
@@ -657,8 +699,9 @@ func TestAllEightNativeTestOptions(t *testing.T) {
 				}
 				return c.handle(op, fields)
 			})
+			s.Features = []string{fabd.SubmitFieldsClosed}
 			args := append([]string{"test", "--repo", repo, "--quiet", "--detach"}, tc.args...)
-			args = append(args, "--", "f.txt")
+			args = append(args, "--", "run.sh")
 			if code := run(args); code != 0 {
 				t.Fatalf("exit = %d", code)
 			}
@@ -681,7 +724,7 @@ func TestAllEightNativeTestOptions(t *testing.T) {
 						t.Fatalf("%s = %v, want %v", tc.field, r.Fields[tc.field], want)
 					}
 					argv := r.Fields["argv"].([]any)
-					if len(argv) != 1 || argv[0] != "f.txt" {
+					if len(argv) != 1 || argv[0] != "run.sh" {
 						t.Fatalf("command flags were parsed: %v", argv)
 					}
 				}
@@ -722,10 +765,43 @@ func TestPositionalArgsWithoutSeparatorHintDashDash(t *testing.T) {
 			"TEST",
 			"fab: unknown argument(s): --bogus tests.fleetd.test_foo",
 		},
+		{
+			[]string{"--package", "fleetd-front-tests", "--test", "suite"},
+			"TEST",
+			"fab: unknown argument(s): --package fleetd-front-tests --test suite:\n  --package is cargo's own, and cargo's flags belong to the COMMAND. This is the call that works:\n  fab test --repo . -- cargo test --package fleetd-front-tests --test suite",
+		},
+		{
+			[]string{"--package", "fleetd-front-tests"},
+			"BUILD",
+			"fab: unknown argument(s): --package fleetd-front-tests",
+		},
+		{
+			[]string{"some_test::one", "-p", "CRATE"},
+			"TEST",
+			"fab: unknown argument(s): some_test::one -p CRATE:\n  -p is cargo's own, and cargo's flags belong to the COMMAND. The test name is a filter, not a cargo flag. This is the call that works:\n  fab test --repo . -- cargo test -p CRATE -- some_test::one",
+		},
+		{
+			[]string{"--test", "suite", "some_test::one"},
+			"TEST",
+			"fab: unknown argument(s): --test suite some_test::one:\n  --test is cargo's own, and cargo's flags belong to the COMMAND. The test name is a filter, not a cargo flag. This is the call that works:\n  fab test --repo . -- cargo test --test suite -- some_test::one",
+		},
 	} {
 		if got := unknownTestArgs(tc.argv, nil, tc.defaultKind); got != tc.want {
 			t.Fatalf("got %q, want %q", got, tc.want)
 		}
+	}
+}
+
+func TestRefFlagsSayRefNotCargo(t *testing.T) {
+	for _, flag := range []string{"--rev", "--sha", "--commit"} {
+		got := unknownTestArgs([]string{flag, "abc123"}, nil, "TEST")
+		if !strings.Contains(got, "--ref") || strings.Contains(got, "cargo's own") {
+			t.Fatalf("%s: got %q, want the --ref working form and no cargo sentence", flag, got)
+		}
+	}
+	got := unknownTestArgs([]string{"--package", "foo"}, nil, "TEST")
+	if !strings.Contains(got, "cargo's own") || strings.Contains(got, "--ref") {
+		t.Fatalf("--package: got %q, want the cargo sentence and no --ref", got)
 	}
 }
 
@@ -942,6 +1018,28 @@ func TestRunOutsideACheckoutNamesTheNextStep(t *testing.T) {
 }
 
 // makeGitRepo builds the smallest repo snapshot() can freeze: one commit.
+// addProgram commits a program into repo and returns its path. The commit carries its own identity, so the test needs
+// no git config of this machine.
+func addProgram(t *testing.T, repo, name, text string) string {
+	t.Helper()
+	file := filepath.Join(repo, name)
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(text), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-qm", name}} {
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	return file
+}
+
 func makeGitRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -1019,251 +1117,6 @@ func TestRunCutFlagsSaySo(t *testing.T) {
 	for _, name := range []string{"--min-core-speed", "--isolated-limits", "--fab-source-repo"} {
 		if got := run([]string{"run", name, "--", "true"}); got != 1 {
 			t.Fatalf("%s exit = %d, want 1", name, got)
-		}
-	}
-}
-
-func TestRunMaintAndBookRead(t *testing.T) {
-	setupEnv(t, func(op string, fields map[string]any) map[string]any {
-		if op == "node.reboot" && fields["action"] == "status" {
-			return map[string]any{"ok": true, "nodes": []any{}} // `fab maint` lists the reboot lines under the holds
-		}
-		if op != "node.holds" {
-			t.Errorf("a list asked %s", op)
-		}
-		return map[string]any{"ok": true, "holds": []any{}, "displaced": []any{}, "read_at": 100}
-	})
-	if got := run([]string{"maint"}); got != 0 {
-		t.Fatalf("maint exit = %d", got)
-	}
-	if got := run([]string{"book"}); got != 0 {
-		t.Fatalf("book exit = %d", got)
-	}
-}
-
-func TestRunMaintRefusesWhatItCannot(t *testing.T) {
-	setupEnv(t, func(string, map[string]any) map[string]any { return map[string]any{"ok": true} })
-	for _, argv := range [][]string{{"maint", "n", "x"}, {"maint", "n", "0"}, {"book", "n", "--hours", "0"}} {
-		if got := run(argv); got != 2 {
-			t.Fatalf("%v exit = %d, want 2", argv, got)
-		}
-	}
-	for _, argv := range [][]string{{"maint", "n", "1", "book: mine"}, {"maint", "share", "n"}, {"book", "--hours", "1"}, {"book", "n", "touch"}, {"gc"}, {"gc", "n", "x"}, {"wake"}} {
-		if got := run(argv); got != 1 {
-			t.Fatalf("%v exit = %d, want 1", argv, got)
-		}
-	}
-}
-
-func TestBookMemGb(t *testing.T) {
-	var sets []map[string]any
-	setupEnv(t, func(op string, fields map[string]any) map[string]any {
-		switch op {
-		case "node.book":
-			sets = append(sets, fields)
-			return map[string]any{"ok": true, "until": 7300, "book": map[string]any{"holder": "lab-server", "id": "b1",
-				"state": "ACTIVE", "prio": 0, "mem_gb": fields["mem_gb"]}}
-		case "node.holds":
-			return map[string]any{"ok": true, "read_at": 100, "displaced": []any{}, "holds": []any{map[string]any{
-				"executor": "nodes", "node": "node-a", "until": 7300, "reason": "book",
-				"book": map[string]any{"holder": "lab-server", "id": "b1", "state": "ACTIVE", "prio": 0, "cores": 8, "mem_gb": 120}}}}
-		case "capacity.read":
-			return map[string]any{"ok": true, "queued": []any{}, "nodes": []any{map[string]any{
-				"host": "node-a", "state": "UP", "free": map[string]any{"cores": 8},
-				"running": map[string]any{"jobs": 0, "cores": 0}, "reserve_cores": 0, "budget_cores": 32,
-				"booked_mem_gb": 120, "booked_mem_holder": "lab-server"}}}
-		}
-		return map[string]any{"ok": true}
-	})
-	for _, value := range []string{"0", "-1", "x", "1.5"} {
-		if got := run([]string{"book", "node-a", "--hours", "1", "--mem-gb", value}); got != 1 {
-			t.Fatalf("--mem-gb %s exit = %d, want 1", value, got)
-		}
-	}
-	if len(sets) != 0 {
-		t.Fatalf("a refused --mem-gb called node.book: %v", sets)
-	}
-	code, out, _ := captureLogCommand(t, "book", "node-a", "--hours", "1", "--mem-gb", "120")
-	if code != 0 || len(sets) != 1 || sets[0]["mem_gb"] != float64(120) {
-		t.Fatalf("--mem-gb 120: exit %d, sent %v", code, sets)
-	}
-	if !strings.Contains(out, "120 GiB of node-a's memory") {
-		t.Fatalf("the set did not say its memory:\n%s", out)
-	}
-	if code, out, _ = captureLogCommand(t, "book", "list"); code != 0 || !strings.Contains(out, " cores=8 mem=120GB") {
-		t.Fatalf("book list exit %d:\n%s", code, out)
-	}
-	if code, out, _ = captureLogCommand(t, "capacity"); code != 0 || !strings.Contains(out, "node-a booked mem=120GB holder=lab-server") {
-		t.Fatalf("capacity exit %d:\n%s", code, out)
-	}
-}
-
-// A whole-node booking names why: the flag rides node.book as whole; fabd judges it.
-func TestBookWholeRidesNodeBook(t *testing.T) {
-	var sets []map[string]any
-	setupEnv(t, func(op string, fields map[string]any) map[string]any {
-		if op == "node.book" {
-			sets = append(sets, fields)
-			return map[string]any{"ok": true, "until": 7300, "jobs": []any{}, "book": map[string]any{"holder": "h", "id": "b1",
-				"state": "DRAINING", "prio": 0, "whole": fields["whole"]}}
-		}
-		return map[string]any{"ok": true}
-	})
-	if code, _, _ := captureLogCommand(t, "book", "node-a", "--hours", "1", "--whole", "quiet host A/B"); code != 0 || len(sets) != 1 || sets[0]["whole"] != "quiet host A/B" {
-		t.Fatalf("--whole: exit %d, sent %v", code, sets)
-	}
-	if code, _, _ := captureLogCommand(t, "book", "node-a", "--hours", "1", "--cores", "12", "--purpose", "cards=b70-1 w33"); code != 0 || len(sets) != 2 || sets[1]["whole"] != nil {
-		t.Fatalf("--cores: exit %d, sent %v", code, sets)
-	}
-}
-
-func TestRunMaintRefusalExitsNonzeroAndHoldsNothing(t *testing.T) {
-	s := setupEnv(t, func(string, map[string]any) map[string]any { return map[string]any{"ok": true} })
-	for _, tc := range []struct {
-		argv []string
-		want int
-		says string
-	}{
-		{[]string{"maint", "n", "0.5", "window"}, 2, "HOURS must be a positive integer"},
-		{[]string{"maint", "n", "set", "0.5", "window"}, 2, "HOURS must be a positive integer"},
-		{[]string{"maint", "n", "1.5"}, 2, "HOURS must be a positive integer"},
-		{[]string{"maint", "n", "-1", "window"}, 2, "HOURS must be a positive integer"},
-		{[]string{"maint", "n"}, 1, "usage: fab maint"},
-		{[]string{"maint", "n", "set"}, 1, "usage: fab maint"},
-		{[]string{"maint", "clear"}, 1, "usage: fab maint"},
-		{[]string{"maint", "n", "clear", "extra"}, 1, "usage: fab maint"},
-		{[]string{"maint", "n", "--hours", "1"}, 1, "unknown flag --hours"},
-		{[]string{"maint", "n", "1", "book: mine"}, 1, "a booking's"},
-		{[]string{"maint", "--if-reason-prefix", "p"}, 1, "requires a set or clear"},
-		{[]string{"maint", "share", "n", "seat", "0.5"}, 1, "usage"},
-	} {
-		said, got := captureStderr(t, tc.argv)
-		if got != tc.want || !strings.Contains(said, tc.says) {
-			t.Fatalf("%v: exit %d, stderr %q; want exit %d naming %q", tc.argv, got, said, tc.want, tc.says)
-		}
-	}
-	for _, one := range s.Seen() {
-		if one.Op == "admin.node.hold" || one.Op == "node.maintenance" {
-			t.Fatalf("a refused maint asked fabd to write: %+v", one)
-		}
-	}
-}
-
-// fabd's own refusal of a hold (a node it does not know) exits nonzero too, never the success line.
-func TestRunMaintServerRefusalExitsNonzero(t *testing.T) {
-	setupEnv(t, func(op string, _ map[string]any) map[string]any {
-		return map[string]any{"ok": false, "error": "INVALID", "detail": "executor, node and hours"}
-	})
-	said, got := captureStderr(t, []string{"maint", "no-such-node", "1", "window"})
-	if got != fabd.ExitRefused || !strings.Contains(said, "REFUSED") {
-		t.Fatalf("exit %d, stderr %q; want %d and REFUSED", got, said, fabd.ExitRefused)
-	}
-}
-
-func TestStageInputIsDeterministic(t *testing.T) {
-	data := t.TempDir()
-	if err := os.WriteFile(filepath.Join(data, "a.txt"), []byte("a"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(data, "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_, one, err := stageInput(data, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, two, err := stageInput(data, t.TempDir())
-	if err != nil || one != two {
-		t.Fatalf("digests %s %s, err %v", one, two, err)
-	}
-	if _, _, err := stageInput(filepath.Join(data, "none"), t.TempDir()); err == nil {
-		t.Fatal("a missing path staged")
-	}
-	if err := os.Mkdir(filepath.Join(data, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := stageInput(data, t.TempDir()); err == nil {
-		t.Fatal("a Git directory staged")
-	}
-}
-
-func TestStageInputCarriesLinksInsideAndRefusesLinksOut(t *testing.T) {
-	data := t.TempDir()
-	for _, dir := range []string{"jdk/lib", "languages/js"} {
-		if err := os.MkdirAll(filepath.Join(data, dir), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(data, "jdk/lib/libjvm.so"), []byte("jvm"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for name, target := range map[string]string{"languages/js/lib": "../../jdk/lib", "LIBJVM": "languages/js/lib/libjvm.so"} {
-		if err := os.Symlink(target, filepath.Join(data, name)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	tarPath, _, err := stageInput(data, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	stream, err := os.Open(tarPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stream.Close()
-	links := map[string]string{}
-	reader := tar.NewReader(stream)
-	for {
-		header, err := reader.Next()
-		if err == io.EOF {
-			break
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		if header.Typeflag == tar.TypeSymlink {
-			links[header.Name] = header.Linkname
-		}
-	}
-	if links["languages/js/lib"] != "../../jdk/lib" || links["LIBJVM"] != "languages/js/lib/libjvm.so" || len(links) != 2 {
-		t.Fatalf("links carried: %v", links)
-	}
-	if err := os.MkdirAll(filepath.Join(data, "a/b"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("../..", filepath.Join(data, "a/b/up")); err != nil { // the root itself: inside
-		t.Fatal(err)
-	}
-	if _, _, err := stageInput(data, t.TempDir()); err != nil {
-		t.Fatalf("a link to the root itself refused: %v", err)
-	}
-	aside := t.TempDir()
-	for i, bad := range [][2]string{{"abs", "/etc/passwd"}, {"up", "../x"}, {"z", "a/b/up/.."}} {
-		if err := os.Symlink(bad[1], filepath.Join(data, bad[0])); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := stageInput(data, t.TempDir()); err == nil || !strings.Contains(err.Error(), bad[0]+" -> "+bad[1]) {
-			t.Fatalf("%s -> %s: %v", bad[0], bad[1], err)
-		}
-		if err := os.Rename(filepath.Join(data, bad[0]), filepath.Join(aside, fmt.Sprint(i))); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func TestInputLinkRefusalMatchesTheKernelWalk(t *testing.T) {
-	for _, c := range []struct {
-		entries []inputEntry
-		want    string
-	}{
-		{[]inputEntry{{"d", "dir", ""}, {"d/l", "link", "../d"}}, ""},
-		{[]inputEntry{{"l1", "link", "l2"}, {"l2", "link", "l1"}}, "a loop"},
-		{[]inputEntry{{"d", "link", "."}, {"d/f", "file", ""}}, "sits under d"},
-		{[]inputEntry{{"d", "dir", ""}, {"d/", "link", "."}}, "comes twice"},
-		{[]inputEntry{{"e", "link", ""}}, "not a relative link"},
-	} {
-		got := inputLinkRefusal(c.entries)
-		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
-			t.Fatalf("%v: %q, want %q", c.entries, got, c.want)
 		}
 	}
 }
@@ -1370,37 +1223,6 @@ func TestRunJSRefusals(t *testing.T) {
 	}
 	if code := run([]string{"jest", "--help"}); code != 0 {
 		t.Fatalf("jest --help exit = %d, want 0", code)
-	}
-}
-
-func TestPublishArtifactsNeverReplacesOtherBytes(t *testing.T) {
-	base := t.TempDir()
-	tree := filepath.Join(base, "tree")
-	if err := os.Mkdir(tree, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tree, "f"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	final := filepath.Join(base, "final")
-	if !publishArtifacts(tree, final) {
-		t.Fatal("first publish refused")
-	}
-	again := filepath.Join(base, "again")
-	if err := os.Mkdir(again, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(again, "f"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if !publishArtifacts(again, final) {
-		t.Fatal("the same delivery twice refused")
-	}
-	if err := os.WriteFile(filepath.Join(again, "f"), []byte("y"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if publishArtifacts(again, final) {
-		t.Fatal("other bytes took the name")
 	}
 }
 
@@ -1597,6 +1419,7 @@ func TestCapacityPrintsMeasuredSpeed(t *testing.T) {
 		t.Fatalf("a node with no measured speed printed one:\n%s", out)
 	}
 }
+
 func TestFlagFirstCommandIsRefusedBeforeAJob(t *testing.T) {
 	repo := makeGitRepo(t)
 	c := &canned{t: t, jobID: "job_flag_first", project: "proj_env"}
@@ -1614,7 +1437,6 @@ func TestFlagFirstCommandIsRefusedBeforeAJob(t *testing.T) {
 		}
 	}
 }
-
 
 func TestJobArtifactsHelpNamesHowFilesComeBack(t *testing.T) {
 	text, code := captureStdout(t, []string{"job", "artifacts", "--help"})

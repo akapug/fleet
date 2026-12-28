@@ -5,11 +5,11 @@ package fabd
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -28,6 +28,10 @@ const (
 	ExitUnknown = 94
 	ExitRefused = 2
 	PlacementQuiet = "placement-quiet/1"
+	// SpeedFloorSource admits the diagnostic source alongside the existing numeric speed floor.
+	SpeedFloorSource = "speed-floor-source/1"
+	// WorkKinds is the hello feature of a fabd that takes a submit's placement.work_kind (`--work-kind`, its job.kinds).
+	WorkKinds = "work-kinds/1"
 	ExpectSpeeds = "expect-speeds/1"
 )
 
@@ -93,7 +97,10 @@ type Unreachable struct {
 	// connection dropped. It is Unsent too. A read asks again on a connection of its own (onUsableMaster); a write stays
 	// one call and says nothing was sent.
 	SharedEnd bool
-	master    os.FileInfo // that master's socket as the call found it
+	// Deadline marks a no-answer the CALLER's own wait cut: the request went out and the callee may still be working
+	// on it, so this is not a fabd that went away and its call is not safe to send again (resending).
+	Deadline bool
+	master   os.FileInfo // that master's socket as the call found it
 }
 
 func (e *Unreachable) Error() string { return e.Msg }
@@ -125,7 +132,13 @@ type Binding struct {
 	Project  string
 	Repo     string
 	Gateway  *Door
+	lead     bool // its follows reconnect in the first slice after a drop (LeadFollows, LeadJob)
 	waitMux  *waitMuxBinding
+}
+
+// LeadJob is a job whose follow reconnects first after a drop: p0, or land work.
+func LeadJob(job map[string]any) bool {
+	return Str(job["priority"]) == "p0" || Str(job["kind"]) == "LAND"
 }
 
 // errLine is client.py's _err: one "fab: ..." line on stderr.
@@ -157,16 +170,8 @@ func (c deadlineConn) Write(p []byte) (int, error) {
 // keeps them. A non-object or trailing-bytes frame is a FrameError-shaped
 // failure, matching wire.read_frame's dict check.
 func readDoc(r io.Reader) (map[string]any, error) {
-	var hdr [4]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, err
-	}
-	n := binary.BigEndian.Uint32(hdr[:])
-	if n == 0 || n > proto.MaxFrameBytes {
-		return nil, fmt.Errorf("bad frame length %d", n)
-	}
-	body := make([]byte, n)
-	if _, err := io.ReadFull(r, body); err != nil {
+	body, err := proto.ReadBody(r)
+	if err != nil {
 		return nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
@@ -175,7 +180,11 @@ func readDoc(r io.Reader) (map[string]any, error) {
 	if err := dec.Decode(&doc); err != nil {
 		return nil, fmt.Errorf("frame is not JSON (%v)", err)
 	}
-	if dec.More() {
+	if doc == nil {
+		return nil, errors.New("frame is not a JSON object")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, errors.New("frame has trailing bytes")
 	}
 	return doc, nil
@@ -218,16 +227,29 @@ func CallRange(b *Binding, request proto.Request, streamPath string, offset, len
 	return resending(request.Op, b.Gateway, func() (map[string]any, error) { return dial(b, request, streamPath, offset, length, sinkTo{}, timeout) })
 }
 
-// CallSink is Call for an op that answers a reply frame and then raw bytes until close: they go to sinkPath, at most
-// sinkMax of them (0 is no bound). Past it the read stops before the byte that crosses is written, the partial file is
-// removed and the error is a *SinkFull (transport.py _drain), never sent again.
-func CallSink(b *Binding, request proto.Request, sinkPath string, sinkMax int64, timeout time.Duration) (map[string]any, error) {
+// StreamPart is one byte slice of a file streamed raw after a request frame (client.py's stream_parts).
+type StreamPart struct {
+	Path   string
+	Offset int64
+	Length int64 // < 0 streams the whole file
+}
+
+// CallParts is Call streaming multiple raw file parts verbatim on one connection (input.blobs).
+func CallParts(b *Binding, request proto.Request, parts []StreamPart, timeout time.Duration) (map[string]any, error) {
 	return resending(request.Op, b.Gateway, func() (map[string]any, error) {
-		return dial(b, request, "", 0, -1, sinkTo{sinkPath, sinkMax}, timeout)
+		return dialContext(context.Background(), b, request, parts, sinkTo{}, timeout)
 	})
 }
 
-// SinkFull is transport.py's SinkFull: a streaming op's raw bytes went past the caller's bound.
+// CallSink reads the raw stream after a successful reply, retaining at most limit bytes
+// (zero means unbounded). A one-byte overrun probe never writes the crossing byte.
+func CallSink(b *Binding, request proto.Request, sinkPath string, limit int64, timeout time.Duration) (map[string]any, error) {
+	return resending(request.Op, b.Gateway, func() (map[string]any, error) {
+		return dial(b, request, "", 0, -1, sinkTo{sinkPath, limit}, timeout)
+	})
+}
+
+// SinkFull is a local delivery limit, not a failed connection or a retryable cut.
 type SinkFull struct {
 	Op    string
 	Limit int64
@@ -237,13 +259,12 @@ func (e *SinkFull) Error() string {
 	return fmt.Sprintf("%s: the stream passed %d bytes; the partial file was deleted", e.Op, e.Limit)
 }
 
-// sinkTo is where a streaming op's raw bytes go: path ("" for none) and the most of them kept (0: no bound).
 type sinkTo struct {
-	path string
-	max  int64
+	path  string
+	limit int64
 }
 
-// drain copies a streaming op's raw bytes from conn into s.path up to the close, or stops at s.max, deletes the partial
+// drain copies a streaming op's raw bytes from conn into s.path up to the close, or stops at s.limit, deletes the partial
 // file, and returns full=true.
 func (s sinkTo) drain(conn io.Reader) (bool, error) {
 	out, err := os.Create(s.path)
@@ -251,18 +272,20 @@ func (s sinkTo) drain(conn io.Reader) (bool, error) {
 		return false, err
 	}
 	from := conn
-	if s.max > 0 {
-		from = io.LimitReader(conn, s.max)
+	if s.limit > 0 {
+		from = io.LimitReader(conn, s.limit)
 	}
 	n, err := io.Copy(out, from)
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
-	if err == nil && s.max > 0 && n == s.max {
+	if err == nil && s.limit > 0 && n == s.limit {
 		// The bound reached: one byte more is a stream past it, and that byte is never written.
 		var one [1]byte
 		if k, rerr := io.ReadFull(conn, one[:]); k > 0 {
-			os.Remove(s.path)
+			if err := os.Remove(s.path); err != nil {
+				return false, err
+			}
 			return true, nil
 		} else if rerr != nil && !errors.Is(rerr, io.EOF) {
 			return false, rerr
@@ -275,9 +298,6 @@ const codeDraining = "DRAINING"
 
 var drainRedial = 2 * time.Second
 
-// reconnectDraw is a wait drawn at random from [0, window): a var so a test can take it out of the clock.
-var reconnectDraw = func(window time.Duration) time.Duration { return rand.N(window) }
-
 var restartWait = func(door *Door) time.Duration { return seconds(doorSetting(door, "door_restart_wait_s")) }
 
 // dial is call, and while fabd is stopping or its door is closed, call again: a DRAINING refusal, a closed door (nothing
@@ -286,11 +306,15 @@ var restartWait = func(door *Door) time.Duration { return seconds(doorSetting(do
 // _redialing, which armed on DRAINING alone). No request went out on any of them, so this holds for every op. When a fabd
 // answers, one line says so (transport.py _answered_after_drain): the refusal's line is otherwise a follower's last, and a
 // follow whose job then ran an hour with no new state read as an hour in this wait.
-func dial(b *Binding, request proto.Request, streamPath string, offset, length int64, to sinkTo, timeout time.Duration) (map[string]any, error) {
-	return dialContext(context.Background(), b, request, streamPath, offset, length, to, timeout)
+func dial(b *Binding, request proto.Request, streamPath string, offset, length int64, sink sinkTo, timeout time.Duration) (map[string]any, error) {
+	var parts []StreamPart
+	if streamPath != "" {
+		parts = []StreamPart{{Path: streamPath, Offset: offset, Length: length}}
+	}
+	return dialContext(context.Background(), b, request, parts, sink, timeout)
 }
 
-func dialContext(ctx context.Context, b *Binding, request proto.Request, streamPath string, offset, length int64, to sinkTo, timeout time.Duration) (map[string]any, error) {
+func dialContext(ctx context.Context, b *Binding, request proto.Request, parts []StreamPart, sink sinkTo, timeout time.Duration) (map[string]any, error) {
 	if timeout <= 0 {
 		timeout = callTimeout
 	}
@@ -301,12 +325,12 @@ func dialContext(ctx context.Context, b *Binding, request proto.Request, streamP
 				return nil, err
 			}
 			defer c.close()
-			return c.exchange(ctx, one, request, streamPath, offset, length, to, timeout)
+			return c.exchange(ctx, one, request, parts, sink, timeout)
 		})
 	}
 	return throughDrain(ctx, b.Gateway, request.Op, func() (map[string]any, error) {
 		reply, err := once()
-		if err != nil && startedOwnServer(b, err) { // nothing was sent, so this is the first send
+		if err != nil && startedOwnServer(b, err) {
 			return once()
 		}
 		return reply, err
@@ -365,7 +389,7 @@ func throughDrain[T any](ctx context.Context, door *Door, op string, once func()
 				un.Msg, int64(wait/time.Second), neverSent(op)), Unsent: true}
 		}
 		// Drawn at random over a window that doubles up to half the wait: every client of one restart starts here at the same
-		// moment, and a fixed step brought them all back as one.
+		// moment, and a fixed step brought them all back as one (reconnectDelay).
 		if err := followSleep(ctx, min(reconnectDraw(redial), deadline.Sub(now))); err != nil {
 			return zero, err
 		}
@@ -404,6 +428,11 @@ func resending(op string, door *Door, call func() (map[string]any, error)) (map[
 	for i := 0; ; i++ {
 		var un *Unreachable
 		if !errors.As(err, &un) {
+			return reply, err
+		}
+		if un.Deadline {
+			errLine("%s; its own wait ran out, so its work may still be running there: reading that answer again "+
+				"would meet it, and the node's answer is its inventory when the pass ends", un.Msg)
 			return reply, err
 		}
 		if sent != nil {
@@ -468,16 +497,6 @@ func routeCall[T any](b *Binding, op string, once func(*Binding) (T, error)) (T,
 var SafeReads = map[string]bool{
 	"job.get": true, "job.list": true, "job.wait": true, waitMuxOp: true, "job.log": true, "job.top": true,
 	"capacity.read": true, "status.read": true, "node.list": true, "node.holds": true, "project.list": true, "whoami": true,
-}
-
-// sharedEnd marks a no-answer on a channel of a standing shared master (standing) that ended before fabd's hello.
-func sharedEnd(standing bool, master os.FileInfo, err error) error {
-	var un *Unreachable
-	if standing && errors.As(err, &un) && !un.Closed {
-		un.SharedEnd, un.master = true, master
-		un.Msg += sharedEndUnsent
-	}
-	return err
 }
 
 func onUsableMaster[T any](b *Binding, op string, once func(*Binding) (T, error)) (T, error) {
@@ -590,12 +609,23 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
 	if answerIn > 0 && answerIn < timeout {
 		greet = deadlineConn{Conn: raw, timeout: answerIn}
 	}
-	silent := func(err error) bool {
+	greetErr := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if answerIn > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
 			gw.cmd.Process.Kill() // close() reaps it
-			return true
+			return &silentMaster{path: shared, master: master, after: int64(answerIn / time.Second)}
 		}
-		return false
+		failed := unsent(callFailure(gw, op, err))
+		var un *Unreachable
+		if errors.As(failed, &un) && gw.doorClosed(un.Msg) {
+			un.Closed = true
+		} else if un != nil && answerIn > 0 {
+			un.SharedEnd, un.master = true, master
+			un.Msg += sharedEndUnsent
+		}
+		return failed
 	}
 
 	hello := map[string]any{"op": "hello", "proto": Proto, "client": ClientName}
@@ -603,23 +633,11 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
 		hello["token"] = *b.Token
 	}
 	if err := proto.WriteFrame(greet, hello); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if silent(err) {
-			return nil, &silentMaster{path: shared, master: master, after: int64(answerIn / time.Second)}
-		}
-		return nil, sharedEnd(answerIn > 0, master, closedDoor(gw, unsent(callFailure(gw, op, err))))
+		return nil, greetErr(err)
 	}
 	ack, err := readDoc(greet)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if silent(err) {
-			return nil, &silentMaster{path: shared, master: master, after: int64(answerIn / time.Second)}
-		}
-		return nil, sharedEnd(answerIn > 0, master, closedDoor(gw, unsent(callFailure(gw, op, err))))
+		return nil, greetErr(err)
 	}
 	if !replyOK(ack) {
 		refused := refusedFrom(ack)
@@ -632,7 +650,7 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
 	return c, nil
 }
 
-func (c *callConn) exchange(ctx context.Context, b *Binding, request proto.Request, streamPath string, offset, length int64, to sinkTo, timeout time.Duration) (map[string]any, error) {
+func (c *callConn) exchange(ctx context.Context, b *Binding, request proto.Request, parts []StreamPart, sink sinkTo, timeout time.Duration) (map[string]any, error) {
 	gw, conn, raw, ack := c.gw, c.conn, c.raw, c.ack
 	op := request.Op
 	failure := func(err error) error {
@@ -642,6 +660,9 @@ func (c *callConn) exchange(ctx context.Context, b *Binding, request proto.Reque
 		return callFailure(gw, op, err)
 	}
 	request = fitted(request, ack)
+	if refused := unserved(request, ack); refused != nil {
+		return nil, refused
+	}
 	var frame any = request
 	var err error
 	if b.Identity != "" {
@@ -655,12 +676,13 @@ func (c *callConn) exchange(ctx context.Context, b *Binding, request proto.Reque
 		return nil, failure(err)
 	}
 	var reply map[string]any
-	if streamPath != "" {
-		if sendErr := streamRaw(conn, streamPath, offset, length); sendErr != nil {
+	for _, p := range parts {
+		if sendErr := streamRaw(conn, p.Path, p.Offset, p.Length); sendErr != nil {
 			// fabd may have answered before it read every byte (a refusal) and closed: read that answer first.
 			if reply, err = readDoc(deadlineConn{Conn: raw, timeout: cutSendRead}); err != nil {
 				return nil, callFailure(gw, op, sendErr)
 			}
+			break
 		}
 	}
 	if reply == nil {
@@ -674,10 +696,14 @@ func (c *callConn) exchange(ctx context.Context, b *Binding, request proto.Reque
 	if line, ok := reply["unchanged"].(string); ok && line != "" {
 		return nil, &Unchanged{Line: line}
 	}
-	if to.path != "" {
-		if full, err := to.drain(conn); full {
-			return nil, &SinkFull{Op: op, Limit: to.max}
+	if sink.path != "" {
+		if full, err := sink.drain(conn); full {
+			return nil, &SinkFull{Op: op, Limit: sink.limit}
 		} else if err != nil {
+			var local *os.PathError
+			if errors.As(err, &local) && local.Path == sink.path {
+				return nil, err // Local file errors are not broken channels.
+			}
 			return nil, failure(err)
 		}
 		if cut := streamCut(gw, op); cut != nil {
@@ -698,10 +724,20 @@ func streamCut(gw *gateway, op string) error {
 	return unreachable(op, "the stream was cut short: "+tail)
 }
 
+// isTimeout is the deadline net gives a socket operation that ran out (deadlineConn's SetDeadline): the caller's own
+// wait ended while the callee was still working, which is not the same as a fabd that went away.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // callFailure is call()'s except clause: on a gateway channel ask ssh what
 // happened first — a classified refusal, the stderr tail, or nothing when
 // ssh is still running — then name the op and the cause.
 func callFailure(gw *gateway, op string, err error) error {
+	if isTimeout(err) {
+		return &Unreachable{Msg: fmt.Sprintf("%s: %v", op, err), Deadline: true}
+	}
 	if gw != nil {
 		if tail, refused := gw.why(); refused != nil {
 			return refused
@@ -728,8 +764,13 @@ func streamRaw(conn net.Conn, path string, offset, length int64) error {
 	return err
 }
 
-// admitted makes a call again when fabd refused its connection as full: nothing was admitted, so any op may ask again
-// (client.submit_full_attempts, client.submit_full_backoff_s). A job.submit has its own count in CallRetrying.
+// fullSleep is the wait between full refusals; a test swaps it.
+var fullSleep = time.Sleep
+
+// admitted is one call, made again while fabd refuses its connection as full (connectionsFull): that refusal comes
+// before dispatch, so nothing ran, whatever the op. It is made again client.submit_full_attempts times, each after
+// a random part of client.submit_full_backoff_s doubled per try, so the callers of one full moment do not come
+// back as one.
 func admitted(op string, door *Door, call func() (map[string]any, error)) (map[string]any, error) {
 	attempts, backoff := doorSetting(door, "submit_full_attempts"), seconds(doorSetting(door, "submit_full_backoff_s"))
 	for tried := int64(0); ; tried++ {
@@ -738,15 +779,12 @@ func admitted(op string, door *Door, call func() (map[string]any, error)) (map[s
 		if full == nil || tried >= attempts || backoff <= 0 {
 			return reply, err
 		}
-		wait := backoff << tried
+		wait := reconnectDraw(backoff << tried)
 		errLine("fabd refused the connection as full (%s); asking %s again in %.1f s, %d of %d (client.submit_full_attempts)",
 			full.Detail, op, wait.Seconds(), tried+1, attempts)
 		fullSleep(wait)
 	}
 }
-
-// fullSleep is CallRetrying's wait between full refusals; a test swaps it.
-var fullSleep = time.Sleep
 
 // CallRetrying is client.py's call_retrying: it retries on no-answer, and on fabd refusing the connection as full
 // (connectionsFull), which comes before dispatch, so nothing was admitted; the request, key included, never
@@ -869,32 +907,65 @@ func CallFollowing(b *Binding, request proto.Request) (map[string]any, error) {
 // CallFollowingContext is CallFollowing with a caller-controlled lifetime.
 // Canceling releases only this read; it never cancels the Fab job.
 func CallFollowingContext(ctx context.Context, b *Binding, request proto.Request) (map[string]any, error) {
-	once := func(ctx context.Context) (map[string]any, error) {
-		return dialContext(ctx, b, request, "", 0, -1, sinkTo{}, callTimeout)
+	if scope := b.waitMux; scope != nil && (request.Op == "job.wait" || request.Op == "job.log" && request.Fields["wait_ms"] != nil) {
+		return scope.follow(ctx, request, b.lead)
 	}
-	if scope := b.waitMux; scope != nil && request.Op == "job.wait" {
-		return scope.follow(ctx, request)
+	once := func(ctx context.Context, _ func()) (map[string]any, error) {
+		return dialContext(ctx, b, request, nil, sinkTo{}, callTimeout)
 	}
-	return followAnswered(ctx, b, request, once)
+	return followAnswered(ctx, b, b.lead, request, once)
 }
 
-func followAnswered(ctx context.Context, b *Binding, request proto.Request, once func(context.Context) (map[string]any, error)) (map[string]any, error) {
+// reconnectDraw is a wait drawn at random from [0, window): a var so a test can take it out of the clock.
+var reconnectDraw = func(window time.Duration) time.Duration { return rand.N(window) }
+
+// SetReconnectDraw swaps reconnectDraw for draw and returns the restore, for a test in another package. Production never
+// calls it.
+func SetReconnectDraw(draw func(window time.Duration) time.Duration) (restore func()) {
+	old := reconnectDraw
+	reconnectDraw = draw
+	return func() { reconnectDraw = old }
+}
+
+// reconnectDelay is how long a follow whose read got no answer waits before it reads again, misses reads into the
+// outage. So the wait is drawn over the whole of a window (full jitter): client.follow_reconnect_window_ms for the
+// first, doubled for each later miss up to client.follow_reconnect_cap_ms. A lead follow (p0 or land work) draws
+// its first over client.follow_reconnect_lead_ms instead, the first slice, and doubles from there.
+func reconnectDelay(door *Door, lead bool, misses int) time.Duration {
+	window := doorSetting(door, "follow_reconnect_window_ms")
+	if lead {
+		window = min(window, doorSetting(door, "follow_reconnect_lead_ms"))
+	}
+	ceiling := max(window, doorSetting(door, "follow_reconnect_cap_ms"))
+	for ; misses > 0 && window < ceiling; misses-- {
+		window *= 2
+	}
+	return reconnectDraw(time.Duration(max(1, min(window, ceiling))) * time.Millisecond)
+}
+
+// followAnswered repeats once until it is answered. once calls reached when fabd is back on its channel: a job.wait then
+// holds its answer up to wait.max_ms more, which is no outage.
+func followAnswered(ctx context.Context, b *Binding, lead bool, request proto.Request, once func(ctx context.Context, reached func()) (map[string]any, error)) (map[string]any, error) {
 	patience := FollowPatience(b)
 	job := PyStr(request.Fields["job"])
 	var began time.Time
-	misses := 0
+	misses, said := 0, false
+	reached := func() {
+		if !began.IsZero() && !said {
+			said = true
+			errLine("fabd answers again after %d s; following job %s", int64(time.Since(began)/time.Second), job)
+		}
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		reply, err := once(ctx)
+		reply, err := once(ctx, reached)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		if err == nil {
-			if !began.IsZero() {
-				errLine("fabd answers again after %d s; following job %s", int64(time.Since(began)/time.Second), job)
-			}
+			reached()
 			return reply, nil
 		}
 		var answer waitMuxAnswer
@@ -922,7 +993,7 @@ func followAnswered(ctx context.Context, b *Binding, request proto.Request, once
 			return nil, &Unreachable{Msg: fmt.Sprintf("%s; no answer for %d s (%s %d); job %s may still run, and `fab job wait %s`"+
 				" follows it again", un.Msg, int64(now.Sub(began)/time.Second), PatienceKey, patience, job, job)}
 		}
-		delay := retryDelays[min(misses, len(retryDelays)-1)]
+		delay := reconnectDelay(b.Gateway, lead, misses)
 		if patience > 0 {
 			delay = min(delay, max(0, began.Add(seconds(patience)).Sub(now)))
 		}
@@ -947,26 +1018,15 @@ func followSleep(ctx context.Context, delay time.Duration) error {
 // NumInt reads a reply's integer field whether the decoder kept it a
 // json.Number or it arrived another way; missing reads as 0.
 func NumInt(v any) int64 {
-	switch n := v.(type) {
-	case json.Number:
-		if i, err := n.Int64(); err == nil {
-			return i
-		}
-		if f, err := n.Float64(); err == nil {
-			return int64(f)
-		}
-	case float64:
-		return int64(n)
-	case int:
-		return int64(n)
-	case int64:
-		return n
-	}
-	return 0
+	n, _ := NumIntOK(v)
+	return n
 }
 
-// NumIntOK is NumInt with presence: ok=false when the field is absent or
-// not a number, for fields like exit_code where absent and 0 differ.
+func HeldWhere(reply map[string]any) string {
+	where, _ := reply["held_where"].(string)
+	return strings.TrimSpace(where)
+}
+
 func NumIntOK(v any) (int64, bool) {
 	switch n := v.(type) {
 	case json.Number:
@@ -1052,6 +1112,8 @@ func fitted(request proto.Request, ack map[string]any) proto.Request {
 		}
 	}
 	request = without(request, "placement", "quiet", named[PlacementQuiet])
+	request = without(request, "placement", "min_core_speed_source", named[SpeedFloorSource])
+	request = without(request, "placement", "work_kind", named[WorkKinds])
 	return without(request, "expect", "speeds_milli", named[ExpectSpeeds])
 }
 
@@ -1065,16 +1127,9 @@ func without(request proto.Request, field, key string, kept bool) proto.Request 
 	if _, asked := inner[key]; !asked {
 		return request
 	}
-	fields := make(map[string]any, len(request.Fields))
-	for k, v := range request.Fields {
-		fields[k] = v
-	}
-	rest := make(map[string]any, len(inner))
-	for k, v := range inner {
-		if k != key {
-			rest[k] = v
-		}
-	}
+	fields := maps.Clone(request.Fields)
+	rest := maps.Clone(inner)
+	delete(rest, key)
 	fields[field] = rest
 	request.Fields = fields
 	return request

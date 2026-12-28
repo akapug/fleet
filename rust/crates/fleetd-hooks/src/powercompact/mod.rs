@@ -44,7 +44,7 @@ pub use fallback::refresh_head_for_seat;
 pub(crate) use attach::{agy_checkpoint_carry, agy_helper_carry, delegated_within, seat_pages, devin_compact_carry, mark_devin_compact};
 pub use condense::{active_withdrawals, extract_tool_outcome_hint_with_meta, record_restore, record_withdrawal, Withdrawal, WITHDRAWN_TOMBSTONE_PREFIX};
 pub use incident::{settle_incident, INCIDENT};
-pub use owners::{capture, distinct, OwnerReader, OwnerWord};
+pub use owners::{answered_in, capture, distinct, OwnerReader, OwnerWord};
 pub use replies::{answers, step, Reply, Step, TurnWatch};
 pub use score::{settle_score, FOLD_WAIT, SCORE};
 pub use render::{incomplete_banner, not_inline_line, not_inline_variants, older_owner_note, stale_banner, steering_hint, Carry, InlineCarry, CARRY_TAG, KEEP_IN_REPLY};
@@ -54,9 +54,7 @@ pub const ENABLED_SETTING: &str = "powercompact.enabled";
 pub const SUMMARY_INSTRUCTIONS_SETTING: &str = fleetd_infra::scoped_words::SUMMARY;
 const OPTIN_FILE: &str = "optin-seats.json";
 const INLINE_MAX_BYTES_SETTING: &str = "compaction.powercompact_inline_max_bytes";
-const TAIL_WINDOW_SETTING: &str = "compaction.powercompact_tail_s";
 const TAIL_BUDGET_SETTING: &str = "compaction.powercompact_tail_tokens";
-const TAIL_SCAN_SETTING: &str = "compaction.powercompact_tail_scan_bytes";
 const STALE_SCAN_SETTING: &str = "compaction.powercompact_stale_scan_bytes";
 pub const STALE_MANIFEST_SETTING: &str = "compaction.powercompact_stale_manifest_s";
 /// Dedicated byte budget for the `DELEGATED RESULTS` projection in compaction carry (0 = off).
@@ -201,7 +199,6 @@ impl<'a> Knobs<'a> {
     fn tail_window_s(&self, seat: Option<&str>) -> i64 {
         self.seat_int(seat, "tail_window_s")
             .filter(|v| *v >= 0)
-            .or_else(|| self.setting_int(TAIL_WINDOW_SETTING).filter(|v| *v >= 0))
             .unwrap_or(DEFAULT_TAIL_WINDOW_S)
     }
 
@@ -240,7 +237,7 @@ impl<'a> Knobs<'a> {
     }
 
     fn handoff_tail_bytes(&self) -> u64 {
-        self.setting_int("handoff.tail_bytes").filter(|v| *v >= 0).map_or(262_144, |v| v as u64)
+        524_288
     }
 
     /// `compaction.delegated_results_bytes` read live per answer: 0 disables `DELEGATED RESULTS` immediately.
@@ -325,15 +322,14 @@ const TEXT_FILE_CACHE_CAP: usize = 256;
 pub(super) use fleetd_infra::filecache::FileStamp;
 
 struct TextFileMeta {
-    stamp: FileStamp,
     sha256: String,
     held: Held,
 }
 
-static TEXT_FILE_CACHE: OnceLock<Mutex<Vec<(PathBuf, TextFileMeta)>>> = OnceLock::new();
+static TEXT_FILE_CACHE: OnceLock<Mutex<fleetd_infra::filecache::StatCache<PathBuf, TextFileMeta>>> = OnceLock::new();
 
-fn text_file_cache() -> &'static Mutex<Vec<(PathBuf, TextFileMeta)>> {
-    TEXT_FILE_CACHE.get_or_init(Default::default)
+fn text_file_cache() -> &'static Mutex<fleetd_infra::filecache::StatCache<PathBuf, TextFileMeta>> {
+    TEXT_FILE_CACHE.get_or_init(|| Mutex::new(fleetd_infra::filecache::StatCache::new(TEXT_FILE_CACHE_CAP)))
 }
 
 /// What a whole-carry write weighs the file on disk by ([`fallback::write_whole`]).
@@ -349,77 +345,48 @@ struct Held {
 /// nothing.
 fn held_of(bytes: &[u8]) -> Held {
     let text = String::from_utf8_lossy(bytes);
-    let stamp = |l: &str| l.strip_prefix("  - [")?.split(']').next()?.split_once(' ').and_then(|(_, ts)| lineage::stamp_epoch(ts));
+    let stamp = |l: &str| l.strip_prefix("  - [")?.split(']').next()?.split_once(' ').and_then(|(_, ts)| lineage::stamp_epoch(ts)).map(f64::floor);
     let newest = text.lines().take_while(|l| !l.starts_with("Sources: ")).filter(|l| !l.starts_with("  - [reminder=")).filter_map(stamp).fold(0.0, f64::max);
     Held { newest, short: text.starts_with(lineage::SHORT_MARK) }
 }
 
-fn text_cache_put(path: PathBuf, meta: TextFileMeta) {
-    let mut held = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(p, _)| p != &path);
-    while held.len() >= TEXT_FILE_CACHE_CAP {
-        held.remove(0);
-    }
-    held.push((path, meta));
+fn text_cache_put(path: PathBuf, stamp: FileStamp, meta: TextFileMeta) {
+    let cost = path.as_os_str().len() + meta.sha256.capacity() + 128;
+    text_file_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path, stamp, meta, cost);
 }
 
 fn text_cache_evict(path: &Path) {
     if let Some(c) = TEXT_FILE_CACHE.get() {
-        c.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+        c.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
     }
 }
 
 fn cached_held(path: &Path) -> Held {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => m,
-        _ => {
-            text_cache_evict(path);
-            return Default::default();
-        }
+    let Some(stamp) = FileStamp::of_file(path) else {
+        text_cache_evict(path);
+        return Default::default();
     };
-    let stamp = FileStamp::from_meta(&meta);
-    {
-        let mut held = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, e)| p == path && e.stamp == stamp) {
-            let found = held[pos].1.held;
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
-            return found;
-        }
+    if let Some(entry) = text_file_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &stamp) {
+        return entry.held;
     }
     let Ok(bytes) = fleetd_infra::fs::read_regular(path) else {
         text_cache_evict(path);
         return Default::default();
     };
     let found = held_of(&bytes);
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && FileStamp::from_meta(&m) == stamp) {
+    if FileStamp::of_file(path) == Some(stamp) {
         let sha256 = fleetd_infra::crypto::sha256_hex(&bytes);
-        text_cache_put(path.to_path_buf(), TextFileMeta { stamp, sha256, held: found });
+        text_cache_put(path.to_path_buf(), stamp, TextFileMeta { sha256, held: found });
     }
     found
 }
 
 pub(super) fn is_cached_regular(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Some(stamp) = FileStamp::of_file(path) else {
         text_cache_evict(path);
         return false;
     };
-    if !meta.file_type().is_file() {
-        text_cache_evict(path);
-        return false;
-    }
-    let stamp = FileStamp::from_meta(&meta);
-    let mut held = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pos) = held.iter().position(|(p, e)| p == path && e.stamp == stamp) {
-        if pos + 1 < held.len() {
-            let hit = held.remove(pos);
-            held.push(hit);
-        }
-        return true;
-    }
-    false
+    text_file_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &stamp).is_some()
 }
 
 /// Non-blocking heap census readings for powercompact's bounded stat-keyed caches.
@@ -431,19 +398,12 @@ pub(crate) fn census() -> Vec<Reading> {
     )
     .bound(TEXT_FILE_CACHE_CAP);
     let text = match TEXT_FILE_CACHE.get() {
-        Some(m) => text_base.read(m, |r, held| {
-            let bytes: u64 = held
-                .iter()
-                .map(|(p, e)| (p.as_os_str().len() + e.sha256.capacity() + 128) as u64)
-                .fold(0u64, u64::saturating_add);
-            r.entries(held.len()).bytes(bytes)
-        }),
+        Some(m) => text_base.read(m, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64)),
         None => text_base.entries(0).bytes(0),
     };
     let mut out = vec![text];
     out.extend(attach::census());
     out.extend(owners::census());
-    out.extend(lineage::census());
     out.extend(fallback::census());
     out.extend(delegated::census());
     out.push(skills::census());
@@ -454,70 +414,42 @@ pub(crate) fn census() -> Vec<Reading> {
 /// raised: a carry file that cannot be written leaves the answer standing.
 fn write_text_checked(path: &Path, text: &str) -> std::io::Result<bool> {
     let digest = fleetd_infra::crypto::sha256_hex(text.as_bytes());
-    let mut known_different = false;
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let stamp = FileStamp::from_meta(&meta);
-            let cached_same = {
-                let mut held = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = held.iter().position(|(p, e)| p == path && e.stamp == stamp) {
-                    let same = held[pos].1.sha256 == digest;
-                    if pos + 1 < held.len() {
-                        let hit = held.remove(pos);
-                        held.push(hit);
-                    }
-                    Some(same)
-                } else {
-                    None
-                }
-            };
+    match FileStamp::of_file(path) {
+        Some(stamp) => {
+            let cached_same = text_file_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_matching(path, &stamp)
+                .map(|e| e.sha256 == digest);
             match cached_same {
                 Some(true) => return Ok(false),
-                Some(false) => {
-                    known_different = true;
-                }
-                None => {}
-            }
-            if !known_different {
-                match fleetd_infra::fs::read_regular(path) {
+                Some(false) => {}
+                None => match fleetd_infra::fs::read_regular(path) {
                     Ok(b) => {
                         let file_sha = fleetd_infra::crypto::sha256_hex(&b);
                         let held = held_of(&b);
-                        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && FileStamp::from_meta(&m) == stamp) {
-                            text_cache_put(path.to_path_buf(), TextFileMeta { stamp, sha256: file_sha, held });
+                        if FileStamp::of_file(path) == Some(stamp) {
+                            text_cache_put(path.to_path_buf(), stamp, TextFileMeta { sha256: file_sha, held });
                         }
                         if b == text.as_bytes() {
                             return Ok(false);
                         }
                     }
-                    Err(_) => {
-                        text_cache_evict(path);
-                    }
-                }
+                    Err(_) => text_cache_evict(path),
+                },
             }
         }
-        _ => {
-            text_cache_evict(path);
-        }
+        None => text_cache_evict(path),
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     replace_atomic(path, text.as_bytes(), ReplaceOptions { mode: 0o600 })
         .map_err(std::io::Error::other)?;
-    if let Ok(post) = fs::symlink_metadata(path) {
-        if post.file_type().is_file() {
-            text_cache_put(
-                path.to_path_buf(),
-                TextFileMeta {
-                    stamp: FileStamp::from_meta(&post),
-                    sha256: digest,
-                    held: held_of(text.as_bytes()),
-                },
-            );
-        } else {
-            text_cache_evict(path);
-        }
+    if let Some(post_stamp) = FileStamp::of_file(path) {
+        text_cache_put(path.to_path_buf(), post_stamp, TextFileMeta { sha256: digest, held: held_of(text.as_bytes()) });
+    } else {
+        text_cache_evict(path);
     }
     Ok(true)
 }

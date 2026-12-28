@@ -17,6 +17,7 @@ pub struct StatKey {
     pub ctime_ns: i128,
 }
 
+/// own-stamp: the tail reader's StatKey, its own no-follow shape
 /// The file's key now, or None when nothing is at the path.
 pub fn stat_key(path: &Path) -> io::Result<Option<StatKey>> {
     match std::fs::metadata(path) {

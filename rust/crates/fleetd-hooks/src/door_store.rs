@@ -212,9 +212,6 @@ impl DoorStoreCache {
         })
     }
 
-    pub fn config(&self) -> DoorStoreConfig {
-        self.cfg
-    }
 
     /// The scope dirs the cache keys something by (its widest per-dir map).
     fn keyed_dirs(&self) -> usize {

@@ -7,10 +7,10 @@
 //! ```
 //!
 //! A cursor is `(epoch, projects, seq)`. Past it, an answer carries the changed bodies, at most
-//! `replica.page_bytes` of them. A cursor from another epoch, another project set, or no cursor at
+//! 4 MB of them. A cursor from another epoch, another project set, or no cursor at
 //! all gets the manifest instead (`{item: sha256}`), and the node asks for the bodies it lacks by
 //! name (`want`). With nothing new the call holds, looking again every `replica.tick_ms`, until
-//! `replica.hold_ms` (clamped to four fifths of the handler deadline). The route table marks this op
+//! the default hold of 25s (clamped to four fifths of the handler deadline). The route table marks this op
 //! `waits`, so a held call parks out of the call pool.
 
 use crate::settings::catalog::Catalog;
@@ -35,13 +35,21 @@ use std::time::{Duration, Instant};
 pub const OPS: [&str; 1] = ["replica.since"];
 
 /// The settings this feed reads (`fleetd/defaults.d/fleetd.json`): every number a team might change.
-const PAGE_KEY: &str = "replica.page_bytes";
-const HOLD_KEY: &str = "replica.hold_ms";
 const TICK_KEY: &str = "replica.tick_ms";
 const PROJECTS_KEY: &str = "replica.projects";
-const RECORDS_KEY: &str = "replica.state_records";
+const STATE_RECORDS: &[&str] = &[
+    "burn-flags.json",
+    "even-pace.json",
+    "codex-runway.json",
+    "claude-pace5h.json",
+    "pace-horizon.json",
+    "codex-pool-budget.json",
+    "capacity-roster.json",
+    "burn-declarations.json",
+];
 /// Shipped defaults, read when the settings file and catalog cannot answer.
 const DEFAULT_PAGE_BYTES: usize = 4_000_000;
+/// Default long-poll hold duration in milliseconds when the request omits `hold_ms`.
 const DEFAULT_HOLD_MS: u64 = 25_000;
 const DEFAULT_TICK_MS: u64 = 1_000;
 
@@ -338,12 +346,12 @@ impl ReplicaDuty {
             }
         }
         let state_dir = self.state_root.join(".state");
-        for name in self.words(RECORDS_KEY) {
+        for name in STATE_RECORDS {
             let item = format!("state/{name}");
             if !item_ok(&item) {
                 continue;
             }
-            let path = state_dir.join(&name);
+            let path = state_dir.join(name);
             if let Some(sig) = stamp_of(&path) {
                 if seen.insert(item.clone()) {
                     out.push((item, path, sig));
@@ -673,13 +681,13 @@ impl Duty for ReplicaDuty {
             Some(_) => return Err(invalid()),
         };
         let hold_ms = match request.get("hold_ms") {
-            None | Some(Value::Null) => self.setting_u64(HOLD_KEY, DEFAULT_HOLD_MS),
+            None | Some(Value::Null) => DEFAULT_HOLD_MS,
             Some(v) => match v.as_u64() {
                 Some(ms) => ms,
                 None => return Err(invalid()),
             },
         };
-        let page = self.setting_u64(PAGE_KEY, DEFAULT_PAGE_BYTES as u64) as usize;
+        let page = DEFAULT_PAGE_BYTES;
         let tick = Duration::from_millis(self.setting_u64(TICK_KEY, DEFAULT_TICK_MS));
         let hold = Duration::from_millis(hold_ms).min(call.left().mul_f64(0.8));
         let deadline = Instant::now() + hold;

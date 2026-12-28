@@ -57,6 +57,7 @@ goes(){ printf '%s\n' "$1" >> "$DRYT/gone"; }
 exec 9>"$R/.gc.lock" || { echo "gc: 1 reap(s) FAILED: cannot open gc lock"; exit 1; }
 flock -n 9 || { echo "gc: busy: another gc pass is running"; exit 75; }
 FREED_ALL=0
+MARKS=; mark(){ MARKS="$MARKS $1=${SECONDS}"; }
 # What a pass took, a line each: when, by which step, bytes, name, why. fabd keeps them seven days (node_gc.rs GcTaken). They
 # wait in a file until the pass ends, so what a pass cut short took is told by the next one; unwritable, they go out at once.
 TOOK="$R/state/gc-took"; STEP=age; BECAUSE="older than $DAYS days"
@@ -339,16 +340,11 @@ lock_dir(){ local D=$1 T FD RC; shift
 CGRACE="${25:-3600}"; case "$CGRACE" in ''|*[!0-9]*) CGRACE=3600;; esac
 att_live(){ local P= M= CT=
   case "$1" in ''|.*|*/*) return 1;; esac
-  if [ -e "$R/claims/$1" ] && [ ! -e "$L/$1.exit" ]; then
+  [ ! -e "$L/$1.exit" ] || return 1
+  if [ -e "$R/claims/$1" ]; then
     read -r P < "$L/$1.pid" 2>/dev/null
     case "$P" in ''|*[!0-9]*) P=;; esac
     [ -n "$P" ] && kill -0 "$P" 2>/dev/null && return 0
-    # REMOTE_RUN_SH still collects artifacts after wait. As in REMOTE_ADOPT_SH's _fab_alive,
-    # an old monitor pid is not enough: its argv must still name this attempt.
-    if [ -r "$L/$1.mpid" ] && read -r M < "$L/$1.mpid"; then
-      case "$M" in ''|*[!0-9]*) return 0;; esac
-      if [ -r "/proc/$M/cmdline" ] && tr '\0' '\n' < "/proc/$M/cmdline" 2>/dev/null | grep -Fxq -- "$1"; then return 0; fi
-    fi
     # No payload pid yet: live within the grace, measured from the claim's making. An age that does not read is live.
     if [ -z "$P" ]; then
       CT=$(stat -c %Y -- "$R/claims/$1" 2>/dev/null) || return 0
@@ -356,7 +352,13 @@ att_live(){ local P= M= CT=
       [ "$NOW" -gt 0 ] && [ $((NOW - CT)) -ge "$CGRACE" ] || return 0
     fi
   fi
-  [ -e "$L/$1.spec" ] && [ ! -e "$L/$1.exit" ] && [ ! -e "$L/$1.orphaned" ]; }
+  # REMOTE_RUN_SH makes the claim best-effort and still collects artifacts after the payload ends.
+  # REMOTE_ADOPT_SH can adopt without a claim: the monitor's argv must still name this attempt.
+  if [ -r "$L/$1.mpid" ] && read -r M < "$L/$1.mpid"; then
+    case "$M" in ''|*[!0-9]*) return 0;; esac
+    if [ -r "/proc/$M/cmdline" ] && tr '\0' '\n' < "/proc/$M/cmdline" 2>/dev/null | grep -Fxq -- "$1"; then return 0; fi
+  fi
+  [ -e "$L/$1.spec" ] && [ ! -e "$L/$1.orphaned" ]; }
 case "${6:-}" in ''|*[!0-9]*) OUT_IDLE_S=900;; *) OUT_IDLE_S=$6;; esac
 # Output its receiver has need not wait out the keep. $29, node.gc_out_fetched_h (0 is off): it goes that many hours after its
 # receipt. The receipt is .fab-fetched (MARK_FETCHED_SH), made only once the job's submitter unpacked the delivery, checked
@@ -396,7 +398,8 @@ DGC="${12:-0}"; DGRACE="${13:-900}"
 case "$DGRACE" in ''|*[!0-9]*) DGRACE=900;; esac
 LOG_B=0; LOG_N=0
 if [ -d "$L" ]; then
-  for EX in "$L/"*.exit; do
+  # find names the ones past the days: a stat for each of 24,000 exits, young ones too, was minutes of every pass.
+  while IFS= read -r EX; do
     [ -e "$EX" ] || continue
     BASE=${EX##*/}; K=${BASE%.exit}
     case "$K" in gate-*) continue;; esac
@@ -426,15 +429,15 @@ if [ -d "$L" ]; then
       done
       FREED_ALL=$((FREED_ALL + SZ)); LOG_B=$((LOG_B + SZ)); LOG_N=$((LOG_N + 1))
     fi
-  done
+  done < <(find "$L/" -maxdepth 1 -name '*.exit' ! -newermt "@$CUTOFF")
   [ "$LOG_N" = 0 ] || took age "$LOG_B" "logs of $LOG_N attempt(s)" "older than $DAYS days"
 fi
 DEAD_END=$((NOW - DGRACE)); [ "$CUTOFF" -ge "$DEAD_END" ] || DEAD_END=$CUTOFF
 DEAD_B=0; DEAD_N=0
 if [ "$NOW" -gt 0 ] && [ -d "$L" ]; then
-  for KI in "$L/"att_*.kill-intent; do
+  for KI in "$L/"att_*.kill-intent "$L/"att_*.mpid; do
     [ -e "$KI" ] && [ -r "$R/claims" ] && [ -x "$R/claims" ] || continue
-    K=${KI##*/}; K=${K%.kill-intent}
+    K=${KI##*/}; K=${K%.*}
     [ -e "$L/$K.exit" ] && continue
     att_live "$K" && continue
     socket_retained "$K" && continue
@@ -452,7 +455,7 @@ if [ "$NOW" -gt 0 ] && [ -d "$L" ]; then
     done
     FREED_ALL=$((FREED_ALL + SZ)); DEAD_B=$((DEAD_B + SZ)); DEAD_N=$((DEAD_N + 1))
   done
-  [ "$DEAD_N" = 0 ] || took age "$DEAD_B" "records of $DEAD_N killed attempt(s) with no exit" "older than $DAYS days"
+  [ "$DEAD_N" = 0 ] || took age "$DEAD_B" "records of $DEAD_N ended attempt(s) with no exit" "older than $DAYS days"
   FPD="$HOME/fab/step-fingerprints"
   if [ -d "$FPD" ] && [ ! -L "$FPD" ]; then
     read -r N SZ < <(find "$FPD" -maxdepth 1 -type f ! -newermt "@$DEAD_END" -printf '%s\n' -delete 2>/dev/null | awk '{ n++; b += $1 } END { print n + 0, b + 0 }')
@@ -487,6 +490,7 @@ out_root_ok(){ local RR OR
 }
 out_key_ok(){ case "$1" in ''|.|*..*|*/*|*\\*) return 1;; esac; }
 OUT_WHY=
+mark records
 if { [ -e "$OUTD" ] || [ -L "$OUTD" ]; } && ! out_root_ok; then
   echo "class out: left every entry ($OUT_WHY)"
   FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="out: $OUT_WHY"
@@ -505,6 +509,7 @@ elif [ -d "$OUTD" ]; then
   [ "$OUT_N" = 0 ] || echo "class out: freed $((FREED_ALL - OUT_B0)) bytes in $OUT_N tree(s)"
 fi
 [ "$DRY" = 0 ] || [ "$(stat -c %d -- "$L" 2>/dev/null)" = "$(stat -c %d -- "$H/." 2>/dev/null)" ] || DRY_OFF=$FREED_ALL
+mark out
 if [ -d "$H/jobs" ]; then
   for D in "$H/jobs/"*; do
     [ -e "$D" ] || continue
@@ -529,9 +534,10 @@ case "$FILL_CAP" in ''|*[!0-9]*) FILL_CAP=0;; esac
 T="$H/target"
 SLOTS="${27:-0}"; case "$SLOTS" in ''|*[!0-9]*) SLOTS=0;; esac
 CUT=$((NOW - IDLE_S))
-# node.gc_slot_idle_s ($26): a whole warm slot used within it goes only to pressure (the fill line, a waiting job) that older
+# GC_SLOT_IDLE_S ($26): a whole warm slot used within it goes only to pressure (the fill line, a waiting job) that older
 # slots and idle caches did not relieve, never to the target cap. REAP_CUT is the pass's cut for whole slots.
 SLOT_IDLE_S="${26:-$IDLE_S}"; case "$SLOT_IDLE_S" in ''|*[!0-9]*) SLOT_IDLE_S=$IDLE_S;; esac
+mark rooms
 [ "$SLOT_IDLE_S" -ge "$IDLE_S" ] || SLOT_IDLE_S=$IDLE_S
 REAP_CUT=$((NOW - SLOT_IDLE_S))
 # _ct_lease appends only canonical positive integers. In particular, repo.0 and repo.01 are keys, not numbered slots.
@@ -598,7 +604,7 @@ reap_target(){
   [ -z "${SWEEP_FAILED[$D]:-}" ] && ! taken "$D" || return 1
   if [ "$MT" -gt "$REAP_CUT" ]; then
     KEPT_WHY=fresh
-    [ "$MT" -gt "$CUT" ] || echo "  SKIP $D (used $((NOW - MT))s ago, within node.gc_slot_idle_s $SLOT_IDLE_S)"
+    [ "$MT" -gt "$CUT" ] || echo "  SKIP $D (used $((NOW - MT))s ago, within $SLOT_IDLE_S s)"
     return 1
   fi
   if [ -e "$D/.fab-keep" ] || [ -L "$D/.fab-keep" ]; then echo "  SKIP $D (.fab-keep protected)"; KEPT_WHY=keep; return 1; fi
@@ -766,7 +772,7 @@ cap_rows(){
       else case "$KEPT_WHY" in
              # The two holders are counted apart because they are held by DIFFERENT settings and a reader
              # who sees one number reads it as running work. `leased` is a job's lease; `fresh` is a warm
-             # folder kept only by node.gc_slot_idle_s (SLOT_IDLE_S), with no job in it at all.
+             # folder kept only by GC_SLOT_IDLE_S (SLOT_IDLE_S), with no job in it at all.
              leased) LIVE_SLOTS[$D]=1; LEASED_SLOTS[$D]=1; LIVE_B=$((LIVE_B + SZ)) ;;
              fresh)  LIVE_SLOTS[$D]=1; WARM_B=$((WARM_B + SZ)) ;;
            esac; fi
@@ -791,7 +797,7 @@ cap_rows(){
     fi
     if [ "$TOTAL" -le "$CAP" ]; then echo "$PFX: now $((TOTAL >> 30))G within ${CAP_GB}G"
     elif [ $((TOTAL - LIVE_B - WARM_B)) -le "$CAP" ]; then
-      echo "$PFX: now $((TOTAL >> 30))G STILL OVER ${CAP_GB}G: running jobs hold $((LIVE_B >> 30))G (leased within node.gc_idle_s), warm folders used within node.gc_slot_idle_s ($SLOT_IDLE_S s) hold $((WARM_B >> 30))G, without them within"
+      echo "$PFX: now $((TOTAL >> 30))G STILL OVER ${CAP_GB}G: running jobs hold $((LIVE_B >> 30))G (leased within $IDLE_S s), warm folders used within $SLOT_IDLE_S s hold $((WARM_B >> 30))G, without them within"
     else echo "$PFX: now $((TOTAL >> 30))G STILL OVER ${CAP_GB}G"; fi
   else
     echo "$PFX: $((TOTAL >> 30))G within ${CAP_GB}G"
@@ -812,7 +818,7 @@ elif [ -n "$CM_DOC" ] && [ "$(cat -- "$R/state/disk.json" 2>/dev/null)" != "$CM_
 fi
 # Overflow slots: a spilled land gate's warm slots beside its room on the overflow volume (<work volume>/fab-spill/.target,
 # node_runner _ct_lease; the volume as _fab_work_vol reads it, the probe's work_disk_kb), slots and leases laid out as in
-# $H/target. Nothing else frees them. They are held to the same target cap and node.gc_idle_s on a total of their own,
+# $H/target. Nothing else frees them. They are held to the same target cap and GC_IDLE_S on a total of their own,
 # never summed with the hot store's: reaping one frees nothing on the hot disk, so the fill pass and this pass's freed
 # bytes (gc-sum, class target) read the hot store alone. Each goes as a hot slot does (reap_target, under its lease).
 OV_T=; OV_WV=$(_fab_work_vol "$H" 2>/dev/null) && OV_T="${OV_WV#* }/fab-spill/.target"
@@ -825,6 +831,7 @@ if [ -n "$OV_T" ] && [ -d "$OV_T" ] && [ ! -L "$OV_T" ] && [ "$CAP_GB" -gt 0 ]; 
   [ -z "$ROWS" ] || rm -f -- "$ROWS" "$ROWS.order"
   T=${HOT_KEPT[0]} ROWS=${HOT_KEPT[1]} TOTAL=${HOT_KEPT[2]} FREED_ALL=${HOT_KEPT[3]} TGT_B=${HOT_KEPT[4]} TGT_N=${HOT_KEPT[5]}
 fi
+BIND_ROOTS="${35:-}"; GC_NEVER="${36:-}"; BIND_ON="${37:-0}"
 DKEEP="${14:-172800}"; DKEEP_MAX="${15:-604800}"
 case "$DKEEP" in ''|*[!0-9]*) DKEEP=172800;; esac
 case "$DKEEP_MAX" in ''|*[!0-9]*) DKEEP_MAX=604800;; esac
@@ -846,8 +853,201 @@ dk_loop_idle(){
   done
   return 0
 }
+# The host directory of a removed bind volume (node.gc_docker_bind_roots), removed as root: docker makes such a directory and
+# the files in it as root. argv: the directory, the roots, the paths gc never touches, the login's uid, every path another
+# volume or container binds (each of these lists one a line), and "list" to say its size and remove nothing, "park" to rename it
+# to argv[7], or "remove" once it is parked, with the name it had in argv[7]. Exit 3 names the loop devices on its files, which go first.
+read -r -d '' BIND_PY <<'PY' || :
+import fnmatch, os, pwd, re, stat, subprocess, sys, time
+path, uid = sys.argv[1], int(sys.argv[4])
+roots, never, others = ([l for l in sys.argv[i].split("\n") if l] for i in (2, 3, 5))
+real = os.path.realpath
+def under(a, b): return a == b or a.startswith(b.rstrip("/") + "/")
+if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path or path == "/":
+    sys.exit("it is not an absolute, normal path")
+if not os.path.isdir(path): sys.exit("it is not a directory")
+if real(path) != path: sys.exit("a symlink leads to it, never followed")
+home = pwd.getpwuid(uid).pw_dir
+roots = [r for r in map(real, roots) if not re.fullmatch(r"/|/root|/home(/[^/]+)?", r) and not under(real(home), r)]
+if any(under(r, path) for r in roots): sys.exit("it is the bind root itself")
+if not any(under(path, r) for r in roots): sys.exit("outside every node.gc_docker_bind_roots root")
+# A never pattern reads as a shell case does, here as in node_gc_classes.rs: a * matches across a slash. It covers the
+# directory when it matches it or one above it, or when a start of it matches the directory and its slash, so that the rest
+# can name something inside.
+def never_covers(form, path):
+    form, inside = form.rstrip("/"), path + "/"
+    if fnmatch.fnmatchcase(inside, form + "/*") or under(form, path): return True
+    return any(fnmatch.fnmatchcase(inside, form[:n]) for n in range(1, len(form) + 1))
+for entry in never:
+    full = home + entry[1:] if entry == "~" or entry.startswith("~/") else entry
+    for form in (full.rstrip("/"), os.path.normpath(full), real(full)):
+        if never_covers(form, path): sys.exit("node.gc_never covers it")
+# Its own name and, parked or about to be, the other one: a bind of either holds it.
+for other in others:
+    if not other.startswith("/"): continue
+    o = real(other)
+    # A bind of a directory above the root (a host-wide mount) shares every bed and holds none.
+    for bound in filter(None, (path, sys.argv[7])):
+        if under(o, bound) or under(bound, o) and any(under(o, r) for r in roots if under(bound, r)): sys.exit("%s is still bound" % other)
+with open("/proc/self/mountinfo") as table:
+    for line in table:
+        at = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4])
+        if under(at, path): sys.exit("%s is a mountpoint" % at)
+# The directory and all in it, by device and inode: a process inside a container names them by other paths.
+def inodes(top):
+    yield top
+    for at, dirs, names in os.walk(top, onerror=lambda e: sys.exit("what is in it is unread: %s" % e)):
+        for name in dirs + names: yield os.path.join(at, name)
+held_here = {(st.st_dev, st.st_ino) for st in map(os.lstat, inodes(path))}
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    base = "/proc/%s/" % pid
+    if int(pid) == os.getpid(): continue
+    try:
+        for link in ["cwd", "root"] + ["fd/" + fd for fd in os.listdir(base + "fd")]:
+            # One that closed meanwhile says nothing of the others.
+            try: st = os.stat(base + link)
+            except (FileNotFoundError, ProcessLookupError): continue
+            if (st.st_dev, st.st_ino) in held_here: sys.exit("process %s has it open" % pid)
+        with open(base + "maps") as maps:
+            for line in maps:
+                _, _, _, dev, ino = line.split()[:5]
+                major, minor = (int(n, 16) for n in dev.split(":"))
+                if (os.makedev(major, minor), int(ino)) in held_here: sys.exit("process %s has it mapped" % pid)
+    except (FileNotFoundError, ProcessLookupError): continue
+    except PermissionError:
+        # Root reads every process: a refusal to it is no answer.
+        if os.geteuid() == 0: sys.exit("what process %s has open is unread" % pid)
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+def mount(fd):
+    with open("/proc/self/fdinfo/%d" % fd) as info:
+        return next(l.split()[1] for l in info if l.startswith("mnt_id:"))
+def files(fd):
+    for name in os.listdir(fd):
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            sub = os.open(name, flags, dir_fd=fd)
+            try:
+                if mount(sub) != top: sys.exit("removal stopped: %s is on another mount" % name)
+                yield from files(sub)
+            finally: os.close(sub)
+        elif stat.S_ISREG(st.st_mode): yield st
+def purge(fd):
+    for name in os.listdir(fd):
+        if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+            sub = os.open(name, flags, dir_fd=fd)
+            try:
+                if mount(sub) != top: sys.exit("removal stopped: %s is on another mount" % name)
+                purge(sub)
+            finally: os.close(sub)
+            os.rmdir(name, dir_fd=fd)
+        else: os.unlink(name, dir_fd=fd)
+def loops_on(mine):
+    if not mine: return []
+    held = subprocess.run(["losetup", "-lnO", "NAME,BACK-MAJ:MIN,BACK-INO"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    loops = [l.split() for l in held.stdout.splitlines() if l.strip()]
+    if held.returncode or any(len(l) != 3 for l in loops): sys.exit("loop devices unread")
+    return [(l[0].rsplit("/", 1)[-1], l[1], l[2]) for l in loops if (l[1], l[2]) in mine]
+try:
+    # Each component is opened under the one before it, no link followed: nothing swapped in above the directory leads away.
+    up, fd = -1, os.open("/", flags)
+    for part in path[1:].split("/"):
+        if up >= 0: os.close(up)
+        up, fd = fd, os.open(part, flags, dir_fd=fd)
+    top = mount(fd)
+    if mount(up) != top: sys.exit("it is a mountpoint")
+    if sys.argv[6] == "list":
+        found = list(files(fd))
+        mt = max([st.st_mtime for st in found] or [os.fstat(fd).st_mtime])
+        try: when = time.strftime("%Y-%m-%d", time.gmtime(mt))
+        except (OSError, OverflowError, ValueError): when = "unknown"
+        held = loops_on({("%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev)), str(st.st_ino)) for st in found})
+        print("%.1fG, last written %s%s" % (sum(st.st_blocks for st in found) * 512 / 2**30, when,
+              ", loop devices " + " ".join("/dev/" + l[0] for l in held) if held else ""))
+        sys.exit(0)
+    if sys.argv[6] == "park":
+        os.rename(os.path.basename(path), os.path.basename(sys.argv[7]), src_dir_fd=up, dst_dir_fd=up)
+        sys.exit(0)
+    held = loops_on({("%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev)), str(st.st_ino)) for st in files(fd)})
+    if held:
+        # Each with the file that made it ours: the caller detaches it only while it still names that one.
+        print("\n".join(" ".join(l) for l in held))
+        sys.exit(3)
+    purge(fd)
+    os.rmdir(os.path.basename(path), dir_fd=up)
+except (OSError, RecursionError) as exc: sys.exit("removal stopped: %s" % exc)
+PY
+# Detaches the loop device of the sysfs directory $1 if it still reads the backing file $2 and nothing uses it. $3: why.
+# $4: the device:inode and file number it must still name, asked last: its number may have gone to another file.
+dk_detach(){
+  local DEV=/dev/${1##*/}
+  if ! dk_loop_idle "$1" || [ "$(cat "$1/loop/backing_file" 2>/dev/null)" != "$2" ]; then
+    echo "class docker: left $DEV (held, mounted or no longer confirmed idle; volume $SHORT)"; return 1
+  elif [ -n "${4:-}" ] && ! (set -o pipefail; sudo -n losetup -lnO NAME,BACK-MAJ:MIN,BACK-INO 2>/dev/null | awk -v d="$DEV" -v f="$4" '$1 == d { n++; same = ($2 " " $3 == f) } END { exit !(n == 1 && same) }'); then
+    echo "class docker: left $DEV (it names another file now, or that is unread; volume $SHORT)"; return 1
+  elif sudo -n losetup -d "$DEV" 2>/dev/null; then echo "class docker: detached $DEV ($3)"
+  else echo "class docker: left $DEV (sudo -n losetup -d refused; $3)"; return 1; fi
+}
+# Every host path a volume but $1 (empty once it is removed: a new job may have taken its name) or a container here binds, one a line. One that ended between two calls fails the read, so it is
+# asked again.
+dk_binds(){
+  local V C TRY
+  for TRY in 1 2 3; do
+    V=$(dk volume ls -q) && { V=$(grep -vxF -- "$1" <<< "$V"); [ -z "$V" ] || V=$(dk volume inspect -f '{{index .Options "device"}}' $V); } &&
+      C=$(dk ps -aq --no-trunc) && { [ -z "$C" ] || C=$(dk container inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' $C); } &&
+      { printf '%s\n' "$V" "$C"; return 0; }
+  done
+  return 1
+}
+# docker volume rm leaves the host directory a volume binds, and its files. A job that wants it gone with the volume labels
+# the volume fab.bind-path=<the directory>. $1: that label. $2: the removed volume's driver|o|device. One left is told and
+# is no failure: the label went with the volume, so no later pass sees it. $3 list: the volume still stands, and BIND_DIR says
+# what would go, or it fails and says nothing.
+bind_dir(){
+  local DIR=$1 O WHY OTHERS OUT RC TRY LOOP PAIR LOOPS PARK
+  O=${2#*|}; O=${O%%|*}
+  if [ -z "$BIND_ROOTS" ]; then WHY="node.gc_docker_bind_roots is empty"
+  elif [[ "$2" != local\|* || ",$O," != *,bind,* || "${2##*|}" != "$1" ]]; then WHY="the volume did not bind it"
+  elif [[ "$1" == */ || "$1" == *[[:space:]]* ]]; then WHY="it is not an absolute, normal path"
+  elif [ "$3" != list ] && [ "$BIND_ON" != 1 ]; then WHY="node.gc_docker_bind_dirs is off"
+  elif ! OTHERS=$(dk_binds "${3:+$ID}"); then WHY="what else binds it is unread"
+  elif [ "$3" = list ]; then
+    OUT=$(bind_py "$DIR" list 2>&1); RC=$?
+    [ "$RC" != 0 ] || { BIND_DIR="$DIR (${OUT##*$'\n'})"; return 0; }
+    WHY=${OUT##*$'\n'}; WHY=${WHY:-sudo -n python3 ended $RC}
+  else
+    # Parked under another name first, so no new job can bind it; whoever bound it before that shows in the read after it.
+    PARK=${DIR%/*}/.fab-gc.${DIR##*/}
+    OUT=$(bind_py "$DIR" park "$PARK" 2>&1); RC=$?
+    if [ "$RC" = 0 ]; then
+      for TRY in 1 2 3 4 5; do
+        OTHERS=$(dk_binds "") || { RC=1; OUT="what else binds it is unread"; break; }
+        OUT=$(bind_py "$PARK" remove "$DIR" 2>&1); RC=$?
+        [ "$RC" != 0 ] || { echo "class docker: removed bind dir $DIR (volume $SHORT)"; return 0; }
+        [ "$RC" = 3 ] && [ "$TRY" != 5 ] || break
+        LOOPS=$OUT
+        # All or none: one in use keeps the directory, so the others stay with it.
+        while read -r LOOP PAIR; do dk_loop_idle "${FAB_GC_SYSFS:-/sys}/block/$LOOP" || break 2; done <<< "$LOOPS"
+        while read -r LOOP PAIR; do
+          LOOP="${FAB_GC_SYSFS:-/sys}/block/$LOOP"
+          dk_detach "$LOOP" "$(cat "$LOOP/loop/backing_file" 2>/dev/null)" "its file is in the bind dir of volume $SHORT" "$PAIR"
+        done <<< "$LOOPS"
+        # The kernel may free a loop device a moment after losetup -d returns.
+        sleep 0.5
+      done
+      [ "$RC" != 3 ] || OUT="$(cut -d' ' -f1 <<< "$OUT" | paste -sd, -) still on a file in it"
+      sudo -n mv -nT -- "$PARK" "$DIR" 2>/dev/null
+      [ ! -e "$PARK" ] || OUT="${OUT##*$'\n'}; it is now $PARK"
+    fi
+    WHY=${OUT##*$'\n'}; WHY=${WHY:-sudo -n python3 ended $RC}
+  fi
+  BIND_WHY=$WHY
+  [ -z "$3" ] || return 1
+  echo "class docker: left bind dir ${DIR:0:200} (volume $SHORT: ${WHY:0:200})"
+}
+# $1: the directory. $2: list, park or remove. $3: its other name.
+bind_py(){ timeout 600 sudo -n python3 -I -c "$BIND_PY" "$1" "$BIND_ROOTS" "$DROOT"$'\n'"$GC_NEVER" "$ME_U" "$OTHERS" "$2" "${3:-}"; }
 dk_judge(){
-  local X ANON= KIND=$1 ID=$2 ATT ROOT BORN END M K UNTIL=0 NOTE="" HELD OUT MP="" F B DEV SHORT=${2:0:12}
+  local X ANON= KIND=$1 ID=$2 ATT ROOT BORN END M K UNTIL=0 NOTE="" HELD OUT MP="" BIND="" SPEC="" BIND_DIR="" BIND_WHY="" F B SHORT=${2:0:12}
   ATT=$(dk_label "$KIND" "$ID" fab.attempt) && ROOT=$(dk_label "$KIND" "$ID" fab.root) && K=$(dk_label "$KIND" "$ID" fab.keep-until) ||
     { echo "class docker: left $KIND $SHORT (its labels are unread)"; return 0; }
   ATT=$(dk_unquote "$ATT"); ROOT=$(dk_unquote "$ROOT")
@@ -884,7 +1084,21 @@ dk_judge(){
     [ "$DRY" = 0 ] || HELD=$(for X in $HELD; do taken "container:${X:0:12}" || echo "$X"; done)
     [ -z "$HELD" ] || { echo "class docker: left $KIND $SHORT ($ATT: held by container ${HELD:0:12})"; return 0; }
   fi
-  [ "$KIND" != volume ] || MP=$(dk volume inspect -f '{{.Mountpoint}}' "$ID") || MP=
+  if [ "$KIND" = volume ]; then
+    MP=$(dk volume inspect -f '{{.Mountpoint}}' "$ID") || MP=
+    BIND=$(dk_label volume "$ID" fab.bind-path) && SPEC=$(dk volume inspect -f '{{.Driver}}|{{index .Options "o"}}|{{index .Options "device"}}' "$ID") ||
+      { echo "class docker: left volume $SHORT ($ATT: what it binds is unread)"; return 0; }
+    BIND=$(dk_unquote "$BIND")
+    if [ -n "$BIND" ]; then
+      if bind_dir "$BIND" "$SPEC" list; then
+        [ "$BIND_ON" = 1 ] ||
+        { echo "class docker: would remove volume $ID and its bind dir $BIND_DIR; its job $ATT is over $((NOW - END))s; node.gc_docker_bind_dirs is off, neither removed"; return 0; }
+      else case "$BIND_WHY" in
+        "node.gc_docker_bind_roots is empty"|"the volume did not bind it"|"outside every node.gc_docker_bind_roots root"|"it is the bind root itself"|"node.gc_never covers it"|"a symlink leads to it, never followed"|"it is not an absolute, normal path"|"it is not a directory"|*" is still bound") ;;
+        *) echo "class docker: left volume $SHORT ($ATT: its bind dir stays: ${BIND_WHY:0:200})"; return 0;;
+      esac; fi
+    fi
+  fi
   # -v: the volumes docker made for this container alone go with it. They carry no label, so no later pass can know them,
   # and a node kept hundreds. Docker leaves a volume that was given by name or id, and one another container holds.
   # They are named here, before they go: it is the one record of them.
@@ -894,7 +1108,9 @@ dk_judge(){
     done
     [ -z "$ANON" ] || ANON=" with its nameless volume(s)$ANON"
   fi
-  if [ "$DRY" = 1 ]; then goes "$KIND:$SHORT"; DN=$((DN + 1)); took docker 0 "$KIND $SHORT$ANON" "its job $ATT is over"; return 0; fi
+  if [ "$DRY" = 1 ]; then
+    goes "$KIND:$SHORT"; DN=$((DN + 1)); took docker 0 "$KIND $SHORT$ANON" "its job $ATT is over${BIND_DIR:+, with its bind dir $BIND_DIR}"; return 0
+  fi
   case "$KIND" in container) OUT=$(dk rm -f -v "$ID");; *) OUT=$(dk "$KIND" rm "$ID");; esac || {
     case "$OUT" in
       *"volume is in use"*|*"has active endpoints"*) echo "class docker: left $KIND $SHORT ($ATT: in use at removal)"; return 0;;
@@ -905,18 +1121,21 @@ dk_judge(){
     return 0
   }
   echo "class docker: removed $KIND $SHORT ($ATT over $((NOW - END))s$NOTE)"; DN=$((DN + 1)); took docker 0 "$KIND $SHORT$ANON" "its job $ATT is over"
+  [ "$KIND" = volume ] || return 0
   # A loop device on an image file in the volume outlives it, and its unlinked file keeps its blocks. Only a loop whose
   # backing file this removal deleted, and that nothing mounts, is detached.
-  case "$MP" in /*/*) ;; *) return 0;; esac
   for F in "${FAB_GC_SYSFS:-/sys}"/block/loop*/loop/backing_file; do
     [ -r "$F" ] && read -r B < "$F" 2>/dev/null || continue
-    case "$B" in "$MP/"*" (deleted)") ;; *) continue;; esac
-    DEV=${F%/loop/backing_file}; DEV=/dev/${DEV##*/}
-    if ! dk_loop_idle "${F%/loop/backing_file}" || [ "$(cat "$F" 2>/dev/null)" != "$B" ]; then
-      echo "class docker: left $DEV (held, mounted or no longer confirmed idle; volume $SHORT)"
-    elif sudo -n losetup -d "$DEV" 2>/dev/null; then echo "class docker: detached $DEV (its file went with volume $SHORT)"
-    else echo "class docker: left $DEV (sudo -n losetup -d refused; its file went with volume $SHORT)"; fi
+    case "$B" in "${MP:-/dev/null}/"*" (deleted)") ;; *) continue;; esac
+    dk_detach "${F%/loop/backing_file}" "$B" "its file went with volume $SHORT"
   done
+  if [ -n "$BIND" ]; then
+    if [ "$BIND_ON" = 1 ]; then bind_dir "$BIND" "$SPEC" ""
+    else
+      BIND=${BIND%/}; BIND_WHY=${BIND_WHY:-node.gc_docker_bind_dirs is off}
+      echo "class docker: left bind dir ${BIND:0:200} (volume $SHORT: ${BIND_WHY:0:200})"
+    fi
+  fi
 }
 docker_gc(){
   local KIND IDS ID DROOT DN=0
@@ -932,7 +1151,9 @@ docker_gc(){
   done
   [ "$DN" = 0 ] || echo "class docker: $DN object(s) of finished jobs removed"
 }
+mark slots
 [ "$DGC" != 1 ] || docker_gc
+mark docker
 C="$H/cache"; CCAP=$((CACHE_CAP_GB * 1073741824)); ENT=; CROWS=; CTOT=0; CACHE_B=0; CACHE_N=0
 # Read entries once a pass, least recently used first. Check live jobs just before eviction, not before this walk.
 cache_rows(){
@@ -1033,7 +1254,7 @@ cache_evict(){
       echo "  evicted $CP ($((SZ >> 20))M)"
       [ "$MODE" = cap ] || read -r P EFF GAP_KIB RAM_KIB <<< "$(fill_now)"
     else echo "  FAILED to evict $CP: still present (modeled total unchanged)"; FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="cache: failed to evict $CP"; fi
-  done < "$CROWS"
+  done < "${2:-$CROWS}"
   [ "$KN_KEEP" = 0 ] || echo "${PFX}kept $KN_KEEP entr(ies) ($((KB_KEEP >> 30))G): .fab-keep protected"
   [ "$KN_REPO" = 0 ] || echo "${PFX}kept $KN_REPO entr(ies) ($((KB_REPO >> 30))G): a live job of its repo runs"
   [ "$KN_LIVE" = 0 ] || echo "${PFX}kept $KN_LIVE entr(ies) ($((KB_LIVE >> 30))G): a live job may use it"
@@ -1201,13 +1422,22 @@ held_trim(){
   done | sort -t "$TAB" -k1,1n)
 }
 [ ! -d "$C" ] || [ -L "$C" ] || held_recover
+mark held
 if [ "$CACHE_CAP_GB" -gt 0 ] && [ -d "$C" ] && [ ! -L "$C" ]; then
   cache_rows
   if [ "$CTOT" -le "$CCAP" ]; then echo "cache-cap: $((CTOT >> 30))G within ${CACHE_CAP_GB}G"
   else
-    echo "cache-cap: $((CTOT >> 30))G > ${CACHE_CAP_GB}G: LRU-evicting idle cache entries"
+    echo "cache-cap: $((CTOT >> 30))G > ${CACHE_CAP_GB}G: idle entries of the largest projects first"
     STEP=cap; BECAUSE="cache-cap: $((CTOT >> 30))G over ${CACHE_CAP_GB}G"
-    cache_evict cap
+    # Reuse the entry scratch file. Weight all repos of a project together, preserving LRU for ties.
+    # Fill and floor still read the original global LRU; all three go through the same guards.
+    ( set -o pipefail
+      awk -F '\t' '{ split($4, path, "/"); p = path[1]; sub(/-rep_.*/, "", p) }
+        NR == FNR { bytes[p] += $2; next }
+        { printf "%.0f\t%s\n", bytes[p], $0 }' "$CROWS" "$CROWS" |
+        sort -s -t "$TAB" -k1,1nr | cut -f2-
+    ) > "$ENT" || { echo "gc: 1 reap(s) FAILED: cache order"; exit 1; }
+    cache_evict cap "$ENT"
     echo "cache-cap: now $((CTOT >> 30))G $([ "$CTOT" -le "$CCAP" ] && echo within || echo 'STILL OVER') ${CACHE_CAP_GB}G"
   fi
 fi
@@ -1226,6 +1456,25 @@ blob_count(){
     FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="blobs: ${WHY:0:200}"
   fi
 }
+mark cache
+if [ "$DRY" = 0 ] && [ -d "$BL" ] && [ ! -L "$BL" ]; then
+  [ "$(stat -c %a -- "$BL" 2>/dev/null)" = 700 ] || chmod 0700 -- "$BL" 2>/dev/null || true
+  find "$BL" -xdev -user "$ME_U" -type d -perm /077 -exec chmod 0700 -- {} + 2>/dev/null || true
+fi
+IN="$R/hot/input"
+if [ "$DRY" = 0 ] && [ -d "$IN" ] && [ ! -L "$IN" ]; then
+  [ "$(stat -c %a -- "$IN" 2>/dev/null)" = 700 ] || chmod 0700 -- "$IN" 2>/dev/null || true
+  find "$IN" -xdev -user "$ME_U" -type f -perm /077 -exec chmod go-rwx -- {} + 2>/dev/null || true
+fi
+JB="$H/jobs"
+if [ "$DRY" = 0 ] && [ -d "$JB" ] && [ ! -L "$JB" ]; then
+  [ "$(stat -c %a -- "$JB" 2>/dev/null)" = 700 ] || chmod 0700 -- "$JB" 2>/dev/null || true
+  find "$JB" -xdev -mindepth 2 -maxdepth 2 -user "$ME_U" -name input -type d -perm /077 -exec chmod 0700 -- {} + 2>/dev/null || true
+fi
+SP_DIR="${OV_WV:+${OV_WV#* }/fab-spill}"
+if [ "$DRY" = 0 ] && [ -n "$SP_DIR" ] && [ -d "$SP_DIR" ] && [ ! -L "$SP_DIR" ]; then
+  find "$SP_DIR" -xdev -mindepth 2 -maxdepth 2 -user "$ME_U" -name input -type d -perm /077 -exec chmod 0700 -- {} + 2>/dev/null || true
+fi
 if [ -d "$BL" ] && [ ! -L "$BL" ]; then
   STEP=age; BECAUSE="unused for $DAYS days"
   BCUT=$CUTOFF; [ "$CUT" -ge "$BCUT" ] || BCUT=$CUT
@@ -1237,7 +1486,7 @@ WAITER_MB=${11:-0}
 WAITER_IDLE_S=${33:-}; case "$WAITER_IDLE_S" in ''|*[!0-9]*) WAITER_IDLE_S=$IDLE_S;; esac
 case "$WAITER_MB" in ''|*[!0-9]*) WAITER_MB=0;; esac
 # The most KiB a waiting job may be short of and still be helped: half of $CAP_GB; with SLOTS, whose slots outgrow that figure,
-# what the slots past node.gc_idle_s (or $WAITER_IDLE_S when the job has waited long) hold now when that is more. 0 is no bound.
+# what the slots past GC_IDLE_S (or $WAITER_IDLE_S when the job has waited long) hold now when that is more. 0 is no bound.
 SHORT_MAX=$((CAP_GB * 524288))
 if [ "$SHORT_MAX" -gt 0 ] && [ "$SLOTS" -gt 0 ] && [ -n "$ROWS" ]; then
   SHORT_CUT=$CUT; [ "$WAITER_IDLE_S" -ge "$IDLE_S" ] || SHORT_CUT=$((NOW - WAITER_IDLE_S))
@@ -1399,7 +1648,7 @@ if [ "$CM_PCT" -gt 0 ] && [ -d "$MD" ] && [ ! -L "$MD" ]; then
       done
       while IFS="$TAB" read -r CM_LU CM_K; do
         [ "$CM_P" -ge "$CM_PCT" ] || break
-        if [ "$CM_MAX_N" -gt 0 ] && [ "$CM_MOVED" -ge "$CM_MAX_N" ]; then echo "cold: this pass's move budget is spent (disk.max_moves_per_run $CM_MAX_N)"; break; fi
+        if [ "$CM_MAX_N" -gt 0 ] && [ "$CM_MOVED" -ge "$CM_MAX_N" ]; then echo "cold: this pass's move budget is spent (max_moves_per_run $CM_MAX_N)"; break; fi
         if [ -n "${CM_LIVE[$CM_K]:-}" ]; then echo "cold: kept mirror $CM_K: a live job reads it"; continue; fi
         if [ "$CM_LU" -gt "$CUT" ]; then echo "cold: kept mirror $CM_K: used within ${IDLE_S}s"; continue; fi
         CM_SZ=$(du -sb -- "$MD/$CM_K.git" 2>/dev/null | awk '{print $1}'); CM_SZ=${CM_SZ:-0}
@@ -1422,7 +1671,7 @@ if [ "$CM_PCT" -gt 0 ] && [ -d "$MD" ] && [ ! -L "$MD" ]; then
   fi
 fi
 # <root>/open-home/<repo key>, the home a repo's jobs share (SANDBOX_SH binds it and holds its shared lock for the job's life),
-# is emptied once nothing in it was written or read for DAYS, and never within node.gc_idle_s ($28, node.gc_open_homes, 1 is
+# is emptied once nothing in it was written or read for DAYS, and never within GC_IDLE_S ($28, 1 is
 # on). Only under its exclusive lock: no clock and no record of the job is asked whether one runs. What is in it moves to the
 # quarantine under that lock and is removed from there; the directory stays, so a job that waits for the lock binds the home
 # it opened. What does not read, or carries a time still to come, keeps the home. It moves under the name open-home-part.*, and
@@ -1581,9 +1830,9 @@ size_store(){ local RR HR HB
   STORE_B=$((STORE_B + ${HB:-0}))
 }
 # Under pressure an input blob need not wait out keep_days: it is sent again when a job wants it, and a warm slot
-# is built again. Unused for node.gc_idle_s and at least two hours, least recently used first, until the pressure
-# is gone. A blob a job's input still links frees nothing, so it stays. Each batch's find tests age and links
-# again just before it unlinks.
+# is built again. Unused for GC_IDLE_S and at least two hours, least recently used first, until the pressure is
+# gone. A blob a job's input still links frees nothing, so it stays. Each batch's find tests age and links again
+# just before it unlinks.
 blob_fill(){
   local BCUT=$((NOW - (IDLE_S > 7200 ? IDLE_S : 7200))) SZ F SUM WANT OUT N0=$BN B0=$BB; local -a BATCH=()
   [ -d "$BL" ] && [ ! -L "$BL" ] && [ "$(stat -c %d -- "$BL")" = "$(stat -c %d -- "$H/.")" ] || return 0
@@ -1618,6 +1867,7 @@ fill_sweep(){
 }
 # Room for one job (the placement floor) beside its keep: what a spilled room needs there goes before a folder past its hours.
 held_trim $((FLOOR_MB * 1048576))
+mark mirrors
 if [ "$FILL_CAP" -gt 0 ]; then
   read -r P EFF GAP_KIB RAM_KIB <<< "$(fill_now)"
   if [ "$P" -lt 0 ]; then echo "fill: UNKNOWN, df of $H unreadable; nothing freed for fill"
@@ -1636,24 +1886,24 @@ if [ "$FILL_CAP" -gt 0 ]; then
     # once, and one without its slot builds from nothing.
     [ -z "$ROWS" ] || fill_sweep "$IDLE_S" incremental "incremental folder(s)"
     fill_slots pressure
-    # Then the derived caches, whatever node.gc_cache_cap_gb: an entry idle past node.gc_idle_s, its lock free, no
-    # live job of its repo.
+    # Then the derived caches, whatever node.gc_cache_cap_gb: an entry idle past GC_IDLE_S, its lock free, no live job
+    # of its repo.
     if [ -d "$C" ] && [ ! -L "$C" ] && pressure; then
       cache_rows
       echo "fill: idle cache entries, least recently used first, none of a repo a live job reads"
       cache_evict fill
-      # A held folder leaves whole, for the overflow volume, before a slot used within node.gc_slot_idle_s goes for good.
+      # A held folder leaves whole, for the overflow volume, before a slot used within GC_SLOT_IDLE_S goes for good.
       ! pressure || held_moves
     fi
-    # Last, whole slots used within node.gc_slot_idle_s, still never one used within node.gc_idle_s.
+    # Last, whole slots used within GC_SLOT_IDLE_S, still never one used within GC_IDLE_S.
     [ "$SLOT_IDLE_S" -le "$IDLE_S" ] || { REAP_CUT=$CUT; fill_slots pressure; }
-    # Then, for a job that has waited node.gc_waiter_patience_s and only for what it is short of, a free slot used within
-    # node.gc_idle_s too: on a busy node no slot is older, and the job would wait on slots nobody holds.
+    # Then, for a job that has waited GC_WAITER_PATIENCE_S and only for what it is short of, a free slot used within
+    # GC_IDLE_S too: on a busy node no slot is older, and the job would wait on slots nobody holds.
     if [ "$WAITER_IDLE_S" -lt "$IDLE_S" ] && waiter_short; then
       echo "fill: the waiting job has waited long: free slots unused for $WAITER_IDLE_S s too"
       REAP_CUT=$((NOW - WAITER_IDLE_S)); fill_slots waiter_short
     fi
-    # With less free than the placement floor no job lands at all: a held cache folder goes too, never one used within node.gc_idle_s.
+    # With less free than the placement floor no job lands at all: a held cache folder goes too, never one used within GC_IDLE_S.
     if [ "${#HOLD[@]}" -gt 0 ] && [ -d "$C" ] && [ ! -L "$C" ] && under_floor; then
       cache_rows
       STEP=floor; BECAUSE="less free than the placement floor $FLOOR_MB MB"
@@ -1671,6 +1921,7 @@ if [ "$FILL_CAP" -gt 0 ]; then
   else echo "fill: hot storage $P% under $EFF%"; fi
 fi
 read -r MG_S MG_STEP MG_PACKS MG_LOOSE MG_MEM MG_THR <<< "${34:-}"
+mark fill
 for V in MG_S MG_STEP MG_PACKS MG_LOOSE MG_MEM MG_THR; do case "${!V}" in ''|*[!0-9]*) MG_S=0;; esac; done
 mg_name(){ local N=${1#pack-}; [ "$N" != "$1" ] && [ "${#N}" -ge 40 ] && case "$N" in *[!0-9a-f]*) return 1;; esac; }
 mg_run(){ # git's words: with a bound on its memory (what it maps of a pack is not counted) and on its time
@@ -1705,7 +1956,7 @@ mg_drop(){ # the old packs <mirror>/fabd-gc.old names go; 75: a push holds the m
   [ "$RC" != 0 ] || { sync -d -- "$PD" && rm -f -- "$M/fabd-gc.old"; } || RC=1
   return "$RC"
 }
-mg_step_mb(){ # what a step may read: node.mirror_gc_budget_mb, less after one that ran out of time, and half the free space
+mg_step_mb(){ # what a step may read: the budget (node_gc.rs MIRROR_GC), less after one that ran out of time, and half the free space
   local S F
   S=$(cat -- "$M/fabd-gc.stamp" 2>/dev/null); case "$S" in ''|*[!0-9]*) S=$MG_STEP;; esac
   F=$(df -Pk -- "$PD" 2>/dev/null | awk 'NR == 2 { print int($4 / 2048) }'); case "$F" in ''|*[!0-9]*) F=0;; esac
@@ -1808,5 +2059,6 @@ if [ "$STORE_B" -lt 0 ] && { [ "$WAITER_MB" -gt 0 ] || [ "$RAM_MB" -gt 0 ]; }; t
 if [ "$DRY" = 0 ] && [ -f "$TOOK" ] && [ ! -L "$TOOK" ]; then tail -n 5000 -- "$TOOK" | sed 's/^/gc-took: /' && rm -f -- "$TOOK"; fi
 DISK_INFO=$(df -PB1 -- "$H" 2>/dev/null | awk 'NR==2{print "disk_used_bytes=" $3, "disk_size_bytes=" $2}')
 echo "gc-sum: freed_bytes=$FREED_ALL store_bytes=${STORE_B:--1} $DISK_INFO"
+mark end; echo "gc: seconds by step end:$MARKS"
 TIMES=$(mktemp) && { times > "$TIMES"; echo "gc: node cpu $(tr '\n' ' ' < "$TIMES")"; rm -f -- "$TIMES"; }
 [ "$FAIL" = 0 ] || { echo "gc: $FAIL reap(s) FAILED: $FAIL_WHY"; exit 1; }

@@ -550,6 +550,11 @@ fn roster_leads(
     out
 }
 
+/// [seat_resting] for who asks of one seat: the settings and the rosters read here.
+pub(super) fn resting(fleet_home: &Path, seat: &str, at: f64) -> bool {
+    seat_resting(fleet_home, &read_settings_doc(fleet_home), &load_roster_docs(fleet_home), seat, at)
+}
+
 /// The seat that leads the land project of `root`, with the room its registry or roster entry names: the first active
 /// non-RESTING lead on the project's roster, else `land.red_cap.lead`, which ships empty. The one answer to "who leads
 /// this land", for the red-cap ask and for the release follower's pages.
@@ -587,7 +592,7 @@ pub(in crate::land) fn leads(fleet_home: &Path, fab_home: &Path, root: &Path, se
 }
 
 /// The room of the project at `root`.
-pub(in crate::land) fn room_of(fleet_home: &Path, fab_home: &Path, root: &Path) -> Result<String, String> {
+pub fn room_of(fleet_home: &Path, fab_home: &Path, root: &Path) -> Result<String, String> {
     let at = now();
     let named = || over(&read_settings_doc(fleet_home), ROOM_KEY, at).and_then(|v| Some(v.as_str()?.trim().to_owned())).filter(|r| !r.is_empty());
     // With no room named anywhere the project's own name is its room, so that the author hears what went out.

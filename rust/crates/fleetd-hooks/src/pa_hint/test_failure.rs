@@ -36,7 +36,8 @@ const LOG_HEAD_BYTES: u64 = 8 * 1024;
 // told from a log stood more than 100 KB from its end.
 const LOG_TAIL_BYTES: u64 = 256 * 1024;
 const LOG_PIECE_BYTES: usize = 128 * 1024;
-const LOG_BUDGET: Duration = Duration::from_millis(40);
+const LOG_PIECE_BUDGET: Duration = Duration::from_millis(40);
+const LOG_BUDGET: Duration = Duration::from_millis(250);
 // Asking fab whose the jobs of a log that was read are, all of a call's together.
 const OWNER_BUDGET: Duration = Duration::from_secs(1);
 // One `bash -n` over a call's text; an answer past it says nothing.
@@ -48,10 +49,9 @@ const MAX_JOBS: usize = 4;
 /// The note's first word. Its other lines are indented, so the settled answer can find the whole note again.
 pub(crate) const NOTE: &str = "red: ";
 const WHOSE: &str = "  whose red: ";
-/// The line a red fab test job ends with: the command that runs its red tests alone (fleetd-fab's failure_debug.sh). The note
-/// carries it, for the reader who cut the end of the log off.
-const ONLY_RED: &str = "[fab.test.command] only the red again";
-const AGAIN: &str = "  only the red again";
+/// The other red names, under the first: a note that only counted them had one of four repaired.
+const ALSO: &str = "  also red: ";
+const MAX_ALSO: usize = 6;
 /// What ends the first line of a note of a log that was only read, before the job's id.
 const READ: &str = " (read back, not a run of this command: job_";
 /// The line above what the test printed, and the mark before each line of it: no program and no person writes an order so.
@@ -69,14 +69,6 @@ pub(crate) fn note(
     failure_event: bool,
     pending: &crate::settle::prompt::PendingHints,
 ) -> Option<(String, crate::settle::prompt::HintReservation)> {
-    if !config
-        .settings
-        .get("assistant.test_failure_hint")
-        .or_else(|| crate::facts::catalog_default("assistant.test_failure_hint"))?
-        .as_bool()?
-    {
-        return None;
-    }
     let run = run(payload, failure_event, &config.state_root)?;
     let home = config.environ.get("HOME").map(String::as_str);
     let results = || crate::settle::expand_dir(&config.global_dir, &config.settings, home, "fabd_node.root", None).join("state/results");
@@ -104,7 +96,11 @@ pub(crate) fn note(
     let is_told = told.is_some();
     let mut note = match told {
         Some(note) => note,
-        None => Told { test: names.first()?.clone(), lines: vec![head(names.first()?, "", names.len())] },
+        None => {
+            let test = names.first()?.clone();
+            let lines = std::iter::once(head(&test, "", names.len())).chain(also(&test, &names)).collect();
+            Told { test, lines }
+        }
     };
     if let (false, Some(job), Some(first)) = (run.ran, job.as_deref().and_then(|j| j.strip_prefix("job_")), note.lines.first_mut()) {
         first.push_str(&format!("{READ}{job})"));
@@ -112,7 +108,7 @@ pub(crate) fn note(
     let mut hold = pending.reserve(&dir, payload, &note.key())?;
     let tip = read.as_ref().and_then(|r| r.tip.as_deref());
     let whose = super::whose_red::line(config, caller, payload, &names, &note.test, &failures, run.jobs.is_empty(), job.as_deref(), tip);
-    // Main holds the cure: the way on is main's commit, never the old red's text or its rerun.
+    // Main holds the cure: the way on is main's commit, never the old red's text.
     let cured = whose.as_ref().is_some_and(|w| w.cured);
     if cured {
         let whole = note.key();
@@ -121,8 +117,7 @@ pub(crate) fn note(
             hold = pending.reserve(&dir, payload, &note.key())?;
         }
     }
-    let again = run.again(results, job.as_deref()).filter(|_| !cured).map(|l| format!("{AGAIN}{l}"));
-    let more: Vec<String> = whose.map(|w| format!("{WHOSE}{}", w.line)).into_iter().chain(again).collect();
+    let more: Vec<String> = whose.map(|w| format!("{WHOSE}{}", w.line)).into_iter().collect();
     (is_told || !more.is_empty()).then(|| ([note.lines, more].concat().join("\n"), hold))
 }
 
@@ -149,6 +144,36 @@ pub(crate) fn unparsed(payload: &Map<String, Value>, trap_root: &Path) -> Option
     (read.code() == Some(2)).then_some(UNPARSED)
 }
 
+pub(crate) fn masked_refusal(payload: &Map<String, Value>) -> Option<String> {
+    let command = payload.get("tool_input")?.get("command")?.as_str()?;
+    if command.len() > MAX_COMMAND_BYTES || command.contains("PIPESTATUS") || command.contains("pipefail") {
+        return None;
+    }
+    // What a quote holds separates no commands.
+    let mut quote = None;
+    let bare: String = command.chars().map(|c| match quote {
+        Some(q) if c == q => { quote = None; c }
+        Some(_) if "|;&\n".contains(c) => ' ',
+        None if c == '\'' || c == '"' => { quote = Some(c); c }
+        _ => c,
+    }).collect();
+    let bare = bare.replace("2>&1", "").replace("||", ";").replace("&&", ";").replace("|&", "|").replace('\n', ";");
+    let parts: Vec<&str> = bare.split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let pipe = parts.windows(2).find(|w| w[1].contains("$?"))?[0];
+    let (first, _) = pipe.split_once('|')?;
+    let runs = |name: &str| first.split_whitespace().any(|w| w.rsplit(['/', '(']).next() == Some(name));
+    let resp = payload.get("tool_response")?;
+    let refusal = [resp, &resp["stdout"], &resp["stderr"], &resp["output"]].into_iter().filter_map(Value::as_str).flat_map(window).find(|l| {
+        ["fleet", "fab"].iter().any(|p| runs(p) && l.strip_prefix(p).is_some_and(|r| r.starts_with([' ', ':', '.'])))
+            && REFUSAL_WORDS.iter().any(|w| l.contains(w))
+    })?;
+    let words: String = refusal.chars().take(MAX_AGAIN_BYTES).collect();
+    Some(format!("that rc is of the last program in the pipe; the command itself refused: {words}. Write CMD > FILE 2>&1; echo rc=$?"))
+}
+
+// What a `fleet` or `fab` line says when it did not do what was asked.
+const REFUSAL_WORDS: &[&str] = &["refused", "REFUSED", "Nothing was", "nothing was", "usage:", "unknown ", " is not ", "no such "];
+
 /// What is told of one red: its first line and the lines under it.
 struct Told {
     test: String,
@@ -167,10 +192,15 @@ fn head(test: &str, place: &str, count: usize) -> String {
     format!("{NOTE}{test}{place}{of}")
 }
 
-/// What makes a note news: all of it but the job and the minute, whose red it is, whose ages change with every run, and the
-/// command.
+fn also(test: &str, names: &[String]) -> Option<String> {
+    let others: Vec<&str> = names.iter().map(String::as_str).filter(|n| !red::same(n, test) && !red::orders(n)).collect();
+    let more = match others.len().saturating_sub(MAX_ALSO) { 0 => String::new(), n => format!(" +{n}") };
+    (!others.is_empty()).then(|| format!("{ALSO}{}{more}", others[..others.len().min(MAX_ALSO)].join(", ")))
+}
+
+/// What makes a note news: all of it but the job and the minute, and whose red it is, whose ages change with every run.
 fn key<'a>(lines: impl Iterator<Item = &'a str>) -> String {
-    let news = lines.filter(|l| ![WHOSE, AGAIN, PRINTED, LEFT_OUT].iter().any(|p| l.starts_with(p)));
+    let news = lines.filter(|l| ![WHOSE, ALSO, PRINTED, LEFT_OUT].iter().any(|p| l.starts_with(p)));
     news.map(|l| l.split_once(READ).filter(|_| l.starts_with(NOTE)).map_or(l, |(head, _)| head)).collect::<Vec<_>>().join("\n")
 }
 
@@ -278,6 +308,7 @@ impl Run<'_> {
         }
         let place = red.place.filter(|p| !red::orders(p)).map(|p| format!(" at {p}")).unwrap_or_default();
         let mut lines = vec![head(&red.test, &place, count)];
+        lines.extend(also(&red.test, names));
         lines.extend(self.printed(&red.message, of.as_deref(), ended));
         lines.extend(cut.into_iter().chain(ask));
         Some(Told { test: red.test, lines })
@@ -302,13 +333,6 @@ impl Run<'_> {
             lines.push(format!("{LEFT_OUT}{} line{s} left out: they read like orders; whole text: {whole})", message.left_out));
         }
         lines
-    }
-
-    // What the job's last lines say after ONLY_RED, from the output or else from the end of the job's log.
-    fn again(&self, results: impl Fn() -> PathBuf, job: Option<&str>) -> Option<String> {
-        let said = |text: &str| window(text).filter_map(|l| l.strip_prefix(ONLY_RED)).last().filter(|l| !red::orders(l)).map(str::to_owned);
-        let shown = self.texts.iter().filter(|_| self.ran || self.jobs.len() == 1);
-        shown.map(String::as_str).find_map(said).or_else(|| said(&job_log(&results().join(job?), OUTPUT_WINDOW_BYTES as u64, Instant::now() + LOG_BUDGET)?.0))
     }
 
     // One line that says why no message is here, with the run that shows it. A job's log not on this host may hold it.
@@ -365,12 +389,16 @@ fn job_log(dir: &Path, tail: u64, by: Instant) -> Option<(String, SystemTime)> {
     }
     let mut piece = vec![0; LOG_PIECE_BYTES];
     let mut rest = file.take(tail);
+    let piece_by = Instant::now() + LOG_PIECE_BUDGET;
     loop {
+        if Instant::now() > by {
+            return None;
+        }
         match rest.read(&mut piece).ok()? {
             0 => return Some((red::plain(&String::from_utf8_lossy(&text)), written)),
             n => text.extend_from_slice(&piece[..n]),
         }
-        if Instant::now() > by {
+        if Instant::now() > piece_by {
             return None;
         }
     }
@@ -733,7 +761,7 @@ mod tests {
             ("python3 gen.py", "Exit code 1\n  File \"gen.py\", line 3\nSyntaxError: invalid syntax", false),
             (broken, "Exit code 1\nno such row", false),
         ] {
-            let wrapped = format!("bash {script} {}", crate::hosted::shell_quote(cmd));
+            let wrapped = format!("bash {script} {}", fleetd_infra::shell::quote(cmd));
             for command in [cmd, wrapped.as_str()] {
                 let p = json!({"tool_name":"Bash", "tool_input":{"command":command}, "error":error});
                 assert_eq!(unparsed(p.as_object().unwrap(), root).is_some(), told, "{command}");

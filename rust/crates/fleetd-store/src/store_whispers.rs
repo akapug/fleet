@@ -13,7 +13,7 @@ use crate::store_cmd_argv::ParsedArgs;
 use crate::time;
 
 const FIRE_LOG_DIR: &str = "inject.fire_log_dir";
-const WHISPERS_WINDOW_H: &str = "console.whispers_window_h";
+const WHISPERS_WINDOW_H_DEFAULT: f64 = 24.0;
 
 /// `firelog.seat_key`: `[^A-Za-z0-9._-]` -> `_`, then `lstrip(".")`, `or "_unnamed"`.
 fn seat_key(seat: &str) -> String {
@@ -421,12 +421,11 @@ fn parse_chunk(chunk: &[u8], metrics: &mut ReadMetrics) -> ParsedChunk {
 }
 
 fn push_matching(entry: &HeldFile, since: f64, out: &mut Vec<Row>) {
-    for (t, row) in &entry.rows {
-        if *t >= since {
-            out.push(row.clone());
-        }
-    }
-    if let Some((t, row)) = &entry.trailing {
+    push_rows(&entry.rows, &entry.trailing, since, out);
+}
+
+fn push_rows(rows: &[TimedRow], trailing: &Option<TimedRow>, since: f64, out: &mut Vec<Row>) {
+    for (t, row) in rows.iter().chain(trailing) {
         if *t >= since {
             out.push(row.clone());
         }
@@ -699,16 +698,7 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
             new_rows.shrink_to_fit();
             since
         };
-        for (t, row) in &new_rows {
-            if *t >= since {
-                out.push(row.clone());
-            }
-        }
-        if let Some((t, row)) = &trailing {
-            if *t >= since {
-                out.push(row.clone());
-            }
-        }
+        push_rows(&new_rows, &trailing, since, out);
         let still_same = std::fs::symlink_metadata(path).ok().is_some_and(|m| {
             m.file_type().is_file() && {
                 let (s2, _) = meta_stamp(&m);
@@ -782,17 +772,11 @@ fn read_log_measured(
     (out, metrics)
 }
 
-/// `_hours(raw)`: a positive number of hours, else `console.whispers_window_h` (default 24 on
-/// any read failure); a non-positive or unparsable --hours answers None (the rc-2 refusal).
-fn hours_of(raw: Option<&str>, settings: &Product, now: f64) -> Option<f64> {
+/// `_hours(raw)`: a positive number of hours, else the default 24h window;
+/// a non-positive or unparsable --hours answers None (the rc-2 refusal).
+fn hours_of(raw: Option<&str>) -> Option<f64> {
     match raw {
-        None => Some(
-            settings
-                .resolve(WHISPERS_WINDOW_H, None, now)
-                .ok()
-                .and_then(|r| r.value.as_f64())
-                .unwrap_or(24.0),
-        ),
+        None => Some(WHISPERS_WINDOW_H_DEFAULT),
         Some(s) => s.trim().parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0),
     }
 }
@@ -1158,7 +1142,7 @@ pub fn cmd_whispers(
     ns: &ParsedArgs,
     now: f64,
 ) -> (String, String, u8) {
-    let Some(hours) = hours_of(ns.get("--hours"), settings, now) else {
+    let Some(hours) = hours_of(ns.get("--hours")) else {
         return (
             String::new(),
             "fleet store whispers: --hours takes a positive number\n".to_string(),

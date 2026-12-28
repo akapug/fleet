@@ -19,19 +19,25 @@ pub mod decisions;
 pub mod door;
 mod his_asks;
 mod engine_lands;
+pub(crate) mod land_flow;
 pub(crate) mod door_pages;
 pub(crate) mod due_truth;
-pub mod turnbacks;
 pub(crate) mod activity_lanes;
 pub(crate) mod activity_page;
 pub(crate) mod activity_view;
 pub(crate) mod look;
 pub(crate) mod look_feed;
-pub(crate) mod look_seats;
+pub mod look_seats;
 pub(crate) mod look_home;
 pub(crate) mod look_supply;
 mod capacity_page;
+mod climbs_page;
 mod owner_forms;
+mod choices_page;
+mod spend;
+mod guards_page;
+mod team_style_picker;
+mod outward;
 mod press;
 mod seat_refusal;
 mod veto;
@@ -59,8 +65,7 @@ pub(crate) mod page_opens;
 pub(crate) mod pages_b1;
 pub(crate) mod pages_b2;
 pub(crate) mod pages_ops_supply;
-pub(crate) mod pages_people_trace;
-pub(crate) mod pages_sensors_util;
+pub mod pages_people_trace;
 pub(crate) mod pages_tail;
 pub(crate) mod projects;
 pub(crate) mod rainbow_compact;
@@ -70,6 +75,7 @@ pub mod seat_card;
 pub(crate) mod seat_carry;
 pub mod seat_culture;
 pub(crate) mod roster;
+pub mod said;
 mod said_twice;
 pub mod seat_walk;
 pub(crate) mod seat_rest;
@@ -95,7 +101,7 @@ pub use chat::{ChatPage, UnreadSummary};
 pub use voice_front::LiveBriefing as VoiceBriefing;
 pub use voice_lookups::VoiceLookups;
 pub use home_work::{TaskHealth, TaskRows, TasksById};
-pub use decisions::{ConsoleDoorBackend, DecisionStore};
+pub use decisions::{ConsoleDoorBackend, DecisionStore, KeeperTell};
 pub use activity_page::{read as activity_read, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
 pub use health::{FrontGaugesSnapshot, FrontHealth, UnansweredCall};
 pub use sessions::SessionStore;
@@ -105,7 +111,7 @@ pub use cache::{
 };
 pub use door::{validate_post_shape, BackendOutcome, OwnerDoor, OwnerDoorBackend, WriteReceipt};
 pub use http::{
-    read_seats_unified, Console, DomainWrite, HttpRequest, OwnerAuthority, SliceRead, WriteError, WriteOutcome, GAUGE_HEADER,
+    read_seats_unified, Console, DomainWrite, HttpRequest, OwnerAuthority, WriteError, WriteOutcome, GAUGE_HEADER,
     WALK_HEADER,
 };
 pub use listen::{
@@ -119,7 +125,7 @@ pub use tls::{TlsMaterial, TlsStream, wrap_server};
 pub use registry::{
     default_write_routes, experimental_pages_json, page_by_key, page_groups_json, pages_json, served_pages, Page,
     SourceKind, ACTUATOR_ROUTES, CHAT_ROUTES, DECIDE_ROUTES, EXPERT_ROUTES,
-    KNOWN_GET_API_ENDPOINTS, KNOWN_POST_ENDPOINTS, MODEL_ROUTES, PAGES,
+    KNOWN_GET_API_ENDPOINTS, KNOWN_POST_ENDPOINTS, MODEL_ROUTES, ALIAS_PAGES, PAGES,
 };
 pub use render::{
     make_read_only, render_html_with_meta, render_json_envelope, render_part_html,
@@ -143,7 +149,7 @@ pub struct ConsoleDuty {
 pub type BoardReader = std::sync::Arc<dyn Fn(&str) -> Result<serde_json::Value, String> + Send + Sync>;
 
 /// The verbs this duty answers.
-pub const VERBS: [&str; 4] = ["q goal", "q board", "q dead-parts", "q turnbacks"];
+pub const VERBS: [&str; 3] = ["q goal", "q board", "q dead-parts"];
 
 /// A reader is bound once, from the finished console. A second bind is a fault of the composition: said on a live
 /// server, where the first stays, and a panic in a test build.
@@ -179,6 +185,12 @@ impl ConsoleDuty {
         }
     }
 
+    pub fn open_signs(&self) {
+        if let Err(e) = crate::voice_call::open_signs(&self.chat.store.global_dir) {
+            eprintln!("fleetd-console: the record of what his door did was not opened: {e}");
+        }
+    }
+
     /// Bind the served console's board reader, once.
     pub fn bind_boards(&self, reader: BoardReader) {
         bound_once(&self.boards, reader, "the board reader");
@@ -191,10 +203,9 @@ impl ConsoleDuty {
     /// The answer to one of [`VERBS`].
     fn answer(&self, words: &[String]) -> fleetd_infra::duty::CliAnswer {
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        match words.iter().position(|w| matches!(*w, "goal" | "board" | "dead-parts" | "turnbacks")) {
+        match words.iter().position(|w| matches!(*w, "goal" | "board" | "dead-parts")) {
             Some(at) if words[at] == "board" => self.board_answer(&words[at + 1..]),
             Some(at) if words[at] == "dead-parts" => self.dead_parts_answer(&words[at + 1..]),
-            Some(at) if words[at] == "turnbacks" => self.turnbacks_answer(&words[at + 1..]),
             at => self.goal_answer(&words[at.map_or(words.len(), |at| at + 1)..]),
         }
     }
@@ -229,53 +240,6 @@ impl ConsoleDuty {
             }
             _ => fleetd_infra::duty::CliAnswer::refuse(1, format!("fleet q dead-parts: {} holds no count or largest", path.display())),
         }
-    }
-
-    fn turnbacks_answer(&self, args: &[&str]) -> fleetd_infra::duty::CliAnswer {
-        let write = args.contains(&"--write-page");
-        if let Some(bad) = args.iter().find(|a| **a != "--json" && **a != "--write-page") {
-            return fleetd_infra::duty::CliAnswer::refuse(2, format!("fleet q turnbacks: unknown argument {bad}; usage: fleet q turnbacks [--json] [--write-page]"));
-        }
-        let now = fleetd_infra::time::now_epoch();
-        let last = now;
-        let first = now - 25.0 * 86_400.0;
-        let product = fleetd_store::settings::products::fleet_at(self.decisions.global_dir());
-        let stamp = |at: f64| fleetd_infra::time::epoch_ts_f64(at);
-        let realm_setting = |key: &str| fleetd_store::settings::products::host_setting(self.decisions.global_dir(), key);
-        let realms = fleetd_seats::realms::Realms {
-            global: self.decisions.global_dir(),
-            state_root: self.decisions.state_root(),
-            chat_dir: None,
-            setting: &realm_setting,
-            now,
-        };
-        let claims = realms.claims();
-        let ledger = turnbacks::from_ledger(&product, &stamp(first), &stamp(last), &claims);
-        let git = fleetd_store::settings::products::host_setting(self.decisions.global_dir(), "release.follow.repo")
-            .and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
-            .filter(|repo| std::path::Path::new(repo).is_dir())
-            .map_or_else(Vec::new, |repo| turnbacks::from_git(std::path::Path::new(&repo), first, last, &claims));
-        let scanned_git = !git.is_empty();
-        let all = ledger.into_iter().chain(git).collect::<Vec<_>>();
-        let (cells, dearest) = turnbacks::table(&all);
-        let page = turnbacks::page(first, last, &cells, &dearest, scanned_git);
-        if write {
-            let dirs = realm_setting(fleetd_seats::fold::JOURNAL_DIRS_SETTING);
-            let name = format!("{}-turnbacks.md", fleetd_infra::time::epoch_ts_f64(last).replace('-', ""));
-            match turnbacks::write_page(dirs.as_ref(), &name, &page) {
-                Ok(path) => return fleetd_infra::duty::CliAnswer::out(0, vec![format!("wrote {}", path.display())]),
-                Err(why) => return fleetd_infra::duty::CliAnswer::refuse(1, format!("fleet q turnbacks: {why}")),
-            }
-        }
-        let rows: Vec<serde_json::Value> = cells.iter().map(|((week, realm), cell)| serde_json::json!({
-            "week": week, "realm": realm, "turned_back": cell.turned_back, "named": cell.named, "unnamed": cell.unnamed,
-        })).collect();
-        fleetd_infra::duty::CliAnswer::out(0, vec![serde_json::json!({
-            "turned_back": cells.values().map(|c| c.turned_back).sum::<usize>(),
-            "named": cells.values().map(|c| c.named).sum::<usize>(),
-            "unnamed": cells.values().map(|c| c.unnamed).sum::<usize>(),
-            "rows": rows,
-        }).to_string()])
     }
 
     fn goal_answer(&self, args: &[&str]) -> fleetd_infra::duty::CliAnswer {
@@ -315,10 +279,6 @@ impl ConsoleDuty {
 
     pub fn chat(&self) -> std::sync::Arc<ChatPage> {
         std::sync::Arc::clone(&self.chat)
-    }
-
-    pub fn decisions(&self) -> std::sync::Arc<DecisionStore> {
-        std::sync::Arc::clone(&self.decisions)
     }
 }
 

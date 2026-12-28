@@ -30,13 +30,11 @@ pub const DEFAULT_NODE_PCT: u64 = 25;
 /// job.tmp_ram_full_hold_s: how long a kind that filled a RAM tmp gets its tmp on disk before RAM is tried again.
 pub const FULL_HOLD_S: &str = "job.tmp_ram_full_hold_s";
 pub const DEFAULT_FULL_HOLD_S: u64 = 7 * 24 * 3600;
-/// job.tmp_ram_shown_s: how long a job runs before it counts, for the room left for the next RAM tmps, by the memory it has shown
-/// (`Shown`) and no more by all it may take. 0: always by all it may take.
-pub const SHOWN_S: &str = "job.tmp_ram_shown_s";
-pub const DEFAULT_SHOWN_S: u64 = 180;
-/// job.tmp_ram_shown_pct: what such a job counts, in percent of the most it was read to hold.
-pub const SHOWN_PCT: &str = "job.tmp_ram_shown_pct";
-pub const DEFAULT_SHOWN_PCT: u64 = 200;
+/// How many seconds a job runs before it counts, for the room left for the next RAM tmps, by the memory it has shown
+/// (`Shown`) and no more by all it may take.
+pub const SHOWN_S: u64 = 180;
+/// What such a job counts, in percent of the most it was read to hold: one in ten later held 1.9 times that.
+pub const SHOWN_PCT: u64 = 200;
 
 const STAMP: &str = "job_tmp";
 const FILLED: &str = "job_tmp_full";
@@ -47,11 +45,10 @@ pub fn validate(key: &str, value: &Value) -> Option<Result<(), String>> {
     let words = match key {
         MAX_GB => "a whole number of GiB (0: every job's tmp on disk)",
         NODE_PCT => "a whole percent from 0 to 100",
-        FULL_HOLD_S | SHOWN_S => "a whole number of seconds",
-        SHOWN_PCT => "a whole percent of 100 or more",
+        FULL_HOLD_S => "a whole number of seconds",
         _ => return None,
     };
-    Some(value.as_u64().filter(|&n| (key != NODE_PCT || n <= 100) && (key != SHOWN_PCT || n >= 100)).map(|_| ()).ok_or_else(|| format!("policy.{key} must be {words}")))
+    Some(value.as_u64().filter(|&n| key != NODE_PCT || n <= 100).map(|_| ()).ok_or_else(|| format!("policy.{key} must be {words}")))
 }
 
 /// The settings one placement round reads. `min_mb`: the least RAM tmp a job of unknown need gets (placement.job_tmp_min_mb).
@@ -95,14 +92,25 @@ pub struct Room { pub declared_mb: Option<u64>, pub ram_bytes: u64, pub held_mb:
 /// RAM tmps on the node leave for it, its kind's measured need, or for a kind nothing measured UNSEEN_HOLD_MB, or the scratch it stated when that is more.
 /// `cache`: its project's folder in this node's memory (crate::cache_ram), beside the tmp.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct JobTmp { pub ram_mb: u64, pub hold_mb: u64, pub why: String, pub cache: Option<CacheRam> }
+pub struct JobTmp { pub ram_mb: u64, pub hold_mb: u64, pub why: String, pub cache: Option<CacheRam>, pub pnpm: Option<&'static str> }
 
 impl JobTmp {
     fn disk(why: String) -> Self { Self { why, ..Self::default() } }
 
+    /// A test install used 2.24 GB and the suite peaked at 3.12 GB. Old samples counted
+    /// neither when the packages were on disk. Reserve within the grant, never grow it.
+    pub(crate) fn test_packages(&mut self, floor: u64, measured: bool) {
+        self.pnpm = Some(if measured && self.ram_mb >= floor {
+            self.hold_mb = self.hold_mb.max(floor);
+            "ram"
+        } else { "disk" });
+    }
+
     /// Written as `attempt` of `job` is placed; the next placement writes its own over it.
     pub fn stamp(&self, job: &mut JobRecord, attempt: &str) {
-        job.extra.insert(STAMP.to_owned(), json!({ "attempt": attempt, "ram_mb": self.ram_mb, "hold_mb": self.hold_mb, "why": self.why, "cache": self.cache }));
+        let mut doc = json!({ "attempt": attempt, "ram_mb": self.ram_mb, "hold_mb": self.hold_mb, "why": self.why, "cache": self.cache });
+        if let Some(place) = self.pnpm { doc["pnpm"] = json!(place); }
+        job.extra.insert(STAMP.to_owned(), doc);
     }
 
     /// The stamp `attempt` of `job` was placed with; None for one an fabd without these stamps placed.
@@ -111,6 +119,7 @@ impl JobTmp {
         attempt.filter(|a| doc.get("attempt").and_then(Value::as_str) == Some(a))?;
         let ram_mb = doc.get("ram_mb")?.as_u64()?;
         Some(Self { ram_mb, hold_mb: doc.get("hold_mb").and_then(Value::as_u64).unwrap_or(ram_mb), why: doc.get("why").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            pnpm: ["ram", "disk"].into_iter().find(|&p| doc.get("pnpm").and_then(Value::as_str) == Some(p)),
             cache: doc.get("cache").and_then(|c| CacheRam::deserialize(c).ok()) })
     }
 }
@@ -140,7 +149,7 @@ pub fn choose(rules: &Rules, ask: &Ask, room: &Room) -> JobTmp {
     if let Some(mb) = ask.learned.filled_mb { return JobTmp::disk(format!("its kind filled a RAM tmp of {mb} MB within {FULL_HOLD_S}")); }
     let learned = ask.learned.peak_bytes.map_or(0, |p| p.saturating_add(p / 100 * rules.headroom_pct));
     let need_mb = ask.stated_bytes.max(learned).div_ceil(MIB);
-    let ram = |mb: u64, why: String| JobTmp { ram_mb: mb, hold_mb: ask.learned.peak_bytes.map_or(UNSEEN_HOLD_MB.max(ask.stated_bytes.div_ceil(MIB)), |_| learned.div_ceil(MIB).max(128)).min(mb), why, cache: None };
+    let ram = |mb: u64, why: String| JobTmp { ram_mb: mb, hold_mb: ask.learned.peak_bytes.map_or(UNSEEN_HOLD_MB.max(ask.stated_bytes.div_ceil(MIB)), |_| learned.div_ceil(MIB).max(128)).min(mb), why, cache: None, pnpm: None };
     let need_words = if ask.stated_bytes >= learned { "the scratch it asked" } else { "its kind's measured tmp with headroom" };
     let (most, most_words) = match room.declared_mb {
         Some(mb) => (mb, "capabilities.tmp_tmpfs_mb"),

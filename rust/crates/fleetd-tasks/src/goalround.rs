@@ -76,6 +76,7 @@ fn held(t: &Tasks, rid: &str, by: Option<&str>) -> Result<Row, Stop> {
 
 /// Start due rounds up to [`MAX_CONCURRENT_ROUNDS`] concurrent threads, deferring overflow to the next pass.
 /// -> (the goals started, seconds until the next is due).
+/// native-only: goal rounds, which only the native record holds
 pub fn due(t: &Arc<Tasks>) -> Result<(Vec<String>, Option<f64>), String> {
     let now = crate::clock::now();
     let at: Vec<(String, f64)> = t.with_record(|r| {
@@ -263,7 +264,7 @@ fn run_check(argv: &[String], timeout_s: u64) -> (i32, String, String) {
     match fleetd_infra::child::capped(&mut cmd, None, Duration::from_secs(timeout_s), OUTPUT_CAP) {
         Ok(ran) => match ran.status {
             Some(status) => (status.code().unwrap_or_else(|| -status.signal().unwrap_or(0)), ran.out_text(), ran.err_text()),
-            None => (124, String::new(), format!("the check ran past goalloop.check_timeout_s ({timeout_s}s)")),
+            None => (124, String::new(), format!("the check ran past its {timeout_s}s timeout")),
         },
         Err(e) => (127, String::new(), format!("cannot start the check: {e}")),
     }
@@ -603,7 +604,7 @@ mod hardening_w2_tests {
         let dir = std::env::temp_dir().join(format!("fleetd-tasks-goalround-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let settings = json!({"goalloop.run_argv": ["sh", "-c", "{cmd}"], "goalloop.check_timeout_s": 10});
+        let settings = json!({"goalloop.run_argv": ["sh", "-c", "{cmd}"]});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
         let mut ledger = String::new();
         for i in 1..=12 {

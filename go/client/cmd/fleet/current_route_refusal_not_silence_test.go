@@ -158,3 +158,42 @@ func TestRealSilenceAndNoAnswerStillWriteUnansweredRow(t *testing.T) {
 		}
 	}
 }
+
+func TestUnansweredRowCarriesPublishedSubverb(t *testing.T) {
+	// The table routes "fleet projects" and its published sub-verbs; "add" is one of them.
+	// runRoutedVerb sets table["routes"] = {verb: "new"}, so we need to test with a verb that has sub-verbs in the table.
+	// Instead, test the publishedSubverb function directly.
+
+	// Test case 1: "add" is a published sub-verb under "fleet projects"
+	table := &routeTable{
+		Routes: map[string]string{
+			"fleet projects":      "new",
+			"fleet projects add":  "new",
+			"fleet projects list": "new",
+		},
+	}
+
+	// When rest[0] is "add" and it's a published sub-verb, publishedSubverb should return "add"
+	result := publishedSubverb(table, "fleet projects", []string{"add", "/some/path", "--apply"})
+	if result != "add" {
+		t.Errorf("publishedSubverb(fleet projects, [add ...]): got %q, want %q", result, "add")
+	}
+
+	// Test case 2: a path is never a published sub-verb
+	result = publishedSubverb(table, "fleet projects", []string{"/some/path", "--apply"})
+	if result != "" {
+		t.Errorf("publishedSubverb(fleet projects, [/some/path ...]): got %q, want %q", result, "")
+	}
+
+	// Test case 3: a flag is never a published sub-verb
+	result = publishedSubverb(table, "fleet projects", []string{"--apply"})
+	if result != "" {
+		t.Errorf("publishedSubverb(fleet projects, [--apply]): got %q, want %q", result, "")
+	}
+
+	// Test case 4: an unpublished word is never a sub-verb
+	result = publishedSubverb(table, "fleet projects", []string{"unknown", "--apply"})
+	if result != "" {
+		t.Errorf("publishedSubverb(fleet projects, [unknown ...]): got %q, want %q", result, "")
+	}
+}

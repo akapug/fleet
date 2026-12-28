@@ -295,10 +295,19 @@ const WHOLE_HISTORY = " Before you ask, read the whole history as the world will
   "checks/settings.json; no --remote, --url or --old). It is clean when it exits 0 AND no line says UNKNOWN. It reads " +
   "files, commit and tag messages, and the names and addresses of who made each; not the names of branches: read those yourself.";
 
+const PUSH_CARD_ADVICE = " On a publish card for judge.outward_allowed, offer the standing form (OWNER/REPO, so later updates go out by themselves) as the first choice and the dated form (push:OWNER/REPO@<RFC3339>) second.";
+
+/** The grant that clears making a repository public: a push grant does not (checkOutwardGrant), so a card with that alone asks the owner twice. */
+const PUBLIC_CARD_ADVICE = " On his card this act needs public:OWNER/REPO@<RFC3339>; OWNER/REPO does not clear it, it clears the pushes after it: ask for both at once, and later updates go out by themselves.";
+
 /** [`publicSays`] of a command that would let the world read a repository. */
 function visibilitySays(what: string, detail: string | null | undefined, ownerLine: string): Verdict {
-  const said = publicSays(what, detail, ownerLine);
-  return said.kind === "refuse" ? { ...said, reason: said.reason + WHOLE_HISTORY } : said;
+  return adding(publicSays(what, detail, ownerLine), PUBLIC_CARD_ADVICE + WHOLE_HISTORY);
+}
+
+/** A refusal with `more` said after it. */
+function adding(said: Verdict, more: string): Verdict {
+  return said.kind === "refuse" ? { ...said, reason: said.reason + more } : said;
 }
 
 /** The refusal of a push whose target cannot be told: its reason says what is unknown and names the next step. */
@@ -1719,6 +1728,9 @@ function checkOutwardGrant(
 }
 
 export function judge(facts: Facts, host: Host): Verdict {
+  // The owner turned a refusal of this name down: what stands behind it is still judged.
+  const passed = (id: string): boolean => facts.passed_over !== undefined && facts.passed_over.includes(id);
+  const goesOut = passed(descriptor.id);
   const forge = words(host.fact("setting", "judge.forge_clis"), "judge.forge_clis");
   const rawAllowed = words(host.fact("setting", "judge.outward_allowed"), "judge.outward_allowed");
   const entries = rawAllowed.map(parseOutwardWord);
@@ -1754,7 +1766,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   // The forge CLIs a person could publish through. `call.programs` reads LOCAL commands only: a remote shell's text is
   // read for secrets, not judged here.
   const shell = host.fact("shell.parse");
-  for (const command of shell.commands) {
+  for (const command of goesOut ? [] : shell.commands) {
     if (command.origin === "remote" || !forge.includes(command.program)) continue;
     const args = verbFirst(command.args);
     const texts = args.map((w) => w.text);
@@ -1998,7 +2010,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   const unknown = new Set(list.unknown ?? []);
   const visibilityRefusal = (slug: string, detail?: string | null): Verdict | null => {
     const key = slug.toLowerCase();
-    if (known.has(key)) return publicSays("pushes to " + slug + ", which is public", detail);
+    if (known.has(key)) return adding(publicSays("pushes to " + slug + ", which is public", detail), PUSH_CARD_ADVICE);
     if (typeof list.unread === "string") return unreadList(slug, list.unread);
     if (unknown.has(key)) return untold("whether " + slug + " is public cannot be told: the visibility cache has no " +
       "current private check for it. Wait for the registry refresh or report it to your lead.");
@@ -2007,7 +2019,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   let unsure = false;
   const dark: Verdict[] = [];
   const preCfg = preVerbConfigCheck(shell.commands, (slug) => visibilityRefusal(slug, isPushAllowed(slug, list).detail), (slugLow) => isPushAllowed(slugLow, list).ok);
-  if (preCfg.refuse !== null) return preCfg.refuse;
+  if (preCfg.refuse !== null && !goesOut) return preCfg.refuse;
   if (preCfg.unsure) unsure = true;
   // What the same command writes before each push. Only a command that names such a verb is read for it.
   const edits: Edits = { set: [], renamed: [], moved: [], clones: [], unsure: false };
@@ -2075,14 +2087,14 @@ export function judge(facts: Facts, host: Host): Verdict {
         // From a repository that has no remote at all, nothing can leave the machine: git says so itself, and what stands
         // before the push in the same line (`git add && git commit && git push origin lane`) is kept.
         if (said.remoteless === true && set.length + edits.renamed.length === 0 && addsNoRemote(shell, again())) return null;
-        return unknownRemote(said.unknown[0]);
+        if (!passed(descriptor.id + "/no-such-remote")) return unknownRemote(said.unknown[0]);
       }
       if (said.unsettled) unsure = true;
       if (said.untold !== null && held) dark.push(untold("this command pushes where nobody can tell: " + said.untold + "."));
       for (const slug of said.slugs) goes.add(slug);
     }
     const atomicRelease = releaseAtomicPushTarget(call, edited || preCfg.unsure, moved);
-    for (const slug of goes) {
+    for (const slug of goesOut ? [] : goes) {
       const slugLow = slug.toLowerCase();
       const pushGrant = isPushAllowed(slug, list);
       if (pushGrant.ok) continue;
@@ -2139,7 +2151,7 @@ export function judge(facts: Facts, host: Host): Verdict {
     const refused = (exports ? judged(call, { ...before, ...own }, true) : null) ?? judged(call, own, !exports);
     if (refused !== null) return refused;
   }
-  if (dark.length > 0) return dark[0];
+  if (dark.length > 0 && !goesOut) return dark[0];
   if (unsure) return { kind: "cannot_decide", why: "public_push: a remote the shell has yet to settle" };
   if (unreadPush) return { kind: "cannot_decide", why: "public_push: shell unread (" + unreadDetail(shell) + ")" };
   return ABSTAIN;

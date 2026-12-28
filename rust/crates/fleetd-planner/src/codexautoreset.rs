@@ -25,10 +25,6 @@ const LOCK_POLL: Duration = Duration::from_millis(20);
 #[allow(clippy::type_complexity)]
 pub type Transport = Arc<dyn Fn(&str, &str, Option<&str>, Option<&[u8]>) -> Result<(u16, Vec<u8>), String> + Send + Sync>;
 
-/// The production transport: `curl` with the URL and headers on stdin config.
-pub fn curl() -> Transport {
-    Arc::new(core::curl_send)
-}
 
 /// The explicit opt-in and bounded, finite guard settings, or None when disabled or invalid:
 /// `(reset_floor_s, stagger_s)`.
@@ -204,7 +200,7 @@ pub struct Notice {
     pub text: String,
 }
 
-/// Where a notice goes: one row in the room `proxywatch.outbox_fyi_room` names, and the owner's digest.
+/// Where a notice goes: one row in the `seats` room, and the owner's digest.
 #[allow(clippy::type_complexity)]
 pub struct Sink<'a> {
     pub room: &'a str,
@@ -329,7 +325,7 @@ pub fn evaluate(
     // The pool probe writes codex-pool-budget.json on the full-pass period while this pass runs every
     // minute, so a member whose week sits at/near the soft ceiling — or that a standing stated Codex
     // weekly wall names — is re-read live once per pass before it is judged.
-    let ceiling = k.number("codexbudget.soft_ceiling_pct").unwrap_or(90.0);
+    let ceiling = 90.0;
     let (stated_rows, stated_why) = crate::stated::load_at(&crate::stated::path(root));
     if let Some(why) = stated_why {
         rep.lines.push(format!("the stated-usage ledger did not fully read ({why}): a walled member may go unrefreshed this pass"));

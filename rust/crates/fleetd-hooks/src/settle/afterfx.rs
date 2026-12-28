@@ -18,58 +18,31 @@ use super::{Settlement, EVENTS};
 use crate::effects::ValidatedEffect;
 use crate::Event;
 
-/// `fleetd.after_native_attempts`: failed applies of one journaled settlement before it is given up (`conflict`).
-pub const ATTEMPTS_KEY: &str = "fleetd.after_native_attempts";
+/// Failed applies of one journaled settlement before it is given up (`conflict`).
 const ATTEMPTS_DEFAULT: u64 = 5;
-/// `fleetd.after_native_whole`: the rollback switch — false stages and settles exactly as before the port (in-memory only, no journal, no replay).
-pub const WHOLE_KEY: &str = "fleetd.after_native_whole";
-/// `hooks.afterfx_compact_min_bytes`: minimum journal size and newly appended byte delta before
-/// routine compaction runs (default [`COMPACT_MIN_BYTES`] = 256 KiB).
-pub const COMPACT_MIN_BYTES_KEY: &str = "hooks.afterfx_compact_min_bytes";
-/// `hooks.afterfx_compact_min_interval_s`: minimum seconds between routine growth-triggered
-/// compactions (default [`COMPACT_MIN_INTERVAL`] = 60 s).
-pub const COMPACT_MIN_INTERVAL_KEY: &str = "hooks.afterfx_compact_min_interval_s";
-/// `hooks.afterfx_compact_burst_bytes`: hard burst byte-growth ceiling that triggers compaction
-/// inside the minimum interval (default [`COMPACT_BURST_BYTES`] = 8 MiB).
-pub const COMPACT_BURST_BYTES_KEY: &str = "hooks.afterfx_compact_burst_bytes";
-/// `hooks.afterfx_compact_max_interval_s`: periodic retention-expiry sweep interval in seconds
-/// once retained terminal rows age past `retain_s` (default [`COMPACT_MAX_INTERVAL`] = 300 s).
-pub const COMPACT_MAX_INTERVAL_KEY: &str = "hooks.afterfx_compact_max_interval_s";
-/// `hooks.afterfx_retry_base_backoff_s`: initial exponential backoff in seconds before
-/// `HooksDuty` re-scans `after-effects.jsonl` for a failing retry row (default [`RETRY_BASE_BACKOFF`] = 15 s).
-pub const RETRY_BASE_BACKOFF_KEY: &str = "hooks.afterfx_retry_base_backoff_s";
-/// `hooks.afterfx_retry_max_backoff_s`: maximum exponential backoff in seconds between background
-/// retry scans for persistent failing rows (default [`RETRY_MAX_BACKOFF`] = 60 s).
-pub const RETRY_MAX_BACKOFF_KEY: &str = "hooks.afterfx_retry_max_backoff_s";
+/// Whether this engine journals and replays after-work (in-memory only when false).
+const AFTER_NATIVE_WHOLE: bool = true;
 pub const RETRY_HORIZON_S: f64 = 600.0;
+/// Seconds a finished call stays in `after-effects.jsonl` so a retry of its call id can still find its recorded answer.
+pub const EFFECTS_JOURNAL_RETENTION_S: f64 = 3600.0;
 pub const COMPACT_MIN_BYTES: u64 = 256 * 1024;
-/// Default for [`COMPACT_MIN_INTERVAL_KEY`]: minimum interval between routine growth-triggered
-/// compactions so steady append churn does not repeatedly rewrite retained terminal rows.
+/// Minimum interval between routine growth-triggered compactions so steady append churn does not
+/// repeatedly rewrite retained terminal rows.
 pub const COMPACT_MIN_INTERVAL: Duration = Duration::from_secs(60);
-/// Default for [`COMPACT_MAX_INTERVAL_KEY`]: periodic retention sweep interval once at least one
-/// retained terminal row is old enough to expire past `retain_s`.
+/// Periodic retention sweep interval once at least one retained terminal row is old enough to
+/// expire past `retain_s`.
 pub const COMPACT_MAX_INTERVAL: Duration = Duration::from_secs(300);
-/// Default for [`COMPACT_BURST_BYTES_KEY`]: hard burst safety ceiling (`max(2 * compacted_bytes, this)`)
-/// that triggers early compaction inside the minimum interval.
+/// Hard burst safety ceiling (`max(2 * compacted_bytes, this)`) that triggers early compaction
+/// inside the minimum interval.
 pub const COMPACT_BURST_BYTES: u64 = 8 * 1024 * 1024;
-/// Default for [`RETRY_BASE_BACKOFF_KEY`]: initial backoff before `maybe_drain_afterfx` re-scans
-/// `after-effects.jsonl` for a failing retry row when no external bytes have arrived on disk.
+/// Initial backoff before `maybe_drain_afterfx` re-scans `after-effects.jsonl` for a failing retry
+/// row when no external bytes have arrived on disk.
 pub const RETRY_BASE_BACKOFF: Duration = Duration::from_secs(15);
-/// Default for [`RETRY_MAX_BACKOFF_KEY`]: maximum exponential backoff between background retry
-/// scans for persistent failing rows.
+/// Maximum exponential backoff between background retry scans for persistent failing rows.
 pub const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-fn setting_pos_u64(settings: &BTreeMap<String, Value>, key: &str, default: u64) -> u64 {
-    settings
-        .get(key)
-        .and_then(Value::as_u64)
-        .filter(|&n| n >= 1)
-        .unwrap_or(default)
-}
-
-/// Compaction policy for `after-effects.jsonl`, resolved from live `hooks.afterfx_compact_*`
-/// settings with exact defaults ([`COMPACT_MIN_BYTES`], [`COMPACT_MIN_INTERVAL`],
-/// [`COMPACT_BURST_BYTES`], [`COMPACT_MAX_INTERVAL`]).
+/// Compaction policy for `after-effects.jsonl`, defaulting to ([`COMPACT_MIN_BYTES`],
+/// [`COMPACT_MIN_INTERVAL`], [`COMPACT_BURST_BYTES`], [`COMPACT_MAX_INTERVAL`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactPolicy {
     pub min_bytes: u64,
@@ -90,23 +63,13 @@ impl Default for CompactPolicy {
 }
 
 impl CompactPolicy {
-    /// Resolve from effective settings, clamping `burst_bytes >= min_bytes` and
-    /// `max_interval >= min_interval`.
-    pub fn from_settings(settings: &BTreeMap<String, Value>) -> Self {
-        let min_bytes = setting_pos_u64(settings, COMPACT_MIN_BYTES_KEY, COMPACT_MIN_BYTES);
-        let min_interval_s = setting_pos_u64(
-            settings,
-            COMPACT_MIN_INTERVAL_KEY,
-            COMPACT_MIN_INTERVAL.as_secs(),
-        );
-        let burst_bytes = setting_pos_u64(settings, COMPACT_BURST_BYTES_KEY, COMPACT_BURST_BYTES)
-            .max(min_bytes);
-        let max_interval_s = setting_pos_u64(
-            settings,
-            COMPACT_MAX_INTERVAL_KEY,
-            COMPACT_MAX_INTERVAL.as_secs(),
-        )
-        .max(min_interval_s);
+    /// Construct a policy clamping `burst_bytes >= min_bytes` and `max_interval >= min_interval`.
+    #[cfg(test)]
+    pub(crate) fn new(min_bytes: u64, min_interval_s: u64, burst_bytes: u64, max_interval_s: u64) -> Self {
+        let min_bytes = if min_bytes >= 1 { min_bytes } else { COMPACT_MIN_BYTES };
+        let min_interval_s = if min_interval_s >= 1 { min_interval_s } else { COMPACT_MIN_INTERVAL.as_secs() };
+        let burst_bytes = (if burst_bytes >= 1 { burst_bytes } else { COMPACT_BURST_BYTES }).max(min_bytes);
+        let max_interval_s = (if max_interval_s >= 1 { max_interval_s } else { COMPACT_MAX_INTERVAL.as_secs() }).max(min_interval_s);
         Self {
             min_bytes,
             min_interval: Duration::from_secs(min_interval_s),
@@ -116,9 +79,8 @@ impl CompactPolicy {
     }
 }
 
-/// Retry-scan backoff policy for persistent failing rows in `after-effects.jsonl`, resolved from
-/// live `hooks.afterfx_retry_*` settings with exact defaults ([`RETRY_BASE_BACKOFF`] = 15 s,
-/// [`RETRY_MAX_BACKOFF`] = 60 s).
+/// Retry-scan backoff policy for persistent failing rows in `after-effects.jsonl`, defaulting to
+/// ([`RETRY_BASE_BACKOFF`] = 15 s, [`RETRY_MAX_BACKOFF`] = 60 s).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryBackoffPolicy {
     pub base: Duration,
@@ -135,19 +97,11 @@ impl Default for RetryBackoffPolicy {
 }
 
 impl RetryBackoffPolicy {
-    /// Resolve from effective settings, clamping `max >= base`.
-    pub fn from_settings(settings: &BTreeMap<String, Value>) -> Self {
-        let base_s = setting_pos_u64(
-            settings,
-            RETRY_BASE_BACKOFF_KEY,
-            RETRY_BASE_BACKOFF.as_secs(),
-        );
-        let max_s = setting_pos_u64(
-            settings,
-            RETRY_MAX_BACKOFF_KEY,
-            RETRY_MAX_BACKOFF.as_secs(),
-        )
-        .max(base_s);
+    /// Construct a policy clamping `max >= base`.
+    #[cfg(test)]
+    pub(crate) fn new(base_s: u64, max_s: u64) -> Self {
+        let base_s = if base_s >= 1 { base_s } else { RETRY_BASE_BACKOFF.as_secs() };
+        let max_s = (if max_s >= 1 { max_s } else { RETRY_MAX_BACKOFF.as_secs() }).max(base_s);
         Self {
             base: Duration::from_secs(base_s),
             max: Duration::from_secs(max_s),
@@ -172,25 +126,20 @@ pub fn path(state_root: &Path) -> PathBuf {
     state_root.join(".state").join("rulehost").join("after-effects.jsonl")
 }
 
-/// Whether this engine journals and replays after-work ([`WHOLE_KEY`], on unless set false).
-pub fn owns(settings: &BTreeMap<String, Value>) -> bool {
-    settings.get(WHOLE_KEY).and_then(Value::as_bool).unwrap_or(true)
+/// Whether this engine journals and replays after-work.
+pub fn owns(_settings: &BTreeMap<String, Value>) -> bool {
+    AFTER_NATIVE_WHOLE
 }
 
-pub fn attempts_cap(settings: &BTreeMap<String, Value>) -> u64 {
-    settings
-        .get(ATTEMPTS_KEY)
-        .and_then(Value::as_u64)
-        .filter(|n| *n >= 1)
-        .unwrap_or(ATTEMPTS_DEFAULT)
+/// The apply cap ([`ATTEMPTS_DEFAULT`]).
+pub fn attempts_cap(_settings: &BTreeMap<String, Value>) -> u64 {
+    ATTEMPTS_DEFAULT
 }
 
-pub fn retention_s(settings: &BTreeMap<String, Value>) -> f64 {
-    settings
-        .get(crate::effects::RETENTION_KEY)
-        .and_then(Value::as_f64)
-        .unwrap_or(3600.0)
-        .max(RETRY_HORIZON_S)
+/// The retention a finished key stays journaled: [`EFFECTS_JOURNAL_RETENTION_S`], never under
+/// [`RETRY_HORIZON_S`].
+pub fn retention_s(_settings: &BTreeMap<String, Value>) -> f64 {
+    EFFECTS_JOURNAL_RETENTION_S.max(RETRY_HORIZON_S)
 }
 
 /// One settlement as the journal carries it: every field [`Settlement`] needs to run once, with
@@ -1997,38 +1946,19 @@ mod tests {
     }
 
     #[test]
-    fn compact_and_retry_policies_read_settings_and_clamp_invariants() {
-        let empty = BTreeMap::new();
-        assert_eq!(CompactPolicy::from_settings(&empty), CompactPolicy::default());
-        assert_eq!(RetryBackoffPolicy::from_settings(&empty), RetryBackoffPolicy::default());
-
-        // Non-positive or non-integer values fall back cleanly to defaults.
-        let mut bad = BTreeMap::new();
-        bad.insert(COMPACT_MIN_BYTES_KEY.into(), Value::from(0));
-        bad.insert(COMPACT_MIN_INTERVAL_KEY.into(), Value::from(-5));
-        bad.insert(COMPACT_BURST_BYTES_KEY.into(), Value::from("nope"));
-        bad.insert(COMPACT_MAX_INTERVAL_KEY.into(), Value::Null);
-        bad.insert(RETRY_BASE_BACKOFF_KEY.into(), Value::from(0));
-        bad.insert(RETRY_MAX_BACKOFF_KEY.into(), Value::from(false));
-        assert_eq!(CompactPolicy::from_settings(&bad), CompactPolicy::default());
-        assert_eq!(RetryBackoffPolicy::from_settings(&bad), RetryBackoffPolicy::default());
+    fn compact_and_retry_policies_clamp_invariants() {
+        assert_eq!(CompactPolicy::new(0, 0, 0, 0), CompactPolicy::default());
+        assert_eq!(RetryBackoffPolicy::new(0, 0), RetryBackoffPolicy::default());
 
         // Custom values with inverted bounds clamp safely: burst >= min_bytes,
         // max_interval >= min_interval, retry.max >= retry.base.
-        let mut inverted = BTreeMap::new();
-        inverted.insert(COMPACT_MIN_BYTES_KEY.into(), Value::from(100_000u64));
-        inverted.insert(COMPACT_BURST_BYTES_KEY.into(), Value::from(40_000u64));
-        inverted.insert(COMPACT_MIN_INTERVAL_KEY.into(), Value::from(90u64));
-        inverted.insert(COMPACT_MAX_INTERVAL_KEY.into(), Value::from(30u64));
-        inverted.insert(RETRY_BASE_BACKOFF_KEY.into(), Value::from(45u64));
-        inverted.insert(RETRY_MAX_BACKOFF_KEY.into(), Value::from(10u64));
-        let cp = CompactPolicy::from_settings(&inverted);
+        let cp = CompactPolicy::new(100_000, 90, 40_000, 30);
         assert_eq!(cp.min_bytes, 100_000);
         assert_eq!(cp.burst_bytes, 100_000);
         assert_eq!(cp.min_interval, Duration::from_secs(90));
         assert_eq!(cp.max_interval, Duration::from_secs(90));
 
-        let rp = RetryBackoffPolicy::from_settings(&inverted);
+        let rp = RetryBackoffPolicy::new(45, 10);
         assert_eq!(rp.base, Duration::from_secs(45));
         assert_eq!(rp.max, Duration::from_secs(45));
         assert_eq!(rp.arm_backoff(None), Duration::from_secs(45));
@@ -2036,18 +1966,13 @@ mod tests {
     }
 
     #[test]
-    fn compact_due_with_policy_honors_custom_bytes_intervals_and_burst_settings() {
+    fn compact_due_with_policy_honors_custom_bytes_intervals_and_burst() {
         let dir = std::env::temp_dir().join(format!("afterfx-policy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = path(&dir);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
 
-        let mut settings = BTreeMap::new();
-        settings.insert(COMPACT_MIN_BYTES_KEY.into(), Value::from(8 * 1024u64));
-        settings.insert(COMPACT_MIN_INTERVAL_KEY.into(), Value::from(10u64));
-        settings.insert(COMPACT_BURST_BYTES_KEY.into(), Value::from(32 * 1024u64));
-        settings.insert(COMPACT_MAX_INTERVAL_KEY.into(), Value::from(25u64));
-        let policy = CompactPolicy::from_settings(&settings);
+        let policy = CompactPolicy::new(8 * 1024, 10, 32 * 1024, 25);
 
         let t0 = Instant::now();
         let e0 = 50_000.0;

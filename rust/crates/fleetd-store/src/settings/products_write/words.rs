@@ -78,7 +78,7 @@ impl Product {
                 _ => Value::Array(words.into_iter().map(Value::Str).collect()),
             };
             let opts = SetOpts { because, follow_default: true, expected_version: Some(version), ends_elsewhere: true, ..SetOpts::default() };
-            let wrote = self.set_key_inner(key, value, who, &opts, &|_| Ok(()), Some(Expected::Standing(&standing)));
+            let wrote = self.set_key_inner(key, value, who, &opts, super::WriteAdmit { key: &|_| Ok(()), value: None }, Some(Expected::Standing(&standing)));
             match wrote.unwrap_or_else(WriteErr::into_result) {
                 WriteResult::Wrote { rc: 0, .. } => return Ok(true),
                 WriteResult::Unchanged(_) => return Ok(false),
@@ -182,18 +182,27 @@ impl Product {
         let until = opts.until.filter(|u| !u.trim().is_empty());
         let end = timed::view(&doc, canon, now).until;
         let mut endless: Vec<&String> = Vec::new();
-        if let (None, Some((prior, _))) = (until, timed::live_restore(&doc, canon, now)) {
+        let mut moved_end: Vec<&String> = Vec::new();
+        if let Some((prior, _)) = timed::live_restore(&doc, canon, now) {
             let after = prior.as_ref().map_or_else(|| strs(&beneath), &reads);
-            endless.extend(had.iter().filter(|w| has.contains(w) && !after.contains(w)));
+            let timed_kept = had.iter().filter(|w| has.contains(w) && !after.contains(w));
+            match until {
+                None => endless.extend(timed_kept),
+                Some(asked) if end.as_deref().is_some_and(|e| {
+                    matches!((timed::parse_until(asked, now), timed::parse_until(e, now)), (Ok((a, _)), Ok((b, _))) if a != b)
+                }) => moved_end.extend(timed_kept),
+                Some(_) => {}
+            }
         }
-        if lost.is_empty() && endless.is_empty() {
+        if lost.is_empty() && endless.is_empty() && moved_end.is_empty() {
             return Ok(());
         }
         let by = self.word_writers(canon, opts.project);
         let others = |w: &&String| by.get(*w).is_some_and(|a| a != who);
         lost.retain(others);
         endless.retain(others);
-        if lost.is_empty() && endless.is_empty() {
+        moved_end.retain(others);
+        if lost.is_empty() && endless.is_empty() && moved_end.is_empty() {
             return Ok(());
         }
         let named = |words: &[&String]| words.iter().map(|w| format!("{w} (set by {})", by.get(*w).map_or("", String::as_str))).collect::<Vec<_>>().join(", ");
@@ -203,6 +212,9 @@ impl Product {
         }
         if !endless.is_empty() {
             harm.push(format!("take the end off {}", named(&endless)));
+        }
+        if !moved_end.is_empty() {
+            harm.push(format!("move the end of {}", named(&moved_end)));
         }
         let fresh: Vec<&String> = has.iter().filter(|w| !had.contains(w)).collect();
         let (flag, words) = if fresh.is_empty() { ("--drop", &lost) } else { ("--add", &fresh) };

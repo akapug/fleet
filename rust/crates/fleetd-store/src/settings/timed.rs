@@ -33,7 +33,7 @@ fn parse_until_pyjson(v: &Value) -> Option<f64> {
 
 use fleetd_infra::pyjson::truthy as py_truthy;
 
-fn restore_prior_pyjson(rec: &Value) -> Option<Value> {
+pub(super) fn restore_prior_pyjson(rec: &Value) -> Option<Value> {
     if let Some(pp) = rec.get("prior_present") {
         return py_truthy(pp).then(|| rec.get("prior").cloned().unwrap_or(Value::Null));
     }

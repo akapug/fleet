@@ -37,6 +37,7 @@ impl Ledger {
         let clock = UtcTimestamp::now().ok_or("no clock")?;
         let mut now = until_view(doc.as_object().ok_or("the settings are no object")?, clock.as_unix_f64());
         now.retain(|key, _| LISTS.contains(&key.as_str()));
+        fleetd_infra::settings_keyed::merge_shipped(&mut now, fleetd_infra::settings_read::shipped_fleet_json());
         Ok(Enrolment { now, changes: self.changes(&global.join(CHANGES)).map_err(|e| format!("the settings history: {e}"))? })
     }
 

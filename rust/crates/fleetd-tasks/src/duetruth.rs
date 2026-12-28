@@ -1,8 +1,3 @@
-//! Every dated row is compared with what really happened. A close (`fab task close`, `observed --close`) stamps
-//! `due_truth` on the record: `given` the due epoch the row carried, `taken_s` created→stamp, and `verdict` —
-//! `early` under half the given window, `kept` on or before the date, `late` past it. A LATE close must name one `--cause` of [`CAUSES`] or it is refused: the short list is the
-//! criterion's own (waited for a person, a machine, the land line, a red, never started, wrong guess). And
-//! `fab task add` offers the median of the owner's last closed rows as the date ([`offer`]).
 
 use crate::record::{f, s, Row};
 use serde_json::{json, Map, Value};
@@ -53,8 +48,8 @@ pub fn of(row: &Row, at: f64, cause: Option<&str>) -> Option<Value> {
     Some(Value::Object(truth))
 }
 
-/// Whether closing `row` at `at` lands late with no cause named: the close is refused until `--cause` says why.
-pub fn owes_cause(row: &Row, at: f64) -> bool {
+/// Whether closing `row` at `at` lands late.
+pub fn is_late(row: &Row, at: f64) -> bool {
     let Some(due) = f(row, "due").filter(|d| d.is_finite()) else { return false };
     let created = f(row, "created").filter(|c| c.is_finite()).unwrap_or(at);
     verdict(created, due, at) == "late"

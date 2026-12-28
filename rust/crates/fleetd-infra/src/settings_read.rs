@@ -28,6 +28,12 @@ pub fn shipped_fleet_json() -> &'static str {
     crate::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
 }
 
+/// The shipped fab catalog JSON text, compiled in on release / `text-compiled-in` builds and read once per process
+/// from the source tree in debug builds.
+pub fn shipped_fab_json() -> &'static str {
+    crate::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fab.json"))
+}
+
 fn spec_catalog_entries(product: Product) -> &'static BTreeMap<String, Value> {
     static FLEET: OnceLock<BTreeMap<String, Value>> = OnceLock::new();
     static FAB: OnceLock<BTreeMap<String, Value>> = OnceLock::new();
@@ -51,12 +57,36 @@ pub fn fleet_row(key: &str) -> Option<&'static Value> {
         .or_else(|| spec_catalog_entries(Product::Fleet).get(key))
 }
 
+/// `key`'s shipped fab catalog row (`shipped_fab.json`, falling back to `settings_spec::shipped_specs(Fab)`).
+pub fn fab_row(key: &str) -> Option<&'static Value> {
+    crate::json::compiled_in(shipped_fab_json())["keys"]
+        .get(key)
+        .or_else(|| spec_catalog_entries(Product::Fab).get(key))
+}
+
+/// Why the shipped fab catalog retired `key` (its `retired` map); None: it did not.
+pub fn fab_retired_why(key: &str) -> Option<&'static str> {
+    crate::json::compiled_in(shipped_fab_json())["retired"].get(key).and_then(Value::as_str)
+}
+
 /// `key`'s shipped fleet default; `Value::Null` for a key the catalog does not hold.
 pub fn fleet_default(key: &str) -> Value {
     fleet_row(key)
         .and_then(|r| r.get("default"))
         .cloned()
         .unwrap_or(Value::Null)
+}
+
+/// `key`'s shipped fab default; `Value::Null` for a key the catalog does not hold.
+pub fn fab_default(key: &str) -> Value {
+    fab_row(key)
+        .and_then(|r| r.get("default"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+pub fn fab_default_text(key: &str) -> String {
+    fab_default(key).as_str().unwrap_or_default().to_owned()
 }
 
 fn as_i64_val(v: &Value) -> Option<i64> {
@@ -434,7 +464,7 @@ mod tests {
 
     #[test]
     fn reads_shipped_catalog_and_spec_only_defaults_without_second_copy() {
-        assert_eq!(fleet_default_i64("handoff.tail_bytes"), 524_288);
+        assert_eq!(fleet_default_i64("compaction.carry_max_pct"), 40);
         assert_eq!(fleet_default_text("planner.front_seats_dir"), "fleetd-front/seats");
         assert_eq!(fleet_default_text("planner.seats_dir"), "seats");
         assert_eq!(fleet_default_u64("servicetier.slice_cpu_weight"), 100);
@@ -458,7 +488,7 @@ mod tests {
         let broken = ShippedSettings::load(&dir);
         assert!(broken.broken().is_some());
         assert!(!off_if_unread(broken.broken().is_none().then(|| broken.bool("bones.outbound.enabled"))));
-        assert_eq!(off_if_unread(broken.broken().is_none().then(|| broken.int("handoff.tail_bytes"))), 0);
+        assert_eq!(off_if_unread(broken.broken().is_none().then(|| broken.int("compaction.carry_max_pct"))), 0);
         assert_eq!(off_if_unread(broken.broken().is_none().then(|| broken.number("bones.outbound.due_min"))), 0.0);
         assert!(!off_if_unread::<bool>(None));
         assert_eq!(off_if_unread::<usize>(None), 0);

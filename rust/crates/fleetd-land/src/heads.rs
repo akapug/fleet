@@ -28,7 +28,7 @@ const WATCH_QUIET_S: f64 = 600.0;
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// A commit pushed on main past the landing engine (`land-watch` / `past`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PastPush {
     pub at_ms: u64,
     pub commit: String,
@@ -126,9 +126,15 @@ impl Default for CachedHeads {
 /// Slim watch-only fold kept in [`watch_cache`]: retains only the fields [`show_watch`] reads, avoiding
 /// duplicating `lifecycle`, `failed`, `verdicts`, `order`/`seen`/`rounds`, `builds`, `scans`, `names`,
 /// `areas`, `unanswered`, `pace`, and `open` beside [`heads_cache`].
+#[derive(serde::Serialize, serde::Deserialize)]
 struct WatchHeads {
+    /// Fresh per process: a fold resumed from a checkpoint gets a new one on load, never the writer's.
+    #[serde(skip)]
     generation: u64,
     next_seq: u64,
+    /// The log offset the checkpoint beside it was last written or loaded through; 0 while none stands.
+    #[serde(skip)]
+    ckpt_to: u64,
     passed: Strange,
     catalog: Catalog,
     asked_by_id: HashMap<ChangeId, Change>,
@@ -145,6 +151,8 @@ struct WatchHeads {
     quiet: Vec<(u64, u64)>,
     behind_round: Option<(u64, behind::Tally, Ended)>,
     behind_due_streak: u64,
+    #[serde(default)]
+    behind_parts_incomplete: Option<PartsIncomplete>,
     behind_wait: Option<String>,
     behind_own: bool,
     lints: crate::lints::Lints,
@@ -155,11 +163,31 @@ struct WatchHeads {
     speed: crate::speed::SpeedState,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PartsIncomplete {
+    /// When its first beat was written, so a spell says since when and keys one line of its own.
+    at_ms: u64,
+    /// How many rounds in a row its parts listing came incomplete.
+    rounds: u64,
+    /// The words of its newest beat: the commit it ran on, its job and the reason that job ended before its
+    /// list. The same round read again is no new round, so the round it came from is held beside the words.
+    words: String,
+    /// The `behind` round the newest beat came from. A beat of another round is the next round of the spell;
+    /// one of this same round read again only restates it.
+    round: u64,
+}
+
+/// Whether the commit a beat names is the commit `commit`: the beat says `parts listing incomplete on COMMIT (`.
+fn same_commit(words: &str, commit: &str) -> bool {
+    words.strip_prefix(behind::INCOMPLETE).and_then(|rest| rest.split_once(' ')).is_some_and(|(c, _)| c == commit)
+}
+
 impl Default for WatchHeads {
     fn default() -> Self {
         Self {
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             next_seq: 1,
+            ckpt_to: 0,
             passed: Strange::new(),
             catalog: Catalog::default(),
             asked_by_id: HashMap::new(),
@@ -175,6 +203,7 @@ impl Default for WatchHeads {
             quiet: Vec::new(),
             behind_round: None,
             behind_due_streak: 0,
+            behind_parts_incomplete: None,
             behind_wait: None,
             behind_own: false,
             lints: crate::lints::Lints::default(),
@@ -214,7 +243,7 @@ impl WatchHeads {
             }
         }
         self.last_at_ms = Some(entry.at_ms);
-        if let Event::Beat { part, did, ended, .. } = &entry.event {
+        if let Event::Beat { part, round, did, ended, .. } = &entry.event {
             if part == behind::PART {
                 if did == behind::OWN || did == behind::OWN_BEFORE {
                     self.behind_own = true;
@@ -227,7 +256,11 @@ impl WatchHeads {
                         // `due` is not that: a round that answered all it asked can still hold `due` tests (reds
                         // waiting for their green, what became due meanwhile), and saying "time limit" there is false.
                         self.behind_due_streak = if ended.answered < ended.asked { self.behind_due_streak.saturating_add(1) } else { 0 };
+                        let whole = t.whole();
                         self.behind_round = Some((entry.at_ms, t, *ended));
+                        if whole && self.behind_parts_incomplete.as_ref().is_none_or(|held| *round > held.round) {
+                            self.behind_parts_incomplete = None;
+                        }
                     }
                 }
                 if did.starts_with(behind::WAIT) {
@@ -235,7 +268,20 @@ impl WatchHeads {
                 } else {
                     self.behind_wait = None;
                 }
+                if did.starts_with(behind::INCOMPLETE) {
+                    let held = self.behind_parts_incomplete.take();
+                    self.behind_parts_incomplete = Some(match held {
+                        // The same round read again is no new round, whatever commit it names; a newer one is the
+                        // next round of the spell.
+                        Some(held) if held.round == *round => held,
+                        Some(held) => PartsIncomplete { at_ms: held.at_ms, rounds: held.rounds + 1, words: did.clone(), round: *round },
+                        None => PartsIncomplete { at_ms: entry.at_ms, rounds: 1, words: did.clone(), round: *round },
+                    });
+                }
             }
+        }
+        if let Event::Listed { place, .. } = &entry.event {
+            self.behind_parts_incomplete = self.behind_parts_incomplete.take().filter(|held| !same_commit(&held.words, place.commit.as_str()));
         }
         self.lints.read(one);
         self.now.take(&entry);
@@ -602,12 +648,90 @@ fn scan_delta<S: FoldDelta>(path: &Path, file: &mut File, read_to: &mut u64, sta
     Ok(())
 }
 
+/// The first line of a watch scan checkpoint's payload: the byte probes that prove the log's prefix at the offset the folded state below was read through, and `built`, the build whose fold rules made that state.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WatchCkptHead {
+    v: u32,
+    built: String,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+const WATCH_CKPT_MIN: u64 = 16 << 20;
+
+/// The folded watch state `path`'s checkpoint beside it holds for a cold start, when the checkpoint's cursor still names the file and its probes still prove the prefix the state was folded through — the same proof [`IncrementalCache`] demands of its own cursor.
+fn load_watch_ckpt(path: &Path, file: &mut File) -> Option<(u64, WatchHeads)> {
+    let (offset, payload) = log::scan_ckpt_at(&log::watch_checkpoint(path), path, file)?;
+    let (eol, rest) = payload.iter().position(|b| *b == b'\n').map(|i| (i, &payload[i + 1..]))?;
+    let head: WatchCkptHead = serde_json::from_slice(&payload[..eol]).ok()?;
+    if head.v != 1 || head.built != crate::engine::built_from() || head.built == "unknown" {
+        return None;
+    }
+    let (probes_head, probes_tail) = log::read_probes(file, offset).ok()?;
+    if head.head != probes_head || head.tail != probes_tail {
+        return None;
+    }
+    let mut state: WatchHeads = serde_json::from_slice(rest).ok()?;
+    if !state.passed.is_empty() || state.next_seq == 0 {
+        return None;
+    }
+    state.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    state.ckpt_to = offset;
+    Some((offset, state))
+}
+
+/// Writes the checkpoint beside `path` once the scan has gone `WATCH_CKPT_MIN` past the offset the last one
+/// was written or loaded through, and moves `state.ckpt_to` whether the write stood or not, so a failing
+/// disk is asked once per `WATCH_CKPT_MIN` of growth, not once a call. A scan that met a kind it cannot name
+/// writes none. A checkpoint that cannot be written costs the next boot a whole read, never a wrong watch.
+fn save_watch_ckpt(path: &Path, file: &mut File, read_to: u64, state: &mut WatchHeads) {
+    if !state.passed.is_empty() || read_to < WATCH_CKPT_MIN || read_to.saturating_sub(state.ckpt_to) < WATCH_CKPT_MIN {
+        return;
+    }
+    state.ckpt_to = read_to;
+    let written = (|| -> Result<(), String> {
+        let (probes_head, probes_tail) = log::read_probes(file, read_to).map_err(|e| e.to_string())?;
+        let head = WatchCkptHead { v: 1, built: crate::engine::built_from(), head: probes_head, tail: probes_tail };
+        let payload = log::scan_ckpt_payload(&head, std::slice::from_ref(state))?;
+        log::save_scan_ckpt_at(&log::watch_checkpoint(path), path, file, read_to, "fleetd-land::heads::watch", &payload)
+    })();
+    if let Err(why) = written {
+        eprintln!("{}: its scan checkpoint is not written: {why}", path.display());
+    }
+}
+
+fn scan_watch(path: &Path, file: &mut File, read_to: &mut u64, state: &mut WatchHeads) -> Result<(), Fault> {
+    // `read_to` is 0 only while this state has folded nothing: a fresh cursor, or an append onto a log
+    // nothing had been read of yet. A checkpoint then stands in for a fold that saw no rows, never one
+    // already in flight.
+    if *read_to == 0 {
+        if let Some((offset, folded)) = load_watch_ckpt(path, file) {
+            *read_to = offset;
+            *state = folded;
+        }
+    }
+    scan_delta(path, file, read_to, state)?;
+    save_watch_ckpt(path, file, *read_to, state);
+    Ok(())
+}
+
 pub const USAGE: &str = "usage: fleet land heads [--whole-green] [PROJECT|LOG|SETTINGS.json]\nThe head; who was named to go out and is still on main; the changes asked and not answered; every red test with the changes that can be behind it. PROJECT is this folder's when none is named; SETTINGS.json is the standing runner's: it names the log. --whole-green prints only the full sha of the newest head whose last round of tests answered all of them with none red, and exits 1 when no head's last round stands so. Reads only.";
 
 /// What `fleet land heads` reads where nothing is named: the settings of a project there, else its log alone.
 pub fn of(dir: &Path, project: &str) -> PathBuf {
     let settings = dir.join(format!("{project}.json"));
     if settings.is_file() { settings } else { dir.join(format!("{project}.jsonl")) }
+}
+
+/// [`of`] for a name a person typed: one that has no log here is told which have, for a wrong name is no project where nothing landed.
+pub fn of_named(dir: &Path, project: &str) -> Result<PathBuf, Fault> {
+    let from = of(dir, project);
+    if from.is_file() { return Ok(from); }
+    // fail-open-allow: a folder that does not read names nobody, and the refusal stands without the names
+    let mut here: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".jsonl")?.to_owned())).filter(|n| !n.contains('.')).collect();
+    here.sort();
+    Err(Fault(format!("no landing log of {project} here: no project has that name, or nothing of it has landed yet. The ones that have one: {}", here.join(", "))))
 }
 
 /// The log a `heads` word reads, named directly or through a standing runner's settings file.
@@ -733,6 +857,8 @@ pub fn with_lifecycle<T>(log: &Path, strict: bool, f: impl FnOnce(&[Entry]) -> T
 /// The reds of a log, and the rows they are told from.
 pub struct Told {
     pub open: Vec<OpenRed>,
+    /// The changes somebody named to go out that are on main still.
+    pub going: Vec<ChangeId>,
     /// What [`with_lifecycle`] gives, with the failed answers among it, in the log's order.
     pub rows: Vec<Entry>,
     /// The number of the next entry: the same one as before says that nothing new is there.
@@ -751,7 +877,7 @@ pub fn told(log: &Path, seen: Option<u64>) -> Result<Option<Told>, Fault> {
             (seen != Some(state.told_seq)).then(|| {
                 let mut rows: Vec<Entry> = state.lifecycle.iter().chain(&state.failed).cloned().collect();
                 rows.sort_by_key(|e| e.seq);
-                Told { open: state.reds.open(), rows, next_seq: state.told_seq, strange: log::say(&state.passed) }
+                Told { open: state.reds.open(), going: state.bad.named().keys().cloned().collect(), rows, next_seq: state.told_seq, strange: log::say(&state.passed) }
             })
         },
     )
@@ -797,6 +923,7 @@ pub struct WatchShown {
     pub head_stand: Option<crate::answered::Stand>,
     pub round: Option<(u64, behind::Tally, Ended)>,
     pub round_due_streak: u64,
+    pub round_parts_incomplete: Option<(u64, u64, String)>,
     pub round_lag: RoundLag,
     pub behind_wait: Option<String>,
     pub strange: Option<String>,
@@ -821,7 +948,7 @@ pub fn show_watch(
 ) -> Result<Option<(Vec<String>, Vec<watch::Silent>)>, Fault> {
     watch_cache().read(
         log,
-        |file, read_to, state| scan_delta(log, file, read_to, state),
+        |file, read_to, state| scan_watch(log, file, read_to, state),
         |state| {
             let anew = shown.generation != state.generation;
             if anew || shown.next_seq != state.next_seq {
@@ -835,7 +962,7 @@ pub fn show_watch(
                 };
                 shown.red_lint = state.lints.red_owned();
                 shown.landed = state.lands.landed.clone();
-                shown.waits = state.lands.waits().map(|(b, at)| (b.to_owned(), at)).collect();
+                shown.waits = state.lands.waits().map(|(b, _, at)| (b.to_owned(), at)).collect();
                 shown.past = state.past_pushes.clone();
                 shown.from = state.first_at_ms;
                 shown.to = state.last_at_ms.unwrap_or(0);
@@ -844,6 +971,7 @@ pub fn show_watch(
                 shown.head_stand = state.now.stand();
                 shown.round = state.behind_round.clone();
                 shown.round_due_streak = state.behind_due_streak;
+                shown.round_parts_incomplete = state.behind_parts_incomplete.as_ref().map(|h| (h.at_ms, h.rounds, h.words.clone()));
                 shown.round_lag = state.round_lag();
                 shown.behind_wait = state.behind_wait.clone();
                 shown.strange = log::say(&state.passed);
@@ -859,6 +987,19 @@ pub fn show_watch(
     )
 }
 
+/// The tests currently open-red on main in `log`, read from the same [`watch_cache`] that
+/// [`show_watch`] and `fleet q main` read. Returns an empty list when the log file does not exist.
+pub fn open_reds_of(log: &Path) -> Result<Vec<OpenRed>, Fault> {
+    if matches!(log.try_exists(), Ok(false)) {
+        return Ok(Vec::new());
+    }
+    watch_cache().read(
+        log,
+        |file, read_to, state| scan_watch(log, file, read_to, state),
+        |state| state.reds.open(),
+    )
+}
+
 /// The rows the unread count reads: who has a change in hand, who read what, what landed and what a reader found clean.
 #[derive(Default)]
 struct CachedUnread {
@@ -867,7 +1008,11 @@ struct CachedUnread {
     /// Lines that were decoded. A log is mostly lists and answers of tests, and those are passed over unread.
     decoded: u64,
     passed: log::Strange,
+    /// The log offset a scan checkpoint beside it was last written or loaded through; 0 while none stands.
+    ckpt_to: u64,
 }
+
+const UNREAD_CKPT_MIN: u64 = 4 << 20;
 
 /// The kinds no reader of [`unread_entries`] looks at. A kind that is not here is decoded, so a new one still fails closed.
 const UNREAD_PASSES: [&str; 15] = [
@@ -938,6 +1083,36 @@ fn landed_of(line: &[u8]) -> Result<(u64, Option<Entry>), String> {
     Ok((seq, Some(Entry::new(seq, at_ms, Event::Landed(landed)))))
 }
 
+/// What was handed in, landed and went out, oldest first, for one who asks where a change stands. A day's log is
+/// mostly the answers of tests: a line is decoded only where its kind is one of these.
+pub fn landings(path: &Path) -> Result<Vec<Entry>, Fault> {
+    let fault = |e: String| Fault(format!("{}: {e}", path.display()));
+    let mut from = BufReader::with_capacity(log::SCAN_BUF_BYTES, File::open(path).map_err(|e| fault(e.to_string()))?); // fail-open-allow: the error goes out with the path
+    let (mut line, mut rows, mut passed, none) = (Vec::new(), Vec::new(), Strange::new(), log::Catalog::default());
+    loop {
+        line.clear();
+        from.read_until(b'\n', &mut line).map_err(|e| fault(e.to_string()))?;
+        if line.last() != Some(&b'\n') {
+            return Ok(rows);
+        }
+        let decoded = match head_of(&line) {
+            Some((_, "landed")) => landed_of(&line),
+            Some((_, "asked" | "taken_out")) => log::whole(&line, &none, &mut |kind| log::pass(&mut passed, kind)),
+            _ => continue,
+        };
+        rows.extend(decoded.map_err(fault)?.1);
+    }
+}
+
+/// The red tests of a log, and whether a test has answered on one of these commits: from the fold that is kept on disk.
+pub fn behind(log: &Path, commits: &[Oid]) -> Result<(Vec<OpenRed>, bool), Fault> {
+    watch_cache().read(
+        log,
+        |file, read_to, state| scan_watch(log, file, read_to, state),
+        |state| (state.reds.open(), commits.iter().any(|c| state.reds.judged(c))),
+    )
+}
+
 fn wanted_unread(event: &Event) -> bool {
     match event {
         Event::Reading { .. } | Event::ReadingOver { .. } | Event::ReadAfter { .. } | Event::Read { .. } | Event::Landed(_) => true,
@@ -946,16 +1121,99 @@ fn wanted_unread(event: &Event) -> bool {
     }
 }
 
+/// The first line of an unread scan checkpoint's payload: the byte probes that prove the log's head, `built`, the build whose row selection made the state below, and the counts the scan had reached.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UnreadCkptHead {
+    v: u32,
+    #[serde(default)]
+    built: String,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    lines: u64,
+    decoded: u64,
+    passed: log::Strange,
+}
+
+struct UnreadCkpt {
+    offset: u64,
+    lines: u64,
+    decoded: u64,
+    rows: Vec<Entry>,
+}
+
+/// The rows a checkpoint beside `log` holds for it, when it still proves the log's head — the checkpoint's own
+/// cursor check plus the same first and last bytes before its offset the in-memory cursor proves. A checkpoint
+/// carrying kinds the scan could not name is refused too: `passed` is this version's verdict on the log, and a
+/// newer binary may know those kinds, so only a whole scan can say. Anything else is no checkpoint, and the
+/// scan reads the log whole: a cache miss, never a wrong count.
+fn load_unread_ckpt(path: &Path, file: &mut File) -> Option<UnreadCkpt> {
+    let (offset, payload) = log::scan_ckpt(path, file)?;
+    let (eol, rest) = payload.iter().position(|b| *b == b'\n').map(|i| (i, &payload[i + 1..]))?;
+    let head: UnreadCkptHead = serde_json::from_slice(&payload[..eol]).ok()?;
+    if head.v != 1 || head.built != crate::engine::built_from() || head.built == "unknown" || !head.passed.is_empty() {
+        return None;
+    }
+    let (probes_head, probes_tail) = log::read_probes(file, offset).ok()?;
+    if head.head != probes_head || head.tail != probes_tail {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut last = 0;
+    for line in rest.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let stamped: log::Stamped = serde_json::from_slice(line).ok()?;
+        if stamped.seq <= last || stamped.seq > head.lines {
+            return None;
+        }
+        last = stamped.seq;
+        rows.push(Entry::new(stamped.seq, stamped.at_ms, stamped.event));
+    }
+    Some(UnreadCkpt { offset, lines: head.lines, decoded: head.decoded, rows })
+}
+
+/// Writes the checkpoint beside `log` once the scan has gone `UNREAD_CKPT_MIN` past the last one written or
+/// loaded, and moves `state.ckpt_to` whether the write stood or not, so a failing disk is asked once per
+/// `UNREAD_CKPT_MIN` of growth, not once a call. A scan that met a kind it cannot name writes none: `passed`
+/// is this version's verdict, and a checkpoint must not pin it past an upgrade — the read errs on it now, and
+/// a whole scan after the upgrade says what the new version knows. A checkpoint that cannot be written costs
+/// the next boot a whole read, never a wrong count.
+fn save_unread_ckpt(path: &Path, file: &mut File, read_to: u64, state: &mut CachedUnread) {
+    if !state.passed.is_empty() || read_to < UNREAD_CKPT_MIN || read_to.saturating_sub(state.ckpt_to) < UNREAD_CKPT_MIN {
+        return;
+    }
+    state.ckpt_to = read_to;
+    let written = (|| -> Result<(), String> {
+        let (probes_head, probes_tail) = log::read_probes(file, read_to).map_err(|e| e.to_string())?;
+        let head = UnreadCkptHead { v: 1, built: crate::engine::built_from(), head: probes_head, tail: probes_tail, lines: state.lines, decoded: state.decoded, passed: state.passed.clone() };
+        let payload = log::scan_ckpt_payload(&head, &state.rows)?;
+        log::save_scan_ckpt(path, file, read_to, "fleetd-land::heads::unread", &payload)
+    })();
+    if let Err(why) = written {
+        eprintln!("{}: its scan checkpoint is not written: {why}", path.display());
+    }
+}
+
 fn scan_unread(path: &Path, file: &mut File, read_to: &mut u64, state: &mut CachedUnread) -> Result<(), Fault> {
     let fault = |e: String| Fault(format!("{}: {e}", path.display()));
+    if *read_to == 0 && state.lines == 0 {
+        if let Some(ck) = load_unread_ckpt(path, &mut *file) {
+            *read_to = ck.offset;
+            state.rows = ck.rows;
+            state.lines = ck.lines;
+            state.decoded = ck.decoded;
+            state.ckpt_to = ck.offset;
+        }
+    }
     file.seek(SeekFrom::Start(*read_to)).map_err(|e| fault(e.to_string()))?;
-    let mut from = BufReader::with_capacity(log::SCAN_BUF_BYTES, file);
+    let mut from = BufReader::with_capacity(log::SCAN_BUF_BYTES, &mut *file);
     let (mut line, none) = (Vec::new(), log::Catalog::default());
     loop {
         line.clear();
         let read = from.read_until(b'\n', &mut line).map_err(|e| fault(e.to_string()))?;
         if line.last() != Some(&b'\n') {
-            return Ok(());
+            break;
         }
         let n = state.lines + 1;
         let head = head_of(&line).filter(|_| !line.contains(&0));
@@ -968,7 +1226,7 @@ fn scan_unread(path: &Path, file: &mut File, read_to: &mut u64, state: &mut Cach
                     _ => log::whole(&line, &none, &mut |kind| log::pass(&mut state.passed, kind)),
                 };
                 match decoded {
-                    Err(_) if line.contains(&0) && log::in_one_write(&mut from) => return Ok(()),
+                    Err(_) if line.contains(&0) && log::in_one_write(&mut from) => break,
                     decoded => decoded.map_err(|e| fault(format!("line {n}: {e}")))?,
                 }
             }
@@ -980,6 +1238,8 @@ fn scan_unread(path: &Path, file: &mut File, read_to: &mut u64, state: &mut Cach
         state.lines = n;
         *read_to += read as u64;
     }
+    save_unread_ckpt(path, file, *read_to, state);
+    Ok(())
 }
 
 /// The unread count's entries of `log` (`Reading`, `ReadingOver`, `ReadAfter`, `Read`, `Landed`, a clean word in a beat),
@@ -999,6 +1259,11 @@ pub(crate) fn unread_entries(log: &Path) -> Result<Vec<Entry>, Fault> {
     )?
 }
 
+/// The newest no that a reader said of this very commit. An `Asked` alone does not say it, and the way in lifts it for a newer commit.
+pub fn no_of(log: &Path, tip: &Oid) -> Result<Option<crate::words::No>, Fault> {
+    Ok(unread_entries(log)?.iter().rev().find_map(|e| if let Event::Beat { did, .. } = &e.event { crate::words::no(did).filter(|no| no.tip == *tip) } else { None }))
+}
+
 /// Reads the landing pace snapshot for `log` at `now_ms` through the shared [`heads_cache`].
 pub(crate) fn pace(log: &Path, now_ms: u64) -> Result<crate::pace::Pace, Fault> {
     let fault = |Fault(e)| Fault(format!("no source: {e}"));
@@ -1015,7 +1280,7 @@ pub(crate) fn pace(log: &Path, now_ms: u64) -> Result<crate::pace::Pace, Fault> 
 pub struct OpenRed {
     pub test: TestId,
     pub first_red: Oid,
-    /// When that run ended.
+    /// When it began: the last answer of the head it is red on, or the run that first turned it red, whichever came first.
     pub since_ms: u64,
     pub last_green: Option<Oid>,
     /// What landed after the last green, up to the first red.
@@ -1040,28 +1305,35 @@ pub(crate) fn open_reds(rows: &[Entry]) -> Vec<OpenRed> {
 }
 
 /// The reds of a log, for whoever follows it: each look gives it only the new rows.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Reds {
     clocks: Clocks,
     /// Every red seen, by its test and first red commit: when its hunt ended last, and how.
+    #[serde(serialize_with = "crate::log::ser_pairs", deserialize_with = "crate::log::de_pairs")]
     ends: BTreeMap<(TestId, Oid), (Ending, u64)>,
     /// The change the last hunt found guilty of a red.
+    #[serde(serialize_with = "crate::log::ser_pairs", deserialize_with = "crate::log::de_pairs")]
     guilty: BTreeMap<(TestId, Oid), ChangeId>,
     /// What kept it on main.
+    #[serde(serialize_with = "crate::log::ser_pairs", deserialize_with = "crate::log::de_pairs")]
     kept_by: BTreeMap<(TestId, Oid), String>,
+    #[serde(serialize_with = "crate::log::ser_pairs", deserialize_with = "crate::log::de_pairs")]
     jobs: BTreeMap<(TestId, Oid), String>,
     landed: Vec<(u64, Oid, ChangeId)>,
     /// The commits a test gave an answer on.
     judged: BTreeSet<Oid>,
     /// When a test that is red now went red.
+    #[serde(serialize_with = "crate::log::ser_pairs", deserialize_with = "crate::log::de_pairs")]
     red: BTreeMap<TestId, u64>,
     /// Most recent first-red onset per test (retained across an immediately preceding revert `Landed` so `TakenOut` still reads it).
+    #[serde(serialize_with = "crate::log::ser_pairs", deserialize_with = "crate::log::de_pairs")]
     last_first_red: BTreeMap<TestId, u64>,
     /// Every red that is over: from when to when.
     mended: Vec<(u64, u64)>,
     /// Each time a red ended with no cause found: the test passed when it was asked, on a commit it also failed on.
     causeless: Vec<(TestId, u64)>,
     /// The commits a test failed on since a hunt of it last ended green.
+    #[serde(serialize_with = "crate::log::ser_pairs", deserialize_with = "crate::log::de_pairs")]
     failed: BTreeMap<TestId, BTreeSet<Oid>>,
     /// Each time it passed on a commit newer than every one it failed on: when, that commit, and the lanes that landed between.
     green_again: Vec<(TestId, u64, Oid, Vec<String>)>,
@@ -1104,6 +1376,7 @@ impl Reds {
                             None => drop(self.guilty.remove(&of)),
                         }
                     }
+                    self.turned(std::slice::from_ref(test), e.at_ms);
                 }
                 Event::Shaky { test, commit } => drop(self.ends.entry((test.clone(), commit.clone())).or_insert((Ending::Unsteady, e.at_ms))),
                 Event::Answered(_) | Event::PassedBatch(_) => e.event.for_each_proof(|Proof { check, answer, place, job, ended_ms, .. }| {
@@ -1248,7 +1521,9 @@ impl Reds {
                 Some(OpenRed {
                     test: test.clone(),
                     first_red: red.commit.clone(),
-                    since_ms: red.at_ms,
+                    // A hunt asks older heads too, and their answers come later: this red began when [Self::red] first saw
+                    // it, not when the answer of the head it hunts from came back.
+                    since_ms: self.red.get(test).copied().unwrap_or(red.at_ms).min(red.at_ms),
                     last_green: green.map(|g| g.commit.clone()),
                     suspects: self.landed.iter().filter(|(seq, ..)| *seq > from && *seq <= red.head).map(|(.., c)| c.clone()).collect(),
                     job: self.jobs.get(&of).cloned().unwrap_or_default(),
@@ -1494,8 +1769,7 @@ mod tests {
                 runner: "node-a".into(),
                 started_ms: at_ms - 100,
                 ended_ms: at_ms,
-                core_ms: 100,
-            }));
+                core_ms: 100, tests_ms: 0 }));
             writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
         };
 
@@ -1583,8 +1857,9 @@ mod tests {
             let mut f = std::fs::File::create(&log_path).unwrap();
             let seed = [
                 Entry::new(1, 1000, Event::Listed { place: place(c1, c0), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into()))], guards: vec![], gone: vec![] }),
+
                 Entry::new(2, 1001, Event::Landed(Landed { chosen: vec![t1.clone()], ..Landed::plain(ChangeId("lane/legacy".into()), "a".into(), place(c1, c0), 900) })),
-                Entry::new(3, 1002, Event::Answered(Proof { check: Check::Test(t1.clone()), place: place(c1, c0), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j1".into(), started_ms: 1001, ended_ms: 1002, core_ms: 10 })),
+                Entry::new(3, 1002, Event::Answered(Proof { check: Check::Test(t1.clone()), place: place(c1, c0), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j1".into(), started_ms: 1001, ended_ms: 1002, core_ms: 10 , tests_ms: 0 })),
             ];
             for e in &seed {
                 writeln!(f, "{}", serde_json::to_string(e).unwrap()).unwrap();
@@ -1890,8 +2165,17 @@ mod tests {
         landed
     }
 
-    fn decoded(log: &Path) -> u64 {
-        unread_cache().read(log, |_, _, _| Ok(()), |state| state.decoded).unwrap()
+    /// The wanted rows counted and the lines the scan decoded for them, both out of ONE hold of the shared
+    /// unread cache. Two reads would let a parallel test's evictions split the pair: the count's read stands,
+    /// the probe's finds the log gone and counts nothing (the flake this cures).
+    fn counted(log: &Path) -> (u64, u64) {
+        unread_cache()
+            .read(
+                log,
+                |file, read_to, state| scan_unread(log, file, read_to, state),
+                |state| (state.rows.len() as u64, state.decoded),
+            )
+            .unwrap()
     }
 
     // danger: stuck: one count decoded every list and answer of a 509 MB log, held the reading the whole fleet shares for
@@ -1901,11 +2185,10 @@ mod tests {
         use std::io::Write as _;
         let (dir, path) = scratch("decodes");
         let landed = a_long_log(&path);
-        let rows = unread_entries(&path).unwrap();
-        assert_eq!((rows.len() as u64, decoded(&path)), (landed, landed));
+        assert_eq!(counted(&path), (landed, landed));
         let read = Entry::new(107_801, 9, Event::Read { tip: Oid::try_from("a".repeat(40)).unwrap(), by: "bob".into(), family: "b".into() });
         writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{}", serde_json::to_string(&read).unwrap()).unwrap();
-        assert_eq!((unread_entries(&path).unwrap().len() as u64, decoded(&path)), (landed + 1, landed + 1), "a second count reads what is new");
+        assert_eq!(counted(&path), (landed + 1, landed + 1), "a second count reads what is new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1933,7 +2216,7 @@ mod tests {
         let commit = Oid::try_from("a".repeat(40)).unwrap();
         let say = |name: &str, job: &str, answer: Answer| {
             let place = crate::kinds::Place { commit: commit.clone(), tree: commit.clone(), parent: commit.clone() };
-            log::Log::append(&log, 1, Event::Answered(Proof { check: Check::Test(id(name)), place, answer, inputs: None, runner: "box".into(), job: job.into(), started_ms: 1, ended_ms: 2, core_ms: 1 })).unwrap();
+            log::Log::append(&log, 1, Event::Answered(Proof { check: Check::Test(id(name)), place, answer, inputs: None, runner: "box".into(), job: job.into(), started_ms: 1, ended_ms: 2, core_ms: 1 , tests_ms: 0 })).unwrap();
         };
         for (name, job, answer) in [("a", "whole", Answer::Passed), ("b", "whole", Answer::Passed), ("a", "part", Answer::Passed), ("c", "part", Answer::Failed)] {
             say(name, job, answer);
@@ -1970,8 +2253,7 @@ mod tests {
         let put = |log: &log::Rows, at: u64, ev: Event| log::Log::append(log, at, ev).unwrap();
         let land = |id: &str, c: char, p: char, undoes: Option<&str>, unread: bool, dangers: BTreeSet<crate::kinds::Danger>| Event::Landed(Landed { touched: crate::kinds::Touched { dangers, ..Default::default() }, undoes: undoes.map(|u| ChangeId(u.into())), unread, ..Landed::plain(ChangeId(id.into()), "ann".into(), pl(c, p), 1) });
         let ans = |t: &TestId, c: char, p: char, answer: Answer, at: u64| Event::Answered(Proof {
-            check: Check::Test(t.clone()), place: pl(c, p), answer, inputs: None, runner: "local".into(), job: format!("j{at}"), started_ms: at, ended_ms: at, core_ms: 1,
-        });
+            check: Check::Test(t.clone()), place: pl(c, p), answer, inputs: None, runner: "local".into(), job: format!("j{at}"), started_ms: at, ended_ms: at, core_ms: 1, tests_ms: 0 });
         let (log, t_out, t_cure, t_flk) = (log::Rows::open(&path).unwrap(), tid("all"), tid("cured"), tid("flake"));
         put(&log, 10, land("init", '1', '1', None, false, BTreeSet::new()));
         put(&log, 11, Event::Listed { place: pl('1', '1'), reads: vec![(t_out.clone(), None), (t_cure.clone(), None), (t_flk.clone(), None)], guards: vec![], gone: vec![] });
@@ -2008,6 +2290,16 @@ mod tests {
         put(&log, 90, land("flagged", '5', '4', None, true, BTreeSet::from([crate::kinds::Danger::Deletes])));
         let s3 = say(&path, 100).unwrap();
         assert!(s3.iter().any(|l| l.contains("RED: what is unread was never counted")), "{s3:?}");
+
+        let t_late = tid("late");
+        put(&log, 110, land("late-cause", '6', '5', None, false, BTreeSet::new()));
+        put(&log, 111, Event::Listed { place: pl('6', '5'), reads: vec![(t_late.clone(), None)], guards: vec![], gone: vec![] });
+        put(&log, 112, ans(&t_late, '6', '5', Answer::Failed, 112));
+        put(&log, 113, Event::Hunted { test: t_late.clone(), first_red: oid('6'), end: Ending::NoAnswer, guilty: None, why: None });
+        put(&log, 900, ans(&t_late, '5', '4', Answer::Failed, 900));
+        let mut late = Reds::default();
+        late.read(&log::Log::after(&log, 0, usize::MAX).unwrap());
+        assert_eq!(late.open()[0].since_ms, 112, "a hunt that asked an older head made the red look younger than it is");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2059,4 +2351,335 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A `Read` entry as the unread-count tests write them.
+    fn unread_read(seq: u64, tip: u64) -> Entry {
+        Entry::new(seq, seq, Event::Read { tip: Oid::try_from(format!("{tip:040x}")).unwrap(), by: "ann".into(), family: "f".into() })
+    }
+
+    /// Past UNREAD_CKPT_MIN of rows no reader wants, two reads among them (seq 100 and 2000).
+    fn write_unread_log(log_path: &Path) {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(log_path).unwrap();
+        let pad = "q".repeat(1400);
+        for seq in 1..=3200u64 {
+            let e = match seq {
+                100 => unread_read(seq, 100),
+                2000 => unread_read(seq, 200),
+                _ => Entry::new(seq, seq, Event::Beat { part: "behind".into(), round: seq, did: pad.clone(), ended: None }),
+            };
+            writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
+        }
+    }
+
+    // danger: lost-data: a scan checkpoint that stales or drops wanted rows leaves the unread count short,
+    // and the seats it nudges never hear what is owed
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unread_entries_resumes_from_its_scan_checkpoint() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("heads-unread-ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("proj.jsonl");
+
+        crate::engine::set_built_from(Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+
+        write_unread_log(&log_path);
+        assert!(std::fs::metadata(&log_path).unwrap().len() > UNREAD_CKPT_MIN);
+        assert_eq!(unread_entries(&log_path).unwrap().len(), 2);
+        assert!(log::scan_checkpoint(&log_path).is_file(), "the scan wrote no checkpoint");
+
+        // One more read lands after the checkpoint.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&unread_read(3201, 300)).unwrap()).unwrap();
+        }
+
+        // Evict the path from the shared cache: HEADS_CACHE_CAP other paths pushed through it after it.
+        for i in 0..HEADS_CACHE_CAP {
+            let _ = unread_entries(&dir.join(format!("gone-{i}.jsonl")));
+        }
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let second = unread_entries(&log_path).unwrap();
+        let spent = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert_eq!(second.len(), 3, "the checkpoint's rows plus the delta's: {second:?}");
+        assert!(second.iter().any(|e| e.seq == 3201), "the appended read was not scanned: {second:?}");
+        assert!(spent < 512 * 1024, "a warm start of a multi-MiB log read {spent} B (must be < 512 KiB)");
+
+        // A rewritten log is shorter than the offset the checkpoint names, so it refuses it and the scan
+        // fails closed on the line it cannot read.
+        std::fs::write(&log_path, "not the log it checkpointed\n").unwrap();
+        assert!(unread_entries(&log_path).is_err());
+        crate::engine::set_built_from(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: lost-data: a checkpoint carrying kinds this version cannot name would fail unread_entries closed
+    // on every call after an upgrade that knows them, until the checkpoint file is deleted
+    #[test]
+    fn unread_ckpt_is_never_written_or_read_over_strange_kinds() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("heads-unread-ckpt-strange-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("proj.jsonl");
+        {
+            let mut f = std::fs::File::create(&log_path).unwrap();
+            let pad = "q".repeat(1400);
+            for seq in 1..=3200u64 {
+                let line = if seq == 7 {
+                    serde_json::json!({"seq": seq, "at_ms": seq, "event": {"mystery_kind": {"x": 1}}}).to_string()
+                } else {
+                    serde_json::to_string(&Entry::new(seq, seq, Event::Beat { part: "behind".into(), round: seq, did: pad.clone(), ended: None })).unwrap()
+                };
+                writeln!(f, "{line}").unwrap();
+            }
+        }
+        assert!(std::fs::metadata(&log_path).unwrap().len() > UNREAD_CKPT_MIN);
+
+        // The scan meets a kind it cannot name: the read fails closed on it, and no checkpoint is written.
+        assert!(unread_entries(&log_path).is_err());
+        assert!(!log::scan_checkpoint(&log_path).is_file(), "a scan over strange kinds wrote a checkpoint");
+
+        // And a checkpoint that does carry them — written by hand, as a buggy or older build might — is refused.
+        let read_to = std::fs::metadata(&log_path).unwrap().len();
+        let mut file = std::fs::File::open(&log_path).unwrap();
+        let (probes_head, probes_tail) = log::read_probes(&mut file, read_to).unwrap();
+        let head = UnreadCkptHead {
+            v: 1,
+            built: crate::engine::built_from(),
+            head: probes_head,
+            tail: probes_tail,
+            lines: 3200,
+            decoded: 0,
+            passed: log::Strange::from([("mystery_kind".to_string(), 1)]),
+        };
+        let payload = log::scan_ckpt_payload(&head, &Vec::<Entry>::new()).unwrap();
+        log::save_scan_ckpt(&log_path, &mut file, read_to, "test", &payload).unwrap();
+        assert!(load_unread_ckpt(&log_path, &mut file).is_none(), "a checkpoint carrying strange kinds loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: lost-data: an unread checkpoint resumed under another build would keep that build's row
+    // selection — `wanted_unread`/`UNREAD_PASSES` are version-dependent — and two builds that cannot name
+    // themselves compare equal, so "unknown" is refused too
+    #[test]
+    fn unread_ckpt_names_its_build() {
+        let dir = std::env::temp_dir().join(format!("heads-unread-ckpt-built-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("proj.jsonl");
+
+        // This process stands in for a named build, so the checkpoint it writes names one too.
+        crate::engine::set_built_from(Some("cccccccccccccccccccccccccccccccccccccccc"));
+        write_unread_log(&log_path);
+        assert!(std::fs::metadata(&log_path).unwrap().len() > UNREAD_CKPT_MIN);
+        let whole = unread_entries(&log_path).unwrap();
+        assert_eq!(whole.len(), 2);
+        assert!(log::scan_checkpoint(&log_path).is_file(), "the scan wrote no checkpoint");
+
+        // Rewrite the checkpoint's head to name `built`, keeping its rows: as a buggy or older build might write.
+        let mut file = std::fs::File::open(&log_path).unwrap();
+        let forge = |file: &mut std::fs::File, built: &str| {
+            let (offset, payload) = log::scan_ckpt(&log_path, file).unwrap();
+            let eol = payload.iter().position(|b| *b == b'\n').unwrap();
+            let mut head: UnreadCkptHead = serde_json::from_slice(&payload[..eol]).unwrap();
+            head.built = built.into();
+            let mut forged = serde_json::to_vec(&head).unwrap();
+            forged.push(b'\n');
+            forged.extend_from_slice(&payload[eol + 1..]);
+            log::save_scan_ckpt(&log_path, file, offset, "test", &forged).unwrap();
+        };
+        // A checkpoint whose head names another build is refused, and the whole read lands on the same rows.
+        forge(&mut file, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        assert!(load_unread_ckpt(&log_path, &mut file).is_none(), "a checkpoint of another build's rows loaded");
+        let mut cold = 0;
+        let mut rescan = CachedUnread::default();
+        scan_unread(&log_path, &mut file, &mut cold, &mut rescan).unwrap();
+        assert_eq!(rescan.rows, whole, "a refused checkpoint's whole read differs");
+
+        // An unknown build cannot vouch for a selection either: two that cannot name themselves compare
+        // equal, so a checkpoint whose build is "unknown" is never taken — even under an unknown reader.
+        crate::engine::set_built_from(Some("unknown"));
+        forge(&mut file, "unknown");
+        assert!(load_unread_ckpt(&log_path, &mut file).is_none(), "a checkpoint whose build is unknown was taken");
+        let mut cold = 0;
+        let mut rescan = CachedUnread::default();
+        scan_unread(&log_path, &mut file, &mut cold, &mut rescan).unwrap();
+        assert_eq!(rescan.rows, whole, "an unknown build's whole read differs");
+        crate::engine::set_built_from(None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: lost-data: a watch resumed from a stale or torn checkpoint would say of main what it never read
+    #[test]
+    fn watch_resumes_from_its_scan_checkpoint() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("heads-watch-ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("proj.jsonl");
+        let oid = |s: &str| Oid::try_from(s.to_owned()).unwrap();
+        let place = |commit: &str, parent: &str| Place {
+            commit: oid(commit),
+            tree: oid("2222222222222222222222222222222222222222"),
+            parent: oid(parent),
+        };
+        let test_id = TestId::try_from(["part".into(), "prog".into(), "unit".into()]).unwrap();
+        let write_land = |f: &mut std::fs::File, seq: u64, at_ms: u64, lane: &str, commit: &str, parent: &str| {
+            let e = Entry::new(seq, at_ms, Event::Landed(Landed { chosen: Vec::new(), waited: Vec::new(), ..Landed::plain(ChangeId(lane.into()), "seat-a".into(), place(commit, parent), at_ms - 500) }));
+            writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
+        };
+        let write_ans = |f: &mut std::fs::File, seq: u64, at_ms: u64, commit: &str, parent: &str, answer: Answer| {
+            let e = Entry::new(seq, at_ms, Event::Answered(Proof {
+                check: Check::Test(test_id.clone()),
+                answer,
+                place: place(commit, parent),
+                inputs: None,
+                job: format!("job_{seq}"),
+                runner: "node-a".into(),
+                started_ms: at_ms - 100,
+                ended_ms: at_ms,
+                core_ms: 100, tests_ms: 0 }));
+            writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
+        };
+        let (c1, c2, c3, c4, p0) = (
+            "1111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222",
+            "3333333333333333333333333333333333333333",
+            "4444444444444444444444444444444444444444",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        {
+            let mut f = std::fs::File::create(&log_path).unwrap();
+            let pad = "q".repeat(1400);
+            for seq in 1..=12000u64 {
+                match seq {
+                    4000 => write_land(&mut f, seq, seq * 1000, "lane/a", c1, p0),
+                    4001 => write_ans(&mut f, seq, seq * 1000, c1, p0, Answer::Passed),
+                    8000 => write_land(&mut f, seq, seq * 1000, "lane/b", c2, c1),
+                    8001 => write_ans(&mut f, seq, seq * 1000, c2, c1, Answer::Failed),
+                    11000 => write_land(&mut f, seq, seq * 1000, "lane/c", c3, c2),
+                    11001 => write_ans(&mut f, seq, seq * 1000, c3, c2, Answer::Failed),
+                    _ => writeln!(f, "{}", serde_json::to_string(&Entry::new(seq, seq * 1000, Event::Beat { part: "behind".into(), round: seq, did: pad.clone(), ended: None })).unwrap()).unwrap(),
+                }
+            }
+        }
+        assert!(std::fs::metadata(&log_path).unwrap().len() > WATCH_CKPT_MIN, "fixture too small");
+
+        // This process stands in for a named build, so its checkpoint is taken the way a release's is; an
+        // unknown build's never is (below).
+        crate::engine::set_built_from(Some("ffffffffffffffffffffffffffffffffffffffff"));
+
+        // The cold read folds the whole log and leaves its checkpoint beside it, its fold ending RED: the
+        // newest head's test failed and nothing has passed it since.
+        let mut shown = WatchShown::default();
+        show_watch(&log_path, &mut shown, 12_000_000, false, 0, None).unwrap();
+        assert_eq!(shown.landed.len(), 3);
+        assert_eq!(shown.head_commit, Some(oid(c3)));
+        assert!(log::watch_checkpoint(&log_path).is_file(), "the watch scan wrote no checkpoint");
+        assert!(!shown.reds.open.is_empty(), "the kept point did not end red");
+
+        // The resumed fold says exactly what a fold of the whole log says.
+        let fp = |s: &WatchHeads| {
+            (
+                s.next_seq,
+                s.first_at_ms,
+                s.last_at_ms,
+                s.lands.landed.iter().map(|l| (l.change.clone(), l.commit.clone(), l.at_ms)).collect::<Vec<_>>(),
+                s.past_pushes.clone(),
+                s.behind_due_streak,
+                s.reds.open(),
+                s.now.commit().cloned(),
+                s.behind_wait.clone(),
+                s.behind_round.clone(),
+                s.behind_own,
+            )
+        };
+        let whole_fp = |file: &mut std::fs::File| {
+            let mut read_to = 0;
+            let mut fresh = WatchHeads::default();
+            scan_delta(&log_path, file, &mut read_to, &mut fresh).unwrap();
+            fp(&fresh)
+        };
+        // Evict the path from the shared cache: HEADS_CACHE_CAP other paths pushed through it after it.
+        let evict = |tag: &str| {
+            for i in 0..HEADS_CACHE_CAP {
+                let gone = dir.join(format!("{tag}-{i}.jsonl"));
+                std::fs::write(&gone, "").unwrap();
+                let _ = open_reds_of(&gone);
+            }
+        };
+
+        // A restart resumes the checkpoint's fold: the red stays red, and only the delta's bytes are read.
+        evict("gone");
+        let mut file = std::fs::File::open(&log_path).unwrap();
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let mut shown2 = WatchShown::default();
+        show_watch(&log_path, &mut shown2, 12_001_000, false, 0, None).unwrap();
+        let spent = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(spent < 512 * 1024, "a warm start of a multi-MiB log read {spent} B (must be < 512 KiB)");
+        assert_eq!(shown2.landed.len(), 3, "the checkpoint's landings");
+        assert_eq!(shown2.head_commit, Some(oid(c3)));
+        assert!(!shown2.reds.open.is_empty(), "the resumed fold lost the red");
+        let resumed = watch_cache()
+            .read(&log_path, |file, read_to, state| scan_watch(&log_path, file, read_to, state), |s| fp(s))
+            .unwrap();
+        assert_eq!(resumed, whole_fp(&mut file), "the checkpoint's fold differs from a whole scan's");
+
+        // One more landing and its answer land after the checkpoint: the pass greens the red, and a second
+        // restart's resumed fold still says what the whole log says.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            write_land(&mut f, 12001, 12_001_000, "lane/d", c4, c3);
+            write_ans(&mut f, 12002, 12_001_100, c4, c3, Answer::Passed);
+        }
+        evict("gone2");
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let mut shown3 = WatchShown::default();
+        show_watch(&log_path, &mut shown3, 12_002_000, false, 0, None).unwrap();
+        let spent = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(spent < 512 * 1024, "a warm start of a multi-MiB log read {spent} B (must be < 512 KiB)");
+        assert_eq!(shown3.landed.len(), 4, "the checkpoint's landings plus the delta's");
+        assert_eq!(shown3.head_commit, Some(oid(c4)), "the appended landing was not folded");
+        assert!(shown3.reds.open.is_empty(), "the resumed fold kept a red the log answered");
+        let resumed = watch_cache()
+            .read(&log_path, |file, read_to, state| scan_watch(&log_path, file, read_to, state), |s| fp(s))
+            .unwrap();
+        assert_eq!(resumed, whole_fp(&mut file), "the checkpoint's fold differs from a whole scan's");
+
+        let ckpt = log::watch_checkpoint(&log_path);
+        let (offset, payload) = log::scan_ckpt_at(&ckpt, &log_path, &mut file).unwrap();
+        let eol = payload.iter().position(|b| *b == b'\n').unwrap();
+        let mut head: WatchCkptHead = serde_json::from_slice(&payload[..eol]).unwrap();
+        head.built = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into();
+        let mut forged = serde_json::to_vec(&head).unwrap();
+        forged.push(b'\n');
+        forged.extend_from_slice(&payload[eol + 1..]);
+        log::save_scan_ckpt_at(&ckpt, &log_path, &mut file, offset, "test", &forged).unwrap();
+        assert!(load_watch_ckpt(&log_path, &mut file).is_none(), "a checkpoint of another build's fold loaded");
+        let mut cold = 0;
+        let mut whole = WatchHeads::default();
+        scan_watch(&log_path, &mut file, &mut cold, &mut whole).unwrap();
+        assert_eq!(whole.lands.landed.len(), 4, "a refused checkpoint still folds the whole log");
+
+        // An unknown build cannot vouch for a fold either: two that cannot name themselves compare equal, so
+        // a checkpoint whose build is "unknown" is never taken and every cold read is the whole log's.
+        crate::engine::set_built_from(Some("unknown"));
+        let mut cold = 0;
+        let mut unknown = WatchHeads::default();
+        scan_watch(&log_path, &mut file, &mut cold, &mut unknown).unwrap();
+        assert_eq!(unknown.lands.landed.len(), 4, "an unknown build's whole read lost landings");
+        assert!(load_watch_ckpt(&log_path, &mut file).is_none(), "a checkpoint whose build is unknown was taken");
+        let mut cold = 0;
+        let mut again = WatchHeads::default();
+        scan_watch(&log_path, &mut file, &mut cold, &mut again).unwrap();
+        assert_eq!(fp(&again), fp(&unknown), "an unknown build's whole reads differ");
+        crate::engine::set_built_from(None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

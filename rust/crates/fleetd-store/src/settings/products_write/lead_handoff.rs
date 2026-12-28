@@ -76,7 +76,6 @@ struct ProductCommit<'a> {
     pre_ledger_len: Option<u64>,
     new_pairs: Vec<(String, Value)>,
     ledger_rows: Vec<LedgerPending>,
-    changed: bool,
 }
 
 /// Explicit safety guard: refuse any owner identity, capability, credential, secret, self-referential,
@@ -281,7 +280,7 @@ fn fail_with_rollback(
 fn commit_products(plans: Vec<ProductCommit<'_>>, actor: &str, reason: &str) -> Result<(), String> {
     let mut written_overrides: Vec<usize> = Vec::with_capacity(plans.len());
     for (idx, plan) in plans.iter().enumerate() {
-        if !plan.changed {
+        if plan.ledger_rows.is_empty() {
             continue;
         }
         if let Err(e) = write_override_pairs(&plan.target_path, plan.new_pairs.clone()) {
@@ -301,9 +300,6 @@ fn commit_products(plans: Vec<ProductCommit<'_>>, actor: &str, reason: &str) -> 
     let mut touched_ledgers: Vec<usize> = Vec::with_capacity(written_overrides.len());
     for &idx in &written_overrides {
         let plan = &plans[idx];
-        if plan.ledger_rows.is_empty() {
-            continue;
-        }
         touched_ledgers.push(idx);
         for row in &plan.ledger_rows {
             let until_arg = row.until.as_ref().map(|u| u.as_deref());
@@ -430,7 +426,6 @@ impl SettingsDuty {
         let initial_targets = self.resolved_handoff_keys(now)?;
         self.admit_handoff_keys(&initial_targets, opts.caps)?;
         check_target(seat)?;
-        let new_val = Value::Str(seat.to_owned());
 
         let reason = if opts.because.trim().is_empty() {
             format!("lead hand-off to {seat} until {until_iso}")
@@ -438,161 +433,12 @@ impl SettingsDuty {
             opts.because.trim().to_owned()
         };
 
-        if opts.dry_run {
-            let by_product = group_by_product(&initial_targets);
-            let mut entries = Vec::with_capacity(initial_targets.len());
-            for prod_name in ["fleet", "fab"] {
-                let Some(keys) = by_product.get(prod_name) else { continue };
-                let product = self
-                    .fold()
-                    .get(prod_name)
-                    .ok_or_else(|| format!("{prod_name} settings product is not configured"))?;
-                let pairs = read_override_pairs(&product.own_path).map_err(write_err_msg)?;
-                let doc = Value::Object(pairs);
-                for key in keys {
-                    let entry = product
-                        .cat
-                        .entry(key)
-                        .ok_or_else(|| format!("{prod_name}:{key} is not a canonical catalog key"))?;
-                    let (old_val, _) = product
-                        .lookup_at(key, None, now)
-                        .unwrap_or_else(|| (Value::Null, "default".to_owned()));
-                    if let Some(why) = catalog::entry_error(key, entry)
-                        .or_else(|| catalog::value_error(key, &new_val, entry, Some(&product.state_root)))
-                        .or_else(|| catalog::write_error_against(key, Some(&old_val), &new_val, entry))
-                        .or_else(|| wordgrammar::refusal(key, Some(entry), &old_val, &new_val))
-                    {
-                        return Err(format!("{prod_name}:{key}: {why}"));
-                    }
-                    let before = doc.get(key).cloned();
-                    entries.push(LeadHandoffEntry {
-                        product: prod_name,
-                        key: key.clone(),
-                        prior_present: before.is_some(),
-                        before,
-                        after: Some(new_val.clone()),
-                    });
-                }
-            }
-            return Ok(LeadHandoffReport {
-                action: "start",
-                seat: Some(seat.to_owned()),
-                until: Some(until_iso),
-                dry_run: true,
-                entries,
-            });
-        }
-
-        // Canonical lock order: acquire `fleet` first, re-resolve `seats.lead_handoff_keys` under it,
-        // then acquire `fab` if involved. Hold all locks simultaneously until commit or rollback finishes.
-        let fleet = self
-            .fold()
-            .get("fleet")
-            .ok_or_else(|| "fleet settings product is not configured".to_owned())?;
-        let (fleet_path, _fleet_guard) = fleet.lock_override(None, None).map_err(write_err_msg)?;
-        let targets = self.resolved_handoff_keys(now)?;
-        self.admit_handoff_keys(&targets, opts.caps)?;
-        let by_product = group_by_product(&targets);
-        let fab_lock = if by_product.contains_key("fab") {
-            let fab = self
-                .fold()
-                .get("fab")
-                .ok_or_else(|| "fab settings product is not configured".to_owned())?;
-            Some(fab.lock_override(None, None).map_err(write_err_msg)?)
-        } else {
-            None
-        };
-
-        let mut entries = Vec::with_capacity(targets.len());
-        let mut plans: Vec<ProductCommit<'_>> = Vec::with_capacity(by_product.len());
-
-        // Read, parse, validate, and snapshot EVERY involved product BEFORE writing anything.
-        for prod_name in ["fleet", "fab"] {
-            let Some(keys) = by_product.get(prod_name) else { continue };
-            let product = self
-                .fold()
-                .get(prod_name)
-                .ok_or_else(|| format!("{prod_name} settings product is not configured"))?;
-            let target_path = if prod_name == "fleet" {
-                fleet_path.clone()
-            } else {
-                fab_lock
-                    .as_ref()
-                    .map(|(p, _)| p.clone())
-                    .unwrap_or_else(|| product.own_path.clone())
-            };
-            let version_path = product.state_root.join(products::VERSION_FILE);
-            let ledger_path = product.changes_path();
-            let pre_override = snapshot_file(&target_path, "override file")?;
-            let pre_version = snapshot_file(&version_path, "settings version file")?;
-            let pre_ledger_len = snapshot_regular_len(&ledger_path, "settings ledger")?;
-
-            let mut pairs = read_override_pairs(&target_path).map_err(write_err_msg)?;
-            let mut ledger_rows = Vec::with_capacity(keys.len());
-            for key in keys {
-                let entry = product
-                    .cat
-                    .entry(key)
-                    .ok_or_else(|| format!("{prod_name}:{key} is not a canonical catalog key"))?;
-                let (old_effective, _) = product
-                    .lookup_at(key, None, now)
-                    .unwrap_or_else(|| (Value::Null, "default".to_owned()));
-                if let Some(why) = catalog::entry_error(key, entry)
-                    .or_else(|| catalog::value_error(key, &new_val, entry, Some(&product.state_root)))
-                    .or_else(|| catalog::write_error_against(key, Some(&old_effective), &new_val, entry))
-                    .or_else(|| wordgrammar::refusal(key, Some(entry), &old_effective, &new_val))
-                {
-                    return Err(format!("{prod_name}:{key}: {why}"));
-                }
-                strip_legacy_aliases(&mut pairs, entry);
-                let previous_raw = val::map_remove(&mut pairs, key);
-                pairs.push((key.clone(), new_val.clone()));
-                timed::record_sourced(
-                    &mut pairs,
-                    key,
-                    &new_val,
-                    previous_raw.as_ref(),
-                    Some(&until_iso),
-                    Some(HANDOFF_SOURCE),
-                );
-                ledger_rows.push(LedgerPending {
-                    op: "set",
-                    key: key.clone(),
-                    change: [old_effective, new_val.clone()],
-                    until: Some(Some(until_iso.clone())),
-                    extra: Vec::new(),
-                });
-                entries.push(LeadHandoffEntry {
-                    product: prod_name,
-                    key: key.clone(),
-                    prior_present: previous_raw.is_some(),
-                    before: previous_raw,
-                    after: Some(new_val.clone()),
-                });
-            }
-            plans.push(ProductCommit {
-                product,
-                target_path,
-                version_path,
-                ledger_path,
-                pre_override,
-                pre_version,
-                pre_ledger_len,
-                new_pairs: pairs,
-                ledger_rows,
-                changed: !keys.is_empty(),
-            });
-        }
-
-        commit_products(plans, opts.actor, &reason)?;
-        drop(fab_lock);
-        drop(_fleet_guard);
-
+        let entries = self.apply_handoff(opts, now, initial_targets, Some((seat, &until_iso)), &reason)?;
         Ok(LeadHandoffReport {
             action: "start",
             seat: Some(seat.to_owned()),
             until: Some(until_iso),
-            dry_run: false,
+            dry_run: opts.dry_run,
             entries,
         })
     }
@@ -609,138 +455,153 @@ impl SettingsDuty {
             opts.because.trim().to_owned()
         };
 
-        if opts.dry_run {
-            let by_product = group_by_product(&initial_targets);
-            let mut entries = Vec::new();
-            for prod_name in ["fleet", "fab"] {
-                let Some(keys) = by_product.get(prod_name) else { continue };
-                let product = self
-                    .fold()
-                    .get(prod_name)
-                    .ok_or_else(|| format!("{prod_name} settings product is not configured"))?;
-                let pairs = read_override_pairs(&product.own_path).map_err(write_err_msg)?;
-                let doc = Value::Object(pairs);
-                for key in keys {
-                    if let Some((current, prior, _ended_until)) = matching_timed_restore(&doc, key) {
-                        entries.push(LeadHandoffEntry {
-                            product: prod_name,
-                            key: key.clone(),
-                            prior_present: prior.is_some(),
-                            before: Some(current),
-                            after: prior,
-                        });
-                    }
-                }
+        let entries = self.apply_handoff(opts, now, initial_targets, None, &reason)?;
+        Ok(LeadHandoffReport {
+            action: "end",
+            seat: None,
+            until: None,
+            dry_run: opts.dry_run,
+            entries,
+        })
+    }
+
+    /// Start and early return take the same locks and snapshots. A preview validates the same keys
+    /// without taking a lock, creating directories, or touching the ledger or version file.
+    fn apply_handoff(
+        &self,
+        opts: &LeadHandoffOpts<'_>,
+        now: f64,
+        initial_targets: Vec<(&'static str, String)>,
+        start: Option<(&str, &str)>,
+        reason: &str,
+    ) -> Result<Vec<LeadHandoffEntry>, String> {
+        let mut targets = initial_targets;
+        let mut fleet_lock = None;
+        let mut fab_lock = None;
+        if !opts.dry_run {
+            // Resolve again under the fleet lock, and keep both locks through commit or rollback.
+            let fleet = self.fold().get("fleet").ok_or("fleet settings product is not configured")?;
+            fleet_lock = Some(fleet.lock_override(None, None).map_err(write_err_msg)?);
+            targets = self.resolved_handoff_keys(now)?;
+            self.admit_handoff_keys(&targets, opts.caps)?;
+            if targets.iter().any(|(name, _)| *name == "fab") {
+                let fab = self.fold().get("fab").ok_or("fab settings product is not configured")?;
+                fab_lock = Some(fab.lock_override(None, None).map_err(write_err_msg)?);
             }
-            return Ok(LeadHandoffReport {
-                action: "end",
-                seat: None,
-                until: None,
-                dry_run: true,
-                entries,
-            });
         }
-
-        // Canonical lock order: acquire `fleet` first, re-resolve `seats.lead_handoff_keys` under it,
-        // then acquire `fab` if involved. Hold all locks simultaneously until commit or rollback finishes.
-        let fleet = self
-            .fold()
-            .get("fleet")
-            .ok_or_else(|| "fleet settings product is not configured".to_owned())?;
-        let (fleet_path, _fleet_guard) = fleet.lock_override(None, None).map_err(write_err_msg)?;
-        let targets = self.resolved_handoff_keys(now)?;
-        self.admit_handoff_keys(&targets, opts.caps)?;
         let by_product = group_by_product(&targets);
-        let fab_lock = if by_product.contains_key("fab") {
-            let fab = self
-                .fold()
-                .get("fab")
-                .ok_or_else(|| "fab settings product is not configured".to_owned())?;
-            Some(fab.lock_override(None, None).map_err(write_err_msg)?)
-        } else {
-            None
-        };
-
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(targets.len());
         let mut plans: Vec<ProductCommit<'_>> = Vec::with_capacity(by_product.len());
-
-        // Read, parse, and snapshot EVERY involved product BEFORE writing anything.
-        for prod_name in ["fleet", "fab"] {
+        for (prod_name, lock) in [("fleet", &fleet_lock), ("fab", &fab_lock)] {
             let Some(keys) = by_product.get(prod_name) else { continue };
             let product = self
                 .fold()
                 .get(prod_name)
                 .ok_or_else(|| format!("{prod_name} settings product is not configured"))?;
-            let target_path = if prod_name == "fleet" {
-                fleet_path.clone()
-            } else {
-                fab_lock
-                    .as_ref()
-                    .map(|(p, _)| p.clone())
-                    .unwrap_or_else(|| product.own_path.clone())
-            };
+            let target_path = lock.as_ref().map_or(&product.own_path, |(path, _)| path);
             let version_path = product.state_root.join(products::VERSION_FILE);
             let ledger_path = product.changes_path();
-            let pre_override = snapshot_file(&target_path, "override file")?;
-            let pre_version = snapshot_file(&version_path, "settings version file")?;
-            let pre_ledger_len = snapshot_regular_len(&ledger_path, "settings ledger")?;
-
-            let mut pairs = read_override_pairs(&target_path).map_err(write_err_msg)?;
-            let doc = Value::Object(pairs.clone());
-            let mut ledger_rows = Vec::new();
-            let mut changed = false;
-            for key in keys {
-                let Some((current, prior, ended_until)) = matching_timed_restore(&doc, key) else {
-                    continue;
-                };
-                val::map_remove(&mut pairs, key);
-                timed::record(&mut pairs, key, &Value::Null, None, None);
-                if let Some(ref restored) = prior {
-                    pairs.push((key.clone(), restored.clone()));
+            let snapshots = if opts.dry_run {
+                None
+            } else {
+                Some((
+                    snapshot_file(target_path, "override file")?,
+                    snapshot_file(&version_path, "settings version file")?,
+                    snapshot_regular_len(&ledger_path, "settings ledger")?,
+                ))
+            };
+            let mut pairs = read_override_pairs(target_path).map_err(write_err_msg)?;
+            let mut ledger_rows = Vec::with_capacity(keys.len());
+            if let Some((seat, until_iso)) = start {
+                let new_val = Value::Str(seat.to_owned());
+                for key in keys {
+                    let entry = product
+                        .cat
+                        .entry(key)
+                        .ok_or_else(|| format!("{prod_name}:{key} is not a canonical catalog key"))?;
+                    let (old_effective, _) = product
+                        .lookup_at(key, None, now)
+                        .unwrap_or_else(|| (Value::Null, "default".to_owned()));
+                    if let Some(why) = catalog::entry_error(key, entry)
+                        .or_else(|| catalog::value_error(key, &new_val, entry, Some(&product.state_root)))
+                        .or_else(|| catalog::write_error_against(key, Some(&old_effective), &new_val, entry))
+                        .or_else(|| wordgrammar::refusal(key, Some(entry), &old_effective, &new_val))
+                    {
+                        return Err(format!("{prod_name}:{key}: {why}"));
+                    }
+                    strip_legacy_aliases(&mut pairs, entry);
+                    let previous_raw = val::map_remove(&mut pairs, key);
+                    pairs.push((key.clone(), new_val.clone()));
+                    timed::record_sourced(
+                        &mut pairs,
+                        key,
+                        &new_val,
+                        previous_raw.as_ref(),
+                        Some(until_iso),
+                        Some(HANDOFF_SOURCE),
+                    );
+                    ledger_rows.push(LedgerPending {
+                        op: "set",
+                        key: key.clone(),
+                        change: [old_effective, new_val.clone()],
+                        until: Some(Some(until_iso.to_owned())),
+                        extra: Vec::new(),
+                    });
+                    entries.push(LeadHandoffEntry {
+                        product: prod_name,
+                        key: key.clone(),
+                        prior_present: previous_raw.is_some(),
+                        before: previous_raw,
+                        after: Some(new_val.clone()),
+                    });
                 }
-                let def = product.cat.default_of(key).cloned().unwrap_or(Value::Null);
-                let after = prior.clone().unwrap_or(def);
-                ledger_rows.push(LedgerPending {
-                    op: "revert",
-                    key: key.clone(),
-                    change: [current.clone(), after],
-                    until: None,
-                    extra: vec![("ended_until", ended_until)],
-                });
-                entries.push(LeadHandoffEntry {
-                    product: prod_name,
-                    key: key.clone(),
-                    prior_present: prior.is_some(),
-                    before: Some(current),
-                    after: prior,
-                });
-                changed = true;
+            } else {
+                let doc = Value::Object(pairs.clone());
+                for key in keys {
+                    let Some((current, prior, ended_until)) = matching_timed_restore(&doc, key) else {
+                        continue;
+                    };
+                    val::map_remove(&mut pairs, key);
+                    timed::record(&mut pairs, key, &Value::Null, None, None);
+                    if let Some(ref restored) = prior {
+                        pairs.push((key.clone(), restored.clone()));
+                    }
+                    let def = product.cat.default_of(key).cloned().unwrap_or(Value::Null);
+                    let after = prior.clone().unwrap_or(def);
+                    ledger_rows.push(LedgerPending {
+                        op: "revert",
+                        key: key.clone(),
+                        change: [current.clone(), after],
+                        until: None,
+                        extra: vec![("ended_until", ended_until)],
+                    });
+                    entries.push(LeadHandoffEntry {
+                        product: prod_name,
+                        key: key.clone(),
+                        prior_present: prior.is_some(),
+                        before: Some(current),
+                        after: prior,
+                    });
+                }
             }
-            plans.push(ProductCommit {
-                product,
-                target_path,
-                version_path,
-                ledger_path,
-                pre_override,
-                pre_version,
-                pre_ledger_len,
-                new_pairs: pairs,
-                ledger_rows,
-                changed,
-            });
+            if let Some((pre_override, pre_version, pre_ledger_len)) = snapshots {
+                plans.push(ProductCommit {
+                    product,
+                    target_path: target_path.clone(),
+                    version_path,
+                    ledger_path,
+                    pre_override,
+                    pre_version,
+                    pre_ledger_len,
+                    new_pairs: pairs,
+                    ledger_rows,
+                });
+            }
         }
-
-        commit_products(plans, opts.actor, &reason)?;
-        drop(fab_lock);
-        drop(_fleet_guard);
-
-        Ok(LeadHandoffReport {
-            action: "end",
-            seat: None,
-            until: None,
-            dry_run: false,
-            entries,
-        })
+        if !opts.dry_run {
+            commit_products(plans, opts.actor, reason)?;
+        }
+        Ok(entries)
     }
 }
 

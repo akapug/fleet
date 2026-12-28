@@ -234,6 +234,13 @@ pub fn rank_multi(state_root: &Path) -> bool {
         .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("whisper.rank_multi_over_single"))
 }
 
+/// `settings.get("stop_guard.reply_max_chars")` (default 8000).
+pub fn reply_max_chars(state_root: &Path) -> usize {
+    crate::settings::products::host_setting_usize(state_root, "stop_guard.reply_max_chars")
+        .filter(|&n| n > 0)
+        .unwrap_or(8000)
+}
+
 fn injectable(e: &StoreEntry) -> bool {
     matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
 }
@@ -394,105 +401,49 @@ pub fn jit_candidate(e: &StoreEntry) -> bool {
 /// and each gate it resolves (injectable, unexpired, typed-first), gain `gate_probes` — the other side's
 /// id plus keywords as one CSV. Every other row's `gate_probes` is cleared.
 pub fn link_gates(rows: &mut [StoreEntry], now: f64) {
-    for e in rows.iter_mut() {
-        e.gate_probes.clear();
-    }
-    if !rows.iter().any(|e| !gate_ids(&e.gates).is_empty()) {
-        return;
-    }
-    let superseded = superseded_row_indices(rows, None, now);
-    let live: Vec<bool> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, e)| injectable(e) && !expired(e, now) && !superseded.contains(&i))
-        .collect();
-    let mut by_slug: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, e) in rows.iter().enumerate() {
-        if live[i] {
-            by_slug.entry(slug(&e.id)).or_default().push(i);
-        }
-    }
-    let mut donors: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..rows.len() {
-        if !live[i] {
-            continue;
-        }
-        for gid in gate_ids(&rows[i].gates) {
-            let (want, target_slug) = split_gate(gid);
-            let Some(g) = by_slug
-                .get(&target_slug)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&j| want.is_none_or(|t| rows[j].entry_type == t))
-                .min_by_key(|&j| {
-                    TYPE_ORDER
-                        .iter()
-                        .position(|t| *t == rows[j].entry_type)
-                        .unwrap_or(TYPE_ORDER.len())
-                })
-            else {
-                continue;
-            };
-            if g == i {
-                continue;
-            }
-            for (a, b) in [(i, g), (g, i)] {
-                let list = donors.entry(a).or_default();
-                if !list.contains(&b) {
-                    list.push(b);
-                }
-            }
-        }
-    }
-    for (i, ds) in donors {
-        let mut probes: Vec<String> = Vec::new();
-        for d in ds {
-            let donor = &rows[d];
-            for p in std::iter::once(donor.id.as_str()).chain(donor.keywords.split(',')) {
-                let p = p.trim();
-                if !p.is_empty() && !probes.iter().any(|q| q == p) {
-                    probes.push(p.to_string());
-                }
-            }
-        }
-        rows[i].gate_probes = probes.join(",");
-    }
+    fold_gates(rows, now, |row| row);
 }
 
-/// Shared-entry `link_gates`: identical semantics to [`link_gates`], calling `Arc::make_mut` ONLY
-/// for rows whose `gate_probes` actually changes so ~95%+ of shared `Arc<StoreEntry>` stay zero-copy.
+/// Keep the shared rows zero-copy unless the final probe string differs.
 pub fn link_gates_shared(rows: &mut [Arc<StoreEntry>], now: f64) {
+    fold_gates(rows, now, Arc::make_mut);
+}
+
+fn fold_gates<T: Borrow<StoreEntry>>(
+    rows: &mut [T],
+    now: f64,
+    write: impl Fn(&mut T) -> &mut StoreEntry,
+) {
     let mut donors: HashMap<usize, Vec<usize>> = HashMap::new();
-    if rows.iter().any(|e| !gate_ids(&e.gates).is_empty()) {
+    if rows.iter().any(|e| !gate_ids(&e.borrow().gates).is_empty()) {
         let superseded = superseded_row_indices(rows, None, now);
         let live: Vec<bool> = rows
             .iter()
             .enumerate()
-            .map(|(i, e)| injectable(e) && !expired(e, now) && !superseded.contains(&i))
+            .map(|(i, e)| injectable(e.borrow()) && !expired(e.borrow(), now) && !superseded.contains(&i))
             .collect();
         let mut by_slug: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, e) in rows.iter().enumerate() {
             if live[i] {
-                by_slug.entry(slug(&e.id)).or_default().push(i);
+                by_slug.entry(slug(&e.borrow().id)).or_default().push(i);
             }
         }
         for i in 0..rows.len() {
             if !live[i] {
                 continue;
             }
-            for gid in gate_ids(&rows[i].gates) {
+            for gid in gate_ids(&rows[i].borrow().gates) {
                 let (want, target_slug) = split_gate(gid);
                 let Some(g) = by_slug
                     .get(&target_slug)
                     .into_iter()
                     .flatten()
                     .copied()
-                    .filter(|&j| want.is_none_or(|t| rows[j].entry_type == t))
+                    .filter(|&j| want.is_none_or(|t| rows[j].borrow().entry_type == t))
                     .min_by_key(|&j| {
                         TYPE_ORDER
                             .iter()
-                            .position(|t| *t == rows[j].entry_type)
+                            .position(|t| *t == rows[j].borrow().entry_type)
                             .unwrap_or(TYPE_ORDER.len())
                     })
                 else {
@@ -510,11 +461,17 @@ pub fn link_gates_shared(rows: &mut [Arc<StoreEntry>], now: f64) {
             }
         }
     }
-    let mut updates: Vec<(usize, String)> = Vec::with_capacity(donors.len());
+    // Donors supply only id and keywords, never their own borrowed probes. Updating in place
+    // cannot change a later donor and does not need a second index of updated rows.
+    for (i, row) in rows.iter_mut().enumerate() {
+        if !T::borrow(row).gate_probes.is_empty() && !donors.contains_key(&i) {
+            write(row).gate_probes.clear();
+        }
+    }
     for (i, ds) in donors {
         let mut probes: Vec<String> = Vec::new();
         for d in ds {
-            let donor = &rows[d];
+            let donor = rows[d].borrow();
             for p in std::iter::once(donor.id.as_str()).chain(donor.keywords.split(',')) {
                 let p = p.trim();
                 if !p.is_empty() && !probes.iter().any(|q| q == p) {
@@ -522,17 +479,9 @@ pub fn link_gates_shared(rows: &mut [Arc<StoreEntry>], now: f64) {
                 }
             }
         }
-        updates.push((i, probes.join(",")));
-    }
-    let updated_idx: HashSet<usize> = updates.iter().map(|(i, _)| *i).collect();
-    for (i, row) in rows.iter_mut().enumerate() {
-        if !updated_idx.contains(&i) && !row.gate_probes.is_empty() {
-            Arc::make_mut(row).gate_probes.clear();
-        }
-    }
-    for (i, gp) in updates {
-        if rows[i].gate_probes != gp {
-            Arc::make_mut(&mut rows[i]).gate_probes = gp;
+        let joined = probes.join(",");
+        if rows[i].borrow().gate_probes != joined {
+            write(&mut rows[i]).gate_probes = joined;
         }
     }
 }
@@ -818,18 +767,7 @@ impl Lane {
         cand.shrink_to_fit();
         let mut probes: Vec<Probes> = cand.iter().map(|e| Probes::of(e, generic)).collect();
         probes.shrink_to_fit();
-        let mut df: HashMap<String, usize> = HashMap::new();
-        for ps in &probes {
-            let own: BTreeSet<&str> = ps.own.iter().map(|(p, _)| p).collect();
-            for p in own {
-                *df.entry(p.to_string()).or_insert(0) += 1;
-            }
-        }
-        for ps in &probes {
-            for (p, _) in ps.gate.iter() {
-                df.entry(p.to_owned()).or_insert(1);
-            }
-        }
+        let mut df = probe_frequencies(&probes);
         df.shrink_to_fit();
         let mut withdrawn: Vec<(Arc<StoreEntry>, Probes)> = rows
             .iter()
@@ -897,57 +835,11 @@ impl Lane {
         if low.trim().is_empty() {
             return Vec::new();
         }
-        let text = Text::new(&low);
-        let mut scored: Vec<(bool, f64, f64, &StoreEntry)> = Vec::new();
-        for (e, probes) in self.cand.iter().zip(&self.probes) {
-            let (specific, matched, spans) = probe_hits(e, probes, &text);
-            if matched.is_empty() || !specific {
-                continue;
-            }
-            let multi = matched.iter().any(|p| p.contains(' '))
-                || (matched.len() > 1 && distinct_support(&spans));
-            if lone_common(&matched, multi, census).is_some() {
-                continue;
-            }
-            let score = e.confidence
-                * matched
-                    .iter()
-                    .map(|p| 1.0 / df.get(*p).copied().unwrap_or(1) as f64)
-                    .sum::<f64>();
-            let stamp = if e.last_updated.is_empty() {
-                &e.stated_ts
-            } else {
-                &e.last_updated
-            };
-            scored.push((rank_multi && multi, score, recency(stamp), e.as_ref()));
-        }
-        // (support class, score, recency) descending; stable sort keeps load order on a tie.
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(b.1.total_cmp(&a.1))
-                .then(b.2.total_cmp(&a.2))
-        });
-        scored
+        let candidates = self.cand.iter().map(Arc::as_ref).zip(&self.probes);
+        ranked_hits(candidates, &Text::new(&low), census, rank_multi, df, |_| true)
             .into_iter()
             .take(cap)
             .map(|(_, s, _, e)| (e, s))
-            .collect()
-    }
-
-    /// Each candidate in load order with `_probe_hits(e, low)`'s `(specific, matched)`.
-    pub fn hits(&self, low: &str) -> Vec<(&StoreEntry, bool, Vec<String>)> {
-        let text = Text::new(low);
-        self.cand
-            .iter()
-            .zip(&self.probes)
-            .map(|(e, probes)| {
-                let (specific, matched, _) = probe_hits(e, probes, &text);
-                (
-                    e.as_ref(),
-                    specific,
-                    matched.into_iter().map(str::to_string).collect(),
-                )
-            })
             .collect()
     }
 
@@ -1010,20 +902,169 @@ impl Lane {
 /// `_df_map(entries)`: probe -> document frequency over the candidate set — own probes count once
 /// per entry; a borrowed (gate) probe only ensures a denominator of 1.
 pub(crate) fn df_map(entries: &[StoreEntry], generic: &Generic) -> HashMap<String, usize> {
-    let mut df: HashMap<String, usize> = HashMap::new();
     let probes: Vec<Probes> = entries.iter().map(|e| Probes::of(e, generic)).collect();
-    for ps in &probes {
+    probe_frequencies(&probes)
+}
+
+fn probe_frequencies(probes: &[Probes]) -> HashMap<String, usize> {
+    let mut df = HashMap::new();
+    for ps in probes {
         let own: BTreeSet<&str> = ps.own.iter().map(|(p, _)| p).collect();
         for p in own {
             *df.entry(p.to_string()).or_insert(0) += 1;
         }
     }
-    for ps in &probes {
+    for ps in probes {
         for (p, _) in ps.gate.iter() {
             df.entry(p.to_owned()).or_insert(1);
         }
     }
     df
+}
+
+/// `replyresolve._carries`: `marker` as a word of its own, no ASCII letter or digit on either side.
+fn carries_marker(text: &str, marker: &str) -> bool {
+    if marker.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let step = marker.chars().next().map_or(1, char::len_utf8);
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(marker) {
+        let pos = start + rel;
+        let end = pos + marker.len();
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + step;
+    }
+    false
+}
+
+/// `replyresolve._report`: more than one line holding anything other than spaces, tabs, and carriage returns.
+fn is_report(text: &str) -> bool {
+    let mut full = 0usize;
+    for line in text.split('\n') {
+        if line.bytes().any(|b| !matches!(b, b' ' | b'\t' | b'\r')) {
+            full += 1;
+            if full > 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether an `arrival.reply` rule with `answers` owes a hold on `text` (`rules/stop_clean.ts:owed`).
+fn reply_owed(answers: &[String], text: &str) -> bool {
+    if answers.is_empty() {
+        return true;
+    }
+    if !is_report(text) {
+        return false;
+    }
+    answers.iter().any(|m| !carries_marker(text, m))
+}
+
+/// Resolve `text` against `route:arrival.reply` (non-`route:sensor.*`) entries, mirroring live
+/// `lane_stop.rs::build_reply_index_v2` + `rules/stop_clean.ts::resolveReply`: tail-sliced to `max_chars`
+/// Unicode scalar values, `df` computed only over reply entries, `is_report` + uppercase word-boundary
+/// `answer:<marker>` checks on the full reply, and cap = 1 single top winner.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_arrival_reply<'a>(
+    rows: &'a [StoreEntry],
+    project: Option<&str>,
+    generic: &Generic,
+    census: &Census,
+    rank_multi: bool,
+    max_chars: usize,
+    now: f64,
+    text: &str,
+) -> Option<&'a StoreEntry> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let superseded = superseded_row_indices(rows, project, now);
+    let mut opted: Vec<&StoreEntry> = rows
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| {
+            if superseded.contains(i)
+                || !jit_candidate(e)
+                || expired(e, now)
+                || !e.injects_into(project, true)
+            {
+                return false;
+            }
+            let rs = crate::store_model::routes(&e.keywords);
+            rs.contains("arrival.reply") && !rs.iter().any(|r| r.starts_with("sensor."))
+        })
+        .map(|(_, e)| e)
+        .collect();
+    if opted.is_empty() {
+        return None;
+    }
+    opted.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| recency(stamp_of(b)).total_cmp(&recency(stamp_of(a))))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let probes: Vec<Probes> = opted.iter().map(|e| Probes::of(e, generic)).collect();
+    let df = probe_frequencies(&probes);
+    let limit = if max_chars > 0 { max_chars } else { 8000 };
+    let tail = match text.char_indices().rev().nth(limit - 1) {
+        Some((idx, _)) => &text[idx..],
+        None => text,
+    };
+    let tail_low = tail.to_lowercase();
+    let candidates = opted.into_iter().zip(&probes);
+    ranked_hits(candidates, &Text::new(&tail_low), census, rank_multi, &df, |e| {
+        reply_owed(&crate::store_model::answers(&e.keywords), text)
+    }).into_iter().next().map(|(_, _, _, e)| e)
+}
+
+fn stamp_of(e: &StoreEntry) -> &str {
+    if e.last_updated.is_empty() { &e.stated_ts } else { &e.last_updated }
+}
+
+/// Prompt and reply rank the same way. A reply additionally checks the full text for an answer
+/// after matching the tail; that filter must not change the document frequencies.
+fn ranked_hits<'a, 'p>(
+    candidates: impl Iterator<Item = (&'a StoreEntry, &'p Probes)>,
+    text: &Text<'_>,
+    census: &Census,
+    rank_multi: bool,
+    df: &HashMap<String, usize>,
+    admit: impl Fn(&StoreEntry) -> bool,
+) -> Vec<(bool, f64, f64, &'a StoreEntry)> {
+    let mut scored = Vec::new();
+    for (e, ps) in candidates {
+        let (specific, matched, spans) = probe_hits(e, ps, text);
+        if matched.is_empty() || !specific {
+            continue;
+        }
+        let multi = matched.iter().any(|p| p.contains(' '))
+            || (matched.len() > 1 && distinct_support(&spans));
+        if lone_common(&matched, multi, census).is_some() || !admit(e) {
+            continue;
+        }
+        let score = e.confidence
+            * matched
+                .iter()
+                .map(|p| 1.0 / df.get(*p).copied().unwrap_or(1).max(1) as f64)
+                .sum::<f64>();
+        scored.push((rank_multi && multi, score, recency(stamp_of(e)), e));
+    }
+    // Stable sort keeps the caller's candidate order on a tie.
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.total_cmp(&a.1))
+            .then(b.2.total_cmp(&a.2))
+    });
+    scored
 }
 
 fn retracted_candidate(entry: &StoreEntry) -> bool {

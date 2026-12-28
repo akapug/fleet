@@ -847,18 +847,28 @@ impl Typing {
             max_bytes: settings.count("panetyped.ledger_max_bytes").map_or(fleetd_infra::panetyped::DEFAULT_MAX_BYTES, |n| n.clamp(1, i64::MAX) as u64),
             min_lines: fleetd_infra::panetyped::MIN_LINES,
         };
-        Typing { inner, global, submit: Submit::from_settings(settings), questions: crate::cliprompt::guarding(settings), ledger }
+        let mut questions = crate::cliprompt::guarding(settings);
+        if questions.is_empty() {
+            questions = crate::cliprompt::no_key_prompts();
+        }
+        Typing { inner, global, submit: Submit::from_settings(settings), questions, ledger }
     }
 
-    /// Refuse a send while the pane's screen, read now, waits on its CLI's own question.
+    /// Refuse a send while the pane's screen, read now, waits on its CLI's own question (or a no-key limit page).
     fn unasked(&self, handle: &str) -> Result<(), HostError> {
         if self.questions.is_empty() {
             return Ok(());
         }
-        match self.inner.tail(handle, SUBMIT_TAIL_LINES).ok().as_deref().and_then(|screen| crate::cliprompt::asking(screen, &self.questions)) {
+        match self.tail(handle, SUBMIT_TAIL_LINES).ok().as_deref().and_then(|screen| crate::cliprompt::asking(screen, &self.questions)) {
             Some(prompt) => Err(HostError::coded(crate::cliprompt::unsent(prompt), crate::cliprompt::ASKING)),
             None => Ok(()),
         }
+    }
+
+    /// [`whole_page`] of a readable screen. One that stays narrow decides nothing, so it is read no second time.
+    fn whole(&self, handle: &str, read: Readable) -> Readable {
+        if read.narrow.is_some() { return read; }
+        Readable { screen: whole_page(read.screen, |all| self.inner.tail(handle, all)), ..read }
     }
 
     fn typed(&self, via: &str, to: &str, text: &str) {
@@ -900,13 +910,24 @@ impl PaneHost for Typing {
         }
         self.inner.start(start)
     }
-    fn tail(&self, handle: &str, lines: usize) -> Result<String, HostError> { self.inner.tail(handle, lines) }
-    fn tail_held(&self, handle: &str, lines: usize) -> Result<String, HostError> { self.inner.tail_held(handle, lines) }
-    fn tail_readable(&self, handle: &str, lines: usize) -> Result<Readable, HostError> { self.inner.tail_readable(handle, lines) }
+    /// More than `lines` only when they start inside the page they end in ([`whole_page`]).
+    fn tail(&self, handle: &str, lines: usize) -> Result<String, HostError> {
+        self.inner.tail(handle, lines).map(|screen| whole_page(screen, |all| self.inner.tail(handle, all)))
+    }
+    fn tail_held(&self, handle: &str, lines: usize) -> Result<String, HostError> {
+        self.inner.tail_held(handle, lines).map(|screen| whole_page(screen, |all| self.inner.tail_held(handle, all)))
+    }
+    fn tail_readable(&self, handle: &str, lines: usize) -> Result<Readable, HostError> {
+        self.inner.tail_readable(handle, lines).map(|read| self.whole(handle, read))
+    }
     fn tail_readable_within(&self, handle: &str, lines: usize, wait: std::time::Duration) -> Result<Readable, HostError> {
-        self.inner.tail_readable_within(handle, lines, wait)
+        self.inner.tail_readable_within(handle, lines, wait).map(|read| self.whole(handle, read))
     }
     fn answer(&self, handle: &str, keys: &str) -> Result<(), HostError> {
+        if let Some(page) = self.tail(handle, SUBMIT_TAIL_LINES).ok().as_deref().and_then(crate::cliprompt::no_key_page) {
+            let prompt = crate::cliprompt::Prompt { text: page.to_owned(), answer: None, spelled: String::new() };
+            return Err(HostError::coded(crate::cliprompt::unsent(&prompt), crate::cliprompt::ASKING));
+        }
         self.typed("answer", handle, keys);
         self.inner.send(handle, keys, false)
     }
@@ -998,6 +1019,14 @@ const SUBMIT_ENTERS_DEFAULT: u32 = 1;
 /// The screen rows read for the input box: a box holding a 1400-character line wraps to about 15 rows, and the footer
 /// under it (model, mode, background tasks) is up to about 10 more.
 pub(crate) const SUBMIT_TAIL_LINES: usize = 60;
+/// More lines than a pane draws: the whole of its screen.
+const WHOLE_SCREEN_LINES: usize = 1000;
+
+/// `screen`, or the whole screen read once more when a CLI's page was cut above its menu
+/// ([`crate::cliprompt::cut`]): the page's question stands over a list as long as what the seat runs.
+fn whole_page(screen: String, read: impl FnOnce(usize) -> Result<String, HostError>) -> String {
+    if crate::cliprompt::cut(&screen) { read(WHOLE_SCREEN_LINES).unwrap_or(screen) } else { screen }
+}
 /// How many of the box's first non-blank characters must stand in the typed line for the box to read as holding it.
 const SUBMIT_HEAD_CHARS: usize = 32;
 
@@ -1006,8 +1035,7 @@ impl Submit {
     /// and an out-of-range value is clamped into the setting's own range.
     pub fn from_settings(settings: &dyn Settings) -> Self {
         let settle_s = settings.number("seats.submit_settle_s").ok().filter(|s| s.is_finite()).map_or(SUBMIT_SETTLE_S_DEFAULT, |s| s.clamp(0.0, 30.0));
-        let enters = settings.count("seats.submit_enters").map_or(SUBMIT_ENTERS_DEFAULT, |n| n.clamp(0, 5) as u32);
-        Submit { settle_s, enters }
+        Submit { settle_s, enters: SUBMIT_ENTERS_DEFAULT }
     }
 }
 
@@ -1115,7 +1143,10 @@ pub fn submitted(host: &dyn PaneHost, handle: &str, line: &str, submit: Submit, 
     let mut enters = 0;
     loop {
         sleep(submit.settle_s);
-        let screen = host.tail(handle, SUBMIT_TAIL_LINES).ok().filter(|screen| crate::cliprompt::asking(screen, questions).is_none());
+        let screen = host
+            .tail(handle, SUBMIT_TAIL_LINES)
+            .ok()
+            .filter(|screen| crate::cliprompt::no_key_page(screen).is_none() && crate::cliprompt::asking(screen, questions).is_none());
         match screen.and_then(|screen| box_holds_line(host, handle, &screen, line)) {
             None => return (None, enters),
             Some(false) => return (Some(true), enters),
@@ -1336,6 +1367,33 @@ pub fn attended(read: &mut dyn FnMut() -> Draft, settle_s: f64, sleep: &mut dyn 
         }
     }
     None
+}
+
+/// The panes a typer of fleet's is at now, and the word that one of them is free.
+static TYPING_AT: (std::sync::Mutex<BTreeSet<String>>, std::sync::Condvar) = (std::sync::Mutex::new(BTreeSet::new()), std::sync::Condvar::new());
+
+/// One typer's turn at a pane, till it is dropped. The second says whether it has the pane to itself.
+pub(crate) struct PaneTurn(String, bool);
+
+/// The longest a typer waits for another: a line and its Enter take a few seconds. A host that hangs blocks nobody else.
+const PANE_TURN_S: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Wait until no other typer of fleet's in this process is at pane `handle`, then take it: one's line and Enter
+/// move the box, and another's two reads ([`attended`]) took that for a person. After [`PANE_TURN_S`] it goes on
+/// without the pane to itself.
+pub(crate) fn pane_turn(handle: &str) -> PaneTurn {
+    let at = TYPING_AT.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut at, _) = TYPING_AT.1.wait_timeout_while(at, PANE_TURN_S, |at| at.contains(handle)).unwrap_or_else(std::sync::PoisonError::into_inner);
+    let alone = at.insert(handle.to_owned());
+    PaneTurn(handle.to_owned(), alone)
+}
+
+impl Drop for PaneTurn {
+    fn drop(&mut self) {
+        if !self.1 { return; }
+        TYPING_AT.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+        TYPING_AT.1.notify_all();
+    }
 }
 
 pub const BOX_OPEN: char = '\u{27E6}';
@@ -1749,6 +1807,12 @@ impl<'a> Gated<'a> {
     /// [`Gated::type_into`] on the caller's clock. `ready`, when given, is the caller's last check before the line is typed: an
     /// `Err` types nothing.
     pub fn type_into_bounded(&self, seat: &str, handle: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Typed {
+        self.type_in_turn(&pane_turn(handle), seat, text, clock, ready)
+    }
+
+    /// [`Gated::type_into_bounded`] in a turn at the pane the caller already holds, for one that reads the seat's state first.
+    pub(crate) fn type_in_turn(&self, turn: &PaneTurn, seat: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Typed {
+        let handle = turn.0.as_str();
         if let Hold::Held { why, episode } = hold_gate(self.holds, seat) { return Typed::Held { why, episode }; }
         let agent = self.agent_in(handle);
         let counts = draft_counts(agent.as_deref());
@@ -1790,13 +1854,12 @@ impl<'a> Gated<'a> {
     }
 }
 
-pub fn tail_cache_entries(settings: &dyn Settings) -> Result<usize, HostError> {
-    const DEFAULT: usize = 512;
-    const MAX: usize = 1_000_000;
-    match settings.count("seats.pane_tail_cache_entries") {
-        Ok(n) if (0..=MAX as i64).contains(&n) => Ok(n as usize),
-        _ => Ok(DEFAULT),
-    }
+/// Maximum number of pane screens held in the process's LRU tail cache.
+const PANE_TAIL_CACHE_ENTRIES: usize = 512;
+
+/// Bounded screen cache capacity for `Hosts`.
+pub fn tail_cache_entries(_settings: &dyn Settings) -> Result<usize, HostError> {
+    Ok(PANE_TAIL_CACHE_ENTRIES)
 }
 
 pub(crate) fn dedupe_panes(rows: Vec<Pane>) -> Result<Vec<Pane>, HostError> {
@@ -2160,16 +2223,7 @@ pub mod orca {
                         )))
                     }
                 },
-                // A settings layer that cannot name the key (a stub) holds the shipped default; zero is refused.
-                leaders_max: match settings.count("seats.orca_leaders_max") {
-                    Ok(n) if n > 0 => n as usize,
-                    Ok(n) => {
-                        return Err(HostError::unreadable(format!(
-                            "setting seats.orca_leaders_max is {n}; the leader map holds at least one pty"
-                        )))
-                    }
-                    Err(_) => leaders::LEADERS_MAX_DEFAULT,
-                },
+                leaders_max: leaders::LEADERS_MAX_DEFAULT,
                 suggestion_hints: suggestion_hints(settings),
                 proc_root: std::path::PathBuf::from(crate::sessions::DEFAULT_PROC_ROOT),
                 clock: clock::system(),
@@ -2180,26 +2234,16 @@ pub mod orca {
                 // An unreadable TTL holds nothing (every look reads now), never a screen held forever.
                 pane_tail_ttl_s: settings.number("seats.pane_tail_ttl_s").map_or(0.0, |s| s.max(0.0)),
                 screen_entries: super::tail_cache_entries(settings)?,
-                spawn_alarm_per_min: match settings.count("seats.orca_cli_spawn_alarm_per_min") {
-                    Ok(n) if n >= 0 => n as u64,
-                    _ => SPAWN_ALARM_PER_MIN_DEFAULT,
-                },
-                // An unread knob keeps the shipped wait (as the spawn alarm does): the reissue is Orca's own named form, so a
-                // missing knob must never refuse every Orca verb.
-                retry_wait_submit_s: settings.number("seats.orca_retry_wait_submit_s").map_or(RETRY_WAIT_SUBMIT_S_DEFAULT, |s| s.max(0.0)),
-                wait_submit_s: settings.count("seats.orca_wait_submit_s").map_or(WAIT_SUBMIT_S_DEFAULT, |n| n.clamp(0, 60) as u64),
+                spawn_alarm_per_min: SPAWN_ALARM_PER_MIN_DEFAULT,
+                retry_wait_submit_s: RETRY_WAIT_SUBMIT_S_DEFAULT,
+                wait_submit_s: WAIT_SUBMIT_S_DEFAULT,
                 // Every real layer resolves the catalog's shipped `true` (a duty reads the same catalog); a stub
                 // that cannot name the key keeps the CLI fallback it was written against.
-                request_spawn_guard: settings.flag("fleetd.request_spawn").unwrap_or(false),
+                request_spawn_guard: fleetd_infra::settings_read::off_if_unread(settings.flag("fleetd.request_spawn").ok()),
                 runner,
             })
         }
 
-        /// The same adapter reading quiet times against `clock` instead of the process clock.
-        pub fn with_clock(mut self, clock: SharedClock) -> Self {
-            self.clock = clock;
-            self
-        }
 
         /// Orca's daemon log (`<seats.orca_user_data>/logs/daemon.log`), whose `session-created` lines name each pty's
         /// leader ([`leaders`]). None when no user-data dir is configured: an empty setting is UNKNOWN, never a path joined
@@ -2213,10 +2257,6 @@ pub mod orca {
             Some(self.user_data.trim()).filter(|s| !s.is_empty()).map(expand_home)
         }
 
-        /// The configured launcher path (not resolved here; `present()` resolves against PATH).
-        pub fn exe(&self) -> &str {
-            &self.exe
-        }
 
         /// The pane folder the `folder` rung files under (`seats.orca_pane_folder`).
         pub fn pane_folder(&self) -> &str {
@@ -4492,13 +4532,12 @@ pub mod tmux {
                 height: settings.count("seats.tmux_height")?,
                 host_timeout_s: settings.number("seats.host_timeout_s")?,
                 node: node.map(str::to_owned),
-                settle_s: settings.number("seats.tmux_start_settle_s").unwrap_or(0.0),
+                settle_s: fleetd_infra::settings_read::off_if_unread(settings.number("seats.tmux_start_settle_s").ok()),
                 node_ssh: settings
                     .text("seats.node_census_ssh")
                     .unwrap_or_else(|_| "ssh".to_owned()),
-                node_timeout_s: settings
-                    .number("seats.node_census_timeout_s")
-                    .unwrap_or(TMUX_NODE_CENSUS_TIMEOUT_DEFAULT_S),
+                // One node resident census request timeout (2s).
+                node_timeout_s: TMUX_NODE_CENSUS_TIMEOUT_DEFAULT_S,
                 exit_wait_s: settings
                     .number("seats.exit_wait_s")
                     .unwrap_or(TMUX_EXIT_WAIT_DEFAULT_S),
@@ -5289,7 +5328,8 @@ pub mod tmux {
     }
 
     fn check_cwd(cwd: &str, verb: &str) -> Result<(), HostError> {
-        if cwd.is_empty() || !std::path::Path::new(cwd).is_dir() {
+        let at = std::path::Path::new(cwd);
+        if cwd.is_empty() || !at.is_dir() || at.join(fleetd_infra::fs::GONE_ROOM).exists() {
             return Err(HostError::refused(format!(
                 "tmux {verb}: {cwd} is not a folder on this host, so nothing was started"
             )));
@@ -5297,13 +5337,6 @@ pub mod tmux {
         Ok(())
     }
 
-    impl Tmux {
-        /// The width setting (`seats.tmux_width`).
-        pub fn width(&self) -> i64 {
-            self.width
-        }
-
-    }
 
     pub fn slots() -> Slots {
         let mut slots = Slots::default();
@@ -5558,11 +5591,6 @@ pub mod headless {
             })
         }
 
-        /// The same adapter reading quiet times against `clock` instead of the process clock.
-        pub fn with_clock(mut self, clock: SharedClock) -> Self {
-            self.clock = clock;
-            self
-        }
 
         /// The same adapter starting headless panes as transient user services through `systemd_run`
         /// and `systemctl`, whatever runs this process.
@@ -5586,6 +5614,19 @@ pub mod headless {
             let _ = run_capped(&mut stop, self.unit_timeout_s);
         }
 
+        /// Directory the daemon itself enters before spawning `start.line`. For an isolated OS-user start whose
+        /// `start.cwd` is absolute and whose wrapped command already `cd`s inside the isolated user
+        /// (`has_isolated_inner_chdir`), spawn from neutral `/` while keeping `start.cwd` in the pane record.
+        /// Non-isolated starts keep `start.cwd` and fail closed if untraversable or absent.
+        fn spawn_cwd(start: &Start) -> &std::path::Path {
+            let cwd = std::path::Path::new(&start.cwd);
+            if cwd.is_absolute() && crate::recipe::has_isolated_inner_chdir(&start.line) {
+                std::path::Path::new("/")
+            } else {
+                cwd
+            }
+        }
+
         /// Returns `Ok(Some((pid, born)))` when started via systemd, `Ok(None)` when `systemd-run` failed
         /// before starting the unit (caller falls back to direct child spawn), or `Err` when the unit started
         /// but its PID/start-time could not be verified (unit is stopped so nothing runs unrecorded).
@@ -5604,7 +5645,7 @@ pub mod headless {
                 }
             };
             let Some(log_abs) = resolve(log) else { return Ok(None) };
-            let Some(cwd_abs) = resolve(std::path::Path::new(&start.cwd)) else { return Ok(None) };
+            let Some(cwd_abs) = resolve(Self::spawn_cwd(start)) else { return Ok(None) };
             let slice = headless_slice(&start.seat);
             let unit = format!("fleet-headless-{handle}");
             let unit_svc = format!("{unit}.service");
@@ -5624,6 +5665,7 @@ pub mod headless {
                     "-p", &format!("StandardOutput=append:{}", log_abs.display()),
                     "-p", &format!("StandardError=append:{}", log_abs.display()),
                     "-p", "KillMode=control-group",
+                    "-p", "OOMPolicy=continue",
                     "--",
                     SHELL,
                     "-c",
@@ -5902,7 +5944,7 @@ pub mod headless {
                 let mut cmd = std::process::Command::new(SHELL);
                 cmd.arg("-c")
                     .arg(&start.line)
-                    .current_dir(&start.cwd)
+                    .current_dir(Self::spawn_cwd(start))
                     .env(crate::census::HEADLESS_HANDLE_ENV, &handle)
                     .stdin(std::process::Stdio::null())
                     .stdout(out)
@@ -6186,7 +6228,7 @@ mod typing_tests {
 
     #[test]
     fn headless_start_launches_in_transient_service_and_falls_back_on_runner_error() {
-        assert_eq!(headless::headless_slice("fleet-demofc"), "agents-fleet_demofc.slice");
+        assert_eq!(headless::headless_slice("fleet-demojc"), "agents-fleet_demojc.slice");
         assert_eq!(headless::headless_slice("Seat.1"), "agents-seat_1.slice");
         assert_eq!(headless::headless_slice(""), "agents.slice");
         assert_eq!(headless::headless_slice("---"), "agents.slice");
@@ -6194,7 +6236,7 @@ mod typing_tests {
             "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n"
         ));
         assert!(!headless::running_in_resident_service(
-            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demofc.slice/fleet-headless-pane_1.service\n"
+            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demojc.slice/fleet-headless-pane_1.service\n"
         ));
         assert!(!headless::running_in_resident_service(
             "0::/user.slice/user-1000.slice/user@1000.service/fleet-checks.slice/fleet-check-1.service\n"
@@ -6267,10 +6309,10 @@ mod typing_tests {
             let start = Start {
                 cwd: dir.to_string_lossy().into_owned(),
                 place: None,
-                title: "fleet-demofc helper task/24093".into(),
+                title: "fleet-demojc helper task/24093".into(),
                 line: "echo isolated-ok; sleep 30".into(),
                 folder: None,
-                seat: "fleet-demofc".into(),
+                seat: "fleet-demojc".into(),
                 had: None,
             };
             let handle = host.start(&start).unwrap();
@@ -6278,11 +6320,12 @@ mod typing_tests {
             assert_eq!(calls.lines().count(), 1, "systemd-run must be attempted once: {calls}");
             let line = calls.lines().next().unwrap();
             assert!(line.contains("--user --collect --quiet --expand-environment=no"), "{line}");
-            assert!(line.contains("--slice=agents-fleet_demofc.slice"), "{line}");
+            assert!(line.contains("--slice=agents-fleet_demojc.slice"), "{line}");
             assert!(line.contains(&format!("--unit=fleet-headless-{handle}")), "{line}");
             assert!(line.contains("-p Type=exec"), "{line}");
             assert!(line.contains("-p StandardInput=null"), "{line}");
             assert!(line.contains("-p KillMode=control-group"), "{line}");
+            assert!(line.contains("-p OOMPolicy=continue"), "{line}");
             assert!(line.contains(&format!("StandardOutput=append:{}", host.panes().join(format!("{handle}.log")).display())), "{line}");
             let rec: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(host.panes().join(format!("{handle}.json"))).unwrap(),
@@ -6939,6 +6982,52 @@ mod typing_tests {
         }
     }
 
+    /// A pane one of fleet's lines is going into: the box holds the line from its keys till its Enter, and the Enter waits
+    /// till the other typer has read the box once, or half a second when it reads nothing meanwhile.
+    struct MidLine {
+        text: std::sync::Mutex<String>,
+        typing: std::sync::mpsc::Sender<()>,
+        looked: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        entered: std::sync::mpsc::Sender<()>,
+    }
+
+    impl PaneHost for MidLine {
+        fn name(&self) -> &str { "tmux" }
+        fn present(&self) -> bool { true }
+        fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> { Ok(Vec::new()) }
+        fn start(&self, _: &Start) -> Result<String, HostError> { Ok("p".into()) }
+        fn stop(&self, _: &str) -> Result<(), HostError> { Ok(()) }
+        fn tail(&self, _: &str, _: usize) -> Result<String, HostError> { Ok(String::new()) }
+        fn draft(&self, _: &str) -> Option<Draft> { Some(Ok((self.text.lock().unwrap().clone(), DraftState::String))) }
+        fn send(&self, _: &str, keys: &str, _: bool) -> Result<(), HostError> {
+            if keys == "/exit" { return Ok(()); }
+            *self.text.lock().unwrap() = keys.to_owned();
+            self.typing.send(()).unwrap();
+            let _ = self.looked.lock().unwrap().recv_timeout(std::time::Duration::from_millis(500));
+            self.text.lock().unwrap().clear();
+            self.entered.send(()).unwrap();
+            Ok(())
+        }
+    }
+
+    /// danger: refusal: a press of the owner is thrown away and nothing is queued.
+    #[test]
+    fn a_line_fleet_is_still_typing_is_not_read_as_a_person_at_the_pane() {
+        let (typing, began) = std::sync::mpsc::channel();
+        let (look, looked) = std::sync::mpsc::channel();
+        let (entered, done) = std::sync::mpsc::channel();
+        let host = MidLine { text: Default::default(), typing, looked: std::sync::Mutex::new(looked), entered };
+        std::thread::scope(|scope| {
+            scope.spawn(|| Gated::new(&host, None, 0.0).with_harness(Some("claude-native")).type_into("a", "mid-line", "a wake", &mut |_| {}));
+            began.recv().unwrap();
+            let press = Gated::new(&host, None, 1.0).with_harness(Some("claude-native")).type_into("a", "mid-line", "/exit", &mut |_| {
+                let _ = look.send(());
+                let _ = done.recv_timeout(std::time::Duration::from_secs(5));
+            });
+            assert_eq!(press, Typed::Sent, "fleet's own wake read as a person");
+        });
+    }
+
     struct BoxShared(std::sync::Arc<BoxHost>);
     impl PaneHost for BoxShared {
         fn name(&self) -> &str { "box" }
@@ -6994,10 +7083,10 @@ mod typing_tests {
         let (root, state, panes, self_pid, self_start) = headless_test_setup("headless-cache");
         let pad = "x".repeat(320);
         for i in 0..200usize {
-            write_test_headless_pane(&panes, &format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demojc-qwen-2 helper task/{} {pad}", 10000 + i));
+            write_test_headless_pane(&panes, &format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demonc-qwen-2 helper task/{} {pad}", 10000 + i));
         }
-        write_test_headless_pane(&panes, "pane_live_0", self_pid, self_start, "fleet-demojc-qwen-2 helper task/20000");
-        write_test_headless_pane(&panes, "pane_live_1", self_pid, self_start, "fleet-demojc-qwen-2 helper task/20001");
+        write_test_headless_pane(&panes, "pane_live_0", self_pid, self_start, "fleet-demonc-qwen-2 helper task/20000");
+        write_test_headless_pane(&panes, "pane_live_1", self_pid, self_start, "fleet-demonc-qwen-2 helper task/20001");
 
         let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
         let host = open_test_headless_host(&state);
@@ -7027,7 +7116,7 @@ mod typing_tests {
         assert_eq!(alive_decodes, 0, "60 warm headless_helper_alive() calls must perform 0 JSON decodes (got {alive_decodes})");
 
         drop(_settled);
-        write_test_headless_pane(&panes, "pane_live_new", self_pid, self_start, "fleet-demojc-qwen-2 helper task/20099");
+        write_test_headless_pane(&panes, "pane_live_new", self_pid, self_start, "fleet-demonc-qwen-2 helper task/20099");
         assert!(crate::duty::headless_helper_alive(&duty, "pane_live_new"));
         assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 3);
         let _ = std::fs::remove_dir_all(&root);
@@ -7043,9 +7132,9 @@ mod typing_tests {
         assert_ne!(stale_start, self_start);
         // 60 settled panes whose PID is live (recycled) with a mismatched start time -> proven dead forever.
         for i in 0..60usize {
-            write_test_headless_pane(&panes, &format!("pane_recycled_{i:04}"), self_pid, stale_start, &format!("fleet-demojc-qwen-2 helper task/{}", 30000 + i));
+            write_test_headless_pane(&panes, &format!("pane_recycled_{i:04}"), self_pid, stale_start, &format!("fleet-demonc-qwen-2 helper task/{}", 30000 + i));
         }
-        write_test_headless_pane(&panes, "pane_live_only", self_pid, self_start, "fleet-demojc-qwen-2 helper task/39999");
+        write_test_headless_pane(&panes, "pane_live_only", self_pid, self_start, "fleet-demonc-qwen-2 helper task/39999");
 
         let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
         let host = open_test_headless_host(&state);
@@ -7067,7 +7156,7 @@ mod typing_tests {
 
         // Rewriting a dead pane record with live (pid, start) must invalidate proven_dead immediately.
         drop(_settled);
-        write_test_headless_pane(&panes, "pane_recycled_0000", self_pid, self_start, "fleet-demojc-qwen-2 helper task/30000");
+        write_test_headless_pane(&panes, "pane_recycled_0000", self_pid, self_start, "fleet-demonc-qwen-2 helper task/30000");
         assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }

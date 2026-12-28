@@ -58,6 +58,76 @@ pub(super) fn seat_state(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, vec![format!("{seat}: {}{unresolved} - {}", super::roster::said(duty, &bound, verdict.state, &verdict.reason), verdict.reason)])
 }
 
+const HELPERS_USAGE: &str = "usage: fleet seat helpers [<seat>] [--json]";
+
+/// `fleet seat helpers [<seat>] [--json]`: one line per RUNNING helper of the seat, from the census's own walk
+/// (`fleetd_planner::census::helpers_of`, bound by the front). PRIVACY: the caller's OWN seat shows each helper's last act
+/// in its own words; ANOTHER seat's helpers show only their names and states, never their words (private messages and the
+/// owner's words can stand in them). Does not run a new pass: it reads only when asked, and never touches the spawn
+/// door's count, clock or budget.
+pub(super) fn seat_helpers(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
+    let (words, flags) = match parse(rest, &["--json"]) {
+        Scan::Help => return CliAnswer::refuse(2, HELPERS_USAGE.into()),
+        Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat helpers: {flag} is not a flag it takes")),
+        Scan::Words(words, flags) => (words, flags),
+    };
+    let Some(reader) = duty.helper_lines() else {
+        return CliAnswer::refuse(1, "fleet seat helpers: no running-helper reader is bound to this front".into());
+    };
+    let own = call.seat();
+    let seat = match words.as_slice() {
+        [] => own.map(str::to_owned),
+        [one] if record::valid_name(one) => Some(one.to_owned()),
+        _ => return CliAnswer::refuse(2, HELPERS_USAGE.into()),
+    };
+    let Some(seat) = seat else {
+        return CliAnswer::refuse(2, format!("fleet seat helpers: name a seat\n{HELPERS_USAGE}"));
+    };
+    let (name, record) = match duty.resolve_record(&duty.register(), &seat) {
+        Ok(Some(found)) => found,
+        Ok(None) => return CliAnswer::refuse(1, format!("fleet seat helpers: no seat named {seat}")),
+        Err(err) => return CliAnswer::refuse(1, format!("fleet seat helpers: the register did not read: {err}")),
+    };
+    let show_words = own.is_some_and(|o| o == seat);
+    // The processes the helper count walks (`helpers_running`): a vendor CLI's conversations are found through them.
+    let pids = if super::claude_harness(&record) { Vec::new() } else { duty.live_seat_pids(&record, &name) };
+    let unread = |why: String| CliAnswer::refuse(1, format!("fleet seat helpers: {seat}'s helpers did not read ({why})"));
+    let mut lines = match reader(&record, &pids, duty.proc_dir()) {
+        Ok(lines) => lines,
+        Err(why) => return unread(why),
+    };
+    // Those fleet started for it hold its lanes too (`headless_helpers_of`), and no conversation of its own names them.
+    match super::headless_helpers(&duty.global_dir, &duty.state_root, Some(&name)) {
+        Ok(started) => lines.extend(started.into_iter()
+            .map(|h| json!({"id": h.row, "label": "started by fleet", "act": null, "age_s": h.age_s, "state": "working"}))),
+        Err(why) => return unread(why),
+    }
+    if flags.contains("--json") {
+        let rows: Vec<Value> = lines.into_iter().map(|row| match row {
+            Value::Object(mut row) => { if !show_words { row.remove("act"); } Value::Object(row) }
+            other => other,
+        }).collect();
+        return CliAnswer::out(0, vec![json!({"seat": seat, "helpers": rows}).to_string()]);
+    }
+    let mut out = Vec::new();
+    for row in &lines {
+        let name = match row["label"].as_str().filter(|l| !l.is_empty()) {
+            Some(label) => format!("helper {} ({})", row["id"].as_str().unwrap_or("?"), label),
+            None => format!("helper {}", row["id"].as_str().unwrap_or("?")),
+        };
+        let state = row["state"].as_str().unwrap_or("running");
+        let age = row["age_s"].as_f64().map(|s| format!("{:.0}s ago", s));
+        let act = show_words.then(|| row["act"].as_str().filter(|a| !a.is_empty())).flatten();
+        out.push(match (act, age) {
+            (Some(act), Some(age)) => format!("{name}: {act} - {age} - {state}"),
+            (None, Some(age)) => format!("{name}: {age} - {state}"),
+            (Some(act), None) => format!("{name}: {act} - {state}"),
+            (None, None) => format!("{name}: {state}"),
+        });
+    }
+    CliAnswer::out(0, out)
+}
+
 /// `fleet seat rest <seat> [because...] [--because TEXT] [--until T [--wall]] [--end] [--derived] [--reserve-check]` — live root for `wake::rest` and `wake::policy`.
 fn freeze_words(rest: &[String], verb: &str) -> Result<(String, BTreeMap<String, String>), CliAnswer> {
     let usage = |why: &str| CliAnswer::refuse(2, format!("fleet seat {verb}: {why}\n{}", crate::freezer::USAGE));
@@ -248,7 +318,7 @@ fn setting_leftovers(duty: &SeatsDuty, seat: &str) -> Vec<String> {
     keys.sort();
     keys.into_iter()
         .map(|k| format!(
-            "{k} still names {seat}. Change it with `fleet settings set {k} VALUE --because \"why\"`, or restore its shipped default with `fleet settings revert {k} --because \"why\"`."
+            "{k} still names {seat}. Change it with `fleet settings set {k} VALUE --because \"why\"`, or restore its shipped default with `fleet settings revert {k} --default --because \"why\"`."
         ))
         .collect()
 }
@@ -325,6 +395,26 @@ fn take_back_wall_door(duty: &SeatsDuty, seat: &str, was: &crate::wake::rest::Re
     (lines, notes)
 }
 
+/// WHO RELAYS THE OWNER'S WORD OVER HIS OWN PAUSE ([`crate::wake::rest::undo_refusal`], which asks for its record): the lead of
+/// the project `seat`'s record names, a holder of seats.manage, or the seat itself. A call that names nobody is not his.
+fn no_relay(duty: &SeatsDuty, call: &Call<'_>, seat: &str, now: f64) -> Option<CliAnswer> {
+    use crate::wake::{read, rest, Reader};
+    let Reader::Read(standing) = read::rest_record(&duty.global_dir, seat) else { return None };
+    let owners = rest::owner_names(&duty.global_dir);
+    let his = rest::owners_pause(&standing, &owners, now)?;
+    let by = call.caller_text("name").map(str::trim).filter(|name| !name.is_empty());
+    if by.is_some_and(|name| rest::is_owner_name(name, &owners) || require_manage(duty, call, "fleet seat rest", Some(seat)).is_ok()) {
+        return None;
+    }
+    let project = duty.register().get_map(seat).ok().flatten().and_then(|record| teams::project_of(duty, &record).ok().flatten());
+    let lead = project.and_then(|(project, _)| project_lead(&duty.global_dir, &project).ok().flatten());
+    if by.is_some() && lead.as_deref() == by {
+        return None;
+    }
+    Some(CliAnswer::refuse(2, format!("fleet seat rest: {seat} rests by {}'s own hand since {}, so {} does not end or replace that rest and nothing was written. {} ends it in the console or in a window of their own. On their word, {} relays it: `fleet seat rest {seat} --end --because \"WORDS (record ID)\"`",
+        his.by, rest::epoch_ts(his.at), by.unwrap_or("a caller with no name"), his.by, lead.map_or_else(|| "a holder of seats.manage".to_owned(), |lead| format!("{lead}, the lead of its project,")))))
+}
+
 /// The rest grammar's usage.
 const REST_USAGE: &str = "usage: fleet seat rest <seat> [because] [--because TEXT] [--until T [--wall]] [--end] [--derived] [--ends TEXT]\n  --wall: the seat walled; at T the wall door resumes it with a first line once its pool's meter no longer reads it spent (seats.wall_rest_resume)\n  --ends TEXT: what ends this rest, recorded in the same words on the rest's record; an open-ended rest that names no end is asked what ends it, e.g. fleet seat rest SEAT --ends \"when the review lands\"\n  On a seat that already rests, --ends or --until with no new reason adds only the end: its reason, setter and start stay.";
 
@@ -398,6 +488,9 @@ pub(super) fn seat_rest(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         let (step, why) = duty.reserve_park_step(seat, words.get(1).map(String::as_str).unwrap_or("RESERVED"), false, false, now);
         return if step == "hold" { CliAnswer::refuse(1, format!("{step}: {why}")) } else { CliAnswer::out(0, vec![format!("{step}: {why}")]) };
     }
+    if flags.contains("--end") || given || until.is_some() {
+        if let Some(refused) = no_relay(duty, call, seat, now) { return refused; }
+    }
     if flags.contains("--end") {
         // THE PANE IS READ BEFORE THE REST ENDS. The shared hand-ender does it, and the console's End rest/Unhold call the
         // same one.
@@ -435,6 +528,9 @@ pub(super) fn seat_rest(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let mut extra = serde_json::Map::new();
     if let Some(ends) = ends.as_deref() {
         extra.insert("ends".into(), serde_json::Value::from(ends));
+    }
+    if walled.is_none() && until.is_none() {
+        extra.insert(crate::wake::rest::ENDED_AT_WRITE.into(), json!(now));
     }
     match crate::wake::rest::mark_with(&duty.global_dir, seat, &because, by, role, until, now, extra) {
         Ok(rec) => {
@@ -568,21 +664,9 @@ pub(super) fn seat_close(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> 
     let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     let (handle, host_name) = (text("handle"), text("pane_host"));
     // The session a resume comes back on: the record's, else the one its live Claude Code process names in <config
-    // home>/sessions/<pid>.json, written onto the record before the pane closes so every later reader has it.
-    let session = match text("session") {
-        Some(s) => Some(s),
-        None => {
-            let found = live_session_of(duty, seat, &record);
-            if let Some(sid) = &found {
-                let register = duty.register();
-                if let Ok(Some(mut fresh)) = register.get_map(seat) {
-                    fresh.insert("session".into(), json!(sid));
-                    let _ = record::put_map(&register, seat, &mut fresh);
-                }
-            }
-            found
-        }
-    };
+    // home>/sessions/<pid>.json, written onto the record past every refusal and before the pane closes, so every later
+    // reader has it.
+    let session = text("session").or_else(|| live_session_of(duty, seat, &record));
     let cuts = match helpers_at_end(duty, call, seat, &record, "close", force, &format!("fleet seat close {seat} --because {} --force", crate::recipe::quote(&because))) {
         Ok(cuts) => cuts,
         Err(refused) => return CliAnswer::refuse(1, refused),
@@ -598,6 +682,15 @@ pub(super) fn seat_close(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> 
         };
         if let Some(why) = busy {
             return CliAnswer::refuse(1, format!("fleet seat close: {seat} is not between turns ({why}), so its tools or subagents may be running; nothing was written or closed. Wait for its turn to end, or --force closes it now."));
+        }
+    }
+    if text("session").is_none() {
+        if let Some(sid) = &session {
+            let register = duty.register();
+            if let Ok(Some(mut fresh)) = register.get_map(seat) {
+                fresh.insert("session".into(), json!(sid));
+                let _ = record::put_map(&register, seat, &mut fresh);
+            }
         }
     }
     let by = call.caller_text("name").unwrap_or("owner");
@@ -620,6 +713,9 @@ pub(super) fn seat_close(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> 
     let ends = test_end.or(carried_ends);
     if let Some(ends) = &ends {
         closed.insert("ends".to_owned(), json!(ends));
+    }
+    if walled.is_none() {
+        closed.insert(crate::wake::rest::ENDED_AT_WRITE.to_owned(), json!(now));
     }
     let rec = match crate::wake::rest::mark_with(&duty.global_dir, seat, &because, by, "owner", walled.as_ref().map(|(at, _)| *at), now, closed) {
         Ok(rec) => rec,
@@ -648,7 +744,7 @@ pub(super) fn seat_close(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> 
     let pending = CliAnswer::out(0, [head.clone(), closing].into_iter().chain(after.iter().cloned()).collect());
     let seat_o = seat.clone();
     answer_by_deadline(duty, call.deadline, seat, "fleet seat close", pending, move |duty| {
-        let (ended, rc) = match end_seat_pane(duty, &seat_o, &record, "close", &|| Ok(())) {
+        let (ended, rc) = match end_seat_pane(duty, &seat_o, &record, "close", &|| Ok(()), false) {
             Ok(Some(left)) => {
                 let tabs = Some(duty.close_ended_tabs(&seat_o, &record)).filter(|said| !said.is_empty());
                 ([format!("  its pane {} closed and its process ended", handle.as_deref().unwrap_or("(none recorded)"))].into_iter().chain(left.into_iter().chain(tabs).map(|said| format!("  {said}"))).collect::<Vec<_>>().join("\n"), 0)
@@ -1522,9 +1618,10 @@ pub(super) fn seat_supervise(duty: &SeatsDuty, call: &Call<'_>, rest: &[String])
             let ensure = duty.proxy_ensure.as_deref();
             let (row, emitted) = if flags.contains("--follow-proxies") {
                 let Ok(mut latch) = duty.proxy_aside.lock() else { return CliAnswer::refuse(1, "proxy follow latch poisoned".into()); };
-                match latch.step(&rec, &duty.global_dir, ensure, v_ref) { Ok((r, e)) => (r, Some(e)), Err(err) => return CliAnswer::refuse(1, format!("fleet seat supervise --follow-proxies: {err}")) }
+                match latch.step(&rec, &duty.global_dir, ensure, duty.proxy_plan_ref(), v_ref) { Ok((r, e)) => (r, Some(e)), Err(err) => return CliAnswer::refuse(1, format!("fleet seat supervise --follow-proxies: {err}")) }
             } else if flags.contains("--rerender") {
-                match crate::home::rerender_proxy(&rec, &duty.global_dir, apply, v_ref, ensure) { Ok(r) => (r, None), Err(err) => return CliAnswer::refuse(1, format!("fleet seat supervise --rerender: {err}")) }
+                let row = if apply { crate::home::rerender_proxy(&rec, &duty.global_dir, v_ref, ensure) } else { Ok(crate::home::plan_proxy(&rec, &duty.global_dir, v_ref, duty.proxy_plan_ref(), None)) };
+                match row { Ok(r) => (r, None), Err(err) => return CliAnswer::refuse(1, format!("fleet seat supervise --rerender: {err}")) }
             } else {
                 match crate::home::render_seat(&rec, &duty.global_dir, v_ref, true) { Ok(r) => (r, None), Err(err) => return CliAnswer::refuse(1, format!("fleet seat supervise --render-settings: {err}")) }
             };
@@ -1769,7 +1866,12 @@ pub(super) fn seat_rerender(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         rec.entry("seat".to_owned()).or_insert_with(|| json!(seat));
         let v = duty.verdict_with(seat, &census, &duty.proc_root).ok().map(|(v, _)| (v.state, v.reason));
         let v_ref = v.as_ref().map(|(s, r)| (*s, Some(r.as_str())));
-        match crate::home::rerender_proxy(&rec, &duty.global_dir, act, v_ref, duty.proxy_ensure.as_deref()) {
+        let row = if act {
+            crate::home::rerender_proxy(&rec, &duty.global_dir, v_ref, duty.proxy_ensure.as_deref())
+        } else {
+            Ok(crate::home::plan_proxy(&rec, &duty.global_dir, v_ref, duty.proxy_plan_ref(), None))
+        };
+        match row {
             Ok(row) => {
                 if crate::home::RERENDER_FAILED.contains(&row.action.as_str()) { worst = 1; }
                 lines.push(crate::home::render_line(&row));
@@ -1797,6 +1899,8 @@ pub(super) const REARM_LISTENING_DEFAULT_S: f64 = 60.0;
 
 const STOP_USAGE: &str = "usage: fleet seat stop <seat> [--reason R] [--force] [--dry-run]\n  Over running helpers it is refused once, naming them; --force cuts them, and its next start names each.";
 
+const EARLY_SELF_STOP_S: f64 = 600.0;
+
 // writes: fleet's own
 pub(super) fn seat_stop(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (words, flags) = match seatset::parse(rest, &["--reason"], &["--dry-run", "--force"]) {
@@ -1810,16 +1914,25 @@ pub(super) fn seat_stop(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         Ok(None) => return CliAnswer::refuse(1, format!("fleet seat stop: unknown seat '{seat}'")),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat stop: the register did not read: {err}")),
     };
-    if let Some(denied) = may_act(duty, call, "stop", seat) { return denied; }
+    if let Err(denied) = require_act(duty, call, "fleet seat stop", "stop", seat, &record, &Beyond::default()) { return denied; }
     let handle = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty());
     let reason = flags.get("--reason").and_then(Option::as_deref).map(|why| format!(" --reason {}", crate::recipe::quote(why))).unwrap_or_default();
-    let cuts = match helpers_at_end(duty, call, seat, &record, "stop", flags.contains_key("--force") || flags.contains_key("--dry-run"), &format!("fleet seat stop {seat}{reason} --force")) {
+    let cuts = match helpers_at_end(duty, call, seat, &record, "stop", flags.contains_key("--force"), &format!("fleet seat stop {seat}{reason} --force")) {
         Ok(cuts) => cuts,
         Err(refused) => return CliAnswer::refuse(1, refused),
     };
     // Said first and never a refusal: what else ends with it, so that it can be taken up again.
     let ends: Vec<String> = ends_with(duty, seat, &record, &duty.walk_census()).map(|what| format!("fleet seat stop: {seat}: {what}")).into_iter().chain(cuts).collect();
     let told = move |line: String| CliAnswer::out(0, ends.iter().cloned().chain([line]).collect());
+    if !flags.contains_key("--force") && call.caller.and_then(|c| c.get("name")).and_then(Value::as_str) == Some(seat) {
+        if let Some(mark) = crate::record::test_mark(&record) {
+            let now = crate::record::now_epoch();
+            if mark.until - now > EARLY_SELF_STOP_S {
+                let end = super::start::test_end_words(&super::settings::start_settings_map(&duty.global_dir).unwrap_or_default(), mark.until, now);
+                return told(format!("fleet seat stop: {seat} was not stopped: your test ends {end}; done early? `fleet seat stop {seat} --reason WHY --force`"));
+            }
+        }
+    }
     if flags.contains_key("--dry-run") {
         return told(format!("fleet seat stop {seat}: would end pane {}", handle.unwrap_or("None")));
     }
@@ -1828,8 +1941,11 @@ pub(super) fn seat_stop(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let seat_o = seat.to_owned();
     let mut mark = json!({"by": call.caller_text("name").unwrap_or("an unnamed caller")});
     if let Some(why) = flags.get("--reason").and_then(Option::as_deref) { mark["reason"] = json!(why); }
+    let sweep_files = call.caller_text("name") == Some("expert-expire")
+        && flags.contains_key("--force")
+        && flags.get("--reason").and_then(Option::as_deref) == Some("the expert's time ran out");
     answer_by_deadline(duty, call.deadline, seat, "fleet seat stop", pending, move |duty| {
-        let (ended, left) = match end_seat_pane(duty, &seat_o, &record, "stop", &|| Ok(())) {
+        let (ended, left) = match end_seat_pane(duty, &seat_o, &record, "stop", &|| Ok(()), sweep_files) {
             Ok(ended) => (ended.is_some(), ended.unwrap_or_default()),
             Err(why) => return CliAnswer::refuse(1, why),
         };
@@ -1882,7 +1998,7 @@ pub(super) fn helpers_at_end(duty: &SeatsDuty, call: &Call<'_>, seat: &str, reco
     Ok(named.into_iter().chain(unknown).map(|said| format!("fleet seat {verb}: {seat}: {said}")).collect())
 }
 
-pub(super) fn end_seat_pane(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, verb: &str, still: &dyn Fn() -> Result<(), String>) -> Result<Option<Vec<String>>, String> {
+pub(super) fn end_seat_pane(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, verb: &str, still: &dyn Fn() -> Result<(), String>, sweep: bool) -> Result<Option<Vec<String>>, String> {
     let handle = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty());
     let census = duty.walk_census();
     let liveness = crate::wake::relaunch::process_gone(seat, record, &census, &duty.proc_root);
@@ -1911,6 +2027,7 @@ pub(super) fn end_seat_pane(duty: &SeatsDuty, seat: &str, record: &Map<String, V
             crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &crate::helperdoor::tally(&door));
         }
         let mut left: Vec<String> = typed.into_iter().filter(|said| said.starts_with(crate::relaunchstop::LEFT_RUNNING)).collect();
+        super::cuts::owed_stop(duty, seat, record, verb, &format!("fleet seat {verb}"), &left, &format!("fleet seat relaunch {seat}"), sweep);
         if crate::record::test_mark(record).is_some() {
             left.push(close_test_seat_pane(duty, seat, record, handle, host.as_ref()));
         }
@@ -2013,7 +2130,9 @@ impl SeatsDuty {
     pub fn freeze_for_rest(&self, seat: &str, until: Option<f64>, because: &str, by: &str, now: f64) -> crate::wake::rest::FreezeStep {
         use crate::wake::rest::FreezeStep;
         let k = crate::freezer::Knobs::read(&self.global_dir);
-        let horizon = until.unwrap_or_else(|| now + read_settings_map(&self.global_dir).ok().and_then(|m| m.get("seats.rest_freeze_s").and_then(Value::as_f64)).unwrap_or_else(|| super::settings::shipped_num("seats.rest_freeze_s")));
+        /// Default freeze horizon for an undated rest whose seat no key can stop (prior default of seats.rest_freeze_s).
+        const REST_FREEZE_S: f64 = 21_600.0;
+        let horizon = until.unwrap_or(now + REST_FREEZE_S);
         match crate::lifecycle::read_freeze(&k.global, &k.freeze_dir, seat) {
             (_, Some(why)) => return FreezeStep::Refused(format!("its freeze record will not read ({why}), so no second freeze is applied")),
             (Some(standing), None) if standing.reason.as_deref().unwrap_or("") != because.trim().chars().take(400).collect::<String>() => {
@@ -2147,10 +2266,10 @@ impl SeatsDuty {
     }
 
     pub(crate) fn rest_child_census(&self) -> Result<(&crate::atrest::LiveSubagents, f64), String> {
+        /// Seconds budgeted for counting live subagent turns when resting a seat (prior default of seats.turn_count_budget_s).
+        const TURN_COUNT_BUDGET_S: f64 = 30.0;
         let live = self.live_subagents.as_ref().ok_or("no live-subagent census is bound")?;
-        let budget = read_setting(&self.global_dir, "seats.turn_count_budget_s").and_then(|v| v.as_f64())
-            .filter(|s| (0.0..=3600.0).contains(s)).unwrap_or(30.0);
-        Ok((live, budget))
+        Ok((live, TURN_COUNT_BUDGET_S))
     }
 
     pub fn at_rest_pressed(&self, seat: &str, interrupt: bool, label: &str) -> Value {
@@ -2212,8 +2331,16 @@ impl SeatsDuty {
         } else {
             None
         };
-        let inputs = BriefInputs { seat, record: &record, env, key_hex: call.caller_text("public_key_hex"), global: &self.global_dir, setting: &setting, now, waiter };
-        boot_brief(&inputs, flags.contains("--rearm"))
+        let last_turn = crate::seatwords::last_conversation_at(&self.global_dir, &record, now);
+        let jobs = crate::seatwords::read_seat_jobs(seat, &self.global_dir, &setting, last_turn);
+        let inputs = BriefInputs { seat, record: &record, env, key_hex: call.caller_text("public_key_hex"), global: &self.global_dir, setting: &setting, now, waiter, jobs };
+        let mut answer = boot_brief(&inputs, flags.contains("--rearm"));
+        if answer.rc == 0 {
+            // Before the face ask, which stays the brief's last line.
+            let at = answer.lines.iter().position(|l| l.starts_with("You wear no face")).unwrap_or(answer.lines.len());
+            answer.lines.splice(at..at, super::cuts::newcomer(&self.global_dir, self.chat_dir.as_deref(), seat, &record, now));
+        }
+        answer
     }
 
     pub fn rest_until(&self, seat: &str, until: f64, because: &str, by: &str, answers: bool, now: f64) -> Result<String, String> {
@@ -2384,7 +2511,7 @@ impl SeatsDuty {
                 };
             }
         }
-        let out = end_seat_pane(self, seat, &record, "stop", &|| idle().map(|_| ()));
+        let out = end_seat_pane(self, seat, &record, "stop", &|| idle().map(|_| ()), false);
         self.invalidate_census_cache();
         out.map(|left| Said { ok: true, words: ["stopped".to_owned()].into_iter().chain(left.into_iter().flatten()).collect::<Vec<_>>().join("; ") })
     }

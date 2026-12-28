@@ -173,6 +173,23 @@ pub fn add<D: Driver>(
     default_grants: Option<&[String]>,
     limits: &Limits,
 ) -> Result<Added, StoreError> {
+    add_with(store, caller, request, default_grants, limits, || Ok(()))
+}
+
+/// Variant of [`add`] that runs `after_enrol` inside the write transaction after `write::enrol` succeeds
+/// (so every store validation, `AUTH_DENIED`, `NAME_TAKEN`, `KEY_TAKEN`, and `UNCHANGED` keeps its exact
+/// precedence, and a refusal from `after_enrol` rolls back the transaction cleanly).
+pub fn add_with<D: Driver, F>(
+    store: &mut Opened<D>,
+    caller: &Context,
+    request: &Map<String, Value>,
+    default_grants: Option<&[String]>,
+    limits: &Limits,
+    mut after_enrol: F,
+) -> Result<Added, StoreError>
+where
+    F: FnMut() -> Result<(), StoreError>,
+{
     let add = validate_add(request, caller, default_grants)?;
     let enrolment = Enrolment {
         kind: &add.kind,
@@ -214,7 +231,9 @@ pub fn add<D: Driver>(
         if already_holds(tx, caller, &add)? {
             return Err(StoreError::bare(code::UNCHANGED));
         }
-        write::enrol(tx, caller, &enrolment)
+        let enrolled = write::enrol(tx, caller, &enrolment)?;
+        after_enrol()?;
+        Ok(enrolled)
     };
     let validation: Option<write::Validation<'_>> =
         if !required.is_empty() || !delegated.is_empty() || secret_opt_in { Some(&mut validate) } else { None };

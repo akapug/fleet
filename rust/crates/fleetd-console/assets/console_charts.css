@@ -20,3 +20,9 @@
 /* What a chart says under the pointer. */
 .readout{position:fixed;z-index:9;pointer-events:none;padding:5px 9px;font-size:12px;line-height:1.4;white-space:pre;color:var(--fg);background:var(--elev);border:1px solid var(--line2);border-radius:5px}
 @media (max-width:760px){.hours .six,.wide{display:none}.legend{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px;font-size:var(--t-xs);white-space:normal}}
+.plot{position:relative;height:84px;border-bottom:1px solid var(--line2)}
+.plot.spark{height:34px}
+.plot svg{display:block;position:relative;width:100%;height:100%;overflow:visible}
+.plot .fill{shape-rendering:crispEdges}
+.plot .line{fill:none;stroke-width:1.4;vector-effect:non-scaling-stroke}
+.plot .dash{stroke-dasharray:3 3}

@@ -10,11 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Commits behind its trunk a seat's home may be at a start before it is saved and refreshed; 0 is off (the rollback).
 pub(crate) const LIMIT_KEY: &str = "seats.launch_stale_behind_max";
-/// The seat home's branch template (`seat/{seat}` by default): the one named branch a running seat's clean home is moved off.
-pub(crate) const BRANCH_KEY: &str = "seats.home_branch_template";
 /// The shipped catalog default of [`LIMIT_KEY`]: about four hours of fleet's trunk (its doc has the count).
 const LIMIT_DEFAULT: i64 = 200;
-/// The shipped catalog default of [`BRANCH_KEY`].
+/// The seat home's branch template (prior default of seats.home_branch_template): the one named branch a running seat's clean home is moved off.
 pub(crate) const BRANCH_DEFAULT: &str = "seat/{seat}";
 /// Seconds one local git read or move may take.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -208,6 +206,9 @@ fn repo_of_room(path: &Path) -> Option<PathBuf> {
     path.ancestors().skip(1).find_map(|dir| {
         let root = dir.file_name()?.to_str()?.strip_suffix("-wt").filter(|r| !r.is_empty())?;
         let main = dir.parent()?.join(root);
+        if fleetd_infra::revlist_cache::certain_toplevel(&main).is_some_and(|top| fs::canonicalize(&main).is_ok_and(|c| c == top) && main.join(".git").is_dir()) {
+            return Some(main);
+        }
         let dirs = git(&main, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], true).word()?;
         let mut lines = dirs.lines();
         let top = git(&main, &["rev-parse", "--show-toplevel"], true).word()?;
@@ -362,15 +363,10 @@ pub(crate) fn limit_of(settings: &Map<String, Value>) -> i64 {
     n.max(0)
 }
 
-/// The seat's home branch: `seats.home_branch_template` with `{seat}` and `{repo}` filled (`{repo}` is the project
+/// The seat's home branch: [`BRANCH_DEFAULT`] with `{seat}` and `{repo}` filled (`{repo}` is the project
 /// checkout's basename, read from the checkout's git common dir). `None` when the template reads empty.
-pub(crate) fn home_branch(settings: &Map<String, Value>, seat: &str, top: &Path) -> Option<String> {
-    let template = match settings.get(BRANCH_KEY) {
-        None => BRANCH_DEFAULT.to_owned(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) => String::new(),
-        Some(v) => v.to_string(),
-    };
+pub(crate) fn home_branch(_settings: &Map<String, Value>, seat: &str, top: &Path) -> Option<String> {
+    let template = BRANCH_DEFAULT;
     if template.is_empty() {
         return None;
     }
@@ -519,6 +515,18 @@ mod hardening_w2_tests {
         assert_eq!(t2, Some(0));
         assert_eq!(g1 - g0, 0, "HEAD == origin/main must need 0 git spawns (no rev-parse --show-toplevel)");
         assert_eq!(g2 - g1, 0, "warm read within limit must spawn 0 git processes");
+        // A list asks whose room each gone folder is, every read: an ordinary checkout says so from its files.
+        for pass in 1..=2 {
+            let before = ALL_GIT_CALLS.with(std::cell::Cell::get);
+            for seat in ["a", "b", "c"] {
+                let room = dir.join(format!("repo-wt/seats/{seat}"));
+                assert_eq!(repo_of_new_room(&room.to_string_lossy()).map(|m| fs::canonicalize(m).unwrap()), Some(fs::canonicalize(&repo).unwrap()));
+            }
+            assert_eq!(ALL_GIT_CALLS.with(std::cell::Cell::get) - before, 0, "pass {pass}: gone rooms of an unchanged repository start no git");
+        }
+        // A linked worktree is nobody's main checkout, as git says too.
+        run_git(&["worktree", "add", "-q", "--detach", &dir.join("linked").to_string_lossy()]);
+        assert_eq!(repo_of_new_room(&dir.join("linked-wt/seats/a").to_string_lossy()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

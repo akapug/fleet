@@ -97,9 +97,9 @@ impl DesktopWakeSettings {
         };
         Ok(Self {
             enabled: flag("bones.desktop_wake.enabled")?,
-            every_s: num("bones.desktop_wake.every_s")?,
+            every_s: 300.0,
             sample_s: num("bones.desktop_wake.sample_s")?,
-            period_ms: num("bones.desktop_wake.period_ms")?,
+            period_ms: 10.0,
             echo_samples: cnt("bones.desktop_wake.echo_samples")? as usize,
             echo_gap_ms: num("bones.desktop_wake.echo_gap_ms")?,
             echo_timeout_s: num("bones.desktop_wake.echo_timeout_s")?,
@@ -109,7 +109,7 @@ impl DesktopWakeSettings {
                 own if own.trim().is_empty() => fleetd_infra::settings_read::ShippedView::fleet(values).text("seats.orca_pane_folder"),
                 own => own,
             },
-            max_runs_kept: cnt("bones.desktop_wake.max_runs_kept")? as usize,
+            max_runs_kept: 64,
             stall_receipt_file,
         })
     }

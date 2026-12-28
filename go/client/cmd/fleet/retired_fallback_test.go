@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,7 +124,7 @@ func TestRetiredFallback93(t *testing.T) {
 		}
 	}
 	client := buildClient(t)
-	root := filepath.Join("..", "..", "..")
+	root := testdir.Dir(t)
 	raw, err := os.ReadFile(filepath.Join(root, routesFile))
 	if err != nil {
 		t.Fatal(err)

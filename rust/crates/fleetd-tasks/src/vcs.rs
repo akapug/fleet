@@ -37,14 +37,19 @@ pub(crate) const SELECTION_ENV: [&str; 17] = [
     "GIT_ALTERNATE_REFS", "GIT_REPLACE_REF_BASE",
 ];
 
+/// The bounds the judge reads under ([CAPS]; a test passes its own).
 #[derive(Clone, Copy, Debug)]
 pub struct Caps {
-    /// `vcs.patch_sequence_cap`: the most commits a lane range is judged over.
+    /// The most commits a lane range is judged over.
     pub sequence: usize,
-    /// `vcs.patch_twin_window`: the most trunk commits a patch twin is looked for among.
+    /// The most trunk commits a patch twin is looked for among.
     pub twin_window: usize,
     pub cherry: usize,
 }
+
+/// What one patch-identity question may read: past 500 commits of a lane, or 10,000 of the trunk, the answer is UNKNOWN and
+/// not a read that holds the board.
+pub const CAPS: Caps = Caps { sequence: 500, twin_window: 10_000, cherry: 500 };
 
 
 #[derive(Clone, Debug)]
@@ -85,7 +90,7 @@ pub fn record_word(doc: &LandDoc, tip: &str, project: Option<&str>) -> RecordWor
         return RecordWord::Unlanded;
     }
     match doc.rows.get(tip) {
-        // A row of another project does not answer this checkout (fleet-demovb-codex's counterexample): UNKNOWN, never git.
+        // A row of another project does not answer this checkout (fleet-demoxb-codex's counterexample): UNKNOWN, never git.
         Some(row) if project.is_some_and(|want| row.get("project").and_then(serde_json::Value::as_str).is_some_and(|have| have != want)) => RecordWord::Unknown,
         Some(row) if project.is_none() && row.get("project").and_then(serde_json::Value::as_str).is_some_and(|have| !have.is_empty()) => RecordWord::Unknown,
         Some(_) if doc.out.contains(tip) => RecordWord::Unlanded,
@@ -815,7 +820,7 @@ impl<'a> Repo<'a> {
             return Err("the trunk window could not be listed".into());
         };
         if listed.len() > self.caps.twin_window {
-            return Err(format!("the trunk window holds {} commits touching the range's paths, over the {} this question is bounded to (vcs.patch_twin_window)", listed.len(), self.caps.twin_window));
+            return Err(format!("the trunk window holds {} commits touching the range's paths, over the {} this question is bounded to", listed.len(), self.caps.twin_window));
         }
         if listed.is_empty() {
             return Ok(HashMap::new());

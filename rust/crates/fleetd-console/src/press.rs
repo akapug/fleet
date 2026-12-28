@@ -53,7 +53,7 @@ mod tests {
         assert_eq!(to(json!({"room": "alpha", "row": "1"})).as_deref(), Some("/chat/alpha"));
         assert_eq!(to(json!({})).as_deref(), Some("/on-you"));
         assert_eq!(to(json!({"cap": "seat-a"})).as_deref(), Some("/capacity?tab=seats&cap=seat-a#form"));
-        assert_eq!(to(json!({"project": "p", "team_v": "4"})).as_deref(), Some("/projects?project=p&team_v=4#form"));
+        assert_eq!(to(json!({"project": "p"})).as_deref(), Some("/projects?project=p#form"));
         assert_eq!(to(json!({"out": "1"})), None, "his session is the door's own");
         assert_eq!(to(json!({"seat": "//evil.test/?x"})).as_deref(), Some("/seats?seat=%2F%2Fevil.test%2F%3Fx#act"));
     }

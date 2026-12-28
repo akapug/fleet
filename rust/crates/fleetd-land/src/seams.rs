@@ -4,7 +4,7 @@
 //! `Time`, the log and the repository under `Enter` are other ones there.
 
 use crate::clocks::Mark;
-use crate::kinds::{Answer, Because, Change, ChangeId, Check, Danger, Entered, Fault, Landed, NoneOwed, Oid, Place, Proof, Request, TestId, Touched};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Danger, Digest, Entered, Fault, Landed, NoneOwed, Oid, Place, Proof, Request, TestId, Touched};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::AtomicBool;
 
@@ -471,11 +471,6 @@ pub trait Shop: Run {
     fn round_parts(&self, _place: &Place, _wall_ms: u64, _round_ms: u64, _carried: &Carried, _said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
         None
     }
-    /// Whether the time of this answer is that test's alone: the runner measured it for it, or its job asked nothing else.
-    /// A share of a job, or the time between two looks at it, says nothing of how long the test takes.
-    fn timed_alone(&self, _proof: &Proof) -> bool {
-        true
-    }
 }
 
 /// One test of a head.
@@ -483,7 +478,7 @@ pub trait Shop: Run {
 pub struct Listed {
     pub test: TestId,
     /// A digest of everything it would read there. None: not known, so no earlier pass counts.
-    pub reads: Option<String>,
+    pub reads: Option<Digest>,
     /// It names a danger it guards.
     pub danger: bool,
 }
@@ -573,9 +568,6 @@ impl<T: Shop + ?Sized> Shop for &T {
     }
     fn round_parts(&self, place: &Place, wall_ms: u64, round_ms: u64, carried: &Carried, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
         (**self).round_parts(place, wall_ms, round_ms, carried, said)
-    }
-    fn timed_alone(&self, proof: &Proof) -> bool {
-        (**self).timed_alone(proof)
     }
 }
 

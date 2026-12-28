@@ -6,8 +6,7 @@
 //! after, or its refusal. No hub recipe, proxy identity, process manager, key or grant crosses this seam: the node
 //! runs `fleet seat relaunch --node-local` as its own login, and its relaunch owner admits it by its own
 //! `require_manage` and census. The binding words are assertions, never grants. The hub has already admitted its
-//! own caller (the asker holding seats.manage, or a kernel act such as the node return's) before anything is
-//! forwarded.
+//! own caller (one [`require_act`] lets, or a kernel act such as the node return's) before anything is forwarded.
 //!
 //! THE NODE'S LEG ([`receive`]): this box is the node. Its relaunch owner relaunches its own seat on the bound session and
 //! cwd, proves a new process birth by its own complete census, and answers the receipt. Every refusal is also said on
@@ -23,7 +22,9 @@ use crate::host::{alias_argv, alias_command, AliasRefused, AliasRun};
 
 pub(super) const WIRE: [&str; 2] = ["--node-session", "--node-cwd"];
 
-const TIMEOUT_KEYS: [&str; 4] = ["seats.node_census_timeout_s", "seats.relaunch_drain_s", "seats.relaunch_now_exit_s", "seats.start_confirm_s"];
+/// Timeout (seconds) for one node resident census request (matches `host::tmux::TMUX_NODE_CENSUS_TIMEOUT_DEFAULT_S`).
+const NODE_CENSUS_TIMEOUT_S: f64 = 2.0;
+const TIMEOUT_KEYS: [&str; 3] = ["seats.relaunch_drain_s", "seats.relaunch_now_exit_s", "seats.start_confirm_s"];
 
 pub(super) fn session_id(word: &str) -> bool {
     let parts: Vec<&str> = word.split('-').collect();
@@ -111,7 +112,7 @@ enum NodeErr { Refused(String), Failed(&'static str) }
 impl Forward {
     fn run(self, duty: &SeatsDuty, caller: Option<&Value>, held: Option<Underway>) {
         let Forward { seat, .. } = &self;
-        let denied = as_caller(caller, |call| require_manage(duty, call, "fleet seat relaunch", Some(seat)).is_err());
+        let denied = as_caller(caller, |call| require_act(duty, call, "fleet seat relaunch", "relaunch", seat, &self.record, &Beyond::default()).is_err());
         let outcome = if denied || !matches!(duty.register().get_map(seat), Ok(Some(ref now)) if *now == self.record) {
             Err(NodeErr::Failed("ValueError"))
         } else {
@@ -149,7 +150,7 @@ impl Forward {
         let mut words: Vec<String> = [cli.as_str(), "seat", "relaunch", &self.seat, "--node-local", "--node", &self.node, "--node-session", &self.session, "--node-cwd", &self.cwd]
             .iter().map(|w| (*w).to_owned()).collect();
         words.extend(self.extra.iter().cloned());
-        let mut timeout: f64 = TIMEOUT_KEYS.iter().map(|key| hs.number(key).unwrap_or_else(|_| super::settings::shipped_num(key))).sum();
+        let mut timeout: f64 = NODE_CENSUS_TIMEOUT_S + TIMEOUT_KEYS.iter().map(|key| hs.number(key).unwrap_or_else(|_| super::settings::shipped_num(key))).sum::<f64>();
         if !self.extra.iter().any(|f| matches!(f.as_str(), "--now" | "--no-drain" | "--force")) {
             let knobs = crate::helperdoor::Knobs::read(&hs);
             timeout += knobs.wait_s + knobs.cut_s;
@@ -158,7 +159,7 @@ impl Forward {
         let argv = alias_argv(&ssh, &self.node, &words, false).map_err(|e| NodeErr::Failed(match e { AliasRefused::Unavailable(_) => "FileNotFoundError", AliasRefused::Invalid(_) => "ValueError" }))?;
         let (code, out) = alias_command(&argv, timeout, limit).map_err(|e| NodeErr::Failed(match e { AliasRun::TimedOut => "ConnectionError", AliasRun::Os(_) => "OSError", AliasRun::Oversize => "ValueError" }))?;
         if code != Some(0) {
-            let chars = hs.count("seats.node_refusal_chars_max").map(|n| n.max(0) as usize).unwrap_or_else(|_| super::settings::shipped_num("seats.node_refusal_chars_max") as usize);
+            let chars = 300_usize;
             return Err(node_refusal(&out, chars).map_or(NodeErr::Failed("ConnectionError"), NodeErr::Refused));
         }
         let doc = fleetd_infra::json::decode_strict(&out).map_err(|_| NodeErr::Failed("ValueError"))?;

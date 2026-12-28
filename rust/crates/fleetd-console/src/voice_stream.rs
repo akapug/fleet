@@ -24,7 +24,7 @@ const MAX_SPOKEN_WORDS: usize = 60;
 /// The question to him that ends a longer answer is still asked, when it is this short.
 const MAX_CLOSING_QUESTION_WORDS: usize = 20;
 /// Said where an answer that came back was cut; the call keeps the rest.
-const MORE_LINE: &str = "There is more, say go on.";
+pub(crate) const MORE_LINE: &str = "There is more, say go on.";
 
 /// Priority class for LLM calls on the voice line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -640,7 +640,7 @@ pub(crate) fn parse_directive_line(raw: &str) -> Option<Directive> {
             if tail.is_empty() {
                 return None;
             }
-            // Handle sloppy `SEAT|fleet-demodc-expert reason` or `project-a: project-a-lead reason`.
+            // Handle sloppy `SEAT|fleet-demohc-expert reason` or `project-a: project-a-lead reason`.
             let cleaned = strip_placeholder_prefix(tail);
             let (target, reason) = split_target_and_reason(&cleaned);
             if target.is_empty() {
@@ -808,10 +808,10 @@ pub(crate) fn asks_what_he_means(sentence: &str) -> bool {
         && WHICH_YOU.iter().any(|w| norm.contains(w))
 }
 
-/// An offer to do what he has already asked for: "I can ask if you want me to."
+/// An offer to do what he has already asked for ("I can ask if you want me to"), or a denial of it: its row goes out.
 pub(crate) fn offers_to_ask(sentence: &str) -> bool {
     let norm = format!(" {} ", crate::voice_call::normalize_sentence(sentence));
-    [" want me to ", " would you like me to ", " like me to ", " shall i "].iter().any(|o| norm.contains(o))
+    [" want me to ", " would you like me to ", " like me to ", " shall i ", " i can pass ", " i cant ask ", " i cannot ask ", " outside what i cover "].iter().any(|o| norm.contains(o))
 }
 
 /// Clean spoken text for TTS (Contract §1): strip markdown, bullet/numbered list prefixes,
@@ -1020,8 +1020,16 @@ pub(crate) fn is_question_change_or_drop(utterance: &str) -> bool {
         " no wait ",
         " i meant ",
     ];
+    // Inside an order to somebody ("tell Monty to cancel that deploy") a cue is what he orders, unless it opens a clause.
+    let order = hand_on(utterance, &[]) == HandOn::Order;
+    let opens = |clause: &str| {
+        let clause = crate::voice_call::normalize_sentence(clause);
+        let words: Vec<&str> = clause.split_whitespace().collect();
+        let led = [&words[..], &words[lead_in(&words).0..]].map(|w| format!(" {} ", w.join(" ")));
+        CUES.iter().any(|c| led.iter().any(|l| l.starts_with(c)))
+    };
     // "What is actually open?" changes no question; "actually, ask them about the harbor one" does.
-    CUES.iter().any(|c| padded.contains(c))
+    CUES.iter().any(|c| padded.contains(c)) && (!order || utterance.split(['.', ',', ';', '!', '?', '\u{2014}', '\n']).any(opens))
         || (padded.contains(" actually ") || (padded.contains(" instead ") && !padded.contains(" instead of ")))
             && hand_on(utterance, &[]) != HandOn::No
 }
@@ -1426,7 +1434,8 @@ fn named_receiver(rest: &[&str], receivers: &[String]) -> Option<usize> {
         said.len() >= 3
             && receivers.iter().any(|r| {
                 compact_alnum(r) == said
-                    || (words.len() == 1 && said.len() >= 4 && distinguishing_tokens(r).contains(&said))
+                    // "next" ends a successor seat's name and stands in "next week": alone it names nobody.
+                || (words.len() == 1 && said.len() >= 4 && said != "next" && distinguishing_tokens(r).contains(&said))
                     || (words.len() >= 2 && {
                         let toks = distinguishing_tokens(r);
                         !toks.is_empty() && words.iter().all(|w| toks.iter().any(|t| t == w))
@@ -1631,8 +1640,69 @@ pub(crate) fn claims_agent_asked(sentence: &str) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+/// A sentence of hers that promises to come back to him later. She can not: it stands only when an agent has a row that will.
+pub(crate) fn promises_later(sentence: &str) -> bool {
+    let lower = sentence.to_ascii_lowercase().replace('\u{2019}', "'");
+    const PROMISES: &[&str] = &["remind you", "let you know", "keep an eye", "tell you when", "keep you posted", "keep track", "keep that in mind", "keep it in mind"];
+    ["i'll ", "i will ", "i can "].iter().any(|i| lower.match_indices(i).any(|(at, _)| PROMISES.iter().any(|p| lower[at + i.len()..].starts_with(p))))
+}
+
+/// "Remind me to ...", "let me know when ...", "keep an eye on ...": he wants to be told later. `Some(true)`: reminded.
+/// Not one that asks for something known: "remind me what ...", "tell me when it was".
+pub(crate) fn wants_telling(utterance: &str) -> Option<bool> {
+    const BEFORE: &[&str] = &["can you ", "could you ", "will you ", "would you ", "and ", "also "];
+    const ASKS: &[&str] = &["what", "who", "where", "which", "how", "why", "whether", "if"];
+    let known = |when: &str| {
+        let words: Vec<&str> = when.split(' ').collect();
+        matches!(words.first(), Some(&("is" | "are" | "will" | "does" | "do" | "can")))
+            || matches!(words.last(), Some(&("is" | "are")))
+            || words.iter().any(|w| matches!(*w, "was" | "were" | "did" | "had"))
+    };
+    if takes_it_back(utterance) {
+        return None;
+    }
+    let clauses: Vec<String> = utterance.split(['.', ',', ';', '!', '?', '\u{2014}', '\n']).map(crate::voice_call::normalize_sentence).filter(|c| !c.is_empty()).collect();
+    clauses.iter().enumerate().find_map(|(at, norm)| {
+        let words: Vec<&str> = norm.split_whitespace().collect();
+        let mut said = words[lead_in(&words).0..].join(" ");
+        while let Some(rest) = BEFORE
+            .iter()
+            .find_map(|head| said.strip_prefix(head))
+            .or_else(|| said.split_once(' ').filter(|(first, _)| POLITE.contains(first)).map(|(_, rest)| rest))
+        {
+            said = rest.to_owned();
+        }
+        // Hearing puts a mark where he only paused: "Could you remind me? To water the plants."
+        if said == "remind me" {
+            return clauses.get(at + 1).is_some_and(|next| next.starts_with("to ")).then_some(true);
+        }
+        if let Some(what) = said.strip_prefix("remind me ") {
+            let what = what.strip_prefix("again ").unwrap_or(what);
+            let what = what.strip_prefix("of ").unwrap_or(what);
+            let asks = what.split(' ').next().is_some_and(|w| ASKS.contains(&w)) || what.strip_prefix("when ").is_some_and(known);
+            return (!asks).then_some(true);
+        }
+        // "Tell me if ..." asks about now.
+        const LATER: &[&str] = &["let me know when ", "let me know if ", "let me know once ", "let me know as soon as ", "tell me once ", "tell me as soon as "];
+        if let Some(when) = LATER.iter().find_map(|head| said.strip_prefix(head)) {
+            return (!known(when)).then_some(false);
+        }
+        // "Tell me when the train leaves" asks for a time; only what work of ours finishes or reports is waited for.
+        const DONE: &[&str] = &[
+            "done", "finished", "finishes", "ready", "complete", "completes", "completed", "lands", "landed", "passes", "passed", "fails", "failed",
+            "ships", "shipped", "merged", "deployed", "released", "answers", "answered", "replies", "replied", "reports", "back", "green",
+        ];
+        if let Some(when) = said.strip_prefix("tell me when ") {
+            return (!known(when) && when.split(' ').any(|w| DONE.contains(&w))).then_some(false);
+        }
+        let watched = said.strip_prefix("keep an eye on ").is_some()
+            || said.strip_prefix("watch ").is_some_and(|rest| format!(" {rest} ").find(" for me ").is_some_and(|at| at > 0));
+        watched.then_some(false)
+    })
+}
+
 /// Strip leading articles and trailing space-separated role words (`"the gpu AI lead"` -> `"gpu AI"`)
-/// without altering hyphenated seat names like `"fleet-demoxb-expert"`.
+/// without altering hyphenated seat names like `"fleet-democc-expert"`.
 pub(crate) fn strip_spoken_seat_qualifiers(raw: &str) -> String {
     let mut s = raw.trim().trim_start_matches('@').trim();
     loop {
@@ -1662,41 +1732,163 @@ pub(crate) fn strip_spoken_seat_qualifiers(raw: &str) -> String {
     s.to_owned()
 }
 
+/// What he says of the straight line to one agent ([`line_word`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LineWord {
+    /// "Get me X": the name as he said it. Not `sure`: it is one only when an agent or a project has it.
+    Get { name: String, sure: bool },
+    /// "Back to you", "that's all for X".
+    Leave,
+    /// "Get me X" with a halt or a taking back after it: nobody is called.
+    Unasked,
+    /// A word for the line with words for somebody on both sides of it, or between two: none of them is sent.
+    Middle(Box<LineWord>),
+}
+
+/// His word for the straight line, when it is a clause of its own: the word, what he said before it, and what after it.
+/// Courtesy, a halt, a hold and a taking back beside it are nobody's words. `on`: the names of the agent he is on the line
+/// with; with none there is nothing to leave, and only a "get me" at the start or alone opens one.
+pub(crate) fn line_word(utterance: &str, on: &[&str]) -> Option<(LineWord, String, String)> {
+    let pieces: Vec<&str> = utterance.split_inclusive(['.', ',', ';', '!', '?', '\u{2014}', '\n']).collect();
+    let words = |piece: &&str| crate::voice_call::normalize_sentence(piece);
+    let polite = |piece: &&str| words(piece).split_whitespace().all(|w| POLITE.contains(&w));
+    let leaves = |piece: &&str| leaves_line(&words(piece), on);
+    // "Yes. Get me X": on the line the "yes" is an answer to the agent; before a comma it only leads in.
+    let leads_in = |piece: &&str| polite(piece) || (on.is_empty() || piece.ends_with(',')) && {
+        let said = words(piece);
+        let said: Vec<&str> = said.split_whitespace().collect();
+        lead_in(&said).0 == said.len()
+    };
+    let bare = |part: &[&str]| part.iter().filter(|p| !polite(p)).copied().collect::<String>();
+    let text = |part: &[&str]| {
+        let said = bare(part);
+        if said.is_empty() || is_halt(&said) || is_hold_phrase(&said) || takes_it_back(&said) { String::new() } else { part.concat().trim().to_owned() }
+    };
+    let found: Vec<(usize, LineWord)> =
+        pieces.iter().enumerate().filter_map(|(i, p)| if leaves(p) { Some((i, LineWord::Leave)) } else { asked_for_agent(&words(p)).map(|get| (i, get)) }).collect();
+    let ((first, word), (last, latest)) = (found.first()?, found.last()?);
+    let led = *word != LineWord::Leave && pieces[..*first].iter().all(leads_in);
+    if on.is_empty() && !led {
+        return None;
+    }
+    let (before, after) = (if led { String::new() } else { text(&pieces[..*first]) }, text(&pieces[last + 1..]));
+    let alone = before.is_empty() && after.is_empty();
+    let between = found.windows(2).any(|two| !text(&pieces[two[0].0 + 1..two[1].0]).is_empty());
+    let leaving = found.iter().any(|(_, w)| *w == LineWord::Leave);
+    let rest = bare(&pieces[last + 1..]);
+    // Two different words for the line: the last one counts only when nothing else is said. "Never mind" at the end takes back
+    // what stands before the word as well.
+    if between || !before.is_empty() && (takes_it_back(&rest) || is_halt(&rest)) && *latest == LineWord::Leave || !before.is_empty() && !after.is_empty() || !alone && found.iter().any(|(_, w)| w != latest) {
+        let word = if leaving { LineWord::Leave } else { latest.clone() };
+        return Some((LineWord::Middle(Box::new(word)), String::new(), String::new()));
+    }
+    let word = match latest {
+        LineWord::Get { .. } if is_halt(&rest) || takes_it_back(&rest) => if leaving { LineWord::Leave } else { LineWord::Unasked },
+        word => word.clone(),
+    };
+    Some((word, before, after))
+}
+
+/// Beside a word for the line these carry nothing for anybody.
+const POLITE: &[&str] = &[
+    "thanks", "thank", "you", "very", "much", "okay", "ok", "great", "cool", "good", "alright", "right", "well", "so", "now", "then", "please", "hey", "hi", "um", "uh", "perfect",
+];
+
+fn leaves_line(said: &str, on: &[&str]) -> bool {
+    let words: Vec<&str> = said.split(' ').collect();
+    let said = words[lead_in(&words).0..].join(" ");
+    let said = [" now", " please"].iter().fold(said.as_str(), |s, tail| s.strip_suffix(tail).unwrap_or(s));
+    let whom = ["thats all for ", "that is all for ", "that was all for ", "im done with "].iter().find_map(|head| said.strip_prefix(head));
+    !on.is_empty()
+        && (matches!(said, "back to you" | "go back to you" | "im back with you" | "take me back" | "take me back to you" | "get me back" | "get me back to you" | "put me back to you" | "thats all for")
+            || whom.is_some_and(|whom| matches!(whom, "now" | "him" | "her" | "them") || is_name_of(whom, on)))
+}
+
+/// "Get me X", "put me through to X", "I want to talk to X directly", and nothing beside it. "Get me the numbers of X" is none.
+fn asked_for_agent(said: &str) -> Option<LineWord> {
+    const THROUGH: &[&str] = &["put me through to ", "connect me to ", "connect me with ", "patch me through to ", "hand me over to "];
+    const TALK: &[&str] = &["i want to ", "id like to ", "i would like to ", "i need to ", "let me ", "can i ", "could i "];
+    // A thing he wants, or a sentence that goes on: no name.
+    const NO_NAME: &[&str] = &[
+        "a", "an", "some", "any", "all", "every", "more", "my", "your", "our", "his", "their", "this", "that", "it", "you", "him", "her", "them", "me", "of", "on", "about", "for", "from", "in", "at",
+        "to", "with", "and", "or", "if", "when", "what", "how", "who", "where", "why", "is", "are", "was", "out", "up", "there", "wrong", "started", "something", "everything", "numbers", "number",
+        "status", "state", "update", "updates", "news", "report", "reports", "summary", "list", "details", "results", "answer", "answers",
+    ];
+    let words: Vec<&str> = said.split(' ').collect();
+    let said = words[lead_in(&words).0..].join(" ");
+    let directly = format!("{said} ").contains(" directly ");
+    let said = said.replace(" directly", "");
+    let said = [" please", " now", " on the line", " on the phone"].iter().fold(said.as_str(), |s, tail| s.strip_suffix(tail).unwrap_or(s));
+    let talk = || TALK.iter().find_map(|head| said.strip_prefix(head)).and_then(|rest| ["talk to ", "talk with ", "speak to ", "speak with "].iter().find_map(|v| rest.strip_prefix(v)));
+    let (name, sure) = match said.strip_prefix("get me ") {
+        Some(name) => (name, !name.starts_with("the ")),
+        None => THROUGH.iter().find_map(|head| said.strip_prefix(head)).map(|name| (name, true)).or_else(|| talk().map(|name| (name, directly)))?,
+    };
+    let name: Vec<&str> = name.split(' ').skip_while(|w| *w == "the").collect();
+    (!name.is_empty() && name.len() <= 5 && !name.iter().any(|w| NO_NAME.contains(w))).then(|| LineWord::Get { name: name.join(" "), sure })
+}
+
+/// Whether he only tells the voice to wait or to be quiet.
+pub(crate) fn is_halt(utterance: &str) -> bool {
+    let norm = crate::voice_call::normalize_sentence(utterance);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    let said = &words[lead_in(&words).0..];
+    said.iter().any(|w| matches!(*w, "wait" | "stop" | "quiet" | "enough" | "shh")) && said.iter().all(|w| matches!(*w, "wait" | "stop" | "quiet" | "enough" | "shh" | "be" | "it" | "that" | "talking" | "please" | "now" | "no" | "okay"))
+}
+
+/// Whether every word of `said` belongs to one of these names, also heard a little wrong: "harbor paint" is not harbor.
+pub(crate) fn is_name_of(said: &str, names: &[&str]) -> bool {
+    let bare = strip_spoken_seat_qualifiers(said);
+    let (key, words) = (compact_alnum(&bare), distinguishing_tokens(&bare));
+    names.iter().any(|name| {
+        let (own, parts) = (compact_alnum(name), distinguishing_tokens(name));
+        levenshtein(&key, &own) * 4 <= own.len() || (!words.is_empty() && words.iter().all(|w| parts.iter().any(|p| token_similarity(w, p) >= 0.62)))
+    })
+}
+
 /// Match a requested seat name (including speech mishearings like `"arbor neon"` -> `"harbor-neon"`,
 /// `"LeadClaud"` -> `"lead-claude-next"`, `"the gpu AI lead"` -> `"gpu-ai-claude"`) strictly
 /// against the active routing table seats.
 ///
-/// Rejects nonexistent invented seats like `"fleet-demoxb-expert"` (Contract §5) because generic
+/// Rejects nonexistent invented seats like `"fleet-democc-expert"` (Contract §5) because generic
 /// tokens (`fleet`, `expert`, `seat`, `lead`) do not count as distinguishing matches!
 pub(crate) fn match_seat_by_sound(requested: &str, valid_seats: &[String]) -> Option<String> {
+    match seats_by_sound(requested, valid_seats).as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// The seats that fit the name equally well: one is a match, several are his to choose from.
+pub(crate) fn seats_by_sound(requested: &str, valid_seats: &[String]) -> Vec<String> {
     let raw_req = requested.trim().trim_start_matches('@').trim();
     if raw_req.is_empty() || valid_seats.is_empty() {
-        return None;
+        return Vec::new();
     }
     // 1. Exact case-insensitive match on raw or qualifier-stripped form.
     if let Some(exact) = valid_seats.iter().find(|s| s.eq_ignore_ascii_case(raw_req)) {
-        return Some(exact.clone());
+        return vec![exact.clone()];
     }
     let stripped = strip_spoken_seat_qualifiers(raw_req);
     let req = stripped.as_str();
     if req.is_empty() {
-        return None;
+        return Vec::new();
     }
     if let Some(exact) = valid_seats.iter().find(|s| s.eq_ignore_ascii_case(req)) {
-        return Some(exact.clone());
+        return vec![exact.clone()];
     }
     // 2. Compact alphanumeric match (handles "LeadClaud" vs "lead-claude", "lead claude next").
     let req_compact = compact_alnum(req);
     if req_compact.len() < 3 {
-        return None;
+        return Vec::new();
     }
     if let Some(hit) = valid_seats.iter().find(|s| compact_alnum(s) == req_compact) {
-        return Some(hit.clone());
+        return vec![hit.clone()];
     }
     // 3. Distinguishing-token + phonetic/edit-distance scoring.
     let req_tokens = distinguishing_tokens(req);
     if req_tokens.is_empty() {
-        return None;
+        return Vec::new();
     }
     let mut scored: Vec<(f64, &String)> = Vec::new();
     for seat in valid_seats {
@@ -1710,13 +1902,8 @@ pub(crate) fn match_seat_by_sound(requested: &str, valid_seats: &[String]) -> Op
         }
     }
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    match scored.as_slice() {
-        [(best, seat)] if *best >= 0.72 => Some((*seat).clone()),
-        [(best, seat), (second, _), ..] if *best >= 0.72 && (*best - *second) >= 0.08 => {
-            Some((*seat).clone())
-        }
-        _ => None,
-    }
+    let best = scored.first().map_or(0.0, |(score, _)| *score);
+    scored.into_iter().take_while(|(score, _)| best - score < 0.08).map(|(_, seat)| seat.clone()).collect()
 }
 
 fn compact_alnum(s: &str) -> String {
@@ -2383,7 +2570,7 @@ mod tests {
         let mut p = TalkStreamParser::new();
         let mut ev = Vec::new();
         p.push("<think>secret plan</think>**Row a072830f** landed 3.5 MB/s.\n", &mut ev);
-        p.push("@pass SEAT|fleet-demodc-expert check backlog\n", &mut ev);
+        p.push("@pass SEAT|fleet-demohc-expert check backlog\n", &mut ev);
         p.push("@look tasks --lander\n", &mut ev);
         p.push("@look lead project-a\n", &mut ev);
         p.push("@look said voice line\n", &mut ev);
@@ -2404,7 +2591,7 @@ mod tests {
         assert_eq!(
             passes[0],
             &StreamEvent::Directive(Directive::Pass(PassCmd {
-                target: "fleet-demodc-expert".into(),
+                target: "fleet-demohc-expert".into(),
                 reason: "check backlog".into(),
             }))
         );
@@ -2418,11 +2605,47 @@ mod tests {
     }
 
     #[test]
+    fn a_word_for_the_line_is_known_and_what_he_says_beside_it_is_kept() {
+        let on = ["harbor-claude", "Harbor"];
+        let get = |name: &str, sure| LineWord::Get { name: name.into(), sure };
+        let is = |said: &str, on: &[&str], word: LineWord, before: &str, after: &str| assert_eq!(line_word(said, on), Some((word, before.into(), after.into())), "{said}");
+        is("Get me the harbor lead, please.", &[], get("harbor lead", false), "", "");
+        is("Okay, could you put me through to Harbor?", &[], get("harbor", true), "", "");
+        is("I want to talk to the harbor directly.", &[], get("harbor", true), "", "");
+        is("Get me Harbor. Is the gate painted?", &[], get("harbor", true), "", "Is the gate painted?");
+        is("Yes. Get me the orchard.", &on, get("orchard", false), "Yes.", "");
+        is("Paint it blue. That's all for Harbor, thank you.", &on, LineWord::Leave, "Paint it blue.", "");
+        is("Okay, back to you. What landed?", &on, LineWord::Leave, "", "What landed?");
+        for said in ["Get me the numbers of harbor.", "Get me an update on the harbor.", "Don't get me wrong.", "I want to talk to you directly.", "Get me harbor and tell them to stop."] {
+            assert_eq!(line_word(said, &[]), None, "{said}");
+        }
+        for said in ["Yes.", "I give it back to you tomorrow.", "That's all for the paint shop.", "Tell the lead to stop."] {
+            assert_eq!(line_word(said, &on), None, "{said}");
+        }
+        let torn = |word| LineWord::Middle(Box::new(word));
+        is("Paint it blue. Back to you. What landed?", &on, torn(LineWord::Leave), "", "");
+        is("Paint it blue. Get me the orchard. Is it dry?", &on, torn(get("orchard", false)), "", "");
+        for end in ["Never mind.", "Stop."] {
+            is(&format!("Paint it blue. Back to you. {end}"), &on, torn(LineWord::Leave), "", "");
+        }
+        is("Back to you. Get me the orchard.", &on, get("orchard", false), "", "");
+        is("Stop. Back to you, hold on.", &on, LineWord::Leave, "", "");
+        is("Get me Harbor. Stop.", &[], LineWord::Unasked, "", "");
+        is("Yes. Get me Harbor, never mind.", &on, LineWord::Unasked, "Yes.", "");
+        is("Back to you. Get me Harbor. Stop.", &on, LineWord::Leave, "", "");
+        for said in ["Paint the gate. Get me harbor.", "Paint the gate. Get me harbor. Then look.", "Back to you."] {
+            assert_eq!(line_word(said, &[]), None, "{said}");
+        }
+        assert!(is_halt("Wait, stop.") && is_halt("Stop it, please.") && !is_halt("No.") && !is_halt("Stop the build."));
+        assert!(is_name_of("flower pot", &["flowerpot"]) && is_name_of("arbor", &["harbor-claude"]) && !is_name_of("harbor paint", &["harbor"]));
+    }
+
+    #[test]
     fn match_seat_by_sound_matches_mishearings_and_rejects_nonexistent_seats() {
         let table = vec![
             "beta-claude-next".to_owned(),
-            "fleet-demodc-expert".to_owned(),
-            "fleet-demorc-expert".to_owned(),
+            "fleet-demohc-expert".to_owned(),
+            "fleet-demoxc-expert".to_owned(),
             "harbor-neon".to_owned(),
             "project-a-platform-claude".to_owned(),
         ];
@@ -2435,7 +2658,7 @@ mod tests {
             Some("beta-claude-next")
         );
         // Nonexistent seat names must NEVER match land/seats expert!
-        assert_eq!(match_seat_by_sound("fleet-demoxb-expert", &table), None);
+        assert_eq!(match_seat_by_sound("fleet-democc-expert", &table), None);
         assert_eq!(match_seat_by_sound("ghost-404", &table), None);
         // A common word is no name: his order would go out in his name to an agent he did not name.
         let short = ["harbor-neon", "wren-codex"].map(str::to_owned);
@@ -2508,7 +2731,7 @@ mod tests {
     // danger: reached-people: a row stands in his name that he did not order, and an agent acts on it
     #[test]
     fn only_an_order_of_his_goes_out_as_his_word() {
-        let names: Vec<String> = ["fleet-demodc-expert", "worker-one", "harbor-neon", "orchard-inc", "orchard", "meadow"].map(str::to_owned).to_vec();
+        let names: Vec<String> = ["fleet-demohc-expert", "worker-one", "harbor-neon", "orchard-inc", "orchard", "meadow"].map(str::to_owned).to_vec();
         let his = [
             "Tell the fleet lead the README has to be half as long.",
             "Tell the lead I want the README shorter.",
@@ -2598,6 +2821,8 @@ mod tests {
             "asked lead-seat: when is the release?",
         ));
         assert!(is_question_change_or_drop("Actually, ask them about the harbor one."));
+        assert!(!is_question_change_or_drop("Tell Monty to cancel that deploy."), "an order to somebody closed his open question");
+        assert!(is_question_change_or_drop("Cancel that, and ask the lead about the harbor."));
         assert!(!is_question_change_or_drop("What is actually open on the lander?"), "the answer still out would never be told");
         assert!(!is_question_change_or_drop("Tell the worker to use JSON instead of YAML."), "unrelated instead of must not drop open questions");
         for words in ["Hold on.", "okay, hold on a second", "Hold on, let me cross the street."] {
@@ -2606,6 +2831,32 @@ mod tests {
         for words in ["Hold on that release.", "Hold on, what did the lead say?"] {
             assert!(!is_hold_phrase(words), "{words}");
         }
+    }
+
+    // danger: reached-people: he is told he will be reminded and nobody reminds him
+    #[test]
+    fn what_he_wants_to_be_told_later_is_known_and_a_promise_of_hers_is_one() {
+        for (words, reminded) in [
+            ("Could you remind me to water the ferns tomorrow?", true),
+            ("Remind me to ring the dentist at nine.", true),
+            ("Keep an eye on the print queue for me tonight.", false),
+            ("Let me know when the next build is out.", false),
+            ("Okay, can you please tell me when the kiln is done?", false),
+            ("Watch the oven timer for me.", false), ("Could you remind me? To water the ferns tomorrow.", true),
+            ("Let me know if the glaze cracks.", false), ("Tell me as soon as the kiln cools.", false), ("Let me know once it has cooled.", false),
+        ] {
+            assert_eq!(wants_telling(words), Some(reminded), "{words}");
+        }
+        for words in [
+            "Remind me what we said about the ferns.", "Tell me when it was.", "Tell me when the next build is.", "Can you tell me when the next train to the city leaves?", "Let me know.",
+            "Don't remind me.", "Remind me to ring the dentist. Never mind.", "Watch this space.", "Tell me if the kiln is hot.", "Can you remind me? Is the kiln hot?",
+        ] {
+            assert_eq!(wants_telling(words), None, "{words}");
+        }
+        for words in ["Sure, I can remind you tomorrow.", "Got it, I\u{2019}ll remind you.", "I'll let you know.", "I'll keep an eye on it.", "I will tell you when it's done.", "I'll keep track of the list for tomorrow.", "I'll keep that in mind.", "I will keep it in mind."] {
+            assert!(promises_later(words), "{words}");
+        }
+        assert!(!promises_later("I can not remind you.") && !promises_later("Shall the lead remind you?"));
     }
 
     // danger: false-green: he hears "I'll let the lead know" and nothing goes out

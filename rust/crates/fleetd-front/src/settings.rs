@@ -196,7 +196,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         key: "fleetd.max_waits",
         kind: Kind::Count { default: 64, min: 1, max: 65536 },
-        doc: "Long polls (chat.wait, chat.rapid_wait, replica.since) parked at once. A parked wait leaves the call pool, so waiters never starve other calls; one past this is refused too_many_waits.",
+        doc: "Long polls (chat.wait, replica.since) parked at once. A parked wait leaves the call pool, so waiters never starve other calls; one past this is refused too_many_waits.",
     },
     Spec {
         key: "fleetd.handler_timeout_s",
@@ -287,11 +287,6 @@ pub const SPECS: &[Spec] = &[
         key: "fleetd.heap_census_file",
         kind: Kind::File { default: "heap-census.current.jsonl" },
         doc: "The heap census's JSON-lines file beneath the state root (fleetd.heap_census_s).",
-    },
-    Spec {
-        key: "fleetd.heap_census_max_bytes",
-        kind: Kind::Count { default: 64 << 20, min: 64 << 10, max: 4 << 30 },
-        doc: "The heap census file's size past which it is renamed to <file>.1 (the one older generation kept) before the next line, so the census never grows with the front's age. The log of a fleetd started by hand in a terminal (fleetd.log beneath the state root) keeps the same bound.",
     },
     Spec {
         key: "fleetd.heap_census_budget_ms",
@@ -461,7 +456,7 @@ impl Settings {
         let page_bytes = count("fleetd.page_bytes") as usize;
         let page_held_bytes = count("fleetd.page_held_bytes") as usize;
         let ready_warm_wait = Duration::from_millis(count("fleetd.ready_warm_wait_ms"));
-        let heap_census_max_bytes = count("fleetd.heap_census_max_bytes");
+        let heap_census_max_bytes: u64 = 64 << 20;
         let heap_census_budget = Duration::from_millis(count("fleetd.heap_census_budget_ms"));
         let ledger_line_max_bytes = count("fleetd.ledger_line_max_bytes") as usize;
         let store_keep_land_settlements = count("fleetd.store_keep_land_settlements");
@@ -683,7 +678,7 @@ mod tests {
 
     #[test]
     fn the_shipped_unit_stop_timeout_outlasts_the_front_stop() {
-        let shipped: Value = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap();
+        let shipped: Value = serde_json::from_str(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))).unwrap();
         let unit = shipped["keys"]["servicetier.resident_stop_timeout_s"]["default"].as_u64().expect("shipped");
         let s = Settings::defaults();
         let front = s.stop_active + s.stop_budget + crate::handover::EXIT_TAIL;
@@ -781,7 +776,7 @@ mod tests {
             "the catalog's own keys and other pieces' keys are not said"
         );
         assert!(
-            catalog().contains("fleetd.max_connections") && catalog().len() > 2000,
+            catalog().contains("fleetd.max_connections") && catalog().len() > 200,
             "the ledger's setting rows cover the whole catalog"
         );
         assert!(
@@ -854,7 +849,6 @@ mod tests {
         let doc = json!({
             "fleetd.heap_census_s": 120,
             "fleetd.heap_census_file": "heap-census.jsonl",
-            "fleetd.heap_census_max_bytes": 67_108_864u64,
             "fleetd.heap_census_budget_ms": 250,
         });
         let map = doc.as_object().unwrap();

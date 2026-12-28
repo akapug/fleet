@@ -1,12 +1,15 @@
 
-use crate::crypto::sha256_hex;
+use crate::crypto::{hex_decode_lower, hex_encode, sha256_hex};
 use crate::fs::{create_private_dirs, open_no_follow, reap_scratch, replace_atomic, ReplaceOptions};
 use crate::peer::effective_uid;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FORMAT: u64 = 1;
@@ -121,6 +124,130 @@ pub fn load(path: &Path) -> Result<Checkpoint, String> {
         .collect::<Option<Vec<_>>>()
         .ok_or("the checkpoint names a cursor that is not its fields")?;
     Ok(Checkpoint { cursors, payload })
+}
+
+/// Sidecar checkpoint path beside a ledger (`<ledger>.ckpt`).
+pub fn sidecar_path(ledger: &Path) -> PathBuf {
+    let mut name = ledger.as_os_str().to_owned();
+    name.push(".ckpt");
+    PathBuf::from(name)
+}
+
+#[derive(Serialize)]
+struct TailCkptOut<'a, T: Serialize> {
+    kind: &'a str,
+    tail: String,
+    state: &'a T,
+}
+
+#[derive(Deserialize)]
+struct TailCkptIn<T> {
+    kind: String,
+    tail: String,
+    state: T,
+}
+
+/// Per-path write cadence gate for sidecar fold checkpoints: at most once per `every_s`, never for an unchanged offset.
+#[derive(Default)]
+pub struct SaveCadence(Mutex<HashMap<PathBuf, (f64, u64)>>);
+
+impl SaveCadence {
+    /// Save `state` as a private atomic sidecar checkpoint (`<ledger>.ckpt`) if due by `every_s` and offset growth.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_if_due<T: Serialize>(
+        &self,
+        ledger: &Path,
+        kind: &str,
+        dev: u64,
+        ino: u64,
+        offset: u64,
+        tail: &[u8],
+        state: &T,
+        max_bytes: u64,
+        every_s: f64,
+    ) {
+        let now = crate::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+        {
+            let Ok(writes) = self.0.lock() else { return };
+            if let Some((at, prev_off)) = writes.get(ledger) {
+                if *prev_off == offset || now - at < every_s {
+                    return;
+                }
+            }
+        }
+        let Ok(payload) = crate::json::encode(&TailCkptOut { kind, tail: hex_encode(tail), state }) else {
+            return;
+        };
+        if payload.len() as u64 > max_bytes {
+            return;
+        }
+        let cur = Cursor {
+            path: ledger.to_string_lossy().into_owned(),
+            identity: vec![dev as i64, ino as i64],
+            offset,
+            sha256: None,
+        };
+        if save(&sidecar_path(ledger), kind, &[cur], &payload).is_ok() {
+            if let Ok(mut writes) = self.0.lock() {
+                writes.insert(ledger.to_path_buf(), (now, offset));
+            }
+        }
+    }
+}
+
+/// Load a sidecar fold checkpoint (`<ledger>.ckpt`) and prove its cursor against `ledger` (`file` if already open, else
+/// opened no-follow): matching `(dev, ino)`, `offset <= len`, and the trailing bytes ending at `offset` equal the
+/// checkpointed tail. Calls `on_proof_bytes` with the tail proof byte count read.
+#[allow(clippy::too_many_arguments)]
+pub fn load_tail_proven<T: DeserializeOwned>(
+    ledger: &Path,
+    kind: &str,
+    open_file: Option<&mut std::fs::File>,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    max_bytes: u64,
+    on_proof_bytes: impl FnOnce(u64),
+) -> Option<(u64, Vec<u8>, T)> {
+    let ckpt = load(&sidecar_path(ledger)).ok()?;
+    if ckpt.payload.len() as u64 > max_bytes || ckpt.cursors.len() != 1 {
+        return None;
+    }
+    let cur = &ckpt.cursors[0];
+    if cur.identity != [dev as i64, ino as i64] || cur.offset > len {
+        return None;
+    }
+    let doc: TailCkptIn<T> = crate::json::decode(&ckpt.payload).ok()?;
+    if doc.kind != kind {
+        return None;
+    }
+    let tail = hex_decode_lower(&doc.tail)?;
+    if tail.len() as u64 > cur.offset {
+        return None;
+    }
+    if !tail.is_empty() {
+        let mut owned;
+        let fh = match open_file {
+            Some(f) => f,
+            None => {
+                // fail-open-allow: resume proof only; a failure returns None and the caller's full read enforces refusal
+                owned = open_no_follow(ledger, OpenOptions::new().read(true), false).ok()?;
+                let fm = owned.metadata().ok()?;
+                if !fm.is_file() || fm.dev() != dev || fm.ino() != ino {
+                    return None;
+                }
+                &mut owned
+            }
+        };
+        let mut proof = vec![0u8; tail.len()];
+        fh.seek(SeekFrom::Start(cur.offset - tail.len() as u64)).ok()?;
+        fh.read_exact(&mut proof).ok()?;
+        on_proof_bytes(tail.len() as u64);
+        if proof != tail {
+            return None;
+        }
+    }
+    Some((cur.offset, tail, doc.state))
 }
 
 #[cfg(test)]

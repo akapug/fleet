@@ -1,15 +1,13 @@
-//! HTML renderers for `/seats` (the unified Tuftian Agents page replacing `/roster`, `/team`, `/seats`),
-//! `/trace`. Renders strictly from `PageData` with full HTML escaping, zero direct
+//! HTML renderers for `/seats` (the unified Tuftian Agents page replacing `/roster`, `/team`, `/seats`).
+//! Renders strictly from `PageData` with full HTML escaping, zero direct
 //! filesystem reads, zero JS bloat, and owner-gated actions.
 
 use crate::backing::PageData;
 use crate::decisions::free_text;
 use crate::look;
-use crate::look_feed;
 use crate::look_home;
 use crate::look_seats::{self, Hand, Line};
-use crate::navplan;
-use crate::pages_b2::{kept_query, qenc};
+use crate::pages_b2::qenc;
 use crate::render::{ago_words, esc};
 use crate::roster::epoch_secs;
 use fleetd_infra::time::UtcTimestamp;
@@ -18,14 +16,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
+mod team;
+pub(crate) mod team_press;
+
 const STALE_TURN_S: u64 = 3600;
 const NO_PROJECT: &str = "no project";
-const DEFAULT_SINCE: &str = "1h";
-const TRACE_WINDOWS: &[&str] = &["15m", "1h", "6h", "24h"];
-const TRACE_PAGE_SIZE: usize = 20;
-const TRACE_NOW_ROWS: usize = 10;
-
-pub(crate) const TRACE_TABS: [(&str, &str); 2] = [("now", "Now"), ("rows", "Rows")];
 
 const CAPABILITIES: &[(&str, &str)] = &[
     ("beacon", "hears messages"), ("health", "seat health"), ("hooks", "hooks answering"),
@@ -33,7 +28,7 @@ const CAPABILITIES: &[(&str, &str)] = &[
     ("mcps", "MCPs"), ("lanes", "lanes"), ("mood", "mood"), ("code_mode", "Code Mode"),
 ];
 
-/// The eleven aligned dots shown on every agent line, in fixed order matching `seat_card::TRAITS`,
+/// The twelve aligned dots shown on every agent line, in fixed order matching `seat_card::TRAITS`,
 /// with `carry` labeled "Memory carry" (replacing dead autofold).
 const ELEVEN_DOTS: &[(&str, &str)] = &[
     ("hooks", "hooks"),
@@ -47,6 +42,7 @@ const ELEVEN_DOTS: &[(&str, &str)] = &[
     ("cred_home", "cred home"),
     ("waiter", "waiter"),
     ("harness", "program version"),
+    ("isolation", "OS-user isolation"),
 ];
 
 const SEAT_TONES: &[(&str, &str)] = &[
@@ -54,9 +50,9 @@ const SEAT_TONES: &[(&str, &str)] = &[
     ("Unknown", "warn"), ("Gone", "warn"), ("Cut off", "bad"), ("Crashed", "bad"), ("Archived", ""), ("Retired", ""), ("Parked", ""),
 ];
 
-/// The Agents page's one section, the table of agents. The menu's Agents row (crate::navplan::ROWS) draws it, followed by
-/// the other pages it holds.
-pub(crate) const TABS: [(&str, &str); 1] = [("agents", "Agents")];
+/// The Agents page's sections: the table of agents, and a project's agents as a team ([`team`]). The menu's Agents row
+/// (crate::navplan::ROWS) draws them, followed by the other pages it holds.
+pub(crate) const TABS: [(&str, &str); 2] = [("agents", "Agents"), ("team", "Team")];
 
 const SPARK_BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
@@ -70,36 +66,27 @@ pub(crate) fn page_age_s(data: &PageData) -> u64 {
         .unwrap_or(0)
 }
 
-/// Dispatch entry for `roster`, `team`, `seats`, and `trace`.
-pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
-    if matches!(page_key, "seats" | "roster" | "team") {
-        let zone = fleetd_infra::time::Zone::local();
-        let reads = SeatsReads { tasks: &|| Err(crate::home_work::TASKS_NOT_BOUND.to_owned()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), starting: &|_| false };
-        return draw_seats_page(data, Hand { door, can_dm: false, can_picture: false, signed_in: false, missing: None }, query, &zone, &reads);
-    }
-    let title = match page_key { "trace" => "Trace", _ => page_key };
-    let age_s = page_age_s(data);
-    let mut out = format!(r#"<section class="panel" data-view="{}">"#, esc(page_key));
-    if data.state == "unknown" {
-        let why = data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("source unreadable");
-        if page_key == "trace" {
-            let (strip, on) = trace_head(query);
-            let _ = write!(out, r#"{}{}</section>"#, strip, look::sheet(on, &format!(r#"<p class="notice warn"><span class="pill warn">UNKNOWN</span> {}</p>"#, esc(why))));
-            return out;
-        }
-        let _ = write!(out, r#"<h1>{} <small>read {} ago</small> <span class="pill warn">UNKNOWN</span></h1><p class="notice warn">{}</p></section>"#, esc(title), ago_words(age_s), esc(why));
-        return out;
-    }
-    if page_key == "trace" {
-        draw_trace(data, query, age_s, &mut out);
-    }
-    out.push_str("</section>");
-    out
+/// Read who waits for each agent of `chart` that is awake, and put it beside the places. A visitor of the page never waits for
+/// this read of the chat.
+pub(crate) fn read_waits(chart: &mut Value, global: &std::path::Path, chat_dir: &std::path::Path) {
+    let now = crate::home_work::now_s() as f64;
+    let mut seats: Vec<String> = [&chart["chief"], &chart["lead"]].into_iter().chain(chart["agents"].as_array().into_iter().flatten())
+        .filter(|office| office["awake"] == true).filter_map(|office| office["name"].as_str().map(str::to_owned)).collect();
+    seats.sort_unstable();
+    seats.dedup();
+    chart["waited"] = fleetd_tasks::waits::for_seats(global, chat_dir, &seats, now).iter().map(|(seat, reading)| (seat.clone(), team::waiting(reading, now))).collect::<Map<_, _>>().into();
+}
+
+/// The Agents page as `roster`, `team` and `seats` draw it with no reader of its own bound.
+pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
+    let zone = fleetd_infra::time::Zone::local();
+    let reads = SeatsReads { tasks: &|| Err(crate::home_work::TASKS_NOT_BOUND.to_owned()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), starting: &|_| false, chart: &|_| Err("not bound here".into()), waits: &|| Err(String::new()), owner: "", ask_label: "", global: None };
+    draw_seats_page(data, Hand { door, can_dm: false, can_picture: false, signed_in: false, missing: None, press: false }, query, &zone, &reads)
 }
 
 /// What the Agents page reads besides the seat records, each only by the tab that shows it: the open task rows, and the
 /// owner's private lane with one agent.
-pub(crate) struct SeatsReads<'a> {
+pub struct SeatsReads<'a> {
     pub tasks: &'a dyn Fn() -> Result<Vec<Value>, String>,
     pub open_rows: &'a dyn Fn() -> Option<Result<Vec<Value>, String>>,
     pub lane: &'a dyn Fn(&str) -> Value,
@@ -108,10 +95,19 @@ pub(crate) struct SeatsReads<'a> {
     pub places: &'a Result<Map<String, Value>, String>,
     /// Whether he started this agent a moment ago ([`crate::decisions::DecisionStore::starting`]).
     pub starting: &'a dyn Fn(&str) -> bool,
+    /// The places of a project's team ([`crate::live::team_charts`]) and who waits on whom in it ([`read_waits`]).
+    pub chart: &'a dyn Fn(&str) -> Result<Value, String>,
+    /// What waits for the person, newest first: its title and the agent that asks.
+    pub waits: &'a dyn Fn() -> Result<Vec<(String, String)>, String>,
+    /// The person's name, and the label of a task row that carries what they asked for (`console.owner_ask_label`).
+    pub owner: &'a str,
+    pub ask_label: &'a str,
+    pub global: Option<&'a Path>,
 }
 
+
 /// The Agents page at `/seats` (`hand.can_dm` is gated on `console.write_routes` + signed-in owner).
-pub(crate) fn draw_seats_page(
+pub fn draw_seats_page(
     data: &PageData,
     hand: Hand<'_>,
     query: &Map<String, Value>,
@@ -119,7 +115,7 @@ pub(crate) fn draw_seats_page(
     reads: &SeatsReads<'_>,
 ) -> String {
     let age_s = page_age_s(data);
-    let on = TABS[0].0;
+    let on = look::tab_on(&TABS, query);
     let one = qstr(query, "seat");
     let mut out = format!(r#"<section class="panel" data-view="seats">{}"#, crate::navplan::strip_on("seats", crate::navplan::Here { route: "/seats", on: one.is_empty().then_some(on), keep: "" }, true));
     if data.state == "unknown" {
@@ -153,6 +149,8 @@ pub(crate) fn draw_seats_page(
             }
             None => { let _ = write!(body, r#"<p>No agent named {}. <a href="/seats?show=all">All agents</a></p>"#, esc(&one)); }
         }
+    } else if on == "team" {
+        team::draw(&all_rows, (hand, query), zone, reads, now_s, &mut body);
     } else {
         draw_agents(data, &all_rows, (hand, query), now_s, &mut body);
         draw_mood_day(data, reads, now_s, &mut body);
@@ -224,7 +222,7 @@ fn unanswered_lately(r: &Value) -> Option<u64> {
 }
 
 /// An agent whose state did not read. It is neither living nor healthy nor in need: it is counted as not read.
-fn is_unread(st: &str) -> bool { st.trim().is_empty() || st_in(st, &["unknown"]) }
+fn is_unread(st: &str) -> bool { fleetd_seats::state::held(st).is_none() }
 
 /// One thing that is not all right with an agent, in words a stranger understands.
 pub(crate) struct Fault {
@@ -245,6 +243,7 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("beacon", "does not hear messages", ""),
     ("waiter", "does not hear messages", "may miss a message"),
     ("hooks", "safety checks do not run", "safety checks run only in part"),
+    ("isolation", "OS-user isolation unavailable", "OS-user isolation not supported on this host"),
     ("rules", "works without its rules", "some of its rules are missing"),
     ("carry", "may forget its work", "keeps its memory only in part"),
     ("code_mode", "", "works with slower tools"),
@@ -298,7 +297,8 @@ fn faults_of(state: &str, reason: &str, (can, until): (&str, String), dots: (&[D
         if test && COMPLETE_SIGNS.contains(&key) { continue; }
         let Some(d) = eleven.iter().chain(caps.iter().filter(|d| d.key != "hooks")).filter(|d| d.key == key && matches!(d.dot, "bad" | "warn") && (key != "harness" || d.dot == "bad")).min_by_key(|d| dot_order(d.dot)) else { continue };
         let (tone, words) = if d.dot == "bad" && !red.is_empty() { ("bad", red) } else { ("warn", amber) };
-        let key = if key == "health" { "stuck" } else { key };
+        let empty = key == "health" && d.reading.contains(fleetd_seats::health::CREDIT_EMPTY);
+        let (key, words) = if empty { ("credit", fleetd_seats::health::CREDIT_EMPTY) } else if key == "health" { ("stuck", words) } else { (key, words) };
         if !words.is_empty() && !out.iter().any(|f| f.words == words) { out.push(Fault { key, tone, words: words.into(), why: format!("{}: {}", d.label, d.reading), advice: remedy(key) }); }
     }
     if let (Some(n), false) = (unanswered, out.iter().any(|f| f.key == "hooks" && f.tone == "bad")) {
@@ -321,9 +321,9 @@ impl AgentRow<'_> {
     /// Its state in one word (three for one on another computer). What is wrong with it stands in `faults`.
     fn word(&self) -> &str {
         if is_unread(&self.state) { return "Not read"; }
-        let stuck = self.faults.iter().any(|f| matches!(f.key, "stuck" | "signin" | "wall") && f.tone == "bad");
+        let stuck = self.faults.iter().any(|f| matches!(f.key, "stuck" | "signin" | "wall" | "credit") && f.tone == "bad");
         if let Some(asleep) = self.raw["asleep"].as_str() { return asleep; }
-        let walled = matches!(self.can.as_str(), "walled" | "refused") && !self.faults.iter().any(|f| f.key == "signin");
+        let walled = (matches!(self.can.as_str(), "walled" | "refused") || self.faults.iter().any(|f| f.key == "credit")) && !self.faults.iter().any(|f| f.key == "signin");
         if stuck && !is_proven_down(&self.state) { if walled { "Walled" } else { "Stuck" } } else if self.held || self.answers || self.can == "resting" { "At rest" } else { fleetd_seats::state::shown(&self.state) }
     }
     /// Active: a turn under way, or one that listens, here or on another computer (and not asleep there), heard from within the hour.
@@ -349,6 +349,9 @@ impl AgentRow<'_> {
     fn unread(&self) -> Vec<(&'static str, String)> {
         if is_inactive(&self.state) || is_unread(&self.state) || self.state == fleetd_seats::state::ELSEWHERE { return Vec::new(); }
         FAULTS.iter().filter_map(|(key, ..)| {
+            if *key == "isolation" && self.raw["traits"]["isolation"].is_null() {
+                return None;
+            }
             let dots: Vec<&DotReading> = self.eleven.iter().chain(&self.caps).filter(|d| d.key == *key).collect();
             let why = dots.iter().map(|d| d.reading.as_str()).find(|r| *r != "not read").unwrap_or("not read");
             (!dots.is_empty() && dots.iter().all(|d| d.dot == "unknown")).then(|| (*key, why.to_owned()))
@@ -403,7 +406,8 @@ struct TeamAgent {
     /// What it does was read, so the label is more than its id.
     named: bool,
     kind: String,
-    age_s: u64,
+    /// Since it last moved, where its program says.
+    age_s: Option<u64>,
     workflow: String,
 }
 
@@ -497,7 +501,7 @@ fn parse_agent(v: &Value) -> TeamAgent {
         named: !pick(v, &["task", "title"]).is_empty(),
         label: if task.is_empty() { "agent".into() } else { task },
         kind: if kind.is_empty() { "agent".into() } else { kind },
-        age_s: v.get("age_s").and_then(as_u64).unwrap_or(0),
+        age_s: v.get("age_s").and_then(as_u64),
         workflow: pick(v, &["workflow"]),
     }
 }
@@ -711,9 +715,18 @@ fn task_link(row: &Value) -> String {
 
 /// The work under way (its newest helper's task, else its own first task) and whether any is named.
 fn doing_now(r: &AgentRow<'_>, tasks: &Result<Vec<Value>, String>) -> (String, bool) {
-    let newest = r.ordinary.iter().chain(r.swarms.values().flatten()).filter(|a| a.named).min_by_key(|a| a.age_s);
+    let (doing, named, helper) = doing_since(r, tasks);
+    (if matches!(helper, Some(Since::Helper(_))) { format!("{doing} <small>helper</small>") } else { doing }, named)
+}
+
+/// When what an agent is on last moved: how many seconds ago its helper did, where that is known, or when its task did.
+enum Since { Helper(Option<u64>), Moved(f64) }
+
+/// The work of [`doing_now`] in its own words, and since when.
+fn doing_since(r: &AgentRow<'_>, tasks: &Result<Vec<Value>, String>) -> (String, bool, Option<Since>) {
+    let newest = r.ordinary.iter().chain(r.swarms.values().flatten()).filter(|a| a.named).min_by_key(|a| a.age_s.unwrap_or(u64::MAX));
     if let Some(helper) = newest {
-        return (format!("{} <small>helper</small>", esc(&clip(&helper.label, 110))), true);
+        return (esc(&clip(&helper.label, 110)), true, Some(Since::Helper(helper.age_s)));
     }
     let helpers = match r.ordinary.len() + r.swarms.values().map(Vec::len).sum::<usize>() {
         0 => None,
@@ -722,10 +735,10 @@ fn doing_now(r: &AgentRow<'_>, tasks: &Result<Vec<Value>, String>) -> (String, b
     };
     match tasks {
         Ok(rows) => match tasks_of(rows, &r.seat).first() {
-            Some((row, true)) => (task_link(row), true),
-            _ => (helpers.unwrap_or_else(|| "no task under way".into()), false),
+            Some((row, true)) => (task_link(row), true, row["updated_at"].as_f64().map(Since::Moved)),
+            _ => (helpers.unwrap_or_else(|| "no task under way".into()), false, None),
         },
-        Err(why) => (helpers.unwrap_or_else(|| format!("tasks not read: {}", esc(why))), false),
+        Err(why) => (helpers.unwrap_or_else(|| format!("tasks not read: {}", esc(why))), false, None),
     }
 }
 
@@ -828,9 +841,11 @@ pub(crate) fn doing_of(data: &PageData, seats: &BTreeSet<String>, tasks: &Result
 /// One agent's page (`?seat=NAME`).
 fn draw_one(r: &AgentRow<'_>, hand: Hand<'_>, zone: &fleetd_infra::time::Zone, reads: &SeatsReads<'_>, now_s: f64, out: &mut String) {
     let mut work = String::new();
-    if !hand.signed_in { work.push_str(r#"<p class="sub">Hidden until you sign in.</p>"#); } else { match (reads.tasks)() {
+    // Read once: the copy of every open row is most of this page's work.
+    let tasks = if hand.signed_in { (reads.tasks)() } else { Err(String::new()) };
+    if !hand.signed_in { work.push_str(r#"<p class="sub">Hidden until you sign in.</p>"#); } else { match &tasks {
         Ok(rows) => {
-            let own = tasks_of(&rows, &r.seat);
+            let own = tasks_of(rows, &r.seat);
             let active: Vec<_> = own.iter().filter(|(_, active)| *active).take(4).collect();
             for (row, _) in &active { let _ = write!(work, "<p>{}</p>", task_link(row)); }
             let (none, open) = (active.is_empty(), own.len() - active.len());
@@ -838,14 +853,14 @@ fn draw_one(r: &AgentRow<'_>, hand: Hand<'_>, zone: &fleetd_infra::time::Zone, r
                 let _ = write!(work, r#"<p class="sub">{}{}</p>"#, if none { "No task under way. " } else { "" }, if open > 0 { format!("{open} more open in its name.") } else { String::new() });
             }
         }
-        Err(why) => { let _ = write!(work, r#"<p class="sub">Tasks not read: {}</p>"#, esc(&why)); }
+        Err(why) => { let _ = write!(work, r#"<p class="sub">Tasks not read: {}</p>"#, esc(why)); }
     } }
     let mut setup = String::new();
     let _ = write!(setup, r#"<p class="sub">last 24 h <span class="sp">{}</span></p>"#, esc(&r.spark));
     draw_agent_body(r, &mut setup);
     let lane = if hand.can_dm { (reads.lane)(&r.seat) } else { Value::Null };
     let mut about = String::new();
-    draw_about(r, hand, zone, reads, now_s, &mut about);
+    draw_about(r, hand, zone, reads, &tasks, now_s, &mut about);
     out.push_str(&look_seats::pane(&agent_line(r, (String::new(), false), zone), &about, &work, &lane, &setup, now_s, hand));
 }
 
@@ -1111,15 +1126,20 @@ fn draw_agent_item(r: &AgentRow<'_>, out: &mut String) {
 /// What a press on an agent's row opens, and the top of its own page: what is wrong with its way out, its helpers, its work and
 /// words, its mood, who it is, his acts. The row takes it from that page, so it is drawn once and under one rule of who may
 /// read what: a visitor's read has no words in it by now (crate::signed), so what is left may stand.
-fn draw_about(r: &AgentRow<'_>, hand: Hand<'_>, zone: &fleetd_infra::time::Zone, reads: &SeatsReads<'_>, now_s: f64, out: &mut String) {
+fn draw_about(r: &AgentRow<'_>, hand: Hand<'_>, zone: &fleetd_infra::time::Zone, reads: &SeatsReads<'_>, tasks: &Result<Vec<Value>, String>, now_s: f64, out: &mut String) {
     let _ = write!(out, r#"<div id="at-{}" class="at">"#, esc(&r.seat));
     draw_not_right(r, hand.signed_in, out);
+    // Why one that works does so is told by what it does; why one is down stands with the fault above.
+    if !r.reason.is_empty() && !says_working(&r.state) && !(hand.signed_in && r.faults.iter().any(|f| f.why == r.reason)) {
+        let rests = if r.held && !r.answers && crate::seat_rest::plain(&r.reason).is_some() { ". Messages of agents do not wake it. You can still talk to it while its program runs." } else { "" };
+        let _ = write!(out, "<p>{}{rests}</p>", reason_html(&r.reason, 160));
+    }
     for d in r.eleven.iter().filter(|d| d.dot == "standing") {
         let _ = write!(out, r#"<p class="sub">Set so by choice, {}{}</p>"#, esc(d.label), if hand.signed_in { format!(": {}", esc(&clip(&d.reading, 160))) } else { ".".into() });
     }
     let absent: Vec<&str> = r.eleven.iter().filter(|d| d.dot == "absent").map(|d| d.label).collect();
     if !absent.is_empty() { let _ = write!(out, r#"<p class="sub">Not in this program: {}.</p>"#, esc(&absent.join(", "))); }
-    let doing = if hand.signed_in { doing_now(r, &(reads.tasks)()) } else { (String::new(), false) };
+    let doing = if hand.signed_in { doing_now(r, tasks) } else { (String::new(), false) };
     let line = Line { places: places_of(r, reads.places, now_s, zone), ..agent_line(r, doing, zone) };
     let _ = write!(out, r#"<p class="hl">{}{}</p>"#, if hand.signed_in { "" } else { "helpers " }, look_seats::helpers_cell(&line, hand));
     if let Some(why) = &r.agents_why {
@@ -1132,8 +1152,6 @@ fn draw_about(r: &AgentRow<'_>, hand: Hand<'_>, zone: &fleetd_infra::time::Zone,
         let said = if said.contains("keeps no transcript") { "no transcript to read" } else { &said };
         let _ = write!(out, r#"<p>{}</p><p class="wd">{} <small>{}</small></p>"#, line.doing.0, esc(said), esc(&age));
     }
-    // Why one that works does so is told by what it does; why one is down stands with the fault above.
-    if !r.reason.is_empty() && !says_working(&r.state) && !(hand.signed_in && r.faults.iter().any(|f| f.why == r.reason)) { let _ = write!(out, "<p>{}</p>", reason_html(&r.reason, 160)); }
     let m = &r.raw["mood"];
     let (word, said) = (m["mood"].as_str().unwrap_or(""), m["said"].as_str().unwrap_or(""));
     let level = m["level"].as_u64().map(|l| format!("{l}/5"));
@@ -1144,7 +1162,9 @@ fn draw_about(r: &AgentRow<'_>, hand: Hand<'_>, zone: &fleetd_infra::time::Zone,
     draw_mood_series_24h(m, !is_left_out(&r.state), zone, out);
     let mut who: Vec<String> = Vec::new();
     if !r.project.is_empty() { who.push(format!(r#"<a href="/projects?q={}">{}</a>"#, qenc(&r.project), esc(&r.project))); }
-    if is_known(&r.role) { who.push(esc(&r.role)); }
+    let post = reads.global.and_then(|global| fleetd_infra::teamstyle::title_for(global, &r.role, ""));
+    if let Some(post) = post.filter(|p| !p.is_empty()) { who.push(esc(&post)); }
+    else if is_known(&r.role) { who.push(esc(&r.role)); }
     who.extend(match r.can.as_str() {
         "ok" => None,
         "unknown" => (!r.can_text.is_empty()).then(|| "its allowance was not read".to_owned()),
@@ -1288,9 +1308,9 @@ fn draw_mood_day(data: &PageData, reads: &SeatsReads<'_>, now_s: f64, out: &mut 
 
 /// An agent's reason cut to `cap`; a rest in plain words, its times drawn as every other time of the page is.
 fn reason_html(reason: &str, cap: usize) -> String {
-    match crate::seat_rest::plain(reason) {
+    match crate::seat_rest::plain(reason).or_else(|| crate::seat_rest::stopped(reason)) {
         Some(rest) => esc(&rest).split_inclusive(' ').map(|word| {
-            let at = word.trim_end().trim_end_matches([',', ':']);
+            let at = word.trim_end().trim_end_matches([',', ':', '.']);
             if at.len() == 20 && crate::decisions::stamp_epoch(at).is_some() { format!(r#"<time datetime="{at}">{at}</time>{}"#, &word[at.len()..]) } else { word.to_owned() }
         }).collect(),
         None => free_text(&clip(reason, cap)),
@@ -1320,7 +1340,7 @@ fn draw_agent_body(r: &AgentRow<'_>, out: &mut String) {
     draw_processes(r, out);
 }
 
-fn helper_html(a: &TeamAgent) -> String { format!("<b>{}</b> <small>{}, {} ago</small>", esc(&a.label), esc(&a.kind), ago_words(a.age_s)) }
+fn helper_html(a: &TeamAgent) -> String { format!("<b>{}</b> <small>{}{}</small>", esc(&a.label), esc(&a.kind), a.age_s.map_or_else(String::new, |s| format!(", {} ago", ago_words(s)))) }
 
 /// What to do about a fault. Each names a press on the agent's page or the one command that writes the thing.
 fn remedy(key: &str) -> &'static str {
@@ -1338,6 +1358,7 @@ fn remedy(key: &str) -> &'static str {
         "down" => "Press Resume: it goes on where it left off.",
         "signin" => "Sign its account in, under Capacity, Accounts.",
         "wall" => "It goes on when its allowance is back, or on another account: Capacity, Accounts.",
+        "credit" => "It goes on when its credit is renewed or topped up: fleet capacity board names the day.",
         "stuck" => "Read its last words, then write to it or relaunch it.",
         "code_mode" => "It works, with single calls in place of Code Mode. Relaunch it to have Code Mode back.",
         _ => "Relaunch it: a start runs the installed version.",
@@ -1428,239 +1449,6 @@ fn has_notary_altered(data: &PageData, all: &[AgentRow<'_>]) -> bool {
     all.iter().any(|r| r.raw.get("notary").and_then(|n| n.get("rc")).and_then(Value::as_i64) == Some(1))
 }
 
-// -- /trace ---------------------------------------------------------------------------------
-//
-// The raw timeline, as `fleet q trace --json` draws it (a Chrome Trace Event document: `ph` X/i/b/e/s/f/C/M,
-// `ts` and `dur` in microseconds). Every traceEvents row is listed whole, oldest first, in pages; the page
-// only shapes the document for reading (names from its metadata events, durations, epochs as ISO), it never
-// drops or summarises a row.
-
-/// One traceEvents row, kept whole: its raw fields, the name its thread metadata declares, and its time.
-pub(crate) struct TraceRow { ts_us: Option<i64>, dur_us: Option<i64>, ph: String, name: String, seat: String, track: String, args: Option<Value> }
-
-/// Microseconds per second: the trace document's `ts`/`dur` unit (Chrome Trace Event format).
-const US_PER_S: i64 = 1_000_000;
-
-/// A `ts` as microseconds: the trace document's own integer, else an epoch (seconds or milliseconds) or an
-/// ISO stamp through the same normalization the rest of the console reads times with.
-fn parse_ts_us(v: &Value) -> Option<i64> {
-    if let Some(us) = v.as_i64() { return Some(us); }
-    epoch_secs(v).map(|secs| (secs * US_PER_S as f64).round() as i64)
-}
-
-/// A page address with the window, seat, kind and tab it names (`tab` only when it is not the first, so the bare
-/// address stays the default view) plus one extra pair.
-fn trace_href(since: &str, until: &str, seat: &str, cat: &str, tab: &str, extra: Option<(&str, &str)>) -> String {
-    let mut pairs: Vec<(&str, &str)> = [("since", since), ("until", until), ("seat", seat), ("cat", cat)]
-        .into_iter().filter(|&(_, v)| !v.is_empty()).collect();
-    if !tab.is_empty() && tab != TRACE_TABS[0].0 { pairs.push(("tab", tab)); }
-    if let Some((k, v)) = extra { if !v.is_empty() { pairs.push((k, v)); } }
-    if pairs.is_empty() { "/trace".into() }
-    else { format!("/trace?{}", pairs.into_iter().map(|(k, v)| format!("{}={}", qenc(k), qenc(v))).collect::<Vec<_>>().join("&")) }
-}
-
-fn trace_head(query: &Map<String, Value>) -> (String, &'static str) {
-    let on = look::tab_on(&TRACE_TABS, query);
-    let keep = kept_query(query, &["page"]);
-    (navplan::experimental_strip("trace", "/trace", navplan::Here { route: "/trace", on: Some(on), keep: &keep }), on)
-}
-
-fn dur_words(us: i64) -> String {
-    let ms = us as f64 / 1000.0;
-    if ms >= 1000.0 { format!("{:.2}s", ms / 1000.0) } else { format!("{ms:.1}ms") }
-}
-
-/// The phase's own name (Chrome Trace Event format): what kind of row this is.
-fn phase_word(ph: &str) -> &'static str {
-    match ph {
-        "X" => "complete",
-        "i" | "I" => "instant",
-        "b" | "B" => "begin",
-        "e" | "E" => "end",
-        "s" | "S" => "flow start",
-        "f" | "F" => "flow end",
-        "C" => "counter",
-        "M" => "metadata",
-        "n" => "async note",
-        _ => "event",
-    }
-}
-
-/// One row's table cells. Time is ISO from `ts_us`; Duration is only for rows that carry one (a complete slice
-/// `X`, a counter's `dur`).
-pub(crate) fn draw_trace_row_html(r: &TraceRow, zone: &fleetd_infra::time::Zone) -> String {
-    // The console's short form of an instant; the element keeps the full one.
-    let time = r.ts_us.map_or_else(String::new, |us| look_feed::stamp(us as f64 / 1e6, fleetd_infra::time::now_epoch(), zone));
-    let dur = match (r.ph.as_str(), r.dur_us) {
-        ("X", Some(us)) => dur_words(us),
-        (_, Some(us)) if us > 0 => dur_words(us),
-        _ => "-".into(),
-    };
-    let args = r.args.as_ref().map(val_str).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into());
-    format!(
-        r#"<tr><td class="id" data-l="Time">{}</td><td class="seat" data-l="Seat" title="{}">{}</td><td data-l="Track">{}</td><td data-l="Kind"><span class="pill">{}</span></td><td data-l="Event">{}</td><td data-l="Duration">{}</td><td class="sub" data-l="Arguments"><code>{}</code></td></tr>"#,
-        time, esc(&r.seat), esc(&r.seat), esc(&r.track),
-        esc(format!("{} {}", r.ph, phase_word(&r.ph)).trim()), esc(&r.name), esc(&dur), esc(&args),
-    )
-}
-
-/// What the page orders, filters and counts a row by, read in place: a window is tens of thousands of rows and the page
-/// draws [`TRACE_PAGE_SIZE`] of them, so only those are copied out ([`trace_row`]).
-struct TraceKey<'a> { ts_us: Option<i64>, seat: &'a str, cat: &'a str, raw: &'a Value }
-
-/// Every row of the document, oldest first (the document lists metadata first and slices in build order).
-fn trace_keys(data: &PageData) -> Vec<TraceKey<'_>> {
-    fn word<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or_default() }
-    let mut rows: Vec<TraceKey<'_>> = rows_of(data, "rows").iter()
-        .map(|v| TraceKey { ts_us: v.get("ts").and_then(parse_ts_us), seat: word(v, "seat"), cat: word(v, "cat"), raw: v })
-        .collect();
-    rows.sort_by_key(|r| r.ts_us);
-    rows
-}
-
-/// One row to draw, with its thread's declared name on it.
-fn trace_row(r: &TraceKey<'_>) -> TraceRow {
-    TraceRow {
-        ts_us: r.ts_us,
-        dur_us: r.raw.get("dur").and_then(parse_ts_us),
-        ph: pick(r.raw, &["ph"]),
-        name: pick(r.raw, &["name"]),
-        seat: r.seat.to_owned(),
-        track: pick(r.raw, &["track"]),
-        args: r.raw.get("args").filter(|a| !a.is_null()).cloned(),
-    }
-}
-
-/// /trace: the tab strip, the window chips and filter form, the document's counts, the seat strip and the kind strip
-/// (all above the sheet, so every tab keeps them), then one sheet: Now previews the window's newest rows, Rows pages
-/// through every raw row in pages of [`TRACE_PAGE_SIZE`]. The notes and the CLI line that prints the same document
-/// close the page.
-pub(crate) fn draw_trace(data: &PageData, query: &Map<String, Value>, age_s: u64, out: &mut String) {
-    let since_param = qopt(query, "since");
-    let since = since_param.clone().unwrap_or_else(|| DEFAULT_SINCE.into());
-    let (until, seat) = (qstr(query, "until"), qstr(query, "seat"));
-    let cat = qopt(query, "cat").or_else(|| qopt(query, "kind")).unwrap_or_default();
-    let all_rows = trace_keys(data);
-    let (strip, on) = trace_head(query);
-
-    let all_seats: Vec<String> = all_rows.iter().filter(|r| !r.seat.is_empty() && r.seat != "bones")
-        .map(|r| r.seat).collect::<BTreeSet<_>>().into_iter().take(24).map(str::to_owned).collect();
-    let filtered: Vec<&TraceKey<'_>> = all_rows.iter()
-        .filter(|r| seat.is_empty() || r.seat == seat)
-        .filter(|r| cat.is_empty() || r.cat == cat)
-        .collect();
-    let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
-    for r in &filtered { if !r.cat.is_empty() { *by_kind.entry(r.cat).or_insert(0) += 1; } }
-
-    // One reading of the system's zone for the page: each is a file read. The window's ends read in it too, the same
-    // clock the rows keep.
-    let zone = fleetd_infra::time::Zone::local();
-    let window_at = |raw: &str| -> String {
-        epoch_secs(&Value::from(raw)).map_or_else(|| esc(raw), |at| look_feed::stamp(at, now_unix_s(), &zone))
-    };
-    let span = format!(
-        "{} .. {}",
-        window_at(opt_str(&data.facts, "from").unwrap_or(&since)),
-        window_at(opt_str(&data.facts, "until_ts").unwrap_or(if until.is_empty() { "now" } else { until.as_str() })),
-    );
-    out.push_str(&strip);
-    let _ = write!(out, r#"<p class="meta">{span}; read {} ago</p>"#, ago_words(age_s));
-
-    out.push_str(r#"<div class="chips">"#);
-    for &w in TRACE_WINDOWS {
-        out.push_str(&chip(since == w && until.is_empty(), &trace_href(w, "", &seat, &cat, on, None), w));
-    }
-    let cat_in = if cat.is_empty() { String::new() } else { format!(r#"<input type="hidden" name="cat" value="{}">"#, esc(&cat)) };
-    let tab_in = if on == TRACE_TABS[0].0 { String::new() } else { format!(r#"<input type="hidden" name="tab" value="{}">"#, esc(on)) };
-    let _ = write!(
-        out,
-        r#" {}</div><form class="find" method="get" action="/trace"><input name="since" value="{}" placeholder="since (e.g. 1h)" aria-label="Since"><input name="until" value="{}" placeholder="until (optional)" aria-label="Until"><input name="seat" value="{}" placeholder="seat (optional)" aria-label="Seat">{cat_in}{tab_in}<button type="submit">Apply</button></form>"#,
-        chip(false, &trace_href(&since, &until, &seat, &cat, "", Some(("format", "json"))), "JSON"),
-        esc(&since), esc(&until), esc(&seat),
-    );
-
-    let agents = filtered.iter().filter(|r| !r.seat.is_empty() && r.seat != "bones").map(|r| r.seat).collect::<BTreeSet<_>>().len();
-    let _ = write!(out, r#"<div class="stats"><b>{}</b> events from <b>{agents}</b> agent{}</div>"#, filtered.len(), if agents == 1 { "" } else { "s" });
-
-    if !all_seats.is_empty() {
-        let mut seats = chip(seat.is_empty(), &trace_href(&since, &until, "", &cat, on, None), "All seats");
-        for name in &all_seats { seats.push_str(&chip(seat == *name, &trace_href(&since, &until, name, &cat, on, None), name)); }
-        out.push_str(&crate::look::pick("Agent", if seat.is_empty() { "all" } else { &seat }, &seats, false));
-    }
-
-    // The kinds the window counts under the seat chosen, by the same names the stats line gives them: a kind with no
-    // row is never offered.
-    let mut counted: BTreeSet<&str> = BTreeSet::new();
-    for r in all_rows.iter().filter(|r| seat.is_empty() || r.seat == seat) {
-        if !r.cat.is_empty() { counted.insert(r.cat); }
-    }
-    let _ = write!(out, r#"<div class="chips">{}"#, chip(cat.is_empty(), &trace_href(&since, &until, &seat, "", on, None), "All kinds"));
-    for c in counted {
-        out.push_str(&chip(cat == c, &trace_href(&since, &until, &seat, c, on, None), c));
-    }
-    out.push_str("</div>");
-
-    let suf = if cat.is_empty() { String::new() } else { format!(" for category {}", esc(&cat)) };
-    let table = |shown: &[&TraceKey<'_>], head: &str| -> String {
-        let mut t = format!(r#"{head}<div class="scroll"><table class="cols"><tr><th>Time</th><th>Seat</th><th>Track</th><th>Kind</th><th>Event</th><th>Duration</th><th>Arguments</th></tr>"#);
-        for r in shown {
-            t.push_str(&draw_trace_row_html(&trace_row(r), &zone));
-        }
-        t.push_str("</table></div>");
-        t
-    };
-    let body = match on {
-        "rows" => {
-            let max_page = filtered.len().saturating_sub(1) / TRACE_PAGE_SIZE;
-            let page = qstr(query, "page").parse::<usize>().unwrap_or(0).min(max_page);
-            let (start, end) = (page * TRACE_PAGE_SIZE, ((page + 1) * TRACE_PAGE_SIZE).min(filtered.len()));
-            let shown = if start < filtered.len() { &filtered[start..end] } else { &[] };
-            let mut b = format!(r#"<h2>Every row <small>{} in the window, oldest first</small></h2>"#, filtered.len());
-            if filtered.len() > TRACE_PAGE_SIZE {
-                let s_arg = since_param.as_deref().unwrap_or("");
-                let mut links = Vec::new();
-                if page > 0 { links.push(format!(r#"<a href="{}">Previous</a>"#, esc(&trace_href(s_arg, &until, &seat, &cat, on, Some(("page", &(page - 1).to_string())))))); }
-                if page < max_page { links.push(format!(r#"<a href="{}">Next</a>"#, esc(&trace_href(s_arg, &until, &seat, &cat, on, Some(("page", &(page + 1).to_string())))))); }
-                let _ = write!(b, r#"<p class="notice">Rows {}-{end} of {}. {}</p>"#, start + 1, filtered.len(), links.join(" | "));
-            }
-            if shown.is_empty() {
-                let _ = write!(b, r#"<p class="notice">No trace events in this window{suf}.</p>"#);
-            } else {
-                b.push_str(&table(shown, ""));
-            }
-            b
-        }
-        _ => {
-            // Now: the newest rows of the window, most recent first — the answer to "what just happened".
-            let take = filtered.len().min(TRACE_NOW_ROWS);
-            let shown: Vec<&TraceKey<'_>> = filtered.iter().rev().take(take).copied().collect();
-            if shown.is_empty() {
-                format!(r#"<p class="notice">No trace events in this window{suf}.</p>"#)
-            } else {
-                table(&shown, &format!(r#"<h2>Newest <small>the {take} latest of {} rows, most recent first; <a href="{}">every row</a></small></h2>"#, filtered.len(), esc(&trace_href(&since, &until, &seat, &cat, "rows", None))))
-            }
-        }
-    };
-    // Not the bare tab name: console.js takes "#rows" for a chat's messages and scrolls to their end.
-    out.push_str(&look::sheet(&format!("trace-{on}"), &body));
-    out.push_str(r#"<details class="sub"><summary>Technical counts</summary><div class="stats">"#);
-    for (k, n) in &by_kind { let _ = write!(out, " <b>{n}</b> {}", esc(k)); }
-    if let Some(edges) = data.facts.get("edges").and_then(Value::as_object) {
-        for (k, v) in edges { if let Some(n) = as_u64(v) { let _ = write!(out, " <b>{n}</b> {} edge", esc(k)); } }
-    }
-    out.push_str("</div></details>");
-    if let Some(notes) = data.facts.get("notes").and_then(Value::as_array).filter(|n| !n.is_empty()) {
-        let lis: String = notes.iter().map(|n| format!("<li>{}</li>", esc(&val_str(n)))).collect();
-        let _ = write!(out, r#"<details class="sub"><summary>Trace notes ({})</summary><ul>{lis}</ul></details>"#, notes.len());
-    }
-    let cmd = format!(
-        "fleet q trace --since {since}{}{} --json",
-        if until.is_empty() { String::new() } else { format!(" --until {until}") },
-        if seat.is_empty() { String::new() } else { format!(" --seat {seat}") },
-    );
-    out.push_str(&same_cli(&[&cmd]));
-}
-
 // -- small shared formatting helpers --------------------------------------------------------
 
 use fleetd_infra::time::now_epoch as now_unix_s;
@@ -1671,7 +1459,6 @@ pub(crate) fn state_of(r: &Value) -> String { pick(r, &["state", "status"]) }
 pub(crate) fn says_working(state: &str) -> bool { st_in(state, &["working"]) }
 fn st_in(st: &str, list: &[&str]) -> bool { let t = st.trim(); list.iter().any(|k| t.eq_ignore_ascii_case(k)) }
 fn pill(cls: &str, text: &str) -> String { format!(r#"<span class="pill {cls}">{}</span>"#, esc(text)) }
-fn chip(on: bool, href: &str, label: &str) -> String { format!(r#"<a class="pill{}" href="{}">{}</a>"#, if on { " ok" } else { "" }, esc(href), esc(label)) }
 
 fn seat_face(data: &PageData, r: &Value, seat: &str) -> String {
     data.facts.get("faces").and_then(|f| f.get(seat)).and_then(Value::as_str)
@@ -1741,25 +1528,6 @@ mod tests {
         assert_eq!(ago_words(86_400), "1d");
     }
 
-    /// The /trace Time column is ISO from the document's microsecond `ts`, never a raw epoch: the trace document's own
-    /// integer is microseconds, and a complete slice's `dur` is drawn as a duration while an instant's is "-".
-    #[test]
-    fn trace_row_renders_iso_time_and_a_duration_only_when_it_has_one() {
-        let mk = |ph: &str, ts_us: Option<i64>, dur_us: Option<i64>| super::TraceRow {
-            ts_us, dur_us, ph: ph.into(), name: "REPL".into(),
-            seat: "s1".into(), track: "lead".into(), args: Some(json!({"tool_use_id": "toolu_1"})),
-        };
-        let html = draw_trace_row_html(&mk("X", Some(1_797_296_719_001_000), Some(221_000)), &fleetd_infra::time::Zone::utc());
-        assert!(html.contains("<time datetime=\"2026-12-15T01:05:19Z\">"), "microsecond ts not read as an instant: {html}");
-        assert!(!html.contains(">1797296719001000"), "raw epoch leaked into the cell text: {html}");
-        assert!(html.contains("221.0ms"), "a complete slice draws its duration: {html}");
-        assert!(html.contains("toolu_1"), "the row's arguments are drawn: {html}");
-        let instant = draw_trace_row_html(&mk("i", Some(1_797_296_719_000_000), None), &fleetd_infra::time::Zone::utc());
-        assert!(instant.contains("<td data-l=\"Duration\">-</td>"), "an instant has no duration: {instant}");
-        let none = draw_trace_row_html(&mk("i", None, None), &fleetd_infra::time::Zone::utc());
-        assert!(none.contains("<td class=\"id\" data-l=\"Time\"></td>"), "an unparseable time renders empty, not raw: {none}");
-    }
-
     #[test]
     fn page_age_s_reads_facts_or_defaults_to_zero() {
         let mut facts = Map::new();
@@ -1775,7 +1543,7 @@ mod tests {
     fn a_seat_rows_free_text_breaks_a_long_path_at_its_separators() {
         let long = "/srv/node-a/var/lib/project-p/builds/release-2026-12-16/crates/console/src/decisions.rs";
         let ok = || PageData::ready(vec![crate::backing::SourceReport::ready("seat records", std::path::Path::new("/state/seats"), true, 0)], Map::new());
-        let seats = |row: serde_json::Value| { let mut d = ok(); d.facts.insert("records".into(), json!([row])); super::draw("seats", &d, None, json!({"seat": "seat-x"}).as_object().unwrap()) };
+        let seats = |row: serde_json::Value| { let mut d = ok(); d.facts.insert("records".into(), json!([row])); super::draw(&d, None, json!({"seat": "seat-x"}).as_object().unwrap()) };
         let html = seats(json!({"seat": "seat-x", "state": "Listening", "worktree": long, "reason": format!("held {long}")}));
         assert_eq!(html.matches("srv/<wbr>node-a").count(), 2, "a break in the Where cell and in Why: {html}");
         assert!(html.contains("<wbr>."), "{html}");
@@ -1790,8 +1558,8 @@ mod tests {
         let page = |state: &str, reason: &str, started: bool| {
             let mut d = PageData::ready(vec![crate::backing::SourceReport::ready("seat records", std::path::Path::new("/state/seats"), true, 0)], Map::new());
             d.facts.insert("records".into(), json!([{"seat": "seat-a", "state": state, "reason": reason}]));
-            let hand = super::Hand { door: Some("/owner/"), can_dm: true, can_picture: false, signed_in: true, missing: None };
-            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| json!({"lines": []}), places: &Ok(Map::new()), starting: &|_| started };
+            let hand = super::Hand { door: Some("/owner/"), can_dm: true, can_picture: false, signed_in: true, missing: None, press: false };
+            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| json!({"lines": []}), places: &Ok(Map::new()), starting: &|_| started, chart: &|_| Err(String::new()), waits: &|| Ok(Vec::new()), owner: "", ask_label: "", global: None };
             super::draw_seats_page(&d, hand, json!({"seat": "seat-a"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads)
         };
         for state in ["Asleep", "Unknown"] {
@@ -1813,7 +1581,7 @@ mod tests {
     #[test]
     fn a_seat_card_shows_its_land_share() {
         let ok = || PageData::ready(vec![crate::backing::SourceReport::ready("seat records", std::path::Path::new("/state/seats"), true, 0)], Map::new());
-        let seats = |row: serde_json::Value| { let mut d = ok(); d.facts.insert("records".into(), json!([row])); super::draw("seats", &d, None, json!({"seat": "seat-a"}).as_object().unwrap()) };
+        let seats = |row: serde_json::Value| { let mut d = ok(); d.facts.insert("records".into(), json!([row])); super::draw(&d, None, json!({"seat": "seat-a"}).as_object().unwrap()) };
         let policy = crate::land_share::Policy::SHIPPED;
         let share = crate::land_share::LandShare { landed: 3, not_landed: 5, resubmitted: 1 };
         let field = crate::land_share::card_field(Some(&share), &policy);
@@ -1821,6 +1589,91 @@ mod tests {
         assert!(html.contains("lands 12h: 3 of 8 (38%)"), "{html}");
         let none = seats(json!({"seat": "seat-a", "state": "Working"}));
         assert!(!none.contains("lands 12h"), "{none}");
+    }
+
+    #[test]
+    fn the_team_says_the_tables_state_and_holds_only_its_own_project() {
+        let data = estate();
+        let office = |seat: &str, place: &str| json!({"name": seat, "place": place, "state": "another word"});
+        let chart = json!({"chief": {"name": null}, "lead": office("garden-planner", "lead"), "lead_says": null, "stands_in": "nobody", "counts": {}, "wish": "This week: <more> water (sam, 12-27)",
+            "agents": [office("garden-water", "worker"), office("kitchen-timer", "worker")]});
+        let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), starting: &|_| false, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), owner: "sam", ask_label: "", global: None };
+        let hand = super::Hand { door: None, can_dm: false, can_picture: false, signed_in: true, missing: None, press: false };
+        let page = |ask: Value| super::draw_seats_page(&data, hand, ask.as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads);
+        let team = page(json!({"tab": "team", "project": "garden"}));
+        let table: BTreeMap<String, String> = super::seen(&data).into_iter().map(|s| (s.seat, s.word)).collect();
+        for seat in ["garden-planner", "garden-water"] {
+            let card = &team[team.find(&format!(r#"class="tm-c" data-seat="{seat}""#)).unwrap()..];
+            let said = &card[card.find(r#"<span class="s"#).unwrap()..];
+            let said = &said[said.find('>').unwrap() + 1..];
+            assert_eq!(said[..said.find('<').unwrap()].trim(), table[seat], "{seat}: {team}");
+        }
+        assert!(!team.contains(r#"data-seat="kitchen-timer""#) && team.contains("from other projects"), "{team}");
+        assert!(team.contains("<p>This week: &lt;more&gt; water (sam, 12-27)</p>"), "{team}");
+    }
+
+    #[test]
+    fn an_unread_agent_is_neither_holder_nor_vacancy_on_the_page_and_in_the_command() {
+        use fleetd_infra::duty::{Call, Duty, Roster, WORDS_OP};
+        struct NoOne;
+        impl Roster for NoOne { fn known(&self, _name: &str) -> Option<bool> { None } }
+        let global = std::env::temp_dir().join(format!("g5-team-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(global.join("seats")).unwrap();
+        let member = |seat: &str, role: &str| json!({"seat": seat, "family": "claude", "role": role});
+        let registry = json!({"version": 1, "projects": {"garden": {"name": "garden", "path": global, "team": {"v": 1, "members": [member("garden-lead", "lead"), member("garden-hand", "builder")]}}}});
+        for file in ["registry.json", "registry-authored.json"] { std::fs::write(global.join(file), registry.to_string()).unwrap(); }
+        for seat in ["garden-lead", "garden-hand"] { std::fs::write(global.join(format!("seats/{seat}.json")), "{cut").unwrap(); }
+        let duty = fleetd_seats::SeatsDuty::new(&global, &global, None);
+        let ask = |request: Value| duty.call(&Call { op: WORDS_OP, request: request.as_object().unwrap(), caller: None, roster: &NoOne, deadline: std::time::Instant::now() + std::time::Duration::from_secs(30) }).unwrap()["lines"].take();
+        let said = ask(json!({"words": ["team", "garden"]})).to_string();
+        let chart = serde_json::from_str::<Value>(ask(json!({"words": ["team", "garden", "--json"]}))[0].as_str().unwrap()).unwrap()["chart"].take();
+        let _ = std::fs::remove_dir_all(&global);
+        for office in [&chart["lead"], &chart["agents"][0]] {
+            assert_eq!((&office["state"], &office["awake"], &office["holder"]), (&json!("Unknown"), &json!("unknown"), &json!("unknown")), "{chart}");
+            assert!(said.contains(&format!("{}: holder not read", office["name"].as_str().unwrap())), "{said}");
+        }
+        assert!(!said.contains("nobody, it is") && !said.contains("not awake"), "{said}");
+        let page = |state: &str| {
+            let mut data = estate();
+            data.facts.insert("records".into(), json!([{"seat": "garden-lead", "state": state, "project": "garden"}, {"seat": "garden-hand", "state": state, "project": "garden"}]));
+            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), starting: &|_| false, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), owner: "sam", ask_label: "", global: None };
+            let hand = super::Hand { door: None, can_dm: false, can_picture: false, signed_in: true, missing: None, press: false };
+            super::draw_seats_page(&data, hand, json!({"tab": "team", "project": "garden"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads)
+        };
+        let unread = page("Unknown");
+        assert!(unread.contains("Its lead was not read and nobody stands in.") && unread.contains("<summary>1 not read</summary>") && !unread.contains("Its lead is out"), "{unread}");
+        assert!(page("Asleep").contains("Its lead is out and nobody stands in."), "control: one at rest is out");
+        assert!(!page("On another computer").contains("Its lead is out and nobody stands in."), "task/25980: one that works on another computer is here");
+        assert!(["Saved only", "Not listening"].iter().all(|st| page(st).contains("Its lead is out and nobody stands in.")), "task/25980: Down and Deaf still read as out");
+        { let mut d = estate(); d.facts.insert("records".into(), json!([{"seat": "garden-lead", "state": "On another computer", "silent": "silent since 12-27", "project": "garden"}])); let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), starting: &|_| false, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), owner: "sam", ask_label: "", global: None }; let hand = super::Hand { door: None, can_dm: false, can_picture: false, signed_in: true, missing: None, press: false }; let h = super::draw_seats_page(&d, hand, json!({"tab": "team", "project": "garden"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads); assert!(h.contains("Its lead is out and nobody stands in."), "task/25980: one that went silent on another computer is out"); }
+    }
+
+    #[test]
+    fn the_team_tab_shows_a_signed_out_reader_only_the_count_of_what_waits() {
+        let data = estate();
+        let office = |seat: &str, place: &str| json!({"name": seat, "place": place, "state": "another word"});
+        let reading = fleetd_tasks::waits::Reading { waits: vec![
+            fleetd_tasks::waits::Wait { kind: fleetd_tasks::waits::Kind::Row, what: "c3d4e5f6 ← peer-folk (the-room)".into(), at: 1.0 },
+            fleetd_tasks::waits::Wait { kind: fleetd_tasks::waits::Kind::Meld, what: "meld-100-topic (your turn, 12m)".into(), at: 2.0 },
+        ], outbound_asks: vec![fleetd_tasks::waits::Wait { kind: fleetd_tasks::waits::Kind::Ask, what: "a1b2c3d4 → other-folk 2h".into(), at: 1.5 }],
+        late_tasks: vec![fleetd_tasks::waits::Wait { kind: fleetd_tasks::waits::Kind::Task, what: "task/25878 (P1)".into(), at: 3.0 }], faults: Vec::new() };
+        let chart = json!({"chief": {"name": null}, "lead": office("garden-planner", "lead"), "lead_says": null, "stands_in": "nobody", "counts": {},
+            "agents": [office("garden-water", "worker")], "waited": {"garden-planner": super::team::waiting(&reading, 10_000.0)}});
+        let read = |signed_in: bool| {
+            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), starting: &|_| false, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), owner: "sam", ask_label: "", global: None };
+            let hand = super::Hand { door: None, can_dm: false, can_picture: false, signed_in, missing: None, press: false };
+            super::draw_seats_page(&data, hand, json!({"tab": "team", "project": "garden"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads)
+        };
+        let out = read(false);
+        let card = &out[out.find(r#"class="tm-c" data-seat="garden-planner""#).unwrap_or_else(|| panic!("no card: {out}"))..];
+        assert!(card.contains("2 wait on it"), "a signed-out reader sees how many wait for it, and only those: {card}");
+        assert!(!card.contains("c3d4e5f6") && !card.contains("peer-folk") && !card.contains("meld-100-topic") && !card.contains("task/25878") && !card.contains("the-room"), "a signed-out reader sees what waits on the agent: {card}");
+        let signed = read(true);
+        let card = &signed[signed.find(r#"class="tm-c" data-seat="garden-planner""#).unwrap()..];
+        let card = &card[..card.find("garden-water").unwrap()];
+        assert!(card.contains("2 wait on it: peer-folk since") && card.contains("c3d4e5f6") && card.contains("meld-100-topic"), "a signed-in reader sees who waits: {card}");
+        assert!(!card.contains("other-folk") && !card.contains("task/25878"), "what the agent itself waits for, and its late rows, are nobody waiting for it: {card}");
     }
 
     /// An estate of invented agents with every kind of row the table has.
@@ -1849,7 +1702,7 @@ mod tests {
 
     fn table(data: &PageData, ask: &str) -> (String, Vec<String>) {
         let query: Map<String, Value> = ask.split('&').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_owned(), json!(v))).collect();
-        let html = draw("seats", data, None, &query);
+        let html = draw(data, None, &query);
         let seats = html.split(r#"<details data-seat=""#).skip(1).map(|s| s.split('"').next().unwrap().to_owned()).collect();
         (html, seats)
     }
@@ -1873,7 +1726,7 @@ mod tests {
         let data = estate();
         let row = |seat: &str| { let (html, _) = table(&data, &format!("show=all&q={seat}")); html.split("<summary>").nth(1).unwrap().split("</summary>").next().unwrap().to_owned() };
         for (seat, tone, words) in [("garden-planner", "warn", "program is an older version"), ("garden-water", "bad", "needs to sign in"), ("library-index", "bad", "its program crashed")] {
-            let own = draw("seats", &data, None, json!({"seat": seat}).as_object().unwrap());
+            let own = draw(&data, None, json!({"seat": seat}).as_object().unwrap());
             assert!(row(seat).contains(&format!(r#"<span class="{tone}">{words}</span>"#)), "{}", row(seat));
             assert!(own.contains(&format!(r#"<b class="{tone}">{words}.</b>"#)), "{seat}: {own}");
         }
@@ -1887,7 +1740,7 @@ mod tests {
         data.facts["records"][2]["traits"]["name"] = json!({"color": "yellow", "standing": true, "detail": "off the pattern"});
         let (html, _) = table(&data, "show=active&q=kitchen-timer");
         let row = html.split("<summary>").nth(1).unwrap().split_once("</summary>").unwrap().0;
-        let opened = draw("seats", &data, None, json!({"seat": "kitchen-timer"}).as_object().unwrap());
+        let opened = draw(&data, None, json!({"seat": "kitchen-timer"}).as_object().unwrap());
         assert!(row.contains(r#"<span class="wr"></span>"#) && opened.contains("Set so by choice, name"), "{html}");
         assert!(html.contains("Needs help <b>0</b>"));
     }
@@ -1930,7 +1783,7 @@ mod tests {
         data.facts["records"][2]["traits"]["carry"] = json!({"color": "green", "standing": true, "absent": true, "detail": "does not apply"});
         let (html, _) = table(&data, "show=active&q=kitchen-timer");
         let row = html.split("<summary>").nth(1).unwrap().split_once("</summary>").unwrap().0;
-        let opened = draw("seats", &data, None, json!({"seat": "kitchen-timer"}).as_object().unwrap());
+        let opened = draw(&data, None, json!({"seat": "kitchen-timer"}).as_object().unwrap());
         assert!(row.contains(r#"<span class="wr"></span>"#) && opened.contains("Not in this program: hooks, Memory carry."), "{opened}");
         assert!(!opened.contains("Set so by choice") && !html.contains("Not watched since"), "{opened}");
         data.facts.insert("not_watched_since".into(), json!(now_unix_s() - 3600.0));

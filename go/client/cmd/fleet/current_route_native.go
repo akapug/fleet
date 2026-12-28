@@ -57,14 +57,3 @@ func serveTestSplit(args []string, call routeCall) routeOutcome {
 	fmt.Fprintln(os.Stderr, line)
 	return routeOutcome{served: true, exit: exitRetired}
 }
-
-// fireNotServed is the answer for every fleet fire word but list, stops, stop and lift.
-func fireNotServed(args []string) routeOutcome {
-	word := "(no word)"
-	if len(args) > 0 {
-		word = args[0]
-	}
-	fmt.Fprintf(os.Stderr, "fleet fire %s: REFUSED, nothing ran: fleet serves only fleet fire list, stops, stop and lift. "+
-		"Other fleet fire subcommands are not served here\n", word)
-	return routeOutcome{served: true, exit: 2}
-}

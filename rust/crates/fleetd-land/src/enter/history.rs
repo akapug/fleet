@@ -26,6 +26,15 @@ pub fn fork(git: &Merger, a: &Oid, b: &Oid) -> Said<Oid> {
     oid(&git.git(&["merge-base", a.as_str(), b.as_str()])?)
 }
 
+/// The newest commit on `head`'s first-parent line also in `tip`. A merge base can instead
+/// be the author's cure, carried as a second parent by a landing that has since gone out.
+/// The first parent of the oldest missing commit is the last shared one on this line.
+pub fn line_fork(git: &Merger, head: &Oid, tip: &Oid) -> Said<Oid> {
+    let missing = git.git(&["rev-list", "--first-parent", "--parents", &format!("{tip}..{head}")])?;
+    let Some(oldest) = missing.lines().next_back() else { return Ok(head.clone()) };
+    oid(oldest.split_whitespace().nth(1).ok_or_else(|| format!("{tip} shares no landing with {head}"))?)
+}
+
 /// The landings after `from` that touch one of `paths`, oldest first, the newest `most` of them.
 pub fn touching(git: &Merger, from: &Oid, to: &Oid, paths: &[String], most: usize) -> Said<Vec<Oid>> {
     if from == to || paths.is_empty() || most == 0 {

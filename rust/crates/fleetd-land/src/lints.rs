@@ -7,9 +7,9 @@
 use crate::joined::Builds;
 use crate::kinds::{Answer, ChangeId, Check, Landed, Oid};
 use crate::log::{Entry, Event, LandedRef};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Lints {
     pub read_to: u64,
     builds: Builds,
@@ -17,7 +17,7 @@ pub struct Lints {
 }
 
 /// What the answers about one head said.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Said {
     passed: u32,
     failed: u32,
@@ -35,10 +35,6 @@ pub struct Red<'a> {
     pub since_ms: u64,
     /// What landed after the head where they passed last, up to that one. Empty: they have never passed here.
     pub since: &'a [LandedRef],
-    /// The newest failed answer's commit and job, when the red stretch has more than one.
-    /// `first` is where the red began; this is where it stands now.
-    pub newest_commit: &'a Oid,
-    pub newest_job: &'a str,
 }
 
 /// One failed head in the current red stretch, with what landed after the prior answered head up to it.
@@ -111,22 +107,6 @@ impl Lints {
         self.builds.line.iter().enumerate().rev().find(|(_, l)| self.builds.good(&l.place.commit)).map(|(n, l)| (n, &**l))
     }
 
-    /// Once the landings after the newest answered head, up to the one that is owed, have changed a file of every finding in
-    /// `named`: the one that completed this, with the path. A take-out is a landing. None while one finding's files stand as they
-    /// were, for the check cannot pass then. A name may leave out leading folders, as Cargo leaves out `rust/`.
-    pub fn touching<'a>(&'a self, named: &BTreeSet<BTreeSet<String>>) -> Option<(&'a Landed, &'a str)> {
-        let (last, ..) = self.answered().next_back()?;
-        let (owed, _) = self.newest_built()?;
-        let is = |path: &str, name: &str| path.strip_suffix(name).is_some_and(|before| before.is_empty() || before.ends_with('/'));
-        let mut left: Vec<_> = named.iter().collect();
-        self.builds.line.get(last + 1..=owed)?.iter().find_map(|l| {
-            let hit = |files: &BTreeSet<String>| l.touched.paths.iter().find(|path| files.iter().any(|name| is(path, name)));
-            let path = left.iter().find_map(|files| hit(files))?;
-            left.retain(|files| hit(files).is_none());
-            left.is_empty().then_some((&**l, path.as_str()))
-        })
-    }
-
     /// When the newest answer failed, if the newest answer is a red.
     pub fn last_red_ms(&self) -> Option<u64> {
         self.answered().next_back().filter(|(_, _, red, _)| *red).map(|(_, _, _, said)| said.last_failed_ms)
@@ -140,7 +120,6 @@ impl Lints {
     /// The red that stands now, once two answers since the last pass failed: of one head or of two.
     pub fn red(&self) -> Option<Red<'_>> {
         let mut first = None;
-        let mut newest = None;
         let mut from = None;
         let mut failed = 0;
         for (n, l, red, said) in self.answered().rev() {
@@ -148,20 +127,12 @@ impl Lints {
                 from = Some(n + 1);
                 break;
             }
-            if newest.is_none() {
-                newest = Some((l, said));
-            }
             first = Some((n, l, said));
             failed += said.failed;
         }
         let (n, l, said) = first.filter(|_| failed > 1)?;
         let since = from.and_then(|from| self.builds.line.get(from..=n)).unwrap_or_default();
-        // The walk is reversed, so `newest` holds the newest failed answer: where the red
-        // STANDS now. `first` is where it BEGAN, which is not the same commit once the
-        // check has gone red twice on different code.
-        let newest = newest.take().expect("first is set, so newest is set");
-        Some(Red { first: &l.place.commit, job: &said.job, since_ms: said.since_ms, since,
-                   newest_commit: &newest.0.place.commit, newest_job: &newest.1.job })
+        Some(Red { first: &l.place.commit, job: &said.job, since_ms: said.since_ms, since })
     }
 
     /// Owned copy of [`Self::red`], including every failed head in this red stretch and its landing window.
@@ -235,7 +206,12 @@ pub fn named_file(word: &str) -> Option<(&str, Option<usize>)> {
     if tok.contains("://") {
         return None;
     }
-    let (path, line) = match tok.split(':').collect::<Vec<_>>().as_slice() {
+    // An absolute path starts with `/`, which `split(':')` reads as an empty first word: drop it.
+    let mut parts = tok.split(':').collect::<Vec<_>>();
+    if parts.first() == Some(&"") {
+        parts.remove(0);
+    }
+    let (path, line) = match parts.as_slice() {
         [p] => (*p, None),
         [p, l] => (*p, Some(*l)),
         [p, l, c] if !c.is_empty() && c.chars().all(|ch| ch.is_ascii_digit()) => (*p, Some(*l)),
@@ -250,31 +226,19 @@ pub fn named_file(word: &str) -> Option<(&str, Option<usize>)> {
     looks_like_path.then_some((path, line))
 }
 
-/// For each finding in a red check's words that names files, those files. A finding is a compiler's `FILE:LINE` line, its
-/// `--> FILE`, or a check's indented `CODE ...` line: what else the job printed names files of every kind and is not read.
-pub fn named_files(words: &str) -> BTreeSet<BTreeSet<String>> {
-    let finding = |l: &&str| {
-        let Some(first) = l.split_whitespace().next() else { return false };
-        first == "-->"
-            || named_file(first).is_some_and(|(_, line)| line.is_some())
-            || (l.starts_with("  ") && first.len() > 1 && first.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-    };
-    let files = |l: &str| l.split_whitespace().filter_map(named_file).filter(|(p, _)| p.contains('/')).map(|(p, _)| p.to_owned()).collect::<BTreeSet<_>>();
-    words.lines().filter(finding).map(files).filter(|f| !f.is_empty()).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kinds::{ChangeId, Place, Proof, Touched};
+    use crate::kinds::{ChangeId, Place, Proof};
 
     /// danger: reached-people: the lints fell out of landing, and four reds of three authors stood on main for hours with nobody told
     #[test]
     fn a_red_names_what_landed_since_the_lints_passed_and_only_when_it_is_red_twice() {
         let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
         let place = |c: char| Place { commit: oid(c), tree: oid(c), parent: oid('f') };
-        let landed = |c: char, author: &str| Event::Landed(Landed { change: ChangeId(c.into()), author: author.into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None });
-        let said = |c: char, answer: Answer| Event::Answered(Proof { check: Check::Lints, place: place(c), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 0, ended_ms: 0, core_ms: 0 });
+
+        let landed = |c: char, author: &str| Event::Landed(Landed { change: ChangeId(c.into()), author: author.into(), place: place(c), touched: Default::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None });
+        let said = |c: char, answer: Answer| Event::Answered(Proof { check: Check::Lints, place: place(c), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 0, ended_ms: 0, core_ms: 0 , tests_ms: 0 });
         let mut lints = Lints::default();
         let mut seq = 0;
         let mut tell = |lints: &mut Lints, event: Event| {

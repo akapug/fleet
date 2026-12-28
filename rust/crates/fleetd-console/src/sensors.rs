@@ -1,13 +1,15 @@
+//! What an agent says, read from its own transcript under the hub's project sealing: its newest words, its open lane's
+//! exchanges, its status line, and where a live lane is followed from.
 
 use crate::backing::{
     read_cached_append_tail_bytes, read_cached_bounded_bytes, read_json_document,
-    FileStamp, PageData, ReadError, ReadLimits, SourceReport,
+    FileStamp, ReadError, ReadLimits,
 };
 use crate::owner_reads::mask_identity;
 use fleetd_infra::filecache::AppendProbe;
 use fleetd_infra::fs::{open_no_follow, read_no_follow};
 use fleetd_infra::time::UtcTimestamp;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
@@ -15,96 +17,30 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const HOOK_ORDER: &[&str] = &[
-    "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
-    "Stop", "StopFailure", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "SessionEnd",
-];
-const KERNEL_READINGS: &[(&str, bool)] = &[
-    ("pulse", true), ("lanes", true), ("stack", false), ("main", false),
-    ("mood", false), ("width", true), ("obligations", false),
-];
 const SEALED_ROW: &str = "a row from another project";
 const TAIL_BYTES: u64 = 2 << 20;
-const FRICTION_TAIL: u64 = 512 << 10;
-/// The bypass-rung prefix the shared friction fold (`fleetd_infra::friction::category`) reads. Every friction
-/// reader uses this default when `friction.bypass_prefix` is unset; the live settings carry no override.
-const BYPASS_PREFIX: &str = "bypass:";
-const ITEM_TEXT_CAP: usize = 24 << 10;
-const READING_FRESH_S: f64 = 60.0;
-/// A reading its own timer writes is stale once it is older than this many of that timer's intervals: one pass is missed.
-const TIMER_READING_STALE: f64 = 1.5;
 
 struct SeatEntry {
     seat: String,
     project: Option<String>,
     room: Option<String>,
-    role: Option<String>,
-    state: Option<String>,
     session: Option<String>,
     config_home: Option<String>,
-    /// When the record was last written (epoch seconds): the picker's fallback order when no transcript reads.
-    updated: Option<f64>,
 }
 
 struct Scope {
-    open_projects: BTreeSet<String>,
     closed_seats: BTreeSet<String>,
     open_names: BTreeSet<String>,
     closed_names: BTreeSet<String>,
     roots: Vec<String>,
 }
 
-struct FedItem {
-    kind: &'static str,
-    event: String,
-    name: String,
-    at: Option<f64>,
-    bytes: usize,
-    text: String,
-    via: &'static str,
-    cut: bool,
-    elided: usize,
-}
-
-use fleetd_infra::time::now_epoch;
-
 fn regular_meta(path: &Path) -> Option<fs::Metadata> {
     let meta = fs::symlink_metadata(path).ok()?;
     meta.file_type().is_file().then_some(meta)
 }
 
-fn file_mtime(path: &Path) -> Option<f64> {
-    regular_meta(path)?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
-}
-
-/// Left as it is on purpose: this returns a u64 *fingerprint* (mtime combined with len) folded across
-/// several files into one hash, not a file-stamp copy.
-fn meta_stamp(path: &Path) -> Option<u64> {
-    let meta = regular_meta(path)?;
-    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
-    Some(mtime ^ meta.len().rotate_left(17))
-}
-
 type OptBytes = Option<(Arc<[u8]>, bool)>;
-
-fn read_transcript_tail_opt(path: &Path, max_bytes: u64) -> Result<OptBytes, String> {
-    if fleetd_infra::transcript::is_packed(path) {
-        return match fleetd_infra::transcript::tail(path, max_bytes) {
-            Ok((bytes, cut)) => Ok(Some((Arc::from(bytes), cut))),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.to_string()),
-        };
-    }
-    let got = read_opt(path, max_bytes, true)?;
-    if got.as_ref().is_some_and(|(_, cut)| fleetd_infra::transcript::tail_is_packed(path, *cut)) {
-        return match fleetd_infra::transcript::tail(path, max_bytes) {
-            Ok((bytes, cut)) => Ok(Some((Arc::from(bytes), cut))),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.to_string()),
-        };
-    }
-    Ok(got)
-}
 
 fn read_opt(path: &Path, max_bytes: u64, tail: bool) -> Result<OptBytes, String> {
     let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
@@ -147,23 +83,12 @@ fn parse_epoch(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-fn seat_key(seat: &str) -> String {
-    let mapped: String = seat.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
-    let trimmed = mapped.trim_start_matches('.');
-    if trimmed.is_empty() { "_unnamed".into() } else { trimmed.to_owned() }
-}
-
 fn read_seat_records(root: &Path, limits: &ReadLimits) -> Result<(BTreeMap<String, SeatEntry>, u64), String> {
-    let entries = fs::read_dir(root.join("seats")).map_err(|e| {
-        if e.kind() == ErrorKind::NotFound { "not found".into() } else { format!("read failed: {e}") }
+    let paths = crate::backing::record_paths(&root.join("seats"), limits.max_directory_records).map_err(|e| match e {
+        ReadError::NotFound => "not found".to_owned(),
+        ReadError::TooLarge => "source exceeds the configured record bound".into(),
+        e => format!("read failed: {e}"),
     })?;
-    let mut paths = Vec::new();
-    for entry in entries.take(limits.max_directory_records + 1) {
-        let entry = entry.map_err(|e| format!("read failed: {e}"))?;
-        if entry.file_name().to_str().and_then(fleetd_infra::seat_name::record_of).is_some() { paths.push(entry.path()); }
-    }
-    if paths.len() > limits.max_directory_records { return Err("source exceeds the configured record bound".into()); }
-    paths.sort();
     let (mut map, mut total_bytes) = (BTreeMap::new(), 0u64);
     for path in paths {
         let Some((val, bytes)) = read_json_opt(&path, limits.max_json_document_bytes)? else { continue };
@@ -175,11 +100,8 @@ fn read_seat_records(root: &Path, limits: &ReadLimits) -> Result<(BTreeMap<Strin
             seat,
             project: str_field(&val, "project"),
             room: str_field(&val, "room"),
-            role: str_field(&val, "role"),
-            state: str_field(&val, "state").or_else(|| str_field(&val, "status")),
             session: str_field(&val, "session"),
             config_home: str_field(&val, "config_home"),
-            updated: parse_epoch(val.get("updated")),
         });
     }
     Ok((map, total_bytes))
@@ -228,7 +150,7 @@ fn build_scope(root: &Path, global: &Path, limits: &ReadLimits, members: &BTreeM
     open_rooms.extend(opened.iter().cloned());
     if !restricted {
         let open_names = opened.iter().chain(open_rooms.iter()).chain(members.keys()).map(|s| s.to_ascii_lowercase()).collect();
-        return Scope { open_projects: opened, closed_seats: BTreeSet::new(), open_names, closed_names: BTreeSet::new(), roots: Vec::new() };
+        return Scope { closed_seats: BTreeSet::new(), open_names, closed_names: BTreeSet::new(), roots: Vec::new() };
     }
     let closed_projects: BTreeSet<String> = members.values().filter_map(|m| m.project.clone()).filter(|p| !opened.contains(p)).collect();
     let closed_rooms: BTreeSet<String> = members.values().filter(|m| m.project.as_ref().is_some_and(|p| closed_projects.contains(p)))
@@ -243,7 +165,7 @@ fn build_scope(root: &Path, global: &Path, limits: &ReadLimits, members: &BTreeM
         .chain(closed_seats.iter().cloned()).filter(|n| !open_names.contains(n)).collect();
     let mut roots: Vec<String> = closed_names.iter().filter(|r| r.len() >= 5).cloned().collect();
     roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    Scope { open_projects: opened, closed_seats, open_names, closed_names, roots }
+    Scope { closed_seats, open_names, closed_names, roots }
 }
 
 impl Scope {
@@ -308,19 +230,6 @@ impl Scope {
         }).collect::<Vec<_>>().join("\n")
     }
 
-    fn screen_value(&self, mut val: Value) -> Value {
-        fleetd_infra::mask::mask_value(&mut val);
-        self.seal_value(val)
-    }
-
-    fn seal_value(&self, val: Value) -> Value {
-        match val {
-            Value::String(s) if !s.is_empty() => Value::String(self.seal(&mask_emails(&s))),
-            Value::Array(arr) => Value::Array(arr.into_iter().map(|v| self.seal_value(v)).collect()),
-            Value::Object(m) => Value::Object(m.into_iter().map(|(k, v)| (if k.is_empty() { k } else { self.screen(&k) }, self.seal_value(v))).collect()),
-            other => other,
-        }
-    }
 }
 
 fn mask_emails(text: &str) -> String { each_email(text, mask_identity) }
@@ -365,18 +274,6 @@ fn parse_chat_line(line: &str) -> Option<(String, String)> {
     let (sender, _) = line[close + 2..].split_once(": ")?;
     if sender.is_empty() || sender.len() > 80 || sender.contains('\n') { return None; }
     Some((room.to_owned(), sender.to_owned()))
-}
-
-fn elide_hook_command(text: &str) -> Option<(String, String, usize)> {
-    let pos = text.find(" hook error: [")?;
-    let (event, tool) = text[..pos].split_once(':').map_or((&text[..pos], None), |(e, t)| (e, Some(t)));
-    if event.is_empty() || !event.bytes().all(|b| b.is_ascii_alphabetic()) { return None; }
-    if let Some(t) = tool { if t.is_empty() || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return None; } }
-    let open = pos + " hook error: ".len();
-    match text.rfind("]: [fleet ").or_else(|| text.rfind("]: ")) {
-        Some(c) if c >= open => Some((event.to_owned(), format!("{}[hook command elided]{}", &text[..open], &text[c + 1..]), c + 1 - open)),
-        _ => Some((event.to_owned(), format!("{}[hook command and reason not drawn]", &text[..open]), text.len())),
-    }
 }
 
 /// Where an agent's transcript was last found: for which session, and when it was looked for.
@@ -1268,598 +1165,11 @@ pub(crate) fn enrich_said(records: &mut [Value], root: &Path, global: &Path, lim
     }
 }
 
-fn text_of(val: &Value) -> String {
-    match val {
-        Value::Array(arr) => arr.iter().map(|c| {
-            let v = c.get("text").unwrap_or(c);
-            v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())
-        }).collect::<Vec<_>>().join("\n"),
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-fn parse_record(rec: &Value) -> Option<FedItem> {
-    if rec.get("isSidechain").and_then(Value::as_bool) == Some(true) { return None; }
-    let at = parse_epoch(rec.get("timestamp"));
-    let mut item = match rec.get("type").and_then(Value::as_str)? {
-        "attachment" => {
-            let a = rec.get("attachment")?;
-            let atype = a.get("type").and_then(Value::as_str).unwrap_or_default();
-            if atype.starts_with("hook_") {
-                let event = str_field(a, "hookEvent")?;
-                let raw = a.get("content").unwrap_or(&Value::Null);
-                let parsed;
-                let cv = if atype == "hook_additional_context" {
-                    if let Some(s) = raw.as_str().filter(|s| s.starts_with('[')) { parsed = serde_json::from_str::<Value>(s).unwrap_or_else(|_| raw.clone()); &parsed } else { raw }
-                } else { raw };
-                let text = text_of(cv);
-                if text.trim().is_empty() { return None; }
-                let via = if atype == "hook_additional_context" { "hook_additional_context" } else { "hook_attachment" };
-                FedItem { kind: "hook", name: str_field(a, "hookName").unwrap_or_else(|| event.clone()), event, at, bytes: text.len(), text, via, cut: false, elided: 0 }
-            } else if atype == "queued_command" {
-                let t = typed(rec)?;
-                FedItem { kind: if t.is_notice() { "notice" } else { "prompt" }, event: t.mode.unwrap_or_default(), name: "queued mid-turn".into(), at: t.at, bytes: t.text.len(), text: t.text, via: "queued_command", cut: false, elided: 0 }
-            } else { return None }
-        }
-        "system" if rec.get("subtype").and_then(Value::as_str) == Some("stop_hook_summary") => {
-            let errs: Vec<String> = rec.get("hookErrors").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).collect()).unwrap_or_default();
-            if errs.is_empty() && !rec.get("preventedContinuation").and_then(Value::as_bool).unwrap_or(false) { return None; }
-            let text = if !errs.is_empty() { errs.join("\n") } else { str_field(rec, "stopReason").unwrap_or_else(|| "prevented continuation".into()) };
-            FedItem { kind: "hook", event: "Stop".into(), name: "Stop (summary)".into(), at, bytes: text.len(), text, via: "stop_hook_summary", cut: false, elided: 0 }
-        }
-        "user" => {
-            let content = rec.get("message").and_then(|m| m.get("content"))?;
-            if let Some(arr) = content.as_array() {
-                for b in arr {
-                    if b.get("type").and_then(Value::as_str) == Some("tool_result") && b.get("is_error").and_then(Value::as_bool) == Some(true) {
-                        let raw = text_of(b.get("content").unwrap_or(&Value::Null));
-                        if let Some((event, shown, elided)) = elide_hook_command(&raw) {
-                            return Some(FedItem { kind: "hook", name: format!("{event} refusal"), event, at, bytes: raw.len(), text: shown, via: "tool_result", cut: false, elided });
-                        }
-                    }
-                }
-            }
-            let t = typed(rec)?;
-            let (notice, text, okind) = (t.is_notice(), t.text, t.kind);
-            if notice {
-                FedItem { kind: "notice", event: "task-notification".into(), name: "started a turn".into(), at, bytes: text.len(), text, via: "user", cut: false, elided: 0 }
-            } else if text.starts_with("Stop hook feedback") {
-                FedItem { kind: "hook", event: "Stop".into(), name: "Stop feedback".into(), at, bytes: text.len(), text, via: "user", cut: false, elided: 0 }
-            } else {
-                let name = match okind.as_deref() { Some("human") => "a person typed".into(), Some("peer") => "a program typed".into(), Some(k) => k.to_owned(), None => "a prompt".into() };
-                let event = okind.unwrap_or_else(|| if rec.get("isMeta").and_then(Value::as_bool) == Some(true) { "meta".into() } else { "prompt".into() });
-                FedItem { kind: "prompt", event, name, at, bytes: text.len(), text, via: "user", cut: false, elided: 0 }
-            }
-        }
-        _ => return None,
-    };
-    if item.text.len() > ITEM_TEXT_CAP {
-        let mut end = ITEM_TEXT_CAP;
-        while !item.text.is_char_boundary(end) { end -= 1; }
-        item.text.truncate(end);
-        item.cut = true;
-    }
-    Some(item)
-}
-
 fn parse_jsonl_lines(bytes: &[u8], cut: bool) -> impl DoubleEndedIterator<Item = &[u8]> {
     let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
     let mut slice = &bytes[..end];
     if cut { slice = slice.iter().position(|&b| b == b'\n').map_or(&[], |nl| &slice[nl + 1..]); }
     slice.split(|&b| b == b'\n').filter(|l| !l.is_empty())
-}
-
-fn item_json(it: &FedItem, scope: &Scope) -> Value {
-    json!({"event": it.event, "name": it.name, "at": it.at, "bytes": it.bytes, "via": it.via, "cut": it.cut, "elided": it.elided, "text": scope.screen(&it.text)})
-}
-
-fn read_rules(global: &Path, seat: &str, now: f64, limits: &ReadLimits) -> Value {
-    let key = seat_key(seat);
-    let dir = global.join(".state/whisper-fires");
-    let (primary, rotated) = (dir.join(format!("{key}.jsonl")), dir.join(format!("{key}.jsonl.1")));
-    let (since, cap, mut turns, mut fired, mut held, mut cut) = (now - 86_400.0, limits.max_log_read_bytes as u64, Vec::new(), 0usize, 0usize, false);
-    for path in [&rotated, &primary] {
-        match read_opt(path, cap, true) {
-            Ok(Some((bytes, was_cut))) => {
-                // A tail read holds only the log's end: every total below is a floor, and the page says "at least".
-                cut |= was_cut;
-                for line in parse_jsonl_lines(&bytes, was_cut) {
-                    let Ok(row) = serde_json::from_slice::<Value>(line) else { continue };
-                    if row.get("t").and_then(Value::as_f64).is_some_and(|t| t < since) { continue; }
-                    if let Some(f) = row.get("fired").and_then(Value::as_array) { fired += f.len(); }
-                    match row.get("n") {
-                        Some(Value::Object(counts)) => held += counts.values().filter_map(Value::as_u64).map(|n| n as usize).sum::<usize>(),
-                        Some(Value::Number(n)) => held += n.as_u64().unwrap_or(0) as usize,
-                        _ => held += row.get("withheld").and_then(Value::as_object).map(|m| m.values().filter_map(Value::as_array).map(Vec::len).sum::<usize>()).unwrap_or(0),
-                    }
-                    turns.push(row);
-                }
-            }
-            Ok(None) => {}
-            Err(why) => return json!({"label": "Store rules fired and held back", "producer": "hooks:firelog", "state": "unknown", "why": why, "value": null}),
-        }
-    }
-    let keep = turns.len().saturating_sub(4);
-    json!({"label": "Store rules fired and held back", "producer": "hooks:firelog", "state": "ok", "at": now, "value": {"path": primary.display().to_string(), "turns": turns.into_iter().skip(keep).collect::<Vec<_>>(), "fired": fired, "held": held, "at_least": cut}})
-}
-
-fn read_refusals(global: &Path, seat: &str, session: Option<&str>, now: f64, limits: &ReadLimits) -> (Value, Vec<Value>) {
-    let path = global.join(".state/friction.jsonl");
-    let (mut rows, mut read_bytes) = (Vec::new(), 0u64);
-    // The one shared fold (`fleetd_infra::friction::category`) tells a refusal, a bypass and a rewrite apart. Count
-    // each by its own name and show only the refusals under "Refusals": a rewrite — the grep that ran the cheaper way,
-    // nobody stopped — is never folded into the refusal count.
-    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    match read_opt(&path, FRICTION_TAIL.min(limits.max_log_read_bytes as u64), true) {
-        Ok(Some((bytes, cut))) => {
-            read_bytes = bytes.len() as u64;
-            for line in parse_jsonl_lines(&bytes, cut) {
-                let Ok(row) = serde_json::from_slice::<Value>(line) else { continue };
-                if row.get("seat").and_then(Value::as_str) == Some(seat) || (session.is_some() && row.get("session").and_then(Value::as_str) == session) {
-                    let cat = fleetd_infra::friction::category(&row, BYPASS_PREFIX).unwrap_or("unclassified");
-                    *counts.entry(cat).or_default() += 1;
-                    if cat == "refusal" {
-                        rows.push(row);
-                    }
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(why) => return (json!({"label": "Refusals", "producer": "hooks:friction", "state": "unknown", "why": why, "value": null}), Vec::new()),
-    }
-    let keep = rows.len().saturating_sub(6);
-    let recent: Vec<Value> = rows.into_iter().skip(keep).collect();
-    let mut rung_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for r in &recent { if let Some(reason) = str_field(r, "reason") { *rung_counts.entry(reason).or_default() += 1; } }
-    let rungs = rung_counts.into_iter().map(|(name, refused)| json!({"name": name, "refused": refused})).collect();
-    (json!({"label": "Refusals", "producer": "hooks:friction", "state": "ok", "at": now, "value": {"path": path.display().to_string(), "rows": recent, "counts": counts, "read_bytes": read_bytes}}), rungs)
-}
-
-fn freshness(now: f64, at: Option<f64>) -> &'static str {
-    freshness_within(now, at, READING_FRESH_S)
-}
-
-fn freshness_within(now: f64, at: Option<f64>, fresh_s: f64) -> &'static str {
-    match at { None => "unknown", Some(t) if now - t > fresh_s => "stale", Some(_) => "fresh" }
-}
-
-/// How old a reading may be that the timer of the fleet setting `every` writes; None when that interval does not read.
-/// The release follower's state, in the estate the fleet's settings name.
-fn follower_state(global: &Path) -> PathBuf {
-    use fleetd_store::settings::{catalog::Catalog, products::Product};
-    let named = Product::fleet(global, None, Catalog::shipped_fleet_arc()).lookup("release.follow.estate_root", None);
-    let raw = named.and_then(|(v, _)| v.as_str().map(str::to_owned)).unwrap_or_default().replace("{global}", &global.to_string_lossy());
-    fleetd_infra::fabhome::absolute(&raw, std::env::var("HOME").ok().as_deref(), None).join(fleetd_infra::release_flips::STATE)
-}
-
-fn timer_fresh_s(global: &Path, every: &str) -> Option<f64> {
-    use fleetd_store::settings::{catalog::Catalog, products::Product, val};
-    let (value, _) = Product::fleet(global, None, Catalog::shipped_fleet_arc()).lookup(every, None)?;
-    Some(fleetd_infra::time::span_secs(val::to_serde(&value).as_str()?)? * TIMER_READING_STALE)
-}
-
-fn unk_reading(name: &str, verb: String, producer: &str, why: impl Into<String>) -> Value {
-    json!({"name": name, "verb": verb, "producer": producer, "state": "unknown", "freshness": "unknown", "at": null, "text": "", "why": why.into()})
-}
-
-const CAPACITY_VERB: &str = "fleet capacity board";
-const CAPACITY_PRODUCER: &str = "console:capacity";
-
-fn capacity_from_doc(doc: &Value, seat: &str, now: f64, at: Option<f64>) -> Value {
-    match seat_capacity_row(doc, seat) {
-        Ok(Some(r)) => json!({"name": "capacity", "verb": CAPACITY_VERB, "producer": CAPACITY_PRODUCER, "state": "ok", "freshness": freshness(now, at), "at": at, "text": serde_json::to_string_pretty(&r).unwrap_or_default(), "why": null}),
-        Ok(None) => unk_reading("capacity", CAPACITY_VERB.into(), CAPACITY_PRODUCER, "this seat has no row on the capacity board"),
-        Err(why) => unk_reading("capacity", CAPACITY_VERB.into(), CAPACITY_PRODUCER, why),
-    }
-}
-
-fn seat_capacity_row(doc: &Value, seat: &str) -> Result<Option<Value>, &'static str> {
-    let Some(arr) = doc.get("rows").or_else(|| doc.get("seats")).and_then(Value::as_array) else {
-        return Err("capacity snapshot missing rows or seats array");
-    };
-    for item in arr {
-        if item.get("seat").and_then(Value::as_str) == Some(seat) {
-            return Ok(Some(item.clone()));
-        }
-        if let Some(t) = item.as_array().filter(|t| t.first().and_then(Value::as_str) == Some(seat)) {
-            let mut obj = Map::new();
-            obj.insert("seat".into(), Value::String(seat.to_owned()));
-            for (idx, key) in [(1, "project"), (2, "family"), (3, "running"), (4, "cap"), (5, "detail")] {
-                if let Some(v) = t.get(idx) {
-                    obj.insert(key.into(), v.clone());
-                }
-            }
-            if let Some(at) = doc.get("at") {
-                obj.insert("at".into(), at.clone());
-            }
-            return Ok(Some(Value::Object(obj)));
-        }
-    }
-    Ok(None)
-}
-
-fn read_capacity_reading(global: &Path, seat: &str, now: f64, limits: &ReadLimits) -> Value {
-    let cap_path = global.join("capacity.json");
-    match read_json_opt(&cap_path, limits.max_json_document_bytes) {
-        Ok(Some((doc, _))) => return capacity_from_doc(&doc, seat, now, file_mtime(&cap_path)),
-        Err(why) => return unk_reading("capacity", CAPACITY_VERB.into(), CAPACITY_PRODUCER, why),
-        Ok(None) => {}
-    }
-    let lc_path = global.join(".state/lane-capacity.jsonl");
-    match read_opt(&lc_path, limits.max_log_read_bytes as u64, true) {
-        Ok(Some((bytes, cut))) => {
-            let (mut saw_line, mut last) = (false, None);
-            for line in parse_jsonl_lines(&bytes, cut) {
-                saw_line = true;
-                if let Some(v) = serde_json::from_slice::<Value>(line).ok().filter(Value::is_object) {
-                    last = Some(v);
-                }
-            }
-            let Some(doc) = last else {
-                let why = if saw_line { "shape unreadable: lane-capacity tail has no valid JSON object" } else { "capacity snapshot is empty" };
-                return unk_reading("capacity", CAPACITY_VERB.into(), CAPACITY_PRODUCER, why);
-            };
-            let at = parse_epoch(doc.get("at")).or_else(|| file_mtime(&lc_path));
-            capacity_from_doc(&doc, seat, now, at)
-        }
-        Ok(None) => unk_reading("capacity", CAPACITY_VERB.into(), CAPACITY_PRODUCER, "capacity snapshot not found"),
-        Err(why) => unk_reading("capacity", CAPACITY_VERB.into(), CAPACITY_PRODUCER, why),
-    }
-}
-
-fn read_readings(
-    root: &Path,
-    global: &Path,
-    seat: &str,
-    now: f64,
-    limits: &ReadLimits,
-    signing_seats: Option<&Value>,
-) -> (Vec<Value>, Vec<Value>) {
-    let kernel_verb = |name: &str| {
-        let by_seat = KERNEL_READINGS.iter().find(|(n, _)| *n == name).is_some_and(|(_, b)| *b);
-        if by_seat { format!("fleet q {name} --seat {seat}") } else { format!("fleet q {name}") }
-    };
-    let mut off: Vec<Value> = KERNEL_READINGS.iter().map(|&(name, _)| {
-        json!({"name": name, "verb": kernel_verb(name), "why": "no bones kernel bound to this console"})
-    }).collect();
-    off.push(json!({"name": "fab jobs", "verb": "fab job list", "why": "fabd is not bound to this console"}));
-    let mut out = vec![read_capacity_reading(global, seat, now, limits)];
-    let cap = limits.max_json_document_bytes;
-    let score_path = [
-        global.join(".state/score-readings.json"),
-        root.join("score-readings.json"),
-        global.join("score-readings.json"),
-    ]
-    .into_iter()
-    .find(|p| fs::symlink_metadata(p).is_ok())
-    .unwrap_or_else(|| global.join(".state/score-readings.json"));
-    out.push(match read_json_opt(&score_path, cap) {
-        Ok(Some((doc, _))) => match doc.get("metrics").and_then(Value::as_object) {
-            Some(metrics) => {
-                let bad: Vec<&str> = metrics.iter().filter(|(_, s)| !s.get("latest").is_some_and(Value::is_object)).map(|(k, _)| k.as_str()).collect();
-                if !bad.is_empty() {
-                    unk_reading("score", "fab score".into(), "score:refresh", format!("{} has an unreadable metric latest: {}", score_path.display(), bad.join(", ")))
-                } else {
-                    let latest: Map<String, Value> = metrics.iter().map(|(k, s)| (k.clone(), s.get("latest").cloned().unwrap_or(Value::Null))).collect();
-                    let at = file_mtime(&score_path);
-                    let fresh_s = timer_fresh_s(global, "scoreboard.every");
-                    let fresh = fresh_s.map_or("unknown", |s| freshness_within(now, at, s));
-                    json!({"name": "score", "verb": "fab score", "producer": "score:refresh", "state": "ok", "freshness": fresh, "fresh_s": fresh_s, "at": at, "text": serde_json::to_string_pretty(&Value::Object(latest)).unwrap_or_default(), "why": null})
-                }
-            }
-            None => unk_reading("score", "fab score".into(), "score:refresh", "score snapshot missing metrics object"),
-        },
-        Ok(None) => unk_reading("score", "fab score".into(), "score:refresh", "score snapshot not found"),
-        Err(why) => unk_reading("score", "fab score".into(), "score:refresh", why),
-    });
-    let (rf_path, rf_verb) = (follower_state(global), "fleet jobs list");
-    let rf_unk = |why: &str| unk_reading("release follower", rf_verb.into(), "release_follow", why);
-    out.push(match read_json_opt(&rf_path, cap) {
-        // One tick's whole account runs to many KiB: its opening says what it did.
-        Ok(Some((doc, _))) => match doc.get("last").filter(|l| l.is_object()) {
-            Some(last) => {
-                let at = parse_epoch(last.get("at"));
-                let said: String = last.get("said").and_then(Value::as_str).unwrap_or("").chars().take(400).collect();
-                let text = json!({"action": last.get("action"), "at": at, "live": last.get("live"), "candidate": last.get("candidate"), "said": said}).to_string();
-                json!({"name": "release follower", "verb": rf_verb, "producer": "release_follow", "state": "ok", "freshness": freshness(now, at), "at": at, "text": text, "path": rf_path.display().to_string(), "why": null})
-            }
-            None => rf_unk("follow-state.json names no last tick"),
-        },
-        Ok(None) => rf_unk("follow-state.json not found"),
-        Err(why) => rf_unk(&why),
-    });
-    out.push(notary_reading(seat, now, signing_seats));
-    (out, off)
-}
-
-fn notary_reading(seat: &str, now: f64, signing_seats: Option<&Value>) -> Value {
-    let verb = format!("fleet notary status {seat}");
-    let Some(doc) = signing_seats else {
-        return unk_reading("notary", verb, "notary:status", "notary log not bound to this console");
-    };
-    if doc.get("state").and_then(Value::as_str) != Some("ok") {
-        let why = doc
-            .get("why")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("seat notary unread");
-        return unk_reading("notary", verb, "notary:status", why);
-    }
-    let Some(row) = doc
-        .get("rows")
-        .and_then(Value::as_array)
-        .and_then(|rows| rows.iter().find(|r| r.get("seat").and_then(Value::as_str) == Some(seat)))
-    else {
-        return unk_reading("notary", verb, "notary:status", "no notary log for this seat (notary.enabled off on proxy and no hook notary log)");
-    };
-    let rc = row.get("rc").and_then(Value::as_i64);
-    let line = crate::backing::notary_summary_line(row);
-    let at = row
-        .get("status")
-        .and_then(|s| s.get("witnessed_at"))
-        .and_then(Value::as_f64)
-        .or(Some(now));
-    if rc == Some(0) {
-        return json!({
-            "name": "notary",
-            "verb": verb,
-            "producer": "notary:status",
-            "state": "ok",
-            "freshness": freshness(now, at),
-            "at": at,
-            "text": line,
-            "why": null
-        });
-    }
-    let why = if rc == Some(1) || line.contains("ALTERED") {
-        "notary log ALTERED"
-    } else {
-        "notary check did not succeed"
-    };
-    json!({
-        "name": "notary",
-        "verb": verb,
-        "producer": "notary:status",
-        "state": "unknown",
-        "freshness": "unknown",
-        "at": at,
-        "text": line,
-        "why": why
-    })
-}
-
-const HOOK_FRESH_S: f64 = 3600.0;
-
-fn hook_status(now: f64, last_at: Option<f64>, count: usize) -> &'static str {
-    if count == 0 { return "quiet"; }
-    match last_at {
-        Some(t) if now - t <= HOOK_FRESH_S => "fresh",
-        // Older than the fresh window, or undated: neither can prove the seat was fed recently.
-        _ => "stale",
-    }
-}
-
-pub(crate) fn read_page(
-    root: &Path,
-    global: &Path,
-    limits: &ReadLimits,
-    arg: &str,
-    signing_seats: Option<&Value>,
-) -> PageData {
-    let (now, seats_dir) = (now_epoch(), root.join("seats"));
-    let (members, seats_bytes) = match read_seat_records(root, limits) {
-        Ok(got) => got,
-        Err(why) => {
-            let mut data = PageData::unknown(SourceReport::unknown("seat records", &seats_dir, true, why));
-            if !arg.trim().is_empty() { data.facts.insert("seat".into(), Value::String(arg.trim().to_owned())); }
-            return data;
-        }
-    };
-    let scope = build_scope(root, global, limits, &members);
-    let roster: Vec<String> = members.keys().filter(|s| !scope.is_seat_closed(s)).cloned().collect();
-    let (other_seats, open_projects) = (members.len().saturating_sub(roster.len()), scope.open_projects.iter().cloned().collect::<Vec<_>>());
-    let req = arg.trim();
-    let seat = req.to_owned();
-    if seat.is_empty() {
-        let mut picker: Vec<Value> = roster.iter().filter_map(|s| members.get(s)).map(|m| {
-            let fed = find_transcript(m).0.and_then(|p| file_mtime(&p)).or(m.updated);
-            json!({"seat": m.seat, "project": m.project, "role": m.role, "state": m.state, "last_fed": fed})
-        }).collect();
-        picker.sort_by(|a, b| {
-            fn seat_of(v: &Value) -> &str { v.get("seat").and_then(Value::as_str).unwrap_or("") }
-            let key = |v: &Value| v.get("last_fed").and_then(Value::as_f64).map_or((0, 0), |t| (1, t.to_bits()));
-            key(b).cmp(&key(a)).then_with(|| seat_of(a).cmp(seat_of(b)))
-        });
-        let facts = Map::from_iter([
-            ("seat".into(), json!(seat)), ("now".into(), json!(now)), ("seats".into(), json!(roster)),
-            ("other_seats".into(), json!(other_seats)), ("open_projects".into(), json!(open_projects)),
-            ("picker".into(), Value::Array(picker)), ("stream".into(), Value::Null),
-        ]);
-        return PageData::ready(vec![SourceReport::ready("seat records", &seats_dir, true, seats_bytes)], facts);
-    }
-    if !members.contains_key(&seat) {
-        let why = format!("no seat named {seat:?} in the register; pick one below");
-        let mut data = PageData::unknown(SourceReport::unknown("seat records", &seats_dir, true, why));
-        for (k, v) in [("seat", json!(seat)), ("now", json!(now)), ("seats", json!(roster)), ("other_seats", json!(other_seats)), ("open_projects", json!(open_projects)), ("stream", Value::Null)] {
-            data.facts.insert(k.into(), v);
-        }
-        return data;
-    }
-    if scope.is_seat_closed(&seat) {
-        let facts = Map::from_iter([
-            ("seat".into(), json!(seat)), ("now".into(), json!(now)), ("seats".into(), json!(roster)),
-            ("other_seats".into(), json!(other_seats)), ("open_projects".into(), json!(open_projects)),
-            ("stream".into(), Value::Null), ("sealed".into(), json!(true)),
-            ("why".into(), json!("sealed: this seat belongs to a project outside this page's, and this page reads nothing of it")),
-        ]);
-        return PageData { state: "sealed".into(), sources: vec![SourceReport::ready("seat records", &seats_dir, true, seats_bytes)], facts };
-    }
-
-    let entry = &members[&seat];
-    let (transcript, bind_why) = find_transcript(entry);
-    let (mut items, mut read_bytes, mut feed_why) = (Vec::new(), 0u64, None);
-    let mut reports = vec![SourceReport::ready("seat records", &seats_dir, true, seats_bytes)];
-    if let Some(ref tpath) = transcript {
-        match read_transcript_tail_opt(tpath, TAIL_BYTES.min(limits.max_log_read_bytes.max(64 << 10) as u64)) {
-            Ok(Some((bytes, cut))) => {
-                read_bytes = bytes.len() as u64;
-                reports.push(SourceReport::ready("seat transcript", tpath, true, read_bytes));
-                for line in parse_jsonl_lines(&bytes, cut) {
-                    if let Ok(rec) = serde_json::from_slice::<Value>(line) { if let Some(it) = parse_record(&rec) { items.push(it); } }
-                }
-            }
-            Ok(None) => feed_why = Some("transcript vanished before read".into()),
-            Err(why) => { feed_why = Some(format!("the transcript did not read: {why}")); reports.push(SourceReport::unknown("seat transcript", tpath, true, why)); }
-        }
-    }
-
-    let mut by_event: BTreeMap<String, Vec<&FedItem>> = BTreeMap::new();
-    for it in items.iter().filter(|i| i.kind == "hook") { by_event.entry(it.event.clone()).or_default().push(it); }
-    let mut event_order: Vec<String> = HOOK_ORDER.iter().map(|s| (*s).to_owned()).collect();
-    for extra in by_event.keys() { if !HOOK_ORDER.contains(&extra.as_str()) { event_order.push(extra.clone()); } }
-    let hooks: Vec<Value> = event_order.into_iter().map(|ev| {
-        let got = by_event.get(&ev).map(Vec::as_slice).unwrap_or(&[]);
-        let keep = got.len().saturating_sub(2);
-        json!({"event": ev, "count": got.len(), "bytes": got.iter().map(|i| i.bytes).sum::<usize>(), "last_at": got.last().and_then(|i| i.at), "status": hook_status(now, got.last().and_then(|i| i.at), got.len()), "items": got[keep..].iter().map(|i| item_json(i, &scope)).collect::<Vec<_>>()})
-    }).collect();
-    let take_kind = |kind: &str, max: usize| -> Vec<Value> {
-        let all: Vec<&FedItem> = items.iter().filter(|i| i.kind == kind).collect();
-        all[all.len().saturating_sub(max)..].iter().map(|i| item_json(i, &scope)).collect()
-    };
-    let mut chat = Vec::new();
-    for it in items.iter().filter(|i| i.kind == "hook") {
-        for line in it.text.split('\n') {
-            let Some((room, sender)) = parse_chat_line(line) else { continue };
-            if !scope.row_open(&room, &sender) || scope.seals(line) {
-                chat.push(json!({"at": it.at, "bytes": line.len(), "sealed": true, "text": SEALED_ROW}));
-            } else {
-                chat.push(json!({"at": it.at, "wake": format!("{} ({})", it.name, it.event), "room": room, "sender": sender, "bytes": line.len(), "text": scope.screen(line)}));
-            }
-        }
-    }
-    if chat.len() > 12 { chat.drain(..chat.len() - 12); }
-    let spawn = items.iter().rev().find(|i| i.kind == "hook" && i.name == "PreToolUse:Agent" && i.via == "hook_additional_context").map(|i| item_json(i, &scope));
-    let rules = read_rules(global, &seat, now, limits);
-    let (refusals, rungs) = read_refusals(global, &seat, entry.session.as_deref(), now, limits);
-    let (readings, readings_off) = read_readings(root, global, &seat, now, limits, signing_seats);
-    let state_rec = json!({"label": "State line", "producer": "hooks:whisper", "state": "unknown", "why": "no bones kernel bound to this console", "value": null, "parts": []});
-    let facts = Map::from_iter([
-        ("seat".into(), json!(seat)), ("now".into(), json!(now)), ("seats".into(), json!(roster)),
-        ("other_seats".into(), json!(other_seats)), ("open_projects".into(), json!(open_projects)),
-        ("project".into(), json!(entry.project)), ("sealed".into(), json!(false)),
-        ("stream".into(), json!(format!("/sensors/{}?stream=1", crate::pages_b2::qenc(&seat)))),
-        ("binding".into(), json!({"session": entry.session, "transcript": transcript.as_ref().map(|p| p.display().to_string()), "why": bind_why})),
-        ("feed".into(), json!({"read_bytes": read_bytes, "read_at": now, "items_held": items.len(), "tail_bytes": TAIL_BYTES, "last_fed": transcript.as_ref().and_then(|p| file_mtime(p)), "why": feed_why})),
-        ("hooks".into(), Value::Array(hooks)), ("notices".into(), Value::Array(take_kind("notice", 5))),
-        ("prompts".into(), Value::Array(take_kind("prompt", 3))), ("chat".into(), Value::Array(chat)),
-        ("spawn".into(), spawn.unwrap_or(Value::Null)),
-        ("records".into(), json!({"state": state_rec, "rules": rules, "refusals": refusals, "rungs": rungs})),
-        ("readings".into(), Value::Array(readings)), ("readings_off".into(), Value::Array(readings_off)),
-    ]);
-    let screened = match scope.screen_value(Value::Object(facts)) { Value::Object(m) => m, _ => Map::new() };
-    PageData::ready(reports, screened)
-}
-
-pub(crate) fn generation(root: &Path, global: &Path, limits: &ReadLimits, seat: &str) -> Option<u64> {
-    let clean = seat.trim();
-    if !fleetd_seats::record::valid_name(clean) { return None; }
-    let mut stamp = meta_stamp(&root.join("seats").join(format!("{clean}.json")))?;
-    let (members, _) = read_seat_records(root, limits).ok()?;
-    let scope = build_scope(root, global, limits, &members);
-    if scope.is_seat_closed(clean) { return None; }
-    if let Some((Some(tpath), _)) = members.get(clean).map(find_transcript) {
-        if let Some(ts) = meta_stamp(&tpath) { stamp = stamp.wrapping_mul(31).wrapping_add(ts); }
-    }
-    for path in [
-        global.join(".state/whisper-fires").join(format!("{}.jsonl", seat_key(clean))),
-        global.join(".state/friction.jsonl"),
-    ] {
-        if let Some(ps) = meta_stamp(&path) { stamp = stamp.wrapping_mul(31).wrapping_add(ps); }
-    }
-    Some(stamp)
-}
-
-#[cfg(test)]
-mod packed_tests {
-    use super::*;
-
-    fn stored_frame(bytes: &[u8]) -> Vec<u8> {
-        let head = (u32::try_from(bytes.len()).unwrap() << 3 | 1).to_le_bytes();
-        [&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38], &head[..3], bytes].concat()
-    }
-
-    #[test]
-    fn read_page_reads_packed_and_joined_transcripts() {
-        let root = std::env::temp_dir().join(format!("fleet-console-sensors-packed-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let global = root.join("global");
-        let cfg = root.join("cfg");
-        let proj = cfg.join("projects/-w");
-        fs::create_dir_all(root.join("seats")).unwrap();
-        fs::create_dir_all(&global).unwrap();
-        fs::create_dir_all(&proj).unwrap();
-
-        let sid = "11111111-2222-4333-8444-555555555555";
-        fs::write(
-            root.join("seats/alpha.json"),
-            json!({"seat": "alpha", "project": "demo", "session": sid, "config_home": cfg.to_string_lossy()}).to_string(),
-        ).unwrap();
-        let line1 = "{\"type\":\"user\",\"origin\":{\"kind\":\"human\"},\"timestamp\":\"2026-12-22T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hold the gate open\"}}\n";
-        let packed = proj.join(format!("{sid}.jsonl.zst"));
-        fs::write(&packed, stored_frame(line1.as_bytes())).unwrap();
-
-        let limits = ReadLimits::from_settings(&crate::settings::ConsoleSettings::default());
-        let page = read_page(&root, &global, &limits, "alpha", None);
-        assert!(page.facts["binding"]["why"].is_null(), "packed transcript must bind: {:?}", page.facts["binding"]);
-        let prompts: Vec<&str> = page.facts["prompts"].as_array().unwrap().iter().filter_map(|p| p["text"].as_str()).collect();
-        assert!(prompts.contains(&"hold the gate open"), "packed prompt missing: {prompts:?}");
-
-        // Joined: a short plain file written after packing must keep the packed prompt too.
-        let line2 = "{\"type\":\"user\",\"origin\":{\"kind\":\"human\"},\"timestamp\":\"2026-12-22T10:05:00Z\",\"message\":{\"role\":\"user\",\"content\":\"second human prompt\"}}\n";
-        fs::write(proj.join(format!("{sid}.jsonl")), line2).unwrap();
-        let page2 = read_page(&root, &global, &limits, "alpha", None);
-        let prompts2: Vec<&str> = page2.facts["prompts"].as_array().unwrap().iter().filter_map(|p| p["text"].as_str()).collect();
-        assert!(
-            prompts2.contains(&"hold the gate open") && prompts2.contains(&"second human prompt"),
-            "joined prompts missing: {prompts2:?}"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// The fault: the seat page's "Refusals" channel folded every friction row into one count, so a rewrite — the grep
-    /// that ran the cheaper way, nobody stopped — was labelled a refusal. The shared fold
-    /// (`fleetd_infra::friction::category`) tells them apart; this fixture holds one refusal, one bypass and one
-    /// rewrite and requires three separate counts of one, never folded into one (a test that passes when all three are
-    /// folded proves nothing).
-    #[test]
-    fn read_refusals_keeps_a_refusal_a_bypass_and_a_rewrite_separate() {
-        let root = std::env::temp_dir().join(format!("fleet-console-sensors-refusal-fold-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let global = root.join("global");
-        fs::create_dir_all(global.join(".state")).unwrap();
-        let lines = [
-            // A real refusal: a guard stopped the seat (no kind, a reason that is not a bypass).
-            json!({"ts": "2026-12-24T00:00:01Z", "guard": "argv-guard", "seat": "lead-seat", "session": "s", "reason": "PreToolUse:Bash:hub-cost", "why": "a real refusal"}),
-            // A declared bypass: the seat skipped a rung on purpose.
-            json!({"ts": "2026-12-24T00:00:02Z", "guard": "argv-guard", "seat": "lead-seat", "session": "s", "reason": "bypass:FAB_DOCREF_SKIP"}),
-            // A rewrite: the grep ran the cheaper way, nobody was stopped.
-            json!({"ts": "2026-12-24T00:00:03Z", "guard": "argv-guard", "seat": "lead-seat", "session": "s", "reason": "bypass:rewrite.hub-cost", "kind": "rewrite"}),
-        ];
-        let doc = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
-        fs::write(global.join(".state/friction.jsonl"), doc).unwrap();
-        let limits = ReadLimits::from_settings(&crate::settings::ConsoleSettings::default());
-        let (refusals, _rungs) = read_refusals(&global, "lead-seat", None, 0.0, &limits);
-        let counts = &refusals["value"]["counts"];
-        assert_eq!(counts["refusal"], 1, "the real refusal is one refusal, not folded with the rest: {refusals}");
-        assert_eq!(counts["bypass"], 1, "a bypass is a bypass, never a refusal: {refusals}");
-        assert_eq!(counts["rewrite"], 1, "a rewrite is a rewrite, never a refusal: {refusals}");
-        let rows = refusals["value"]["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 1, "only the real refusal is shown as a refusal row: {rows:?}");
-        assert_eq!(rows[0]["why"], "a real refusal");
-        let _ = fs::remove_dir_all(&root);
-    }
 }
 
 #[cfg(test)]
@@ -1870,7 +1180,7 @@ mod asked_speaker_tests {
     /// own word; the machine rows a notice never reach the turns at all.
     #[test]
     fn a_turn_carries_the_kind_the_transcript_names() {
-        let scope = Scope { open_projects: BTreeSet::new(), closed_seats: BTreeSet::new(), open_names: BTreeSet::new(), closed_names: BTreeSet::new(), roots: Vec::new() };
+        let scope = Scope { closed_seats: BTreeSet::new(), open_names: BTreeSet::new(), closed_names: BTreeSet::new(), roots: Vec::new() };
         let rec = |origin: Value, text: &str| json!({"type": "user", "timestamp": "2026-12-24T10:00:00Z", "origin": origin, "message": {"role": "user", "content": text}});
         let bytes = [
             rec(json!({"kind": "human"}), "and the exchange?").to_string(),
@@ -1896,7 +1206,7 @@ mod asked_speaker_tests {
     /// lane, nor one that came with a picture.
     #[test]
     fn words_typed_while_it_works_and_words_with_a_picture_are_not_lost() {
-        let scope = Scope { open_projects: BTreeSet::new(), closed_seats: BTreeSet::new(), open_names: BTreeSet::new(), closed_names: BTreeSet::new(), roots: Vec::new() };
+        let scope = Scope { closed_seats: BTreeSet::new(), open_names: BTreeSet::new(), closed_names: BTreeSet::new(), roots: Vec::new() };
         let queued = |kind: &str, mode: &str, prompt: Value| json!({"type": "attachment", "timestamp": "2026-12-24T10:00:01Z", "attachment": {"type": "queued_command", "prompt": prompt, "commandMode": mode, "origin": {"kind": kind}}}).to_string();
         let picture = json!([{"type": "text", "text": "look at this"}, {"type": "image", "source": {"data": "AAAA"}}]);
         let bytes = [

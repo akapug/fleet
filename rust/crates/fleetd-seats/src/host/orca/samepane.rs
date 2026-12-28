@@ -33,6 +33,15 @@ pub(super) struct SamePane {
     typed: Vec<Regex>,
 }
 
+/// Shell prompt regexes matched at the start of a line to detect typed, unsent shell commands.
+const SHELL_PROMPTS: [&str; 5] = [
+    r"(?:.*\s)?[$%#❯]",
+    r"(?:.*\s)?[\w.@-]+@[\w.-]+:[^$#%]*[$#%]",
+    r"(?:.*\s)?\[[^\]]*\][$#%]",
+    r"[A-Za-z][\w.-]*[$#%]",
+    r"[\w.-]+@[\w.-]+ [^>]*>",
+];
+
 impl SamePane {
     pub(super) fn read(settings: &dyn Settings) -> Self {
         SamePane {
@@ -40,8 +49,7 @@ impl SamePane {
             // A setting that does not read closes nothing.
             close_dead_tabs: settings.text("seats.orca_dead_tabs").is_ok_and(|w| w == "close"),
             poll_s: settings.number("seats.start_confirm_poll_s").ok().filter(|s| *s > 0.0).unwrap_or(POLL_S_DEFAULT),
-            // A prompt that does not compile is one nobody listed.
-            typed: settings.words("seats.shell_prompts").unwrap_or_default().iter().filter_map(|p| python(&format!("^(?:{p}) {{1,2}}\\S")).ok()).collect(),
+            typed: SHELL_PROMPTS.iter().filter_map(|p| python(&format!("^(?:{p}) {{1,2}}\\S")).ok()).collect(),
         }
     }
 }

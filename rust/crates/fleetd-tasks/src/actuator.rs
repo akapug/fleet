@@ -98,18 +98,6 @@ fn refused_answer(r: &Refused) -> Value {
     err_answer(r.state, r.why.as_str())
 }
 
-fn stamped_map(val: &Value, key: &str) -> Map<String, Value> {
-    let mut out = Map::new();
-    for (k, v) in val.as_object().into_iter().flatten() {
-        if let Some(m) = v.as_object() {
-            let mut item = m.clone();
-            item.insert(key.into(), Value::String(k.clone()));
-            out.insert(k.clone(), Value::Object(item));
-        }
-    }
-    out
-}
-
 fn fields(mut a: Value, extra: Value) -> Value {
     if let (Some(m), Value::Object(f)) = (a.as_object_mut(), extra) {
         for (k, v) in f {
@@ -221,14 +209,6 @@ impl Actuator {
         effect: impl Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static,
     ) -> Actuator {
         self.effect = Some(Box::new(effect));
-        self
-    }
-
-    pub fn record(
-        mut self,
-        record: impl Fn(&str, &str, &str, &Value) -> Result<Value, String> + Send + Sync + 'static,
-    ) -> Actuator {
-        self.record = Some(Box::new(record));
         self
     }
 
@@ -507,21 +487,6 @@ impl Actuator {
         Ok((lease_count, lease_iid, receipt_count, receipt_iid))
     }
 
-    pub fn peek(&self) -> Value {
-        let got = (|| -> Result<Value, Refused> {
-            let doc = self.read_evidence(false)?;
-            let store = self.store.doc_summary()?;
-            Ok(json!({
-                "state": "OK",
-                "why": Value::Null,
-                "rows": stamped_map(&doc["rows"], "id"),
-                "seats": stamped_map(&doc["seats"], "name"),
-                "active": active_leases(&store),
-            }))
-        })();
-        got.unwrap_or_else(|r| refused_answer(&r))
-    }
-
     pub fn status(&self, seat: &str, limit: Option<u64>) -> Value {
         if seat.is_empty() {
             return err_answer("FAIL", "handoff status needs a caller seat or --seat NAME");
@@ -720,7 +685,20 @@ impl Actuator {
             let payload = json!({"action": "park", "seat": seat, "seat_rev": seat_rev,
                                  "policy_rev": snap["policy_rev"], "mode": mode, "trust": live.trust});
             if mode == "propose" {
-                let rid = record(doc, &payload, "proposed", None, None)?;
+                // One standing proposal per seat and state: the policy revision in the payload moves with every
+                // settings change, so it alone never writes another.
+                let mut rows: Vec<&str> = snap["rows"].as_object().into_iter().flatten()
+                    .filter(|(_, row)| row["owner"].as_str() == Some(seat)).map(|(id, _)| id.as_str()).collect();
+                rows.sort_unstable();
+                let held = json!({ "rows": rows });
+                let standing = table(doc, "receipts").into_iter().flatten().find(|(_, r)| {
+                    r["state"] == "proposed" && r["payload"]["action"] == "park" && r["payload"]["seat"] == seat
+                        && r["payload"]["seat_rev"] == seat_rev && r["before"] == held
+                }).map(|(rid, _)| rid.clone());
+                let rid = match standing {
+                    Some(rid) => rid,
+                    None => record(doc, &payload, "proposed", Some(&held), None)?,
+                };
                 return Ok((
                     (fields(answer("proposed"), json!({"receipt_id": rid, "apply": format!("fleet park-handoff --seat {seat} --apply")})), None),
                     true,
@@ -2311,13 +2289,36 @@ fn row_block_map_in(
             }));
         }
     }
+    let found = match block_words(row, global, archives) {
+        Ok((archived_events, extra)) => fleetd_bones::row_block::active_row_block(row, &archived_events, |by| {
+            fleetd_bones::row_block::is_row_owner_or_extra(row, by, &extra)
+        }),
+        Err(why) => return Ok(Some((why, true))),
+    };
+    Ok(found.map(|reason| (format!("blocked: {reason}"), false)))
+}
+
+/// The `BLOCKED:` words that stand on `row`, with their author and time, by the reading [`row_block_map_at`] takes.
+pub(crate) fn word_block(row: &Map<String, Value>, global: &Path) -> Result<Option<fleetd_bones::row_block::ActiveBlock>, String> {
+    let (archived_events, extra) = block_words(row, Some(global), crate::archive::home_dir)?;
+    Ok(fleetd_bones::row_block::active_block(row, &archived_events, |by| {
+        fleetd_bones::row_block::is_row_owner_or_extra(row, by, &extra)
+    }))
+}
+
+/// The archived block signals of `row`, and who beside its owner may lift a block. Err: an archive did not read.
+fn block_words(
+    row: &Map<String, Value>,
+    global: Option<&Path>,
+    archives: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(Vec<fleetd_bones::row_block::CommentEvent>, Vec<String>), String> {
     let archives_dir = archives();
     let archived_events = if row.get("comment_archives").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
         let as_value = Value::Object(row.clone());
         match archives_dir.as_deref().ok_or_else(String::new).and_then(|dir| crate::archive::archived_block_events(&as_value, dir)) {
             Ok(events) => events,
-            Err(why) if why.is_empty() => return Ok(Some(("task comment archives unread: no fab home is named".into(), true))),
-            Err(why) => return Ok(Some((format!("task comment archives unread: {why}"), true))),
+            Err(why) if why.is_empty() => return Err("task comment archives unread: no fab home is named".into()),
+            Err(why) => return Err(format!("task comment archives unread: {why}")),
         }
     } else {
         Vec::new()
@@ -2331,11 +2332,7 @@ fn row_block_map_in(
         }
     };
     let project = row.get("project").or_else(|| row.get("about")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let extra = unblock_authority(global_root, project);
-    let found = fleetd_bones::row_block::active_row_block(row, &archived_events, |by| {
-        fleetd_bones::row_block::is_row_owner_or_extra(row, by, &extra)
-    });
-    Ok(found.map(|reason| (format!("blocked: {reason}"), false)))
+    Ok((archived_events, unblock_authority(global_root, project)))
 }
 
 #[derive(Clone, Default)]
@@ -2403,16 +2400,84 @@ pub(crate) fn unblock_authority(root: Option<&Path>, project: Option<&str>) -> V
     let entry = guard.get_mut(root).expect("just inserted");
     allowed.extend(entry.base_allowed.iter().cloned());
     if let Some(proj) = project {
-        let lead = entry.project_leads.entry(proj.to_owned()).or_insert_with(|| {
-            let st = crate::settings::Settings::load(root).ok()?;
-            let pop = crate::lanes::projects(root).ok()?;
-            crate::lanes::lead_of(root, proj, &pop, &st.lanes).ok()
-        });
-        if let Some(lead) = lead.as_ref() {
-            allowed.push(lead.clone());
+        if let Some(lead) = cached_project_lead(root, entry, proj) {
+            allowed.push(lead);
         }
     }
     allowed
+}
+
+fn cached_project_lead(root: &Path, entry: &mut UnblockCacheEntry, proj: &str) -> Option<String> {
+    entry
+        .project_leads
+        .entry(proj.to_owned())
+        .or_insert_with(|| {
+            let st = crate::settings::Settings::load(root).ok()?;
+            let pop = crate::lanes::projects(root).ok()?;
+            crate::lanes::lead_of(root, proj, &pop, &st.lanes).ok().or_else(|| {
+                let key = crate::custodyserve::project_key(root, Some(proj))?;
+                (key != proj).then(|| crate::lanes::lead_of(root, &key, &pop, &st.lanes).ok()).flatten()
+            })
+        })
+        .clone()
+}
+
+/// Authored project lead for `project` under `root`, cached per `FileStamp` alongside [`unblock_authority`].
+pub(crate) fn project_lead(root: &Path, project: Option<&str>) -> Option<String> {
+    let proj = project.map(str::trim).filter(|p| !p.is_empty())?;
+    let reg_stamp = fleetd_infra::filecache::FileStamp::of_file(&root.join("registry.json"));
+    let set_stamp = fleetd_infra::filecache::FileStamp::of_file(&root.join("settings.json"));
+    let authored_stamp = fleetd_infra::filecache::FileStamp::of_file(&fleetd_seats::team::authored_path(root));
+    if reg_stamp.is_none() && set_stamp.is_none() && authored_stamp.is_none() {
+        return None;
+    }
+    let mut guard = unblock_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fresh = guard
+        .get(root)
+        .is_some_and(|e| e.reg_stamp == reg_stamp && e.set_stamp == set_stamp && e.authored_stamp == authored_stamp);
+    if !fresh {
+        if guard.len() >= UNBLOCK_CACHE_MAX && !guard.contains_key(root) {
+            guard.clear();
+        }
+        let mut base = fleetd_seats::wake::rest::owner_names(root);
+        if let Ok(st) = crate::settings::Settings::load(root) {
+            if !st.integrator_seat.trim().is_empty() {
+                base.push(st.integrator_seat.trim().to_owned());
+            }
+        }
+        guard.insert(
+            root.to_path_buf(),
+            UnblockCacheEntry {
+                reg_stamp,
+                set_stamp,
+                authored_stamp,
+                base_allowed: base,
+                project_leads: std::collections::HashMap::new(),
+            },
+        );
+    }
+    let entry = guard.get_mut(root).expect("just inserted");
+    cached_project_lead(root, entry, proj)
+}
+
+/// Whether `by` is the authored project lead for `project` under `root`.
+pub fn is_project_lead(root: &Path, project: Option<&str>, by: &str) -> bool {
+    let actor = by.trim();
+    !actor.is_empty()
+        && project_lead(root, project).is_some_and(|lead| lead.trim().eq_ignore_ascii_case(actor))
+}
+
+/// Rename-aware [`is_project_lead`], matching `seat_aliases` via `fleetd_bones::seat_passes::lifecycle::same_seat`.
+pub fn is_project_lead_with_aliases(
+    root: &Path,
+    project: Option<&str>,
+    by: &str,
+    seat_aliases: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let actor = by.trim();
+    !actor.is_empty()
+        && project_lead(root, project)
+            .is_some_and(|lead| fleetd_bones::seat_passes::lifecycle::same_seat(actor, &lead, seat_aliases))
 }
 
 /// Whether `by` is an authorized lead/integrator/human-owner unblocker for `project` under `root`.
@@ -3010,8 +3075,11 @@ mod work_status_tests {
         });
         assert_eq!(
             read(&by_stranger),
-            Some(("blocked: waiting on release".into(), false)),
-            "non-owner non-lead UNBLOCKED: must not lift block"
+            Some((
+                "blocked: waiting on release. An UNBLOCKED by random-peer was not accepted: only the row's owner, its lead, its project's lead, the integrator, or the owner may lift it.".into(),
+                false
+            )),
+            "non-owner non-lead UNBLOCKED: must not lift block, and the row names who may say it (task/25934 item (hh))"
         );
 
         // Re-blocked after UNBLOCKED: holds again.

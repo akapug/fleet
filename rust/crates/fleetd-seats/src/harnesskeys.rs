@@ -27,8 +27,8 @@ pub const REST_KEY: &str = "skills.rest_listing";
 pub const RENDERED_RESTS: [&str; 2] = ["name-only", "user-invocable-only"];
 /// Claude Code's per-skill listing states (settings.json `skillOverrides`, 2.1.319).
 pub const LISTING_STATES: [&str; 4] = ["on", "name-only", "user-invocable-only", "off"];
-pub const BUNDLED_KEY: &str = "seatconfig.skill_listing_bundled_chars";
-pub const HEADROOM_KEY: &str = "seatconfig.skill_listing_headroom";
+pub const SKILL_LISTING_BUNDLED_CHARS: i64 = 9000;
+pub const SKILL_LISTING_HEADROOM: f64 = 1.25;
 pub const BUDGET_KEY: &str = "skillListingBudgetFraction";
 pub const OVERRIDES_KEY: &str = "skillOverrides";
 /// The window a home declaring no `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS` runs (Claude Code 2.1.322 `fFr=200000`).
@@ -115,12 +115,15 @@ impl Want {
             Some(_) if !LISTING_STATES.contains(&rest.as_str()) => {
                 want.notes.push(format!("skill listing left as it is: {REST_KEY} must be one of {}, not {rest:?}", LISTING_STATES.join(", ")));
             }
-            Some(hub) => match (settings.get(BUNDLED_KEY).and_then(Value::as_i64), settings.get(HEADROOM_KEY).and_then(Value::as_f64)) {
-                (Some(bundled), Some(headroom)) if bundled >= 0 && headroom > 0.0 => {
-                    want.listing = Some(Listing { hub, front: words(settings, FRONT_KEY).into_iter().collect(), rest, bundled, headroom });
-                }
-                _ => want.notes.push(format!("skill listing left as it is: {BUNDLED_KEY} or {HEADROOM_KEY} does not read")),
-            },
+            Some(hub) => {
+                want.listing = Some(Listing {
+                    hub,
+                    front: words(settings, FRONT_KEY).into_iter().collect(),
+                    rest,
+                    bundled: SKILL_LISTING_BUNDLED_CHARS,
+                    headroom: SKILL_LISTING_HEADROOM,
+                });
+            }
         }
         want
     }

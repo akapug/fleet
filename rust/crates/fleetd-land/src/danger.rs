@@ -76,7 +76,8 @@ pub fn first_match<'a>(patterns: &[Pattern], paths: &'a BTreeSet<String>) -> Opt
 /// The paths that ALWAYS stay read-first even when `dangers_mode` is `flag`:
 /// the self-guard list itself (`danger.rs`), the end-to-end guard test that protects the door,
 /// veto list, and KEEP/TAKE OUT buttons (`owner_veto_door_e2e.rs`), and any path on the door/button
-/// surface whose 1-line fault plant is not caught by that test (`project.rs`, `console_press.js`).
+/// surface whose 1-line fault plant is not caught by that test (`project.rs`, `console_press.js`), and the script
+/// that chooses the door's checks (`scripts/land-secrets-check`).
 ///
 /// Every other file on the door/veto/button surface (`enter.rs`, `kinds.rs`, `desk.rs`, `lands.rs`,
 /// `right.rs`, `stand.rs`, `next.rs`, `duty.rs`, `engine_lands.rs`, `work_page.rs`, `veto.rs`,
@@ -88,6 +89,7 @@ const SELF_GUARD_PATHS: &[&str] = &[
     "rust/crates/fleetd-land/src/project.rs",
     "rust/crates/fleetd-console/assets/console_press.js",
     "rust/crates/fleetd-front/tests/owner_veto_door_e2e.rs",
+    "scripts/land-secrets-check",
 ];
 
 /// Whether `path` is part of the door, its veto list, or its two buttons.
@@ -421,6 +423,7 @@ mod self_guard_tests {
             "rust/crates/fleetd-land/src/project.rs",
             "rust/crates/fleetd-console/assets/console_press.js",
             "rust/crates/fleetd-front/tests/owner_veto_door_e2e.rs",
+            "scripts/land-secrets-check",
         ] {
             assert!(is_self_guard_path(kept), "expected kept self-guard path: {kept}");
         }
@@ -446,6 +449,6 @@ mod self_guard_tests {
         ] {
             assert!(!is_self_guard_path(removed), "removed path must not stay in SELF_GUARD_PATHS: {removed}");
         }
-        assert_eq!(SELF_GUARD_PATHS.len(), 4);
+        assert_eq!(SELF_GUARD_PATHS.len(), 5);
     }
 }

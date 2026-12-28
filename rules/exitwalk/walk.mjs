@@ -528,7 +528,8 @@ const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.arg
 if (isMain) {
   const { rows, dead, uncovered, ok } = await walk({ includeFixture: INCLUDE_FIXTURE });
   if (AS_JSON) {
-    console.log(JSON.stringify({ rows, dead: dead.map((r) => r.rule), uncovered, ok }, null, 1));
+    // Into a pipe the write goes on after the call, and process.exit below would cut it: the report is awaited.
+    await new Promise((done) => process.stdout.write(JSON.stringify({ rows, dead: dead.map((r) => r.rule), uncovered, ok }, null, 1) + "\n", done));
   } else {
     for (const r of rows) {
       const detail = r.reason ?? (r.exits.length

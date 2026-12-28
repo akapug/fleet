@@ -142,7 +142,7 @@ pub struct Place {
     cv_exe: String,
     /// `(dev, ino, size)` of the source when the verb ran.
     bound: (u64, u64, u64),
-    /// `compaction.fold_handoff_max_bytes`: the most the seat may append while the fold is built.
+    /// The most the seat may append while the fold is built (8 MiB).
     cap: u64,
 }
 

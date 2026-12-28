@@ -7,16 +7,12 @@
 //! whose move it is. The rows are the record (a sealed `meld-stall` fact plus one ask per
 //! woken seat), so a restart reads its typed epoch/count and neither repeats nor forgets one.
 //!
-//! A seat whose registry record names a role in `meeting.stall_skip_roles` (a representative: it takes only its own
+//! A seat whose registry record names a role in `STALL_SKIP_ROLES` (a representative: it takes only its own
 //! person's work), or whose `seats.role_traits` answer `offers:off` (it takes no work fleet routes to it), is never
 //! invited; the row then says so.
 //!
-//! The same pass reveals a converge meld's blind round when its entry window passes (parts/converge.py `look`), and
-//! ends a rapid meld (door::rapid `look`) that passed its time bound with no party waiting to see it: a room written
-//! or due is also looked at for that, and its time bound is its due time, so the meld's one end record is written even
-//! when every party has gone. Standing rooms hold rapid melds too, though they hold no meeting epochs.
+//! The same pass reveals a converge meld's blind round when its entry window passes (parts/converge.py `look`).
 
-use super::rapid;
 use super::*;
 use crate::beaconcensus::SeatSide;
 use crate::postop::{Caller, Poster};
@@ -24,14 +20,15 @@ use crate::settings::Settings;
 use crate::wait::WakePlane;
 use std::collections::BTreeMap;
 
-pub const LOOK_MAX: &str = "meeting.stall_look_max_s";
+const STALL_LOOK_MAX_S: f64 = 60.0;
 const SLOTS_PREFIX: &str = "stopguard-slots-";
 const SLOTS_VERSION: i64 = 1;
 const SLOTS_FRESH: &str = "stopguard.slots_memo_s";
-const SLOTS_FRESH_DEFAULT: f64 = 300.0;
 const WAKES: &str = "meeting.stall_wakes";
-const REWAKE: &str = "meeting.stall_rewake_m";
-const SKIP_ROLES: &str = "meeting.stall_skip_roles";
+/// Minutes between stalled-meeting re-wakes.
+const STALL_REWAKE_M: i64 = 30;
+/// Seat roles skipped by stall wakes (representatives take only their own person's work).
+const STALL_SKIP_ROLES: &[&str] = &["representative"];
 /// The projects whose rows are fleet's own: their seats are one team (the planner's key, its default here).
 const FLEET_PROJECTS: &str = "follow.ledger_seat_projects";
 const FLEET_PROJECTS_DEFAULT: [&str; 3] = ["fleet", "arc", "fabric"];
@@ -52,9 +49,8 @@ fn hours_said(room: &Room, epoch: i64, now: i64) -> (Option<i64>, Option<i64>) {
     (passed.into_iter().max(), ahead.into_iter().min())
 }
 
-fn cap(settings: &Settings) -> f64 {
-    let c = settings.number(LOOK_MAX);
-    if c > 0.0 { c } else { 60.0 }
+fn cap(_settings: &Settings) -> f64 {
+    STALL_LOOK_MAX_S
 }
 
 /// `free_seats`: [(seat, memo)] with free slots in a fresh memo, freest first; (memos, why none) when none can be read.
@@ -68,7 +64,7 @@ fn free_seats(store: &ChatStore, settings: &Settings, now: f64) -> (Vec<(String,
         .filter(|n| n.starts_with(SLOTS_PREFIX) && n.ends_with(".json"))
         .collect();
     names.sort();
-    let window = settings.foreign(SLOTS_FRESH).and_then(|v| v.as_f64()).unwrap_or(SLOTS_FRESH_DEFAULT);
+    let window = settings.number(SLOTS_FRESH);
     let mut out: Vec<(String, Value)> = Vec::new();
     for name in names {
         let path = dir.join(&name);
@@ -105,8 +101,8 @@ fn team_norms(settings: &Settings) -> meeting::Norms {
     meeting::Norms {
         style: Some(settings.text(meeting::STYLE)),
         stall_m: Some(settings.int(meeting::STALL)),
-        abandon_h: Some(settings.int(meeting::ABANDON)),
-        quote: Some(settings.flag(meeting::QUOTE)),
+        abandon_h: Some(meeting::ABANDON_AFTER_H),
+        quote: Some(meeting::QUOTE_RULE),
         ..meeting::Norms::default()
     }
 }
@@ -134,6 +130,7 @@ fn life_of(
     seed: &str,
     convener: &str,
     invited: &[String],
+    left: &BTreeSet<String>,
     now: i64,
     settings: &Settings,
     seat_memo: &mut BTreeMap<String, String>,
@@ -163,6 +160,9 @@ fn life_of(
                 .map(|s| live_seat(store, &s, now, seat_memo)),
         );
     }
+    // A seat whose latest join/leave event in this epoch is its own [MELD-LEFT] is out of the meeting: the
+    // lifecycle must neither owe it a turn nor name it in the stall's why (door.rs `left_seats`, last event wins).
+    parties.retain(|p| !left.contains(p));
     let last = spoken.iter().filter_map(|r| r.at).max();
     let parties: Vec<String> = parties.into_iter().collect();
     (meeting::lifecycle(&spoken, &parties, now, &n, None), n, last, meeting::yielded(&spoken))
@@ -176,6 +176,7 @@ fn reach(poster: &Poster, seat: &str, now: f64) -> Result<(), String> {
     }
     match poster.wake_verdict(seat, now) {
         Some((verdict, _)) if verdict == crate::beacons::DEAF => Err(format!("{seat} has no live beacon")),
+        Some((verdict, _)) if verdict == crate::beacons::NOT_BEGUN => Err(format!("{seat} has not begun")),
         _ => Ok(()),
     }
 }
@@ -244,6 +245,7 @@ fn meeting_team(convener: &str, parties: &[String], roster: &crate::roster::Rows
 fn invite(
     c: &[(&str, String)],
     parties: &[String],
+    left: &BTreeSet<String>,
     convener: &str,
     rows: &[Row],
     epoch: i64,
@@ -265,11 +267,16 @@ fn invite(
     let (roster_rows, _failed) = crate::roster::roster_checked_shared(store);
     let fleet: Vec<String> = settings
         .foreign(FLEET_PROJECTS)
-        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()))
+        .and_then(|v| {
+            let base = fleetd_infra::settings_read::fleet_default_words(FLEET_PROJECTS);
+            fleetd_infra::settings_keyed::resolve_delta(&base, &v)
+                .or_else(|| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()))
+        })
         .unwrap_or_else(|| FLEET_PROJECTS_DEFAULT.map(str::to_string).to_vec());
     let team = meeting_team(convener, parties, &roster_rows, &fleet);
-    let taken: BTreeSet<String> = parties.iter().map(|p| cf(p)).chain(asked.iter().cloned()).collect();
-    let skip_roles: BTreeSet<String> = settings.words(SKIP_ROLES).iter().map(|r| cf(r)).collect();
+    // A seat that left the meeting is outside it, not an outsider to rescue: it stays taken, never invited back.
+    let taken: BTreeSet<String> = parties.iter().map(|p| cf(p)).chain(left.iter().map(|p| cf(p))).chain(asked.iter().cloned()).collect();
+    let skip_roles: BTreeSet<String> = STALL_SKIP_ROLES.iter().map(|r| cf(r)).collect();
     let traits = settings.role_traits();
     let mut own_work: Vec<String> = Vec::new();
     let mut no_offers: Vec<String> = Vec::new();
@@ -458,7 +465,10 @@ fn stall_look_room(
     let (Some(_), Some(convener), Some(seed)) = room.seed_at(epoch) else { return Ok((None, None)) };
     let convener = live_seat(store, &convener, now_i, seat_memo);
     let invited: Vec<String> = invited(&seed).into_iter().map(|s| live_seat(store, &s, now_i, seat_memo)).collect();
-    let (life, n, last, yielded) = life_of(store, room, epoch, &seed, &convener, &invited, now_i, settings, seat_memo);
+    // The seats whose latest join/leave event in this epoch is their own [MELD-LEFT], resolved the way the
+    // parties below are: a stall notice never names one, owes it a turn, or invites it back.
+    let left: BTreeSet<String> = left_seats(room, epoch).into_keys().map(|s| live_seat(store, &s, now_i, seat_memo)).collect();
+    let (life, n, last, yielded) = life_of(store, room, epoch, &seed, &convener, &invited, &left, now_i, settings, seat_memo);
     // Before an hour a party named nobody is late; after it the quiet counts from that hour.
     let (passed, ahead) = hours_said(room, epoch, now_i);
     if let Some(hour) = ahead {
@@ -466,14 +476,14 @@ fn stall_look_room(
     }
     let last = last.max(passed);
     let wakes = meeting::wakes_of(&room.rows, epoch, last);
-    let (stage, again) = meeting::next_wake(&life, last, &wakes, now_i, &n, settings.int(WAKES), settings.int(REWAKE));
+    let (stage, again) = meeting::next_wake(&life, last, &wakes, now_i, &n, settings.int(WAKES), STALL_REWAKE_M);
     let Some(stage) = stage else { return Ok((None, again)) };
     // Asked only when a wake is due: an ended meeting would refuse the answer the wake asks for.
     if ended(store, room, epoch) {
         return Ok((None, None));
     }
     let mut parties: Vec<String> = std::iter::once(convener.clone()).chain(invited.iter().cloned()).collect();
-    parties.retain(|p| !crate::store::is_machine(p));
+    parties.retain(|p| !crate::store::is_machine(p) && !left.contains(p));
     parties.sort();
     parties.dedup();
     let c = [kv("via", "meld"), kv("room", room_name), kv("idle", life.idle_m), kv("why", life.why.as_str())];
@@ -511,7 +521,7 @@ fn stall_look_room(
     let (words, to) = if stage == 1 || coordinate::is_coordinate(&seed) {
         first(&c, &life.owed, &open_parties, poster, now)
     } else {
-        invite(&c, &parties, &convener, &room.rows, epoch, poster, now, &n, store, settings)
+        invite(&c, &parties, &left, &convener, &room.rows, epoch, poster, now, &n, store, settings)
     };
     let words = format!("{words} {}", t("stall_until", &c));
     let fact = crate::tags::render(
@@ -565,6 +575,11 @@ fn converge_look_room(
     }
     let invited = invited(seed.as_deref().unwrap_or(""));
     let (parties, req) = blind_parties_of(room, epoch, Some(convener.as_str()), &invited);
+    // The timer's own party read takes the same seats out as the door's `blind_parties`: a seat whose latest
+    // join/leave event is its own [MELD-LEFT] is out of the round — not required, not @-named by the REVEAL.
+    let left: BTreeSet<String> = left_seats(room, epoch).into_keys().collect();
+    let live = |v: Vec<String>| -> Vec<String> { v.into_iter().filter(|p| !left.contains(p)).collect() };
+    let (parties, req) = (live(parties), live(req));
     let review_fn = |_: &str, _: &[String]| BTreeMap::<String, Value>::new();
     let door = Door {
         store,
@@ -612,14 +627,14 @@ impl Watch {
         Self::default()
     }
 
-    /// Every meeting room (and every room a rapid meld can run in) that moved inside the abandon window: the first
+    /// Every meeting room that moved inside the abandon window: the first
     /// pass, or one after the plane lost track.
-    fn candidates(&self, store: &ChatStore, settings: &Settings, now: f64) -> Vec<String> {
-        let since = now - settings.int(meeting::ABANDON) as f64 * 3600.0;
+    fn candidates(&self, store: &ChatStore, _settings: &Settings, now: f64) -> Vec<String> {
+        let since = now - meeting::ABANDON_AFTER_H as f64 * 3600.0;
         let mut out = Vec::new();
         let Ok(names) = crate::read::list_room_names(store, true) else { return out };
         for room in names {
-            if !rapid::is_room(&room) {
+            if !is_meeting_room(&room) {
                 continue;
             }
             let mtime = std::fs::metadata(store.room_path(&room))
@@ -640,7 +655,7 @@ impl Watch {
         self.token = Some(plane.token());
         let mut rooms: BTreeSet<String> = match written {
             None => self.candidates(store, settings, now).into_iter().collect(),
-            Some(w) => w.into_iter().filter(|r| rapid::is_room(r)).collect(),
+            Some(w) => w.into_iter().filter(|r| is_meeting_room(r)).collect(),
         };
         rooms.extend(self.due.iter().filter(|(_, at)| **at <= now).map(|(r, _)| r.clone()));
         let wakes = settings.int(WAKES) > 0;
@@ -655,25 +670,8 @@ impl Watch {
             }
             let mut due: Vec<f64> = Vec::new();
             let mut failed = false;
-            let rapid_posted = match rapid::look_rows(store, &room, &checked.rows, now, plane) {
-                Ok((v, posted)) => {
-                    due.extend(v);
-                    posted
-                }
-                Err(_) => {
-                    failed = true;
-                    false
-                }
-            };
-            if !failed && is_meeting_room(&room) {
-                let mut parsed_room = if rapid_posted {
-                    match Room::read(store, &room) {
-                        Ok(r) => r,
-                        Err(_) => continue,
-                    }
-                } else {
-                    Room::of(checked.rows.clone())
-                };
+            if is_meeting_room(&room) {
+                let mut parsed_room = Room::of(checked.rows.clone());
                 // A converge meld's REVEAL is due whether or not stalls wake; the reveal is read before the
                 // stall, which then sees it.
                 let converge_posted = match converge_look_room(store, plane, &poster, &room, &parsed_room, now) {
@@ -732,7 +730,6 @@ mod tests {
             global.join("settings.json"),
             serde_json::json!({
                 "meeting.stall_wakes": 2,
-                "meeting.stall_rewake_m": 30,
                 "meeting.stall_look_max_s": 60,
             })
             .to_string(),
@@ -905,6 +902,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // danger: reached-people: the stall pass read the invite's party list, not the room's leaves, so a seat that had
+    // stepped out was still owed a turn — the notice woke it and named it.
+    #[test]
+    fn a_seat_that_left_is_not_named_by_the_stall_notice() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-7-left";
+        write_rows(
+            &store,
+            room,
+            n,
+            &[
+                (3600, "alice", seed_text(e, "bob,carol")),
+                (3590, "bob", ready_text("bob", e)),
+                (3580, "carol", ready_text("carol", e)),
+                (1200, "bob", "@bob [MELD-LEFT] seat=bob".to_string()),
+                (600, "carol", chunk(e, "my leg is clear", "YIELD")),
+            ],
+        );
+        // bob keeps a live beacon: the wake could reach it — the exclusion is the leave, not reachability.
+        for s in ["alice", "bob", "carol"] {
+            beacon(&store, s);
+        }
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let (text, to) = the_wake(&store, room);
+        assert!(!to.contains("bob"), "the seat that left is never the wake's seat: {text}");
+        assert!(!text.contains("bob"), "the stall notice never names the seat that left: {text}");
+        assert!(text.contains("alice") || text.contains("carol"), "the notice still names the seats still in the meeting: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: reached-people: a leave that a later READY row supersedes is no leave — last event wins, so the seat
+    // that stepped back in is owed its turn and named like any member still in the meeting.
+    #[test]
+    fn a_seat_that_joins_again_after_leaving_is_named_by_the_stall_notice() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-7-rejoin";
+        write_rows(
+            &store,
+            room,
+            n,
+            &[
+                (3600, "alice", seed_text(e, "bob,carol")),
+                (3590, "bob", ready_text("bob", e)),
+                (3580, "carol", ready_text("carol", e)),
+                (1200, "bob", "@bob [MELD-LEFT] seat=bob".to_string()),
+                // bob's READY lands after its leave: last event wins and the seat is back in the meeting.
+                (1100, "bob", ready_text("bob", e)),
+                (600, "carol", chunk(e, "my leg is clear", "YIELD")),
+            ],
+        );
+        for s in ["alice", "bob", "carol"] {
+            beacon(&store, s);
+        }
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let (text, to) = the_wake(&store, room);
+        assert!(to.contains("bob"), "the seat that joined again owes its turn: {text}");
+        assert!(text.contains("bob"), "the stall notice names the seat that joined again: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What `alice` posts through the door: the row the client would commit appended to the room, or the refusal.
     fn alice_says(store: &ChatStore, settings: &Settings, plane: &WakePlane, args: &[&str]) -> String {
         let poster = Poster::new(store, settings, plane, Caller { name: "alice".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
@@ -962,14 +1023,16 @@ mod tests {
                 (600, "carol", chunk(e, "unchanged", "YIELD")),
             ],
         );
-        // alice has no live beacon; the yielders do, and still are not the ones the wake goes to.
+        // alice has no live beacon and no roster row: she has not begun, and the wake says so instead of paging her.
+        // The yielders did join, so they keep their own verdicts and still are not the ones the wake goes to.
+        roster(&store, &[("bob", "fleet"), ("carol", "fleet")]);
         for s in ["bob", "carol"] {
             beacon(&store, s);
         }
         Watch::new().pass_once(&store, &settings, &plane, None, now);
         let (text, to) = the_wake(&store, room);
         assert!(to.is_empty(), "nobody is woken: {text}");
-        assert!(text.contains("No one in it can be woken (alice has no live beacon)"), "{text}");
+        assert!(text.contains("No one in it can be woken (alice has not begun)"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1056,58 +1119,6 @@ mod tests {
         let (text, to) = the_wake(&store, room);
         assert_eq!(to, seats(&["bob"]), "the convener's later YIELD hands bob the floor again: {text}");
         assert!(text.contains("alice yielded; waiting on bob"), "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn standing_room_without_rapid_short_circuits_and_rapid_timeout_still_closes() {
-        let (dir, store, settings, plane) = scratch();
-        let now = 1_790_000_500.0;
-        let plain_room = "meld-0-standing-alice-bob";
-        let mut plain_lines = String::new();
-        for i in 0..200 {
-            let row = serde_json::json!({
-                "id": format!("s{i}"),
-                "from": if i % 2 == 0 { "alice" } else { "bob" },
-                "text": format!("[STANDING] ordinary update {i}"),
-                "ts": "2026-12-18T00:00:00Z",
-            });
-            plain_lines.push_str(&row.to_string());
-            plain_lines.push('\n');
-        }
-        std::fs::write(store.room_path(plain_room), plain_lines).unwrap();
-        let checked = crate::rows::read_checked(&store, plain_room);
-        let (due, posted) = rapid::look_rows(&store, plain_room, &checked.rows, now, &plane).unwrap();
-        assert_eq!((due, posted), (None, false), "non-rapid standing room must return (None, false)");
-
-        // Adding a timed-out rapid OPEN in a meeting room with alice as convener must close and write rapid-end.
-        let rapid_room = "meld-1790000001-rapid";
-        let seed_row = serde_json::json!({
-            "id": "m0",
-            "from": "alice",
-            "text": "[MELD e:1790000001] PROBLEM: settle? | convener=alice invited=carol | NORMS: style=pair stall=60m abandon=24h quote=off",
-            "ts": "2026-12-18T00:00:00Z",
-        });
-        let open_row = serde_json::json!({
-            "id": "r1",
-            "from": "alice",
-            "rapid": "0123abcd",
-            "text": "[RAPID r:0123abcd] OPEN until=1790000400 join=1790000200 idle=60 family=alpha | settle?",
-            "ksig": {"at": 1_790_000_000i64 * 1_000_000_000},
-        });
-        std::fs::write(
-            store.room_path(rapid_room),
-            format!("{seed_row}\n{open_row}\n"),
-        )
-        .unwrap();
-        let checked_r = crate::rows::read_checked(&store, rapid_room);
-        let (due_r, posted_r) = rapid::look_rows(&store, rapid_room, &checked_r.rows, now, &plane).unwrap();
-        assert_eq!(due_r, None);
-        assert!(posted_r, "timed-out rapid meld must post rapid-end");
-
-        let mut watch = Watch::new();
-        let wait = watch.pass_once(&store, &settings, &plane, None, now);
-        assert!(wait > 0.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

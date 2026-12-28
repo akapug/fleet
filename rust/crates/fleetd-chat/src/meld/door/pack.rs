@@ -6,14 +6,22 @@ use crate::gitread::git;
 use fleetd_infra::regex::Regex;
 
 const SETTING_ON: &str = "meld.round_pack";
-const SETTING_MAX: &str = "meld.round_pack_max_tokens";
-const SETTING_ORDER: &str = "meld.round_pack_order";
 const SETTING_DISSENT: &str = "meld.round_pack_dissent";
-const SETTING_OWNER: &str = "meld.round_pack_owner_markers";
-const SETTING_CONTEXT: &str = "meld.round_pack_span_context";
-const SETTING_SPAN_MAX: &str = "meld.round_pack_span_max_lines";
-const SETTING_REPO: &str = "meld.round_pack_repo";
-const SETTING_BASE: &str = "meld.round_pack_base_ref";
+/// Maximum estimated tokens in a converge-meld round pack before dropping oldest cited spans.
+const ROUND_PACK_MAX_TOKENS: i64 = 40_000;
+/// Regex patterns marking rows that carry verbatim owner words in a round pack.
+const ROUND_PACK_OWNER_MARKERS: [&str; 3] = [
+    r"^Owner\b[^\n]{0,60}\bverbatim\b",
+    r"^OWNER WORDS\b",
+    r"^PRIOR ASKS\b",
+];
+/// Context lines included above and below each cited span in a round pack.
+const ROUND_PACK_SPAN_CONTEXT: i64 = 6;
+/// Maximum lines included for a single cited span in a round pack.
+const ROUND_PACK_SPAN_MAX_LINES: i64 = 80;
+/// Base git ref used for round-pack diff stats.
+const ROUND_PACK_BASE_REF: &str = "origin/main";
+/// Section order in a converge-meld round pack.
 const SECTIONS: [&str; 6] = ["problem", "owner", "winner", "dissent", "tip", "receipts"];
 const DIR: &str = "meld-packs";
 /// ownerqueue.OWNER: the owner's own sender name.
@@ -261,8 +269,7 @@ impl Door<'_> {
 
     /// `_markers`: the owner-marker patterns, each multi-line; one that does not compile is skipped.
     fn owner_markers(&self) -> Vec<Regex> {
-        self.pack_setting(SETTING_OWNER).as_array().into_iter().flatten().filter_map(|v| {
-            let s = match v { Value::String(s) => s.clone(), other => other.to_string() };
+        ROUND_PACK_OWNER_MARKERS.iter().filter_map(|s| {
             fleetd_infra::regex::python(&format!("(?m){s}")).ok()
         }).collect()
     }
@@ -370,10 +377,8 @@ impl Door<'_> {
         let inside = |i: i64| cut_i.is_none_or(|c| i <= c);
         let takes: Vec<Take> = got.takes.iter().filter(|t| inside(t.i)).cloned().collect();
         let owner: Vec<&Owner> = got.owner.iter().filter(|o| inside(o.i)).collect();
-        let budget = self.poster.settings.int(SETTING_MAX);
-        let order_raw = self.pack_setting(SETTING_ORDER);
-        let mut order: Vec<&str> = order_raw.as_array().filter(|a| !a.is_empty()).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_else(|| SECTIONS.to_vec());
-        order.retain(|s| SECTIONS.contains(s));
+        let budget = ROUND_PACK_MAX_TOKENS;
+        let order: Vec<&str> = SECTIONS.to_vec();
         let (chosen, why) = match chosen {
             Some(w) => (Some(w.to_string()), "named by hand (--winner)".to_string()),
             None => winner(&takes, &got.parties),
@@ -381,9 +386,8 @@ impl Door<'_> {
         let (win, rest): (Vec<Take>, Vec<Take>) = takes.iter().cloned().partition(|t| chosen.as_deref().is_some_and(|c| cf(&t.seat) == cf(c)));
         let dissent_rule = match self.pack_setting(SETTING_DISSENT) { Value::String(s) => s, other => other.to_string() };
         let rest = order_dissent(rest, &dissent_rule);
-        let repo = self.poster.settings.text(SETTING_REPO).trim().to_string();
-        let root = if repo.is_empty() || repo == "caller" || !repo.starts_with('/') { cwd.unwrap_or("").to_string() } else { repo };
-        let base = self.poster.settings.text(SETTING_BASE).trim().to_string();
+        let root = cwd.unwrap_or("").to_string();
+        let base = ROUND_PACK_BASE_REF.to_string();
         let tips: Vec<&Bound> = got.bounds.iter().filter(|b| b.tip.is_some() && inside(b.i)).collect();
         let tip = tips.last().and_then(|b| b.tip.clone()).or_else(|| {
             got.takes.iter().rev().filter(|t| t.hold && inside(t.i)).find_map(|t| first_sha(&t.text).map(str::to_string))
@@ -417,7 +421,7 @@ impl Door<'_> {
                 None => (None, format!("no readable {} in {place}", if base.is_empty() { "base ref" } else { base.as_str() })),
             }
         };
-        let (mut kept, unread) = self.spans(&takes, &root, &refs, self.poster.settings.int(SETTING_CONTEXT), self.poster.settings.int(SETTING_SPAN_MAX));
+        let (mut kept, unread) = self.spans(&takes, &root, &refs, ROUND_PACK_SPAN_CONTEXT, ROUND_PACK_SPAN_MAX_LINES);
         let receipts = collect_receipts(&takes);
         let stamp = fleetd_infra::time::UtcTimestamp::from_unix_parts(crate::readop::now_epoch(), 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
         let render = |kept: &[Span], dropped: &[String]| -> String {
@@ -431,7 +435,7 @@ impl Door<'_> {
             if !dropped.is_empty() { tip_part += &format!("\n\ndropped for the budget, oldest citation first:\n{}", dropped.join("\n")); }
             let parts = BTreeMap::from([
                 ("problem", format!("## Problem: symptom, repro, bar (the seed, verbatim)\n{}", got.seed)),
-                ("owner", format!("## Owner words (verbatim)\n{}", if owners.is_empty() { format!("none in this room (rows the owner wrote, or rows matching {SETTING_OWNER})") } else { owners.join("\n\n") })),
+                ("owner", format!("## Owner words (verbatim)\n{}", if owners.is_empty() { "none in this room (rows the owner wrote, or rows matching meld.round_pack_owner_markers)".to_string() } else { owners.join("\n\n") })),
                 ("winner", format!("## Winning take ({why})\n{}", if w.is_empty() { "none named".into() } else { w.join("\n\n") })),
                 ("dissent", format!("## Every other take and every HOLD, whole (order: {dissent_rule})\n{}", if r.is_empty() { "none".into() } else { r.join("\n\n") })),
                 ("tip", tip_part),

@@ -12,6 +12,11 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Bytes of script before the job frame in a mock ssh session (node_runner::remote_exec_cmd).
+/// An inline script takes none. Never include the job environment in the script trace.
+pub const SSH_SCRIPT_PREFIX: &str = r#"lead=0
+if [[ ${@: -1} =~ 'IFS= read -r -N '([0-9]+)' _FAB_SH' ]]; then lead=${BASH_REMATCH[1]}; fi"#;
+
 /// How many full wait ceilings a follower spends before it hands back what it last saw.
 pub const FOLLOW_ROUNDS: u32 = 6;
 
@@ -166,6 +171,7 @@ pub fn node_report(svc: &FabService, status: fleetd_fab::store::NodeStatus, repo
     Ok(json!({ "host": host, "status": status }))
 }
 
+/// The source scripts/test-workspace builds the Go clients from: go/client and nothing else.
 fn kept_client_source() -> Result<PathBuf, String> {
     let vendored = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../go/client");
     if !vendored.join("go.mod").is_file() {
@@ -177,37 +183,34 @@ fn kept_client_source() -> Result<PathBuf, String> {
     Ok(vendored)
 }
 
+/// The `fabc` client. Honors `FABC_BIN` when supplied (scripts/test-workspace exports it);
+/// raw `cargo test` builds `./cmd/fabc` from `go/client` once per test binary. Never falls back to an
+/// installed client.
 pub fn prior_fabc() -> PathBuf {
+    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     if let Some(named) = std::env::var_os("FABC_BIN").filter(|v| !v.is_empty()) {
         return PathBuf::from(named);
     }
-    unpatched_fabc()
-}
-
-/// The older unpatched `./cmd/fabc` built straight from sealed `go/client` (ignoring `FABC_BIN`), so wire-compat
-/// tests can exercise an installed older client even when `scripts/test-workspace` sets `FABC_BIN` to the patched one.
-pub fn unpatched_fabc() -> PathBuf {
-    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
             let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
             fs::create_dir_all(tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-            let out = tmp.join(format!("fabc-unpatched-{}", std::process::id()));
+            let out = tmp.join(format!("fabc-{}", std::process::id()));
             go_build(&kept_client_source()?, "./cmd/fabc", &out)?;
             Ok(out)
         })
         .clone()
-        .unwrap_or_else(|why| panic!("unpatched fabc client: {why}"))
+        .unwrap_or_else(|why| panic!("the fabc client: {why}"))
 }
 
-/// This tree's own fab client (go/cmd/fabclient) under the name a release gives it, built once per test binary.
+/// This tree's own fab client (go/client/cmd/fabclient) under the name a release gives it, built once per test binary.
 pub fn fabclient() -> PathBuf {
     static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
             let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fabclient-{}", std::process::id())).join("fabclient");
             fs::create_dir_all(out.parent().expect("a directory")).map_err(|e| format!("create {}: {e}", out.display()))?;
-            go_build(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../go"), "./cmd/fabclient", &out)?;
+            go_build(&kept_client_source()?, "./cmd/fabclient", &out)?;
             Ok(out)
         })
         .clone()
@@ -242,9 +245,7 @@ pub fn runner_config(root: &str, ssh: &Path) -> fleetd_fab::node_runner::NodeRun
         cache_credit_pressure_max_pct: 5.0,
         node_root: root.to_owned(),
         ssh_cmd: vec![ssh.to_string_lossy().into_owned()],
-        watch_bin: "fabd".into(),
         ssh_timeout: Duration::from_secs(60),
-        node_exit_watch: false,
         node_watch_calls: false,
         channel_timings: Default::default(),
         max_probe_workers: 1,

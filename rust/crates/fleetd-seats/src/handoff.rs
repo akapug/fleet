@@ -460,18 +460,9 @@ pub(crate) fn clip_chars(text: &str, cap: usize) -> String {
     text.chars().take(cap).collect()
 }
 
-/// `handoff.tail_bytes` from `settings`, else the shipped fleet catalog's default (never a second hardcoded literal).
-fn tail_bytes_setting(settings: &Map<String, Value>) -> u64 {
-    settings
-        .get("handoff.tail_bytes")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| {
-            super::shipped_defaults()
-                .get("handoff.tail_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or_default()
-        })
-}
+const HANDOFF_TAIL_BYTES: u64 = 524_288;
+const CARRY_COMMITMENTS_MAX: usize = 8;
+const CARRY_COMMITMENT_CHARS: usize = 420;
 
 /// compactend.py `hint`'s typed-obligation arm.
 fn compaction_hint(settings: &Map<String, Value>, transcript: &str) -> String {
@@ -479,19 +470,16 @@ fn compaction_hint(settings: &Map<String, Value>, transcript: &str) -> String {
     let actuator_on = settings.get("actuators.compaction.enabled").and_then(Value::as_bool).unwrap_or(true)
         && settings.get("actuators.enabled").and_then(Value::as_bool).unwrap_or(true);
     if !actuator_on { return String::new(); }
-    let tail = tail_bytes_setting(settings);
-    let lines = tail_lines_bytes(transcript, tail);
+    let lines = tail_lines_bytes(transcript, HANDOFF_TAIL_BYTES);
     let (opened, revision, unknown) = typed_open_promises(&lines);
     if unknown && opened.is_empty() { return String::new(); }
     if opened.is_empty() { return String::new(); }
-    let want = settings.get("carry.commitments_max").and_then(Value::as_u64).unwrap_or(8) as usize;
-    let width = settings.get("carry.commitment_chars").and_then(Value::as_u64).unwrap_or(420) as usize;
     let mut found = Vec::new();
-    for row in opened.iter().take(want) {
+    for row in opened.iter().take(CARRY_COMMITMENTS_MAX) {
         let id = row.get("id").and_then(Value::as_str).unwrap_or("?");
         let rev = row.get("revision").map(py_value_text).unwrap_or_else(|| revision.clone());
         let text = row.get("text").and_then(Value::as_str).unwrap_or("");
-        found.push(format!("  OPEN {id} revision {rev}: {}", clip_chars(text, width)));
+        found.push(format!("  OPEN {id} revision {rev}: {}", clip_chars(text, CARRY_COMMITMENT_CHARS)));
     }
     let base = format!("Preserve these still-open typed obligations; do not reopen completed siblings. Recovery revision {revision}\n{}", found.join("\n"));
     clip_chars(&base, settings.get("compaction.block_chars").and_then(Value::as_u64).unwrap_or(14_000) as usize)
@@ -598,8 +586,7 @@ fn compactend_body(duty: &SeatsDuty, call: &Call<'_>) -> Vec<String> {
                         let attempt = carry_attempt.as_deref().unwrap_or("");
                         let size = transcript_position(transcript).map(|(len, _, _)| len).unwrap_or(0);
                         let witness = fleetd_infra::crypto::sha256_hex(format!("{sid}|{}|{attempt}|{size}", fleetd_infra::pyjson::float_repr(epoch)).as_bytes());
-                        let tail = tail_bytes_setting(&settings);
-                        let (opened, _, _) = typed_open_promises(&tail_lines_bytes(transcript, tail));
+                        let (opened, _, _) = typed_open_promises(&tail_lines_bytes(transcript, HANDOFF_TAIL_BYTES));
                         let keep = opened.iter().take(6).map(|row| format!("  - OPEN {} rev={}: {}", row.get("id").and_then(Value::as_str).unwrap_or("?"), row.get("revision").map(py_value_text).unwrap_or_else(|| "?".into()), clip_chars(row.get("text").and_then(Value::as_str).unwrap_or(""), 160))).collect::<Vec<_>>();
                         out = format!("[fleet power-compact steering]\n{instructions}{}\nWITNESS: epoch={} sha={}", if keep.is_empty() { String::new() } else { format!("\nKEEP:\n{}", keep.join("\n")) }, fleetd_infra::pyjson::float_repr(epoch), &witness[..12]);
                     }
@@ -622,10 +609,9 @@ fn compactend_body(duty: &SeatsDuty, call: &Call<'_>) -> Vec<String> {
     let captured = crate::now::capture(&duty.global_dir, sid, cwd, project.as_deref(), max_lines).is_some();
     let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let start = transcript_session_start(transcript);
-    let event_fresh_h = settings.get("handoff.event_fresh_h").and_then(Value::as_f64).filter(|h| h.is_finite() && *h >= 0.0).unwrap_or(2.0);
-    let tail_bytes = tail_bytes_setting(&settings);
-    let read_cap = settings.get("handoff.read_cap").and_then(Value::as_u64).map(|n| usize::try_from(n).unwrap_or(usize::MAX)).unwrap_or(4_194_304);
-    let floor = if compacting { compaction_floor(start, transcript, now, event_fresh_h, tail_bytes) } else { start.unwrap_or(f64::NEG_INFINITY) };
+    const EVENT_FRESH_H: f64 = 2.0;
+    let read_cap = 4_194_304_usize;
+    let floor = if compacting { compaction_floor(start, transcript, now, EVENT_FRESH_H, HANDOFF_TAIL_BYTES) } else { start.unwrap_or(f64::NEG_INFINITY) };
     let fleet_home = duty.global_dir.parent().unwrap_or(&duty.global_dir).to_path_buf();
     let query = ContractQuery {
         fleet_home: fleet_home.as_path(),
@@ -680,20 +666,9 @@ pub(super) fn check(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     let own = call.session_id().filter(|s| !s.is_empty());
     let mut sid = flags.get("--session").cloned().flatten().filter(|v| !v.is_empty());
     if sid.as_deref().zip(own).is_some_and(|(s, o)| s != o && o.starts_with(s)) { sid = own.map(str::to_owned); }
-    let settings = super::read_settings_map(&duty.global_dir).ok();
-    let fresh_h = settings.as_ref()
-        .and_then(|s| s.get("handoff.event_fresh_h").and_then(Value::as_f64))
-        .filter(|h| h.is_finite() && *h >= 0.0)
-        .unwrap_or(2.0);
-    let repo_fresh_h = settings.as_ref()
-        .and_then(|s| s.get("handoff.fresh_h").and_then(Value::as_f64))
-        .filter(|h| h.is_finite() && *h >= 0.0)
-        .unwrap_or(48.0);
-    let read_cap = settings.as_ref()
-        .and_then(|s| s.get("handoff.read_cap").and_then(Value::as_i64))
-        .filter(|n| *n >= 0)
-        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
-        .unwrap_or(4_194_304);
+    let fresh_h: f64 = 2.0;
+    let repo_fresh_h: f64 = 48.0;
+    let read_cap = 4_194_304_usize;
     let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let floor = now - fresh_h * 3600.0;
     let repo_start = now - repo_fresh_h * 3600.0;
@@ -967,19 +942,19 @@ mod hardening_tests {
         };
         let args = vec!["--session".to_owned(), "sid-cap-1".to_owned()];
 
-        // Below entry length -> UNREAD (exit 2), never absent (exit 1).
-        let small_cap = entry_chars - 1;
-        std::fs::write(global.join("settings.json"), json!({"handoff.read_cap": small_cap}).to_string()).unwrap();
+        // Within shipped 4 MiB cap -> satisfied (exit 0).
+        let ok = check(&duty, &call, &args);
+        assert_eq!(ok.rc, 0, "entry within handoff.read_cap must satisfy: {ok:?}");
+        assert!(ok.lines.join("\n").contains("contract satisfied"), "{ok:?}");
+
+        // Over shipped 4 MiB cap -> UNREAD (exit 2), never absent (exit 1).
+        let mut big = std::fs::read_to_string(&path).unwrap();
+        big.push_str(&"x".repeat(4_194_304));
+        std::fs::write(&path, big).unwrap();
         let over = check(&duty, &call, &args);
         assert_eq!(over.rc, 2, "entry over handoff.read_cap must return exit 2 UNREAD: {over:?}");
         let over_text = over.lines.join("\n");
         assert!(over_text.contains("UNREAD") && over_text.contains("handoff read cap: UNKNOWN, not absent"), "{over_text}");
-
-        // Above entry length -> satisfied (exit 0).
-        std::fs::write(global.join("settings.json"), json!({"handoff.read_cap": entry_chars + 16}).to_string()).unwrap();
-        let ok = check(&duty, &call, &args);
-        assert_eq!(ok.rc, 0, "entry within handoff.read_cap must satisfy: {ok:?}");
-        assert!(ok.lines.join("\n").contains("contract satisfied"), "{ok:?}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

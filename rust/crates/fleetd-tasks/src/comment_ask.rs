@@ -290,6 +290,15 @@ pub fn targets<F: FnMut(&str) -> bool>(
     scan.out
 }
 
+fn snippet_of(note: &str) -> String {
+    let flat = note
+        .split_whitespace()
+        .map(|word| word.strip_prefix('@').unwrap_or(word))
+        .collect::<Vec<_>>()
+        .join(" ");
+    names::clip(&flat, 220)
+}
+
 /// Notify every known roster seat that `note` asks a question of on `id`, once each, wired
 /// through the existing `fleet chat` machine DM path (`handoff::post_keyed_next`).
 pub(crate) fn notify_targets(
@@ -302,8 +311,7 @@ pub(crate) fn notify_targets(
     let aliases = fleetd_seats::record::current_names(t.root());
     let asked = targets(note, by, &aliases, |cand| roster.known(cand) == Some(true));
     if asked.is_empty() { return Vec::new(); }
-    let flat = note.split_whitespace().collect::<Vec<_>>().join(" ");
-    let snippet = names::clip(&flat, 220);
+    let snippet = snippet_of(note);
     let next_cmd = format!("fab task comment {id} '<your answer>'");
     asked
         .into_iter()
@@ -367,5 +375,19 @@ mod tests {
         let aliases = BTreeMap::from([("old-lead".to_owned(), "lead-claude-next".to_owned())]);
         assert!(targets("STOPPING AND ASKING lead-claude-next", "old-lead", &aliases, known(&roster)).is_empty());
         assert!(targets("Asking whether it works. Note: is this done?", "seat-qwen", &none, |_| true).is_empty());
+    }
+
+    #[test]
+    fn the_quoted_piece_holds_no_at_of_any_named_seat() {
+        let note = "ASKING @seat-expert and @seat-neon: which of the two cures the wall? @seat-local reads it too.";
+        let quoted = snippet_of(note);
+        assert!(quoted.contains("seat-expert") && quoted.contains("seat-neon"), "the names are still quoted: {quoted:?}");
+        assert!(!quoted.contains('@'), "no name keeps its @ sigil in the quoted piece: {quoted:?}");
+        // Who is asked is what `targets` says, unchanged by the clip.
+        let roster = ["seat-expert", "seat-neon", "seat-local"];
+        assert_eq!(
+            targets(note, "seat-qwen", &BTreeMap::new(), known(&roster)),
+            ["seat-expert", "seat-neon"].to_vec()
+        );
     }
 }

@@ -38,7 +38,7 @@ const WORDS: &[&str] = &[
     "agent_cmd", "argv", "cmd", "cmdline", "command", "commands", "launch_args", "launch_env", "post_cmd", "require_cmd",
     // What runs on a card, by name and number, and the folder a session ran in.
     "cwd", "procs",
-    // A trace row's raw record: tool ids, token counts, rooms and session ids, never drawn for a visitor.
+    // A row's raw record: tool ids, token counts, rooms and session ids, never drawn for a visitor.
     "args",
 ];
 
@@ -117,6 +117,7 @@ fn setting_of_a_place(o: &Map<String, Value>) -> bool {
 fn pass(o: &mut Map<String, Value>, parent: &str) -> bool {
     let before = o.len();
     if setting_of_a_place(o) { o.remove("value"); }
+    if parent == "cures" { o.retain(|key, v| !matches!(key.as_str(), "job" | "why") || !v.as_str().is_some_and(|s| s.contains('/'))); }
     if o.contains_key("transcript") { for key in ["transcript", "session", "bytes"] { o.remove(key); } }
     for (_, key) in COUNTS.iter().filter(|(of, _)| *of == parent) { o.remove(*key); }
     o.retain(|key, v| !hidden(parent, key, v));
@@ -457,6 +458,10 @@ pub(crate) fn hide(data: &mut PageData) -> bool {
     // Health's reasons keep their number: each is a line it counts, and Home counts them before the words are off.
     let reasons = data.facts.get("reasons").and_then(Value::as_array).map(Vec::len);
     let mut hid = unname(data);
+    if let Some(list) = data.facts.get_mut("document").and_then(|d| d.get_mut("outward")) {
+        *list = list.as_array().map_or_else(|| Value::from("project count unavailable"), |rows| Value::from(rows.len()));
+        hid = true;
+    }
     if let Some(st) = data.facts.get_mut("said_twice").and_then(Value::as_object_mut) {
         let mut took = false;
         for key in ["week_corrects", "week_judged", "week_messages"] {
@@ -604,6 +609,12 @@ mod tests {
     }
 
     #[test]
+    fn a_visitor_reads_no_file_of_a_cure() {
+        let got = left(json!({"cures": [{"job": "/home/op/rooms/x.types.txt"}, {"job": "job_1"}]}));
+        assert_eq!(got["cures"], json!([{}, {"job": "job_1"}]));
+    }
+
+    #[test]
     fn titles_states_counts_and_ages_stay_and_every_other_text_goes() {
         let got = left(json!({"rows": [{"id": "task/1", "title": "Fix the door", "state": "not read", "last_used": "2m ago", "n": 3, "at": "2026-12-22T13:00:00Z", "path": "/srv/x", "up": true,
             "why": "somebody wrote this", "came_later": "in words", "list": ["one", "two words"], "other": "\u{65e5}\u{672c}", "note": "one", "comments": 4, "a name in words": 1}]}));
@@ -631,7 +642,7 @@ mod tests {
     #[test]
     fn a_visitor_reads_no_process_folder_window_or_place_in_a_setting() {
         let got = left(json!({"cards": [{"procs": ["shell[4280]"]}], "rows": [{"cwd": "/work/kit/repo"},
-                // /trace keeps its rows under `rows` too: the raw record goes, the row's own words stay.
+                // The raw record goes, the row's own words stay.
                 {"ph": "X", "name": "Bash", "seat": "kit-seat", "cat": "tool", "dur": 1200, "args": {"tool_use_id": "toolu_kit", "model": "kit-model", "output": 40}}],
             "parts": [{"host": "kit-laptop", "role": "client"}],
             "settings": [{"key": "a.rpc_url", "value": "https://h.example/rpc", "doc": "d"}, {"key": "a.key_file", "value": "kit-key", "doc": "d"},
@@ -718,7 +729,7 @@ mod tests {
     fn task_health_counts_stay_for_visitors_and_error_why_goes() {
         let now = 1_798_260_500.0;
         let sample = json!({"id": "task/9", "kind": "task", "title": "Check latch", "owner": "seat-b", "state": "open", "created": now - 7_200.0, "touched": now - 7_200.0, "project": "fleet"});
-        let snap = fleetd_tasks::health::snapshot_rows(std::iter::once(sample.as_object().unwrap()), now, &[]);
+        let snap = fleetd_tasks::health::snapshot_rows(std::iter::once(sample.as_object().unwrap()), now, &[], None);
         let want_all = fleetd_tasks::health::line("all projects", &snap.all);
         let want_proj = fleetd_tasks::health::line("fleet", &snap.for_project("fleet"));
         let reader: crate::home_work::TaskHealth = std::sync::Arc::new(move || Ok(snap.clone()));

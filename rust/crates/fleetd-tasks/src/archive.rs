@@ -16,6 +16,9 @@ pub const KIND: &str = "task-comments";
 pub const INDEX_KIND: &str = "task-comment-index";
 const INDEX_FANOUT: usize = 32;
 
+/// The share, in percent, of a line's cap at which its oldest comments move: the rest is room for the write that archives.
+const TRIGGER_PCT: u128 = 85;
+
 /// Where a write archives and when.
 pub struct Archive {
     pub dir: Option<PathBuf>,
@@ -30,7 +33,7 @@ impl Archive {
         let cap = st.ledger.max_row_bytes;
         Archive {
             dir: Paths::of(st).ok().map(|p| p.fab_home.join("_global").join(DIR)),
-            trigger: ((cap as u128 * st.archive_trigger_pct as u128) / 100).clamp(1, usize::MAX as u128) as usize,
+            trigger: ((cap as u128 * TRIGGER_PCT) / 100).clamp(1, usize::MAX as u128) as usize,
             cap,
         }
     }
@@ -107,13 +110,6 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     fleetd_infra::fabhome::fab_home().map(|h| h.join("_global").join(DIR))
 }
 
-#[allow(dead_code)]
-pub(crate) fn archived(row: &Value, dir: &Path, find: fn(&str) -> Option<String>) -> Result<Option<String>, String> {
-    let ids: Vec<&str> = ["id", "legacy_id"].iter().filter_map(|k| row[*k].as_str()).collect();
-    let refs = row["comment_archives"].as_array().map_or(&[][..], Vec::as_slice);
-    refs.iter().find_map(|r| entry(r, dir, &ids, find, u64::MAX).transpose()).transpose()
-}
-
 pub(crate) fn archived_block_events(
     row: &Value,
     dir: &Path,
@@ -187,47 +183,8 @@ fn entry_events(
     Ok(got)
 }
 
-type Held = std::collections::HashMap<(PathBuf, String), Option<String>>;
-
 /// The files whose answer is kept at most; past it the map starts again.
 const HELD_MAX: usize = 4096;
-
-/// One reference's answer. An index reads its entries, each of a level under its own (`below`), so none can name itself.
-fn entry(reference: &Value, dir: &Path, ids: &[&str], find: fn(&str) -> Option<String>, below: u64) -> Result<Option<String>, String> {
-    static HELD: std::sync::Mutex<Option<Held>> = std::sync::Mutex::new(None);
-    let level = level(reference).filter(|l| *l < below).ok_or("a comment archive reference is malformed")?;
-    let digest = reference["digest"].as_str().filter(|d| d.len() == 32 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-    let digest = digest.ok_or("a comment archive reference names no digest")?;
-    let key = (dir.join(format!("{digest}.txt")), ids.join(" "));
-    let held = |f: &mut dyn FnMut(&mut Held)| f(HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(Held::new));
-    let mut known = None;
-    held(&mut |m| known = m.get(&key).cloned());
-    if let Some(known) = known {
-        return Ok(known);
-    }
-    let path = key.0.display();
-    let bytes = read(&key.0).map_err(|e| format!("comment archive {path}: {e}"))?.ok_or_else(|| format!("comment archive {path} is missing"))?;
-    if reference["bytes"].as_u64() != Some(bytes.len() as u64) || fleetd_infra::crypto::blake2b_hex(&bytes, 16) != digest {
-        return Err(format!("comment archive {path} is not the one the row wrote"));
-    }
-    let body: Value = serde_json::from_slice(&bytes).map_err(|e| format!("comment archive {path}: {e}"))?;
-    let (kind, list) = if level == 0 { (KIND, "comments") } else { (INDEX_KIND, "archives") };
-    let (true, true, Some(items)) = (body["kind"] == kind, body["task"].as_str().is_some_and(|t| ids.contains(&t)), body[list].as_array()) else {
-        return Err(format!("comment archive {path} is another task's or another kind"));
-    };
-    let got = if level == 0 {
-        items.iter().find_map(|c| find(c["text"].as_str().unwrap_or("")))
-    } else {
-        items.iter().find_map(|r| entry(r, dir, ids, find, level).transpose()).transpose()?
-    };
-    held(&mut |m| {
-        if m.len() >= HELD_MAX {
-            m.clear();
-        }
-        m.insert(key.clone(), got.clone());
-    });
-    Ok(got)
-}
 
 fn level(reference: &Value) -> Option<u64> {
     let reference = reference.as_object()?;

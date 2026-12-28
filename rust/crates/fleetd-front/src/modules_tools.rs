@@ -1,73 +1,20 @@
-//! Duty 1's `fleet modules` and `fleet tools`: the last two pre-0.1 routed CLI verbs.
+//! Duty 1's `fleet tools`, the pre-0.1 routed CLI verb this file still serves.
 //!
+//! The verb is strictly read-only (`never_writes`).
+//!
+//! `fleet modules` is not served here: routes.json retires it with its successor.
 //! Both verbs are strictly read-only (`never_writes`).
 
-use fleetd_infra::argv::{asks_help, guard_tail};
+use fleetd_infra::argv::guard_tail;
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use fleetd_infra::fs::read_regular;
 use fleetd_infra::pyjson::{self, PyJson};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-/// The `cli.run` verbs this duty serves (ledger/duty1.jsonl `fleet modules` and `fleet tools`).
-pub const VERBS: [&str; 2] = ["modules", "tools"];
-
-// ------------------------------------------------------------------ fleet modules
-
-const PIECES: &str = "fleet pieces";
-const MODULES_USAGE: &str = "usage: fleet modules [args]\n\
-fleet modules is folded into fleet pieces: `fleet pieces [list]`, `fleet pieces show PIECE`, \
-`fleet pieces uninstall PIECE [--apply] [--because TEXT]`, `fleet pieces restore RUN [--apply]`";
-const MODULES_SEAM_CUT: &str = "fleet modules seam: retired: package import censuses are retired; \
-`fleet pieces list` lists the shipped pieces, so a lane adding a module needs no seam run.";
-const MODULES_MR_WORDS: &[&str] = &["debt", "admit", "check", "apply"];
-const MODULES_PIECES_NOTE: &str =
-    "fleet modules pieces is `fleet pieces list` now (the release's own catalogue, fleetd/pieces.json)";
-const MODULES_VIEW_NOTE: &str =
-    "fleet modules is `fleet pieces list` now; per-project merge requests are handled by `fleet land`";
-
-fn modules_mr_cut(what: &str) -> String {
-    format!(
-        "fleet modules {what}: retired: per-project merge requests are handled by `fleet land`; \
-`fleet pieces list` is the catalogue of what can be switched now."
-    )
-}
-
-pub fn modules_answer(args: &[String]) -> Result<&'static str, String> {
-    let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
-    let sub = words.first().copied().unwrap_or("view");
-    Err(match sub {
-        "pieces" => return Ok(MODULES_PIECES_NOTE),
-        "view" if words.len() > 1 => modules_mr_cut("view <project>"),
-        "view" => return Ok(MODULES_VIEW_NOTE),
-        "switch" => {
-            let piece = words.get(1).copied().unwrap_or("PIECE");
-            let state = words.get(2).copied().unwrap_or("");
-            let how = match state {
-                "off" => format!("`{PIECES} uninstall {piece} --apply --because TEXT` (a dry run without --apply)"),
-                "on" | "default" => format!(
-                    "`{PIECES} restore RUN --apply` with the run its uninstall printed (`{PIECES} show {piece}` names it)"
-                ),
-                _ => format!("`{PIECES} uninstall {piece}` or `{PIECES} restore RUN`"),
-            };
-            format!("fleet modules switch is folded into fleet pieces: {how}")
-        }
-        "preset" => format!(
-            "fleet modules preset: retired: presets are retired; \
-take each piece out with `{PIECES} uninstall PIECE --apply`"
-        ),
-        "loo" => format!(
-            "fleet modules loo: retired: take a piece out and put it back with \
-`{PIECES} uninstall PIECE --apply` then `{PIECES} restore RUN --apply`"
-        ),
-        "seam" => MODULES_SEAM_CUT.to_owned(),
-        w if MODULES_MR_WORDS.contains(&w) => modules_mr_cut(w),
-        _ if words.len() == 1 => modules_mr_cut("<project>"),
-        _ => MODULES_USAGE.to_owned(),
-    })
-}
+/// The `cli.run` verb this duty serves (ledger/duty1.jsonl `fleet tools`).
+pub const VERBS: [&str; 1] = ["tools"];
 
 fn split_lines(text: &str) -> Vec<String> {
     text.split('\n').map(str::to_owned).collect()
@@ -337,46 +284,14 @@ fn never_writes(_request: &Map<String, Value>) -> bool {
     false
 }
 
-/// Duty 1's `fleet modules` and `fleet tools`.
+/// Duty 1's `fleet tools`.
 pub struct ModulesToolsDuty {
-    release: Arc<fleetd_release::ReleaseDuty>,
     release_root: Option<PathBuf>,
 }
 
 impl ModulesToolsDuty {
-    pub fn new(release: Arc<fleetd_release::ReleaseDuty>, release_root: Option<PathBuf>) -> Self {
-        Self { release, release_root }
-    }
-
-    fn serve_modules(&self, call: &Call<'_>, args: &[String]) -> Result<Value, Refusal> {
-        if asks_help(args) {
-            return Ok(CliAnswer::out(0, split_lines(MODULES_USAGE)).to_value());
-        }
-        let note = match modules_answer(args) {
-            Ok(note) => note,
-            Err(text) => return Ok(refused_lines(&text, 2).to_value()),
-        };
-        let mut req = Map::new();
-        req.insert("words".into(), json!(["pieces", "list"]));
-        let anon = json!({"name": "modules"});
-        let listed = self.release.call(&Call {
-            op: WORDS_OP,
-            request: &req,
-            caller: call.caller.or(Some(&anon)),
-            roster: call.roster,
-            deadline: call.deadline,
-        })?;
-        let lines = listed
-            .get("lines")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-            .unwrap_or_default();
-        let mut notes = vec![note.to_owned()];
-        if let Some(extra) = listed.get("notes").and_then(Value::as_array) {
-            notes.extend(extra.iter().filter_map(Value::as_str).map(str::to_owned));
-        }
-        let rc = listed.get("rc").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).unwrap_or(1);
-        Ok(CliAnswer { lines, notes, rc }.to_value())
+    pub fn new(release_root: Option<PathBuf>) -> Self {
+        Self { release_root }
     }
 }
 
@@ -400,7 +315,6 @@ impl Duty for ModulesToolsDuty {
         let words = call.words();
         let rest = words.get(1..).unwrap_or_default();
         match words.first().map(String::as_str) {
-            Some("modules") => self.serve_modules(call, rest),
             Some("tools") => Ok(serve_tools(rest, self.release_root.as_deref()).to_value()),
             _ => Err(Refusal::new("unsupported_operation")),
         }
@@ -417,34 +331,6 @@ mod tests {
 
     fn w(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    #[test]
-    fn modules_fold_matches_expected_spellings() {
-        for args in [&[][..], &["view"], &["pieces"], &["pieces", "--json"]] {
-            assert!(modules_answer(&w(args)).is_ok(), "{args:?}");
-        }
-        let cases: &[(&[&str], &str)] = &[
-            (&["switch", "ptyhold", "off", "--because", "x"], "fleet pieces uninstall ptyhold --apply"),
-            (&["switch", "ptyhold", "on"], "fleet pieces restore RUN --apply"),
-            (&["switch", "ptyhold", "default"], "fleet pieces restore RUN --apply"),
-            (&["switch", "ptyhold"], "`fleet pieces uninstall ptyhold` or `fleet pieces restore RUN`"),
-            (&["seam"], "retired"),
-            (&["seam", "--tighten", "--apply"], "retired"),
-            (&["debt", "fleet"], "per-project merge requests are handled by `fleet land`"),
-            (&["admit", "fleet"], "per-project merge requests are handled by `fleet land`"),
-            (&["check", "fleet"], "per-project merge requests are handled by `fleet land`"),
-            (&["apply", "fleet"], "per-project merge requests are handled by `fleet land`"),
-            (&["view", "fleet"], "retired"),
-            (&["fleet"], "retired"),
-            (&["preset", "all-off"], "retired"),
-            (&["loo", "start"], "retired"),
-            (&["a", "b"], "usage: fleet modules [args]"),
-        ];
-        for (args, expected) in cases {
-            let err = modules_answer(&w(args)).unwrap_err();
-            assert!(err.contains(expected), "{args:?}: got {err:?}, expected substring {expected:?}");
-        }
     }
 
     #[test]

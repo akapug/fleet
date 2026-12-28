@@ -58,12 +58,12 @@ impl JobEngine {
             .pids_max?;
         Some(if hit.limit > 0 {
             format!(
-                "tasks_max: this job met its task bound of {} on {} (the greater of job.tasks_max and job.tasks_per_core x its cores; pids.events max {}): new processes or threads were refused",
+                "tasks_max: this job met its task bound of {} on {} (job.tasks_max, more by a thirty-second of it for each core past 32; pids.events max {}): new processes or threads were refused",
                 hit.limit, req.host, hit.events
             )
         } else {
             format!(
-                "tasks_max: this job met its task bound on {} (job.tasks_max, job.tasks_per_core; pids.events max {}): new processes or threads were refused",
+                "tasks_max: this job met its task bound on {} (job.tasks_max; pids.events max {}): new processes or threads were refused",
                 req.host, hit.events
             )
         })
@@ -186,7 +186,7 @@ impl JobEngine {
         true
     }
 
-    /// An attempt that failed with its RAM tmp full runs once more with its tmp on disk (crate::job_tmp): fab chose the size,
+    /// An attempt that filled its RAM tmp and failed, or a test's that ended 0, runs once more with its tmp on disk (crate::job_tmp): fab chose the size,
     /// so the end is no verdict on the job. It stays free to run on the same node, whose disk is not what filled, so a pinned
     /// job and a gate run again too, each with its whole declared wall. -> false when it may not, or did already.
     pub(super) fn try_tmp_full_requeue(snap: &mut StoreSnapshot, req: &ExecutionRequest, output: &ExecutionOutput, config: &FabConfig, ts: u64) -> bool {
@@ -196,7 +196,9 @@ impl JobEngine {
         let Some(t) = term.filter(|r| r.cgroup_empty).and_then(|r| r.tmp).filter(|t| t.full) else { return false };
         let eligible = snap.jobs.get(&req.job_id).is_some_and(|job| job.current_attempt_id.as_deref() == Some(&req.attempt_id)
             && !job.state.is_terminal() && job.state != JobState::CancelRequested
-            && job.attempt_count < config.max_job_attempts && crate::job_tmp::filled(&job.extra).is_none());
+            && job.attempt_count < config.max_job_attempts && crate::job_tmp::filled(&job.extra).is_none()
+            // Ended 0, only a test runs again: a build or a landing that ended 0 may have done what is not done twice.
+            && (output.exit_code != 0 || job.extra.get("kind").and_then(serde_json::Value::as_str).is_none_or(|k| k == "TEST")));
         if !eligible { return false; }
         let reason = format!("{}: run again with its tmp on disk", crate::job_tmp::full_reason(&t, &req.host));
         Self::back_to_queue(snap, req, Some(output.exit_code), Some(output.log_path.as_str()), &reason, ("ram_tmp_full", json!(t)), "RAM_TMP_FULL_REPLACED",

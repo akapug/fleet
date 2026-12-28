@@ -391,6 +391,7 @@ pub(crate) fn proc_environ_cache_reading() -> fleetd_infra::heap::Reading {
     }
 }
 
+/// own-stamp: /proc/environ: a stamp of its own where the path is not /proc
 #[cfg(target_os = "linux")]
 fn stat_environ(proc_dir: &str) -> Result<EnvironMeta, Unreadable> {
     use std::os::unix::fs::MetadataExt as _;

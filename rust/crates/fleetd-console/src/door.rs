@@ -1046,6 +1046,11 @@ pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(
             }
             &["room"]
         }
+        "/api/owner/chat/signs" => {
+            req_str(payload, "room")?;
+            req_key(payload, "rows", "rows is required")?;
+            &[]
+        }
         "/api/owner/meld/open" => {
             req_str(payload, "topic")?;
             let seats_ok = match payload.get("seats") {
@@ -1075,18 +1080,20 @@ pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(
         | "/api/owner/homes" => &["action"],
         "/api/owner/toggle" | "/api/owner/piece" => &["name", "action"],
         "/api/owner/skill" => &["path", "action"],
-        "/api/owner/accounts" | "/api/owner/inject/act" => &["action", "id"],
+        "/api/owner/accounts" => &["action", "id"],
         "/api/owner/config/restore" => &["path", "backup"],
         "/api/owner/force-move" => &["row", "to", "reason"],
         "/api/owner/codex-reset" => &["member"],
         "/api/owner/furlough/recall" => &[],
         "/api/owner/modules/switch" => &["piece", "state", "expected"],
+        "/api/owner/guard" => &["id", "mode", "expected"],
+        "/api/owner/outward" => &["project", "mode", "expected"],
         "/api/owner/prune" => &["sid"],
         "/api/owner/node" => {
             req_strs(payload, &["node", "action"])?;
             return match payload.get("action").and_then(Value::as_str) {
-                Some("free" | "down") => Ok(()),
-                _ => Err("action must be \"free\" or \"down\"".into()),
+                Some("free" | "down" | "up") => Ok(()),
+                _ => Err("action must be \"free\", \"down\" or \"up\"".into()),
             };
         }
         "/api/owner/posture" => {

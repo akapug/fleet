@@ -1,7 +1,7 @@
 //! Short work (cursor commits, SessionStart boundary records, `hook.after` settlements) runs on
-//! `fleetd.hook_after_workers`, isolated from slow work (SessionStart skill-restore trim, scorer
-//! tickets) on `fleetd.hook_after_slow_workers`. Both queues bound depth (`fleetd.hook_after_queue`)
-//! and oldest-item wait (`fleetd.hook_after_queue_age_s`).
+//! 4 short workers, isolated from slow work (scorer
+//! tickets) on `fleetd.hook_after_slow_workers`. Both queues bound depth (256)
+//! and oldest-item wait (60 s).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,10 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-pub const AFTER_WORKERS_KEY: &str = "fleetd.hook_after_workers";
 pub const AFTER_SLOW_WORKERS_KEY: &str = "fleetd.hook_after_slow_workers";
-pub const AFTER_QUEUE_KEY: &str = "fleetd.hook_after_queue";
-pub const AFTER_QUEUE_AGE_KEY: &str = "fleetd.hook_after_queue_age_s";
 
 pub const DEFAULT_SHORT_WORKERS: usize = 4;
 pub const DEFAULT_SLOW_WORKERS: usize = 2;
@@ -54,13 +51,11 @@ impl AfterPoolConfig {
             settings.get(k).and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok())
                 .filter(|&v| v >= lo && v <= hi).unwrap_or(d)
         };
-        let age_s = settings.get(AFTER_QUEUE_AGE_KEY).and_then(Value::as_u64)
-            .filter(|&v| (1..=3600).contains(&v)).unwrap_or(DEFAULT_QUEUE_AGE_SECS);
         Self {
-            short_workers: u(AFTER_WORKERS_KEY, DEFAULT_SHORT_WORKERS, 1, 64),
+            short_workers: DEFAULT_SHORT_WORKERS,
             slow_workers: u(AFTER_SLOW_WORKERS_KEY, DEFAULT_SLOW_WORKERS, 1, 64),
-            queue_bound: u(AFTER_QUEUE_KEY, DEFAULT_QUEUE_BOUND, 1, 65_536),
-            queue_age: Duration::from_secs(age_s),
+            queue_bound: DEFAULT_QUEUE_BOUND,
+            queue_age: Duration::from_secs(DEFAULT_QUEUE_AGE_SECS),
         }
     }
 }

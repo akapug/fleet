@@ -17,7 +17,6 @@ pub const VERBS: &[&str] = &[
     "fab-alarm",
     "fab-share-check",
     "twice",
-    "fire",
     "interview",
     "project-setup",
     "watch",
@@ -25,6 +24,8 @@ pub const VERBS: &[&str] = &[
     "desktop-wake",
     "export",
     "row-moves-dry",
+    "seat-exec",
+    "seat-prepare-home",
 ];
 
 /// What `fleetd --help` prints, and what follows a refusal.
@@ -60,11 +61,6 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
        fleetd twice WORDS FILE | [--whole [MIN]] [--calls [THRESH]] FILE
                                        what the changed lines or functions of FILE hold that stands elsewhere in its
                                        checkout already (a line per copy, for the after-edit check)
-       fleetd fire --global DIR stop|lift ARGS...
-                                       a person's stop on Fire's steps, or its lift, in the caller's terminal (exec'd by
-                                       fleet fire stop|lift)
-       fleetd interview --global DIR [--questions] [--redo]
-                                       the know-your-user interview in the caller's terminal (exec'd by fleet interview)
        fleetd project-setup GLOBAL PATH add|forget FOLDER NAME [FLAGS]
                                        find, try and set what a project's landings ask, or take it back, in the
                                        caller's terminal (exec'd by fleet projects add|forget)
@@ -81,6 +77,11 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
                                        list; nothing is moved or written)
        fleetd export approve-spans --sha256 HEX
                                        record the operator-approved SHA-256 of reviewed_name_spans in the names table
+       fleetd seat-exec --uid N [--chdir DIR] [--env K=V ...] -- CMD [ARGS...]
+                                       narrow sudoers launcher for an isolated OS-user seat: verifies euid,
+                                       pins HOME/USER/LOGNAME from passwd, clears env, chdirs, and execs CMD
+       fleetd seat-prepare-home --stdin
+                                       prepare an isolated OS-user seat's 0700 home as that user from JSON on stdin
        fleetd --version | -V           print the version
        fleetd --help | -h | help       print this
 ";
@@ -196,7 +197,6 @@ mod tests {
         assert_eq!(read(&["commit-guard", "--help"]), Invocation::Verb("commit-guard"));
         assert_eq!(read(&["fab-share-check", "--json"]), Invocation::Verb("fab-share-check"));
         assert_eq!(read(&["box-weight", "--dry-run"]), Invocation::Verb("box-weight"));
-        assert_eq!(read(&["fire", "--global", "/srv/global", "lift", "s1"]), Invocation::Verb("fire"));
         assert_eq!(read(&["interview", "--global", "/srv/global", "--questions"]), Invocation::Verb("interview"));
         assert_eq!(read(&["watch", "--global", "/srv/global", "--", "cargo", "--help"]), Invocation::Verb("watch"));
         assert_eq!(read(&["desktop-wake", "--here", "--state-root", "/srv/global"]), Invocation::Verb("desktop-wake"));

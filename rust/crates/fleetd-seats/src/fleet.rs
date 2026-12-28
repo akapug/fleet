@@ -706,6 +706,10 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
         cut.map(|h| format!("{} ({})", h.what, h.id)).collect()
     }
 
+    fn tell_cut(&self, seat: &str, record: &Map<String, Value>, left: &[String]) {
+        crate::duty::cuts::owed_stop(self.duty, seat, record, "fleet fleet drain", &self.by, left, "fleet fleet wake", false);
+    }
+
     fn boot_id(&self) -> Option<String> {
         crate::waketick::host_boot_id()
     }
@@ -799,29 +803,8 @@ impl fd::WakePorts for DutyWakePorts<'_> {
     }
 }
 
-/// Validate `fleet_reboot.drain_until`: an ISO-8601 UTC instant or `<N><s|m|h|d>` with N > 0.
-fn valid_drain_until(raw: &str) -> bool {
-    let s = raw.trim();
-    if s.is_empty() {
-        return false;
-    }
-    if fleetd_infra::time::UtcTimestamp::parse_iso_utc(s).is_some() {
-        return true;
-    }
-    let Some(unit) = s.as_bytes().last().copied() else {
-        return false;
-    };
-    if !matches!(unit, b's' | b'm' | b'h' | b'd') {
-        return false;
-    }
-    let digits = &s[..s.len() - 1];
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && digits.parse::<u64>().is_ok_and(|n| n > 0)
-}
-
 fn reboot_plan(duty: &crate::duty::SeatsDuty) -> CliAnswer {
     let key = "fleet_reboot.command";
-    let timeout_key = "fleet_reboot.command_timeout_s";
-    let drain_key = "fleet_reboot.drain_until";
     let settings = crate::duty::read_settings_map(duty.global()).unwrap_or_default();
     let cmd = settings.get(key).cloned().unwrap_or_else(|| json!(["systemctl", "reboot"]));
     let words = match cmd.as_array() {
@@ -837,30 +820,16 @@ fn reboot_plan(duty: &crate::duty::SeatsDuty) -> CliAnswer {
             return CliAnswer::refuse(1, format!("fleet fleet reboot-plan: not in fleet 0.1 yet. {key} is empty or malformed"));
         }
     };
-    let timeout = settings.get(timeout_key).cloned().unwrap_or_else(|| json!(60.0));
-    let seconds = match timeout.as_f64() {
-        Some(t) if t.is_finite() && t > 0.0 => t,
-        _ => {
-            return CliAnswer::refuse(1, format!("fleet fleet reboot-plan: not in fleet 0.1 yet. {timeout_key} is UNKNOWN"));
-        }
-    };
-    let drain_until = settings.get(drain_key).cloned().unwrap_or_else(|| json!("3h"));
-    let drain_str = match drain_until.as_str().filter(|s| valid_drain_until(s)) {
-        Some(s) => s.trim().to_owned(),
-        None => {
-            return CliAnswer::refuse(1, format!("fleet fleet reboot-plan: not in fleet 0.1 yet. {drain_key} is UNKNOWN"));
-        }
-    };
+    const REBOOT_TIMEOUT_S: f64 = 60.0;
+    const REBOOT_DRAIN_UNTIL: &str = "3h";
     CliAnswer::refuse(
         1,
         format!(
-            "fleet fleet reboot-plan: not in fleet 0.1 yet. The command `fleet reboot --apply` would run \"{}\" ({}, up to {}s per {}, drain until {} per {}).",
+            "fleet fleet reboot-plan: not in fleet 0.1 yet. The command `fleet reboot --apply` would run \"{}\" ({}, up to {}s, drain until {}).",
             words.join(" "),
             key,
-            seconds,
-            timeout_key,
-            drain_str,
-            drain_key
+            REBOOT_TIMEOUT_S,
+            REBOOT_DRAIN_UNTIL,
         ),
     )
 }

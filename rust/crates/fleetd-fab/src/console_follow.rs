@@ -376,6 +376,8 @@ pub fn confirmed_journal(estate: &Path) -> JournalConfirm {
     JournalConfirm::Row { commit, ts }
 }
 
+/// The commit and timestamp a `restart-complete` row confirms (`confirmed_journal` reduced to its row), `(None, None)`
+/// when no production row confirmed.
 pub fn confirmed_at(estate: &Path) -> (Option<String>, Option<f64>) {
     match confirmed_journal(estate) {
         JournalConfirm::Row { commit, ts: RestartTs::At(t) } => (commit, Some(t)),
@@ -1251,8 +1253,21 @@ pub fn run(
     out
 }
 
+pub fn status_lines(
+    estate: &Path,
+    global_dir: &Path,
+    tree: &Path,
+    cfg: &ConsoleFollowConfig,
+    site: &SiteSettings,
+    live: Option<&str>,
+    now: Option<f64>,
+) -> (Vec<String>, Value) {
+    status_lines_with_probe(estate, global_dir, tree, cfg, site, live, now, |_| None)
+}
+
+/// As [`status_lines`], with `probe_browser` answering a browser ask; `pub` for the follow walk and its tests.
 #[allow(clippy::too_many_arguments)]
-fn status_lines_with_probe(
+pub fn status_lines_with_probe(
     estate: &Path,
     global_dir: &Path,
     tree: &Path,
@@ -1290,18 +1305,6 @@ fn status_lines_with_probe(
         ));
     }
     (lines, json!({"action": action, "why": why}))
-}
-
-pub fn status_lines(
-    estate: &Path,
-    global_dir: &Path,
-    tree: &Path,
-    cfg: &ConsoleFollowConfig,
-    site: &SiteSettings,
-    live: Option<&str>,
-    now: Option<f64>,
-) -> (Vec<String>, Value) {
-    status_lines_with_probe(estate, global_dir, tree, cfg, site, live, now, |_| None)
 }
 
 #[allow(clippy::too_many_arguments)]

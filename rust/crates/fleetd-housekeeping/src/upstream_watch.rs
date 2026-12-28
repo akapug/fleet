@@ -48,6 +48,13 @@ impl Default for UpstreamWatchSettings {
     }
 }
 
+const MAX_INSTALLED_VERSIONS: i64 = 1000;
+const FETCH_TIMEOUT_S: i64 = 45;
+const FETCH_MAX_BYTES: i64 = 2_097_152;
+const CHANGELOG_EXCERPT_CHARS: i64 = 6000;
+const ROW_MAX_CHARS: i64 = 24_000;
+const STATE_MAX_BYTES: i64 = 1_048_576;
+
 impl UpstreamWatchSettings {
     pub fn from_settings(s: &Settings) -> Self {
         let room = s.text("chat.alerts_room");
@@ -56,13 +63,13 @@ impl UpstreamWatchSettings {
             watch_releases: fleetd_infra::parts::watch_releases(Some(&s.text(fleetd_infra::parts::RELEASE))),
             do_not_track: s.value(DO_NOT_TRACK_KEY) == Value::Bool(true),
             versions_dir: s.text("upstream_watch.versions_dir"),
-            max_installed_versions: s.int("upstream_watch.max_installed_versions"),
+            max_installed_versions: MAX_INSTALLED_VERSIONS,
             changelog_url: s.text("upstream_watch.changelog_url"),
-            fetch_timeout_s: s.int("upstream_watch.fetch_timeout_s"),
-            fetch_max_bytes: s.int("upstream_watch.fetch_max_bytes"),
-            changelog_excerpt_chars: s.int("upstream_watch.changelog_excerpt_chars"),
-            row_max_chars: s.int("upstream_watch.row_max_chars"),
-            state_max_bytes: s.int("upstream_watch.state_max_bytes"),
+            fetch_timeout_s: FETCH_TIMEOUT_S,
+            fetch_max_bytes: FETCH_MAX_BYTES,
+            changelog_excerpt_chars: CHANGELOG_EXCERPT_CHARS,
+            row_max_chars: ROW_MAX_CHARS,
+            state_max_bytes: STATE_MAX_BYTES,
             alerts_room: (!room.is_empty()).then_some(room),
         }
     }

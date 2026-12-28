@@ -26,7 +26,7 @@ export const descriptor: RungDescriptor = {
     "setting:classbrief.agent_types", "setting:spawn.wip_mode", "setting:spawn.wip_seat_max", "setting:spawn.wip_project_max",
     "setting:spawn.wip_lane_age_h", "setting:spawn.wip_repos", "setting:spawn.wip_base", "setting:spawn.wip_refs",
     "setting:spawn.wip_cache_s", "setting:spawn.wip_git_s", "setting:spawn.wip_stale_s", "setting:spawn.wip_verdicts_path",
-    "setting:spawn.wip_settled_verdicts", "setting:spawn.wip_name_max", "setting:spawn.new_work_needs_owner_clearance",
+    "setting:spawn.wip_settled_verdicts", "setting:spawn.new_work_needs_owner_clearance",
     "lanes.unlanded", "lanes.content_landed", "seat.of",
   ],
 };
@@ -199,7 +199,7 @@ function wip(host: Host, brief: string, refuseMode: boolean): Wip {
   const verdicts = verdictsPath(host);
   const cacheS = refuseMode ? 0 : num(host, "spawn.wip_cache_s", 300);
   const minAgeH = num(host, "spawn.wip_lane_age_h", 12);
-  const nameMax = Math.max(1, num(host, "spawn.wip_name_max", 3));
+  const nameMax = 3;
   const got = host.fact("lanes.unlanded", {
     at: repo,
     base,

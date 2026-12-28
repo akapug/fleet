@@ -28,6 +28,13 @@ const JOBS_USAGE: &str = "usage: fleet jobs [list] [--json]
 
 const DOOR: &str = "is the door's here: it renders and installs each unit timer at the cut. `fleet jobs` lists them with their units' state";
 
+const Q_WAIT: Duration = Duration::from_secs(10);
+const EVENTS_SHOWN: usize = 200;
+const EVENT_DATA_CHARS: usize = 160;
+const CLOCK_TOP: usize = 25;
+const REST_WINDOW: Duration = Duration::from_secs(600);
+const REST_CPU_BUDGET_PCT: f64 = 1.0;
+
 /// The `fleet q` modes every duty's map names (ledger `invocation:q:*` rows), with the duty whose projection each is.
 const Q_LEDGERS: [&str; 3] = [
     include_str!("../../../../ledger/duty5.jsonl"),
@@ -237,7 +244,7 @@ fn projection(shared: &Shared, name: &str, args: &[String]) -> CliAnswer {
             None => refused(format!("fleet q: no projection {name}; `fleet q` lists them"), 2),
         };
     }
-    let Some(cell) = shared.body_when_idle(&id, shared.settings.q_wait) else {
+    let Some(cell) = shared.body_when_idle(&id, Q_WAIT) else {
         return CliAnswer {
             rc: 4,
             ..CliAnswer::default()
@@ -280,7 +287,7 @@ fn events(shared: &Shared, args: &[String]) -> Vec<String> {
         .iter()
         .filter(|e| e.seq > since && kind.is_none_or(|k| e.etype.starts_with(k)))
         .collect();
-    let skip = rows.len().saturating_sub(shared.settings.events_shown);
+    let skip = rows.len().saturating_sub(EVENTS_SHOWN);
     rows[skip..]
         .iter()
         .map(|e| {
@@ -290,7 +297,7 @@ fn events(shared: &Shared, args: &[String]) -> Vec<String> {
                 clock_hm(Some(secs(e.at))),
                 e.etype,
                 e.key,
-                short(&e.data, shared.settings.event_data_chars)
+                short(&e.data, EVENT_DATA_CHARS)
             )
         })
         .collect()
@@ -405,8 +412,8 @@ fn bytes(n: Option<u64>) -> String {
 }
 
 /// The rest-budget verdict for a judged window: the CPU the clock thread spent since it last rested, shared over the
-/// window `rest`, against `bones.rest_cpu_budget_pct` and the window floor `bones.rest_window_s`. The share is
-/// `100 * at_rest / rest`, the figure `fleet q clock` prints beside it.
+/// window `rest`, against `budget` and the window floor. The share is `100 * at_rest / rest`, the figure
+/// `fleet q clock` prints beside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestVerdict {
     /// The window was under the floor: no measurement, never a verdict.
@@ -416,7 +423,7 @@ pub enum RestVerdict {
 }
 
 /// Judge the clock thread's CPU at rest over `rest` against `budget` (a percentage of one core), with `floor`
-/// (`bones.rest_window_s`) as the least window that is a measurement. A window at or above the floor is judged; a window
+/// as the least window that is a measurement. A window at or above the floor is judged; a window
 /// under it reads Unknown, because a window too short to hold a measurement is not evidence of excess CPU.
 pub fn rest_verdict(at_rest: Duration, rest: Duration, budget: f64, floor: Duration) -> RestVerdict {
     if rest < floor {
@@ -435,7 +442,7 @@ pub fn rest_verdict(at_rest: Duration, rest: Duration, budget: f64, floor: Durat
 fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
     let top = flag(args, "--top")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(shared.settings.clock_top);
+        .unwrap_or(CLOCK_TOP);
     let book = hold(&shared.book);
     let mut jobs: Vec<(&String, &Cost, &crate::clock::JobBook)> = book
         .jobs
@@ -461,22 +468,22 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
     let thread_cpu = book.clock_tid.and_then(fleetd_infra::proc::task_cpu);
     let up = book.started.elapsed();
     let rest = book.rested_at.elapsed();
-    let floor = shared.settings.rest_window;
+    let floor = REST_WINDOW;
     match (thread_cpu, book.rest_cpu_from) {
         (Some(cpu), Some(from)) => {
             let pct = |c: Duration, over: Duration| {
                 100.0 * c.as_secs_f64() / over.as_secs_f64().max(f64::EPSILON)
             };
             let at_rest = cpu.saturating_sub(from);
-            let budget = shared.settings.rest_cpu_budget_pct;
-            // A window under bones.rest_window_s is no measurement: UNKNOWN, never OVER and never "within". Its share is
+            let budget = REST_CPU_BUDGET_PCT;
+            // A window under the rest floor is no measurement: UNKNOWN, never OVER and never "within". Its share is
             // not printed — `at_rest / ~0` is the denominator's artifact, not the thread's cost — so the at-rest clause
             // names the window and the floor that made it too short instead.
             let (verdict, at_rest_clause) = match rest_verdict(at_rest, rest, budget, floor) {
                 RestVerdict::Unknown { rest, floor } => (
                     "UNKNOWN".to_string(),
                     format!(
-                        "at rest {:.3}s in a {:.0}s window under bones.rest_window_s {:.0}s: too short to judge",
+                        "at rest {:.3}s in a {:.0}s window under the {:.0}s rest floor: too short to judge",
                         at_rest.as_secs_f64(),
                         rest.as_secs_f64(),
                         floor.as_secs_f64()
@@ -492,7 +499,7 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
                 ),
             };
             out.push(format!(
-                "clock thread cpu {:.3}s over {:.0}s up ({:.3}% of a core); {at_rest_clause}: {verdict} bones.rest_cpu_budget_pct {budget}% (judged over bones.rest_window_s {:.0}s)",
+                "clock thread cpu {:.3}s over {:.0}s up ({:.3}% of a core); {at_rest_clause}: {verdict} (rest budget {budget}% of a core, judged over a {:.0}s window)",
                 cpu.as_secs_f64(),
                 up.as_secs_f64(),
                 pct(cpu, up),
@@ -520,7 +527,7 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
             String::new()
         } else {
             format!(
-                "worker (off the clock) {:.2}s in {} passes  max {:.3}s  wall {:.1}s  read {}  ",
+                "worker (off the clock) {:.2}s in {} passes  max {:.3}s  wall {:.1}s  rchar {}  ",
                 w.cpu.as_secs_f64(),
                 w.calls,
                 w.max.as_secs_f64(),
@@ -529,7 +536,7 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
             )
         };
         out.push(format!(
-            "{:<40} {:>8.2}s {:>5.1}%  {:>6} calls  {:>7.1}ms/call  max {:.3}s  wall {:.1}s  read {}  {worker}{}",
+            "{:<40} {:>8.2}s {:>5.1}%  {:>6} calls  {:>7.1}ms/call  max {:.3}s  wall {:.1}s  rchar {}  {worker}{}",
             id,
             c.cpu.as_secs_f64(),
             share,
@@ -558,7 +565,7 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
             .collect();
         ranked.sort_by_key(|(_, read, _, _)| std::cmp::Reverse(*read));
         out.push(format!(
-            "passes: top five by name, of {} kept records over {} jobs, by bytes read",
+            "passes: top five by name, of {} kept records over {} jobs, by rchar (bytes read from anywhere, memory too)",
             records.len(),
             ranked.len()
         ));
@@ -606,7 +613,7 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
             out.push(format!("parts by cpu, newest {}: {named}", latest.name));
             if seen_part_jobs.len() >= 5 { break; }
         }
-        let mut threads: BTreeMap<String, u64> = BTreeMap::new();
+        let mut threads: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
             for task in tasks.flatten() {
                 let tid = task.file_name();
@@ -615,20 +622,22 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
                     .map(|c| c.trim().to_string())
                     .unwrap_or_else(|_| tid.to_string_lossy().into_owned());
                 // fail-open-allow: a thread that ended since the listing has no figure; the line ranks live threads only.
-                let rchar = std::fs::read_to_string(task.path().join("io")).ok().and_then(|io| {
-                    io.lines().find_map(|l| l.strip_prefix("rchar:").and_then(|v| v.trim().parse::<u64>().ok()))
+                let read = std::fs::read_to_string(task.path().join("io")).ok().and_then(|io| {
+                    let rchar = io.lines().find_map(|l| l.strip_prefix("rchar:"))?.trim().parse::<u64>().ok()?;
+                    Some((fleetd_infra::proc::disk_io(&io).0?, rchar))
                 });
-                if let Some(rchar) = rchar {
-                    *threads.entry(comm).or_insert(0) += rchar;
+                if let Some((disk, rchar)) = read {
+                    let sum = threads.entry(comm).or_default();
+                    *sum = (sum.0 + disk, sum.1 + rchar);
                 }
             }
         }
-        let mut th: Vec<(String, u64)> = threads.into_iter().collect();
-        th.sort_by_key(|(_, rchar)| std::cmp::Reverse(*rchar));
+        let mut th: Vec<(String, (u64, u64))> = threads.into_iter().collect();
+        th.sort_by_key(|(_, read)| std::cmp::Reverse(*read));
         let top = th.iter().take(5)
-            .map(|(name, rchar)| format!("{name} {}", bytes(Some(*rchar))))
+            .map(|(name, (disk, rchar))| format!("{name} {} of {}", bytes(Some(*disk)), bytes(Some(*rchar))))
             .collect::<Vec<_>>().join(", ");
-        out.push(format!("passes: live threads by name (cumulative rchar): {top}"));
+        out.push(format!("passes: live threads by name (bytes read from disk, of all bytes read): {top}"));
         for (site, row) in fleetd_infra::child::git_callers() {
             let starts: u64 = row.verbs.values().sum();
             let verbs = row.verbs.iter().map(|(verb, n)| format!("{verb} x{n}")).collect::<Vec<_>>().join(", ");
@@ -651,7 +660,7 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
                     format!("{name} x{reaps} {} write {}", amount(*read), amount(*write))
                 })
                 .collect::<Vec<_>>().join(", ");
-            out.push(format!("passes: reaped children by program (reaps; approximate read/write bytes from child rchar/wchar before reap; a git caller names its subcommand): {rows}"));
+            out.push(format!("passes: reaped children by program (reaps; disk bytes read and written, from the child before reap; a git caller names its subcommand): {rows}"));
         }
         if let Some(line) = isolated_check_children_line(fleetd_infra::child::check_children()) {
             out.push(line);
@@ -664,7 +673,7 @@ fn isolated_check_children_line(mut checks: Vec<fleetd_infra::child::CheckChildI
     if checks.is_empty() {
         return None;
     }
-    checks.sort_by_key(|c| std::cmp::Reverse((c.rchar, c.runs, c.fallback_runs)));
+    checks.sort_by_key(|c| std::cmp::Reverse((c.read_bytes, c.runs, c.fallback_runs)));
     let rows = checks
         .iter()
         .map(|c| {
@@ -687,8 +696,8 @@ fn isolated_check_children_line(mut checks: Vec<fleetd_infra::child::CheckChildI
                 "{} x{} ~{} write ~{}{suffix}",
                 c.label,
                 c.runs,
-                bytes(Some(c.rchar)),
-                bytes(Some(c.wchar))
+                bytes(Some(c.read_bytes)),
+                bytes(Some(c.write_bytes))
             )
         })
         .collect::<Vec<_>>()
@@ -721,43 +730,24 @@ fn schedule(shared: &Shared, r: &Registration) -> String {
     }
 }
 
-const LOADED_UNITS_ARGS: [&str; 7] = [
-    "--user",
-    "list-units",
-    "--type=timer",
-    "--all",
-    "--plain",
-    "--no-legend",
-    "--no-pager",
-];
+fn loaded_units() -> Result<BTreeMap<String, String>, String> {
+    let units = fleetd_infra::unit_census::user_units()
+        .map_err(|e| format!("{e}: unit states are UNKNOWN"))?;
+    Ok(timer_states(&units))
+}
 
-fn loaded_units(timeout: Duration) -> Result<BTreeMap<String, String>, String> {
-    let mut cmd = std::process::Command::new("systemctl");
-    cmd.args(LOADED_UNITS_ARGS);
-    let out = fleetd_infra::child::bounded(&mut cmd, None, timeout)
-        .map_err(|e| format!("systemctl could not be read ({e}): unit states are UNKNOWN"))?;
-    let Some(status) = out.status else {
-        return Err("systemctl did not answer in bones.units_read_timeout_s: unit states are UNKNOWN".into());
-    };
-    if !status.success() {
-        return Err(format!("systemctl refused the timer listing ({status}): unit states are UNKNOWN"));
+fn timer_states(units: &BTreeMap<String, (String, String, String)>) -> BTreeMap<String, String> {
+    let mut timers = BTreeMap::new();
+    for (name, (_, active, sub)) in units {
+        let Some(bare) = name.strip_suffix(".timer") else { continue };
+        let state = if active == "active" {
+            format!("active/{sub}")
+        } else {
+            active.clone()
+        };
+        timers.insert(bare.to_string(), state);
     }
-    let mut units = BTreeMap::new();
-    for line in String::from_utf8_lossy(&out.out).lines() {
-        let w: Vec<&str> = line.split_whitespace().collect();
-        if let (Some(name), true) = (
-            w.first().and_then(|n| n.strip_suffix(".timer")),
-            w.len() >= 4,
-        ) {
-            let state = if w[2] == "active" {
-                format!("active/{}", w[3])
-            } else {
-                w[2].to_string()
-            };
-            units.insert(name.to_string(), state);
-        }
-    }
-    Ok(units)
+    timers
 }
 
 /// Each mounted remedy's state as `fleet jobs` says it: its newest breach that ran it (merging durable
@@ -875,37 +865,32 @@ fn parse_schedule_period_s(sched: &str) -> Option<f64> {
     None
 }
 
-/// One bounded `systemctl --user show` for loaded timer units' last trigger timestamp (epoch seconds).
+/// Each loaded timer unit's last trigger timestamp (epoch seconds), from the shared census's named-units
+/// `show` (goal/12): `Id,LastTriggerUSec` blocks memoized per unit set per window; `Id=`/`Names=` aliases
+/// share one block, so each unit's block is read once.
 fn loaded_timer_last_runs(units: &[String], timeout: Duration) -> Result<BTreeMap<String, f64>, String> {
     if units.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut cmd = std::process::Command::new("systemctl");
-    cmd.args(["--user", "show", "--timestamp=unix", "--property=Id,LastTriggerUSec"]);
-    for u in units {
-        cmd.arg(format!("{u}.timer"));
-    }
-    let out = fleetd_infra::child::bounded(&mut cmd, None, timeout)
-        .map_err(|e| format!("systemctl show could not be read ({e}): timer last runs are UNKNOWN"))?;
-    let Some(status) = out.status else {
-        return Err("systemctl show did not answer in bones.units_read_timeout_s: timer last runs are UNKNOWN".into());
+    let timers: Vec<String> = units.iter().map(|u| format!("{u}.timer")).collect();
+    let blocks = fleetd_infra::unit_census::user_unit_show_named(&timers, "Id,LastTriggerUSec", timeout)
+        .map_err(|e| format!("{e}: timer last runs are UNKNOWN"))?;
+    let prop = |block: &str, key: &str| -> Option<String> {
+        let want = format!("{key}=");
+        block.lines().filter_map(|l| l.strip_prefix(&want)).next_back().map(|v| v.trim().to_owned())
     };
-    if !status.success() {
-        return Err(format!("systemctl show refused timer timestamps ({status}): timer last runs are UNKNOWN"));
-    }
     let mut runs = BTreeMap::new();
-    let (mut id, mut last): (Option<String>, Option<f64>) = (None, None);
-    for line in String::from_utf8_lossy(&out.out).lines().chain(std::iter::once("")) {
-        if line.is_empty() {
-            if let (Some(u), Some(ts)) = (id.take(), last.take()) {
-                runs.insert(u, ts);
-            }
+    let mut seen = BTreeSet::new();
+    for block in blocks.values() {
+        if !seen.insert(block.as_str()) {
             continue;
         }
-        if let Some(v) = line.strip_prefix("Id=") {
-            id = v.strip_suffix(".timer").map(str::to_owned);
-        } else if let Some(v) = line.strip_prefix("LastTriggerUSec=") {
-            last = v.trim().strip_prefix('@').unwrap_or(v.trim()).parse::<f64>().ok().filter(|t| *t > 0.0);
+        let id = prop(block, "Id").and_then(|v| v.strip_suffix(".timer").map(str::to_owned));
+        let last = prop(block, "LastTriggerUSec").and_then(|v| {
+            v.strip_prefix('@').unwrap_or(v.as_str()).parse::<f64>().ok().filter(|t| *t > 0.0)
+        });
+        if let (Some(u), Some(ts)) = (id, last) {
+            runs.insert(u, ts);
         }
     }
     Ok(runs)
@@ -959,7 +944,7 @@ fn collect_jobs(
     now_s: f64,
 ) -> (Vec<Value>, Option<String>) {
     let settings = shared.live.now();
-    let units = loaded_units(settings.units_read_timeout);
+    let units = loaded_units();
     let (timer_last, show_err) = match &units {
         Ok(u) => {
             let loaded: Vec<String> = regs
@@ -967,7 +952,7 @@ fn collect_jobs(
                 .filter(|r| r.is_unit_timer())
                 .filter_map(|r| r.unit.as_ref().filter(|n| u.get(*n).is_some_and(|st| st != "not-loaded" && st != "unknown")).cloned())
                 .collect();
-            match loaded_timer_last_runs(&loaded, settings.units_read_timeout) {
+            match loaded_timer_last_runs(&loaded, crate::settings::UNITS_READ_TIMEOUT) {
                 Ok(m) => (m, None),
                 Err(e) => (BTreeMap::new(), Some(e)),
             }
@@ -1344,8 +1329,8 @@ mod tests {
             CheckChildIo {
                 label: "editcheck".into(),
                 runs: 4,
-                rchar: 2 * 1024 * 1024,
-                wchar: 512 * 1024,
+                read_bytes: 2 * 1024 * 1024,
+                write_bytes: 512 * 1024,
                 unknown_io: 0,
                 fallback_runs: 0,
                 last_fallback_reason: None,
@@ -1353,8 +1338,8 @@ mod tests {
             CheckChildIo {
                 label: "tick-release-export-check".into(),
                 runs: 2,
-                rchar: 10 * 1024 * 1024,
-                wchar: 1024 * 1024,
+                read_bytes: 10 * 1024 * 1024,
+                write_bytes: 1024 * 1024,
                 unknown_io: 1,
                 fallback_runs: 0,
                 last_fallback_reason: None,
@@ -1374,17 +1359,17 @@ mod tests {
             CheckChildIo {
                 label: "editcheck".into(),
                 runs: 1,
-                rchar: 1024 * 1024,
-                wchar: 256 * 1024,
+                read_bytes: 1024 * 1024,
+                write_bytes: 256 * 1024,
                 unknown_io: 1,
                 fallback_runs: 2,
                 last_fallback_reason: Some("unit_not_started"),
             },
             CheckChildIo {
-                label: "editcheck-clippy".into(),
+                label: "tick-release-export-check".into(),
                 runs: 0,
-                rchar: 0,
-                wchar: 0,
+                read_bytes: 0,
+                write_bytes: 0,
                 unknown_io: 0,
                 fallback_runs: 3,
                 last_fallback_reason: Some("empty_slice"),
@@ -1396,19 +1381,46 @@ mod tests {
             "{fb_line}"
         );
         assert!(
-            fb_line.contains("editcheck-clippy x0 ~0B write ~0B (3 direct fallback (billed to the front's children: empty_slice))"),
+            fb_line.contains("tick-release-export-check x0 ~0B write ~0B (3 direct fallback (billed to the front's children: empty_slice))"),
             "{fb_line}"
         );
     }
 
-    /// danger: stuck: asking systemctl for all service units pulls ~90 KB per /health draw only to discard every .service line
+    /// goal/12: `fleet jobs` and `job_beats` must not spawn their own `systemctl --user list-units`
+    /// per read — `loaded_units` rides `unit_census::user_units`, so repeat reads inside the
+    /// [`CENSUS_TTL_NS`](fleetd_infra::unit_census::CENSUS_TTL_NS) window add no reap.
     #[test]
-    fn loaded_units_queries_only_timers() {
-        assert!(
-            super::LOADED_UNITS_ARGS.contains(&"--type=timer"),
-            "loaded_units must request only --type=timer: {:?}",
-            super::LOADED_UNITS_ARGS
+    fn loaded_units_shares_the_census_spawn_per_window() {
+        fn systemctl_reaps() -> u64 {
+            fleetd_infra::child::reaped_children()
+                .iter()
+                .filter(|(program, _, _, _, _)| program == "systemctl")
+                .map(|(_, _, n, _, _)| *n)
+                .sum()
+        }
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(1));
+        let _ = super::loaded_units();
+        let first = systemctl_reaps();
+        let _ = super::loaded_units();
+        assert_eq!(
+            systemctl_reaps(),
+            first,
+            "a second loaded_units inside the TTL window must not respawn systemctl"
         );
+    }
+
+    #[test]
+    fn timer_states_maps_census_triples_to_jobs_states() {
+        let triple = |l: &str, a: &str, s: &str| (l.to_string(), a.to_string(), s.to_string());
+        let units = std::collections::BTreeMap::from([
+            ("a.timer".to_string(), triple("loaded", "active", "running")),
+            ("b.timer".to_string(), triple("loaded", "failed", "failed")),
+            ("c.service".to_string(), triple("loaded", "active", "running")),
+        ]);
+        let got = super::timer_states(&units);
+        assert_eq!(got.get("a").map(String::as_str), Some("active/running"));
+        assert_eq!(got.get("b").map(String::as_str), Some("failed"));
+        assert_eq!(got.len(), 2, "only .timer names map, keys lose the suffix: {got:?}");
     }
 
     #[test]

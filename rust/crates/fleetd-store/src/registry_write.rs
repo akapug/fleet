@@ -109,12 +109,12 @@ fn register_git_locked(projection_path: &Path, authored_path: &Path, req: &Reque
 
     let mut projection = read_layer(projection_path)?;
     let auth = read_layer(authored_path)?;
-    let prior = object_at(&projection, "projects").and_then(|p| p.get(name)).cloned();
-    if let Some(prior) = &prior {
-        if prior.get("path").and_then(PyJson::as_str) != Some(path) {
-            return Err(Refusal::ValueError("projection project name already binds another path".into()));
-        }
-    }
+    // The projection's own row is a base for the record only at this path: at another one it is judged by the merged view
+    // below, where a forgotten row is gone though the file still holds it until the next publish.
+    let prior = object_at(&projection, "projects")
+        .and_then(|p| p.get(name))
+        .filter(|r| r.get("path").and_then(PyJson::as_str) == Some(path))
+        .cloned();
     let read = digest(&projection, &auth);
     // `reg = merge(projection, auth)`: the strict merged view, over copies (the reads above stay raw for the digest).
     let mut reg = projection.clone();
@@ -123,8 +123,12 @@ fn register_git_locked(projection_path: &Path, authored_path: &Path, req: &Reque
     merge_in_place(&mut reg, &mut auth_for_merge, &mut deps)
         .map_err(|e| Refusal::ValueError(format!("ValueError: {e}")))?;
     if let Some(rec) = object_at(&reg, "projects").and_then(|p| p.get(name)) {
-        if rec.get("path").and_then(PyJson::as_str) != Some(path) {
-            return Err(Refusal::ValueError("project name already binds another path".into()));
+        let holder = rec.get("path").and_then(PyJson::as_str);
+        if holder != Some(path) {
+            return Err(Refusal::ValueError(format!(
+                "project name already binds another path: {name} is {}; free it with `fleet projects forget {name} --keep-log --apply`",
+                holder.unwrap_or("a record without a path")
+            )));
         }
     }
     if let Some(PyJson::Object(rows)) = object_at(&reg, "projects") {
@@ -144,9 +148,11 @@ fn register_git_locked(projection_path: &Path, authored_path: &Path, req: &Reque
             return Err(Refusal::ValueError("project binding generation belongs to another path".into()));
         }
     }
-    let forgotten = auth.get("forgotten_projects").and_then(|f| f.get(name)).is_some();
-    let in_authored = auth.get("projects").and_then(|p| p.get(name)).is_some();
-    if forgotten || (in_authored && authored_rec.is_none()) {
+    // A tombstone binds its own folder, never the word: a forgotten folder's archive and authored entry stand by path.
+    let gone = forgotten_path(&auth, name);
+    let authored_at = auth.get("projects").and_then(|p| p.get(name)).map(|e| e.get("path").and_then(PyJson::as_str));
+    let others = authored_rec.is_none() && authored_at.is_some_and(|at| gone.is_none() || at != gone);
+    if gone == Some(path) || others {
         return Err(Refusal::ValueError("project has incompatible authored or forgotten identity".into()));
     }
     if req.apply && req.expect != Some(read.as_str()) {
@@ -283,7 +289,7 @@ fn ensure_projects(doc: &mut PyJson) {
 }
 
 /// This process's REAL uid (Python `os.getuid`), from `/proc/self/status` on Linux, falling back to effective uid.
-fn real_uid() -> u32 {
+pub fn real_uid() -> u32 {
     #[cfg(target_os = "linux")]
     {
         std::fs::read_to_string("/proc/self/status")
@@ -404,14 +410,8 @@ pub struct StateChange {
 
 pub fn set_state(projection: &Path, authored: &Path, req: &StateRequest<'_>, lock_wait: Duration) -> Result<StateChange, Refusal> {
     let _guard = if req.apply { Some(lock(projection, lock_wait)?) } else { None };
-    let (reg, mut auth) = read_merged(projection, authored)?;
-    let path = record_path(&reg, req.name)?;
-    let slot = authority_slot(&auth, req.name, &path);
-    let malformed = || Refusal::ValueError("registry UNKNOWN: registry project population is malformed".into());
-    let entry = authored_slot(&mut auth, &slot).ok_or_else(malformed)?;
-    if entry.get("path").is_none() {
-        entry.set("path", PyJson::str(&path));
-    }
+    let mut auth = PyJson::Null;
+    let entry = authored_of(projection, authored, req.name, &mut auth)?;
     let was = entry.get("state").cloned();
     let subject = format!("fleet projects state {}", req.name);
     let now = if req.colour == "clear" {
@@ -439,6 +439,32 @@ pub fn set_state(projection: &Path, authored: &Path, req: &StateRequest<'_>, loc
         record_light(projection.parent().unwrap_or(projection), req.name, was.as_ref(), now.as_ref(), req.by);
     }
     Ok(StateChange { was, now })
+}
+
+pub fn set_said(projection: &Path, authored: &Path, name: &str, text: &str, stuck: bool, by: &str, lock_wait: Duration) -> Result<(), Refusal> {
+    let _guard = lock(projection, lock_wait)?;
+    let mut auth = PyJson::Null;
+    authored_of(projection, authored, name, &mut auth)?.set("said", PyJson::obj([
+        ("text", PyJson::str(text)),
+        ("stuck", PyJson::Bool(stuck)),
+        ("by", PyJson::str(by)),
+        ("ts", PyJson::int(crate::time::now() as i64)),
+    ]));
+    write_json(authored, &auth).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))
+}
+
+/// Project `name`'s own entry of the authored layer, which is read into `auth`; begun with its path where none stands.
+fn authored_of<'a>(projection: &Path, authored: &Path, name: &str, auth: &'a mut PyJson) -> Result<&'a mut PyJson, Refusal> {
+    let (reg, read) = read_merged(projection, authored)?;
+    *auth = read;
+    let path = record_path(&reg, name)?;
+    let slot = authority_slot(auth, name, &path);
+    let malformed = || Refusal::ValueError("registry UNKNOWN: registry project population is malformed".into());
+    let entry = authored_slot(auth, &slot).ok_or_else(malformed)?;
+    if entry.get("path").is_none() {
+        entry.set("path", PyJson::str(&path));
+    }
+    Ok(entry)
 }
 
 fn record_light(fleet_global: &Path, name: &str, was: Option<&PyJson>, now: Option<&PyJson>, by: &str) {
@@ -541,7 +567,7 @@ pub fn repoint(projection: &Path, authored: &Path, req: &RepointRequest<'_>, loc
     let empty = PyJson::Object(Vec::new());
     let forgotten_rows = auth.get("forgotten_projects").cloned().unwrap_or_else(|| empty.clone());
     let binding_rows = auth.get("project_bindings").cloned().unwrap_or_else(|| empty.clone());
-    if forgotten_rows.get(name).is_some() {
+    if forgotten_rows.get(name).is_some() && !listed(&reg, name) {
         return Err(err("project is forgotten; restore before repoint or undo"));
     }
     let Some(PyJson::Object(reg_projects)) = object_at(&reg, "projects").cloned() else {
@@ -747,6 +773,28 @@ pub fn repoint(projection: &Path, authored: &Path, req: &RepointRequest<'_>, loc
     Ok(target)
 }
 
+/// The folder `name`'s tombstone stands for.
+fn forgotten_path<'a>(auth: &'a PyJson, name: &str) -> Option<&'a str> {
+    auth.get("forgotten_projects")?.get(name)?.get("record")?.get("path")?.as_str()
+}
+
+/// Whether the merged view lists `name`: a forgotten name taken by another folder is a live project again.
+fn listed(reg: &PyJson, name: &str) -> bool {
+    object_at(reg, "projects").and_then(|p| p.get(name)).is_some()
+}
+
+/// The word was taken by a second folder that is now forgotten too: the older archive moves to the path-stamped key,
+/// where it can still be restored, before the newer one is written under the name.
+fn set_aside(forgotten: &mut PyJson, name: &str, newer: &str) {
+    let Some(mut row) = forgotten.get(name).cloned() else { return };
+    let Some(older) = row.get("record").and_then(|r| r.get("path")).and_then(PyJson::as_str).filter(|p| *p != newer) else { return };
+    let key = stamped_key(name, LEGACY_STAMP_SEP, Some(older));
+    if let Some(record) = projection_object_mut(&mut row, "record") {
+        record.set("name", PyJson::str(&key));
+    }
+    forgotten.set(&key, row);
+}
+
 /// `name` now stands for `path`: a forgotten name of the same folder leaves the projection in the same write. The build
 /// client reads that file alone, takes the first name it finds for a folder, and knows nothing of what is forgotten.
 fn drop_replaced(projection: &mut PyJson, auth: &PyJson, name: &str, path: &str) {
@@ -771,13 +819,7 @@ fn archive(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wai
     let _guard = if apply { Some(lock(projection, lock_wait)?) } else { None };
     let (reg, mut auth) = read_merged(projection, authored)?;
     forgotten(&auth).map_err(unknown)?;
-    if let Some(path) = auth
-        .get("forgotten_projects")
-        .and_then(|f| f.get(name))
-        .and_then(|row| row.get("record"))
-        .and_then(|r| r.get("path"))
-        .and_then(PyJson::as_str)
-    {
+    if let Some(path) = forgotten_path(&auth, name).filter(|_| !listed(&reg, name)) {
         if apply {
             return Err(Refusal::Unchanged(format!("fleet projects forget {name}: already forgotten ({path}): {UNCHANGED_TAIL}")));
         }
@@ -822,6 +864,7 @@ fn archive(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wai
             auth.set("forgotten_projects", PyJson::Object(Vec::new()));
         }
         if let Some(fp) = projection_object_mut(&mut auth, "forgotten_projects") {
+            set_aside(fp, name, &path);
             fp.set(name, row);
         }
         write_json(authored, &auth).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
@@ -944,23 +987,32 @@ pub fn restore(projection: &Path, authored: &Path, name: &str, apply: bool, lock
     Ok(rec_path)
 }
 
-/// Remove a standalone clone's projection entries from `registry.json` under the shared registry lock,
-/// refusing if `real_path` is a registered project (unless it is authored `retired` or archived under
-/// `forgotten_projects`), contains another registered project checkout, or sits inside a registered parent
-/// project unless `real_path` (currently on disk at `at`) owns its own standalone `.git` directory and is
-/// not tracked by any enclosing git repository.
+/// What [`unregister_clone`] takes out of `registry.json`, or would: the rows, and those among them that it ends itself.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Unregistered {
+    pub rows: Vec<String>,
+    pub scan_made: Vec<String>,
+}
+
+/// Remove a standalone clone's projection entries from `registry.json` under the shared registry lock. Somebody's registration
+/// refuses: it ends by `forget` or an authored `retired`. A row that a scan of the disk made ends here, when nothing names the
+/// project: no authored record (team, light, gate), binding, session, land setting (`land`: the words of land.next.*), and
+/// nothing `used` knows (the caller's look at seats and session folders; what does not read is an Err).
+/// Refuses too when the clone contains another registered checkout, or sits inside a registered parent unless `real_path`
+/// (on disk now at `at`) owns its own `.git` directory and no enclosing git repository tracks it.
 ///
-/// With `apply == false`, runs the exact same checks without acquiring the lock or writing and returns the
-/// sorted projection keys that `--apply` would remove.
+/// With `apply == false` the same checks run without the lock and without a write.
+#[allow(clippy::too_many_arguments)]
 pub fn unregister_clone(
     projection: &Path,
     authored: &Path,
     real_path: &Path,
     at: &Path,
-    land_active: &[String],
+    land: &[String],
+    used: &dyn Fn(&str) -> Result<Option<String>, String>,
     apply: bool,
     lock_wait: Duration,
-) -> Result<Vec<String>, Refusal> {
+) -> Result<Unregistered, Refusal> {
     let unknown = |e: String| Refusal::ValueError(format!("registry UNKNOWN: {e}"));
     let _guard = if apply { Some(lock(projection, lock_wait)?) } else { None };
     let mut proj = read_layer(projection)?;
@@ -981,6 +1033,7 @@ pub fn unregister_clone(
             .unwrap_or(plain)
     };
 
+    let mut out = Unregistered::default();
     if let Some(PyJson::Object(active)) = object_at(&merged, "projects") {
         for (name, rec) in active {
             let Some(raw) = rec.get("path").and_then(PyJson::as_str).filter(|p| !p.is_empty()) else {
@@ -1001,54 +1054,55 @@ pub fn unregister_clone(
                 }
                 continue;
             }
-            let retired = rec
-                .get("retired")
-                .is_some_and(|v| !matches!(v, PyJson::Null | PyJson::Bool(false)));
-            let has_authored = authority_record(&auth, name, Some(raw), &mut Resolutions::default())
-                .map_err(unknown)?
-                .1
-                .filter(|e| matches!(e, PyJson::Object(_)))
-                .is_some_and(|e| {
-                    let auth_retired = e
-                        .get("retired")
-                        .is_some_and(|v| !matches!(v, PyJson::Null | PyJson::Bool(false)));
-                    !auth_retired
-                        && AUTHORED_FIELDS
-                            .iter()
-                            .any(|field| e.get(field).is_some_and(|v| !matches!(v, PyJson::Null | PyJson::Bool(false))))
-                });
-            let in_land = land_active.iter().any(|p| p == name);
-            // Its status is no leave: "shelf" and "dormant" only say that no agent worked there lately, which is true of
-            // projects of ours too. Somebody's word is: `forget`, or an authored `retired`.
-            if in_land || has_authored || !retired {
+            let set = |of: &PyJson, field: &str| of.get(field).is_some_and(|v| !matches!(v, PyJson::Null | PyJson::Bool(false)));
+            let entry = authority_record(&auth, name, Some(raw), &mut Resolutions::default()).map_err(unknown)?.1;
+            // A scan stamps `first_seen` and says "shelf"; `fleet projects add` says "active".
+            let scan_made = set(rec, "first_seen") && rec.get("status").and_then(PyJson::as_str) == Some("shelf");
+            let named = if land.iter().any(|word| word.split('=').next().map(str::trim) == Some(name) || word.contains(raw)) {
+                Some("a land setting names it".to_owned())
+            } else if set(rec, "retired") {
+                entry.filter(|e| !set(e, "retired") && AUTHORED_FIELDS.iter().any(|f| set(e, f))).map(|_| "it has an authored record".to_owned())
+            } else if !scan_made {
+                Some("somebody registered it".to_owned())
+            } else if entry.is_some() || auth.get("project_bindings").and_then(|b| b.get(name)).is_some() {
+                Some("a scan made the row, but it has an authored record".to_owned())
+            } else if set(rec, "last_seen") || rec.get("sessions").is_some_and(|s| !matches!(s, PyJson::Object(rows) if rows.is_empty())) {
+                Some("a scan made the row, but it saw sessions in it".to_owned())
+            } else {
+                let by = used(name).map_err(unknown)?;
+                if by.is_none() {
+                    out.scan_made.push(name.clone());
+                }
+                by.map(|by| format!("a scan made the row, but {by}"))
+            };
+            if let Some(why) = named {
                 return Err(Refusal::ValueError(format!(
-                    "'{name}' is a registered project at {}; unregister it first with `fleet projects forget {name} --apply`",
+                    "'{name}' is a registered project at {} ({why}); unregister it first with `fleet projects forget {name} --apply`",
                     real_path.display()
                 )));
             }
         }
     }
 
-    let mut removed: Vec<String> = Vec::new();
     if let Some(PyJson::Object(rows)) = object_at(&proj, "projects") {
         for (key, rec) in rows {
             if let Some(raw) = rec.get("path").and_then(PyJson::as_str).filter(|p| !p.is_empty()) {
                 if Path::new(raw) == real_path || resolve_entry(raw) == real_path {
-                    removed.push(key.clone());
+                    out.rows.push(key.clone());
                 }
             }
         }
     }
-    removed.sort();
-    removed.dedup();
+    out.rows.sort();
+    out.rows.dedup();
 
-    if apply && !removed.is_empty() {
+    if apply && !out.rows.is_empty() {
         if let Some(PyJson::Object(rows)) = projection_object_mut(&mut proj, "projects") {
-            rows.retain(|(key, _)| !removed.contains(key));
+            rows.retain(|(key, _)| !out.rows.contains(key));
         }
         write_json(projection, &proj).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
     }
-    Ok(removed)
+    Ok(out)
 }
 
 fn check_registered_parent(name: &str, entry_path: &Path, real_path: &Path, at: &Path) -> Result<(), Refusal> {
@@ -1065,7 +1119,7 @@ fn check_registered_parent(name: &str, entry_path: &Path, real_path: &Path, at: 
     if rel.as_os_str().is_empty() || rel.components().any(|c| c.as_os_str() == ".git") {
         return Err(refuse("target sits inside parent's .git directory"));
     }
-    verify_target_standalone_git(at, &refuse)?;
+    standalone_git(at).map_err(|e| refuse(&e))?;
     check_not_owned_by_repo(entry_path, real_path, &refuse)?;
     if let Some(parent) = real_path.parent().filter(|p| *p != entry_path) {
         check_not_owned_by_repo(parent, real_path, &refuse)?;
@@ -1073,61 +1127,54 @@ fn check_registered_parent(name: &str, entry_path: &Path, real_path: &Path, at: 
     Ok(())
 }
 
-fn verify_target_standalone_git(at: &Path, refuse: &dyn Fn(&str) -> Refusal) -> Result<(), Refusal> {
+/// Whether the folder at `at` is a git checkout with a `.git` directory of its own: Ok(false), or Ok(true) for one of which only
+/// the hooks folders are left. Err: why not.
+pub fn standalone_git(at: &Path) -> Result<bool, String> {
     let dot_git = at.join(".git");
     match std::fs::symlink_metadata(&dot_git) {
-        Ok(m) if m.file_type().is_symlink() => return Err(refuse("target has a symlinked .git")),
-        Ok(m) if !m.is_dir() => return Err(refuse("target .git is not a directory (linked worktree or submodule)")),
+        Ok(m) if m.file_type().is_symlink() => return Err("target has a symlinked .git".into()),
+        Ok(m) if !m.is_dir() => return Err("target .git is not a directory (linked worktree or submodule)".into()),
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(refuse("target has no standalone .git directory"));
-        }
-        Err(e) => return Err(refuse(&format!("cannot inspect target .git: {e}"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("target has no standalone .git directory".into()),
+        Err(e) => return Err(format!("cannot inspect target .git: {e}")),
     }
     match std::fs::symlink_metadata(dot_git.join("commondir")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(_) => return Err(refuse("target shares another repository's git directory")),
-        Err(e) => return Err(refuse(&format!("cannot inspect target .git/commondir: {e}"))),
+        Ok(_) => return Err("target shares another repository's git directory".into()),
+        Err(e) => return Err(format!("cannot inspect target .git/commondir: {e}")),
     }
-    if is_hooks_only_shell(at).map_err(|e| refuse(&e))? {
-        return Ok(());
+    if is_hooks_only_shell(at)? {
+        return Ok(true);
     }
-    let at_real = std::fs::canonicalize(at).map_err(|e| refuse(&format!("cannot canonicalize target: {e}")))?;
-    let expected_git = at_real.join(".git");
+    let real = |path: &Path| std::fs::canonicalize(path).map_err(|e| format!("cannot canonicalize {}: {e}", path.display()));
     let (rc, out, err) = git_scrubbed(
         at,
         &["rev-parse", "--is-bare-repository", "--show-toplevel", "--path-format=absolute", "--git-dir", "--git-common-dir"],
     )
-    .map_err(|e| refuse(&format!("cannot inspect target git repository: {e}")))?;
+    .map_err(|e| format!("cannot inspect target git repository: {e}"))?;
     let err = non_hint_stderr(&err);
     let lines: Vec<&str> = out.lines().collect();
     if rc != Some(0) || !err.is_empty() || lines.len() != 4 {
         let why = if err.is_empty() { format!("rc {rc:?}") } else { err };
-        return Err(refuse(&format!("target is not a standalone git checkout ({why})")));
+        return Err(format!("target is not a standalone git checkout ({why})"));
     }
-    let top_real = std::fs::canonicalize(lines[1]).map_err(|e| refuse(&format!("cannot canonicalize target toplevel: {e}")))?;
-    let git_real = std::fs::canonicalize(lines[2]).map_err(|e| refuse(&format!("cannot canonicalize target git-dir: {e}")))?;
-    let common_real = std::fs::canonicalize(lines[3]).map_err(|e| refuse(&format!("cannot canonicalize target git-common-dir: {e}")))?;
-    if lines[0] != "false" || top_real != at_real || git_real != expected_git || common_real != expected_git {
-        return Err(refuse("target is not a standalone git repository root"));
+    let own = real(at)?;
+    if lines[0] != "false" || real(Path::new(lines[1]))? != own || [lines[2], lines[3]].iter().any(|dir| real(Path::new(dir)).ok() != Some(own.join(".git"))) {
+        return Err("target is not a standalone git repository root".into());
     }
-    Ok(())
+    Ok(false)
 }
 
 fn is_hooks_only_shell(at: &Path) -> Result<bool, String> {
-    let mut top = Vec::new();
-    for entry in std::fs::read_dir(at).map_err(|e| format!("cannot read {}: {e}", at.display()))? {
-        top.push(entry.map_err(|e| format!("cannot read {}: {e}", at.display()))?.file_name());
-    }
-    if top.len() != 1 || top[0].to_str() != Some(".git") {
+    let names = |dir: &Path| -> Result<Vec<std::ffi::OsString>, String> {
+        let rows = std::fs::read_dir(dir).and_then(|rows| rows.map(|row| Ok(row?.file_name())).collect());
+        rows.map_err(|e| format!("cannot read {}: {e}", dir.display()))
+    };
+    if names(at)? != [".git"] {
         return Ok(false);
     }
-    let dot_git = at.join(".git");
-    let mut inner = Vec::new();
-    for entry in std::fs::read_dir(&dot_git).map_err(|e| format!("cannot read {}: {e}", dot_git.display()))? {
-        inner.push(entry.map_err(|e| format!("cannot read {}: {e}", dot_git.display()))?.file_name());
-    }
-    Ok(!inner.is_empty() && inner.iter().all(|n| matches!(n.to_str(), Some("hooks" | "fab-hooks"))))
+    let inner = names(&at.join(".git"))?;
+    Ok(!inner.is_empty() && inner.iter().all(|n| n == "hooks" || n == "fab-hooks"))
 }
 
 fn has_dot_git_on_chain(dir: &Path) -> Result<bool, String> {
@@ -1296,7 +1343,8 @@ fn check_not_owned_by_repo(probe_dir: &Path, real_path: &Path, refuse: &dyn Fn(&
     Ok(())
 }
 
-fn non_hint_stderr(err: &str) -> String {
+/// What git said on stderr but its hints.
+pub fn non_hint_stderr(err: &str) -> String {
     err.lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with("hint:"))
         .collect::<Vec<_>>()

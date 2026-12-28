@@ -44,6 +44,33 @@ pub(crate) fn plain(phrase: &str) -> Option<String> {
     Some(format!("at rest since {at}, {who}{until}{why}"))
 }
 
+/// Why an agent whose program does not run stands still ([`fleetd_seats::state`]'s "[stop; ]saved, ...") in the words of a
+/// page: what happened, when, by whom, and what Resume does. None when `reason` is no such line.
+pub(crate) fn stopped(reason: &str) -> Option<String> {
+    let at = ["saved, ", "nothing is saved to resume"].iter().filter_map(|w| reason.rfind(w)).max()?;
+    let (stop, kept) = reason.split_at(at);
+    let ended = "the expert's time ran out";
+    let what = match stop.trim_end_matches("; ").strip_prefix("stopped on purpose") {
+        None if stop.is_empty() => "Its program ended; nobody stopped it through fleet".to_owned(),
+        None => return None,
+        Some("") => "Stopped on purpose".to_owned(),
+        Some(by) => {
+            let (who, rest) = by.strip_prefix(" by ")?.split_once(" at ")?;
+            let (when, why) = rest.split_once(" (").map_or((rest, ""), |(when, why)| (when, why.trim_end_matches(')')));
+            if why == ended { format!("Its time as an expert ended {when}") }
+            else { format!("Stopped {when}, by {who}{}", if why.is_empty() { String::new() } else { format!(": \"{why}\"") }) }
+        }
+    };
+    let next = match kept.strip_prefix("saved, ") {
+        None => "Nothing of it is saved, so there is nothing to resume.".to_owned(),
+        Some(_) if stop.contains(ended) => "Resume opens it again for a while, where it left off.".to_owned(),
+        Some(kept) if kept.starts_with("and the settings") => "Resume starts it where it left off.".to_owned(),
+        Some(kept) if kept.starts_with("but its settings are not kept") => "Resume starts it where it left off, with today's settings.".to_owned(),
+        Some(kept) => format!("It cannot start: {}.", kept.trim_start_matches("but ")),
+    };
+    Some(format!("{what}. {next}"))
+}
+
 /// Verify that every path component from `root` down to `dir` is a real directory (never a symlink).
 /// Returns `Ok(false)` only when a component is genuinely `NotFound`; symlinks, non-directories,
 /// path escapes, and other stat errors return `Err` so callers fail closed.

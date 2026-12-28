@@ -220,9 +220,9 @@ pub fn draw(data: &PageData) -> String {
                 format!("{} ×{}", esc(&cause_words(cause)), esc(&n.to_string()))
             })
             .collect();
-        // The machine door closes late with no cause: those are counted too, so the reasons add up.
+        // A late close may name no cause: those are counted too, so the reasons add up.
         if unsaid > 0 {
-            causes.push(format!("no reason ×{unsaid}"));
+            causes.push(format!("none given ×{unsaid}"));
         }
         let causes = causes.join(", ");
         let landed = if landed_col { format!("<td>{}</td>", esc(&w["lands"].to_string())) } else { String::new() };

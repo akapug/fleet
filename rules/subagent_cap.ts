@@ -15,14 +15,16 @@ export const descriptor: RungDescriptor = {
   id: "subagent-cap",
   // A Workflow fans out agents of its own (the hooks crate's DELEGATION_TOOLS), so its start is judged like a spawn.
   // `run_subagent` is Devin's, which starts a helper or, with `resume`, wakes a finished one.
+  // `manage_subagents` is agy's: under its own name it starts nothing, and only its `list` is answered (`agyList`).
   events: ["PreToolUse:Agent", "PreToolUse:Task", "PreToolUse:Workflow", "PreToolUse:SendMessage",
-    "PreToolUse:run_subagent"],
+    "PreToolUse:run_subagent", "PreToolUse:manage_subagents"],
   phase: "judge",
   cost: "cheap",
   facts: [
     "subagents.resumes", "subagents.full", "seat.of", "seat.record", "capacity.read", "capacity.sendable", "subagent_cap.qualification", "subagent_cap.limit", "setting:capacity.one_ceiling",
     "setting:capacity.provider_families", "setting:seats.node_endpoint_families", "familylanes.share", "subagents.live", "setting:subagent_cap.waiting_holds_lane",
     "setting:subagent_cap.waiting_ceiling_x", "friction.bypass_prefix", "payload:session_id", "clock.owner_tomorrow",
+    "payload:toolCall", "setting:subagent_cap.agy_list_refused",
   ],
   effects: ["friction_record", "mood_blocker_write"],
 };
@@ -509,7 +511,21 @@ function unmeasured(host: Host, seat: string, act: string, q: Map, evidence: Map
   return judgeCount(host, seat, act, limit, unmeasuredSource(said, q), null, held);
 }
 
+function agyList(host: Host): Verdict {
+  const args = dict(dict(host.fact("payload", "toolCall"))?.["args"]);
+  if (args?.["Action"] !== "list" || host.fact("setting", "subagent_cap.agy_list_refused") !== true) return ABSTAIN;
+  const of = host.fact("seat.of");
+  const seat = "seat" in of && of.seat ? of.seat : null;
+  return {
+    kind: "refuse",
+    reason: "this call loads every old helper and holds gigabytes of memory until a restart. Run \"fleet seat helpers" +
+      (seat === null ? "\" with your seat's name" : " " + seat + "\"") + " instead: it lists the helpers that run now.",
+    name: "agy-helper-list",
+  };
+}
+
 export function judge(facts: Facts, host: Host): Verdict {
+  if (facts.tool === "manage_subagents") return agyList(host);
   if (facts.tool === "SendMessage" && !host.fact("subagents.resumes")) return ABSTAIN;
   const of = host.fact("seat.of");
   if ("not_moved" in of) return { kind: "cannot_decide", why: "not_moved:" + of.not_moved };

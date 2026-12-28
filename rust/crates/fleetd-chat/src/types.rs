@@ -1,4 +1,4 @@
-//! Typed domain records for `fleetd-chat` and the trait-abstracted `SearchIndex`.
+//! Typed domain records for `fleetd-chat`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -11,14 +11,6 @@ pub struct Ksig {
     pub v: u32, pub pk: String, pub sig: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub at: Option<u64>,
     #[serde(default, flatten)] pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-/// Signature verification verdict for a chat row on the read path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SigVerdict {
-    #[serde(rename = "VERIFIED")] Verified,
-    #[serde(rename = "UNSIGNED")] Unsigned,
-    #[serde(rename = "BAD-SIG")] BadSig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,8 +139,6 @@ pub struct RestoreReport {
     #[serde(default)] pub rooms_skipped: usize,
     /// Rooms whose lock was refused: nothing written there, and the boot latch retries.
     #[serde(default)] pub rooms_lock_refused: Vec<String>,
-    /// DM lane records: a DM lane is never put back on the bus.
-    #[serde(default)] pub dm_records_skipped: usize,
     #[serde(default)] pub rows_outside_window: usize,
     /// Records journaled more than once (a rotation gap re-logs its room), restored once.
     #[serde(default)] pub repeated_records: usize,
@@ -181,45 +171,4 @@ pub struct RetentionReport {
     #[serde(default)] pub torn_quarantined: usize,
     /// Sidecar file beside the room where quarantined torn lines were appended whole.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub torn_path: Option<String>,
-}
-
-/// One search hit returned by `SearchIndex`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchHit {
-    pub room: String, pub row_index: usize, pub row_id: Option<String>,
-    pub ts: String, pub from: String, pub text: String,
-}
-
-/// Trait-abstracted search index so SQLite FTS5 trigram indexing (`rusqlite`) can
-/// drop in without changing callers once vendored.
-pub trait SearchIndex {
-    fn index_row(&mut self, room: &str, row_index: usize, row: &ChatRow);
-    fn remove_room(&mut self, room: &str);
-    fn search(&self, query: &str, room_filter: Option<&str>, limit: usize) -> Vec<SearchHit>;
-}
-
-/// Pure-Rust trigram + substring search index (zero external DB dependency).
-#[derive(Debug, Default, Clone)]
-pub struct InMemorySearchIndex { docs: Vec<SearchHit> }
-
-impl InMemorySearchIndex {
-    pub fn new() -> Self { Self::default() }
-}
-
-impl SearchIndex for InMemorySearchIndex {
-    fn index_row(&mut self, room: &str, row_index: usize, row: &ChatRow) {
-        self.docs.push(SearchHit {
-            room: room.to_string(), row_index, row_id: row.id.clone(),
-            ts: row.ts.clone(), from: row.from.clone(), text: row.text.clone().unwrap_or_default(),
-        });
-    }
-    fn remove_room(&mut self, room: &str) { self.docs.retain(|h| h.room != room); }
-    fn search(&self, query: &str, room_filter: Option<&str>, limit: usize) -> Vec<SearchHit> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() || limit == 0 { return Vec::new(); }
-        self.docs.iter().rev()
-            .filter(|h| room_filter.is_none_or(|r| h.room == r)
-                && (h.text.to_lowercase().contains(&q) || h.from.to_lowercase().contains(&q)))
-            .take(limit).cloned().collect()
-    }
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/ownkey"
 	"github.com/akapug/fleet/client/internal/sock"
 )
 
@@ -36,8 +37,7 @@ func withoutOwnerKey(env []string) []string {
 }
 
 // agentMarks are the environment names that say a process is an agent's or a seat's.
-var agentMarks = []string{"FLEET_CHAT_NAME", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "FLEET_SEAT_HARNESS",
-	"FLEET_AGENT_HARNESS"}
+var agentMarks = append([]string{"FLEET_CHAT_NAME"}, ownkey.HarnessMarks...)
 
 // notAPersons is the fact that says this process is no person's terminal, or "".
 func notAPersons(cgroup, global string, getenv func(string) string, terminal bool) string {
@@ -49,7 +49,7 @@ func notAPersons(cgroup, global string, getenv func(string) string, terminal boo
 			return mark + " is set, as in an agent's shell"
 		}
 	}
-	if unitOf(cgroup) != "" || movedScopeOf(cgroup) != "" {
+	if ownkey.UnitOf(cgroup) != "" || ownkey.MovedScopeOf(cgroup) != "" {
 		return "a service runs it"
 	}
 	if place := seatPlace(cgroup); place != "" && (strings.HasPrefix(place, seatSlicePrefix) || len(placeSeats(global, place)) > 0) {

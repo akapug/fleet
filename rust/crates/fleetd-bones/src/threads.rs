@@ -48,23 +48,32 @@ const CONTENTION: &str = "contention:";
 /// The keyed delivery's prefix: `loose-thread:<thread key>`.
 pub const MENTION_PREFIX: &str = "loose-thread:";
 
-pub const DEFAULTS: [(&str, &str); 22] = [
-    ("bones.threads.look_s", "300"),
+/// Seconds between loose-threads looks.
+const THREADS_LOOK_S: f64 = 300.0;
+/// Seconds since a board row measurement before it reads stale.
+const THREADS_BOARD_STALE_S: f64 = 21_600.0;
+/// Seconds since data.json was written before the whole board reads stale.
+const THREADS_BOARD_DATA_STALE_S: f64 = 600.0;
+/// Seconds after a cure commit goes live before comparing the board row.
+const THREADS_CURE_SETTLE_S: f64 = 3_600.0;
+/// Maximum commits on main scanned per loose-threads look.
+const THREADS_GIT_FIRST_N: usize = 200;
+/// Seconds a closed loose thread stays in the record before pruning.
+const THREADS_CLOSED_KEEP_S: f64 = 604_800.0;
+/// Age in seconds past which historical flake/cure records open no new thread.
+const THREADS_HISTORY_HORIZON_S: f64 = 604_800.0;
+/// Maximum loose-thread mention DMs delivered per look.
+const THREADS_MENTIONS_PER_LOOK: usize = 5;
+
+/// Shipped catalog defaults for the organ's remaining settings, read where flat settings name none.
+pub const DEFAULTS: [(&str, &str); 13] = [
     ("bones.threads.path", "\"{global}/.state/loose-threads.jsonl\""),
     ("bones.threads.board", "true"),
     ("bones.threads.flakes", "true"),
     ("bones.threads.cures", "true"),
     ("bones.threads.board_path", "\"\""),
-    ("bones.threads.board_stale_s", "21600"),
-    ("bones.threads.board_data_stale_s", "600"),
     ("bones.threads.release_link", "\"{global}/artifacts/fleet/runtime/live\""),
-    ("bones.threads.cure_settle_s", "3600"),
-    ("bones.threads.git_first_n", "200"),
-    ("bones.threads.closed_keep_s", "604800"),
-    ("bones.threads.history_horizon_s", "604800"),
     ("bones.threads.age_bar_s", "7200"),
-    ("bones.threads.mention", "true"),
-    ("bones.threads.mentions_per_look", "5"),
     ("bones.threads.owners", "[]"),
     (fleetd_infra::duties::SETTING, "[]"),
     ("bones.threads.unfiled", "true"),
@@ -1086,7 +1095,7 @@ impl Looker {
         if cursor.as_deref() == Some(tip.as_str()) {
             return Ok((Vec::new(), tip));
         }
-        let n = self.int("bones.threads.git_first_n")?.to_string();
+        let n = THREADS_GIT_FIRST_N.to_string();
         let fmt = "--format=%H%x1f%ct%x1f%B%x1e";
         let range = cursor.as_ref().map_or(tip.clone(), |c| format!("{c}..{tip}"));
         let out = match git(&place.repo, &["log", "-n", &n, fmt, &range]) {
@@ -1205,7 +1214,7 @@ impl Looker {
         }
         if let (true, true, Some(doc)) = (board_configured, self.on("bones.threads.board"), board_doc.as_ref()) {
             let (got, shut) =
-                board_readings(doc, now, self.float("bones.threads.board_stale_s")?, self.float("bones.threads.board_data_stale_s")?);
+                board_readings(doc, now, THREADS_BOARD_STALE_S, THREADS_BOARD_DATA_STALE_S);
             seen.extend(got);
             closes.extend(shut);
             let n = doc.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
@@ -1264,7 +1273,7 @@ impl Looker {
                         ])
                     });
                 }
-                let settle = self.float("bones.threads.cure_settle_s")?;
+                let settle = THREADS_CURE_SETTLE_S;
                 let (got, left) = cure_readings(&pending, &values, now, settle, &|sha| self.live_of(sha));
                 let n = left.len();
                 state.insert("cures".into(), Value::Object(left.into_iter().collect()));
@@ -1297,14 +1306,14 @@ impl Looker {
 
         // A historical record past the horizon opens nothing: the organ is about anomalies a seat can still pull, and a
         // first look over a three-week ledger would bury today's threads under ones whose evidence has aged out.
-        let horizon = now - self.float("bones.threads.history_horizon_s")?;
+        let horizon = now - THREADS_HISTORY_HORIZON_S;
         seen.retain(|g| {
             LIVE.contains(&g.source.as_str())
                 || rows.contains_key(&g.key)
                 || number(&g.at).filter(|a| *a != 0.0).unwrap_or(now) >= horizon
         });
         let owners = owners_under(self.get("bones.threads.owners").as_ref(), self.get(fleetd_infra::duties::SETTING).as_ref());
-        let mut new = merge(&rows, &seen, &closes, now, &owners, self.float("bones.threads.closed_keep_s")?);
+        let mut new = merge(&rows, &seen, &closes, now, &owners, THREADS_CLOSED_KEEP_S);
         for (key, row) in new.iter_mut() {
             let closer = closes_on(key, &str_of(row.get("source")));
             row.insert("closes_on".into(), s(closer));
@@ -1329,11 +1338,8 @@ impl Looker {
     /// lane's note is its own stable words ([`unfiled_dm`]) under the same key, so a reopened row never re-words it.
     fn mention(&self, rows: &mut Rows, now: f64) -> Result<(), String> {
         let Some(deliver) = self.deliver.as_ref() else { return Ok(()) };
-        if !self.on("bones.threads.mention") {
-            return Ok(());
-        }
         let bar = self.float("bones.threads.age_bar_s")?;
-        let budget = self.int("bones.threads.mentions_per_look")?.max(0) as usize;
+        let budget = THREADS_MENTIONS_PER_LOOK;
         let first = |r: &Map<String, Value>| r.get("first_seen").and_then(number).unwrap_or(now);
         let mut due: Vec<(f64, String)> = rows
             .iter()
@@ -1542,7 +1548,7 @@ pub fn read(setting: &dyn Fn(&str) -> Option<Value>, global: &Path, fab_home: Op
         return vec![format!(
             "loose threads: UNKNOWN: {} is not written yet (a look runs every {}s)",
             path.display(),
-            str_of(setting("bones.threads.look_s").as_ref())
+            THREADS_LOOK_S as u64
         )];
     }
     let state = match read_json(Path::new(&format!("{}.state.json", path.display()))) {
@@ -1570,14 +1576,8 @@ impl Threads {
         Self { looker }
     }
 
-    /// An unreadable cadence still looks, at the catalog's shipped default, and the look itself names the bad key.
     fn look_s(&self) -> Duration {
-        crate::clock::safe_duration_secs(
-            self.looker
-                .float("bones.threads.look_s")
-                .unwrap_or_else(|_| fleetd_infra::settings_read::fleet_default_f64("bones.threads.look_s"))
-                .max(1.0),
-        )
+        crate::clock::safe_duration_secs(THREADS_LOOK_S)
     }
 }
 
@@ -1656,10 +1656,8 @@ mod hardening_tests {
     }
 
     #[test]
-    fn look_s_does_not_panic_on_huge_setting() {
-        let mut vals = Map::new();
-        vals.insert("bones.threads.look_s".to_owned(), json!(1e30));
-        let threads = Threads::new(Looker::new(settings_from(vals), PathBuf::from("/tmp")));
+    fn look_s_is_positive() {
+        let threads = Threads::new(Looker::new(settings_from(Map::new()), PathBuf::from("/tmp")));
         assert!(threads.look_s() > Duration::ZERO);
     }
 

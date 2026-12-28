@@ -10,7 +10,7 @@
 //! - it is not `seats.integrator_seat`, and no owner rest stands on it (a rest that will not read holds it);
 //! - its state verdict proves it stopped (`fleetd_seats::state::proven_stopped`: Gone, Asleep, Saved only, Crashed); a
 //!   running, custody or Unknown verdict (an incomplete process census included) keeps it;
-//! - nothing about it moved for `seats.archive_sweep.idle_days`: the newest of its record file's mtime, the record's
+//! - nothing about it moved for 7 days: the newest of its record file's mtime, the record's
 //!   `updated` and `ts`, and its session transcript's mtime.
 //!
 //! ARCHIVE MOVES, NEVER DELETES. The act is the archive book's record (`fleetd_seats::record::archive_mark`, under the
@@ -25,7 +25,7 @@ use std::path::Path;
 
 pub const STEP: &str = "seat-archive";
 /// Days a seat shows no movement before the sweep archives it.
-pub const IDLE_DAYS: &str = "seats.archive_sweep.idle_days";
+pub const IDLE_DAYS: f64 = 7.0;
 /// On, a scheduled pass only lists what it would archive.
 pub const REPORT_ONLY: &str = "seats.archive_sweep.report_only";
 /// The integrator seat is never archived by the sweep.
@@ -79,12 +79,7 @@ fn keep(got: &mut Got, why: &str) {
 /// One sweep over the register's own records. `live` archives; otherwise the same judgement only lists.
 pub fn run(global: &Path, register: &Register, settings: &Settings, now: f64, live: bool, verdict: &VerdictFn) -> Got {
     let mut got = Got::default();
-    let idle_days = settings.number(IDLE_DAYS);
-    if !idle_days.is_finite() || idle_days < 1.0 {
-        got.errors += 1;
-        got.lines.push(format!("{STEP}: {IDLE_DAYS} = {idle_days} is not a number of days of at least 1; nothing judged"));
-        return got;
-    }
+    let idle_days = IDLE_DAYS;
     let integrator = settings.text(INTEGRATOR);
     let seats = match register.own_names() {
         Ok(seats) => seats,
@@ -127,7 +122,7 @@ pub fn run(global: &Path, register: &Register, settings: &Settings, now: f64, li
             continue;
         }
         let because = format!(
-            "no live process ({state}), nothing moved for {idle:.0} days ({IDLE_DAYS} = {idle_days}), no rest or owner hold: \
+            "no live process ({state}), nothing moved for {idle:.0} days (idle_days = {idle_days}), no rest or owner hold: \
              the gc seat-archive sweep set it aside. Undo: fleet seat archive {seat} --unarchive"
         );
         if !live {

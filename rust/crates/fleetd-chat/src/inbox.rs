@@ -25,6 +25,8 @@ struct Item {
     cls: &'static str,
     /// In the owner's name: listed first, whole, whatever the cap.
     his: bool,
+    /// Printed to the seat: its cursor or its receipts say so. A row only its beat passed was not.
+    shown: bool,
     folded: Option<&'static str>,
 }
 
@@ -36,6 +38,8 @@ pub struct OpenAsk {
     pub from: String,
     /// The seat has read it.
     pub seen: bool,
+    /// Its row is marked [ACT] (`address::declared_act`): something to do, not only something to read.
+    pub act: bool,
 }
 
 /// The oldest owed row's time and id.
@@ -268,10 +272,11 @@ impl Pending<'_> {
         let mut acks_by_room: std::collections::HashMap<String, (std::sync::Arc<crate::pending::AckMap>, Option<String>)> =
             std::collections::HashMap::new();
         let mut lazy_files = crate::owedindex::OpenFiles::default();
+        let whole = crate::delivery::whole_ids(self.store, seat).unwrap_or_default();
         for owe in &owes {
             let room = &owe.room;
             let is_dm = crate::store::slug(room).starts_with(crate::store::DM_PREFIX);
-            if names_match(&owe.frm, &names) && !owe.helper_dm {
+            if names_match(&owe.frm, &names) && !owe.helper_dm || is_dm && is_marker(&owe.rid, room) {
                 continue;
             }
             let rc = if let Some(m) = &owe.row {
@@ -377,6 +382,7 @@ impl Pending<'_> {
                 cls: self.class_of(m, &names, seats.as_ref(), &owners, v),
                 row: m.clone(),
                 his,
+                shown: whole.contains(&owe.rid) || memo.cursor_past(room, &rc, owe.dev, owe.ino, owe.end),
                 folded: None,
             });
         }
@@ -435,7 +441,8 @@ impl Pending<'_> {
         let owners = self.owner_names();
         let dropped_before = crate::rotate_flush::dropped_before(self.store, self.settings, now);
         let ask_after = self.settings.int("chat.owed_ask_after_s");
-        let ask_seen_after = self.settings.int("chat.owed_ask_seen_after_s");
+        const OWED_ASK_SEEN_AFTER_S: i64 = 7_200;
+        let ask_seen_after = OWED_ASK_SEEN_AFTER_S;
         let ask_zone = crate::askdue::zone(self.settings);
         let mut memo = ConsumeMemo::new(&rows);
         // Each recipient's newest hook edge, read once per batch: the seat-activity half of "engaged".
@@ -494,6 +501,17 @@ impl Pending<'_> {
                         .find_map(|c| names_match(c, &names).then(|| keys.get(c)).flatten().cloned())
                 };
                 let Some(rc) = rc.map(|rc| on_roster(rc, &me, &keys)) else { continue };
+                let too_old = dropped_before.is_some_and(|cut| owe.ts_epoch.is_some_and(|ts| ts < cut)) && !owners.contains(&owe.frm);
+                // Comms rows no consume state can count go before the dear step, a cursor file read per room and seat: an
+                // [FYI] row; a row asking nothing that its seat was seen after; and, where only the count is asked, one
+                // too old to judge.
+                if comms_liveness
+                    && (owe.declared_fyi_only
+                        || (too_old && !want_rows)
+                        || (!owe.explicit_ask && self.seen_since(&rc, owe.ts_epoch, &mut memo)))
+                {
+                    continue;
+                }
                 let (acks, ack_fault) = acks_by_room
                     .entry(room.clone())
                     .or_insert_with(|| crate::pending::ack_map_shared(self.store, room));
@@ -516,7 +534,7 @@ impl Pending<'_> {
                     &mut row_faults,
                 );
                 seat_faults.extend(row_faults);
-                if st == "acted" || st == "baselined" || ((comms_liveness || st == "seen") && owe.declared_fyi_only) {
+                if st == "acted" || st == "baselined" || (st == "seen" && owe.declared_fyi_only) {
                     continue;
                 }
                 let lazy_row = if owe.row.is_none()
@@ -559,7 +577,7 @@ impl Pending<'_> {
                         }
                     }
                 }
-                if dropped_before.is_some_and(|cut| owe.ts_epoch.is_some_and(|ts| ts < cut)) && !owners.contains(&owe.frm) {
+                if too_old {
                     unjudged += 1;
                     continue;
                 }
@@ -658,12 +676,14 @@ impl Pending<'_> {
     /// come from ONE pass under [`Self::comms_owed`]'s filter, so the verb and Layer 7 cannot name two numbers. The last
     /// number is the asks too old to judge (`rotate_flush::dropped_before`): neither counted nor listed.
     pub fn comms_owed_rows(&self, seat: &str) -> Result<(i64, Vec<OwedRow>, i64), String> {
+        self.comms_owed_rows_of(std::slice::from_ref(&seat.to_string())).remove(seat).unwrap_or_else(|| Err("the owed rows did not read".into()))
+    }
+
+    /// [`Self::comms_owed_rows`] of many seats, by seat, in one pass.
+    #[allow(clippy::type_complexity)]
+    pub fn comms_owed_rows_of(&self, seats: &[String]) -> BTreeMap<String, Result<(i64, Vec<OwedRow>, i64), String>> {
         let want = BatchWant { rows: true, require_age: true, comms_liveness: true };
-        match self.owed_batch(std::slice::from_ref(&seat.to_string()), want).remove(seat) {
-            Some(Ok((count, _, rows, unjudged))) => Ok((count, rows, unjudged)),
-            Some(Err(why)) => Err(why),
-            None => Err("the owed rows did not read".into()),
-        }
+        self.owed_batch(seats, want).into_iter().map(|(seat, read)| (seat, read.map(|(count, _, rows, unjudged)| (count, rows, unjudged)))).collect()
     }
 
     /// The asks another seat or the owner put to `seat` that it has neither answered nor acked, the owner's first, then the
@@ -736,8 +756,10 @@ impl Pending<'_> {
         let keys = roster_keys(&rows);
         let seats: Option<BTreeSet<String>> = (!failed).then(|| keys.keys().cloned().collect());
         let owners = self.owner_names();
-        let horizon = self.settings.int("chat.owed_ask_horizon_s");
-        let read_horizon = self.settings.int("chat.read_ask_horizon_s");
+        const OWED_ASK_HORIZON_S: i64 = 86_400;
+        const READ_ASK_HORIZON_S: i64 = 21_600;
+        let horizon = OWED_ASK_HORIZON_S;
+        let read_horizon = READ_ASK_HORIZON_S;
         let asks = |text: &str| crate::needs_act::asks(self.settings, text);
         let mut memo = ConsumeMemo::new(&rows);
         let mut acks_by_room: std::collections::HashMap<String, (std::sync::Arc<crate::pending::AckMap>, Option<String>)> =
@@ -746,7 +768,7 @@ impl Pending<'_> {
         for owe in &owes {
             let room = &owe.room;
             let is_dm = crate::store::slug(room).starts_with(crate::store::DM_PREFIX);
-            if names_match(&owe.frm, &inbox_names) && !owe.helper_dm {
+            if names_match(&owe.frm, &inbox_names) && !owe.helper_dm || is_dm && is_marker(&owe.rid, room) {
                 continue;
             }
             // Horizon filter in RAM first: skips historical rows without touching acks, cursors, or row spans.
@@ -844,6 +866,7 @@ impl Pending<'_> {
                         room: owe.room.clone(),
                         from: get(m, "from").to_string(),
                         seen: st == "seen",
+                        act: address::declared_act(text),
                     },
                 ));
             }
@@ -889,20 +912,40 @@ impl Pending<'_> {
         } else {
             String::new()
         };
-        let named: Vec<String> = self.settings.words("chat.inbox_order").into_iter().filter(|c| CLASSES.contains(&c.as_str())).collect();
+        const INBOX_ORDER: [&str; 5] = ["owner", "act", "seat", "service_act", "service"];
         let mut order: Vec<String> = Vec::new();
-        for c in named.into_iter().chain(CLASSES.iter().map(|c| c.to_string())) {
+        for c in INBOX_ORDER.iter().chain(CLASSES.iter()).map(|c| c.to_string()) {
             if !order.contains(&c) {
                 order.push(c);
             }
         }
+        let all = items.len();
+        let mut settled = 0usize;
+        if !unfold {
+            // What was shown to the seat and what `fleet chat pending` says it owes are one answer: a row it was shown and
+            // owes nothing for is counted, never listed. A row its last beat alone passed was never shown to it.
+            if let Ok((_, owed, _)) = self.comms_owed_rows(seat) {
+                let owed: BTreeSet<&str> = owed.iter().map(|r| r.id.as_str()).collect();
+                items.retain(|it| it.his || it.state != "read" || !it.shown || owed.contains(it.id.as_str()));
+                settled = all - items.len();
+                for it in items.iter_mut().filter(|it| it.state == "read" && !owed.contains(it.id.as_str())) {
+                    it.state = "unread";
+                }
+            }
+        }
+        let settled_line = (settled > 0).then(|| {
+            let (rows, ask) = if settled == 1 { ("row", "asks") } else { ("rows", "ask") };
+            format!("  not listed: {settled} {rows} you were shown that {ask} nothing of you now; all of them: {spell} --full --last {all}")
+        });
         let rank = |c: &str| order.iter().position(|o| o == c).unwrap_or(CLASSES.len());
         items.sort_by_key(|x| (!x.his, rank(x.cls), -(commit_key(&x.row).unwrap_or(0))));
         let (items, folded) = if unfold { (items, Vec::new()) } else { self.fold(items, now) };
         if items.is_empty() && faults.is_empty() && folded.is_empty() {
-            return (vec![format!("fleet chat inbox (as {}): nothing waits for you: no row addressed to you in your DM lane or a room is unacked and unanswered, and no ask, decision or task of yours waits{unjudged_note}; what you sent is \u{60}fleet chat pending\u{60}", seat_label(seat))], whole);
+            let head = format!("fleet chat inbox (as {}): nothing waits for you: no row in your DM lane or a room is new to you or owes your answer, and no ask, decision or task of yours waits{unjudged_note}; what you sent is \u{60}fleet chat pending --outbound\u{60}", seat_label(seat));
+            return (std::iter::once(head).chain(settled_line).collect(), whole);
         }
-        let cap = limit.filter(|l| *l > 0).map(|l| l as usize).unwrap_or_else(|| self.settings.usize("chat.inbox_rows"));
+        const INBOX_ROWS: usize = 20;
+        let cap = limit.filter(|l| *l > 0).map(|l| l as usize).unwrap_or(INBOX_ROWS);
         let total = items.len() + folded.len();
         let his = items.iter().take_while(|x| x.his).count();
         let cap = cap.max(his);
@@ -934,9 +977,10 @@ impl Pending<'_> {
                 out.push(format!("           next: {}", it.next));
             }
         }
-        out.extend(self.folds(&folded, now, spell, total));
+        out.extend(self.folds(&folded, now, spell, all));
+        out.extend(settled_line);
         out.extend(fault_lines(&faults));
-        out.push("  what you sent and whether it was read or answered: fleet chat pending".into());
+        out.push("  what you sent and whether it was read or answered: fleet chat pending --outbound".into());
         // A harness shows a long answer only from its head (render::whole), as a page read's receipt counts it.
         let seen = crate::render::whole(&out.iter().map(|l| Some(l.as_str())).collect::<Vec<_>>());
         for (room, id, last) in listed {
@@ -949,8 +993,10 @@ impl Pending<'_> {
 
     /// inbox._fold.
     fn fold(&self, items: Vec<Item>, now: i64) -> (Vec<Item>, Vec<Item>) {
-        let after = self.settings.int("chat.inbox_fold_after_s");
-        let keep = self.settings.int("chat.inbox_fold_keep");
+        const INBOX_FOLD_AFTER_S: i64 = 86_400;
+        const INBOX_FOLD_KEEP: i64 = 1;
+        let after = INBOX_FOLD_AFTER_S;
+        let keep = INBOX_FOLD_KEEP;
         let (mut listed, mut folded) = (Vec::new(), Vec::new());
         let mut seen: BTreeMap<(String, String), i64> = BTreeMap::new();
         for mut it in items {
@@ -1001,7 +1047,8 @@ impl Pending<'_> {
                 who.ages.push(now - s);
             }
         }
-        let after = self.settings.int("chat.inbox_fold_after_s");
+        const INBOX_FOLD_AFTER_S: i64 = 86_400;
+        let after = INBOX_FOLD_AFTER_S;
         let age_word = if after > 0 { fmt_age(after) } else { "?".into() };
         let bound = if after > 0 { fmt_age(after) } else { "no age bound".into() };
         let mut out = vec![format!(
@@ -1030,6 +1077,11 @@ impl Pending<'_> {
         }
         out
     }
+}
+
+/// The line a restore closes its rows with: in a DM lane every row from another is owed to its seat, and this one is nobody's.
+fn is_marker(rid: &str, room: &str) -> bool {
+    rid == crate::wake::marker_id(&crate::store::slug(room))
 }
 
 #[cfg(test)]
@@ -1243,6 +1295,36 @@ mod tests {
         assert_eq!(oldest.get("seat-a"), Some(&Ok(None)), "baselined row must not be owed in oldest_owed_at: {oldest:?}");
         assert_eq!(counts.get("seat-a"), Some(&Some(0)), "baselined row must not count in owed_counts: {counts:?}");
         assert!(items.is_empty(), "baselined row must not appear in owed_items: {}", items.len());
+    }
+
+    /// A row the seat was shown and owes nothing for is counted in one line; an ask it owes and a row it was never
+    /// shown are listed.
+    #[test]
+    fn the_inbox_lists_what_is_new_and_what_is_owed_and_counts_the_rest() {
+        let (root, store, settings) = comms_fixture("owes-as-pending", &["lead", "peer-a"]);
+        // Older than the fixture's last beat, so each row reads as seen.
+        let ts = fleetd_infra::time::epoch_ts(1_795_990_000);
+        std::fs::write(
+            store.room_path("team"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"id": "plain1", "from": "peer-a", "ts": ts, "text": "@lead the report is on main"}),
+                json!({"id": "owed1", "from": "peer-a", "ts": ts, "text": "@lead [ACT] land the cure"}),
+                json!({"id": "never1", "from": "peer-a", "ts": ts, "text": "@lead a second report"}),
+            ),
+        )
+        .unwrap();
+        crate::delivery::record_whole(&store, "team", "lead", &["plain1".into(), "owed1".into()]).unwrap();
+        // An answer that names its sender settles it; it was shown all the same.
+        crate::delivery::retire_whole(&store, "lead", Some(&json!(["plain1"])));
+        let pending = Pending { store: &store, settings: &settings };
+        let page = |full| pending.inbox_shown("lead", &BTreeMap::new(), full, None, "fleet chat read --dm").0.join("\n");
+        let (short, full) = (page(false), page(true));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(short.contains("2 waiting") && short.contains("1 UNREAD, 1 READ, not answered"), "{short}");
+        assert!(short.contains("land the cure") && short.contains("a second report") && !short.contains("the report is on main"), "{short}");
+        assert!(short.contains("not listed: 1 row you were shown that asks nothing of you now; all of them: fleet chat read --dm --full --last 3"), "{short}");
+        assert!(full.contains("3 waiting") && full.contains("the report is on main"), "{full}");
     }
 
     #[test]

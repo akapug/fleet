@@ -1,5 +1,11 @@
-//!   tick `after-free`  every `tasks.after.look_s`: each held row all of whose items have ENDED is stamped `after_freed`, and the
+//!   tick `after-free`  every [`LOOK_S`] seconds: each held row all of whose items have ENDED is stamped `after_freed`, and the
 //!   starter is woken for the row's owner at once (event `task.freed`), its own clock left as it is.
+//!
+//! A WRITE THAT LIFTS A HOLD ([`lifted_by`]: a row ends, a `BLOCKED:` is taken back, a wait is removed) posts [`LIFTED`]
+//! through `Record::publish`, and this tick runs a second on ([`super::GATHER`], so a burst is one run) without waiting for
+//! `LOOK_S`; the owner of a row whose own block went is woken with a `task.freed`.
+//!
+//! The same tick ends a `BLOCKED:` that has had its answer or its time ([`super::blockend`]).
 //!
 //! The row keeps `after_freed` and, from its first lane claim, helper or claim after that, `after_begun`: `fleet q lane-fill`
 //! says from the two how long freed work waits ([`freed_line`]).
@@ -9,27 +15,52 @@
 //! `liveseen` takes. A blocker nobody can read has not ended.
 
 use super::offer::RowMap;
-use super::{mount_row_watch, row_ended, tell_once, values, Rows, Tell};
+use super::{mount_row_watch_on, row_ended, tell_once, Rows, Tell};
 use fleetd_bones::clock::Outcome;
 use fleetd_bones::Bones;
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const TICK: &str = "timer:kernel:tick:after-free";
-pub const LOOK_S: &str = "tasks.after.look_s";
-pub const LOOK_S_DEFAULT: f64 = 60.0;
+/// Seconds between two looks: a write that lifts a hold wakes the tick at once, so this only bounds `live:` and `at:` items.
+const LOOK_S: f64 = 60.0;
 /// The event a stamp posts, its data the row's owner as `seat`.
 pub const FREED: &str = "task.freed";
 
-/// Stamps one row free, at the instant given.
-pub type Free = Arc<dyn Fn(&str, f64) -> Result<(), String> + Send + Sync>;
+/// The event of a task write that lifts a hold, its data the seat to wake ("" where only this tick has to look).
+pub(crate) const LIFTED: &str = "task.lifted";
+
+/// The seat to name in [`LIFTED`] when writing `next` over `prev` lifts a hold, else None. It reads wider than the block
+/// reader does (any `UNBLOCKED:` line counts): a woken look reads the row again and decides.
+pub(crate) fn lifted_by(prev: &Map<String, Value>, next: &Map<String, Value>) -> Option<String> {
+    use fleetd_bones::row_block::{active_block, after_wait, unblocks};
+    if ended(next) {
+        return (!ended(prev)).then(String::new);
+    }
+    let block = |row| active_block(row, &[], |_| true);
+    let comments = |row: &Map<String, Value>| row.get("comments").and_then(Value::as_array).and_then(|c| c.last().cloned());
+    let said = comments(next).filter(|c| comments(prev).as_ref() != Some(c) && unblocks(c)).is_some();
+    let gone = block(prev).is_some() && block(next).is_none();
+    // The free stamp ends a wait too, and this tick wrote it.
+    let unwaited = after_wait(prev).is_some() && after_wait(next).is_none() && next.get("after_freed").is_none_or(Value::is_null);
+    (said || gone || unwaited).then(|| next.get("owner").and_then(Value::as_str).unwrap_or("").to_owned())
+}
+
+/// Stamps one row free, at the instant given; the last word is what ended the wait where that was no blocker's end.
+pub type Free = Arc<dyn Fn(&str, f64, Option<&str>) -> Result<(), String> + Send + Sync>;
+
+/// Writes the one comment that ends a row's block ([`super::blockend`]): the row, the revision it was read at, the words, the
+/// instant. False: the row moved since.
+pub type EndBlock = Arc<dyn Fn(&str, u64, &str, f64) -> Result<bool, String> + Send + Sync>;
 
 pub struct Binds {
     pub rows: Rows,
     pub free: Free,
+    pub end_block: EndBlock,
     pub tell: Tell,
+    pub state_root: Option<PathBuf>,
 }
 
 /// The items `row` waits for, as written.
@@ -39,10 +70,14 @@ pub(crate) fn items_of(row: &Map<String, Value>) -> Vec<&str> {
 
 /// Whether the blocker `row` has ended (module doc).
 pub(crate) fn ended(row: &Map<String, Value>) -> bool {
+    ended_in(row, None)
+}
+
+fn ended_in(row: &Map<String, Value>, global: Option<&Path>) -> bool {
     if row_ended(row) {
         return true;
     }
-    fleetd_bones::seat_passes::lifecycle::close_proposal_stands(row, crate::clock::now())
+    crate::close_proposal::proposal_stands(row, crate::clock::now(), global)
         && row.get("close_proposal").and_then(|p| p.get("reason")).and_then(Value::as_str).is_some_and(|reason| {
             let reason = reason.trim_start();
             !reason.starts_with("met-by ") && !reason.starts_with("measured ") && crate::text::commit_cited(reason)
@@ -54,10 +89,47 @@ pub(crate) fn at_instant(item: &str) -> Option<f64> {
     crate::clock::parse_stamp(item.strip_prefix("at:")?)
 }
 
+pub(crate) const HIS_CALL: &str = "his:call";
+
+/// The newest voice-call sheet of `state_root` that began at or after `stamp` (epoch seconds): its file name and the
+/// instant it began. A sheet of a test or a play never lands in the live folder (it runs on a server of its own state
+/// root), so every sheet here is a call of his; a name that is not a call sheet (`heard.jsonl`, `*.told`, `tone/`) is
+/// skipped. The name is the sheet's own (`<start_ms>.json` or `<start_ms>-dm.json`), never its content.
+fn call_after(state_root: &Path, stamp: f64) -> Option<(String, f64)> {
+    let dir = state_root.join("voice-calls");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return None };
+    let mut best: Option<(String, f64)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !name.ends_with(".json") || name.contains("heard") || name.contains("tone") {
+            continue;
+        }
+        // A sheet's name is its start in milliseconds (zero-padded epoch ms), except a lane call's `-dm` suffix.
+        let stem = name.trim_end_matches(".json");
+        let start_ms: u64 = stem.trim_end_matches("-dm").parse().unwrap_or(u64::MAX);
+        if (start_ms as f64 / 1000.0) < stamp {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(_, at)| (start_ms as f64 / 1000.0) > *at) {
+            best = Some((name.to_owned(), start_ms as f64 / 1000.0));
+        }
+    }
+    best
+}
+
 /// How `item` of a waiting row reads now, for `fab task show`.
-pub(crate) fn state_of(item: &str, row_of: &dyn Fn(&str) -> Option<Map<String, Value>>) -> String {
-    if item.starts_with("live:") {
-        return "not live yet".into();
+pub(crate) fn state_of(item: &str, repo: &str, row_of: &dyn Fn(&str) -> Option<Map<String, Value>>) -> String {
+    if let Some(sha) = item.strip_prefix("live:") {
+        let repo = Path::new(repo);
+        let out = !repo.as_os_str().is_empty() && crate::commitproof::trunk_tip(repo).is_some_and(|tip| crate::commitproof::taken_out(repo, sha, &tip));
+        return if out { "taken out of main".into() } else { "not live yet".into() };
+    }
+    if let Some(stamp) = item.strip_prefix(&format!("{HIS_CALL}:")) {
+        return match stamp.parse::<f64>() {
+            Ok(s) => format!("waits for the owner's call (held since {})", crate::clock::iso(s)),
+            Err(_) => "waits for the owner's call".to_owned(),
+        };
     }
     if let Some(at) = at_instant(item) {
         return if crate::clock::now() >= at { "ended".into() } else { format!("waits until {}", crate::clock::iso(at)) };
@@ -105,6 +177,8 @@ pub(crate) fn asked(
             let at = crate::clock::parse_stamp(stamp)
                 .ok_or_else(|| format!("--after {word}: want a stamp this reads, as 2026-12-27T09:00 or 2026-12-27"))?;
             format!("at:{}", crate::clock::iso(at))
+        } else if word == HIS_CALL {
+            format!("{HIS_CALL}:{}", crate::clock::now())
         } else if let Some(sha) = word.strip_prefix("live:") {
             let Some((full, at)) = full_sha(sha) else {
                 return Err(format!("--after {word}: no such commit in the checkout this was asked from"));
@@ -120,7 +194,7 @@ pub(crate) fn asked(
             }
             word.to_owned()
         } else {
-            return Err(format!("--after {word}: want a full row id (task/N), live:SHA or at:STAMP"));
+            return Err(format!("--after {word}: want a full row id (task/N), live:SHA, at:STAMP or his:call"));
         };
         if !items.contains(&item) {
             items.push(item);
@@ -156,8 +230,14 @@ pub fn waiting(row: &Map<String, Value>) -> bool {
 }
 
 /// The open rows that wait and whose items have all ended; `is_live` answers for a `live:` commit of a repository.
-pub(crate) fn freeable(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> bool) -> Vec<String> {
+#[cfg(test)]
+fn freeable(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> bool) -> Vec<String> {
+    freeable_in(rows, now, is_live, None, None)
+}
+
+fn freeable_in(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> bool, global: Option<&Path>, state_root: Option<&Path>) -> Vec<String> {
     let mut out = Vec::new();
+    let calls = state_root.filter(|_| rows.values().any(|row| items_of(row).iter().any(|item| item.starts_with(&format!("{HIS_CALL}:")))));
     for (id, row) in rows {
         let items = items_of(row);
         if items.is_empty() || row_ended(row) || row.get("after_freed").is_some_and(|v| !v.is_null()) {
@@ -168,7 +248,12 @@ pub(crate) fn freeable(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> 
             Some(sha) => !repo.is_empty() && is_live(repo, sha),
             // An `at:STAMP` item has ended when its moment has come: the hold ends by itself.
             None if item.starts_with("at:") => at_instant(item).is_some_and(|at| now >= at),
-            None => rows.get(*item).is_some_and(|b| ended(b)),
+            None if item.starts_with(&format!("{HIS_CALL}:")) => {
+                item[HIS_CALL.len() + 1..].parse::<f64>().ok().is_some_and(|stamp| {
+                    calls.is_some_and(|root| call_after(root, stamp).is_some())
+                })
+            }
+            None => rows.get(*item).is_some_and(|b| ended_in(b, global)),
         });
         if done {
             out.push(id.clone());
@@ -177,7 +262,85 @@ pub(crate) fn freeable(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> 
     out
 }
 
-/// Whether the live release holds `sha` of `repo`; a commit git cannot read is never called live.
+pub(crate) fn freed_call(row: &Map<String, Value>, state_root: Option<&Path>) -> Option<(String, f64)> {
+    let root = state_root?;
+    items_of(row).iter().find_map(|item| item.strip_prefix(&format!("{HIS_CALL}:")))
+        .and_then(|stamp| stamp.parse::<f64>().ok())
+        .and_then(|stamp| call_after(root, stamp))
+}
+
+/// What a `--waits-for` text names that a program can check: each `task/N` (`task/A to task/B` names every one between)
+/// and each commit after `live:` or "waits for live". None: it names none, names a row in a form not read whole here
+/// (`task/5, 7`, `task/5..9`, another ledger's id), or names a bare commit SHA, a time/duration/date, or a compound
+/// condition (`and`/`plus` something other than a `task/N` or `live:SHA`), and then the text holds as it did.
+fn named_in(text: &str) -> Option<Vec<String>> {
+    static RE: std::sync::OnceLock<[fleetd_infra::regex::Regex; 8]> = std::sync::OnceLock::new();
+    let [range, unread, row, live, bare_sha, timed, compound, item_head] = RE.get_or_init(|| {
+        [
+            r"\btask/(\d+)\s+(?:to|through)\s+task/(\d+)",
+            r"\btask/\d+\s*(?:\.\.+|-|–|—|to|through|and|or|,|/|\+|&)\s*#?\d|\b[a-z][a-z0-9_-]*/\d+",
+            r"\btask/(\d+)",
+            r"(?i)(?:\blive:|\bwaits? for live:?\s+)([0-9a-f]{7,40})\b",
+            r"(?i)\b[0-9a-f]{7,40}\b",
+            r"(?i)\b(?:\d+\s*(?:h|hr|hrs|hours?|d|days?|m|mins?|minutes?)|hours?|days?|minutes?|weeks?|am|pm|pt|utc|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}:\d{2}|\d{2}-\d{2})\b",
+            r"(?i)\b(?:and|plus)\s+(\S+)",
+            r"^(?:task/\d+|live:[0-9a-f]{7,40})\b",
+        ]
+        .map(|p| fleetd_infra::regex::python(p).expect("static wait regex"))
+    });
+    let number = |c: &fleetd_infra::regex::Captures<'_>, n: usize| c.get(n).and_then(|m| m.as_str().parse::<u64>().ok());
+    let mut items = BTreeSet::new();
+    for c in range.captures_iter(text) {
+        let (a, b) = (number(&c, 1)?, number(&c, 2)?);
+        if b < a || b - a > 100 {
+            return None;
+        }
+        items.extend((a..=b).map(|n| format!("task/{n}")));
+    }
+    let rest = range.replace_all(text, " ");
+    if unread.find_iter(&rest).any(|m| !m.as_str().starts_with("task/") || !m.as_str()[5..].chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    let no_live = live.replace_all(&rest, " ");
+    let is_sha = |s: &str| {
+        s.bytes().any(|b| b.is_ascii_digit()) && s.bytes().any(|b| matches!(b.to_ascii_lowercase(), b'a'..=b'f'))
+    };
+    if bare_sha.find_iter(&no_live).any(|m| is_sha(m.as_str())) || timed.is_match(&no_live) {
+        return None;
+    }
+    if compound.captures_iter(text).any(|c| !item_head.is_match(&c[1].to_ascii_lowercase())) {
+        return None;
+    }
+    items.extend(row.captures_iter(&rest).filter_map(|c| number(&c, 1)).map(|n| format!("task/{n}")));
+    items.extend(live.captures_iter(&rest).map(|c| format!("live:{}", c[1].to_ascii_lowercase())));
+    (!items.is_empty()).then(|| items.into_iter().collect())
+}
+
+/// The open rows a `--waits-for` text still holds ([`super::offer::waits_until_ahead`]) whose every named event has
+/// happened, by the same reading of "ended" as `--after`. A commit is looked for in each checkout any row names.
+fn waits_over(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> bool, global: Option<&Path>) -> Vec<String> {
+    let repo = |row: &Map<String, Value>| {
+        let observed = row.get("observed").and_then(|o| o.pointer("/commit/repo"));
+        row.get("after_repo").or(observed).and_then(Value::as_str).map(str::to_owned)
+    };
+    let repos = std::cell::OnceCell::new();
+    let held = |sha: &str| repos.get_or_init(|| rows.values().filter_map(|r| repo(r)).collect::<BTreeSet<_>>()).iter().any(|r| is_live(r, sha));
+    let over = |row: &Map<String, Value>| {
+        let text = row.get("waits_for").and_then(Value::as_str).unwrap_or("");
+        !row_ended(row)
+            && fleetd_bones::row_block::after_wait(row).is_none()
+            && super::offer::waits_until_ahead(row, now).is_some()
+            && named_in(text).is_some_and(|items| {
+                items.iter().all(|item| match item.strip_prefix("live:") {
+                    Some(sha) => held(sha),
+                    None => rows.get(item).is_some_and(|b| ended_in(b, global)),
+                })
+            })
+    };
+    rows.iter().filter(|(_, row)| over(row)).map(|(id, _)| id.clone()).collect()
+}
+
+/// Whether the live release holds `sha` of `repo`, and the fabd beside the front too where the change is its own; a commit git cannot read is never called live.
 fn is_live(global: &Path, repo: &str, sha: &str) -> bool {
     let Some(live) = fleetd_seats::duty::live_release_commit(global) else { return false };
     let git = crate::git::Git { timeout: std::time::Duration::from_secs(30) };
@@ -190,6 +353,30 @@ fn is_live(global: &Path, repo: &str, sha: &str) -> bool {
         }
     })
     .unwrap_or(false)
+        && fleetd_seats::duty::fabd_follows(global, Path::new(repo), sha).is_none()
+}
+
+/// The waiting rows' `live:` commits whose landing was taken out of main, by repository and commit. `seen` keeps each answer
+/// with the main tip it was read at, so a look asks git only when main has moved.
+fn out_of_main(rows: &RowMap, seen: &mut HashMap<(String, String), (String, bool)>) -> BTreeSet<(String, String)> {
+    let mut asked = BTreeSet::new();
+    for row in rows.values().filter(|r| !row_ended(r) && waiting(r)) {
+        let Some(repo) = row.get("after_repo").and_then(Value::as_str).filter(|r| !r.is_empty()) else { continue };
+        asked.extend(items_of(row).iter().filter_map(|i| i.strip_prefix("live:")).map(|sha| (repo.to_owned(), sha.to_owned())));
+    }
+    seen.retain(|k, _| asked.contains(k));
+    let mut tips: HashMap<String, Option<String>> = HashMap::new();
+    asked.retain(|key| {
+        let repo = Path::new(&key.0);
+        let Some(tip) = tips.entry(key.0.clone()).or_insert_with(|| crate::commitproof::trunk_tip(repo)).clone() else { return false };
+        if let Some((_, out)) = seen.get(key).filter(|(at, _)| *at == tip) {
+            return *out;
+        }
+        let out = crate::commitproof::taken_out(repo, &key.1, &tip);
+        seen.insert(key.clone(), (tip, out));
+        out
+    });
+    asked
 }
 
 /// Writes on a freed `row` that somebody began it, once; false where there is nothing to write.
@@ -242,41 +429,84 @@ pub(crate) fn freed_line(rows: &RowMap, now: f64, because: &dyn Fn(&str, &Map<St
 /// Mount the tick.
 pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
     let global = global.to_path_buf();
-    let Binds { rows, free, tell } = binds;
+    let Binds { rows, free, end_block, tell, state_root } = binds;
     let poster = bones.poster();
-    let look = |global: &Path| crate::settings::number(&values(global), LOOK_S, LOOK_S_DEFAULT, 1.0, 1_000_000.0).unwrap_or(LOOK_S_DEFAULT);
-    mount_row_watch(
+    let mut seen = HashMap::new();
+    mount_row_watch_on(
         bones,
         TICK,
-        "each open task row that waits for rows or live commits is stamped free once all of them have ended, so the starter takes it at its next look",
-        look(&global),
-        move |_root, now, told| {
-            let look_s = look(&global);
+        Some(LIFTED),
+        "each open task row that waits for rows or live commits is stamped free once all of them have ended, and a BLOCKED whose answer has come or whose bound is over is ended with one comment, so the starter takes it at its next look",
+        LOOK_S,
+        move |_root, now, told, woken| {
             let rows = match rows() {
                 Ok(r) => r,
-                Err(why) => return (look_s, Outcome::Failed(format!("the task rows did not read ({why})"))),
+                Err(why) => return (LOOK_S, Outcome::Failed(format!("the task rows did not read ({why})"))),
             };
-            let due = freeable(&rows, now, &|repo, sha| is_live(&global, repo, sha));
+            let live = |repo: &str, sha: &str| is_live(&global, repo, sha);
+            let out = out_of_main(&rows, &mut seen);
+            let gone = |repo: &str, sha: &str| out.contains(&(repo.to_owned(), sha.to_owned()));
+            let mut due = freeable_in(&rows, now, &|repo, sha| gone(repo, sha) || live(repo, sha), Some(&global), state_root.as_deref());
+            // The commit a row waited for that was taken out of main, and the words that say so.
+            let undone = |id: &str| {
+                let row = rows.get(id).filter(|r| waiting(r))?;
+                let repo = row.get("after_repo").and_then(Value::as_str)?;
+                let sha = items_of(row).into_iter().filter_map(|i| i.strip_prefix("live:")).find(|sha| gone(repo, sha))?;
+                Some((sha.to_owned(), format!("live:{sha} was taken out of main, so it is not live; land the change again and wait for the new commit")))
+            };
+            let over = waits_over(&rows, now, &live, Some(&global));
+            due.extend(over.into_iter().filter(|id| !due.contains(id)).collect::<Vec<_>>());
             let stamp = |id: &String| {
-                free(id, now)?;
+                free(id, now, undone(id).as_ref().map(|(_, why)| why.as_str()))?;
                 let owner = rows.get(id).and_then(|row| row.get("owner")).and_then(Value::as_str).unwrap_or("");
                 poster.post(FREED, id, serde_json::json!({"seat": owner}))
             };
-            let failed: Vec<String> = due.iter().filter_map(|id| stamp(id).err().map(|why| format!("{id}: {why}"))).collect();
+            let mut failed: Vec<String> = due.iter().filter_map(|id| stamp(id).err().map(|why| format!("{id}: {why}"))).collect();
+            let wake = |seat: &String| poster.post(FREED, seat, serde_json::json!({"seat": seat})).err();
+            failed.extend(woken.iter().filter(|seat| !seat.is_empty()).filter_map(wake));
             let fyi_failed: Vec<String> = due.iter().filter_map(|id| {
                 let owner = rows.get(id).and_then(|row| row.get("owner")).and_then(Value::as_str).unwrap_or("");
                 if owner.is_empty() {
                     return None;
                 }
-                let key = format!("after-free/{id}");
-                let text = format!("[FYI] {id} is free: BLOCKER ended");
+                let what = match rows.get(id).and_then(|row| freed_call(row, state_root.as_deref())) {
+                    Some((file, _)) => format!("the owner's call is recorded: {}", file.chars().take(120).collect::<String>()),
+                    None => "BLOCKER ended".to_owned(),
+                };
+                // A text that named its events says them; its own key, so a row freed of `--after` before is told again.
+                let said = rows.get(id).filter(|r| fleetd_bones::row_block::after_wait(r.as_ref()).is_none()).and_then(|r| r.get("waits_for")?.as_str());
+                let (key, what) = said.map_or_else(
+                    || (format!("after-free/{id}"), what),
+                    |words| (format!("wait-over/{id}"), format!("what it waited for has ended: {}", words.chars().take(120).collect::<String>())),
+                );
+                let (key, what) = undone(id).map_or((key, what), |(sha, why)| (format!("taken-out/{id}/{sha}"), why));
+                let text = format!("[FYI] {id} is free: {what}");
                 tell_once(&tell, told, owner, &text, key, id).err()
             }).collect();
-            let all_failed = failed.into_iter().chain(fyi_failed).collect::<Vec<_>>();
-            match (due.is_empty(), all_failed.is_empty()) {
-                (true, _) => (look_s, Outcome::Unchanged),
-                (false, true) => (look_s, Outcome::Changed),
-                (false, false) => (look_s, Outcome::Failed(all_failed.join("; "))),
+            let blocks: Vec<_> = super::blockend::ended(&rows, &global, now).into_iter().filter(|b| !told.contains(&b.key)).collect();
+            let mut end = |b: &super::blockend::Ended| -> Result<(), String> {
+                use super::blockend::Act;
+                if b.act != Act::Asks && !end_block(&b.id, b.rev, &b.text, now)? {
+                    return Ok(());
+                }
+                if b.to.is_empty() {
+                    return Ok(());
+                }
+                let line = match b.act {
+                    Act::Asks => b.text.clone(),
+                    Act::Returns => format!("[FYI] {} waits again; if what the helper found ends it, close it. {}", b.id, b.text),
+                    Act::Answered | Act::Trial => {
+                        format!("[FYI] {} is free: {}", b.id, b.text)
+                    }
+                };
+                tell_once(&tell, told, &b.to, &line, b.key.clone(), &b.id).map(|_| ())
+            };
+            let unended: Vec<String> = blocks.iter().filter_map(|b| end(b).err().map(|why| format!("{}: {why}", b.id))).collect();
+            let all_failed = failed.into_iter().chain(fyi_failed).chain(unended).collect::<Vec<_>>();
+            match (due.is_empty() && blocks.is_empty(), all_failed.is_empty()) {
+                (true, _) => (LOOK_S, Outcome::Unchanged),
+                (false, true) => (LOOK_S, Outcome::Changed),
+                (false, false) => (LOOK_S, Outcome::Failed(all_failed.join("; "))),
             }
         },
     )
@@ -352,5 +582,121 @@ mod tests {
         assert_eq!(asked(Some("task/1"), &["task/7", "task/8"], &row_of, &no_sha).unwrap_err(), "--after names no such row: task/7, task/8");
         assert!(asked(None, &["7"], &row_of, &no_sha).is_err());
         assert_eq!(asked(Some("task/3"), &["task/1", "task/1"], &row_of, &no_sha).unwrap().0, ["task/1"]);
+    }
+
+    #[test]
+    fn named_in_reads_pure_waits_and_rejects_compound_timed_or_bare_sha_waits() {
+        assert_eq!(named_in("the land-speed cures on task/25673 and task/24366").unwrap(), ["task/24366", "task/25673"]);
+        assert_eq!(named_in("task/1 and task/2 go first").unwrap(), ["task/1", "task/2"]);
+        assert_eq!(
+            named_in("the rows task/25693 to task/25701 (50 filed items) go first; these take a lane that is free after them").unwrap().len(),
+            9
+        );
+        assert_eq!(named_in("task/24120 reserve rule").unwrap(), ["task/24120"]);
+        assert_eq!(named_in("task/25514, the first deal through the follower").unwrap(), ["task/25514"]);
+        assert_eq!(named_in("task/24735").unwrap(), ["task/24735"]);
+        assert_eq!(named_in("waits for live:945c2574afac and task/2").unwrap(), ["live:945c2574afac", "task/2"]);
+        assert_eq!(named_in("task/1 and live:abcdef1").unwrap(), ["live:abcdef1", "task/1"]);
+        assert_eq!(named_in("task/1 and task/2 to task/3").unwrap(), ["task/1", "task/2", "task/3"]);
+
+        assert_eq!(named_in("a quiet hub hour; hub memory stalls task/24927"), None);
+        assert_eq!(named_in("the version 945c2574afac live for seven hours; then the after number beside the before on task/25687"), None);
+        assert_eq!(named_in("commit 945c2574afac on task/25687"), None);
+        assert_eq!(named_in("task/5 and the release"), None);
+        assert_eq!(named_in("task/5 plus the release"), None);
+        assert_eq!(named_in("task/5 and 24h"), None);
+        assert_eq!(named_in("task/5 until 12-27"), None);
+    }
+
+    /// danger: reached-people: a change in fabd is live by the front's word an hour before fabd runs it, and a row that waits for it is rung then.
+    #[test]
+    fn a_commit_of_fabd_has_not_gone_live_before_fabd_holds_it() {
+        let root = std::env::temp_dir().join(format!("after-fabd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("rust/crates/fleetd-fab")).unwrap();
+        let git = |args: &[&str]| {
+            let ran = crate::git::Git { timeout: std::time::Duration::from_secs(30) }.run(&repo, &[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat());
+            assert_eq!(ran.code, 0, "{args:?}: {}", ran.err);
+            ran.out.trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let commit = |file: &str| {
+            std::fs::write(repo.join(file), file).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-q", "-m", file]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let (base, fabd, other) = (commit("a"), commit("rust/crates/fleetd-fab/x.rs"), commit("b"));
+        std::fs::create_dir_all(root.join("releases").join(&other)).unwrap();
+        std::os::unix::fs::symlink(root.join("releases").join(&other), root.join("live")).unwrap();
+        std::fs::write(root.join("settings.json"), json!({fleetd_infra::release_estate::ESTATE_ROOT_KEY: &root, "fabd_node.root": &root}).to_string()).unwrap();
+        let runs = |sha: &str| std::fs::write(root.join("follow.jsonl"), format!("{}\n", json!({"at": "2099-01-01T00:00:00Z", "now": sha}))).unwrap();
+        let held = |sha: &str| !is_live(&root, repo.to_str().unwrap(), sha);
+        assert!(!held(&fabd), "with no reading of fabd it is said as before");
+        runs(&base);
+        assert!(held(&fabd) && !held(&other), "only a change to what fabd is built from waits for fabd");
+        runs(&other);
+        assert!(!held(&fabd));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn waits_over_skips_rows_still_held_by_after() {
+        let now = 1_800_000_000.0;
+        let all = rows(json!({
+            "task/1": {"state": "done"},
+            "task/2": {"state": "open"},
+            "task/3": {"state": "open", "after": ["task/2"], "waits_for": "task/1 goes first", "due": now + 3600.0},
+            "task/4": {"state": "open", "after": ["task/2"], "after_freed": now - 10.0, "waits_for": "task/1 goes first", "due": now + 3600.0},
+            "task/5": {"state": "open", "waits_for": "task/1 goes first", "due": now + 3600.0},
+        }));
+        let none = |_: &str, _: &str| false;
+        let mut got = waits_over(&all, now, &none, None);
+        got.sort();
+        assert_eq!(got, ["task/4", "task/5"], "task/3 still waits on open --after task/2");
+    }
+
+    #[test]
+    fn a_his_call_row_is_held_until_a_call_began_after_its_stamp_and_then_freed_named() {
+        let root = std::env::temp_dir().join(format!("after-his-call-{}-{}", std::process::id(), std::time::Duration::from_secs(0).as_nanos()));
+        let _ = std::fs::remove_dir_all(&root);
+        let calls = root.join("voice-calls");
+        std::fs::create_dir_all(&calls).unwrap();
+        let none = |_: &str, _: &str| false;
+        let stamp = 1_800_000_000.0;
+        let held = rows(json!({"task/1": {"state": "open", "after": [format!("{HIS_CALL}:{stamp}")]} }));
+
+        // No sheet at all: the row holds.
+        assert!(freeable_in(&held, stamp + 3600.0, &none, None, Some(&root)).is_empty(), "no call sheet holds the row");
+        // A sheet that began BEFORE the stamp does not free it.
+        std::fs::write(calls.join("1799999000000.json"), "{}").unwrap();
+        assert!(freeable_in(&held, stamp + 3600.0, &none, None, Some(&root)).is_empty(), "a call before the stamp holds the row");
+        // A sheet that began AFTER the stamp frees it, and names the sheet.
+        std::fs::write(calls.join("1800000500000.json"), "{}").unwrap();
+        assert_eq!(freeable_in(&held, stamp + 3600.0, &none, None, Some(&root)), ["task/1"], "a call after the stamp frees the row");
+        assert_eq!(freed_call(held.get("task/1").unwrap(), Some(&root)), Some(("1800000500000.json".to_owned(), 1_800_000_500.0)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_test_call_in_another_state_root_does_not_free_a_live_row() {
+        let live = std::env::temp_dir().join(format!("after-his-call-live-{}-{}", std::process::id(), std::time::Duration::from_secs(0).as_nanos()));
+        let test = std::env::temp_dir().join(format!("after-his-call-test-{}-{}", std::process::id(), std::time::Duration::from_secs(0).as_nanos()));
+        let _ = std::fs::remove_dir_all(&live);
+        let _ = std::fs::remove_dir_all(&test);
+        std::fs::create_dir_all(live.join("voice-calls")).unwrap();
+        std::fs::create_dir_all(test.join("voice-calls")).unwrap();
+        // The test's own server wrote a sheet that began long after the stamp: it is a call of a test, on its own root.
+        std::fs::write(test.join("voice-calls").join("1800000500000.json"), "{}").unwrap();
+        let none = |_: &str, _: &str| false;
+        let stamp = 1_800_000_000.0;
+        let held = rows(json!({"task/1": {"state": "open", "after": [format!("{HIS_CALL}:{stamp}")]} }));
+        assert!(
+            freeable_in(&held, stamp + 3600.0, &none, None, Some(&live)).is_empty(),
+            "a sheet on another state root is a call of a test and frees nothing"
+        );
+        let _ = std::fs::remove_dir_all(&live);
+        let _ = std::fs::remove_dir_all(&test);
     }
 }

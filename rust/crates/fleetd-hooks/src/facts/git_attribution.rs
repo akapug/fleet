@@ -343,6 +343,7 @@ fn oid_reads_cache() -> &'static Mutex<OidReads> {
     CACHE.get_or_init(|| Mutex::new(OidReads::default()))
 }
 
+/// own-stamp: a fold over every pack of the store, not one file's identity
 /// A digest of every directory and file a `cat-file` object answer can move with: the objects root, its
 /// pack/ and info/alternates, every fanout directory a loose object lands in, and the replace refs and
 /// packed-refs a lookup honors. Any fetch, repack, prune, alternate or replace moves one stamp, so a held

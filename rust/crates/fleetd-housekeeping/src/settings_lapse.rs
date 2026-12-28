@@ -2,8 +2,8 @@
 //! fab's host overrides (fleetd-store `Product::lapse_expired`: the key takes back the value the dose replaced, its
 //! record goes, one `lapse` row in each product's settings-changes ledger). A read through the store already
 //! answers so; the step makes the raw file agree for the readers that parse it directly. A pass without apply
-//! reports what it would lapse. The same step reads what ends within `settings.ending_notice_h` and changes on
-//! ending, and the pass tells each setter once. Off is `gcloop.steps` without it.
+//! reports what it would lapse. The same step reads what ends within 24h and changes on ending, and the pass tells
+//! each setter once. Off is `gcloop.steps` without it.
 
 use fleetd_store::settings::catalog::Catalog;
 use fleetd_store::settings::products::Product;

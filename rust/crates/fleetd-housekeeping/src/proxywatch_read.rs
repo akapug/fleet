@@ -61,9 +61,11 @@ fn watch_max_age_s(settings: &Settings) -> i64 {
     (2 * period + slack).max(120)
 }
 
-fn unreadable_bar(settings: &Settings) -> Option<f64> {
-    let n = settings.int("proxywatch.meter_unreadable_polls");
-    (n > 0).then_some(n as f64)
+/// Consecutive UNREADABLE meter polls before a seat's proxy proof fails.
+const METER_UNREADABLE_POLLS: i64 = 5;
+
+fn unreadable_bar() -> Option<f64> {
+    Some(METER_UNREADABLE_POLLS as f64)
 }
 
 fn read_state(global_dir: &Path) -> Result<Map<String, Value>, String> {
@@ -162,7 +164,7 @@ fn judge_proof(seat: &str, doc: &Map<String, Value>, max_age: i64, now: f64, bar
     } else if let (Some(b), Some(streak)) = (bar, polls) {
         if (streak as f64) >= b {
             found["why"] = json!(format!(
-                "its usage read UNREADABLE for {streak} consecutive polls (bar {} of proxywatch.meter_unreadable_polls): the proxy serves traffic nothing measures (`fleet proxywatch` names the meter's reason and the one good read that clears it)",
+                "its usage read UNREADABLE for {streak} consecutive polls (bar {}): the proxy serves traffic nothing measures (`fleet proxywatch` names the meter's reason and the one good read that clears it)",
                 b as i64
             ));
             return found;
@@ -272,7 +274,7 @@ pub fn serve_proof_cli(args: &[&str], global_dir: &Path, settings: &Settings) ->
     let seat = words[0];
     let now = crate::unix_now_f64();
     let max_age = watch_max_age_s(settings);
-    let bar = unreadable_bar(settings);
+    let bar = unreadable_bar();
     let found = match read_state(global_dir) {
         Ok(doc) => judge_proof(seat, &doc, max_age, now, bar),
         Err(why) => json!({
@@ -328,10 +330,11 @@ fn drift_reading(doc: &Map<String, Value>, max_age: i64, now: f64) -> Value {
            "record": Value::Object(rec.clone())})
 }
 
+/// Drift-rung cadence (seconds), matching `fleetd_planner::proxydrift::EVERY_S`.
+const PROXYDRIFT_EVERY_S: i64 = 300;
+
 fn drift_max_age_s(settings: &Settings) -> i64 {
-    let every = settings.int("proxydrift.every_s");
-    let every = if every > 0 { every } else { 300 };
-    watch_max_age_s(settings).max(2 * every + settings.int("proxywatch.stale_slack_s").max(0))
+    watch_max_age_s(settings).max(2 * PROXYDRIFT_EVERY_S + settings.int("proxywatch.stale_slack_s").max(0))
 }
 
 fn build_reading(doc: &Map<String, Value>, max_age: i64, drift_max: i64, now: f64, bar: Option<f64>) -> Value {
@@ -678,7 +681,7 @@ pub fn serve_read_cli(args: &[&str], global_dir: &Path, settings: &Settings) -> 
     let as_json = args.contains(&"--json");
     let now = crate::unix_now_f64();
     let max_age = watch_max_age_s(settings);
-    let bar = unreadable_bar(settings);
+    let bar = unreadable_bar();
     let doc = match read_state(global_dir) {
         Ok(d) => d,
         Err(why) => return CommandOutput::err(2, format!("fleet proxywatch: {why}"), json!({ "error": why })),

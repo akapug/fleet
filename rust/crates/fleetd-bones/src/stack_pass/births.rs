@@ -56,9 +56,6 @@ pub struct BirthsSettings {
     pub seat_cure: String,
     /// `stack.hub.births_parent_bar_per_s` (12): one parent process's births/s bar inside a seat cgroup; 0: disabled.
     pub parent_bar_per_s: f64,
-    /// `stack.hub.births_parent_stop` (false): whether a parent-bar run past `births_seat_stop_s` SIGSTOPs the
-    /// spawner's tree; false runs tell-only and logs/counts who it would have stopped without sending SIGSTOP.
-    pub parent_stop: bool,
     /// `stack.hub.births_parent_short_bar_per_s` (15): short-window per-parent births/s bar beside the 60 s long
     /// window inside a seat cgroup; 0: disabled.
     pub parent_short_bar_per_s: f64,
@@ -110,38 +107,41 @@ impl BirthsSettings {
         Ok(BirthsSettings {
             look_s: num("stack.look_s")?,
             per_s_bar: num("stack.hub.births_per_s_bar")?,
-            window_s: num("stack.hub.births_window_s")?,
+            window_s: 300.0,
             storm_per_s: num("stack.hub.births_storm_per_s")?,
-            storm_s: num("stack.hub.births_storm_s")?,
-            gap_s: num("stack.hub.births_gap_s")?,
+            storm_s: 120.0,
+            gap_s: 90.0,
             slice_s: num("stack.hub.births_slice_s")?,
-            poll_ms: num("stack.hub.births_poll_ms")?,
-            slice_cpu_ms: num("stack.hub.births_slice_cpu_ms")?,
-            top: num("stack.hub.births_top")? as usize,
+            poll_ms: 10.0,
+            slice_cpu_ms: 50.0,
+            top: 3,
             seat_bar_per_s: num("stack.hub.births_seat_bar_per_s")?,
             seat_window_s: num("stack.hub.births_seat_window_s")?,
             seat_stop: value(values, "stack.hub.births_seat_stop")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.hub.births_seat_stop")),
             seat_stop_s: num("stack.hub.births_seat_stop_s")?,
             seat_lead_s: num("stack.hub.births_seat_lead_s")?,
             seat_spare: words("stack.hub.births_seat_spare")?,
-            seat_cure: value(values, "stack.hub.births_seat_cure")?
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
+            seat_cure: "batch it: one git cat-file --batch / one git log, or run it on fab".to_owned(),
             parent_bar_per_s: num("stack.hub.births_parent_bar_per_s")?,
-            parent_stop: value(values, "stack.hub.births_parent_stop")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.hub.births_parent_stop")),
             parent_short_bar_per_s: num("stack.hub.births_parent_short_bar_per_s")?,
-            parent_short_window_s: num("stack.hub.births_parent_short_window_s")?,
+            parent_short_window_s: 20.0,
             rise: RiseSettings {
-                x: num("stack.hub.births_rise_x")?,
-                minutes: num("stack.hub.births_rise_minutes")? as usize,
-                trailing_min: num("stack.hub.births_rise_trailing_min")? as usize,
-                cores_floor: num("stack.hub.births_rise_cores_floor")?,
+                x: 2.0,
+                minutes: BIRTHS_RISE_MINUTES,
+                trailing_min: BIRTHS_RISE_TRAILING_MIN,
+                cores_floor: BIRTHS_RISE_CORES_FLOOR,
             },
         })
     }
 
 }
+
+/// Consecutive minutes over trailing mean before rise trips (`stack.hub.births_rise_minutes`).
+const BIRTHS_RISE_MINUTES: usize = 2;
+/// Trailing baseline window in minutes for births rise (`stack.hub.births_rise_trailing_min`).
+const BIRTHS_RISE_TRAILING_MIN: usize = 60;
+/// Minimum short-lived cores floor before rise trips (`stack.hub.births_rise_cores_floor`).
+const BIRTHS_RISE_CORES_FLOOR: f64 = 1.0;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rates {
@@ -1259,8 +1259,10 @@ fn seat_line(s: &BirthsSettings, b: &Births) -> String {
     out
 }
 
-pub fn ask_text(s: &BirthsSettings, run: &SeatRun, stop_on: bool) -> String {
+pub fn ask_text(s: &BirthsSettings, run: &SeatRun) -> String {
     let stop_s = s.seat_stop_s as i64;
+    // Past the early parent-bar return below, every arm here is the seat bar's: whether it stops reads that key alone.
+    let stop_on = s.seat_stop;
     if run.is_parent_bar(s) {
         let short_tripped = run.parent_short_due(s) && run.parent_held().is_none_or(|h| h < s.seat_window_s);
         let (held, bar, label) = if short_tripped {
@@ -1282,9 +1284,7 @@ pub fn ask_text(s: &BirthsSettings, run: &SeatRun, stop_on: bool) -> String {
                 run.read.spawner
             )
         } else {
-            format!(
-                "stack.hub.births_parent_stop is off (tell-only): nothing will be stopped; past {stop_s}s it logs would-stop."
-            )
+            "stack.hub.births_seat_stop is off: nothing will be stopped.".to_owned()
         };
         return format!(
             "@{} births {label}: pid {} `{}` in {} has spawned {:.0}/s itself ({label} {}, a lower bound; cgroup {:.0}/s) \
@@ -1486,23 +1486,15 @@ pub fn lead_text(s: &BirthsSettings, run: &SeatRun, lead: &str, asked: f64, look
     )
 }
 
-/// Resolve the processes `stop_tree` would SIGSTOP for `run`: Ok(pids) or Err(why not). Shared by `stop_tree` and
-/// tell-only `would_stop_tree` so dry-run counts obey the exact same identity, cgroup, seat-main and spare checks.
-fn stop_targets(
-    s: &BirthsSettings,
-    run: &SeatRun,
-    proc: &Path,
-    mains: Option<&Mains>,
-    me: u64,
-    require_parent_stop_on: bool,
-) -> Result<Vec<u64>, String> {
+/// Resolve the processes `stop_tree` would SIGSTOP for `run`: Ok(pids) or Err(why not). The one path to a stop, so the
+/// seat bar and the parent bar obey the exact same identity, cgroup, seat-main and spare checks.
+fn stop_targets(s: &BirthsSettings, run: &SeatRun, proc: &Path, mains: Option<&Mains>, me: u64) -> Result<Vec<u64>, String> {
     let pid = run.read.spawner;
     if pid <= 1 || pid == me || pid > i32::MAX as u64 {
         return Err(format!("pid {pid} is init or this resident"));
     }
     let seat_held = run.spawner_held().is_some_and(|held| held >= s.seat_stop_s);
-    let parent_held =
-        (!require_parent_stop_on || s.parent_stop) && run.parent_held().is_some_and(|held| held >= s.seat_stop_s);
+    let parent_held = s.seat_stop && run.parent_held().is_some_and(|held| held >= s.seat_stop_s);
     if !seat_held && !parent_held {
         return Err(format!("pid {pid} did not hold the bar itself for {}s", s.seat_stop_s as i64));
     }
@@ -1550,7 +1542,7 @@ fn stop_targets(
 }
 
 /// SIGSTOP a seat's spawner and its descendants: (stopped pids, None), or ([], why not). The spawner must have held the
-/// bar itself for the stop line (`spawner_held` for the seat bar, or `parent_held` with `parent_stop` on), never only
+/// bar itself for the stop line (`spawner_held` for the seat bar, or `parent_held` for the parent bar), never only
 /// its cgroup. It is re-read first: its start time must be the slice's (no reused pid), it must still sit in the run's
 /// cgroup, it must not be the seat's own main process (`mains`), and neither it nor this process may be spared; a
 /// descendant that is spared, has left the cgroup or is a seat main is skipped.
@@ -1565,7 +1557,7 @@ pub fn stop_tree(
     let Some(kill) = kill else {
         return (Vec::new(), Some("no signaller is bound (only the live resident binds one)".into()));
     };
-    let targets = match stop_targets(s, run, proc, mains, me, true) {
+    let targets = match stop_targets(s, run, proc, mains, me) {
         Ok(targets) => targets,
         Err(why) => return (Vec::new(), Some(why)),
     };
@@ -1582,21 +1574,6 @@ pub fn stop_tree(
         }
     }
     (stopped, None)
-}
-
-/// Tell-only dry-run of `stop_tree` for `stack.hub.births_parent_stop = false`: checks the same identity, cgroup,
-/// seat-main and `stack.hub.births_seat_spare` guards without sending SIGSTOP.
-pub fn would_stop_tree(
-    s: &BirthsSettings,
-    run: &SeatRun,
-    proc: &Path,
-    mains: Option<&Mains>,
-    me: u64,
-) -> (Vec<u64>, Option<String>) {
-    match stop_targets(s, run, proc, mains, me, false) {
-        Ok(targets) => (targets, None),
-        Err(why) => (Vec::new(), Some(why)),
-    }
 }
 
 pub fn stop_text(s: &BirthsSettings, run: &SeatRun, stopped: &[u64], why: Option<&str>) -> String {
@@ -1619,34 +1596,6 @@ pub fn stop_text(s: &BirthsSettings, run: &SeatRun, stopped: &[u64], why: Option
             run.read.spawner,
             stopped.len().saturating_sub(1),
             stopped.iter().map(u64::to_string).collect::<Vec<_>>().join(" ")
-        ),
-    }
-}
-
-/// What the seat is told in tell-only mode (`stack.hub.births_parent_stop = false`) when a single parent reaches the
-/// stop line: names the pids that would have been SIGSTOPped (or why spared) without sending SIGSTOP.
-pub fn would_stop_text(s: &BirthsSettings, run: &SeatRun, would: &[u64], why: Option<&str>) -> String {
-    let held_s = run.parent_held().or_else(|| run.spawner_held()).unwrap_or(0.0) as i64;
-    let argv = run.read.spawner_argv.as_deref().unwrap_or("argv unread");
-    let head = format!(
-        "@{} births parent bar (tell-only): {} ran {:.0}/s, spawner pid {} `{argv}` ran {:.0}/s itself (parent bar {}) for {}s, past the {}s stop line.",
-        run.seat.as_deref().unwrap_or("UNKNOWN"),
-        run.unit,
-        run.rate,
-        run.read.spawner,
-        run.spawner_rate(),
-        fmt_g(s.parent_bar_per_s),
-        held_s,
-        s.seat_stop_s as i64
-    );
-    match why {
-        Some(why) => format!("{head} Would not have stopped: {why}. Nothing was stopped (stack.hub.births_parent_stop is off)."),
-        None => format!(
-            "{head} Would have stopped (SIGSTOP) pid {} and {} descendant(s) ({}). Nothing was stopped (stack.hub.births_parent_stop is off). {}",
-            run.read.spawner,
-            would.len().saturating_sub(1),
-            would.iter().map(u64::to_string).collect::<Vec<_>>().join(" "),
-            s.seat_cure,
         ),
     }
 }

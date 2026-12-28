@@ -1,15 +1,13 @@
 package main
 
 import (
-	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 
+	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/fabdtest"
 )
 
@@ -55,17 +53,13 @@ func runTestSignalCancellation(t *testing.T, useFlag bool) {
 		}
 		return c.handle(op, fields)
 	})
-	ended := false
-	saved := endShared
-	endShared = func() { ended = true }
-	t.Cleanup(func() { endShared = saved })
 	argv := []string{"test", "--repo", repo, "--quiet", "--key", "fabc-sig"}
 	if useFlag {
 		argv = append(argv, "--cancel-on-exit")
 	}
 	code := run(append(argv, "--", "true"))
-	if code != exitCancelled {
-		t.Fatalf("fab test exit = %d, want %d (the cancelled job's)", code, exitCancelled)
+	if code != fabd.ExitCancelled {
+		t.Fatalf("fab test exit = %d, want %d (the cancelled job's)", code, fabd.ExitCancelled)
 	}
 	var cancel map[string]any
 	logged := false
@@ -89,55 +83,6 @@ func runTestSignalCancellation(t *testing.T, useFlag bool) {
 	}
 	if !logged {
 		t.Fatal("the cancelled job's log was never read: the caller sees no module it finished")
-	}
-	if !ended {
-		t.Fatal("the signalled client's cancel and log may start a shared master that outlives it (fabd.EndShared)")
-	}
-}
-
-// The caller of a bounded client may be gone, its end of the client's stderr closed: the client's own word that it cancels
-// must not end it by SIGPIPE before the cancel is sent. The client is this test binary run again (cancelMark in its
-// environment); the mark is written where the cancel starts.
-func TestACancelOutlivesTheReaderOfItsWords(t *testing.T) {
-	const cancelMark = "FABC_TEST_CANCEL_MARK"
-	if mark := os.Getenv(cancelMark); mark != "" {
-		endShared = func() { os.Exit(map[bool]int{true: 0, false: 9}[os.WriteFile(mark, nil, 0o600) == nil]) }
-		h := &heldJob{stop: make(chan struct{}), sigs: make(chan os.Signal, 1), cancelOnExit: true}
-		h.sigs <- syscall.SIGTERM
-		h.watch(nil, "p", "job_lost", "key", io.Discard)
-	}
-	reader, stderr, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	reader.Close()
-	mark := t.TempDir() + "/cancels"
-	client := exec.Command(os.Args[0], "-test.run=^TestACancelOutlivesTheReaderOfItsWords$")
-	client.Env, client.Stderr = append(os.Environ(), cancelMark+"="+mark), stderr
-	end := client.Run()
-	stderr.Close()
-	if _, err := os.Stat(mark); err != nil {
-		t.Fatalf("the client ended (%v) before it sent its cancel; the job waits for nobody", end)
-	}
-}
-
-func TestClientLossKeepsCanonicalJobWithoutCancelRPC(t *testing.T) {
-	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
-		t.Run(sig.String(), func(t *testing.T) {
-			// A nil binding makes any accidental cancel/log RPC fail loudly. No process is signalled.
-			exits := make(chan int, 1)
-			h := &heldJob{stop: make(chan struct{}), sigs: make(chan os.Signal, 1), exit: func(code int) { exits <- code }}
-			h.sigs <- sig
-			go h.watch(nil, "p", "job_kept", "key", io.Discard)
-			select {
-			case code := <-exits:
-				if code != 128+int(sig.(syscall.Signal)) {
-					t.Fatalf("exit=%d", code)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("client loss did not detach")
-			}
-		})
 	}
 }
 
@@ -193,7 +138,7 @@ func gitOut(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// A following client marks its submit attached, so fabd reaps the job once that client is gone client.lost_grace_s; a
+// A following client marks its submit attached, so fabd reaps the job once that client is gone its grace (30 min); a
 // --detach submit is durable on purpose and never carries it. A bounded caller (--cancel-on-exit) follows too: it leaves
 // keep_on_loss out and is still attached, because a client killed outright sends no cancel.
 func TestFollowingSubmitIsAttachedAndDetachedIsNot(t *testing.T) {

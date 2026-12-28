@@ -54,7 +54,7 @@ const VENDOR_INSTALL_SEGMENT: &str = "/.local/libexec/fleet-vendor/";
 
 const WAITER_COMMS: [&str; 5] = ["fleet", "fleetc", "python3", "python3.14", "python"];
 
-pub const WAITER_WRAPPERS_KEY: &str = "seats.waiter_wrappers";
+const WAITER_WRAPPERS: &[&str] = &["timeout", "gnutimeout", "nice", "env", "stdbuf", "ionice", "nohup", "setsid"];
 
 const PANE_ENV: &str = "ORCA_TERMINAL_HANDLE";
 
@@ -187,6 +187,11 @@ pub struct Census {
     /// Harness mains whose fleet home would not read, by the seat name they carry, with the reason. Their rows name no seat
     /// of this home either, so no verb freezes, stops or binds to one; the seat is never read gone beside one ([`Census::unproven`]).
     pub homes_unproven: BTreeMap<String, Vec<(i32, String)>>,
+    /// Harness processes whose own environ would not read this pass (the exec window of a program just starting, or a
+    /// read that failed), with the reason and the harness kind the classifier gave them. One such process makes the walk
+    /// incomplete, but it is no seat's absence and no seat's blindness on its own: a reader that must not read a seat gone
+    /// or blind beside one asks [`Census::env_unreadable`] for the process and names it, rather than blanking every seat.
+    pub env_unreadable: Vec<(i32, String, Kind)>,
 }
 
 impl Default for Census {
@@ -203,7 +208,7 @@ impl Default for Census {
             Source::HarnessSession,
         ]
             .into_iter().map(|s| (s, SourceState::Read)).collect();
-        Self { rows: Vec::new(), by_seat: BTreeMap::new(), waiters: BTreeMap::new(), waiters_unproven: BTreeMap::new(), waiter_lineage: BTreeMap::new(), sources, skipped: Vec::new(), unclassified: Vec::new(), names_unproven: BTreeMap::new(), other_homes: BTreeMap::new(), homes_unproven: BTreeMap::new() }
+        Self { rows: Vec::new(), by_seat: BTreeMap::new(), waiters: BTreeMap::new(), waiters_unproven: BTreeMap::new(), waiter_lineage: BTreeMap::new(), sources, skipped: Vec::new(), unclassified: Vec::new(), names_unproven: BTreeMap::new(), other_homes: BTreeMap::new(), homes_unproven: BTreeMap::new(), env_unreadable: Vec::new() }
     }
 }
 
@@ -460,6 +465,27 @@ pub fn names_of(comm: &str) -> Vec<String> {
     names
 }
 
+/// Whether a harness process of the given kind (`Kind::as_word`: "anthropic" / "codex" / "vendor" / "unread") could be a
+/// process of the seat `record` names. A seat whose record's harness is the kind the process wears could be running it.
+/// This is the one question a per-seat blind asks: not "is some process unreadable" (that leaves the walk incomplete, and
+/// that is [`Census::complete`]'s answer), but "could this unreadable process be this seat's own". An "unread" process —
+/// its exe would not read, so its kind is unknown — could be any seat's, and so could be this seat's own.
+pub fn harness_matches_seat(word: &str, record: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let harness = record.get("harness").and_then(serde_json::Value::as_str).unwrap_or("");
+    let cli = record.get("cli").and_then(serde_json::Value::as_str).unwrap_or("");
+    let family = record.get("family").and_then(serde_json::Value::as_str).unwrap_or("");
+    match word {
+        "anthropic" => crate::recipe::turn_source(harness) == crate::recipe::TURN_HOOKS && !harness.is_empty(),
+        // A codex seat is harness "vendor-cli" with cli "codex" (record.rs reads `cli`, not `harness`, for its family),
+        // so the codex kind is read from the harness or the cli. A claude-proxy seat of family codex runs Claude, not
+        // codex, so `family` alone does not make it a codex seat: its unread process is anthropic, not codex.
+        "codex" => harness.eq_ignore_ascii_case("codex") || cli.eq_ignore_ascii_case("codex") || (family.eq_ignore_ascii_case("codex") && harness == crate::recipe::VENDOR_CLI),
+        "vendor" => crate::recipe::turn_source(harness) == crate::recipe::TURN_DRIVER,
+        "unread" => true,
+        _ => false,
+    }
+}
+
 pub fn resolve_home(
     provider: &str,
     env: &BTreeMap<String, String>,
@@ -545,6 +571,38 @@ pub fn claude_project(home: &str, cwd: &str) -> String {
         slug.push_str(&String::from_utf8_lossy(&suffix));
     }
     std::path::Path::new(home).join("projects").join(slug).to_string_lossy().into_owned()
+}
+
+/// Who works on the project `name` at `at` by the fleet's own books: a seat's record, or a session started in the folder under
+/// one of the harness `homes` (patterns). None: nobody; what does not read is an Err. A harness names a session's folder by
+/// the path it started in, so the folder's last two words find it by any of its names.
+pub fn who_works_on(name: &str, at: &std::path::Path, global: &std::path::Path, homes: &[String]) -> Result<Option<String>, String> {
+    let seats = crate::record::seat_projects_of(global).ok_or("the list of seats does not read")?;
+    if seats.contains(name) {
+        return Ok(Some("a seat's record names it".to_owned()));
+    }
+    let homes = crate::home::config_homes(homes, global.parent().unwrap_or(global));
+    if homes.is_empty() {
+        return Err("door.hook_homes finds no home, so whether a session worked there is not known".to_owned());
+    }
+    let folder = claude_project("", &at.to_string_lossy());
+    let tail: Vec<String> = at.iter().rev().take(2).map(|w| w.to_string_lossy().into_owned()).collect();
+    let tail = claude_project("", &format!("/{}", tail.into_iter().rev().collect::<Vec<_>>().join("/")));
+    let (folder, tail) = (folder.trim_start_matches("projects/"), tail.trim_start_matches("projects/"));
+    for store in homes.iter().map(|home| home.join("projects")) {
+        let unread = |e: io::Error| format!("cannot read {}: {e}", store.display());
+        // A link that leads nowhere is a store that does not read, not one with no session in it.
+        if std::fs::symlink_metadata(&store).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            continue;
+        }
+        for row in std::fs::read_dir(&store).map_err(unread)? {
+            let row = row.map_err(unread)?.file_name().to_string_lossy().into_owned();
+            if row == folder || row.ends_with(tail) || row.contains(&format!("{tail}-")) {
+                return Ok(Some(format!("sessions stand in {}", store.join(row).display())));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The conversation of the agy `transcript` (`<root>/brain/<id>/.system_generated/logs/transcript.jsonl`) when another
@@ -723,7 +781,6 @@ pub struct NamedEnvCache {
 }
 
 impl NamedEnvCache {
-    pub fn len(&self) -> usize { self.entries.len() }
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 
     pub fn fill_reading(&self, reading: fleetd_infra::heap::Reading) -> fleetd_infra::heap::Reading {
@@ -873,12 +930,8 @@ impl Default for WalkOptions {
 }
 
 fn waiter_wrappers(global_dir: Option<&std::path::Path>) -> Vec<String> {
-    let Some(dir) = global_dir else { return Vec::new() };
-    crate::duty::read_settings_map(dir)
-        .ok()
-        .and_then(|map| map.get(WAITER_WRAPPERS_KEY).cloned())
-        .and_then(|value| value.as_array().map(|items| items.iter().filter_map(serde_json::Value::as_str).filter(|word| !word.is_empty() && !word.contains('/')).map(str::to_owned).collect()))
-        .unwrap_or_default()
+    if global_dir.is_none() { return Vec::new(); }
+    WAITER_WRAPPERS.iter().map(|s| (*s).to_owned()).collect()
 }
 
 /// Hard cap on [`WalkPidCache`] entries for `/proc`.
@@ -1305,16 +1358,17 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
                 }
                 // An empty environ is the exec window, not an absent seat: re-read next pass, UNKNOWN now.
                 Ok(_) => {
-                    census.fail(Source::Environ, format!("pid {pid} environ was empty"));
+                    let why = format!("pid {pid} environ was empty");
+                    census.fail(Source::Environ, why.clone());
                     failed.insert(pid);
+                    census.env_unreadable.push((pid, why, kind.clone()));
                     None
                 }
                 Err(err) => {
-                    census.fail(
-                        Source::Environ,
-                        format!("pid {pid} environ would not read: {err}"),
-                    );
+                    let why = format!("pid {pid} environ would not read: {err}");
+                    census.fail(Source::Environ, why.clone());
                     failed.insert(pid);
+                    census.env_unreadable.push((pid, why, kind.clone()));
                     None
                 }
             }

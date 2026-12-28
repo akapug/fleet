@@ -52,8 +52,10 @@ pub fn shadow(readings: &[Value], pane: Option<&Value>, s: &Settings, now: f64) 
     if readings.is_empty() {
         return Vec::new();
     }
-    let max_age = s.number("statusline.reading_max_age_s").unwrap_or(3600.0);
-    let differ = s.number("statusline.differ_pct").unwrap_or(3.0);
+    const READING_MAX_AGE_S: f64 = 3600.0;
+    const DIFFER_PCT: f64 = 3.0;
+    let max_age = READING_MAX_AGE_S;
+    let differ = DIFFER_PCT;
     let accounts: Vec<(&String, f64)> = pane.and_then(|p| p["accounts"].as_object()).into_iter().flatten()
         .filter(|(name, _)| name.starts_with("claude:"))
         .filter_map(|(name, a)| Some((name, weekly_reset(a)?))).collect();

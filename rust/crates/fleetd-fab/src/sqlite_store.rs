@@ -15,7 +15,7 @@ use crate::store::{
     PrincipalKey, PrincipalToken, Project, Receipt, Repo, RoomDelivery, RoomGrant, StateLease, StoreSnapshot, WallSample, ATTEMPT_SEQ_KEY, REVOKED_KEY,
 };
 use crate::rows::{Before, Rows};
-use crate::server::ONBOARDED_KEY;
+use crate::server::{ONBOARDED_KEY, FORGOT_KEY, FORMER_KEY};
 use crate::run_history::RunHistory;
 use crate::{now_ms, ErrorCode, FabConfig, FabError, DEFAULT_LOCK_FILE_NAME};
 use fleetd_infra::crypto::{hex_decode_lower, hex_encode, random_bytes, sha256_hex};
@@ -63,6 +63,7 @@ pub fn prior_effect_key_for(domain_id: &str, job_id: &str) -> String {
     let job_tail = job_id.strip_prefix("job_").unwrap_or(job_id);
     format!("fabd-{dom_tail}-{job_tail}")
 }
+/// The live store's schema 16, its tables in the order they were first made.
 const SCHEMA_SQL: &str = include_str!("schema16.sql");
 
 /// The `record_extras` kind of a node's tool readings (probe::kept_tools): a restarted fabd does not ask them all again.
@@ -909,6 +910,9 @@ fn load_extras(conn: &Connection, snap: &mut StoreSnapshot) -> Result<(), String
             "project" => if let Some(p) = snap.projects.get_mut(&id) { 
                 (p.description, p.created_ms) = (text("description"), created_ms);
                 if doc[ONBOARDED_KEY].is_object() { p.extra.insert(ONBOARDED_KEY.to_owned(), doc[ONBOARDED_KEY].clone()); }
+                // What a forget took, so a restore after a restart gives back those and only those (server.rs op_member_take_back).
+                if doc[FORGOT_KEY].is_object() { p.extra.insert(FORGOT_KEY.to_owned(), doc[FORGOT_KEY].clone()); }
+                if doc[FORMER_KEY].is_array() { p.extra.insert(FORMER_KEY.to_owned(), doc[FORMER_KEY].clone()); }
             },
             REMOVED_PROJECT => { snap.removed_projects.insert(id, doc); }
             "repo" => if let Some(r) = snap.repos.get_mut(&id) { (r.default_branch, r.created_ms) = (text("default_branch"), created_ms); },
@@ -1580,7 +1584,7 @@ fn prior_job(r: &rusqlite::Row<'_>, root: &Path, spec: &Value, attempt_count: u3
         "tree", "executor", "isolated_home", "supersede_key", "gate", "serves", "compiler_note",
         "input", "isolated_network", "unsandboxed", "user_manager", "userns", "docker", "hub_ports",
         "threads_max", "suite", "scratch_explicit", "land", "python", "setup", "compile_cache",
-        "min_core_speed_milli", "floor_hard",
+        "min_core_speed_milli", "min_core_speed_source", "floor_hard",
     ] {
         if let Some(v) = spec.get(key).filter(|v| !v.is_null()) {
             extra.insert(key.to_owned(), v.clone());
@@ -1655,6 +1659,9 @@ fn prior_job(r: &rusqlite::Row<'_>, root: &Path, spec: &Value, attempt_count: u3
         .flatten()
     {
         extra.insert("min_core_speed_milli".to_owned(), fl);
+    }
+    if extra.contains_key("min_core_speed_milli") && placement.get("min_core_speed_source").and_then(Value::as_str) == Some("project") {
+        extra.insert("min_core_speed_source".into(), json!("project"));
     }
     if let Some(hard) = (!extra.contains_key("floor_hard"))
         .then(|| placement.get("floor_hard").and_then(Value::as_bool))
@@ -1785,7 +1792,7 @@ impl Tx<'_> {
                     "INSERT INTO projects VALUES (?,(SELECT team_id FROM teams LIMIT 1),?) ON CONFLICT(project_id) DO UPDATE SET display_name=excluded.display_name",
                     params![p.name, display],
                 )?;
-                self.keep("project", &p.name, &json!({"description": p.description, "created_ms": p.created_ms, ONBOARDED_KEY: p.extra.get(ONBOARDED_KEY)}))?;
+                self.keep("project", &p.name, &json!({"description": p.description, "created_ms": p.created_ms, ONBOARDED_KEY: p.extra.get(ONBOARDED_KEY), FORGOT_KEY: p.extra.get(FORGOT_KEY), FORMER_KEY: p.extra.get(FORMER_KEY)}))?;
                 let revision = |x: &Project| x.extra.get(crate::kind_identity::PROJECT_CONFIG_REVISION_KEY).and_then(Value::as_u64);
                 if let (Some(rev), Some(doc)) = (revision(p), p.extra.get(crate::kind_identity::PROJECT_CONFIG_KEY)) {
                     if prev.and_then(revision) != Some(rev) {
@@ -3154,10 +3161,9 @@ mod restart_agrees_tests {
         ask(&svc, "admin.credential.revoke", json!({"principal": "seat-b"}));
         ask(&svc, "admin.project.add", json!({"project": "p", "description": "the first one"}));
         ask(&svc, "admin.repo.add", json!({"project": "p", "repo": "r", "default_branch": "trunk"}));
-        ask(&svc, "admin.grant.add", json!({"principal": "seat-a", "project": "p", "capabilities": ["grant.share"]}));
-        let share = |to: &str| svc.dispatch("seat-a", "grant.share", json!({"principal": to, "project": "p", "capability": "job.read"})).unwrap()["grant"]["id"].as_str().unwrap().to_owned();
-        let shared = share("seat-c");
-        ask(&svc, "grant.unshare", json!({"grant_id": share("root")}));
+        legacy_share(&svc, "seat-a", "seat-c", "job.read");
+        legacy_share(&svc, "seat-a", "root", "source.read");
+        ask(&svc, "admin.grant.revoke", json!({"grant_id": "old-source.read"}));
         let said = |svc: &FabService| {
             let store = svc.store();
             let guard = store.lock().unwrap();
@@ -3173,7 +3179,8 @@ mod restart_agrees_tests {
         drop(svc);
         let svc = open(&r);
         assert_eq!(said(&svc), before);
-        svc.dispatch("seat-a", "grant.unshare", json!({"grant_id": shared})).expect("the one who shared a grant takes it back after a restart");
+        ask(&svc, "admin.grant.revoke", json!({"grant_id": "old-job.read"}));
+        assert!(svc.store().lock().unwrap().snapshot().grants.iter().any(|g| g.id == "old-job.read" && g.shared && g.revoked));
         // The id of a principal that went is free again, and its next holder starts afresh.
         ask(&svc, "admin.principal.delete", json!({"principal": "seat-b"}));
         ask(&svc, "admin.principal.add", json!({"principal": "seat-b"}));
@@ -3181,33 +3188,111 @@ mod restart_agrees_tests {
         assert!(open(&r).store().lock().unwrap().get_principal("seat-b").unwrap().active);
     }
 
-    /// A share, a post not drained yet and the key it was sent under; then a post that was drained, and an unshare.
+    // Seed the old records below the RPC layer: new callers cannot create these grants.
+    fn legacy_share(svc: &FabService, by: &str, to: &str, capability: &str) {
+        let store = svc.store();
+        let mut guard = store.lock().unwrap();
+        guard.snapshot_mut().grants.push(Grant {
+            id: format!("old-{capability}"), principal: to.into(), capability: capability.into(), project: Some("p".into()),
+            repo: None, granted_by: by.into(), shared: true, revoked: false, created_ms: 1, extra: BTreeMap::new(),
+        });
+        guard.commit().unwrap();
+    }
+
+    fn legacy_room(svc: &FabService, by: &str, room: &str) {
+        let store = svc.store();
+        let mut guard = store.lock().unwrap();
+        guard.snapshot_mut().room_grants.push(RoomGrant {
+            grant_id: room.into(), dest_fleet: "d".into(), project: "p".into(), room: room.into(),
+            grantee: "bob".into(), consumer: "root".into(), granted_by: by.into(), op_id: format!("share-{room}"),
+            created_ms: 1, revoked_ms: None, extra: BTreeMap::new(),
+        });
+        guard.commit().unwrap();
+    }
+
     // danger: lost-data: a share and the posts not read yet are gone after a restart, and nobody is told.
     #[test]
     fn a_shared_room_and_its_posts_are_there_after_a_restart() {
+        let r = root("old-posts");
+        let svc = open(&r);
+        ask(&svc, "admin.project.add", json!({"project": "p"}));
+        ask(&svc, "admin.principal.add", json!({"principal": "bob"}));
+        legacy_room(&svc, "root", "yard");
+        {
+            let store = svc.store();
+            let mut guard = store.lock().unwrap();
+            let snap = guard.snapshot_mut();
+            let now = crate::now_ms();
+            snap.state_leases.insert("home".into(), StateLease {
+                key: "home".into(), owner: String::new(), active: false, fence_epoch: 7,
+                acquired_ms: now, expires_ms: 0, extra: BTreeMap::new(),
+            });
+            for (id, pulled_ms) in [("sent", None), ("pulled", Some(now))] {
+                snap.room_deliveries.insert(id.into(), RoomDelivery {
+                    op_id: id.into(), project: "p".into(), grant_id: "yard".into(), room: "yard".into(),
+                    sender: "bob".into(), consumer: "root".into(), text: "old post".into(), payload_hash: "h".into(),
+                    state: "PENDING".into(), created_ms: now, pulled_ms, row_id: None, reason: None,
+                    final_ack_deadline_ms: None, settled_ms: None, extra: BTreeMap::new(),
+                });
+            }
+            guard.commit().unwrap();
+        }
+        drop(svc);
+        let svc = open(&r);
+        assert_eq!(svc.store().lock().unwrap().snapshot().room_deliveries["sent"].text, "old post");
+        ask(&svc, "admin.principal.delete", json!({"principal": "bob"}));
+        drop(svc);
+        let svc = open(&r);
+        let store = svc.store();
+        let guard = store.lock().unwrap();
+        let snap = guard.snapshot();
+        assert_eq!(snap.state_leases["home"].fence_epoch, 7);
+        assert!(snap.room_grants[0].revoked_ms.is_some());
+        assert_eq!(snap.room_deliveries["sent"].state, "DROPPED");
+        assert_eq!(snap.room_deliveries["pulled"].state, "UNKNOWN");
+    }
+
+    // danger: login: a retired right alone still unlocks service reads through the any-grant shortcut.
+    #[test]
+    fn retired_grants_reopen_as_history_not_authority() {
         let r = root("rooms");
         let svc = open(&r);
         ask(&svc, "admin.project.add", json!({"project": "p"}));
-        ask(&svc, "admin.principal.add", json!({"principal": "bob", "fleet": "other"}));
-        ask(&svc, "admin.grant.add", json!({"principal": "root", "project": "p", "capabilities": ["room.share"]}));
-        ask(&svc, "room.share", json!({"project": "p", "room": "yard", "principal": "bob", "key": "share-0001"}));
-        let post = |svc: &FabService, n: u8| svc.dispatch("bob", "room.post", json!({"project": "p", "room": "yard", "text": format!("post {n}"), "key": format!("post-000{n}")})).unwrap();
-        let sent = post(&svc, 1);
-        post(&svc, 2);
+        ask(&svc, "admin.principal.add", json!({"principal": "bob"}));
+        legacy_room(&svc, "root", "yard");
+        let caps = ["room.use", "room.share", "state.lease"];
+        {
+            let store = svc.store();
+            let mut guard = store.lock().unwrap();
+            for cap in caps {
+                guard.snapshot_mut().grants.push(Grant {
+                    id: format!("old-{cap}"), principal: "bob".into(), capability: cap.into(), project: Some("p".into()),
+                    repo: None, granted_by: "root".into(), shared: false, revoked: false, created_ms: 1, extra: BTreeMap::new(),
+                });
+            }
+            guard.commit().unwrap();
+        }
         drop(svc);
         let svc = open(&r);
-        assert_eq!((&post(&svc, 1)["op"], &post(&svc, 1)["replayed"]), (&sent["op"], &json!(true)), "the key sent again is the post it was");
-        let pull = |svc: &FabService| ask(svc, "room.pull", json!({"project": "p"}))["posts"].as_array().unwrap().clone();
-        let posts = pull(&svc);
-        assert_eq!(posts.iter().map(|p| &p["text"]).collect::<Vec<_>>(), ["post 1", "post 2"], "in the order they were sent");
-        ask(&svc, "room.ack", json!({"project": "p", "post": posts[0]["op"], "payload_hash": posts[0]["payload_hash"], "row_id": "0123456789ab"}));
-        drop(svc);
-        let svc = open(&r);
-        assert_eq!(pull(&svc).len(), 1, "a post acknowledged before the restart is not handed out again");
-        ask(&svc, "room.unshare", json!({"project": "p", "room": "yard", "principal": "bob"}));
-        drop(svc);
-        let again = open(&r).dispatch("bob", "room.post", json!({"project": "p", "room": "yard", "text": "post 3", "key": "post-0003"}));
-        assert!(again.is_err(), "a room no longer shared is shared again: {again:?}");
+        {
+            let store = svc.store();
+            let guard = store.lock().unwrap();
+            let snap = guard.snapshot();
+            assert_eq!(snap.room_grants[0].room, "yard");
+            for cap in caps {
+                assert!(snap.grants.iter().any(|g| g.principal == "bob" && g.capability == cap && !g.revoked));
+            }
+        }
+        assert!(svc.dispatch("bob", "status.read", json!({})).is_err(), "retired grant still authorizes status.read");
+        assert_eq!(svc.dispatch("bob", "whoami", json!({})).unwrap()["grants"], json!([]));
+        for cap in caps {
+            assert!(svc.dispatch("root", "admin.grant.add", json!({"principal": "root", "project": "p", "capability": cap})).is_err());
+        }
+        for op in ["room.share", "room.unshare", "room.post", "room.pull", "room.ack", "state.lease", "state.renew", "state.release"] {
+            assert_eq!(svc.dispatch("root", op, json!({})).unwrap_err().message, format!("unknown rpc op '{op}'"));
+        }
+        ask(&svc, "admin.grant.add", json!({"principal": "bob", "project": "p", "capability": "job.read"}));
+        svc.dispatch("bob", "status.read", json!({})).expect("a current grant still counts");
     }
 
     // danger: login: the last admin is switched off, and fabd does not start again without one.
@@ -3223,30 +3308,25 @@ mod restart_agrees_tests {
         assert!(svc.dispatch("second", "admin.domain.admin.remove", json!({"principal": "second"})).is_err(), "an inactive admin does not count");
     }
 
-    /// Every write that gives a named principal something: a right, a credential, a seat among the admins, a room.
+    /// Every write that gives a named principal something: a right, a credential, a seat among the admins.
     // danger: login: a right given to a deleted login brings it back at the next restart.
     #[test]
     fn a_deleted_or_revoked_principal_is_given_nothing() {
         let r = root("given");
         let svc = open(&r);
-        for name in ["seat-a", "gone", "out"] { ask(&svc, "admin.principal.add", json!({"principal": name})); }
+        for name in ["gone", "out"] { ask(&svc, "admin.principal.add", json!({"principal": name})); }
         ask(&svc, "admin.project.add", json!({"project": "p"}));
-        ask(&svc, "admin.grant.add", json!({"principal": "seat-a", "project": "p", "capabilities": ["grant.share"]}));
-        ask(&svc, "admin.grant.add", json!({"principal": "root", "project": "p", "capabilities": ["room.share"]}));
         ask(&svc, "admin.principal.delete", json!({"principal": "gone"}));
         ask(&svc, "admin.credential.revoke", json!({"principal": "out"}));
         let mut given = Vec::new();
         for (n, to) in ["gone", "out"].into_iter().enumerate() {
-            for (actor, op, params) in [
-                ("root", "admin.grant.add", json!({"principal": to, "project": "p", "capability": "job.read"})),
-                ("seat-a", "grant.share", json!({"principal": to, "project": "p", "capability": "job.read"})),
-                ("root", "admin.key.add", json!({"principal": to, "public_key_hex": format!("{n}a").repeat(32)})),
-                ("root", "admin.token.add", json!({"principal": to, "token": format!("a token for {to}")})),
-                ("root", "admin.domain.admin.add", json!({"principal": to})),
-                ("root", "room.share", json!({"project": "p", "room": "yard", "principal": to, "key": format!("share-to-{to}")})),
-                ("root", "room.share", json!({"project": "p", "room": "yard", "principal": "seat-a", "consumer": to, "key": format!("drain-by-{to}")})),
+            for (op, params) in [
+                ("admin.grant.add", json!({"principal": to, "project": "p", "capability": "job.read"})),
+                ("admin.key.add", json!({"principal": to, "public_key_hex": format!("{n}a").repeat(32)})),
+                ("admin.token.add", json!({"principal": to, "token": format!("a token for {to}")})),
+                ("admin.domain.admin.add", json!({"principal": to})),
             ] {
-                if svc.dispatch(actor, op, params.clone()).is_ok() { given.push(format!("{op} {params}")); }
+                if svc.dispatch("root", op, params.clone()).is_ok() { given.push(format!("{op} {params}")); }
             }
         }
         assert_eq!(given, Vec::<String>::new());
@@ -3281,18 +3361,83 @@ mod restart_agrees_tests {
         ask(&svc, "admin.project.add", json!({"project": "p"}));
         ask(&svc, "admin.principal.add", json!({"principal": "bob"}));
         ask(&svc, "admin.grant.add", json!({"principal": "bob", "project": "p", "capability": "job.read"}));
-        ask(&svc, "admin.grant.add", json!({"principal": "root", "project": "p", "capability": "room.share"}));
-        ask(&svc, "room.share", json!({"project": "p", "room": "yard", "principal": "bob", "key": "share-0001"}));
+        legacy_room(&svc, "root", "yard");
         ask(&svc, "admin.principal.delete", json!({"principal": "bob"}));
         ask(&svc, "admin.principal.add", json!({"principal": "bob"}));
-        let has = |svc: &FabService| {
-            let grants = svc.store().lock().unwrap().snapshot().grants.iter().filter(|g| g.principal == "bob" && !g.revoked).count();
-            // The store's lock goes with the line above: the post takes it too.
-            (grants, svc.dispatch("bob", "room.post", json!({"project": "p", "room": "yard", "text": "hello", "key": "post-0001"})).is_ok())
-        };
-        assert_eq!(has(&svc), (0, false), "before a restart");
+        assert_eq!(left_to_bob(&svc, &["yard"]), (Vec::new(), vec![false]), "before a restart");
         drop(svc);
-        assert_eq!(has(&open(&r)), (0, false), "and after it");
+        assert_eq!(left_to_bob(&open(&r), &["yard"]), (Vec::new(), vec![false]), "and after it");
+    }
+
+    /// bob's standing rights, and the legacy shares remaining in each of `rooms`.
+    fn left_to_bob(svc: &FabService, rooms: &[&str]) -> (Vec<String>, Vec<bool>) {
+        let store = svc.store();
+        let guard = store.lock().unwrap();
+        let mut rights: Vec<String> = guard.snapshot().grants.iter()
+            .filter(|g| g.principal == "bob" && !g.revoked).map(|g| g.capability.clone()).collect();
+        rights.sort();
+        let held = |room: &&str| guard.snapshot().room_grants.iter().any(|g| g.grantee == "bob" && g.room == *room && g.revoked_ms.is_none());
+        (rights, rooms.iter().map(held).collect())
+    }
+
+    // danger: login: a login that is deleted or revoked leaves others the rights and rooms it shared, and no one to take a room back.
+    #[test]
+    fn what_a_principal_shared_ends_with_it_and_what_an_admin_or_another_gave_stays() {
+        for end in ["admin.principal.delete", "admin.credential.revoke"] {
+            let r = root("giver");
+            let svc = open(&r);
+            ask(&svc, "admin.project.add", json!({"project": "p"}));
+            for name in ["bob", "giver", "other"] { ask(&svc, "admin.principal.add", json!({"principal": name, "fleet": "d"})); }
+            ask(&svc, "admin.domain.admin.add", json!({"principal": "giver"}));
+            legacy_room(&svc, "giver", "yard");
+            legacy_room(&svc, "other", "gate");
+            svc.dispatch("giver", "admin.grant.add", json!({"project": "p", "principal": "bob", "capability": "job.submit"})).unwrap();
+            legacy_share(&svc, "giver", "bob", "job.read");
+            legacy_share(&svc, "other", "bob", "source.read");
+            ask(&svc, "admin.domain.admin.remove", json!({"principal": "giver"}));
+            ask(&svc, end, json!({"principal": "giver"}));
+            let kept = (vec!["job.submit".to_owned(), "source.read".to_owned()], vec![false, true]);
+            assert_eq!(left_to_bob(&svc, &["yard", "gate"]), kept, "{end}");
+            drop(svc);
+            assert_eq!(left_to_bob(&open(&r), &["yard", "gate"]), kept, "{end}, after a restart");
+        }
+    }
+
+    #[test]
+    fn a_renamed_project_answers_to_its_new_name_and_every_one_it_had_after_a_restart() {
+        let r = root("rename");
+        let svc = open(&r);
+        for name in ["old", "taken"] {
+            ask(&svc, "admin.project.add", json!({"project": name}));
+        }
+        assert!(svc.dispatch("root", "admin.project.rename", json!({"project": "old", "name": "taken"})).is_err());
+        ask(&svc, "admin.project.rename", json!({"project": "old", "name": "new"}));
+        ask(&svc, "project.rename", json!({"project": "new", "name": "newer"}));
+        assert!(svc.dispatch("root", "admin.project.rename", json!({"project": "taken", "name": "new"})).is_err(), "a name it had is still its own");
+        drop(svc);
+        let svc = open(&r);
+        for name in ["old", "new", "newer"] {
+            let said = ask(&svc, "admin.project.rename", json!({"project": name, "name": "newer"}));
+            assert_eq!((said["project"].as_str(), said["renamed"].as_bool()), (Some("old"), Some(false)), "{name}: {said}");
+        }
+        let trial = crate::fabtest_trial::rules(&json!(["project=new"])).unwrap();
+        assert!(crate::fabtest_trial::in_scope(svc.store().lock().unwrap().snapshot(), "old", &trial));
+    }
+
+    // danger: login: a project made again under a deleted name has the room shares of the one before it.
+    #[test]
+    fn a_project_added_again_has_nothing_the_one_before_it_had() {
+        let r = root("project");
+        let svc = open(&r);
+        ask(&svc, "admin.project.add", json!({"project": "p"}));
+        ask(&svc, "admin.principal.add", json!({"principal": "bob"}));
+        ask(&svc, "admin.grant.add", json!({"principal": "bob", "project": "p", "capability": "job.read"}));
+        legacy_room(&svc, "root", "yard");
+        ask(&svc, "admin.project.delete", json!({"project": "p"}));
+        ask(&svc, "admin.project.add", json!({"project": "p"}));
+        assert_eq!(left_to_bob(&svc, &["yard"]), (Vec::new(), vec![false]), "before a restart");
+        drop(svc);
+        assert_eq!(left_to_bob(&open(&r), &["yard"]), (Vec::new(), vec![false]), "and after it");
     }
 }
 

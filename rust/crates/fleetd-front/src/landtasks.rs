@@ -13,6 +13,41 @@ use std::time::{Duration, Instant};
 const ADMIN_KEY_MAX_BYTES: u64 = 64 * 1024;
 const MAX_DEADLINE_FALLBACK: Duration = Duration::from_secs(86_400);
 
+/// The words of `task report` for a filing, as a producer says them.
+pub(crate) fn report_args(f: &Filing) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--producer", "--cause", &f.cause, "--event-id", &f.event_id, "--note", &f.note, "--priority", &f.priority,
+        "--project", &f.project, "--act", &f.act, "--due", &f.due,
+    ]
+    .iter()
+    .map(|w| (*w).to_owned())
+    .collect();
+    if !f.owner.is_empty() {
+        args.extend(["--owner".to_owned(), f.owner.clone()]);
+    }
+    args.extend(["--".to_owned(), f.title.clone()]);
+    args
+}
+
+/// What a task verb printed, out of the native port's reply; its last line where it was refused.
+pub(crate) fn said(reply: &Value) -> Result<String, String> {
+    let exit = reply.get("exit").and_then(Value::as_i64).ok_or("native task port returned an invalid response")?;
+    let text = |k: &str| reply.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    if exit != 0 {
+        let said = if text("stderr").trim().is_empty() { text("stdout") } else { text("stderr") };
+        return Err(said.trim().lines().last().unwrap_or("native task refused").chars().take(300).collect());
+    }
+    Ok(text("stdout"))
+}
+
+/// The row a report named.
+pub(crate) fn row_in(out: &str) -> Result<String, String> {
+    out.split(|c: char| c.is_whitespace() || c == ':')
+        .find(|w| w.strip_prefix("task/").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("the report door named no row: {}", out.trim().chars().take(200).collect::<String>()))
+}
+
 struct LandTasks {
     global: PathBuf,
     state_root: PathBuf,
@@ -119,13 +154,7 @@ impl LandTasks {
         request.insert("whole".into(), json!(true));
         let reply = self.as_admin(&op, request, |tasks, call| tasks.call(call))?
             .map_err(|r| format!("native task port: {}{}", r.reason, r.detail.map(|d| format!(" ({d})")).unwrap_or_default()))?;
-        let exit = reply.get("exit").and_then(Value::as_i64).ok_or("native task port returned an invalid response")?;
-        let text = |k: &str| reply.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-        if exit != 0 {
-            let said = if text("stderr").trim().is_empty() { text("stdout") } else { text("stderr") };
-            return Err(said.trim().lines().last().unwrap_or("native task refused").chars().take(300).collect());
-        }
-        Ok(text("stdout"))
+        said(&reply)
     }
 }
 
@@ -191,22 +220,7 @@ impl TaskDoor for LandTasks {
     }
 
     fn report(&self, f: &Filing) -> Result<String, String> {
-        let mut args: Vec<String> = [
-            "--producer", "--cause", &f.cause, "--event-id", &f.event_id, "--note", &f.note, "--priority", &f.priority,
-            "--project", &f.project, "--act", &f.act, "--due", &f.due,
-        ]
-        .iter()
-        .map(|w| (*w).to_owned())
-        .collect();
-        if !f.owner.is_empty() {
-            args.extend(["--owner".to_owned(), f.owner.clone()]);
-        }
-        args.extend(["--".to_owned(), f.title.clone()]);
-        let out = self.call("report", args)?;
-        out.split(|c: char| c.is_whitespace() || c == ':')
-            .find(|w| w.strip_prefix("task/").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
-            .map(str::to_owned)
-            .ok_or_else(|| format!("the report door named no row: {}", out.trim().chars().take(200).collect::<String>()))
+        row_in(&self.call("report", report_args(f))?)
     }
 
     /// The land meter's observations enter through duty 8's machine write door (`Tasks::machine_observed`), not the

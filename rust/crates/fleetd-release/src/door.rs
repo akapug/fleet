@@ -97,7 +97,7 @@ impl DoorSettings {
     pub const DEFAULT_PINS_FILENAME: &'static str = "pins.json";
     pub const DEFAULT_HOLDS_FILENAME: &'static str = "holds.json";
     pub const DEFAULT_RELEASES_DIR: &'static str = fleetd_infra::release_estate::RELEASES_DIR;
-    pub const DEFAULT_STAGING_RELEASES_DIR: &'static str = "releases-staging";
+    pub const DEFAULT_STAGING_RELEASES_DIR: &'static str = fleetd_infra::release_estate::STAGING_RELEASES_DIR;
     pub const DEFAULT_TRASH_DIR: &'static str = "trash";
     pub const DEFAULT_CURRENT_LINK: &'static str = "current";
     pub const DEFAULT_FRONT_LINK: &'static str = "front";
@@ -2593,13 +2593,7 @@ pub fn run_follower_gc(
 
 fn effective_gc_keep_n(settings: &DoorSettings) -> Result<usize, ReleaseError> {
     match std::env::var("FLEET_RELEASE_KEEP_N") {
-        Err(std::env::VarError::NotPresent) => match crate::gc_holds::door_setting_override(settings, "door.gc_keep_n")? {
-            None => Ok(settings.gc_keep_recent_count),
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| ReleaseError::Usage(format!("invalid door.gc_keep_n value: {v}"))),
-        },
+        Err(std::env::VarError::NotPresent) => Ok(settings.gc_keep_recent_count),
         Ok(raw) => raw
             .trim()
             .parse::<usize>()
@@ -3041,20 +3035,6 @@ pub fn evaluate_drain_calls(
 
 impl DoorSettings {
     fn default_callbound_end_grace_s() -> u64 { 3 }
-
-    /// Overlay `callbound.end_grace_s` from a fleet `settings.json` file.
-    pub(crate) fn with_fleet_settings(&self, settings_path: &Path, at: f64) -> Self {
-        let mut out = self.clone();
-        let Ok(raw) = read_regular(settings_path) else { return out };
-        let Ok(doc) = fleetd_infra::json::decode::<serde_json::Map<String, serde_json::Value>>(&raw) else { return out };
-        let read_u64 = |key: &str, lo: u64, hi: u64| {
-            fleetd_infra::settings_until::over(&doc, key, at)
-                .and_then(serde_json::Value::as_u64)
-                .filter(|v| (lo..=hi).contains(v))
-        };
-        if let Some(v) = read_u64("callbound.end_grace_s", 0, 60) { out.callbound_end_grace_s = v; }
-        out
-    }
 }
 
 /// What an answer owes after the pointers moved: the restart that makes it true is journaled as pending, not done.
@@ -3503,25 +3483,13 @@ mod utf8_slice_tests {
     }
 
     #[test]
-    fn door_settings_overlay_the_call_bound() {
-        let dir = std::env::temp_dir().join(format!("g5-door-call-bound-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = dir.join("settings.json");
-        std::fs::write(
-            &cfg,
-            r#"{
-                "callbound.end_grace_s": 5
-            }"#,
-        ).unwrap();
-        let base = super::DoorSettings {
+    fn door_settings_default_call_bound() {
+        let s = super::DoorSettings {
             drain_calls_timeout_secs: 10,
             ..super::DoorSettings::default()
         };
-        let s = base.with_fleet_settings(&cfg, 1_700_000_000.0);
-        assert_eq!(s.callbound_end_grace_s, 5);
+        assert_eq!(s.callbound_end_grace_s, 3);
         assert_eq!(super::evaluate_drain_calls(1, 9, &s), super::DrainCallsOutcome::Waiting { active_calls: 1 });
         assert_eq!(super::evaluate_drain_calls(1, 10, &s), super::DrainCallsOutcome::TimedOut { active_calls: 1 });
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

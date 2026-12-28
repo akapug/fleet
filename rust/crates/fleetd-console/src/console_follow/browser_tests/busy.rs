@@ -36,7 +36,7 @@ pub(super) fn plant(root: &Path) {
     let (t, global) = (now(), root.join("_global"));
     let state = global.join(".state");
     let states = ["Working", "Working", "Listening", "Working", "Asleep", "Paused", "Unattended", "Working", "Crashed", "Parked", "Listening", "Cut off", "Asleep"];
-    let (mut places, mut boot) = (Map::new(), Vec::new());
+    let mut places = Map::new();
     for i in 0..25 {
         let (s, project, family) = (seat(i), THINGS[i % 14], KINDS[(i / 14 * 3 + i) % 6]);
         let (run, home) = ((i * 5 % 7) as u64, root.join("homes").join(&s));
@@ -54,10 +54,8 @@ pub(super) fn plant(root: &Path) {
             "effective_cap": 8, "effective_cap_evidence": {"pool_id": family}, "free_places": {"running": run, "free": 8 - run, "tasks": i % 6, "start": i % 4, "idle": i % 4 > 0 && run < 8, "held": null}});
         places.entry(project).or_insert_with(|| json!({"seats": []}))["seats"].as_array_mut().unwrap().push(row);
         put(state.join(format!("seat-mood/{s}.json")), &json!({"seat": s, "word": "focused", "rating": 2 + i % 4, "at": t - 600.0}));
-        boot.push(json!({"action": "resumed", "seat": s, "why": "its session was open when the computer went down, and it answered after it was started again"}));
     }
     put(root.join("board.json"), &json!({"at": t, "projects": places, "pools": {"rooms": []}, "modes": []}));
-    put(state.join("seat-wake.json"), &json!({"boot": boot, "done_at": stamp(90_000.0)}));
 
     // On You: a card, seven more questions, twelve answered, fourteen things he asked for.
     waiting(root);
@@ -120,7 +118,7 @@ pub(super) fn plant(root: &Path) {
     }).collect::<Vec<_>>()}));
     put(state.join("burn-declarations.json"), &json!({"families": (0..5).map(|v| (vendor(v).to_owned(), json!({"colour": (["green", "yellow", "red"])[v % 3], "declared_at": t - 9_000.0, "until": t + 90_000.0, "why": "It fills again on Thursday; use it for the long work first and leave a fifth for the weekend."}))).collect::<Map<_, _>>()}));
 
-    // Machines, days, experts, skills, whispers.
+    // Machines, days, experts, skills.
     let boxes: Vec<Value> = (0..7).map(|i| json!({"host": format!("box-{}", ["attic", "cellar", "kitchen", "shed", "porch", "loft", "study"][i]), "state": if i == 5 { "DOWN" } else { "UP" }, "budget_cores": 12, "online_cpus": 16, "free": {"cores": 2.0 + i as f64},
         "running": {"jobs": 5, "claimed_cores": 10.0, "busy_cores": 6.5}, "probe": {"load": 14.0, "stale_s": 4.0}, "holds": [{"holder": seat(i), "reason": "the long copy of the pictures runs here until it is read back", "source": "maint", "cores": 4, "expires_at": t + 3_600.0}]})).collect();
     let fab = root.join("fab");
@@ -135,17 +133,14 @@ pub(super) fn plant(root: &Path) {
         create_dir_all(&dir).unwrap();
         write(dir.join("SKILL.md"), format!("---\nname: {}-{i}\ndescription: Use it when {}\n---\n", THINGS[i % 14], WORK[i % 8])).unwrap();
     }
-    put(root.join("whispers.json"), &Value::Object((0..12).map(|i| (seat(i), json!((0..12).map(|n| json!({"t": t - 200.0 * (n * 12 + i) as f64, "seat": seat(i), "turn": n, "session": "s1", "arrival": "prompt", "fired": ["prior:read-the-old-list-first", "premise:one-sheet-is-enough", "prior:say-what-you-measured"]})).collect::<Vec<_>>()))).collect()));
-    let trace: Vec<Value> = (0..25).map(|i| json!({"ph": "M", "name": "process_name", "pid": i, "tid": 0, "args": {"name": seat(i)}}))
-        .chain((0..200).map(|i| json!({"ph": "X", "cat": (["tool", "hook"])[i % 2], "name": WORK[i % 8], "pid": i % 25, "tid": 1, "ts": ((t - 15.0 * i as f64) * 1e6) as i64, "dur": 900_000}))).collect();
-    put(root.join("trace.json"), &json!({"traceEvents": trace, "otherData": {"from": stamp(3_600.0), "until": stamp(0.0), "events": {"tool": 100, "hook": 100}, "edges": {}, "notes": []}}));
+    put(root.join("estate.json"), &json!({}));
 }
 
 /// The rooms, over what [`estate_over`] wrote: 16 rooms of 40 rows, each agent's private lane, and one lane of 60.
 pub(super) fn talk(s: &Served) {
     let mut settings = json!({"chat.owner_names": ["sam"], "console.window_ttl_s": 2_592_000, "console.owner_devices": ["sam@example.invalid/phone"], "console.worker_devices": ["build/worker"],
         "stack.fab.capacity_argv": [s.root.join("fab"), "capacity", "--json"], "repeat.enabled": true});
-    for (i, key) in ["land.meter.fix_due_h", "console.lands_shown", "subagent_cap.default", "inject.prompt_budget", "stack.fab_timeout_s"].iter().enumerate() { settings[*key] = json!(10 + i); }
+    for (i, key) in ["land.meter.fix_due_h", "console.lands_shown", "subagent_cap.default", "inject.prompt_budget", "stack.look_s"].iter().enumerate() { settings[*key] = json!(10 + i); }
     put(s.root.join("_global/settings.json"), &settings);
     put(s.root.join("chat/.roster.json"), &Value::Object((0..25).map(|i| (seat(i), json!({"last_seen": now() - 60.0 * i as f64}))).collect()));
     let row = |id: usize, from: &str, text: &str, back: f64| json!({"id": format!("b{id:011x}"), "from": from, "text": text, "ts": stamp(back)});
@@ -171,8 +166,6 @@ pub(super) fn op(root: PathBuf) -> crate::live::LocalOp {
         let words = asked.get("words").map(ToString::to_string).unwrap_or_default();
         match op {
             "task.list" => Ok(json!({"stdout": read("tasks.json")?, "stderr": "", "exit": 0})),
-            "store.command" => Ok(json!({"stdout": read("whispers.json")?, "stderr": "", "rc": 0})),
-            _ if words.contains("trace") => Ok(json!({"rc": 0, "notes": [], "lines": [read("trace.json")?]})),
             _ if words.contains("board") => Ok(json!({"rc": 0, "notes": [], "lines": [read("board.json")?]})),
             _ => Err(format!("{op} is not in the made-up estate")),
         }

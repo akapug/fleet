@@ -40,15 +40,14 @@ pub(crate) fn ask_relaunch(seams: &Seams, seat: &str, pid: impl std::fmt::Displa
     seams.relaunch(seat, &args)
 }
 
-/// Resolve the first non-empty escalation target seat from `extra_keys`, then `seats.integrator_seat`,
-/// then `tasks.trunk_keeper.escalation_seat`.
-pub(crate) fn escalation_seat(s: &Setting, extra_keys: &[&str]) -> Option<String> {
+pub(crate) fn escalation_seat(global: &Path, s: &Setting, extra_keys: &[&str], ask: &str) -> Option<String> {
     extra_keys
         .iter()
         .copied()
-        .chain(["seats.integrator_seat", "tasks.trunk_keeper.escalation_seat"])
         .map(|k| text(s, k))
         .find(|t| !t.is_empty())
+        .or_else(|| crate::realms::keeper_of(global, None, &[ask]))
+        .or_else(|| ["seats.integrator_seat", "tasks.trunk_keeper.escalation_seat"].iter().map(|k| text(s, k)).find(|t| !t.is_empty()))
 }
 
 /// Deliver a keyed chat notice once, treating `REUSED` (already delivered by an earlier pass) as success.
@@ -442,4 +441,72 @@ pub fn mount_unified_projection(bones: &Bones, global: PathBuf, records_dir: Pat
         state,
         |paths, _args, _now| query_unified(&paths.0, &paths.1),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A scratch dir and the fleet global under it, emptied first; the caller removes `dir` at the end.
+    fn scratch(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("g5-relaunch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        std::fs::create_dir_all(&global).unwrap();
+        (dir, global)
+    }
+
+    fn records(global: &Path, seats: &[(&str, &str)]) {
+        let records = global.join("fleetd-front").join("seats");
+        std::fs::create_dir_all(&records).unwrap();
+        for (seat, area) in seats {
+            std::fs::write(records.join(format!("{seat}.json")), json!({"v": 2, "seat": seat, "area": area}).to_string()).unwrap();
+        }
+    }
+
+    /// A Setting over `settings`.
+    fn setting(settings: Map<String, Value>) -> Setting {
+        let settings = Arc::new(settings);
+        Arc::new(move |k: &str| settings.get(k).cloned().unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn escalation_seat_is_the_areas_keeper_before_the_configured_seats() {
+        let (dir, global) = scratch("keeper");
+        let ask = "rust/crates/fleetd-seats/src/seatmem.rs";
+        records(&global, &[("keeper-seat", "rust/crates/fleetd-seats/ | the seats crates")]);
+        let s = setting(Map::from_iter([
+            ("seats.integrator_seat".to_owned(), json!("integrator-seat")),
+            ("tasks.trunk_keeper.escalation_seat".to_owned(), json!("trunk-seat")),
+            ("bones.seat_harness.page_seat".to_owned(), json!("page-seat")),
+        ]));
+        assert_eq!(escalation_seat(&global, &s, &[], ask).as_deref(), Some("keeper-seat"), "the area's keeper answers before the configured seats");
+        assert_eq!(
+            escalation_seat(&global, &s, &["bones.seat_harness.page_seat"], ask).as_deref(),
+            Some("page-seat"),
+            "the caller's own key still wins over the keeper"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escalation_seat_falls_back_to_the_configured_seats_when_nobody_or_two_keep_the_area() {
+        let (dir, global) = scratch("nokeep");
+        let ask = "rust/crates/fleetd-seats/src/seatmem.rs";
+        let s = setting(Map::from_iter([
+            ("seats.integrator_seat".to_owned(), json!("integrator-seat")),
+            ("tasks.trunk_keeper.escalation_seat".to_owned(), json!("trunk-seat")),
+        ]));
+        assert_eq!(escalation_seat(&global, &s, &[], ask).as_deref(), Some("integrator-seat"), "nobody claims it: the integrator stands");
+        let s = setting(Map::from_iter([("tasks.trunk_keeper.escalation_seat".to_owned(), json!("trunk-seat"))]));
+        assert_eq!(escalation_seat(&global, &s, &[], ask).as_deref(), Some("trunk-seat"), "no integrator: the trunk keeper's escalation seat stands");
+        let s = setting(Map::new());
+        assert_eq!(escalation_seat(&global, &s, &[], ask), None, "no key and no keeper: no target");
+        // Two claims of the area name nobody: the configured seats answer the tie.
+        records(&global, &[("keeper-a", ask), ("keeper-b", ask)]);
+        let s = setting(Map::from_iter([("seats.integrator_seat".to_owned(), json!("integrator-seat"))]));
+        assert_eq!(escalation_seat(&global, &s, &[], ask).as_deref(), Some("integrator-seat"), "two keepers: the configured seat settles it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

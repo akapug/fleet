@@ -21,7 +21,8 @@ const REASONS: [(&str, &str); 4] = [
     ("same-family", "same AI family as this review's author"),
 ];
 const SETTING_BLOCKING: &str = "review.blocking_reasons";
-const SETTING_UNPROJECTED: &str = "review.bench_includes_unprojected";
+/// Whether the review bench includes seats without a projected project list.
+const BENCH_INCLUDES_UNPROJECTED: bool = true;
 const DEFAULT_BLOCKING: [&str; 2] = ["unreachable", "contributor"];
 const CAN_TAKE: &str = "can take it";
 const NOT_NOW: &str = "can take it once free, not now";
@@ -112,12 +113,18 @@ pub fn project(seat: &str, family: Option<&str>, context: &Context, asked: &str)
 /// `blocking(setting)`: the blocking codes the setting names, or why it can't be read.
 fn blocking(settings: &Settings) -> Result<BTreeSet<String>, String> {
     let raw = settings.foreign(SETTING_BLOCKING);
+    let default_words: Vec<String> = DEFAULT_BLOCKING.iter().map(|s| s.to_string()).collect();
     let words: Vec<String> = match raw {
-        None => return Ok(DEFAULT_BLOCKING.iter().map(|s| s.to_string()).collect()),
-        Some(Value::String(s)) => s.replace(',', " ").split_whitespace().map(str::to_string).collect(),
-        Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).collect(),
-        Some(Value::Null) => Vec::new(),
-        Some(other) => vec![other.to_string()],
+        None => return Ok(default_words.into_iter().collect()),
+        Some(v) => match fleetd_infra::settings_keyed::resolve_delta(&default_words, &v) {
+            Some(merged) => merged,
+            None => match v {
+                Value::String(s) => s.replace(',', " ").split_whitespace().map(str::to_string).collect(),
+                Value::Array(a) => a.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).collect(),
+                Value::Null => Vec::new(),
+                other => vec![other.to_string()],
+            },
+        },
     };
     let codes: Vec<&str> = REASONS.iter().map(|(c, _)| *c).collect();
     let bad: Vec<String> = words.iter().filter(|w| !codes.contains(&w.as_str())).map(|w| crate::render::py_repr(&json!(w))).collect();
@@ -230,7 +237,7 @@ impl Bench<'_> {
     }
 
     fn loose(&self) -> bool {
-        self.settings.foreign(SETTING_UNPROJECTED).is_none_or(|v| crate::render::truthy(Some(&v)))
+        BENCH_INCLUDES_UNPROJECTED
     }
 
     fn context(&self, tip: &str, family: Option<&str>, availability: BTreeMap<String, Availability>) -> Context {
@@ -329,5 +336,20 @@ mod tests {
         assert!(free["reason"].as_str().unwrap().starts_with(NOT_NOW));
         let fam = context(&[("free", Availability { reachable: Some(true), busy: Some(false) })], &DEFAULT_BLOCKING);
         assert_eq!(project("free", Some("claude"), &fam, "t")["reason"], "can take it; same AI family as this review's author (shown, not blocking: review.blocking_reasons)");
+    }
+
+    #[test]
+    fn blocking_reasons_accepts_delta_override() {
+        let dir = std::env::temp_dir().join(format!("review-blocking-delta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({"review.blocking_reasons": {"add": ["busy"], "drop": ["contributor"]}}).to_string(),
+        )
+        .unwrap();
+        let got = blocking(&Settings::new(&dir)).expect("delta review.blocking_reasons must resolve");
+        assert_eq!(got, BTreeSet::from(["unreachable".to_owned(), "busy".to_owned()]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

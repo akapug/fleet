@@ -127,8 +127,100 @@ pub fn sent_to(row: &serde_json::Map<String, serde_json::Value>) -> Option<&str>
     word("to").filter(|_| word("speaker_by") == Some("console") && attributed(row).is_ok())
 }
 
+/// A transcript backfill has a session but no seat. Read the same binds as chat ack, but a
+/// session bound to different seats cannot prove where a historical prompt was typed.
+fn sessions_at(record: &Path, seat: &str) -> Option<HashMap<String, bool>> {
+    let bytes = crate::fs::read_regular(&acts_path(record)).ok()?;
+    let mut sessions = HashMap::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let row: serde_json::Value = serde_json::from_slice(line).ok()?;
+        if row["act"].as_str()? != "bind" {
+            continue;
+        }
+        let session = row["session"].as_str()?;
+        let bound = row["seat"].as_str()?;
+        if !session.trim().is_empty() {
+            *sessions.entry(session.to_owned()).or_insert(true) &= !bound.trim().is_empty() && bound.eq_ignore_ascii_case(seat);
+        }
+    }
+    Some(sessions)
+}
+
+/// The id of the record row `said` names that is his own word given after `since` (epoch seconds), or why none is. Whoever
+/// relays him to undo what he set himself names it: a row's id, or its first [`CITED`] characters or more. A row counts when a
+/// person's words stand in it ([`attributed`]), that person is one of `owners`, and it is not withdrawn; with `at`, only when he
+/// said it to that seat, at its pane or in his console.
+pub fn later_word(record: &Path, said: &str, owners: &[String], since: f64, at: Option<&str>) -> Result<String, String> {
+    let named: Vec<String> = said.split(|c: char| !c.is_ascii_hexdigit() && c != '-').map(|w| w.trim_matches('-').to_ascii_lowercase()).filter(|w| w.len() >= CITED).collect();
+    if named.is_empty() {
+        return Err("it names no record of his words".into());
+    }
+    let bytes = crate::fs::read_regular(record).map_err(|e| format!("the record of his words does not read: {e}"))?;
+    let mut sessions = None;
+    let mut found: BTreeMap<String, Result<(), &'static str>> = BTreeMap::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|l| named.iter().any(|id| l.windows(id.len()).any(|w| w == id.as_bytes()))) {
+        let Ok(serde_json::Value::Object(row)) = serde_json::from_slice(line) else { continue };
+        let word = |k: &str| row.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let id = word("id").to_ascii_lowercase();
+        if !named.iter().any(|n| id.starts_with(n.as_str())) {
+            continue;
+        }
+        let speaker = word("speaker").trim().to_lowercase();
+        let his = row.get("speaker").is_none_or(|s| s.is_string()) && (matches!(speaker.as_str(), "" | "owner" | "default") || owners.contains(&speaker));
+        let later = crate::time::UtcTimestamp::parse_iso_utc(word("at")).is_some_and(|at| at.as_unix_f64() > since);
+        let here = at.is_none_or(|seat| {
+            word("seat").eq_ignore_ascii_case(seat)
+                || sent_to(&row).is_some_and(|to| to.eq_ignore_ascii_case(seat))
+                || (row.get("seat").is_none_or(|s| s.is_null())
+                    && word("speaker_by") != "console"
+                    && !word("session").trim().is_empty()
+                    && sessions.get_or_insert_with(|| sessions_at(record, seat).unwrap_or_default()).get(word("session")) == Some(&true))
+        });
+        let verdict = match (his && attributed(&row).is_ok(), later, here) {
+            (false, ..) => Err("is not proven to be his word"),
+            (_, false, _) => Err("is older than what he set"),
+            (.., false) => Err("was said to another seat"),
+            _ => Ok(()),
+        };
+        found.insert(id, verdict);
+    }
+    let gone = withdrawn_ids(record)?;
+    let mut why = format!("no record {} of his words is kept", named.join(", "));
+    for (id, verdict) in found {
+        match verdict {
+            _ if gone.contains(&id) => why = format!("record {id} was withdrawn"),
+            Ok(()) => return Ok(id),
+            Err(not) => why = format!("record {id} {not}"),
+        }
+    }
+    Err(why)
+}
+
+/// The fewest characters of a record's id that name it, as the quote check cites one.
+pub const CITED: usize = 8;
+
+/// The ids withdrawn from `record`: the newest line of its sidecar for an id decides. One that does not read is an error.
+fn withdrawn_ids(record: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    let bytes = match crate::fs::read_regular(&withdrawn_path(record)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(format!("the withdrawal record does not read: {e}")),
+    };
+    let mut gone = std::collections::BTreeSet::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let row: serde_json::Value = serde_json::from_slice(line).map_err(|e| format!("the withdrawal record does not read: {e}"))?;
+        let id = row["id"].as_str().unwrap_or("").to_ascii_lowercase();
+        match row["act"].as_str() {
+            Some("withdraw") => { gone.insert(id); }
+            Some("restore") => { gone.remove(&id); }
+            _ => return Err("the withdrawal record holds a line it does not know".into()),
+        }
+    }
+    Ok(gone)
+}
+
 /// What a model call says when the model was reached and wrote no text (it thought to its token limit): an unusable answer,
-/// not an outage. fleetd-actuators `superfan` writes it and the second-time reader tells the two apart by it.
+/// not an outage. The model-reader doors (`superfan::call_router`) write it and the second-time reader tells the two apart by it.
 pub const NO_TEXT: &str = "carried no text block";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -323,6 +415,10 @@ impl Span {
         Self { pieces: pieces.map(str::to_owned).collect() }
     }
 
+    pub fn first_piece(&self) -> Option<&str> {
+        self.pieces.first().map(String::as_str)
+    }
+
     pub fn within(&self, low: &str) -> Option<usize> {
         let (mut at, mut first) = (0usize, None);
         for piece in &self.pieces {
@@ -339,65 +435,76 @@ pub fn find_span(low: &str, span: &str) -> Option<usize> {
     Span::of(span).within(low)
 }
 
-#[derive(Clone)]
-enum Postings {
+/// 64-bit hash of a folded, lowered word token for compact `WordIndex` lookup.
+pub fn word_hash(word: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (word.len() as u64);
+    for &b in word.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+#[derive(Clone, Copy)]
+enum Slot {
     One(u32),
-    Many(Vec<u32>),
-}
-
-impl Postings {
-    fn as_slice(&self) -> &[u32] {
-        match self {
-            Self::One(n) => std::slice::from_ref(n),
-            Self::Many(v) => v.as_slice(),
-        }
-    }
-
-    fn push(&mut self, n: u32) {
-        match self {
-            Self::One(first) if *first == n => {}
-            Self::One(first) => {
-                let first = *first;
-                *self = Self::Many(vec![first, n]);
-            }
-            Self::Many(v) if v.last() == Some(&n) => {}
-            Self::Many(v) => v.push(n),
-        }
-    }
-}
-
-impl crate::heap::HeapSize for Postings {
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::One(_) => 0,
-            Self::Many(v) => v.capacity().saturating_mul(std::mem::size_of::<u32>()),
-        }
-    }
+    Many(u32),
 }
 
 /// Which prompts hold a word, so that a quote is compared with the few prompts that hold its rarest word and never with
 /// the whole record. A word is what stands between two spaces of a folded, lowered prompt.
 #[derive(Clone, Default)]
 pub struct WordIndex {
-    prompts: HashMap<Box<str>, Postings>,
+    prompts: HashMap<u64, Slot>,
+    many: Vec<Vec<u32>>,
 }
 
 impl WordIndex {
     /// Adds prompt `n`; the numbers only grow.
     pub fn add(&mut self, n: u32, low: &str) {
         for word in low.split(' ').filter(|w| !w.is_empty()) {
-            match self.prompts.get_mut(word) {
-                Some(held) => held.push(n),
+            let h = word_hash(word);
+            match self.prompts.get_mut(&h) {
+                Some(Slot::One(first)) if *first == n => {}
+                Some(slot @ Slot::One(_)) => {
+                    let Slot::One(first) = *slot else { continue };
+                    let idx = self.many.len() as u32;
+                    self.many.push(vec![first, n]);
+                    *slot = Slot::Many(idx);
+                }
+                Some(Slot::Many(idx)) => {
+                    let v = &mut self.many[*idx as usize];
+                    if v.last() != Some(&n) {
+                        v.push(n);
+                    }
+                }
                 None => {
-                    self.prompts.insert(word.into(), Postings::One(n));
+                    self.prompts.insert(h, Slot::One(n));
                 }
             }
         }
     }
 
+    /// Reclaim spare table and posting-list capacity after a cold load.
+    pub fn shrink_to_fit(&mut self) {
+        self.prompts.shrink_to_fit();
+        for v in &mut self.many {
+            v.shrink_to_fit();
+        }
+        self.many.shrink_to_fit();
+    }
+
     /// The prompts holding `word`, oldest first.
     pub fn holding(&self, word: &str) -> &[u32] {
-        self.prompts.get(word).map_or(&[], Postings::as_slice)
+        match self.prompts.get(&word_hash(word)) {
+            Some(Slot::One(n)) => std::slice::from_ref(n),
+            Some(Slot::Many(idx)) => self.many[*idx as usize].as_slice(),
+            None => &[],
+        }
     }
 
     /// The prompts `span` can stand in, oldest first. A quote may start or end inside a word, so only a word with others of
@@ -414,7 +521,6 @@ impl WordIndex {
 
 impl crate::heap::HeapSize for WordIndex {
     fn heap_bytes(&self) -> usize {
-        // Exact sum over keys + postings (avoids HashMap sampling variance across Zipfian posting lists).
         let cap = self.prompts.capacity();
         let table = if cap == 0 {
             0
@@ -423,14 +529,15 @@ impl crate::heap::HeapSize for WordIndex {
             scaled
                 .checked_next_power_of_two()
                 .unwrap_or(usize::MAX)
-                .saturating_mul(std::mem::size_of::<(Box<str>, Postings)>().saturating_add(1))
+                .saturating_mul(std::mem::size_of::<(u64, Slot)>().saturating_add(1))
         };
-        let entries: usize = self
-            .prompts
+        let many_hdr = self.many.capacity().saturating_mul(std::mem::size_of::<Vec<u32>>());
+        let postings: usize = self
+            .many
             .iter()
-            .map(|(k, v)| k.len().saturating_add(v.heap_bytes()))
+            .map(|v| v.capacity().saturating_mul(std::mem::size_of::<u32>()))
             .fold(0usize, usize::saturating_add);
-        table.saturating_add(entries)
+        table.saturating_add(many_hdr).saturating_add(postings)
     }
 }
 

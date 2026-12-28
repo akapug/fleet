@@ -334,6 +334,7 @@ fn parse_modes_lines(
     Ok(())
 }
 
+/// own-stamp: fold: the modes cache holds the identity of the file it read
 /// Read the latest row per raw `family` from `path` incrementally past the cached byte offset,
 /// verifying append-only continuity and falling back to a full no-follow read on rotation,
 /// truncation, overlap mismatch, or racy same-size overwrite.
@@ -668,7 +669,8 @@ impl Pass for Watch {
         let out = self.park(now);
         if let Some(left) = &self.left {
             let whys: Vec<String> = self.why.take().into_iter()
-                .chain(fleetd_bones::clock::note_spent("nothingleft", || left.look(now))).collect();
+                .chain(fleetd_bones::clock::note_spent("nothingleft", || left.look(now)))
+                .chain(fleetd_bones::clock::note_spent("climbnews", || left.climbs(now))).collect();
             self.why = (!whys.is_empty()).then(|| whys.join("; "));
         }
         out

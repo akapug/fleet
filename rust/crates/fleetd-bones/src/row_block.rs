@@ -11,6 +11,8 @@
 //! 4. A later `BLOCKED:` comment after `UNBLOCKED:` or handoff holds the row again.
 //! 5. A row whose `next` act opens with a non-cap `BLOCKED:` stays blocked unless a later `UNBLOCKED:` comment by the
 //!    owner or lead clears it.
+//! 6. An `UNBLOCKED:` by `fleetd` is the block's own end (`fleetd-tasks::resident::blockend`): the one it waits for has
+//!    answered, what it names has come, or its bound is over. No other word of a machine lifts anything.
 
 #![forbid(unsafe_code)]
 
@@ -37,8 +39,8 @@ impl RowMapView for Value {
 /// One block-lifecycle signal parsed from a task comment.
 #[derive(Clone, Debug, PartialEq)]
 enum CommentKind {
-    /// Non-cap `BLOCKED:` / `BLOCKED (proven):` with its trimmed reason (<= 200 chars).
-    Blocked(String),
+    /// Non-cap `BLOCKED:` / `BLOCKED (proven):` with its trimmed reason (<= 200 chars), and the whole comment it stands in.
+    Blocked { reason: String, said: String },
     /// `UNBLOCKED:` directive on its own line.
     Unblocked,
     /// Legacy `"handed from <old> to <new>..."` comment written by `fab task handoff`.
@@ -151,11 +153,16 @@ pub fn comment_events(comment: &Value) -> Vec<CommentEvent> {
             out.push(CommentEvent { kind: CommentKind::Unblocked, by: by.clone(), at });
         } else if let Some(reason) = blocked_line(line) {
             if !is_own_helper_cap_reason(&reason) {
-                out.push(CommentEvent { kind: CommentKind::Blocked(reason), by: by.clone(), at });
+                out.push(CommentEvent { kind: CommentKind::Blocked { reason, said: text.to_owned() }, by: by.clone(), at });
             }
         }
     }
     out
+}
+
+/// Whether `comment` carries an `UNBLOCKED:` line, whoever wrote it.
+pub fn unblocks(comment: &Value) -> bool {
+    comment_events(comment).iter().any(|e| e.kind == CommentKind::Unblocked)
 }
 
 /// Machine sweep author for ordered-rest bounce handoffs (`fleetd-tasks::handoff::SWEEP_BY`).
@@ -197,6 +204,18 @@ pub fn after_wait(row: &impl RowMapView) -> Option<String> {
     (!items.is_empty()).then(|| format!("waits for {}", items.join(", ")))
 }
 
+/// The standing `BLOCKED:` of a row: its reason, who wrote it and when (both empty for one that opens the `next` act).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveBlock {
+    pub reason: String,
+    /// All its author wrote with it (the whole comment, or the whole `next` act): `reason` is one line for display, and what
+    /// guards a block reads this. One the program put back keeps the words of the seat that set it.
+    pub said: String,
+    pub by: String,
+    pub at: Option<f64>,
+    pub refused_unblock_by: Option<String>,
+}
+
 /// Evaluate whether `row` carries an active (non-cap, un-cleared) `BLOCKED:` act or comment.
 ///
 /// `archived_events` holds chronological [`CommentEvent`]s extracted from `comment_archives` (empty if none).
@@ -207,24 +226,46 @@ pub fn active_row_block(
     archived_events: &[CommentEvent],
     can_unblock: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    if let Some(waits) = after_wait(row) {
-        return Some(waits);
-    }
+    after_wait(row).or_else(|| {
+        active_block(row, archived_events, can_unblock).map(|b| match b.refused_unblock_by {
+            Some(by) => {
+                let reason = b.reason.trim_end_matches(['.', '!', '?']);
+                format!(
+                    "{reason}. An UNBLOCKED by {by} was not accepted: only the row's owner, its lead, its project's lead, the integrator, or the owner may lift it."
+                )
+            }
+            None => b.reason,
+        })
+    })
+}
+
+/// [`active_row_block`] for the `BLOCKED:` words alone, with their author and time.
+pub fn active_block(
+    row: &impl RowMapView,
+    archived_events: &[CommentEvent],
+    can_unblock: impl Fn(&str) -> bool,
+) -> Option<ActiveBlock> {
     // Active block: (reason, blocked_by, blocked_at, from_next_act).
-    let mut active: Option<(String, String, Option<f64>, bool)> = row
-        .field("next")
-        .and_then(Value::as_str)
+    let next = row.field("next").and_then(Value::as_str);
+    let mut active: Option<(String, String, Option<f64>, bool)> = next
         .and_then(|act| blocked_line(act.lines().next().unwrap_or("")))
         .filter(|reason| !is_own_helper_cap_reason(reason))
         .map(|reason| (reason, String::new(), None, true));
+    let mut whole = next.filter(|_| active.is_some()).unwrap_or("").to_owned();
+    let mut refused_unblock_by: Option<String> = None;
 
-    let apply = |active: &mut Option<(String, String, Option<f64>, bool)>, ev: &CommentEvent| match &ev.kind {
-        CommentKind::Blocked(reason) => {
+    let mut apply = |active: &mut Option<(String, String, Option<f64>, bool)>, ev: &CommentEvent| match &ev.kind {
+        CommentKind::Blocked { reason, said } => {
+            if whole.is_empty() || !ev.by.eq_ignore_ascii_case(MACHINE_SWEEP_BY) {
+                whole.clone_from(said);
+            }
             *active = Some((reason.clone(), ev.by.clone(), ev.at, false));
         }
         CommentKind::Unblocked => {
-            if can_unblock(&ev.by) {
+            if can_unblock(&ev.by) || ev.by.eq_ignore_ascii_case(MACHINE_SWEEP_BY) {
                 *active = None;
+            } else {
+                refused_unblock_by = Some(ev.by.clone());
             }
         }
         CommentKind::Handoff => {
@@ -249,7 +290,12 @@ pub fn active_row_block(
     if !from_next && handoff_after_block(row, &blocked_by, blocked_at) {
         return None;
     }
-    Some(reason)
+    Some(ActiveBlock { reason, said: whole, by: blocked_by, at: blocked_at, refused_unblock_by })
+}
+
+/// The reason of the `BLOCKED:` line `text` carries, None for none or the seat's own cap.
+pub fn block_said(text: &str) -> Option<String> {
+    text.lines().filter_map(blocked_line).find(|why| !is_own_helper_cap_reason(why))
 }
 
 /// Whether a native row-level handoff occurred after `blocked_at`, excluding a `fleetd` ordered-rest bounce back to

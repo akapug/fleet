@@ -48,9 +48,7 @@ depth never breaks the socket and the endpoint stays where this names it.
   request gets a close.
 - **Per-phase deadlines**: connect, the hello round trip, and the request
   round trip are each bounded independently by the client's `--timeout`
-  (default 2000 ms, or the op's `client.op_deadline_ms` rank where the client
-  reads it: a verb the front may run to its handler deadline gets a budget
-  that covers it). A slow handshake does not eat the call budget and vice
+  (default 2000 ms). A slow handshake does not eat the call budget and vice
   versa. fleetd should treat each phase's deadline as the client's whole
   patience for that phase.
 
@@ -436,6 +434,12 @@ start and `ready` with READY=1, with the pid, boot id and start tick of the
 process that wrote it. A start (or a flip's gap in an estate fleetd has
 served) is waited on; a live front that says `ready`, a record whose writer is
 gone and a root no fleetd has served are each still the caller's own answer.
+A stop on purpose leaves `stopping` with `asked` and `since`, and the next start
+writes `"asked": "start"` there until it says `starting`. For a minute after
+either (sock.ComingBack) a hook waits on, past a down mark too, for as long as
+`FLEET_HOOK_STOP_WAIT_MS` says its row's timeout allows, and then still has its
+whole `--timeout`; a routed verb waits it out as well. A server that died or
+hangs is never waited on for that time.
 
 Consequences, stated so neither side guesses:
 
@@ -613,7 +617,7 @@ union each handler's declared fields:
 → {"op":"chat.read","room":"main","last":20,"since":<rows>,"session":"<id>"}
 → {"op":"chat.delivered","room":"main","receipt":{...},"session":"<id>","cut":"<reason>"?}
 → {"op":"chat.caught_up","room":"<room>"?,"session":"<id>"}   (`fleet chat read --caught-up`: positions to now, a count by sender)
-→ {"op":"chat.pending","seat":"<name>"?,"withdraw":"<id>"?,"expire_older":"<dur>"?}
+→ {"op":"chat.pending","seat":"<name>"?,"outbound":true?,"withdraw":"<id>"?,"expire_older":"<dur>"?}
 → {"op":"chat.rooms"}
 → {"op":"chat.index"}
 → {"op":"cli.run","words":["seat","where","NAME"],"cwd":"...","session":"<id>","stdin":"..."?}
@@ -679,7 +683,7 @@ The client prints them and exits `rc`, so a caller cannot tell the move
 happened. `cli_write` serializes through the same apply_operation
 receipt path as the structured writes; the client routes `set`/`revert`
 tails to it and everything else (including an empty tail — bare
-`fleet settings` lists all keys) to `cli_read`. `argv` is at most 64
+`fleet settings` lists the choices by group) to `cli_read`. `argv` is at most 64
 strings of at most 8192 bytes each.
 
 Client verbs: `fleetc session-whoami`,
@@ -792,7 +796,7 @@ The staging-only copied-estate task reader, its task-facts join and its proof ru
 (litany #15): no shipped verb read a copied estate's tasks, and `fab task show|list` is the native task record's.
 
 `fab task priorities` is answered by the native task record, ranked by
-`tasks.priorities` through `taskrows.priorities`.
+`intent::PRIORITIES`.
 
 `Owner.claim_history(rows)` is an explicit native claim-history capability over
 that same strict task owner and exact snapshot, not another ledger scanner.
@@ -937,9 +941,7 @@ prove, prints the refusal and joins nothing.
   for one wait per seat).
 - **`chat.wait_down` retires a seat's wait and arms nothing.** The parked one answers `superseded`. Its `seat` names whose: the caller's own
   when absent, another seat's only for a key holding `seats.manage` (`capability_not_held` else). `fleetc chat wait --follow` loops one-shot
-  waits and is the beacon only of a seat whose `beacons.arm_recipes` recipe follows (the Claude Code harnesses, whose Monitor
-  streams each ring); any other seat's beacon is the one-shot `fleet chat wait --seat S`, a background task re-armed after each
-  wake, and its `--follow` is refused (`follow_not_this_seats_beacon`). `--once` ends a follow after one ring, and `--replace` says what the newest wait does anyway; `--replace --seat S` (or `--down --seat S`)
+  waits, `--once` ends a follow after one ring, and `--replace` says what the newest wait does anyway; `--replace --seat S` (or `--down --seat S`)
   for an S other than the key's own seat (`session.whoami`) takes S's waits down by name and arms nothing, since a key never waits as another seat.
   For the key's own seat, `--replace` arms the newest wait and sends `client.replace: true`, which exempts it from the duplicate-beacon refusal
   (a second live arm on one command is refused, but the caller who asked to replace is not a duplicate).
@@ -1214,46 +1216,10 @@ from `input.put`), `artifacts` (literal relative paths) and
 retry increments the job revision and wakes this same wait after commit, even
 when the state stays ACCEPTED; a timed-out wait also refreshes queue age.
 
-**Multiplexed waits (`job-wait-mux/1`).** An opted-in follower on the
-existing forced-command SSH gateway can use one connection for several independent
-waits. Only a successful `hello` that advertises `job-wait-mux/1` permits the
-client to send `{"op":"job.wait.mux","project":"..."}`. The opener pins that
-project and the SSH identity; success is `{"ok":true,"max_jobs":N}`. The
-service policy `wait.mux_max_jobs` accepts 0 through 128 and defaults to 0 (not
-advertised). To roll back, set it to 0 and restart fabd so it reads the new
-policy; ordinary `job.wait` is unchanged.
-
-After the opener, client frames are at most 4 KiB and are either
-`{"op":"wait","id":1,"job":"job_...","seen_revision":null,"timeout_ms":30000}`
-or `{"op":"cancel","id":1}`. IDs are positive integers, unique in flight;
-each canonical job ID can have only one wait in flight on the stream. Revision
-and timeout have the ordinary `job.wait` semantics. Replies carry the same `id`
-and either `{"ok":true,"job":...}` or `{"ok":false,"error":"...","detail":"..."}`;
-later waits can answer first. Each member needs its own `job.read` grant,
-rechecked with the credential before returning a job. `cancel` drops only the
-waiting read, with no acknowledgement; it never cancels the job.
-
-An idle stream may close after `wait.max_ms`. Drain or loss permits a read-only
-reconnect from each job's last seen revision, within the existing follow
-patience; it never resubmits work. A protocol or credential error can be
-uncorrelated and close the stream. Refusal is not a fallback signal: legacy
-waits are used only when a successful hello does not advertise the feature.
-
-**A stream per follower (`job-wait-mux-follow/1`).** A fabd that advertises it
-moves the stream's own connection out of its principal's
-`stream.max_connections_per_principal` count once the opener arrives, as a
-`job.wait` moves its charge to its job; each member stays charged to
-(principal, job). Every follow of the compiled client (`fab test`/`build`/`run`,
-`fab job wait`, `fab land`, the waits of `fab tail`) then holds one stream for
-its job instead of a new channel per revision, and opens it only where the hello
-names both features; elsewhere its waits stay legacy, so a fabd without the
-charge move never sees one stream per waiting client of a key.
-
 `job.get`, `job.wait`, `job.list`, and the queued rows of `status.read` and
 `capacity.read` expose the existing queue evidence as `queue`: `waited_s`
-is the seconds the job has waited in the queue, summed over every requeue fab
-caused, its attempts' run time left out (an overrun of its own wall starts it
-again), `tries` is the recorded retry count,
+is elapsed seconds since submission (including retries, not a measurement of
+the current queue episode), `tries` is the recorded retry count,
 `next_attempt_at` is a future `job_queue.not_before` epoch second or null,
 and `placement_eta_s` is null. The retry deadline is only a **next attempt not
 before** bound, never a placement ETA: pressure and occupied cores do not
@@ -1285,7 +1251,10 @@ reads the log file on the job's node instead, running or finished:
 `size`) and `node`. A window past the end answers no bytes with the size.
 A job with no node yet answers no bytes and `size` null; a node that no
 longer holds the file refuses NOT_FOUND. The caller needs `job.read`, as
-for every `job.log`. Every job op's
+for every `job.log`. `attempt` names the attempt whose log is read (without
+it, the newest one's); one with no log here refuses NOT_FOUND with those that
+have one. The answer names its `attempt`, and in `earlier_attempts` the ended
+ones before it whose logs are kept. Every job op's
 `job` field takes a job id or the run's node-side effect key, the id
 `fab status --job` and `fab tail` carried. `status.read` and
 `capacity.read` answer inside the caller's `job.read` grants — a domain
@@ -1323,12 +1292,9 @@ A gateway conf names host, port, user, `identity`, `known_hosts`, `alias`,
 ordered list of addresses of the same gateway (same port, same pinned host
 key); `hosts` wins over `host`, and `host` keeps the first for older
 readers. With two or more, a call dials the address remembered within
-`door_remember_s` (default 60, `client.door_remember_s`; 0 remembers none)
-under `/tmp/fabc-UID/door/`, else one a shared connection stands to, else
-the first in order. Choosing connects to nothing: ssh's dial finds whether
-the address answers, within `ssh_connect_timeout_s`, or where that is 0
-within `door_probe_s` (default 2, `client.door_probe_s`), since the door's
-sshd counts a bare connection as a login given up. A
+`door_remember_s` (default 60, `client.door_remember_s`; 0 probes every
+call) under `/tmp/fabc-UID/door/`, else the first in order that accepts a
+TCP connect within `door_probe_s` (default 2, `client.door_probe_s`). A
 no-answer before fabd's hello forgets the remembered address and goes on to
 the next in order; once the request frame went out, a no-answer is UNKNOWN
 and is never sent down a second address. With none answering, the

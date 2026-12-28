@@ -15,6 +15,51 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fleetd_infra::json::truthy;
 
 pub const MEMO_PREFIX: &str = "stopguard-slots-";
+
+pub fn memo_path(dir: &Path, seat: &str) -> PathBuf {
+    let safe: String = seat.to_lowercase().chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
+    dir.join(format!("{MEMO_PREFIX}{}.json", if safe.is_empty() { "seat" } else { &safe }))
+}
+
+/// A card's per-minute families: each family's name and the model it names, if any.
+pub(crate) type Families = Vec<(String, Option<String>)>;
+
+/// Each family's (uncached input, output) limits per minute.
+pub(crate) type AxisLimits = BTreeMap<String, (Option<f64>, Option<f64>)>;
+
+pub(crate) fn card_axes(path: &Path, max_bytes: u64) -> Result<Option<(Families, AxisLimits)>, String> {
+    let bytes = match fleetd_infra::filecache::read_bounded(path, max_bytes) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} did not read ({e})", path.display())),
+    };
+    let doc: Value = fleetd_infra::json::decode(&bytes).map_err(|e| format!("{} does not read ({e})", path.display()))?;
+    let (mut known, mut limits) = (Families::new(), AxisLimits::new());
+    let positive = |v: Option<&Value>| v.filter(|v| v.is_number()).and_then(Value::as_f64).filter(|n| *n > 0.0);
+    for (name, row) in doc.get("limits").and_then(|l| l.get("per_minute")).and_then(Value::as_object).into_iter().flatten() {
+        let Some(row) = row.as_object() else { continue };
+        known.push((name.clone(), row.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned)));
+        limits.insert(name.clone(), (positive(row.get("uncached_input_tokens")), positive(row.get("output_tokens"))));
+    }
+    Ok(Some((known, limits)))
+}
+
+fn card_families(path: &Path, max_bytes: u64) -> Result<Option<Families>, String> {
+    Ok(card_axes(path, max_bytes)?.map(|card| card.0))
+}
+
+/// The MODEL FAMILY a usage row or model belongs to: the provider card's family naming that model, else the family whose
+/// name is in the model's (`flash` in `morph-dsv41flash-1017`), else the model itself.
+pub(crate) fn card_model_family(model: &str, known: &[(String, Option<String>)]) -> String {
+    if let Some((name, _)) = known.iter().find(|(_, m)| m.as_deref() == Some(model)) {
+        return name.clone();
+    }
+    let lower = model.to_lowercase();
+    if let Some((name, _)) = known.iter().find(|(n, _)| !n.is_empty() && lower.contains(&n.to_lowercase())) {
+        return name.clone();
+    }
+    if model.is_empty() { "unknown".into() } else { model.to_owned() }
+}
 const MEMO_VERSION: i64 = 1;
 /// What the spawn line says in place of the pool paragraph.
 const SPAWN_POINTER: &str = "Pool readings are gauges with ages: `fleet capacity board`. What each family did in the last hour: \
@@ -97,6 +142,16 @@ impl Room {
         now: f64,
         shared: Option<crate::capacity::SharedRoundReads>,
     ) -> Room {
+        Self::load_with_shared_opts(root, settings, now, shared, true)
+    }
+
+    pub(crate) fn load_with_shared_opts(
+        root: &Path,
+        settings: &Result<Settings, String>,
+        now: f64,
+        shared: Option<crate::capacity::SharedRoundReads>,
+        load_prev: bool,
+    ) -> Room {
         let s = match settings {
             Ok(s) => s,
             Err(why) => {
@@ -108,9 +163,10 @@ impl Room {
         let bound = |k: &str| s.number(k).unwrap_or_default() as u64;
         let reader = crate::rooms::ReaderSays::new(|| crate::usageread::reader_says(s, now));
         let max_age = s.number("vendorread.max_age_s").unwrap_or(2400.0);
-        let (published, shared_agy, shared_register) = match shared {
-            Some(pre) => (pre.published_pools, Some(pre.agy_doc), Some(pre.raw_register)),
-            None => (read_pools(&s.path(root, "planner.pace_record"), now, bound("planner.pace_record_max_bytes"), max_age, Some(&reader)), None, None),
+        let (published, shared_agy, shared_register, slots) = match shared {
+            Some(pre) => (pre.published_pools, Some(pre.agy_doc), Some(pre.raw_register), pre.memos),
+            None => (read_pools(&s.path(root, "planner.pace_record"), now, bound("planner.pace_record_max_bytes"), max_age, Some(&reader)),
+                     None, None, memos(&s.path(root, "planner.slots_dir"), s)),
         };
         let pane = orcaread::pools(orcaread::load(root, s).as_ref(), s, now);
         let vendor = match vendorread::load(root, s) {
@@ -212,7 +268,7 @@ impl Room {
             Err(why) => (Err(why), Vec::new()),
         };
         unread.extend(stated_why.into_iter().filter(|w| !w.is_empty()));
-        let prev = modes_ledger(root, s);
+        let prev = if load_prev { modes_ledger(root, s) } else { Ok(BTreeMap::new()) };
         let (lane_samples, seat_helpers) = match lane_capacity_samples(root, s, now) {
             Ok(samples) => samples,
             Err(why) => {
@@ -221,7 +277,7 @@ impl Room {
             }
         };
         let wall_door_refusals = fleetd_seats::walldoor::Door::new(root)
-            .held()
+            .held_shared()
             .map(|held| {
                 held.iter()
                     .filter_map(|(seat, val)| {
@@ -239,7 +295,7 @@ impl Room {
                     .collect()
             })
             .unwrap_or_default();
-        Room { pools, memos: memos(&s.path(root, "planner.slots_dir"), s), prev, gone: BTreeSet::new(), unread, offboarded, unused_accounts, agy_ambient_account, stated_seat_walls, wall_door_refusals, lane_samples, seat_helpers, root: root.to_path_buf() }
+        Room { pools, memos: slots, prev, gone: BTreeSet::new(), unread, offboarded, unused_accounts, agy_ambient_account, stated_seat_walls, wall_door_refusals, lane_samples, seat_helpers, root: root.to_path_buf() }
     }
 
     /// The memos that are fresh at `now` (`stopguard.slots_memo_s`), sorted by seat, or the state and why none is.
@@ -274,6 +330,7 @@ pub(crate) struct LineCursor<T> {
     path: PathBuf,
     key: String,
     file: (u64, u64),
+    stamp: Option<FileStamp>,
     offset: u64,
     /// The consumed bytes' first and last (up to FINGERPRINT each): a file rewritten in place keeps its inode, and only
     /// these say the bytes the fold stands on are gone.
@@ -307,6 +364,15 @@ pub(crate) fn fold_appended<T: Clone + Default>(cache: &Mutex<Vec<LineCursor<T>>
     use std::io::{Read, Seek, SeekFrom};
     let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
     let at = held.iter().position(|c| c.path == path);
+    if let Some((stamp, true)) = fleetd_infra::filecache::settled_file(path) {
+        if let Some(i) = at {
+            if held[i].stamp == Some(stamp) && held[i].key == key {
+                let state = held[i].state.clone();
+                fleetd_infra::filecache::touch(&mut held, i);
+                return Ok(Some((state, stamp.len)));
+            }
+        }
+    }
     // fail-open-allow: an absent file is no rows (Ok(None)); any other failure is returned, said, and drops the cursor
     let opened = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
         .and_then(|f| f.metadata().map(|m| (f, m)));
@@ -329,9 +395,10 @@ pub(crate) fn fold_appended<T: Clone + Default>(cache: &Mutex<Vec<LineCursor<T>>
     #[cfg(not(unix))]
     let file = (0, 0);
     let len = meta.len();
+    let pre_stamp = FileStamp::from_meta(&meta);
     let mut cur = match at.map(|i| held.remove(i)) {
         Some(c) if c.file == file && c.key == key && c.offset <= len && marks(&mut f, c.offset).as_ref() == Some(&c.marks) => c,
-        _ => LineCursor { path: path.to_path_buf(), key: key.to_owned(), file, offset: 0, marks: Default::default(), state: T::default() },
+        _ => LineCursor { path: path.to_path_buf(), key: key.to_owned(), file, stamp: None, offset: 0, marks: Default::default(), state: T::default() },
     };
     if len > cur.offset {
         f.seek(SeekFrom::Start(cur.offset)).map_err(|e| format!("{} did not read ({e})", path.display()))?;
@@ -358,6 +425,11 @@ pub(crate) fn fold_appended<T: Clone + Default>(cache: &Mutex<Vec<LineCursor<T>>
         cur.offset = pos;
         cur.marks = marks(&mut f, pos).ok_or_else(|| format!("{} did not read back", path.display()))?;
     }
+    cur.stamp = f
+        .metadata()
+        .ok()
+        .map(|post| FileStamp::from_meta(&post))
+        .filter(|post| *post == pre_stamp);
     let state = cur.state.clone();
     while held.len() >= LEDGER_CACHE_CAP { held.remove(0); }
     held.push(cur);
@@ -377,40 +449,66 @@ struct LaneCursor {
     path: PathBuf,
     key: String,
     file: (u64, u64),
+    stamp: Option<FileStamp>,
     offset: u64,
+    tail_mark: Vec<u8>,
     samples: Arc<FamilyLaneSamples>,
     seats: Arc<SeatHelperSamples>,
 }
 
 /// Recent `(at, total_child_subagents)` samples per `(base_family, project)` from `<root>/.state/lane-capacity.jsonl`.
-/// Cold start reads at most `LANE_CAPACITY_TAIL_BYTES` (4 MiB) from the tail; warm calls fold only appended
-/// bytes via an inode/offset cursor. Absent files return `Ok(empty)`; symlinks or I/O errors return `Err`.
+/// Cold start reads at most `LANE_CAPACITY_TAIL_BYTES` (4 MiB) from the tail; warm calls hit a settled `FileStamp`
+/// with zero file reads and fold only appended bytes via an inode/offset/tail-mark cursor. Absent files return
+/// `Ok(empty)`; symlinks or I/O errors return `Err`.
 fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<(Arc<FamilyLaneSamples>, Arc<SeatHelperSamples>), String> {
     use std::io::{Read, Seek, SeekFrom};
     static CACHE: OnceLock<Mutex<Vec<LaneCursor>>> = OnceLock::new();
     let path = root.join(".state").join("lane-capacity.jsonl");
+    let key = s.words("capacity.provider_families").join("\n");
+    let mut held = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let at = held.iter().position(|c| c.path == path);
+    if let Some((stamp, true)) = fleetd_infra::filecache::settled_file(&path) {
+        if let Some(i) = at {
+            if held[i].stamp == Some(stamp) && held[i].key == key {
+                let out = (Arc::clone(&held[i].samples), Arc::clone(&held[i].seats));
+                fleetd_infra::filecache::touch(&mut held, i);
+                return Ok(out);
+            }
+        }
+    }
     // fail-open-allow: NotFound is an absent optional ledger (Ok(empty)); any other I/O error or non-file returns Err to Room::unread
     let opened = fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true)
         .and_then(|f| f.metadata().map(|m| (f, m)));
     let (mut f, meta) = match opened {
         Ok(got) if got.1.is_file() => got,
-        Ok(_) => return Err(format!("{} did not read (not a regular file)", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(e) => return Err(format!("{} did not read ({e})", path.display())),
+        Ok(_) => {
+            if let Some(i) = at { held.remove(i); }
+            return Err(format!("{} did not read (not a regular file)", path.display()));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(i) = at { held.remove(i); }
+            return Ok(Default::default());
+        }
+        Err(e) => {
+            if let Some(i) = at { held.remove(i); }
+            return Err(format!("{} did not read ({e})", path.display()));
+        }
     };
     #[cfg(unix)]
     let file = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino()) };
     #[cfg(not(unix))]
     let file = (0, 0);
     let len = meta.len();
-    let key = s.words("capacity.provider_families").join("\n");
-    let mut held = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    let at = held.iter().position(|c| c.path == path);
+    let pre_stamp = FileStamp::from_meta(&meta);
+    let tail_ok = |f: &mut std::fs::File, offset: u64, mark: &[u8]| -> bool {
+        let n = offset.min(FINGERPRINT);
+        n as usize == mark.len() && bytes_at(f, offset - n, n).as_deref() == Some(mark)
+    };
     let mut cur = match at.map(|i| held.remove(i)) {
-        Some(c) if c.file == file && c.key == key && c.offset <= len => c,
+        Some(c) if c.file == file && c.key == key && c.offset <= len && tail_ok(&mut f, c.offset, &c.tail_mark) => c,
         _ => {
             let start = len.saturating_sub(LANE_CAPACITY_TAIL_BYTES);
-            LaneCursor { path: path.clone(), key, file, offset: start, samples: Arc::default(), seats: Arc::default() }
+            LaneCursor { path: path.clone(), key, file, stamp: None, offset: start, tail_mark: Vec::new(), samples: Arc::default(), seats: Arc::default() }
         }
     };
     if len > cur.offset {
@@ -460,11 +558,18 @@ fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<(Arc<Fam
             buf.drain(..=end);
         }
         cur.offset = pos;
+        let mark_len = pos.min(FINGERPRINT);
+        cur.tail_mark = bytes_at(&mut f, pos - mark_len, mark_len).unwrap_or_default();
         let cutoff = now - LANE_CAPACITY_KEEP_S;
         for pts in map.values_mut().chain(each.values_mut()) {
             pts.retain(|(t, _)| *t >= cutoff);
         }
     }
+    cur.stamp = f
+        .metadata()
+        .ok()
+        .map(|post| FileStamp::from_meta(&post))
+        .filter(|post| *post == pre_stamp);
     let out = (Arc::clone(&cur.samples), Arc::clone(&cur.seats));
     held.push(cur);
     if held.len() > LANE_CAPACITY_CACHE_CAP {
@@ -502,6 +607,11 @@ static CACHE: OnceLock<Mutex<MemoCacheMap>> = OnceLock::new();
 
 /// Every memo in the state dir, each through the base crate's no-follow bounded read.
 fn memos(dir: &Path, s: &Settings) -> Result<Vec<Memo>, (&'static str, String)> {
+    read_memos(dir, s, |_, _| {})
+}
+
+/// The room needs a complete set. Let the family cap see each individual reading even if the set is incomplete.
+pub(crate) fn read_memos(dir: &Path, s: &Settings, mut visit: impl FnMut(&str, Option<&Memo>)) -> Result<Vec<Memo>, (&'static str, String)> {
     let unread = |why: String| ("UNKNOWN", why);
     let listed = |e: std::io::Error| unread(format!("resident slots memos unreadable: {}", e.kind()));
     let mut names: Vec<(String, std::path::PathBuf)> = Vec::new();
@@ -524,13 +634,21 @@ fn memos(dir: &Path, s: &Settings) -> Result<Vec<Memo>, (&'static str, String)> 
         held.retain(|p, _| p.parent() != Some(dir) || live_paths.contains(p.as_path()));
     }
     let mut out = Vec::with_capacity(names.len());
+    let mut first_error = None;
     for (name, path) in &names {
         match memo_at(path, max) {
-            Ok(memo) => out.extend(memo),
-            Err(why) => return Err(unread(format!("resident slots memo {name} {why}"))),
+            Ok(Some(memo)) => {
+                visit(&memo.name, Some(&memo));
+                out.push(memo);
+            }
+            Ok(None) => continue,
+            Err(why) => {
+                visit(&name[MEMO_PREFIX.len()..name.len() - ".json".len()], None);
+                first_error.get_or_insert_with(|| unread(format!("resident slots memo {name} {why}")));
+            }
         }
     }
-    Ok(out)
+    first_error.map_or(Ok(out), Err)
 }
 
 /// One seat's memo file as every reader of it reads it: None when there is none, why when it does not read. Cached by
@@ -619,7 +737,7 @@ pub fn lane_places(global: &Path) -> fleetd_tasks::resident::lanecap::Places {
         let max = s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64;
         let mut out = BTreeMap::new();
         for seat in seats {
-            let Some(memo) = memo_at(&crate::pace::memo_path(&dir, seat), max).ok().flatten() else { continue };
+            let Some(memo) = memo_at(&memo_path(&dir, seat), max).ok().flatten() else { continue };
             let (Some(taken), Some(effective)) = (memo.taken(&s), memo.cap.as_i64()) else { continue };
             out.insert(seat.clone(), fleetd_tasks::resident::lanecap::SeatPlaces {
                 project: memo.project.unwrap_or_else(|| "-".to_string()),
@@ -641,16 +759,16 @@ fn model_family(record: &Value, root: &Path, s: &Settings, cards: &Cards) -> Res
         let mut held = cards.lock().unwrap_or_else(|p| p.into_inner());
         let card = held.entry(provider.to_owned()).or_insert_with(|| {
             let max = s.number("planpace.record_max_bytes").unwrap_or_default() as u64;
-            crate::pace::card_families(&root.join("providers").join(provider).join("config.json"), max)
+            card_families(&root.join("providers").join(provider).join("config.json"), max)
         });
-        return card.clone().map(|card| card.map(|card| crate::pace::model_family(model, &card)));
+        return card.clone().map(|card| card.map(|card| card_model_family(model, &card)));
     }
     let native = record["harness"].as_str() == s.get("seats.native_harness").as_str();
     Ok(record["family"].as_str().filter(|f| !f.is_empty()).or(native.then_some("anthropic")).map(|f| family_word(f, s)))
 }
 
 /// The provider cards one look read, by provider.
-type Cards = Mutex<BTreeMap<String, Result<Option<crate::pace::Families>, String>>>;
+type Cards = Mutex<BTreeMap<String, Result<Option<Families>, String>>>;
 
 /// The reading when the settings do not read: every figure UNKNOWN naming why, none computed under the defaults.
 fn unread(seat: &str, now: f64, why: &str, record: Value) -> Value {
@@ -911,21 +1029,41 @@ pub fn spenders<'a>(memos: &[&'a Memo], refused: &'a [Option<String>], s: &Setti
     }).collect()
 }
 
+pub(crate) fn antigravity_binding(rec: &Value, family: Option<&str>, s: &Settings) -> (bool, Option<String>) {
+    let explicit = rec
+        .get("antigravity_group")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_lowercase);
+    let known = rec.get("antigravity_group").is_some()
+        || rec["provider"].as_str() == Some("antigravity")
+        || rec["cli"].as_str() == Some("agy")
+        || rec["family"].as_str().is_some_and(|f| family_word(f, s) == "antigravity")
+        || family.is_some_and(|f| family_word(f, s) == "antigravity")
+        || rec["agent_cmd"].as_str().and_then(crate::autoswitch::agy::binary_of).is_some();
+    let group = explicit.or_else(|| {
+        known
+            .then(|| {
+                let words = s.words("vendorread.antigravity_model_groups");
+                fleetd_infra::seatfamily::antigravity_model_group(rec.as_object()?, &words)
+            })
+            .flatten()
+    });
+    (known, group)
+}
+
+pub(crate) fn antigravity_group_of(record: Option<&Value>, family: Option<&str>, s: &Settings) -> Option<String> {
+    let rec = record.filter(|r| r.is_object() && !r.get("error").is_some_and(truthy))?;
+    antigravity_binding(rec, family, s).1
+}
+
 fn spend_evidence(record: Option<&Value>, family: Option<&str>, agy_ambient: Option<&str>, parked: bool, s: &Settings) -> (bool, bool, Option<String>, Option<String>) {
     let Some(rec) = record.filter(|r| r.is_object() && !r.get("error").is_some_and(truthy)) else {
         return (parked, false, None, None);
     };
     let down = rec.get("desired_down").is_some_and(|v| !v.is_null());
-    let (agy, group) = if let Some(g) = rec.get("antigravity_group") {
-        (true, g.as_str().filter(|x| !x.is_empty()).map(str::to_lowercase))
-    } else {
-        let known = rec["provider"].as_str() == Some("antigravity")
-            || rec["cli"].as_str() == Some("agy")
-            || rec["family"].as_str().is_some_and(|f| family_word(f, s) == "antigravity")
-            || family.is_some_and(|f| family_word(f, s) == "antigravity")
-            || rec["agent_cmd"].as_str().and_then(crate::autoswitch::agy::binary_of).is_some();
-        (known, None)
-    };
+    let (agy, group) = antigravity_binding(rec, family, s);
     let account = agy.then(|| {
         let cmd = rec["agent_cmd"].as_str().map(str::trim).filter(|c| !c.is_empty())?;
         if let Some(live) = agy_ambient.filter(|a| !a.is_empty() && crate::autoswitch::agy::runs_ambient(cmd)) {
@@ -1966,7 +2104,7 @@ mod v1_tests {
             ("demo-gemini-unbound", json!({"seat": "demo-gemini-unbound", "family": "gemini-agy", "project": "proj-main"})),
             ("demo-codex", json!({"seat": "demo-codex", "family": "codex", "project": "proj-main"})),
             ("proj-a-claude", json!({"seat": "proj-a-claude", "family": "anthropic", "project": "proj-a"})),
-            ("fleet-demosb-claude", json!({"seat": "fleet-demosb-claude", "family": "anthropic", "project": "proj-main"})),
+            ("fleet-demotb-claude", json!({"seat": "fleet-demotb-claude", "family": "anthropic", "project": "proj-main"})),
         ] {
             std::fs::write(seats_dir.join(format!("{seat}.json")), rec.to_string()).unwrap();
         }
@@ -2012,7 +2150,7 @@ mod v1_tests {
         assert!(pa_wall.contains("team-a-claude spent"), "{pa_wall}");
 
         // 5. Non-homed Claude seat: gets claude max pool only, NOT team-a-claude!
-        let r_cl = read(&inputs, &room, &dir, "fleet-demosb-claude", &census, now);
+        let r_cl = read(&inputs, &room, &dir, "fleet-demotb-claude", &census, now);
         assert_eq!(wall(&r_cl), None, "non-homed claude seat must not be walled by foreign homed pool: {r_cl}");
         let cl_names: Vec<&str> = r_cl["own"]["rooms"].as_array().unwrap()
             .iter().filter_map(|r| r["name"].as_str()).collect();

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// Whose posts are asked about, and which engine is asked: `<seat, family, tier or *>=<model>@<address>` words.
 const SETTING: &str = "chat.send_check";
 /// Max age (seconds) for falling back to the owner's last typed line to the seat in any earlier session when the current session has none.
-const PREV_MAX_AGE: &str = "chat.send_check_prev_max_age_s";
+const PREV_MAX_AGE_S: i64 = 86_400;
 /// `fleet chat post --draft <id>` sends a kept draft.
 pub(crate) const FLAG: &str = "--draft";
 /// Past this the draft is kept, unanswered.
@@ -156,7 +156,7 @@ fn owner_line(p: &Poster<'_>, seat: &str, cur: Option<&str>) -> Result<Option<Ty
     if cur.is_none() {
         return Ok(None);
     }
-    let max_age_s = p.settings.int(PREV_MAX_AGE);
+    let max_age_s = PREV_MAX_AGE_S;
     if max_age_s <= 0 {
         return Ok(None);
     }

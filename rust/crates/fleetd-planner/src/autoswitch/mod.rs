@@ -219,15 +219,23 @@ pub fn lane_cuts_with(root: &Path, s: &Settings, now: f64) -> Result<BTreeMap<St
         .filter_map(|(seat, row)| Some((seat.clone(), row["lanes"].as_u64(), row["until"].as_f64().filter(|u| *u > now)?)))
         .collect::<Vec<_>>();
     let mut cuts: BTreeMap<String, (u64, f64, &'static str)> = rows(pace::TRIM_KEY).into_iter()
+        .filter(|(seat, ..)| crate::modes::main_burst(seat, s, now).is_none()) // the owner's word ends it now, not at the next pass
         .filter_map(|(seat, lanes, until)| Some((seat, (lanes?, until, "pace cut")))).collect();
     if s.flag(drain::REFUSE_KEY) {
         for (seat, _, until) in rows(drain::KEY) {
             cuts.insert(seat, (0, until, "pre-wall drain"));
         }
     }
-    for (seat, _, until) in rows(pace::REST_KEY) {
-        if fleetd_seats::lifecycle::read_rest(root, &seat).standing(now).is_some_and(|r| r.until == Some(until)) {
-            cuts.insert(seat, (0, until, "pace rest, answers only"));
+    let rest_rows = rows(pace::REST_KEY);
+    if !rest_rows.is_empty() {
+        let rest_dir = fleetd_seats::lifecycle::rest_dir_at(root, s.get(fleetd_seats::lifecycle::REST_DIR_KEY).as_str());
+        for (seat, _, until) in rest_rows {
+            if fleetd_seats::lifecycle::RestReading::from(fleetd_seats::wake::read::rest_record_in(&rest_dir, &seat))
+                .standing(now)
+                .is_some_and(|r| r.until == Some(until))
+            {
+                cuts.insert(seat, (0, until, "pace rest, answers only"));
+            }
         }
     }
     Ok(cuts)
@@ -621,8 +629,9 @@ impl Kicker {
 
 impl Kicker {
     pub fn watch_wall(self: &Arc<Self>, root: &Path, seams: Bound) {
+        const WALL_LOOK_FOR_S: f64 = 600.0;
         let Ok(s) = Settings::load(root) else { return };
-        let (every, span) = (s.number("autoswitch.wall_look_every_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.wall_look_every_s")), s.number("autoswitch.wall_look_for_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.wall_look_for_s")));
+        let (every, span) = (s.number("autoswitch.wall_look_every_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.wall_look_every_s")), WALL_LOOK_FOR_S);
         if !(every > 0.0 && span > 0.0) { return; }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.stopped { return; }
@@ -736,7 +745,7 @@ enum WallLook { Again, Away, Passed }
 fn wall_look(root: &Path, seams: &dyn Seams, now: f64) -> WallLook {
     let Ok(s) = Settings::load(root) else { return WallLook::Away };
     let near = {
-        let lock = state_dir(root).join(format!("{}.lock", s.text("autoswitch.lock_file")));
+        let lock = state_dir(root).join("autoswitch.lock.lock");
         let _held = match LockGuard::try_exclusive(&lock) {
             Ok(held) => held,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return WallLook::Again,
@@ -848,7 +857,7 @@ fn run_loaded(root: &Path, s: Settings, seams: &dyn Seams, now: f64, dry: bool, 
         None
     } else {
         let dir = state_dir(root);
-        let lock = dir.join(format!("{}.lock", s.text("autoswitch.lock_file")));
+        let lock = dir.join("autoswitch.lock.lock");
         if let Err(e) = fleetd_infra::fs::create_private_dirs(&dir) { return CliAnswer::refuse(1, format!("fleet autoswitch: the state dir did not take: {e}")); }
         match LockGuard::try_exclusive(&lock) {
             Ok(held) => Some(held),
@@ -1682,7 +1691,7 @@ impl Pass<'_> {
         const REFUSAL_CURSOR_MAX_ENTRIES: usize = 512;
         let words = self.s.words("autoswitch.refusal_words");
         let refusal_max = self.bytes("autoswitch.refusal_tail_bytes");
-        let helper_words = self.s.words(helpers::WORDS_KEY);
+        let helper_words: Vec<String> = helpers::HELPER_REFUSAL_WORDS.iter().map(|s| (*s).to_owned()).collect();
         let fused = FusedTailTargets {
             resume_max: self.bytes("autoswitch.resume_tail_bytes"),
             helper_words_key: fleetd_infra::crypto::sha256_hex(helper_words.join("\0").as_bytes()),
@@ -1882,11 +1891,11 @@ fn reset_said(s: &Settings, text: &str, now: f64) -> Option<f64> {
 }
 
 /// The settings the candidate evidence is stamped with: exactly the rule keys the switch's decision reads, so a reader drops evidence when, and only when, an input to that decision changes.
-pub const STAMP_KEYS: [&str; 19] = ["capacity.observed_readings", "capacity.pace.recent_window_s",
+pub const STAMP_KEYS: [&str; 13] = ["capacity.observed_readings", "capacity.pace.recent_window_s",
     "switchrule.blind_destination", "switchrule.excluded_homes",
-    "switchrule.fallback_order", "switchrule.hard_wall_pct", "switchrule.last_resort_homes", "switchrule.notice_round_s", "switchrule.pool_plan",
-    "switchrule.proof_fresh_s", "switchrule.proof_models", "switchrule.reading_max_age_s", "switchrule.reading_stale_pct",
-    "switchrule.require_live_reading", "switchrule.reset_assumed_pct", "switchrule.session_room_pct",
+    "switchrule.fallback_order", "switchrule.last_resort_homes", "switchrule.pool_plan",
+    "switchrule.proof_models", "switchrule.reading_stale_pct",
+    "switchrule.require_live_reading",
     "switchrule.session_wall_pct", "switchrule.week_room_pct", "switchrule.week_wall_pct"];
 
 impl Pass<'_> {
@@ -3552,11 +3561,11 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         let found = self.candidates(accounts, &account, leaving.as_ref());
         // Before the wall no account near its own is worth the move (switchrule.week_room_pct alone may admit one at 99).
         let room = self.rule.week_room;
-        if only_computed { self.rule.week_room = room.min(self.num("autoswitch.wall_look_pct")); }
+        if only_computed { self.rule.week_room = room.min(near_wall::WALL_LOOK_PCT); }
         let (mut target, mut rows, proofs) = self.pick_plan(found.clone(), hard, self.rule.blind);
         self.rule.week_room = room;
         if leaving.is_some() && target.is_some() {
-            target = rule::lasting(&self.rule, &rows, self.now, self.now + self.num("autoswitch.chain_warn_s"));
+            target = rule::lasting(&self.rule, &rows, self.now, self.now + 259_200.0);
         }
         self.rule.say_last_resort(&mut rows, target);
         let (evidence, proven) = self.evidence(&rows, &account);
@@ -5155,7 +5164,7 @@ mod hardening_w2_tests {
         // The served verb waits for its worker; the lock returns it before it reads account state.
         let state = dir.join(".state");
         std::fs::create_dir(&state).unwrap();
-        let lock = state.join(format!("{}.lock", Settings::empty().text("autoswitch.lock_file")));
+        let lock = state.join("autoswitch.lock.lock");
         let held = LockGuard::try_exclusive(&lock).unwrap();
         let sources = crate::board::Sources { autoswitch: Some(Arc::new(NoDoors)), ..crate::board::Sources::default() };
         let caller = crate::Caller {
@@ -5701,7 +5710,7 @@ mod unreadable_state_warning_tests {
         let now = fleetd_infra::time::UtcTimestamp::parse_iso_utc("2026-12-20T06:00:00Z").unwrap().as_unix_f64();
         let s = Settings::load(&root).unwrap();
         let resume_max = s.number("autoswitch.resume_tail_bytes").unwrap_or(8_388_608.0) as u64;
-        let helper_words = s.words(helpers::WORDS_KEY);
+        let helper_words: Vec<String> = helpers::HELPER_REFUSAL_WORDS.iter().map(|s| (*s).to_owned()).collect();
         let sessions = BTreeMap::from([("sess-fuse".to_owned(), Some("seat-a".to_owned()))]);
 
         // Pass 1 (warm both refusal cursor and walled_notifs cache at seed EOF).

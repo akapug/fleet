@@ -738,8 +738,14 @@ pub struct Command {
     /// True when `cwd_unknown_cd` came from a `cd` without `&&` or `set -e` so a failed `cd` may leave the command in the
     /// starting folder (hosted-rule `shell.parse`).
     pub cwd_unknown_may_stay: bool,
+    /// The arguments of a `git` that spell a folder the text made itself (`"$d"` after `d=$(mktemp -d /named/x.XXXXXX)`, set
+    /// once and surely): the spelling, the folder, and the one that must be there for `mktemp` to have made it.
+    pub made_dirs: Vec<(String, String, String)>,
     /// Internal: whether descriptor 1 was redirected on this command.
     pub(super) stdout_redirected: bool,
+    /// Internal: read at the text's own level, outside every loop and branch, before anything the reader does not follow:
+    /// what comes later in the text cannot move the shell this command already ran in.
+    pub(super) before_opaque: bool,
 }
 
 impl Command {
@@ -768,7 +774,9 @@ impl Command {
             cwd_need: Vec::new(),
             cwd_unknown_cd: None,
             cwd_unknown_may_stay: false,
+            made_dirs: Vec::new(),
             stdout_redirected: false,
+            before_opaque: false,
         }
     }
 
@@ -967,6 +975,8 @@ pub struct Read {
     pub(super) cds: Option<Vec<String>>,
     /// Map from a `mktemp -d` resolved template path to the parent directory that must exist on disk for `mktemp` to succeed.
     pub(super) cd_needs: BTreeMap<String, String>,
+    /// Every variable the text gives a value: whether that is once, and surely a folder made below a parent it names.
+    pub(super) made_vars: BTreeMap<String, bool>,
     pub(super) floor: usize,
     pub(super) cap: usize,
 }
@@ -1230,6 +1240,9 @@ impl Read {
                 }
                 if let Some(ref cd) = cmd.cwd_unknown_cd {
                     obj.insert("cwd_unknown_cd".into(), Value::String(cd.clone()));
+                }
+                if !cmd.made_dirs.is_empty() {
+                    obj.insert("made_dirs".into(), cmd.made_dirs.iter().map(|(w, dir, need)| (w.clone(), Value::from(vec![dir.clone(), need.clone()]))).collect());
                 }
                 if cmd.cwd_unknown_may_stay {
                     obj.insert("cwd_unknown_may_stay".into(), Value::Bool(true));

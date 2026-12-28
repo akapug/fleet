@@ -16,8 +16,8 @@
 //! last time its store saw: then a round removes nothing, lists nothing, notes no time and says so, until retention.mode is
 //! set to remove by someone who has looked at the clock.
 //!
-//! The first pass that removes is saved (retention.save_first_pass): each row leaves the database only after it is synced
-//! into retention/first-pass-until-DATE.jsonl.gz, which goes at that date (retention.saved_days). A line is one row,
+//! The first pass that removes is saved: each row leaves the database only after it is synced
+//! into retention/first-pass-until-DATE.jsonl.gz, which goes at that date (SAVED_DAYS). A line is one row,
 //! {"table":NAME,"row":{COLUMN:VALUE}} with a blob as {"hex":TEXT}, so an INSERT OR IGNORE of its columns puts it back: a
 //! round that ended before a saved row went saves it again. The folders of results/ are not in it.
 //!
@@ -43,36 +43,16 @@ use std::time::{Duration, Instant};
 /// Minutes a finished job's result (its job_results row and its folder under results/) is kept; 0 keeps every one.
 pub const RESULT_RETENTION_MIN: &str = "job.result_retention_min";
 pub const DEFAULT_RESULT_RETENTION_MIN: u64 = 10_080;
-/// Minutes an audit_outbox row is kept after its operation; 0 keeps every one.
-pub const OUTBOX_RETENTION_MIN: &str = "outbox.retention_min";
-pub const DEFAULT_OUTBOX_RETENTION_MIN: u64 = 43_200;
 /// Days a project's source store is kept after its last submit; 0 keeps every one.
 pub const REPO_RETENTION_DAYS: &str = "source.repo_retention_days";
 pub const DEFAULT_REPO_RETENTION_DAYS: u64 = 30;
-/// Seconds between rounds.
-pub const SWEEP_S: &str = "retention.sweep_s";
-pub const DEFAULT_SWEEP_S: u64 = 3600;
-/// Rows one write transaction removes. fabd's writer waits for it, so it bounds that wait.
-pub const BATCH_ROWS: &str = "retention.batch_rows";
-pub const DEFAULT_BATCH_ROWS: u64 = 100;
-/// Seconds a round works before it leaves the rest to the next turn of the loop, and a new fabd waits before its first.
-pub const ROUND_S: &str = "retention.round_s";
-pub const DEFAULT_ROUND_S: u64 = 30;
 /// What a round does: `count` lists what it would remove, `remove` removes it, `off` nothing. Read live.
 pub const MODE: &str = "retention.mode";
 pub const DEFAULT_MODE: &str = "count";
-/// Save the rows of the first pass that removes, before each goes.
-pub const SAVE_FIRST_PASS: &str = "retention.save_first_pass";
-pub const DEFAULT_SAVE_FIRST_PASS: bool = true;
-/// Days the saved first pass is kept.
-pub const SAVED_DAYS: &str = "retention.saved_days";
-pub const DEFAULT_SAVED_DAYS: u64 = 30;
-/// Days a finished job's long command texts stay in its spec; then each is kept once (spec_text.rs). 0 leaves them.
-pub const SPEC_TEXT_DAYS: &str = "job.spec_text_days";
-pub const DEFAULT_SPEC_TEXT_DAYS: u64 = 14;
-/// Bytes from which a command argument is long.
-pub const SPEC_TEXT_MIN_BYTES: &str = "job.spec_text_min_bytes";
-pub const DEFAULT_SPEC_TEXT_MIN_BYTES: u64 = 1024;
+/// Days the saved first pass is kept: a month in which someone may still ask for a row back.
+const SAVED_DAYS: i64 = 30;
+/// Bytes from which a command argument is long: seven times the note that stands in its place.
+const SPEC_TEXT_MIN_BYTES: usize = 1024;
 /// `count` says what a cut would take, `cut` cuts, `restore` puts every text back, `off` nothing. It writes only while
 /// retention.mode is remove. Read live.
 pub const SPEC_TEXT_MODE: &str = "job.spec_text_mode";
@@ -84,20 +64,36 @@ pub const DEFAULT_SPEC_TEXT_MODE: &str = "count";
 pub const HELD_BY: &str = "job.result_held_by";
 pub const DEFAULT_HELD_BY: [&str; 1] = ["~/.fleet/_global/land"];
 
-/// Whether a new fabd's clock needs the kernel's word that a time source steers it. false: a box with no time source, whose
-/// clock is then trusted within a day of the last time its store saw.
-pub const CLOCK_SYNC: &str = "retention.clock_sync";
-pub const DEFAULT_CLOCK_SYNC: bool = true;
+/// How a round goes. No settings: a house chooses what is removed and how old it is, never this; the fields are for tests.
+#[derive(Debug, Clone)]
+pub struct Pace {
+    /// Seconds between rounds.
+    pub sweep_s: u64,
+    /// Seconds a round works before it leaves the rest to the next turn of the loop, and a new fabd waits before its first.
+    pub round_s: u64,
+    /// Rows one write transaction removes. fabd's writer waits for it, so it bounds that wait.
+    pub batch_rows: usize,
+    /// Minutes an audit_outbox row is kept after its operation (30 days); 0 keeps every one.
+    pub outbox_min: u64,
+    /// Days a finished job's long command texts stay in its spec; then each is kept once (spec_text.rs). 0 leaves them.
+    pub spec_text_days: u64,
+    /// Whether a new fabd's clock needs the kernel's word that a time source steers it. A box with none sets retention.mode.
+    pub clock_sync: bool,
+}
+
+impl Default for Pace {
+    fn default() -> Self { Self { sweep_s: 3600, round_s: 30, batch_rows: 100, outbox_min: 43_200, spec_text_days: 14, clock_sync: true } }
+}
 
 /// Every setting read here, each live (server.rs reads_live).
-pub const KEYS: [&str; 14] = [CLOCK_SYNC, SPEC_TEXT_DAYS, SPEC_TEXT_MIN_BYTES, SPEC_TEXT_MODE, RESULT_RETENTION_MIN, OUTBOX_RETENTION_MIN, REPO_RETENTION_DAYS, SWEEP_S, BATCH_ROWS, ROUND_S, HELD_BY, MODE, SAVE_FIRST_PASS, SAVED_DAYS];
+pub const KEYS: [&str; 5] = [SPEC_TEXT_MODE, RESULT_RETENTION_MIN, REPO_RETENTION_DAYS, HELD_BY, MODE];
 
 /// Seconds the wall clock may gain on the time that really passed before a round trusts no age.
 const CLOCK_SLACK_S: u64 = 3600;
 /// Seconds a start may lie after the last time this store is known to have seen, before its clock needs a word from outside.
 const START_GAP_S: i64 = 86_400;
 /// The folder under the state root for the list and the saved pass.
-const DIR: &str = "retention";
+pub const DIR: &str = "retention";
 const LIST: &str = "would-remove.tsv";
 const STATE: &str = "state.json";
 const MINUTE_MS: u64 = 60_000;
@@ -111,21 +107,14 @@ const FINISHED: &str = "('SUCCEEDED','FAILED','CANCELLED')";
 pub fn validate(key: &str, v: &Value) -> Result<(), String> {
     let ok = match key {
         HELD_BY => v.as_array().is_some_and(|a| a.iter().all(|p| p.as_str().is_some_and(|p| p.starts_with('/') || p.starts_with("~/")))),
-        SWEEP_S | BATCH_ROWS | ROUND_S | SAVED_DAYS => v.as_u64().is_some_and(|n| n >= 1),
         MODE => matches!(v.as_str(), Some("off" | "count" | "remove")),
         SPEC_TEXT_MODE => matches!(v.as_str(), Some("off" | "count" | "cut" | "restore")),
-        // A note is about 150 bytes.
-        SPEC_TEXT_MIN_BYTES => v.as_u64().is_some_and(|n| n >= 512),
-        SAVE_FIRST_PASS | CLOCK_SYNC => v.is_boolean(),
         _ => v.as_u64().is_some(),
     };
     let want = match key {
         HELD_BY => "a list of paths, each absolute or under ~/",
-        SWEEP_S | BATCH_ROWS | ROUND_S | SAVED_DAYS => "a whole number >= 1",
         MODE => "off, count or remove",
         SPEC_TEXT_MODE => "off, count, cut or restore",
-        SPEC_TEXT_MIN_BYTES => "a whole number >= 512",
-        SAVE_FIRST_PASS | CLOCK_SYNC => "true or false",
         _ => "a whole number >= 0 (0: keep every one)",
     };
     if ok { Ok(()) } else { Err(format!("policy.{key} must be {want}")) }
@@ -176,17 +165,10 @@ struct Policy {
     mode: String,
     spec_mode: String,
     spec_s: i64,
-    spec_min: usize,
-    clock_sync: bool,
     result_s: i64,
     outbox_s: i64,
     repo_s: i64,
-    sweep_ms: u64,
-    batch: usize,
-    round: Duration,
     held_by: Vec<PathBuf>,
-    save: bool,
-    saved_s: i64,
     /// Someone asked for removal in this fabd's own life, so its clock has been looked at. A count asked for is no such word:
     /// it is how one looks.
     set_live: bool,
@@ -210,11 +192,10 @@ pub struct Retention {
 impl Retention {
     /// synced: whether a time source steers this box's clock (fleetd_infra::time::clock_synced).
     pub fn new(config: &FabConfig, store: Arc<Mutex<Box<dyn FabStore>>>, sources: Arc<SourceStore>, synced: fn() -> bool) -> Self {
-        let wait_s = config.extra.get(ROUND_S).and_then(Value::as_u64).unwrap_or(DEFAULT_ROUND_S).max(1);
         Self {
             config: config.clone(), store, sources, last: Mutex::new(String::new()),
             born: (crate::now_ms(), Uptime::now()), trusted: AtomicBool::new(false), synced, packed: Mutex::default(),
-            next_ms: AtomicU64::new(crate::now_ms().saturating_add(wait_s.saturating_mul(1000))),
+            next_ms: AtomicU64::new(crate::now_ms().saturating_add(config.retention.round_s.saturating_mul(1000))),
         }
     }
 
@@ -226,21 +207,14 @@ impl Retention {
         Ok(Policy {
             mode: live(MODE).and_then(Value::as_str).unwrap_or(DEFAULT_MODE).to_owned(),
             spec_mode: live(SPEC_TEXT_MODE).and_then(Value::as_str).unwrap_or(DEFAULT_SPEC_TEXT_MODE).to_owned(),
-            spec_s: seconds(read(SPEC_TEXT_DAYS, DEFAULT_SPEC_TEXT_DAYS), 86_400),
-            spec_min: usize::try_from(read(SPEC_TEXT_MIN_BYTES, DEFAULT_SPEC_TEXT_MIN_BYTES)).unwrap_or(usize::MAX).max(512),
-            clock_sync: live(CLOCK_SYNC).and_then(Value::as_bool).unwrap_or(DEFAULT_CLOCK_SYNC),
+            spec_s: seconds(self.config.retention.spec_text_days, 86_400),
             result_s: seconds(read(RESULT_RETENTION_MIN, DEFAULT_RESULT_RETENTION_MIN), 60),
-            outbox_s: seconds(read(OUTBOX_RETENTION_MIN, DEFAULT_OUTBOX_RETENTION_MIN), 60),
+            outbox_s: seconds(self.config.retention.outbox_min, 60),
             repo_s: seconds(read(REPO_RETENTION_DAYS, DEFAULT_REPO_RETENTION_DAYS), 86_400),
-            sweep_ms: read(SWEEP_S, DEFAULT_SWEEP_S).max(1).saturating_mul(1000),
-            batch: usize::try_from(read(BATCH_ROWS, DEFAULT_BATCH_ROWS)).unwrap_or(usize::MAX).max(1),
-            round: Duration::from_secs(read(ROUND_S, DEFAULT_ROUND_S).max(1)),
             held_by: match live(HELD_BY).and_then(Value::as_array) {
                 Some(paths) => paths.iter().filter_map(Value::as_str).map(crate::route_read::expand_tilde).collect(),
                 None => DEFAULT_HELD_BY.iter().map(|p| crate::route_read::expand_tilde(p)).collect(),
             },
-            save: live(SAVE_FIRST_PASS).and_then(Value::as_bool).unwrap_or(DEFAULT_SAVE_FIRST_PASS),
-            saved_s: seconds(read(SAVED_DAYS, DEFAULT_SAVED_DAYS), 86_400),
             set_live: store.snapshot().settings.get(MODE).and_then(Value::as_str) == Some("remove"),
         })
     }
@@ -269,7 +243,7 @@ impl Retention {
             !was.is_empty() && was != is
         });
         if !changed && self.next_ms.load(Ordering::Relaxed) > now { return; }
-        let mut wait = policy.sweep_ms;
+        let mut wait = self.config.retention.sweep_s.saturating_mul(1000);
         match self.run(&policy, now, stopped) {
             Ok(did) => {
                 if did.more { wait = wait.min(1000); }
@@ -326,8 +300,8 @@ impl Retention {
                 (now - at) / 3600, fleetd_infra::time::epoch_ts(at), fleetd_infra::time::epoch_ts(now))));
         }
         // Within a day it may still be wrong by hours, and only a time source can tell.
-        if policy.clock_sync && !policy.set_live && !(self.synced)() {
-            return Ok(Some(format!("nothing is removed: no time source has set this box's clock ({}) yet; if it is right, set {MODE} to remove (fab settings set), or {CLOCK_SYNC} false on a box that has none",
+        if self.config.retention.clock_sync && !policy.set_live && !(self.synced)() {
+            return Ok(Some(format!("nothing is removed: no time source has set this box's clock ({}) yet; if it is right, set {MODE} to remove (fab settings set)",
                 fleetd_infra::time::epoch_ts(now))));
         }
         self.trusted.store(true, Ordering::Relaxed);
@@ -350,7 +324,7 @@ impl Retention {
         saved.seen(now, policy.mode == "remove")?;
         let counting = policy.mode == "count";
         if counting { did.list = Some(String::from("what\tproject\tname\tlast_used\tbytes\n")); }
-        let end = Instant::now() + policy.round;
+        let end = Instant::now() + Duration::from_secs(self.config.retention.round_s);
         let halted = || stopped() || !self.still(policy);
         // A count holds nobody, and a cut one is no list to judge by.
         let over = || halted() || (!counting && Instant::now() >= end);
@@ -364,14 +338,14 @@ impl Retention {
                 Err(why) => { whole = false; did.kept.push(format!("every result stays, {}", why.message)); }
                 Ok(()) => {
                     let before = now.saturating_sub(policy.result_s);
-                    let swept = self.sweep_result_rows(policy, &mut held, before, &over, &mut saved, &mut did)
+                    let swept = self.sweep_result_rows(&mut held, before, &over, &mut saved, &mut did)
                         .and_then(|going| self.sweep_result_dirs(&mut held, before, &going, &over, &mut did));
                     // The other bounds do not wait for this one.
                     if let Err(e) = swept { whole = false; did.kept.push(format!("the results past their bound stay, {}", e.message)); }
                 }
             }
         }
-        if policy.outbox_s > 0 { self.sweep_outbox(policy, &db, now.saturating_sub(policy.outbox_s), &over, &mut saved, &mut did)?; }
+        if policy.outbox_s > 0 { self.sweep_outbox(&db, now.saturating_sub(policy.outbox_s), &over, &mut saved, &mut did)?; }
         if policy.repo_s > 0 {
             self.sources.retire_repos(now, policy.repo_s, &|project| idle_since(&db, project, now), &over, &mut did);
         }
@@ -385,9 +359,9 @@ impl Retention {
     }
 
     /// Remove the outbox's oldest rows past the bound, but never its newest, which the next one links to.
-    fn sweep_outbox(&self, policy: &Policy, db: &Connection, before: i64, over: &dyn Fn() -> bool, saved: &mut Saved, did: &mut Swept) -> Result<(), FabError> {
+    fn sweep_outbox(&self, db: &Connection, before: i64, over: &dyn Fn() -> bool, saved: &mut Saved, did: &mut Swept) -> Result<(), FabError> {
         let ctx = |e: rusqlite::Error| FabError::internal(format!("retention reads the outbox: {e}"));
-        let some = policy.batch.saturating_mul(SAVE_BATCHES);
+        let some = self.config.retention.batch_rows.saturating_mul(SAVE_BATCHES);
         let mut past = 0i64;
         if did.list.is_some() {
             let mut by: BTreeMap<String, (u64, i64, i64)> = BTreeMap::new();
@@ -423,7 +397,7 @@ impl Retention {
             let Some(through) = rows.last().map(|(seq, _)| *seq) else { return Ok(()) };
             saved.keep(rows.iter().map(|(_, line)| line.as_str()))?;
             while !over() {
-                let gone = self.write(did, |store| store.retire_outbox(before, through, policy.batch))?;
+                let gone = self.write(did, |store| store.retire_outbox(before, through, self.config.retention.batch_rows))?;
                 did.outbox_rows += gone;
                 if gone == 0 { break; }
             }
@@ -443,7 +417,7 @@ impl Retention {
         let key = if !writes { "spec_count" } else if restores { "spec_restore" } else { "spec_cut" };
         // What a cut left to do is no longer known once texts went back, and the other way round.
         if writes { for other in ["spec_count", "spec_restore", "spec_cut"] { if other != key { saved.state.remove(other); } } }
-        let kept = saved.state.get(key).filter(|k| k["min"] == json!(policy.spec_min)).cloned().unwrap_or_default();
+        let kept = saved.state.get(key).filter(|k| k["min"] == json!(SPEC_TEXT_MIN_BYTES)).cloned().unwrap_or_default();
         let whole = |v: &Value| v.as_u64().unwrap_or(0);
         let mut cursor = kept["past"].as_i64().unwrap_or(0);
         let mut saved_past = cursor;
@@ -462,8 +436,8 @@ impl Retention {
                         CASE WHEN s.created_at<?3 AND j.state IN {FINISHED} AND (?4=0 OR length(s.spec)>=?4) THEN s.spec END
                     FROM job_specs s CROSS JOIN jobs j ON j.project_id=s.project_id AND j.job_id=s.job_id
                     WHERE s.rowid>?1 ORDER BY s.rowid LIMIT ?2")).map_err(ctx)?;
-                let least = if restores { 0 } else { i64::try_from(policy.spec_min).unwrap_or(i64::MAX) };
-                let mut got = st.query(params![cursor, i64::try_from(policy.batch).unwrap_or(i64::MAX), before, least]).map_err(ctx)?;
+                let least = if restores { 0 } else { i64::try_from(SPEC_TEXT_MIN_BYTES).unwrap_or(i64::MAX) };
+                let mut got = st.query(params![cursor, i64::try_from(self.config.retention.batch_rows).unwrap_or(i64::MAX), before, least]).map_err(ctx)?;
                 while let Some(r) = got.next().map_err(ctx)? {
                     // Rows go in by time: past the first young one there is no old one.
                     if r.get::<_, i64>(1).map_err(ctx)? >= before { ended = true; break; }
@@ -486,7 +460,7 @@ impl Retention {
                             continue;
                         }
                         was_cut.then(|| (canon_encode(&spec), Vec::new()))
-                    } else { crate::spec_text::cut(&was, policy.spec_min) };
+                    } else { crate::spec_text::cut(&was, SPEC_TEXT_MIN_BYTES) };
                     if !blocked { last_saved = rowid; }
                     let Some((now, texts)) = change else { continue };
                     rows.push(crate::spec_text::Rewrite { project: r.get(2).map_err(ctx)?, job: r.get(3).map_err(ctx)?, was, now, texts });
@@ -515,7 +489,7 @@ impl Retention {
                 did.listed(&["spec texts", project, &format!("{jobs} jobs"), "", &bytes.to_string()]);
             }
         }
-        let now = json!({"min": policy.spec_min, "past": saved_past, "by": by});
+        let now = json!({"min": SPEC_TEXT_MIN_BYTES, "past": saved_past, "by": by});
         if saved.state.get(key) == Some(&now) { return Ok(()); }
         saved.state.insert(key.into(), now);
         saved.write()
@@ -535,7 +509,7 @@ impl Retention {
     }
 
     /// Remove each result row past the bound that no land record holds; the jobs it chose.
-    fn sweep_result_rows(&self, policy: &Policy, held: &mut Held, before: i64, over: &dyn Fn() -> bool, saved: &mut Saved, did: &mut Swept) -> Result<HashSet<String>, FabError> {
+    fn sweep_result_rows(&self, held: &mut Held, before: i64, over: &dyn Fn() -> bool, saved: &mut Saved, did: &mut Swept) -> Result<HashSet<String>, FabError> {
         let db = held.db;
         let ctx = |e: rusqlite::Error| FabError::internal(format!("retention reads the results: {e}"));
         let old: Vec<(String, String, i64)> = {
@@ -544,7 +518,7 @@ impl Retention {
             let rows = st.query_map(params![before], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))).map_err(ctx)?;
             rows.filter(|r| r.as_ref().map_or(true, |(_, job, _)| !held.names.contains(job))).collect::<rusqlite::Result<_>>().map_err(ctx)?
         };
-        for some in old.chunks(policy.batch.saturating_mul(SAVE_BATCHES)) {
+        for some in old.chunks(self.config.retention.batch_rows.saturating_mul(SAVE_BATCHES)) {
             if over() { return Ok(HashSet::new()); }
             if did.list.is_some() {
                 for (project, job, at) in some { did.listed(&["result row", project, job, &fleetd_infra::time::epoch_ts(*at), ""]); }
@@ -563,7 +537,7 @@ impl Retention {
                 saved.keep(lines.iter().map(String::as_str))?;
             }
             let jobs: Vec<(String, String)> = some.iter().map(|(p, j, _)| (p.clone(), j.clone())).collect();
-            for batch in jobs.chunks(policy.batch) {
+            for batch in jobs.chunks(self.config.retention.batch_rows) {
                 if over() { return Ok(HashSet::new()); }
                 held.look()?; // Read here, so the look under the store's lock has little left to read.
                 did.result_rows += self.write(did, |store| store.retire_results(batch, before, &mut |jobs| held.free(jobs)))?;
@@ -679,7 +653,7 @@ impl Saved {
             return Err(FabError::internal(format!("{}: {file} is no saved first pass; nothing is removed", dir.join(STATE).display())));
         }
         let done = state.get("done").and_then(Value::as_bool).unwrap_or(false);
-        Ok(Self { dir, state, save: policy.save && !done && policy.mode == "remove", ends: now.saturating_add(policy.saved_s) })
+        Ok(Self { dir, state, save: !done && policy.mode == "remove", ends: now.saturating_add(SAVED_DAYS * 86_400) })
     }
 
     /// Note a trusted time and, removing, end the saved pass at its date: a count removes nothing, this copy neither.
@@ -724,7 +698,7 @@ impl Saved {
             Some(file) => file,
             None => {
                 let date = fleetd_infra::time::UtcTimestamp::from_unix_parts(self.ends, 0).map(|t| t.format_utc_date())
-                    .ok_or_else(|| FabError::internal(format!("{SAVED_DAYS} names no date; nothing is removed")))?;
+                    .ok_or_else(|| FabError::internal("the saved pass's end is no date; nothing is removed"))?;
                 self.state.insert("file".into(), json!(format!("first-pass-until-{date}.jsonl.gz")));
                 self.state.insert("ends".into(), json!(self.ends));
                 self.state.insert("bytes".into(), json!(0));
@@ -740,7 +714,7 @@ impl Saved {
         let synced = self.state.get("bytes").and_then(Value::as_u64).unwrap_or(0);
         // A file moved away or cut would be filled with zeros up to there, and nothing after them could be read back.
         if out.metadata().map_err(ctx)?.len() < synced {
-            return Err(ctx(std::io::Error::other(format!("it is shorter than the {synced} bytes saved before; put it back, or set {SAVE_FIRST_PASS} false to go on without"))));
+            return Err(ctx(std::io::Error::other(format!("it is shorter than the {synced} bytes saved before; put it back"))));
         }
         out.set_len(synced).map_err(ctx)?;
         let mut gzip = Command::new("gzip").arg("-c").stdin(Stdio::piped()).stdout(out.try_clone().map_err(ctx)?).stderr(Stdio::null()).spawn().map_err(ctx)?;
@@ -900,6 +874,7 @@ fn ids(line: &[u8], into: &mut HashSet<String>) {
     }
 }
 
+/// own-stamp: the retention walk reads a file's own metadata while it lists names
 /// Add every job id (job_ and letters or digits) in the file at path, or in the files under the folder there, but for a file
 /// that has not changed since `seen` noted it; of a log that only grew, the new lines. What it cannot read is an error.
 fn names_in(path: &Path, seen: &mut HashMap<PathBuf, Seen>, packed: &mut Packed, into: &mut HashSet<String>) -> std::io::Result<()> {

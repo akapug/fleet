@@ -23,9 +23,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const SOURCE: &str = "timer:kernel:source:chat-asks";
 pub const TICK_LANES: &str = "timer:kernel:tick:ask-lanes";
@@ -87,24 +86,23 @@ struct Knobs {
 impl Knobs {
     fn of(v: &Map<String, Value>) -> Self {
         let num = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).unwrap_or(d);
-        let words = |k: &str, def: &[&str]| -> BTreeSet<String> {
-            match v.get(k).and_then(Value::as_array) {
-                Some(arr) => arr.iter().filter_map(Value::as_str).map(str::to_lowercase).collect(),
-                None => def.iter().map(|s| (*s).to_owned()).collect(),
-            }
-        };
+        /// Words that close an ask as declined.
+        const DECLINE_WORDS: &[&str] = &["decline", "declined", "declining"];
+        /// Words that close an ask with a ruling/decision.
+        const RULING_WORDS: &[&str] = &[
+            "ruling", "ruled", "decided", "decision", "merged", "adopted", "superseded", "settled",
+        ];
+        const HORIZON_HOURS: f64 = 12.0;
+        const OUTBOUND_HORIZON_HOURS: f64 = 24.0;
         Self {
-            horizon_s: num("bones.asks.horizon_hours", 12.0).max(0.1) * 3600.0,
-            outbound_horizon_s: num("bones.outbound.horizon_hours", 24.0).max(0.1) * 3600.0,
+            horizon_s: HORIZON_HOURS * 3600.0,
+            outbound_horizon_s: OUTBOUND_HORIZON_HOURS * 3600.0,
             window_s: num("bones.asks.first_commit_min", 30.0).max(0.0) * 60.0,
             look_s: num("bones.asks.look_s", 60.0).max(5.0),
-            scan_tail_bytes: num("bones.asks.scan_tail_bytes", 262_144.0).max(1024.0) as u64,
+            scan_tail_bytes: crate::books::ASKS_SCAN_TAIL_BYTES,
             poll_s: num("bones.poll_s", 60.0).max(1.0),
-            decline_words: words("bones.asks.decline_words", &["decline", "declined", "declining"]),
-            ruling_words: words(
-                "bones.asks.ruling_words",
-                &["ruling", "ruled", "decided", "decision", "merged", "adopted", "superseded", "settled"],
-            ),
+            decline_words: DECLINE_WORDS.iter().map(|s| (*s).to_owned()).collect(),
+            ruling_words: RULING_WORDS.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
 }
@@ -957,17 +955,31 @@ impl Body for ChatAsks {
     }
 }
 
+/// The bound on one asks git read: the resident duties' 30 s (rowclock's `GIT_TIMEOUT`, lanefill's and
+/// liveseen's inline bound). The raw `Command` this replaces had none.
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One git read in `repo` through `crate::git::Git`: bounded, routed through the thread's git-bin override
+/// (`with_bin`, which the raw `Command` never saw) and the repository's own files where they answer. The env
+/// is the raw call's — no user config, no optional locks — and a stdin of none, as `Stdio::null()` was.
+fn git_call(repo: &Path, args: &[&str]) -> crate::git::Ran {
+    crate::git::Git { timeout: GIT_TIMEOUT }.call(repo, args, crate::git::How {
+        read: true,
+        env: &[("GIT_CONFIG_GLOBAL", "/dev/null")],
+        ..crate::git::How::default()
+    })
+}
+
 fn git_out(repo: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let ran = git_call(repo, args);
+    ran.ok().then_some(ran.out)
+}
+
+/// git's exit code for one read (`merge-base --is-ancestor` answers 0/1), None when git did not run or was
+/// stopped at the bound (Ran's -1, where a signal's `ExitStatus::code` gave None and no bound existed).
+fn git_code(repo: &Path, args: &[&str]) -> Option<i32> {
+    let code = git_call(repo, args).code;
+    (code >= 0).then_some(code)
 }
 
 fn reflog_first_commit_after(path: &Path, ask_at: f64) -> Option<String> {
@@ -1071,7 +1083,14 @@ impl Body for AskLanded {
         if todo.is_empty() {
             return Outcome::Unchanged;
         }
-        let Some(trunk) = git_out(&self.repo, &["rev-parse", "--verify", "origin/main"]).filter(|s| !s.is_empty()) else {
+        // The trunk and each lane tip resolve from the repository's files first (goal/12): an open ask
+        // re-asked the same (tip, trunk) pair every look_s, and a tip that has not moved answers identically —
+        // `is_ancestor` keeps the verdict by the two commit ids, so only a moved tip or a new trunk re-asks git.
+        // A ref the file reader declines falls back to the rev-parse it replaces.
+        let trunk = fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(&self.repo, "origin/main")
+            .filter(|s| !s.is_empty())
+            .or_else(|| git_out(&self.repo, &["rev-parse", "--verify", "origin/main"]).filter(|s| !s.is_empty()));
+        let Some(trunk) = trunk else {
             return Outcome::Unchanged;
         };
         let mut moved = false;
@@ -1080,10 +1099,22 @@ impl Body for AskLanded {
                 if kind != "branch" {
                     continue;
                 }
-                let tip = git_out(&self.repo, &["rev-parse", "--verify", &format!("refs/heads/{name}")])
-                    .or_else(|| git_out(&self.repo, &["rev-parse", "--verify", &format!("refs/remotes/origin/{name}")]));
+                let tip = ["refs/heads/", "refs/remotes/origin/"]
+                    .iter()
+                    .find_map(|pre| fleetd_infra::revlist_cache::resolve_commit_ref_no_spawn(&self.repo, &format!("{pre}{name}")))
+                    .or_else(|| {
+                        git_out(&self.repo, &["rev-parse", "--verify", &format!("refs/heads/{name}")])
+                            .or_else(|| git_out(&self.repo, &["rev-parse", "--verify", &format!("refs/remotes/origin/{name}")]))
+                    });
                 let Some(tip) = tip.filter(|t| !t.is_empty() && t != &trunk) else { continue };
-                if git_out(&self.repo, &["merge-base", "--is-ancestor", &tip, &trunk]).is_none() {
+                let ancestor = fleetd_infra::revlist_cache::is_ancestor(&self.repo, &tip, &trunk, || {
+                    match git_code(&self.repo, &["merge-base", "--is-ancestor", tip.as_str(), trunk.as_str()]) {
+                        Some(0) => Ok(true),
+                        Some(1) => Ok(false),
+                        _ => Err(()),
+                    }
+                });
+                if !matches!(ancestor, Ok(true)) {
                     continue;
                 }
                 let short = super::short12(&tip);
@@ -1385,14 +1416,12 @@ mod hardening_tests {
         let repo = dir.join("repo");
         std::fs::create_dir_all(&chat).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
-        let ok = Command::new("git")
-            .args(["init", "-q", "-b", "main"])
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "git init failed");
+        let ran = crate::git::Git { timeout: GIT_TIMEOUT }.call(
+            &repo,
+            &["init", "-q", "-b", "main"],
+            crate::git::How { env: &[("GIT_CONFIG_GLOBAL", "/dev/null")], ..crate::git::How::default() },
+        );
+        assert!(ran.ok(), "git init failed: {}", ran.err);
 
         let now = crate::clock::now();
         let ts = crate::clock::iso(now);

@@ -5,8 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os/exec"
-	"path/filepath"
 	"strconv"
 	"testing"
 )
@@ -85,107 +83,6 @@ func TestLandIntentFixDoorCouldNotIsClosedAndTyped(t *testing.T) {
 			})
 			if _, err := key.SignLandIntent(bad); err == nil {
 				t.Fatalf("accepted malformed or open fix_door %v", fixDoor)
-			}
-		})
-	}
-}
-
-func TestLandCostCacheHitProducerClaimsAndSignedBytes(t *testing.T) {
-	root, err := filepath.Abs("../../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The gate interpreter executes the real Python producer statements; empty/missing fixtures refuse, never skip.
-	t.Skip("source-only python producer fixture omitted in public copy")
-	cmd := exec.Command("python3.14", "-c", `import json
-from tests.fleetd.test_land_custody import RetryGrammar
-print(json.dumps([{"field": field, "cost": doc["push"]["cost"]} for field, doc in RetryGrammar().cache_hit_costs()]))`)
-	cmd.Dir = root
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("real producer fixture failed: %v: %s", err, output)
-	}
-	var fixtures []struct {
-		Field string
-		Cost  json.RawMessage
-	}
-	if err := json.Unmarshal(output, &fixtures); err != nil || len(fixtures) != 1 {
-		t.Fatalf("expected the one real nonempty audit producer (the module cone producer is deleted, task/22364): %v: %s",
-			err, output)
-	}
-	key, err := Load(writeKey(t, vectorMaster, vectorPublic))
-	if err != nil {
-		t.Fatal(err)
-	}
-	public, _ := hex.DecodeString(key.Public)
-	for _, fixture := range fixtures {
-		t.Run(fixture.Field, func(t *testing.T) {
-			var cost landCost
-			if err := closedLandValue(fixture.Cost, &cost); err != nil || !cost.valid() {
-				t.Fatalf("refused real cache-hit RUN cost: %v", err)
-			}
-			body := landBody(t, key.Public, func(doc map[string]any) { doc["push"].(map[string]any)["cost"] = fixture.Cost })
-			signed, err := key.SignLandIntent(body)
-			if err != nil {
-				t.Fatal("refused real producer claims:", err)
-			}
-			signature, _ := hex.DecodeString(signed)
-			if !ed25519.Verify(public, body, signature) {
-				t.Fatal("signature changed or stripped producer bytes")
-			}
-		})
-	}
-}
-
-func TestLandCostActualRedBeforeRetryPreservesActorAndBytes(t *testing.T) {
-	root, err := filepath.Abs("../../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Skip("source-only python producer fixture omitted in public copy")
-	cmd := exec.Command("python3.14", "-c", `import json
-from tests.fleetd.test_land_custody import RetryGrammar
-print(json.dumps(RetryGrammar().red_before_retry_cost()))`)
-	cmd.Dir = root
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("actual refused-counter producer failed: %v: %s", err, output)
-	}
-	var fixture struct {
-		Verdict struct {
-			Prior []struct {
-				RC      int `json:"rc"`
-				ZeroRun struct {
-					RedBefore string `json:"red_before"`
-				} `json:"zero_run"`
-			} `json:"prior"`
-		} `json:"verdict"`
-	}
-	if err := json.Unmarshal(output, &fixture); err != nil || len(fixture.Verdict.Prior) != 1 ||
-		fixture.Verdict.Prior[0].RC != 1 || fixture.Verdict.Prior[0].ZeroRun.RedBefore == "" {
-		t.Fatalf("expected actual nonempty refused prior counter: %v: %s", err, output)
-	}
-	key, err := Load(writeKey(t, vectorMaster, vectorPublic))
-	if err != nil {
-		t.Fatal(err)
-	}
-	public, _ := hex.DecodeString(key.Public)
-	for _, lander := range []string{"actor-a", "observer-b"} {
-		t.Run(lander, func(t *testing.T) {
-			body := landBody(t, key.Public, func(doc map[string]any) {
-				doc["actor"].(map[string]any)["name"] = lander
-				push := doc["push"].(map[string]any)
-				push["seat"] = lander
-				push["identity"].(map[string]any)["seat"] = lander
-				push["cost"] = json.RawMessage(output)
-			})
-			signed, err := key.SignLandIntent(body)
-			if err != nil {
-				t.Fatal("refused actual successful retry carrying its earlier red counter:", err)
-			}
-			signature, _ := hex.DecodeString(signed)
-			if !ed25519.Verify(public, body, signature) {
-				t.Fatal("signature must preserve the original actor and all prior red evidence bytes")
 			}
 		})
 	}

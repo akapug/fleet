@@ -1,10 +1,10 @@
 
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{AppendDelta, FileStamp, StatCache};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -54,12 +54,10 @@ const DIR_PROBE_BYTES: usize = 64;
 
 
 struct DirBoundEntry {
-    stamp: FileStamp,
     parsed_end: u64,
     tail_probe: Vec<u8>,
     sessions: HashMap<String, String>,
     trailing: HashMap<String, String>,
-    approx_bytes: u64,
 }
 
 impl DirBoundEntry {
@@ -68,10 +66,10 @@ impl DirBoundEntry {
     }
 }
 
-static DIR_BOUND_CACHE: OnceLock<Mutex<Vec<(PathBuf, DirBoundEntry)>>> = OnceLock::new();
+static DIR_BOUND_CACHE: OnceLock<Mutex<StatCache<PathBuf, DirBoundEntry>>> = OnceLock::new();
 
-fn dir_bound_cache() -> &'static Mutex<Vec<(PathBuf, DirBoundEntry)>> {
-    DIR_BOUND_CACHE.get_or_init(Default::default)
+fn dir_bound_cache() -> &'static Mutex<StatCache<PathBuf, DirBoundEntry>> {
+    DIR_BOUND_CACHE.get_or_init(|| Mutex::new(StatCache::new(DIR_CACHE_CAP)))
 }
 
 pub(crate) fn census() -> Vec<Reading> {
@@ -82,31 +80,22 @@ pub(crate) fn census() -> Vec<Reading> {
     )
     .bound(DIR_CACHE_CAP);
     match DIR_BOUND_CACHE.get() {
-        Some(m) => vec![base.read(m, |r, held| {
-            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
-            r.entries(held.len()).bytes(bytes)
-        })],
+        Some(m) => vec![base.read(m, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64))],
         None => vec![base.entries(0).bytes(0)],
     }
 }
 
-fn approx_dir_bytes(path: &Path, sessions: &HashMap<String, String>, trailing: &HashMap<String, String>) -> u64 {
-    let map_b = |m: &HashMap<String, String>| -> u64 {
-        (m.capacity() * std::mem::size_of::<(String, String)>()) as u64
-            + m.iter().map(|(k, v)| (k.capacity() + v.capacity()) as u64).sum::<u64>()
+fn approx_dir_bytes(path: &Path, sessions: &HashMap<String, String>, trailing: &HashMap<String, String>) -> usize {
+    let map_b = |m: &HashMap<String, String>| -> usize {
+        m.capacity() * std::mem::size_of::<(String, String)>()
+            + m.iter().map(|(k, v)| k.capacity() + v.capacity()).sum::<usize>()
     };
-    (path.as_os_str().len() as u64 + 192)
-        .saturating_add(map_b(sessions))
-        .saturating_add(map_b(trailing))
-}
-
-fn lru_put_dir(vec: &mut Vec<(PathBuf, DirBoundEntry)>, path: PathBuf, entry: DirBoundEntry) {
-    fleetd_infra::filecache::hold_newest(vec, DIR_CACHE_CAP, (path, entry), |a, b| a.0 == b.0);
+    (path.as_os_str().len() + 192).saturating_add(map_b(sessions)).saturating_add(map_b(trailing))
 }
 
 fn evict_dir_bound(path: &Path) {
     if let Some(c) = DIR_BOUND_CACHE.get() {
-        c.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+        c.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
     }
 }
 
@@ -141,94 +130,66 @@ fn cached_latest_bound_seat(path: &Path, session: &str) -> Result<Option<String>
     let stamp = FileStamp::from_meta(&meta);
     let append_candidate = {
         let mut held = dir_bound_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, _)| p == path) {
-            if held[pos].1.stamp == stamp {
-                let ans = held[pos].1.latest(session).map(str::to_owned);
-                fleetd_infra::filecache::touch(&mut held, pos);
-                return Ok(ans);
+        if let Some(e) = held.get_matching(path, &stamp) {
+            return Ok(e.latest(session).map(str::to_owned));
+        }
+        match held.get_entry(path) {
+            Some((&prev_stamp, e))
+                if prev_stamp.dev == stamp.dev
+                    && prev_stamp.ino == stamp.ino
+                    && stamp.len > prev_stamp.len
+                    && e.parsed_end <= stamp.len =>
+            {
+                Some((prev_stamp, e.parsed_end, e.tail_probe.clone(), e.sessions.clone()))
             }
-            let e = &held[pos].1;
-            if e.stamp.dev == stamp.dev && e.stamp.ino == stamp.ino && stamp.len > e.stamp.len && e.parsed_end <= stamp.len {
-                Some((e.stamp, e.parsed_end, e.tail_probe.clone(), e.sessions.clone()))
-            } else {
-                held.remove(pos);
+            Some(_) => {
+                held.remove(path);
                 None
             }
-        } else {
-            None
+            None => None,
         }
     };
 
     if let Some((prev_stamp, prev_end, prev_probe, mut sessions)) = append_candidate {
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        let mut fh = match open_no_follow(path, &mut opts, true) {
-            Ok(f) => f,
+        match fleetd_infra::filecache::read_append_delta(path, prev_stamp, prev_end, &prev_probe) {
+            Ok(AppendDelta::Delta { buf, probe_len, stamp: after_stamp, .. }) => {
+                let appended = &buf[probe_len..];
+                let delta_end = appended.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
+                if delta_end > 0 {
+                    fold_bind_lines(&appended[..delta_end], &mut sessions);
+                }
+                let mut trailing = HashMap::new();
+                if delta_end < appended.len() {
+                    fold_bind_lines(&appended[delta_end..], &mut trailing);
+                }
+                let (new_end, new_probe) = if delta_end > 0 {
+                    let consumed = probe_len + delta_end;
+                    let keep = DIR_PROBE_BYTES.min(consumed);
+                    (prev_end + delta_end as u64, buf[consumed - keep..consumed].to_vec())
+                } else {
+                    (prev_end, prev_probe)
+                };
+                let ans = trailing.get(session).or_else(|| sessions.get(session)).cloned();
+                let approx = approx_dir_bytes(path, &sessions, &trailing);
+                dir_bound_cache().lock().unwrap_or_else(|e| e.into_inner()).put(
+                    path.to_path_buf(),
+                    after_stamp,
+                    DirBoundEntry { parsed_end: new_end, tail_probe: new_probe, sessions, trailing },
+                    approx,
+                );
+                return Ok(ans);
+            }
+            Ok(AppendDelta::Fallback) => {
+                dir_bound_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|p, s, _| p != path || *s != prev_stamp);
+            }
             Err(e) => {
                 evict_dir_bound(path);
                 return Err(format!("read directives {}: {e}", path.display()));
             }
-        };
-        if let Ok(fmeta) = fh.metadata() {
-            let probe_len = prev_probe.len();
-            if fmeta.is_file()
-                && fmeta.dev() == prev_stamp.dev
-                && fmeta.ino() == prev_stamp.ino
-                && fmeta.len() >= prev_end
-            {
-                if let Some(read_start) = prev_end.checked_sub(probe_len as u64) {
-                    let delta_total = fmeta.len().saturating_sub(read_start);
-                    if let Ok(need) = usize::try_from(delta_total) {
-                        let mut buf = Vec::with_capacity(need);
-                        if fh.seek(SeekFrom::Start(read_start)).is_ok()
-                            && (&mut fh).take(delta_total).read_to_end(&mut buf).is_ok()
-                            && buf.len() == need
-                            && &buf[..probe_len] == prev_probe.as_slice()
-                        {
-                            let appended = &buf[probe_len..];
-                            let delta_end = appended.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
-                            if delta_end > 0 {
-                                fold_bind_lines(&appended[..delta_end], &mut sessions);
-                            }
-                            let mut trailing = HashMap::new();
-                            if delta_end < appended.len() {
-                                fold_bind_lines(&appended[delta_end..], &mut trailing);
-                            }
-                            let (new_end, new_probe) = if delta_end > 0 {
-                                let consumed = probe_len + delta_end;
-                                let keep = DIR_PROBE_BYTES.min(consumed);
-                                (prev_end + delta_end as u64, buf[consumed - keep..consumed].to_vec())
-                            } else {
-                                (prev_end, prev_probe)
-                            };
-                            let ans = trailing.get(session).or_else(|| sessions.get(session)).cloned();
-                            let after_stamp = FileStamp::from_meta(&fmeta);
-                            if fs::symlink_metadata(path)
-                                .is_ok_and(|m| m.file_type().is_file() && FileStamp::from_meta(&m) == after_stamp)
-                            {
-                                let approx = approx_dir_bytes(path, &sessions, &trailing);
-                                let mut held = dir_bound_cache().lock().unwrap_or_else(|e| e.into_inner());
-                                lru_put_dir(
-                                    &mut held,
-                                    path.to_path_buf(),
-                                    DirBoundEntry {
-                                        stamp: after_stamp,
-                                        parsed_end: new_end,
-                                        tail_probe: new_probe,
-                                        sessions,
-                                        trailing,
-                                        approx_bytes: approx,
-                                    },
-                                );
-                            }
-                            return Ok(ans);
-                        }
-                    }
-                }
-            }
         }
-        let mut held = dir_bound_cache().lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|(p, e)| p != path || e.stamp != prev_stamp);
     }
 
     let bytes = read_regular(path)
@@ -246,25 +207,16 @@ fn cached_latest_bound_seat(path: &Path, session: &str) -> Result<Option<String>
         fold_bind_lines(&bytes[end..], &mut trailing);
     }
     let ans = trailing.get(session).or_else(|| sessions.get(session)).cloned();
-    if let Ok(post) = fs::symlink_metadata(path) {
-        if post.file_type().is_file() && FileStamp::from_meta(&post) == stamp {
-            let keep = DIR_PROBE_BYTES.min(end);
-            let tail_probe = bytes[end - keep..end].to_vec();
-            let approx = approx_dir_bytes(path, &sessions, &trailing);
-            let mut held = dir_bound_cache().lock().unwrap_or_else(|e| e.into_inner());
-            lru_put_dir(
-                &mut held,
-                path.to_path_buf(),
-                DirBoundEntry {
-                    stamp,
-                    parsed_end: end as u64,
-                    tail_probe,
-                    sessions,
-                    trailing,
-                    approx_bytes: approx,
-                },
-            );
-        }
+    if FileStamp::of_file(path) == Some(stamp) {
+        let keep = DIR_PROBE_BYTES.min(end);
+        let tail_probe = bytes[end - keep..end].to_vec();
+        let approx = approx_dir_bytes(path, &sessions, &trailing);
+        dir_bound_cache().lock().unwrap_or_else(|e| e.into_inner()).put(
+            path.to_path_buf(),
+            stamp,
+            DirBoundEntry { parsed_end: end as u64, tail_probe, sessions, trailing },
+            approx,
+        );
     }
     Ok(ans)
 }
@@ -323,24 +275,28 @@ pub fn bind(
         if post.is_file() {
             let new_stamp = FileStamp::from_meta(&post);
             let mut held = dir_bound_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = held.iter().position(|(p, _)| p == &path) {
-                let can_advance = held[pos].1.stamp.dev == new_stamp.dev
-                    && held[pos].1.stamp.ino == new_stamp.ino
-                    && held[pos].1.parsed_end == held[pos].1.stamp.len
-                    && new_stamp.len == held[pos].1.stamp.len.saturating_add(line.len() as u64);
-                if can_advance {
-                    let entry = &mut held[pos].1;
-                    entry.sessions.insert(session.to_string(), seat.to_string());
-                    entry.trailing.clear();
-                    entry.parsed_end = new_stamp.len;
-                    let mut combined_tail = Vec::with_capacity(entry.tail_probe.len() + line.len());
-                    combined_tail.extend_from_slice(&entry.tail_probe);
-                    combined_tail.extend_from_slice(line.as_bytes());
-                    let keep = DIR_PROBE_BYTES.min(combined_tail.len());
-                    entry.tail_probe = combined_tail[combined_tail.len() - keep..].to_vec();
-                    entry.stamp = new_stamp;
-                    entry.approx_bytes = approx_dir_bytes(&path, &entry.sessions, &entry.trailing);
-                }
+            let advance = held.get_entry(&path).and_then(|(&prev_stamp, e)| {
+                let ok = prev_stamp.dev == new_stamp.dev
+                    && prev_stamp.ino == new_stamp.ino
+                    && e.parsed_end == prev_stamp.len
+                    && new_stamp.len == prev_stamp.len.saturating_add(line.len() as u64);
+                ok.then(|| (e.sessions.clone(), e.tail_probe.clone()))
+            });
+            if let Some((mut sessions, prev_tail)) = advance {
+                sessions.insert(session.to_string(), seat.to_string());
+                let trailing = HashMap::new();
+                let mut combined_tail = Vec::with_capacity(prev_tail.len() + line.len());
+                combined_tail.extend_from_slice(&prev_tail);
+                combined_tail.extend_from_slice(line.as_bytes());
+                let keep = DIR_PROBE_BYTES.min(combined_tail.len());
+                let tail_probe = combined_tail[combined_tail.len() - keep..].to_vec();
+                let approx = approx_dir_bytes(&path, &sessions, &trailing);
+                held.put(
+                    path.clone(),
+                    new_stamp,
+                    DirBoundEntry { parsed_end: new_stamp.len, tail_probe, sessions, trailing },
+                    approx,
+                );
             }
         }
     }

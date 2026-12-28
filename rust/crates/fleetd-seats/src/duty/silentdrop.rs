@@ -14,8 +14,6 @@ type Finding = Map<String, Value>;
 /// A delivery of one alert row: Ok(true) when the chat post landed, Ok(false) when it returned no receipt, Err on a failed post.
 pub type DropPoster = Arc<dyn Fn(&Finding) -> Result<bool, String> + Send + Sync>;
 
-fn num_of(v: Option<&Value>, default: f64) -> f64 { v.and_then(Value::as_f64).unwrap_or(default) }
-
 fn int_of(v: Option<&Value>, default: i64) -> i64 {
     match v {
         Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(default),
@@ -70,12 +68,23 @@ fn read_tail(seat: &str, record: &Map<String, Value>, census: &crate::census::Ce
     Ok((session, transcript, family, lines, mtime))
 }
 
+/// Recent alert window (seconds) for silent-drop transcript scanning.
+const DROP_RECENT_S: f64 = 1200.0;
+/// Trailing transcript lines inspected by the silent-drop detector.
+const DROP_RECENT_LINES: usize = 400;
+/// Lines after an empty completion checked for the no-visible-output nudge.
+const DROP_LOOKAHEAD: usize = 8;
+/// Cooldown (seconds) between delivered silent-drop alerts per seat.
+const DROP_LATCH_S: f64 = 900.0;
+/// Number of drop instants retained across alert episodes in silent_drop.json.
+const DROP_INSTANTS_KEPT: i64 = 10;
+
 fn scan(duty: &SeatsDuty, seats: &[String], settings: &Map<String, Value>, now: f64, census: &crate::census::Census) -> (Vec<Finding>, Vec<Value>) {
     let mut found = Vec::new();
     let mut blind = Vec::new();
-    let recent = num_of(settings.get("seats.drop_recent_s"), 1200.0);
-    let count = int_of(settings.get("seats.drop_recent_lines"), 400).max(0) as usize;
-    let lookahead = int_of(settings.get("seats.drop_lookahead"), 8).max(0) as usize;
+    let recent = DROP_RECENT_S;
+    let count = DROP_RECENT_LINES;
+    let lookahead = DROP_LOOKAHEAD;
     let limit = int_of(settings.get("seats.transcript_tail_bytes"), 262_144).max(1) as u64;
     let reg = duty.register();
     for seat in seats {
@@ -204,8 +213,8 @@ fn check(
     let path = duty.global_dir.join(".state").join("silent_drop.json");
     let census = duty.walk_census();
     let (mut findings, blind) = scan(duty, seats, settings, now, &census);
-    let latch_s = num_of(settings.get("seats.drop_latch_s"), 900.0);
-    let kept = int_of(settings.get("seats.drop_instants_kept"), 10);
+    let latch_s = DROP_LATCH_S;
+    let kept = DROP_INSTANTS_KEPT;
     let mut notes: Vec<String> = Vec::new();
     let alerted = if dry {
         let mut state = load_latch(&path)?;

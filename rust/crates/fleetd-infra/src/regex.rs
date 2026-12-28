@@ -6,6 +6,26 @@ pub use regex_lite::{Captures, Regex};
 /// the `[ & ~ --` this engine would read as nested classes or set operations are literals, as in Python. -> the regex, or
 /// why not.
 pub fn python(pattern: &str) -> Result<Regex, String> {
+    const CACHE_CAP: usize = 256;
+    const MAX_CACHED_LEN: usize = 1024;
+    static CACHE: std::sync::Mutex<Vec<(String, Regex)>> = std::sync::Mutex::new(Vec::new());
+    if pattern.len() <= MAX_CACHED_LEN {
+        let mut held = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, _)| p == pattern) {
+            let rx = held[pos].1.clone();
+            crate::filecache::touch(&mut held, pos);
+            return Ok(rx);
+        }
+    }
+    let rx = compile_python(pattern)?;
+    if pattern.len() <= MAX_CACHED_LEN {
+        let mut held = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::filecache::hold_newest(&mut held, CACHE_CAP, (pattern.to_owned(), rx.clone()), |a, b| a.0 == b.0);
+    }
+    Ok(rx)
+}
+
+fn compile_python(pattern: &str) -> Result<Regex, String> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len());
     let (mut i, mut class) = (0, false);

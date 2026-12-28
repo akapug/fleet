@@ -35,6 +35,18 @@ export interface Facts {
    * command, so a rule that judged `command` alone would see every file write as an empty call.
    */
   readonly target: string | null;
+  /**
+   * The guards the owner turned down (`judge.guard_modes`), by the id the ledger counts them by (`file-write`,
+   * `file-write/destructive-git`). Absent while he turned none down. A rule that joins several holds in one refusal
+   * answers each of these by itself, first, so that its words ride no hold that stands.
+   */
+  readonly turned_down?: readonly string[];
+  /**
+   * Those of them this call was already refused by, and the refusals the turn he directs lets through
+   * (`hooks.owner_turn_pass_kinds`): the rule is asked again and answers as if they had passed, so that none hides
+   * another behind it. Absent the first time a rule is asked.
+   */
+  readonly passed_over?: readonly string[];
 }
 
 /** One word of a shell command, quotes gone. `dynamic` means the shell has yet to expand it. `glob` is an unquoted `*`,
@@ -78,7 +90,8 @@ export interface ShellCommand {
   readonly cwd_unsettled: boolean;
   /** Every directory it may run in, whichever earlier literal cd failed and whichever branch ran: a subshell's or a
    *  pipeline's cd ends with it, so `(cd /home) && rg x .` never names /home. Empty when that cannot be said (a cd to an
-   *  expansion before it, a cd in its loop, a function, a case, pushd, source, eval, env -C). A rule reads it alone, also
+   *  expansion before it, a cd in its loop, a function, a case, pushd, source, eval, env -C at or before it, or in its
+   *  loop or branch; past an open quote no command has one). A rule reads it alone, also
    *  under `ShellRead.cwd_unsettled`, and judges the worst of them; empty means every relative path is unknown. */
   readonly cwds: readonly string[];
   /** With more than one of `cwds`: the one it runs in when every cd before it ran, then every other directory a cd before
@@ -92,6 +105,9 @@ export interface ShellCommand {
   /** True when `cwd_unknown_cd` came from a `cd` without `&&`, so a failed `cd` may leave the command in the
    *  starting folder. */
   readonly cwd_unknown_may_stay?: boolean;
+  /** Of a `git`: each argument that spells a folder the text made itself (`"$d"` after `d=$(mktemp -d /named/x.XXXXXX)`, set once
+   *  and surely), to that folder and the one that must be there for `mktemp` to have made it. */
+  readonly made_dirs?: { readonly [word: string]: readonly [string, string] };
   /** The wrapper programs it ran under (`env`, `sudo`, `timeout`, ...), outermost first. */
   readonly wrapped: readonly string[];
   /** [text, delimiter was quoted] of the here document it reads; null when none. */
@@ -400,7 +416,7 @@ export interface FactTable {
   /** `hosts.sends()`, `hosts.texts()`, `hosts.submits()` and `hosts.targets()` over every pane host: the spelling tables a
    *  send is recognised by. The host builds it from the adapters; the rule reads no module. STUB until the facts lane. */
   "pane.tables": { args: []; answer: PaneTables };
-  /** Whether the box holds exactly this seat's own unsent text, sent inside `pane.custody_window_s`; never a paste placeholder,
+  /** Whether the box holds exactly this seat's own unsent text, sent inside the 300 s custody window; never a paste placeholder,
    *  and never in a Claude Code pane, where the rule asks only once a person was seen typing. */
   "pane.custody": { args: [seat: string, handle: string, draft: string]; answer: boolean };
   "seat.sessions": { args: []; answer: readonly string[] };
@@ -412,7 +428,13 @@ export interface FactTable {
   "seat.holder": { args: [handle: string]; answer: string | null };
   "seat.fresh_start_drain": {
     args: [seat: string];
-    answer: { readonly state: "draining" | "expired"; readonly why: string; readonly since: number | null; readonly bound_h: number } | null;
+    answer: {
+      readonly state: "draining" | "expired";
+      readonly why: string;
+      readonly since: number | null;
+      readonly since_iso?: string | null;
+      readonly bound_h: number;
+    } | null;
   };
   /** Whose this UserPromptSubmit prompt is, by what the hook can know as it runs: "owner" (its written transcript record
    * proves the owner's), "typed" (typed at the pane, no machine stamp or frame, record not yet written: the usual case at
@@ -534,9 +556,9 @@ export interface FactTable {
    */
   "quote.key": { args: [sentence: string]; answer: string };
   /** `state_claim`'s read of the system at the act: whether `subject` holds `read` (`live`, `landed`, `assigned`,
-   *  `exists`, `stuck` — the seats duty's last computed verdict for a seat, fresh within state_claim.stuck_fresh_s),
-   *  `object` the seat an `assigned` read names or null, `paths` the file paths the claim's sentence names
-   *  (the checkouts a git read may resolve in beside the cwd's) when it names any (`state_claim.rs`). */
+   *  `exists`, `stuck`, `task_state`, `owner_cards`), `object` the seat/state/window the read names or null, `paths`
+   *  the file paths the claim's sentence names (the checkouts a git read may resolve in beside the cwd's) when it
+   *  names any (`state_claim.rs`). */
   "state.read": {
     args: [{ readonly read: string; readonly subject: string; readonly object: string | null; readonly paths?: readonly string[] }];
     answer: StateRead;
@@ -604,22 +626,10 @@ export interface FactTable {
   /** `subagents.live(payload, enough=...)`: the session's live subagents (null when the census did not read), and the
    * `why` and `parts` it filled in. */
   "subagents.live": { args: [{ readonly enough: number | null }]; answer: LiveCensus };
-  /** `planpace.pace(seat)`: the seat's fair-share entry while it is paced, else null. */
-  "planpace.pace": { args: [seat: string]; answer: Json };
   /** `proxyanswers.qualified_width_bound()`: S5's reached-seat short window is bound in this resident. */
   "proxy.qualified_width_bound": { args: []; answer: boolean };
   /** `subagent_cap.qualification_limit_and_source(seat)`: the S5 cap and its evidence, or the exception it raised. */
   "subagent_cap.qualification": { args: [seat: string]; answer: Qualification };
-  /** `planpace.reading(seat)`: the plan's reading for the seat's family. */
-  "planpace.reading": { args: [seat: string]; answer: Json };
-  /** `planpace.line(reading)`: the sentence a held spawn reads, or null when nothing holds. */
-  "planpace.line": { args: [reading: Json]; answer: string | null };
-  /** `planpace.summary(reading)`: builders, target, calls, 429s and share per family, for a person. */
-  "planpace.summary": { args: [reading: Json]; answer: string };
-  /** `planpace._tokens(reading)`: the token axes' clause. */
-  "planpace.tokens": { args: [reading: Json]; answer: string };
-  /** `planpace.error_pressure(own, tokens)`: the family's errors coincide with its own token-limit pressure. */
-  "planpace.error_pressure": { args: [{ readonly own: Json; readonly tokens: Json }]; answer: boolean };
   /** The stack's verdict off the sensors' board (`stack.from_board(sensors.current(), now)`): null where it gives none. */
   "stack.board": { args: []; answer: StackRead | null };
   /** The stack's verdict from the kernel under its lock (`stack.current(wait_s)`): null where it gives none. */
@@ -734,6 +744,10 @@ export interface FactTable {
   /** The complete transcript lines past the subagent echo's cursor (`saecho._sweep`) that may hold an owner text, or the
    *  reader's deferral when the cursor cannot be read. */
   "saecho.pending": { args: [chat_dir: string]; answer: { readonly lines: number } | { readonly not_moved: string } };
+  /** Whether a helper-to-helper row of `seat`'s lane waits, un-seen, for helper `agent` (`chatdelivery.rs` reader over
+   *  `fleetd_chat::boundary::helper_line_waits`): the one read that keeps a helper's own call deferred to the boundary
+   *  pass, which is what says such a row. `false` for every call where no row waits, so no pass runs for it. */
+  "chatdelivery.helper_line": { args: [{ seat: string; agent: string }]; answer: { readonly waits: boolean } };
   /*
    * EVERY READER HERE IS A PURE READ. The guard's writes — the trap script, the pending row, the settle — are EFFECTS,
    * not reads (meld-1795669827, `rules/ts/hub_cost.ts` NOT HOSTABLE header). A rule can be deferred or retried, so work
@@ -745,8 +759,8 @@ export interface FactTable {
    * but its event must not be flipped live until each reads from Rust.
   */
   /** `hubcost.on_the_hub(call.environ)`: whether this box is the hub the guard judges a call on, or `not_moved`
-   * when `hub_compute.scope` or the node registry is absent/ambiguous. */
-  "hubcost.env": { args: []; answer: { readonly on_the_hub: boolean } | { readonly not_moved: string } };
+   * when `hub_compute.scope` or the node registry is absent/ambiguous. `as_typed`: the answer may not change the command. */
+  "hubcost.env": { args: []; answer: ({ readonly on_the_hub: boolean } | { readonly not_moved: string }) & { readonly as_typed?: boolean } };
   /** Whether `<state>/.state/hub-cost/<tool_use_id>` (or `.k`/`.stop`) exists on disk, read BEFORE the PostToolUse
    * verdict so a live trap defers cleanly to Python rather than failing in the After-phase effect sink. */
   "hubcost.live_trap": { args: [{ readonly tool_use_id: string | null }]; answer: { readonly live: boolean } | { readonly not_moved: string } };
@@ -786,8 +800,6 @@ export interface FactTable {
   "hubcost.conf": { args: []; answer: { readonly heavy_cpu_s: number; readonly background_wall_s: number } };
   /** `hubcost._host(commands, call.cwd, said, ...)`: the transport program the WHOLE call runs, or null. */
   "hubcost.host": { args: []; answer: string | null };
-  /** `call.owed_sources["node_needs"](root, needs) is True`: whether a bound reader attests this node path. */
-  "hubcost.node_needs": { args: [{ readonly root: string; readonly needs: NodeNeeds }]; answer: boolean };
   /** `hubcost.trap_plan(tool_use_id, loop, declared)`: this call's trap PLAN — the prefix text the call runs ahead of
    * it, and the wrapper script's path and text — computed from inputs alone (a pure function). Writing the script and
    * making its fifo is an EFFECT the verdict declares once final, never this reader (NOT HOSTABLE, meld-1795669827). An
@@ -1160,6 +1172,8 @@ export type StopReplyData =
       readonly max_chars: number;
       readonly rank_multi: boolean;
       readonly latched_digest: string | null;
+      readonly latched_trigger?: string | null;
+      readonly latched_counted?: boolean;
       readonly reply_digest: string;
       readonly latch_path: string | null;
     };
@@ -1404,11 +1418,9 @@ export type Verdict =
  */
 export interface EffectTable {
   record_event: { readonly name: string };
-  bind_session: { readonly seat: string; readonly session: string };
   set_counter: { readonly counter: string; readonly session: string; readonly expect: number; readonly value: number };
   reset_counter: { readonly counter: string; readonly session: string };
   consume_note: { readonly seat: string; readonly ids: readonly string[] };
-  join_seat: { readonly seat: string; readonly session: string };
   mark_scope_note: { readonly session: string; readonly agent: string | null; readonly steer: string };
   offer_drop: { readonly seat: string };
   set_state: { readonly rule: string; readonly session: string | null; readonly agent: string | null; readonly expect: number; readonly value: Json };
@@ -1422,8 +1434,7 @@ export interface EffectTable {
   touch_seen: { readonly path: string };
   saecho_sweep: { readonly agent_id: string; readonly chat_dir: string; readonly session_id: Json; readonly transcript_path: string | null; readonly agent_transcript_path: string | null; readonly seat: string };
   subagent_tombstone: { readonly session: string; readonly agent: string; readonly chat_dir: string };
-  stopreply_latch: { readonly path: string; readonly digest: string };
-  directives_bind: { readonly seat: string; readonly session: string; readonly home: string | null };
+  stopreply_latch: { readonly path: string; readonly digest: string; readonly trigger?: string; readonly counted?: boolean };
   hooktext_teach: { readonly session: string; readonly kind: string; readonly home: string | null };
   mood_ask_mark: { readonly state_dir: string; readonly seat: string; readonly now: Json };
   mood_blocker_write: { readonly seat: string; readonly blocker: string };
@@ -1438,12 +1449,11 @@ export interface EffectTable {
   consume_nag: { readonly session: string; readonly dev: number; readonly ino: number; readonly size: number; readonly mtime_ns: number };
   commit_skill_receipt: { readonly session: string; readonly identity: string; readonly skills: readonly string[] };
   /** `friction.record(guard, reason, session=, facts=)`: one friction ledger row; the host mints its id, stamp and seat. */
-  friction_record: { readonly guard: string; readonly reason: string; readonly session: string | null; readonly facts: Json };
+  friction_record: { readonly guard: string; readonly reason: string; readonly session: string | null; readonly facts: Json; readonly kind?: string };
   /** `pkill_pattern._intent(text, session)`: one line appended to the fleet intent log (`home.intent_log_file` under the
    *  fleet global dir), `<time in clock.zone> <seat>: <text>`; the host stamps the time and reads the seat as
    *  `friction_record` does. */
   intent_append: { readonly text: string; readonly session: string | null };
-  prompt_census_record: { readonly text: string };
   keeper_nag_mark: { readonly seat: string; readonly session: string; readonly count: number };
   /** `panecustody.record(seat, pane, text)`: a send typed `text` into `pane` and left the Enter to a later call. Written
    *  with the call's verdict, and only when the whole call is allowed; so is the spend. */
@@ -1484,6 +1494,13 @@ export interface RungDescriptor {
   readonly facts: readonly string[];
   /** The effect ops its verdicts may carry. An op the host does not declare fails the load. */
   readonly effects?: readonly EffectOp[];
+  /** What really happened (the incident/case that motivated a new refusing guard). */
+  readonly case?: string;
+  /** End date (`YYYY-MM-DD` or RFC3339 UTC instant) after which a new guard refuses no more and reports its count once. */
+  readonly ends?: string;
+  /** Lifecycle mode for a guard carrying `ends`: `"note"` (default when omitted) starts as a note and counts hits;
+   *  `"refuse"` enforces refusals until `ends`. */
+  readonly mode?: "note" | "refuse";
 }
 
 /** What a rule file must export. `fleetd/hooks/rules/ts/*.ts` are checked against this in tests/parity. */
@@ -1521,12 +1538,6 @@ export interface KeyedCommand {
  *  (`fleetd-infra/src/shell/model.rs:710`) answers all five of `shellread.Word`'s flags, `literal_prefix` among them,
  *  so a `hubcost.commands` word carries every flag [`ShellReadWord`] declares. */
 export interface KeyedWord extends ShellReadWord {}
-
-/** `needs_remedy`'s two name lists, as `hub_cost.needs` declares them. */
-export interface NodeNeeds {
-  readonly secrets: readonly string[];
-  readonly state: readonly string[];
-}
 
 /**
  * One call's trap plan (`hubcost.trap_plan`): the prefix `bash <script> ` the call runs ahead of it, and the wrapper

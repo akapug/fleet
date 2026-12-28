@@ -1,13 +1,13 @@
 //! Bare source store and content-addressed input blob store with ranged `.part` upload resume and LRU eviction.
 
 use crate::{now_ms, ErrorCode, FabError};
-use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
+use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex, Sha256Running};
 use fleetd_infra::fs::{EntryStat, HeldDirectory, is_symlink_error, open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
@@ -34,13 +34,13 @@ fn sweep_dead_uploads(bare: &Path) {
 }
 
 fn compact_later(bare: &Path, git_exe: &str, max_packs: usize) {
-    if fleetd_infra::gitstore::pack_count(bare) <= max_packs {
+    if !fleetd_infra::gitstore::compact_due(bare, max_packs) {
         return;
     }
     let (store, git) = (bare.to_path_buf(), git_exe.to_owned());
     let spawned = std::thread::Builder::new().name("source-compact".into()).spawn(move || {
         fleetd_infra::isolation::background();
-        if let Err(err) = fleetd_infra::gitstore::compact_store(&store, &git, max_packs, SOURCE_COMPACT_TIMEOUT) {
+        if let Err(err) = fleetd_infra::gitstore::compact_store(&store, &git, max_packs, SOURCE_COMPACT_TIMEOUT, SOURCE_GIT_TIMEOUT) {
             eprintln!("fabd: rolling up {}'s packs failed: {err}", store.display());
         }
     });
@@ -106,7 +106,8 @@ fn resolve_input_link<'a>(
     Ok(at)
 }
 
-fn validate_input_links<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>) -> Result<(), FabError> {
+/// Check the whole DATA tree at intake and again before materializing either a manifest or a tar.
+pub(crate) fn validate_input_links<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>) -> Result<(), FabError> {
     let mut tree: BTreeMap<&'a str, (&'a str, Option<&'a str>)> = BTreeMap::new();
     for (raw_name, kind, target) in entries {
         let name = raw_name.trim_end_matches('/');
@@ -229,7 +230,7 @@ fn validate_input_manifest(raw: &[u8], max_bytes: u64) -> Result<BTreeMap<String
         return Err(FabError::new(
             ErrorCode::TooLarge,
             format!(
-                "manifest total bytes {total} exceeds cap {max_bytes} (setting input.max_bytes). Send smaller --input folders in jobs of their own, or name data the node holds already"
+                "manifest total bytes {total} exceeds the cap of one input, {max_bytes}. Send smaller --input folders in jobs of their own, or name data the node holds already"
             ),
         ));
     }
@@ -266,9 +267,39 @@ const MANIFEST_SWEEP_EVERY_MS: u64 = 3_600_000;
 #[derive(Debug, Default)]
 struct PendingInputs {
     entries: BTreeMap<(String, String), usize>,
+    /// Inputs currently being dropped (`(project, digest)` plus any manifest leaf blobs):
+    /// blocks concurrent `hold_input_for_submit` and duplicate `input.drop` until `DropInputGuard` drops.
+    dropping: BTreeSet<(String, String)>,
+    /// Node-level digests (blobs/tars) currently being deleted across remote nodes (refcounted).
+    dropping_node_digests: BTreeMap<String, usize>,
     // Change on each acquisition, even when the same input is acquired twice; otherwise an
     // admission could come and go while eviction is using an earlier live-job snapshot.
     revision: u64,
+}
+
+#[must_use = "keep the drop guard until remote node drops and hub unlink finish"]
+#[derive(Debug)]
+pub struct DropInputGuard<'a> {
+    pending: &'a Mutex<PendingInputs>,
+    keys: Vec<(String, String)>,
+    node_digests: Vec<String>,
+}
+
+impl Drop for DropInputGuard<'_> {
+    fn drop(&mut self) {
+        let Ok(mut pending) = self.pending.lock() else { return };
+        for k in &self.keys {
+            pending.dropping.remove(k);
+        }
+        for d in &self.node_digests {
+            if let Some(count) = pending.dropping_node_digests.get_mut(d) {
+                *count -= 1;
+                if *count == 0 {
+                    pending.dropping_node_digests.remove(d);
+                }
+            }
+        }
+    }
 }
 
 /// Keeps input data available from before validation until submit publishes or refuses.
@@ -309,6 +340,7 @@ pub struct SourceStore {
     repos_dir: PathBuf,
     inputs_dir: PathBuf,
     store_max_bytes: u64,
+    /// The cap of one input: one blob or tar, or the total file bytes of a manifest before deduplication.
     input_max_bytes: u64,
     retention_ms: u64,
     /// input.store_min_free_gb, in bytes: an upload first evicts what no live job holds to keep the inputs' disk at least
@@ -362,6 +394,8 @@ impl SourceStore {
         })
     }
 
+    /// The cap of one input, input.retention_min, and input.store_min_free_gb (FabConfig input_max_bytes,
+    /// input_retention_min, input_store_min_free_gb).
     pub fn with_input_limits(mut self, input_max_bytes: u64, retention_min: u64, store_min_free_gb: u64) -> Self {
         self.input_max_bytes = input_max_bytes;
         self.retention_ms = retention_min.saturating_mul(60_000);
@@ -382,6 +416,8 @@ impl SourceStore {
         self
     }
 
+    /// Index the store's blobs by mtime, or by a later use recorded in an older release's index.
+    /// follows a link or leaves the mount. A directory that does not list is named and its blobs wait for a use or a restart.
     fn index_of(inputs_dir: &Path) -> LruIndex {
         let mut index = LruIndex::default();
         let now = now_ms();
@@ -405,8 +441,6 @@ impl SourceStore {
         for project in root.read_dir()? {
             let project = project?.file_name();
             let Some(project) = project.to_str().filter(|p| Self::sanitize_segment(p).is_ok()) else { continue };
-            // Unlink considers every layout of a digest together. Do not publish a partial
-            // project whose other layout could contain a more recently used copy.
             let mut listed = LruIndex::default();
             let read = Self::child_dir(&root, project, &base).and_then(|dir| dir.map_or(Ok(()), |dir| Self::index_project(project, dir, &base, now, &mut listed)));
             match read {
@@ -418,31 +452,20 @@ impl SourceStore {
     }
 
     fn index_project(project: &str, dir: HeldDirectory, base: &EntryStat, now: u64, index: &mut LruIndex) -> std::io::Result<()> {
-        let mut layouts = Vec::new();
-        if let Some(blobs) = Self::child_dir(&dir, "blobs", base)? {
-            for name in blobs.list_names()? {
-                let Some(shard) = name.to_str().filter(|n| n.len() == 2) else { continue };
-                layouts.extend(Self::child_dir(&blobs, shard, base)?.map(|d| (d, shard.to_owned(), "")));
-            }
-            layouts.push((blobs, String::new(), ""));
-        }
-        layouts.push((dir, String::new(), ".tar"));
-        for (at, prefix, suffix) in &layouts {
-            for file in at.list_names()? {
-                let Some(digest) = file.to_str().and_then(|n| n.strip_suffix(suffix)) else { continue };
-                if !digest.starts_with(prefix.as_str()) || Self::validate_digest(digest).is_err() { continue; }
-                let st = match at.stat_child(&file) {
-                    Ok(st) => st,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e),
-                };
-                if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) { continue; }
-                let used_ms = i128::from(st.mtime) * 1000 + i128::from(st.mtime_nsec) / 1_000_000;
-                let m = index.blobs.entry(format!("{project}/{digest}"))
-                    .or_insert_with(|| BlobMeta { digest: digest.to_owned(), project: project.to_owned(), size_bytes: 0, last_access_ms: 0 });
-                m.size_bytes += st.size;
-                m.last_access_ms = m.last_access_ms.max(u64::try_from(used_ms).unwrap_or(0).min(now));
-            }
+        let Some(at) = Self::child_dir(&dir, "blobs", base)? else { return Ok(()) };
+        for file in at.list_names()? {
+            let Some(digest) = file.to_str().filter(|d| Self::validate_digest(d).is_ok()) else { continue };
+            let st = match at.stat_child(&file) {
+                Ok(st) => st,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) { continue; }
+            let used_ms = i128::from(st.mtime) * 1000 + i128::from(st.mtime_nsec) / 1_000_000;
+            index.blobs.insert(format!("{project}/{digest}"), BlobMeta {
+                digest: digest.to_owned(), project: project.to_owned(), size_bytes: st.size,
+                last_access_ms: u64::try_from(used_ms).unwrap_or(0).min(now),
+            });
         }
         Ok(())
     }
@@ -534,7 +557,7 @@ impl SourceStore {
         Ok(Some(WriteSpace { reserved: &self.reserved_bytes, bytes: incoming }))
     }
 
-    /// Unlinks a blob from every layout that holds it. Never follow a directory link or claim a missing file was freed.
+    /// Unlink a blob without following a directory link or claiming a missing file was freed.
     /// Some(true): unlinked. Some(false): no file is there (gone by other hands), so its index entry goes without freeing a
     /// byte; kept, its size would count against input.blob_store_max_bytes forever and every upload would evict the store's
     /// other unheld blobs. None: kept.
@@ -545,23 +568,18 @@ impl SourceStore {
         let root = HeldDirectory::open(&self.inputs_dir).ok()?;
         let base = root.stat().ok()?;
         let Some(project) = child(&root, &m.project)? else { return Some(false) };
-        let blobs = child(&project, "blobs")?;
-        let shard = match &blobs { Some(blobs) => child(blobs, &m.digest[..2])?, None => None };
-        let mut unlinked = false;
-        for (at, name) in [(blobs.as_ref(), m.digest.clone()), (shard.as_ref(), m.digest.clone()), (Some(&project), format!("{}.tar", m.digest))] {
-            let Some(at) = at else { continue };
-            let st = match at.stat_child(name.as_ref()) {
-                Ok(st) => st,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
-            };
-            if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) || at.unlink_child(name.as_ref(), false).is_err() { return None; }
-            unlinked = true;
-        }
-        Some(unlinked)
+        let Some(blobs) = child(&project, "blobs")? else { return Some(false) };
+        let name = std::ffi::OsStr::new(&m.digest);
+        let st = match blobs.stat_child(name) {
+            Ok(st) => st,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+            Err(_) => return None,
+        };
+        if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) { return None; }
+        blobs.unlink_child(name, false).ok().map(|_| true)
     }
 
-    /// Walk both physical layouts by pinned descriptor. Never descend into a link or mounted subtree.
+    /// Walk by pinned descriptor. Never descend into a link or mounted subtree.
     fn sweep_manifests(&self, held: &BTreeSet<String>, cutoff_ms: u64) {
         let Ok(root) = HeldDirectory::open(&self.inputs_dir) else { return };
         let (Ok(base), Ok(projects)) = (root.stat(), root.read_dir()) else { return };
@@ -570,22 +588,18 @@ impl SourceStore {
             let Some(name) = name.to_str() else { continue };
             let Ok(dir) = root.open_dir_child(name.as_ref()) else { continue };
             if !dir.stat().is_ok_and(|s| s.matches_mount(base.dev, base.mnt_id)) { continue; }
-            let manifests = dir.open_dir_child("manifests".as_ref()).ok();
-            for (at, suffix) in [(manifests.as_ref(), ".json"), (Some(&dir), ".manifest")] {
-                let Some(at) = at else { continue };
-                if !at.stat().is_ok_and(|s| s.matches_mount(base.dev, base.mnt_id)) { continue; }
-                let Ok(files) = at.read_dir() else { continue };
-                for f in files.flatten() {
-                    let file = f.file_name();
-                    let Some(digest) = file.to_str().and_then(|n| n.strip_suffix(suffix)) else { continue };
-                    if Self::validate_digest(digest).is_err() || held.contains(&format!("{name}/{digest}")) { continue; }
-                    let Ok(st) = at.stat_child(&file) else { continue };
-                    if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) { continue; }
-                    let used_ms = i128::from(st.mtime) * 1000 + i128::from(st.mtime_nsec) / 1_000_000;
-                    if used_ms >= i128::from(cutoff_ms) { continue; }
-                    if at.unlink_child(&file, false).is_ok() {
-                        if let Ok(mut cache) = self.held_manifests.lock() { cache.remove(&format!("{name}/{digest}")); }
-                    }
+            let Ok(Some(at)) = Self::child_dir(&dir, "manifests", &base) else { continue };
+            let Ok(files) = at.read_dir() else { continue };
+            for f in files.flatten() {
+                let file = f.file_name();
+                let Some(digest) = file.to_str().and_then(|n| n.strip_suffix(".json")) else { continue };
+                if Self::validate_digest(digest).is_err() || held.contains(&format!("{name}/{digest}")) { continue; }
+                let Ok(st) = at.stat_child(&file) else { continue };
+                if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) { continue; }
+                let used_ms = i128::from(st.mtime) * 1000 + i128::from(st.mtime_nsec) / 1_000_000;
+                if used_ms >= i128::from(cutoff_ms) { continue; }
+                if at.unlink_child(&file, false).is_ok() {
+                    if let Ok(mut cache) = self.held_manifests.lock() { cache.remove(&format!("{name}/{digest}")); }
                 }
             }
         }
@@ -619,7 +633,7 @@ impl SourceStore {
                 Some(Arc::clone(blobs))
             } else {
                 // Only accept NotFound for a direct blob or tar visible before the manifest read.
-                let direct = self.resolve_existing_blob(&project, &digest, true).is_ok_and(|blob| blob.is_some());
+                let direct = self.resolve_existing_blob(&project, &digest).is_ok_and(|blob| blob.is_some());
                 match self.read_manifest(&project, &digest).and_then(|raw| validate_input_manifest(&raw, u64::MAX)) {
                     Ok(files) => Some(Arc::new(files.into_keys().collect::<Vec<_>>())),
                     Err(err) if direct && err.code == ErrorCode::NotFound => None,
@@ -641,6 +655,12 @@ impl SourceStore {
         let input = (Self::sanitize_segment(project)?.to_owned(), Self::validate_digest(digest)?.to_owned());
         let hold = {
             let mut pending = self.pending_inputs.lock().map_err(|_| FabError::internal("pending inputs lock poisoned"))?;
+            if pending.dropping.contains(&input) || pending.dropping_node_digests.contains_key(&input.1) {
+                return Err(FabError::new(
+                    ErrorCode::Conflict,
+                    format!("input '{digest}' in project '{project}' is currently being dropped"),
+                ));
+            }
             let revision = pending.revision.checked_add(1).ok_or_else(|| FabError::internal("pending input revision exhausted"))?;
             let count = pending.entries.get(&input).copied().unwrap_or(0).checked_add(1)
                 .ok_or_else(|| FabError::internal("pending input refcount exhausted"))?;
@@ -648,7 +668,7 @@ impl SourceStore {
             pending.revision = revision;
             SubmitInputHold { pending: &self.pending_inputs, input }
         };
-        if let Some((path, len)) = self.resolve_existing_blob(project, digest, true)? {
+        if let Some((path, len)) = self.resolve_existing_blob(project, digest)? {
             self.check_input_size(len)?;
             if self.touch(project, digest, &path, len)? { return Ok(hold); }
         }
@@ -660,6 +680,19 @@ impl SourceStore {
             Err(e) => return Err(e),
         };
         let files = validate_input_manifest(&raw, self.input_max_bytes)?;
+        {
+            let pending = self.pending_inputs.lock().map_err(|_| FabError::internal("pending inputs lock poisoned"))?;
+            for blob in files.keys() {
+                if pending.dropping.contains(&(project.to_owned(), blob.clone()))
+                    || pending.dropping_node_digests.contains_key(blob)
+                {
+                    return Err(FabError::new(
+                        ErrorCode::Conflict,
+                        format!("input '{digest}' in project '{project}' is currently being dropped"),
+                    ));
+                }
+            }
+        }
         let mut missing = 0usize;
         for (blob, size) in &files {
             if !self.use_blob(project, blob, *size)? { missing += 1; }
@@ -917,7 +950,7 @@ impl SourceStore {
         let digest = sha256_hex(bytes);
         if bytes.starts_with(b"# v2 git bundle\n") || bytes.starts_with(b"# v3 git bundle\n") {
             fs::create_dir_all(&bare)?;
-            let _ingest = LockGuard::exclusive_until(&bare.join("fabd-ingest.lock"), std::time::Instant::now() + unbundle_timeout, Duration::from_millis(50))
+            let ingest = LockGuard::exclusive_until(&bare.join("fabd-ingest.lock"), std::time::Instant::now() + unbundle_timeout, Duration::from_millis(50))
                 .map_err(|err| FabError::internal(format!("source store busy past {}s: {err}", unbundle_timeout.as_secs())))?;
             if !bare.join("HEAD").exists() {
                 let mut init = Command::new(git_exe);
@@ -945,6 +978,7 @@ impl SourceStore {
             let mut upd = Command::new(git_exe);
             upd.arg("--git-dir").arg(&bare).args(["update-ref", &format!("refs/fab-tips/{rev}"), rev]);
             let _ = run_git_bounded(&mut upd, git_timeout);
+            drop(ingest); // The background graph step must not race its own uploader for this lock.
             compact_later(&bare, git_exe, self.compact_packs);
             return Ok(json!({ "project": project, "repo": repo, "rev": rev, "tip": rev, "sha256": digest, "tree": tree, "size_bytes": bytes.len() }));
         }
@@ -960,18 +994,6 @@ impl SourceStore {
         Ok((dir.join(d), dir.join(format!("{d}.part"))))
     }
 
-    fn sharded_blob_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
-        let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
-        let dir = self.inputs_dir.join(p).join("blobs").join(&d[..2]);
-        Ok((dir.join(d), dir.join(format!("{d}.part"))))
-    }
-
-    fn legacy_tar_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
-        let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
-        let dir = self.inputs_dir.join(p);
-        Ok((dir.join(format!("{d}.tar")), dir.join(format!("{d}.tar.part"))))
-    }
-
     fn regular_file_meta(path: &Path) -> Result<Option<fs::Metadata>, FabError> {
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_file() => Ok(Some(meta)),
@@ -984,53 +1006,27 @@ impl SourceStore {
         }
     }
 
-    fn resolve_existing_blob(&self, project: &str, digest: &str, include_tar: bool) -> Result<Option<(PathBuf, u64)>, FabError> {
-        let (primary_final, _) = self.blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&primary_final)? {
-            return Ok(Some((primary_final, meta.len())));
-        }
-        let (sharded_blob, _) = self.sharded_blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&sharded_blob)? {
-            return Ok(Some((sharded_blob, meta.len())));
-        }
-        if include_tar {
-            let (legacy_tar, _) = self.legacy_tar_paths(project, digest)?;
-            if let Some(meta) = Self::regular_file_meta(&legacy_tar)? {
-                return Ok(Some((legacy_tar, meta.len())));
-            }
-        }
-        Ok(None)
+    fn resolve_existing_blob(&self, project: &str, digest: &str) -> Result<Option<(PathBuf, u64)>, FabError> {
+        let (path, _) = self.blob_paths(project, digest)?;
+        Ok(Self::regular_file_meta(&path)?.map(|meta| (path, meta.len())))
     }
 
-    fn resolve_existing_part(&self, project: &str, digest: &str, include_tar: bool) -> Result<Option<u64>, FabError> {
-        let (_, primary_part) = self.blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&primary_part)? {
-            return Ok(Some(meta.len()));
-        }
-        let (_, sharded_blob_part) = self.sharded_blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&sharded_blob_part)? {
-            return Ok(Some(meta.len()));
-        }
-        if include_tar {
-            let (_, legacy_tar_part) = self.legacy_tar_paths(project, digest)?;
-            if let Some(meta) = Self::regular_file_meta(&legacy_tar_part)? {
-                return Ok(Some(meta.len()));
-            }
-        }
-        Ok(None)
+    fn resolve_existing_part(&self, project: &str, digest: &str) -> Result<Option<u64>, FabError> {
+        let (_, part) = self.blob_paths(project, digest)?;
+        Ok(Self::regular_file_meta(&part)?.map(|meta| meta.len()))
     }
 
     /// Check which digests are already present or partially uploaded (`.part` offset).
     pub fn input_have(&self, project: &str, digests: &[String]) -> Result<Value, FabError> {
         let (mut have, mut partial, mut missing) = (Vec::new(), BTreeMap::new(), Vec::new());
         for d in digests {
-            let held = match self.resolve_existing_blob(project, d, true)? {
+            let held = match self.resolve_existing_blob(project, d)? {
                 Some((path, len)) => self.touch(project, d, &path, len)?,
                 None => false,
             };
             if held {
                 have.push(d.clone());
-            } else if let Some(len) = self.resolve_existing_part(project, d, true)? {
+            } else if let Some(len) = self.resolve_existing_part(project, d)? {
                 partial.insert(d.clone(), len);
             } else {
                 missing.push(d.clone());
@@ -1041,7 +1037,7 @@ impl SourceStore {
 
     fn check_input_size(&self, bytes: u64) -> Result<(), FabError> {
         if bytes > self.input_max_bytes {
-            return Err(FabError::new(ErrorCode::TooLarge, format!("{bytes} bytes exceeds input.max_bytes ({})", self.input_max_bytes)));
+            return Err(FabError::new(ErrorCode::TooLarge, format!("{bytes} bytes exceeds the cap of one input, {}", self.input_max_bytes)));
         }
         Ok(())
     }
@@ -1108,17 +1104,25 @@ impl SourceStore {
         if received < total_size {
             return Ok(json!({ "digest": digest, "complete": false, "received_bytes": received, "total_size": total_size }));
         }
-        let full_bytes = read_regular(&part_path)?;
-        let actual_digest = sha256_hex(&full_bytes);
+        // Hashed a piece at a time: an input is larger than fabd may hold in memory.
+        let mut run = Sha256Running::new();
+        let mut part = open_no_follow(&part_path, OpenOptions::new().read(true), true)?;
+        let mut buf = [0u8; 65_536];
+        loop {
+            let n = part.read(&mut buf)?;
+            if n == 0 { break; }
+            run.update(&buf[..n]);
+        }
+        let actual_digest = run.hexdigest();
         if actual_digest != digest {
             let _ = fs::remove_file(&part_path);
             return Err(FabError::bad_request(format!("blob sha256 mismatch: expected {digest}, computed {actual_digest}")));
         }
         fs::rename(&part_path, &final_path)?;
         drop(guard);
-        self.keep_uploaded(project, digest, &final_path, full_bytes.len() as u64)?;
+        self.keep_uploaded(project, digest, &final_path, received)?;
         let evicted = self.evict_past_limits(project, digest)?;
-        Ok(json!({ "digest": digest, "complete": true, "received_bytes": full_bytes.len(), "total_size": total_size, "evicted": evicted }))
+        Ok(json!({ "digest": digest, "complete": true, "received_bytes": received, "total_size": total_size, "evicted": evicted }))
     }
 
     fn manifest_path(&self, project: &str, digest: &str) -> Result<PathBuf, FabError> {
@@ -1126,23 +1130,12 @@ impl SourceStore {
         Ok(self.inputs_dir.join(p).join("manifests").join(format!("{d}.json")))
     }
 
-    fn legacy_manifest_path(&self, project: &str, digest: &str) -> Result<PathBuf, FabError> {
-        let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
-        Ok(self.inputs_dir.join(p).join(format!("{d}.manifest")))
-    }
-
     fn resolve_manifest_path(&self, project: &str, digest: &str) -> Result<Option<PathBuf>, FabError> {
-        let primary = self.manifest_path(project, digest)?;
-        if Self::regular_file_meta(&primary)?.is_some() {
-            return Ok(Some(primary));
-        }
-        let legacy = self.legacy_manifest_path(project, digest)?;
-        if Self::regular_file_meta(&legacy)?.is_some() {
-            return Ok(Some(legacy));
-        }
-        Ok(None)
+        let path = self.manifest_path(project, digest)?;
+        Ok(Self::regular_file_meta(&path)?.map(|_| path))
     }
 
+    /// Read raw manifest bytes from `inputs/<project>/manifests/<sha>.json`.
     pub fn read_manifest(&self, project: &str, digest: &str) -> Result<Vec<u8>, FabError> {
         let Some(path) = self.resolve_manifest_path(project, digest)? else {
             return Err(FabError::not_found(format!(
@@ -1179,7 +1172,7 @@ impl SourceStore {
         for (blob_sha, expected_size) in files {
             if !self.use_blob(project, &blob_sha, expected_size)? {
                 missing.push(blob_sha.clone());
-                if let Some(have) = self.resolve_existing_part(project, &blob_sha, false)? {
+                if let Some(have) = self.resolve_existing_part(project, &blob_sha)? {
                     if have > expected_size {
                         return Err(FabError::bad_request(format!(
                             "partial blob {blob_sha} exceeds manifest size {expected_size}"
@@ -1227,24 +1220,14 @@ impl SourceStore {
         Ok(reply)
     }
 
+    /// Report a completed tar or the offset that `put_blob_range` can actually resume.
     pub fn input_check_tar(&self, project: &str, sha256: &str, size: Option<u64>, cap: u64) -> Result<Value, FabError> {
         let (final_path, part_path) = self.blob_paths(project, sha256)?;
         if let Some(meta) = Self::regular_file_meta(&final_path)? {
             self.check_input_size(meta.len())?;
             if self.touch(project, sha256, &final_path, meta.len())? { return Ok(json!({ "held": true })); }
         }
-        let (legacy_tar, legacy_tar_part) = self.legacy_tar_paths(project, sha256)?;
-        if let Some(meta) = Self::regular_file_meta(&legacy_tar)? {
-            self.check_input_size(meta.len())?;
-            if self.touch(project, sha256, &legacy_tar, meta.len())? { return Ok(json!({ "held": true })); }
-        }
-        let have = if let Some(meta) = Self::regular_file_meta(&part_path)? {
-            meta.len()
-        } else if let Some(meta) = Self::regular_file_meta(&legacy_tar_part)? {
-            meta.len()
-        } else {
-            0
-        };
+        let have = Self::regular_file_meta(&part_path)?.map_or(0, |m| m.len());
         if let Some(s) = size {
             check_archive_cap(s, cap)?;
             self.check_input_size(s)?;
@@ -1280,7 +1263,6 @@ impl SourceStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         }
-        // index_project counted every physical copy. A touch of one copy changes only recency.
         guard.blobs.entry(format!("{project}/{digest}"))
             .and_modify(|m| m.last_access_ms = now)
             .or_insert_with(|| BlobMeta { digest: digest.to_owned(), project: project.to_owned(), size_bytes, last_access_ms: now });
@@ -1289,7 +1271,7 @@ impl SourceStore {
 
     /// Whether a manifest's file is held at the size it names, marked used if so.
     fn use_blob(&self, project: &str, digest: &str, size: u64) -> Result<bool, FabError> {
-        match self.resolve_existing_blob(project, digest, false)? {
+        match self.resolve_existing_blob(project, digest)? {
             Some((path, len)) if len == size => self.touch(project, digest, &path, len),
             _ => Ok(false),
         }
@@ -1335,7 +1317,401 @@ impl SourceStore {
         Ok(evicted)
     }
 
-    pub fn inputs_dir(&self) -> &Path { &self.inputs_dir }
+    /// A manifest drop keeps blobs named by other manifests. A leaf drop must stop at the first reference.
+    /// Walk again at finalization: a new manifest can arrive while the submit fence spans node I/O.
+    fn check_drop_references(
+        &self, project: &str, mdir: &HeldDirectory, base: &EntryStat, target: DropTarget<'_>,
+    ) -> Result<BTreeSet<String>, FabError> {
+        let mut other_refs = BTreeSet::new();
+        for entry in mdir.read_dir()? {
+            let file = entry?.file_name();
+            let Some(other_dig) = file.to_str().and_then(|n| n.strip_suffix(".json")) else { continue };
+            if matches!(target, DropTarget::Manifest(d) if d == other_dig) || Self::validate_digest(other_dig).is_err() { continue; }
+            let st = match mdir.stat_child(&file) {
+                Ok(st) => st,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) { continue; }
+            let other_raw = self.read_manifest(project, other_dig)?;
+            let other_files = validate_input_manifest(&other_raw, u64::MAX)?;
+            match target {
+                DropTarget::Manifest(_) => other_refs.extend(other_files.into_keys()),
+                DropTarget::Leaf(digest) if other_files.contains_key(digest) => {
+                    return Err(FabError::new(
+                        ErrorCode::Conflict,
+                        format!("input blob '{digest}' in project '{project}' is referenced by manifest '{other_dig}'; drop that manifest instead"),
+                    ));
+                }
+                DropTarget::Leaf(_) => {}
+            }
+        }
+        Ok(other_refs)
+    }
+
+    /// Inspect and plan ending one kept input (`digest`) in `project` WITHOUT unlinking anything on the hub,
+    /// returning an RAII [`DropInputGuard`] that blocks concurrent `hold_input_for_submit` (and duplicate drops)
+    /// across remote node drop I/O without holding any mutex.
+    /// Refuses live/pending job holds and referenced leaf blobs with `Conflict`, and excludes any blob or tar
+    /// held by another project (either in active job fences or stored on disk under another project's hub store).
+    pub fn plan_drop_input(&self, project: &str, digest: &str) -> Result<(DropInputPlan, DropInputGuard<'_>), FabError> {
+        self.plan_drop(project, digest, true)
+    }
+
+    /// [`Self::plan_drop_input`] for an answer only: nothing is fenced, so no submit is refused for it.
+    pub fn preview_drop_input(&self, project: &str, digest: &str) -> Result<DropInputPlan, FabError> {
+        self.plan_drop(project, digest, false).map(|(plan, _)| plan)
+    }
+
+    fn plan_drop(&self, project: &str, digest: &str, hold: bool) -> Result<(DropInputPlan, DropInputGuard<'_>), FabError> {
+        let project = Self::sanitize_segment(project)?;
+        let digest = Self::validate_digest(digest)?;
+        let mut fence = match self.eviction_guard()? {
+            Ok(fence) => fence,
+            Err(why) => return Err(FabError::new(ErrorCode::Conflict, format!("input drop deferred: {why}"))),
+        };
+        let key = format!("{project}/{digest}");
+        if fence.held.contains(&key) {
+            return Err(FabError::new(
+                ErrorCode::Conflict,
+                format!("input '{digest}' in project '{project}' is held by a live or pending job"),
+            ));
+        }
+        let root_pair = (project.to_owned(), digest.to_owned());
+        if fence._pending.dropping.contains(&root_pair) {
+            return Err(FabError::new(
+                ErrorCode::Conflict,
+                format!("input '{digest}' in project '{project}' is already being dropped"),
+            ));
+        }
+        let held_on_other: BTreeSet<String> = fence
+            .held
+            .iter()
+            .filter_map(|k| k.split_once('/'))
+            .filter(|(p, _)| *p != project)
+            .map(|(_, d)| d.to_owned())
+            .collect();
+
+        let root = HeldDirectory::open(&self.inputs_dir)?;
+        let base = root.stat()?;
+        let proj_dir = Self::child_dir(&root, project, &base)?;
+        let manifests_dir = match proj_dir.as_ref() {
+            Some(pd) => Self::child_dir(pd, "manifests", &base)?,
+            None => None,
+        };
+        let blobs_dir = match proj_dir.as_ref() {
+            Some(pd) => Self::child_dir(pd, "blobs", &base)?,
+            None => None,
+        };
+        let manifest_file = format!("{digest}.json");
+        let has_manifest = manifests_dir.as_ref().is_some_and(|dir| {
+            dir.stat_child(manifest_file.as_ref())
+                .is_ok_and(|st| st.kind() == "regular file" && st.matches_mount(base.dev, base.mnt_id))
+        });
+
+        let (plan, mut drop_keys) = if has_manifest {
+            let mdir = manifests_dir.as_ref().expect("checked");
+            let raw = self.read_manifest(project, digest)?;
+            let target_files = validate_input_manifest(&raw, u64::MAX)?;
+            let other_refs = self.check_drop_references(project, mdir, &base, DropTarget::Manifest(digest))?;
+            let mut candidate_blobs = Vec::new();
+            let mut shared_blobs_kept = 0usize;
+            for blob_sha in target_files.into_keys() {
+                let bkey = format!("{project}/{blob_sha}");
+                if other_refs.contains(&blob_sha) || fence.held.contains(&bkey) {
+                    shared_blobs_kept += 1;
+                } else {
+                    candidate_blobs.push(blob_sha);
+                }
+            }
+            let shared_other = Self::other_projects_held_digests(&root, &base, project, &held_on_other, &candidate_blobs)?;
+            let node_blobs: Vec<String> = candidate_blobs.iter().filter(|b| !shared_other.contains(*b)).cloned().collect();
+            let mut keys = vec![root_pair.clone()];
+            for b in &candidate_blobs {
+                let pair = (project.to_owned(), b.clone());
+                if fence._pending.dropping.contains(&pair) {
+                    return Err(FabError::new(
+                        ErrorCode::Conflict,
+                        format!("input '{digest}' in project '{project}' shares blob '{b}' with an in-flight drop"),
+                    ));
+                }
+                keys.push(pair);
+            }
+            (
+                DropInputPlan {
+                    found_on_hub: true,
+                    shared_blobs_kept,
+                    node_blobs,
+                    node_tars: Vec::new(),
+                },
+                keys,
+            )
+        } else {
+            let (mut has_blob, mut has_part) = (false, false);
+            if let Some(ref bdir) = blobs_dir {
+                has_blob = bdir
+                    .stat_child(digest.as_ref())
+                    .is_ok_and(|st| st.kind() == "regular file" && st.matches_mount(base.dev, base.mnt_id));
+                let part_name = format!("{digest}.part");
+                has_part = bdir
+                    .stat_child(part_name.as_ref())
+                    .is_ok_and(|st| st.kind() == "regular file" && st.matches_mount(base.dev, base.mnt_id));
+                if has_blob || has_part {
+                    if let Some(ref mdir) = manifests_dir {
+                        self.check_drop_references(project, mdir, &base, DropTarget::Leaf(digest))?;
+                    }
+                }
+            }
+
+            let one = [digest.to_owned()];
+            let shared_other = Self::other_projects_held_digests(&root, &base, project, &held_on_other, &one)?;
+            let (node_blobs, node_tars) = if shared_other.contains(digest) {
+                (Vec::new(), Vec::new())
+            } else {
+                (vec![digest.to_owned()], vec![digest.to_owned()])
+            };
+            (
+                DropInputPlan {
+                    found_on_hub: has_blob || has_part,
+                    shared_blobs_kept: 0,
+                    node_blobs,
+                    node_tars,
+                },
+                vec![root_pair.clone()],
+            )
+        };
+
+        drop_keys.sort();
+        drop_keys.dedup();
+        let mut node_digests: Vec<String> = plan
+            .node_blobs
+            .iter()
+            .chain(plan.node_tars.iter())
+            .cloned()
+            .collect();
+        node_digests.sort();
+        node_digests.dedup();
+        if !hold { (drop_keys, node_digests) = (Vec::new(), Vec::new()); }
+        for k in &drop_keys {
+            fence._pending.dropping.insert(k.clone());
+        }
+        for d in &node_digests {
+            *fence._pending.dropping_node_digests.entry(d.clone()).or_insert(0) += 1;
+        }
+        drop(fence);
+        let guard = DropInputGuard {
+            pending: &self.pending_inputs,
+            keys: drop_keys,
+            node_digests,
+        };
+        Ok((plan, guard))
+    }
+
+    /// Return the subset of `candidates` held by any project other than `skip_project`, checking both active
+    /// job fences (`held_on_other`) and on-disk blobs/manifests stored under sibling project directories.
+    fn other_projects_held_digests(
+        root: &HeldDirectory,
+        base: &EntryStat,
+        skip_project: &str,
+        held_on_other: &BTreeSet<String>,
+        candidates: &[String],
+    ) -> Result<BTreeSet<String>, FabError> {
+        let mut shared: BTreeSet<String> = candidates
+            .iter()
+            .filter(|d| held_on_other.contains(*d))
+            .cloned()
+            .collect();
+        if shared.len() == candidates.len() {
+            return Ok(shared);
+        }
+        for entry in root.read_dir()? {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let Some(other_proj) = fname.to_str() else { continue };
+            if other_proj == skip_project || other_proj.starts_with('.') { continue; }
+            let Some(other_dir) = Self::child_dir(root, other_proj, base)? else { continue };
+            let other_blobs = Self::child_dir(&other_dir, "blobs", base)?;
+            let other_manifests = Self::child_dir(&other_dir, "manifests", base)?;
+            for cand in candidates {
+                if shared.contains(cand) { continue; }
+                let has_blob = other_blobs.as_ref().is_some_and(|dir| {
+                    dir.stat_child(cand.as_ref())
+                        .is_ok_and(|st| st.kind() == "regular file" && st.matches_mount(base.dev, base.mnt_id))
+                });
+                let has_manifest = !has_blob && other_manifests.as_ref().is_some_and(|dir| {
+                    let mf = format!("{cand}.json");
+                    dir.stat_child(mf.as_ref())
+                        .is_ok_and(|st| st.kind() == "regular file" && st.matches_mount(base.dev, base.mnt_id))
+                });
+                if has_blob || has_manifest {
+                    shared.insert(cand.clone());
+                }
+            }
+            if shared.len() == candidates.len() {
+                break;
+            }
+        }
+        Ok(shared)
+    }
+
+    /// End one kept input (`digest`) in `project` immediately: refuses while any live or pending job holds it,
+    /// removes its manifest (and blobs unreferenced by any other manifest in `project`) or its direct tar/blob,
+    /// and reports which blobs were dropped so callers can drop them from node hot stores too.
+    pub fn drop_input(&self, project: &str, digest: &str) -> Result<DropInputOutcome, FabError> {
+        let project = Self::sanitize_segment(project)?;
+        let digest = Self::validate_digest(digest)?;
+        let fence = match self.eviction_guard()? {
+            Ok(fence) => fence,
+            Err(why) => return Err(FabError::new(ErrorCode::Conflict, format!("input drop deferred: {why}"))),
+        };
+        let key = format!("{project}/{digest}");
+        if fence.held.contains(&key) {
+            return Err(FabError::new(
+                ErrorCode::Conflict,
+                format!("input '{digest}' in project '{project}' is held by a live or pending job"),
+            ));
+        }
+        let held_blobs_on_other_projects: BTreeSet<String> = fence
+            .held
+            .iter()
+            .filter_map(|k| k.split_once('/'))
+            .filter(|(p, _)| *p != project)
+            .map(|(_, d)| d.to_owned())
+            .collect();
+
+        let root = HeldDirectory::open(&self.inputs_dir)?;
+        let base = root.stat()?;
+        let Some(proj_dir) = Self::child_dir(&root, project, &base)? else {
+            return Ok(DropInputOutcome {
+                found_on_hub: false,
+                manifest_removed: false,
+                tar_removed: false,
+                dropped_blobs: Vec::new(),
+                shared_blobs_kept: 0,
+                held_blobs_on_other_projects,
+            });
+        };
+
+        let manifests_dir = Self::child_dir(&proj_dir, "manifests", &base)?;
+        let blobs_dir = Self::child_dir(&proj_dir, "blobs", &base)?;
+        let manifest_file = format!("{digest}.json");
+        let has_manifest = manifests_dir.as_ref().is_some_and(|dir| {
+            dir.stat_child(manifest_file.as_ref())
+                .is_ok_and(|st| st.kind() == "regular file" && st.matches_mount(base.dev, base.mnt_id))
+        });
+
+        if has_manifest {
+            let mdir = manifests_dir.as_ref().expect("checked");
+            let raw = self.read_manifest(project, digest)?;
+            let target_files = validate_input_manifest(&raw, u64::MAX)?;
+            let other_refs = self.check_drop_references(project, mdir, &base, DropTarget::Manifest(digest))?;
+            mdir.unlink_child(manifest_file.as_ref(), false)?;
+            if let Ok(mut cache) = self.held_manifests.lock() {
+                cache.remove(&key);
+            }
+            let mut dropped_blobs = Vec::new();
+            let mut shared_blobs_kept = 0usize;
+            let mut guard = self.index.lock().map_err(|_| FabError::internal("lru lock poisoned"))?;
+            for blob_sha in target_files.into_keys() {
+                let bkey = format!("{project}/{blob_sha}");
+                if other_refs.contains(&blob_sha) || fence.held.contains(&bkey) {
+                    shared_blobs_kept += 1;
+                    continue;
+                }
+                if let Some(ref bdir) = blobs_dir {
+                    Self::unlink_regular_in_dir(bdir, &blob_sha, &base)?;
+                    Self::unlink_regular_in_dir(bdir, &format!("{blob_sha}.part"), &base)?;
+                }
+                guard.blobs.remove(&bkey);
+                dropped_blobs.push(blob_sha);
+            }
+            return Ok(DropInputOutcome {
+                found_on_hub: true,
+                manifest_removed: true,
+                tar_removed: false,
+                dropped_blobs,
+                shared_blobs_kept,
+                held_blobs_on_other_projects,
+            });
+        }
+
+        if let Some(ref bdir) = blobs_dir {
+            let has_blob = bdir
+                .stat_child(digest.as_ref())
+                .is_ok_and(|st| st.kind() == "regular file" && st.matches_mount(base.dev, base.mnt_id));
+            let part_name = format!("{digest}.part");
+            let has_part = bdir
+                .stat_child(part_name.as_ref())
+                .is_ok_and(|st| st.kind() == "regular file" && st.matches_mount(base.dev, base.mnt_id));
+            if has_blob || has_part {
+                if let Some(ref mdir) = manifests_dir {
+                    self.check_drop_references(project, mdir, &base, DropTarget::Leaf(digest))?;
+                }
+                if has_blob { Self::unlink_regular_in_dir(bdir, digest, &base)?; }
+                if has_part { Self::unlink_regular_in_dir(bdir, &part_name, &base)?; }
+                let mut guard = self.index.lock().map_err(|_| FabError::internal("lru lock poisoned"))?;
+                guard.blobs.remove(&key);
+                return Ok(DropInputOutcome {
+                    found_on_hub: true,
+                    manifest_removed: false,
+                    tar_removed: has_blob,
+                    dropped_blobs: Vec::new(),
+                    shared_blobs_kept: 0,
+                    held_blobs_on_other_projects,
+                });
+            }
+        }
+
+        Ok(DropInputOutcome {
+            found_on_hub: false,
+            manifest_removed: false,
+            tar_removed: false,
+            dropped_blobs: Vec::new(),
+            shared_blobs_kept: 0,
+            held_blobs_on_other_projects,
+        })
+    }
+
+    fn unlink_regular_in_dir(dir: &HeldDirectory, name: &str, base: &EntryStat) -> Result<bool, FabError> {
+        let os = std::ffi::OsStr::new(name);
+        let st = match dir.stat_child(os) {
+            Ok(st) => st,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if st.kind() != "regular file" || !st.matches_mount(base.dev, base.mnt_id) {
+            return Ok(false);
+        }
+        match dir.unlink_child(os, false) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+}
+
+enum DropTarget<'a> {
+    Manifest(&'a str),
+    Leaf(&'a str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropInputPlan {
+    pub found_on_hub: bool,
+    pub shared_blobs_kept: usize,
+    pub node_blobs: Vec<String>,
+    pub node_tars: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropInputOutcome {
+    pub found_on_hub: bool,
+    pub manifest_removed: bool,
+    pub tar_removed: bool,
+    pub dropped_blobs: Vec<String>,
+    pub shared_blobs_kept: usize,
+    pub held_blobs_on_other_projects: BTreeSet<String>,
 }
 
 pub fn data_host_rpc_error(host: &str, rpc: &str, timed_out: bool, caller_timeout_s: Option<u64>, ssh_timeout_s: u64, detail: &str) -> FabError {
@@ -1423,7 +1799,7 @@ mod persistence_audit11_teeth {
         let (final_path, _) = store.blob_paths("proj", &digest).unwrap();
         fs::create_dir_all(final_path.parent().unwrap()).unwrap();
         symlink(&victim, &final_path).unwrap();
-        assert!(store.resolve_existing_blob("proj", &digest, true).is_err(), "a symlinked blob is refused");
+        assert!(store.resolve_existing_blob("proj", &digest).is_err(), "a symlinked blob is refused");
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -1810,7 +2186,7 @@ mod input_holds_teeth {
     }
 
     fn has(s: &SourceStore, d: &str) -> bool {
-        s.resolve_existing_blob("p", d, false).expect("resolve").is_some()
+        s.resolve_existing_blob("p", d).expect("resolve").is_some()
     }
 
     #[test]
@@ -1994,7 +2370,7 @@ mod input_retention_teeth {
     }
 
     fn has(s: &SourceStore, d: &str) -> bool {
-        s.resolve_existing_blob("p", d, false).expect("resolve").is_some()
+        s.resolve_existing_blob("p", d).expect("resolve").is_some()
     }
 
     fn hub_load(s: &SourceStore) {
@@ -2102,7 +2478,7 @@ mod input_store_floor_teeth {
     }
 
     fn has(s: &SourceStore, d: &str) -> bool {
-        s.resolve_existing_blob("p", d, false).expect("resolve").is_some()
+        s.resolve_existing_blob("p", d).expect("resolve").is_some()
     }
 
     fn manifest(s: &SourceStore, blob: &str, path: &str) -> String {
@@ -2207,23 +2583,25 @@ mod input_store_floor_teeth {
     }
 
     #[test]
-    fn sweep_only_visits_the_two_real_manifest_directories() {
+    fn sweep_skips_links_to_manifest_directories_and_projects() {
         let dir = scratch("links");
         let s = SourceStore::new(dir.join("repos"), dir.join("inputs"), 1 << 30, 0o600).unwrap();
         let outside = dir.join("sibling");
         fs::create_dir_all(&outside).unwrap();
-        let legit = s.inputs_dir.join("p");
+        let legit = s.inputs_dir.join("p/manifests");
         fs::create_dir_all(&legit).unwrap();
-        let digest = "1".repeat(64);
-        let old = legit.join(format!("{digest}.manifest"));
-        let json = outside.join(format!("{digest}.json"));
-        let legacy = outside.join(format!("{digest}.manifest"));
-        for path in [&old, &json, &legacy] { fs::write(path, b"fixture").unwrap(); }
+        fs::create_dir_all(outside.join("manifests")).unwrap();
+        let file = format!("{}.json", "1".repeat(64));
+        let old = legit.join(&file);
+        let direct = outside.join(&file);
+        let nested = outside.join("manifests").join(&file);
+        for path in [&old, &direct, &nested] { fs::write(path, b"fixture").unwrap(); }
         std::os::unix::fs::symlink(&outside, s.inputs_dir.join("q")).unwrap();
-        std::os::unix::fs::symlink(&outside, legit.join("manifests")).unwrap();
+        fs::create_dir_all(s.inputs_dir.join("r")).unwrap();
+        std::os::unix::fs::symlink(&outside, s.inputs_dir.join("r/manifests")).unwrap();
         s.sweep_manifests(&BTreeSet::new(), u64::MAX);
-        assert!(!old.exists(), "a real old legacy manifest still expires");
-        assert!(json.exists() && legacy.exists(), "linked directories are not sweep targets");
+        assert!(!old.exists(), "a real old manifest still expires");
+        assert!(direct.exists() && nested.exists(), "linked directories are not sweep targets");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2308,7 +2686,7 @@ mod input_index_teeth {
     }
 
     fn has(s: &SourceStore, d: &str) -> bool {
-        s.resolve_existing_blob("p", d, true).expect("resolve").is_some()
+        s.resolve_existing_blob("p", d).expect("resolve").is_some()
     }
 
     /// Bytes this thread has passed to write calls: every file the store writes, whatever its name.
@@ -2366,19 +2744,19 @@ mod input_index_teeth {
     }
 
     #[test]
-    fn first_upload_after_restart_keeps_a_live_shard_if_its_manifest_cannot_be_read() {
-        let dir = scratch("live_shard");
+    fn first_upload_after_restart_keeps_a_live_blob_if_its_manifest_cannot_be_read() {
+        let dir = scratch("live_blob");
         let body = [b'a'; 60];
         let a = sha256_hex(&body);
         let raw = json!({"format": INPUT_MANIFEST_FORMAT, "entries": [["one", "file", 0o644, a, 60]]}).to_string();
         let m = sha256_hex(raw.as_bytes());
-        plant(&dir, &format!("p/blobs/{}/{a}", &a[..2]), &body, HOUR_MS);
-        plant(&dir, &format!("p/{m}.manifest"), raw.as_bytes(), HOUR_MS);
+        plant(&dir, &format!("p/blobs/{a}"), &body, HOUR_MS);
+        plant(&dir, &format!("p/manifests/{m}.json"), raw.as_bytes(), HOUR_MS);
         drop(open(&dir, 100).hold_input_for_submit("p", &m).expect("complete before restart"));
         let s = open(&dir, 100);
         let held = m.clone();
         s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), held.clone())])));
-        let path = s.legacy_manifest_path("p", &m).unwrap();
+        let path = s.manifest_path("p", &m).unwrap();
         let away = dir.join("temporarily-unavailable");
         fs::rename(&path, &away).unwrap();
         let evicted = put(&s, &[b'b'; 60]);
@@ -2390,27 +2768,13 @@ mod input_index_teeth {
     }
 
     #[test]
-    fn touching_one_copy_does_not_forget_the_other_layouts_bytes() {
-        let dir = scratch("duplicates");
-        let body = [b'a'; 30];
-        let a = sha256_hex(&body);
-        plant(&dir, &format!("p/blobs/{a}"), &body, HOUR_MS);
-        plant(&dir, &format!("p/blobs/{}/{a}", &a[..2]), &body, HOUR_MS);
-        let s = open(&dir, 100);
-        assert_eq!(s.index.lock().unwrap().blobs[&format!("p/{a}")].size_bytes, 60);
-        assert!(s.use_blob("p", &a, 30).unwrap());
-        assert_eq!(s.index.lock().unwrap().blobs[&format!("p/{a}")].size_bytes, 60, "a read did not remove a file");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn a_restart_keeps_the_order_of_use_and_no_blob_on_disk_is_past_eviction() {
         let dir = scratch("restart");
         let bodies = [[b'a'; 30], [b'b'; 30], [b'c'; 30], [b'd'; 30]];
         let [a, b, c, d] = bodies.map(|x| sha256_hex(&x));
         plant(&dir, &format!("p/blobs/{a}"), &bodies[0], 5 * HOUR_MS);
-        plant(&dir, &format!("p/blobs/{}/{b}", &b[..2]), &bodies[1], 4 * HOUR_MS);
-        plant(&dir, &format!("p/{c}.tar"), &bodies[2], 3 * HOUR_MS);
+        plant(&dir, &format!("p/blobs/{b}"), &bodies[1], 4 * HOUR_MS);
+        plant(&dir, &format!("p/blobs/{c}"), &bodies[2], 3 * HOUR_MS);
         plant(&dir, &format!("p/blobs/{d}"), &bodies[3], 2 * HOUR_MS);
         let outside = dir.join("outside");
         fs::create_dir_all(outside.join("blobs")).unwrap();
@@ -2419,11 +2783,11 @@ mod input_index_teeth {
 
         assert!(open(&dir, 120).use_blob("p", &a, 30).unwrap(), "a is the oldest file, and now the last used");
         let s = open(&dir, 120);
-        for d in [&a, &b, &c, &d] { assert!(has(&s, d), "both layouts resolve after a restart"); }
-        assert_eq!(put(&s, &[b'1'; 30]), b, "the sharded-layout blob, least recently used, goes first");
-        assert_eq!(put(&s, &[b'2'; 30]), c, "then the legacy tar");
+        for d in [&a, &b, &c, &d] { assert!(has(&s, d), "all blobs resolve after a restart"); }
+        assert_eq!(put(&s, &[b'1'; 30]), b, "the least recently used blob goes first");
+        assert_eq!(put(&s, &[b'2'; 30]), c, "then the next oldest blob");
         let s = open(&dir, 120);
-        assert_eq!(put(&s, &[b'3'; 30]), d, "then, after another restart, the older primary blob");
+        assert_eq!(put(&s, &[b'3'; 30]), d, "then, after another restart, the older blob");
         assert_eq!(put(&s, &[b'4'; 30]), a, "a, read before the first restart, outlived them all");
         for d in [&a, &b, &c, &d] { assert!(!has(&s, d), "an evicted blob's bytes are gone from the disk"); }
         assert!(outside.join("blobs").join(&a).exists(), "a linked directory is not this store's");
@@ -2443,6 +2807,52 @@ mod input_index_teeth {
         assert!(has(&s, &used), "the older release saw it used an hour ago");
         assert!(s.use_blob("p", &used, 4).unwrap());
         assert_eq!(fs::read_to_string(dir.join("inputs/lru_index.json")).unwrap(), index, "a rollback finds its index file");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // danger: secret: a dropped input must be removed from hub without breaking shared blobs or live jobs.
+    #[test]
+    fn drop_input_refuses_live_hold_and_keeps_shared_blobs() {
+        let dir = scratch("drop_input");
+        let s = open(&dir, 1 << 20);
+        let (shared, only_a, only_b) = (sha256_hex(b"shared"), sha256_hex(b"only-a"), sha256_hex(b"only-b"));
+        for bytes in [b"shared".as_slice(), b"only-a".as_slice(), b"only-b".as_slice()] {
+            s.put_blob_range("p", &sha256_hex(bytes), 0, bytes.len() as u64, bytes).unwrap();
+        }
+        let mk_m = |f: &str, d: &str| {
+            let raw = json!({"format": INPUT_MANIFEST_FORMAT, "entries": [["s", "file", 0o644, shared, 6], [f, "file", 0o644, d, 6]]}).to_string();
+            let dig = sha256_hex(raw.as_bytes());
+            s.put_manifest_raw("p", &dig, raw.as_bytes(), 1 << 20).unwrap();
+            dig
+        };
+        // A manifest may arrive while the node drop is in flight. The hub must check again under the guard.
+        let (_, guard) = s.plan_drop_input("p", &shared).unwrap();
+        let (m1, m2) = (mk_m("a", &only_a), mk_m("b", &only_b));
+        assert_eq!(s.drop_input("p", &shared).unwrap_err().code, ErrorCode::Conflict);
+        assert!(has(&s, &shared));
+        drop(guard);
+        assert!(matches!(s.plan_drop_input("p", &shared), Err(e) if e.code == ErrorCode::Conflict));
+
+        let held_m1 = m1.clone();
+        s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), held_m1.clone())])));
+        assert_eq!(s.drop_input("p", &m1).unwrap_err().code, ErrorCode::Conflict);
+        assert!(has(&s, &only_a) && has(&s, &shared));
+
+        s.set_input_holds(Arc::new(|| Some(Vec::new())));
+        let out = s.drop_input("p", &m1).unwrap();
+        assert_eq!((out.found_on_hub, out.manifest_removed, out.tar_removed, out.shared_blobs_kept, out.dropped_blobs), (true, true, false, 1, vec![only_a.clone()]));
+        assert!(!has(&s, &only_a) && has(&s, &shared));
+        assert_eq!((&s.input_have_manifest("p", &m1).unwrap()["manifest"], &s.input_have_manifest("p", &m2).unwrap()["missing"]), (&json!(false), &json!([])));
+        assert_eq!(s.drop_input("p", &shared).unwrap_err().code, ErrorCode::Conflict);
+
+        let out2 = s.drop_input("p", &m2).unwrap();
+        assert!(out2.manifest_removed && out2.shared_blobs_kept == 0 && !has(&s, &shared) && !has(&s, &only_b));
+        assert!(!s.drop_input("p", &m1).unwrap().found_on_hub);
+
+        let tar = sha256_hex(b"legacy-tar-bytes");
+        s.put_blob_range("p", &tar, 0, 16, b"legacy-tar-bytes").unwrap();
+        let tar_out = s.drop_input("p", &tar).unwrap();
+        assert!(tar_out.found_on_hub && tar_out.tar_removed && !has(&s, &tar));
         fs::remove_dir_all(dir).unwrap();
     }
 }

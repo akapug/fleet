@@ -172,6 +172,8 @@ fn grade_rows(got: &Value, graded: &[crate::record::Row], why: Option<String>) -
     out
 }
 
+const FIRST_COMMIT_MIN: f64 = 20.0;
+
 struct Keys {
     slots_dir: PathBuf,
     memo_s: f64,
@@ -203,11 +205,11 @@ impl Keys {
         } else {
             raw_slots_dir
         };
-        Keys { slots_dir: root.join(slots_dir), memo_s: number("stopguard.slots_memo_s", 300.0), first_commit_min: number("lane_ledger.first_commit_min", 20.0) }
+        Keys { slots_dir: root.join(slots_dir), memo_s: number("stopguard.slots_memo_s", 300.0), first_commit_min: FIRST_COMMIT_MIN }
     }
 
     fn memo(&self, seat: &str, now: f64) -> Option<Memo> {
-        let path = crate::laneboard::memo_path(&self.slots_dir, seat);
+        let path = crate::lane_census::slots_memo_file(&self.slots_dir, seat);
         let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, 65_536, false).ok()?;
         let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
         if !fleetd_infra::json::py_eq_int(doc.get("v"), 1) || doc["seat"].as_str().map(str::to_lowercase) != Some(seat.to_lowercase()) {
@@ -234,10 +236,6 @@ struct Memo {
     transcript: Option<String>,
 }
 
-fn memo_path(dir: &std::path::Path, seat: &str) -> PathBuf {
-    let safe: String = seat.to_lowercase().chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
-    dir.join(format!("stopguard-slots-{}.json", if safe.is_empty() { "seat" } else { &safe }))
-}
 
 /// The head line and the `--json` document, from the one reader's answer (`{live, rows?, shells?, why?, shells_why?}`): the
 /// rows and the shell half BOTH ride `got` (one census, one table). An unread session is
@@ -272,7 +270,7 @@ fn render_with_hookless(
     let (head, why) = match (got["why"].as_str(), hookless) {
         (Some(_), _) if use_published => {
             let (run, eff) = published.expect("checked above");
-            let file = memo_path(&keys.slots_dir, seat);
+            let file = crate::lane_census::slots_memo_file(&keys.slots_dir, seat);
             let source = file.file_name().and_then(|n| n.to_str()).unwrap_or("stopguard-slots");
             let of = eff.map_or_else(String::new, |e| format!(" of {e}"));
             (format!("lanes of {seat}: {run}{of} running, read from {source}"), Value::Null)
@@ -485,7 +483,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let keys = Keys { slots_dir: dir.clone(), memo_s: 300.0, first_commit_min: 20.0 };
-        let path = memo_path(&dir, "lead");
+        let path = crate::lane_census::slots_memo_file(&dir, "lead");
         for v in [json!(1), json!(1.0), json!(true)] {
             let doc = json!({"v": v, "seat": "Lead", "at": 95.0, "running": 2, "subagents": {"transcript_path": "/t"}});
             std::fs::write(&path, doc.to_string()).unwrap();
@@ -510,7 +508,7 @@ mod tests {
         let target = dir.join("real.json");
         let doc = json!({"v": 1, "seat": "lead", "at": 95.0, "running": 2, "subagents": {"transcript_path": "/t"}});
         std::fs::write(&target, doc.to_string()).unwrap();
-        std::os::unix::fs::symlink(&target, memo_path(&dir, "lead")).unwrap();
+        std::os::unix::fs::symlink(&target, crate::lane_census::slots_memo_file(&dir, "lead")).unwrap();
         let got = keys.memo("lead", 100.0);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(got.is_none(), "Keys::memo must refuse symlinked memo file");
@@ -536,7 +534,7 @@ mod hardening_w3_tests {
             "running": 2,
             "subagents": {"transcript_path": "/t"}
         });
-        std::fs::write(memo_path(&outside, "lead"), doc.to_string()).unwrap();
+        std::fs::write(crate::lane_census::slots_memo_file(&outside, "lead"), doc.to_string()).unwrap();
 
         std::fs::write(
             root.join("settings.json"),
@@ -697,9 +695,9 @@ fn devin_seat_laneboard_head_reads_published_stopguard_slots_count() {
     let dir = std::env::temp_dir().join(format!("laneboard-devin-7-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (now, seat) = (1_800_003_000.0, "fleet-devin-demowb");
+    let (now, seat) = (1_800_003_000.0, "demobc");
     let doc = json!({"v": 1, "seat": seat, "at": now - 5.0, "alive": 7, "running": 7, "effective": 7, "subagents": {"session_id": "devin:live"}});
-    std::fs::write(memo_path(&dir, seat), doc.to_string()).unwrap();
+    std::fs::write(crate::lane_census::slots_memo_file(&dir, seat), doc.to_string()).unwrap();
     let keys = Keys { slots_dir: dir.clone(), memo_s: 300.0, first_commit_min: 20.0 };
     let memo = keys.memo(seat, now);
     let _ = std::fs::remove_dir_all(&dir);
@@ -709,6 +707,6 @@ fn devin_seat_laneboard_head_reads_published_stopguard_slots_count() {
     assert!(head.contains("7 of 7 running") && !head.contains("0 running") && !head.contains("21 stale"), "{head}");
     assert_eq!((&out["running"], &out["why"], &out["readers"]["lanes"], &out["readers"]["memo"]), (&json!(7), &Value::Null, &json!(7), &json!(7)));
     let hooked = Some(Memo { running: Some(3), effective: Some(4), at: now - 5.0, transcript: Some("/t.jsonl".into()) });
-    let (h_head, h_out) = render_with_hookless("fleet-demosb-claude", &got, &hooked, now, &keys, None);
+    let (h_head, h_out) = render_with_hookless("fleet-demotb-claude", &got, &hooked, now, &keys, None);
     assert!(h_head.contains("UNKNOWN") && h_out["running"].is_null(), "{h_head} {h_out}");
 }

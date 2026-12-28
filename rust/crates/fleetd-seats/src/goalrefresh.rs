@@ -171,15 +171,20 @@ impl Watch {
                 None => true,
             }
         });
-        let candidates: Vec<String> = due.iter().map(|(seat, _)| seat.clone()).collect();
-        let work = if candidates.is_empty() {
-            BTreeMap::new()
-        } else {
-            seams.open_tasks(&candidates).unwrap_or_default()
-        };
-        due.retain(|(seat, _)| work.get(seat).copied().unwrap_or(0) > 0);
         let names: Vec<String> = due.iter().map(|(seat, _)| seat.clone()).collect();
         let verdicts = if names.is_empty() { BTreeMap::new() } else { seams.verdicts(&names) };
+        // Only a seat the verdict reads Listening is worth asking what it holds.
+        let listening: Vec<String> = due
+            .iter()
+            .map(|(seat, _)| seat.clone())
+            .filter(|seat| verdicts.get(seat).is_some_and(|v| v.as_deref() == Ok(crate::state::LISTENING)))
+            .collect();
+        let work = if listening.is_empty() {
+            BTreeMap::new()
+        } else {
+            seams.open_tasks(&listening).unwrap_or_default()
+        };
+        due.retain(|(seat, _)| work.get(seat).copied().unwrap_or(0) > 0);
         // At most three lines a pass; the rest are due again next pass, their cycles waiting like a held pane's.
         let mut typed = 0usize;
         for (seat, line) in due {
@@ -336,7 +341,11 @@ mod tests {
             agy("seat-c"),
             agy("seat-d"),
             agy("seat-e"),
+            // Never between turns: a pane that does not read is due every period, and its verdict must be
+            // read BEFORE the tasks fold, or it costs that fold every pass forever.
+            agy("working-seat"),
         ]);
+        seams.verdicts.insert("working-seat".to_owned(), Ok(crate::state::WORKING.to_owned()));
         seams.paused.push("project-paused".to_owned());
         seams.tasks.insert("idle-seat".to_owned(), 0);
         seams.tasks.insert("event-seat".to_owned(), 0);
@@ -353,6 +362,7 @@ mod tests {
         assert!(rep.sent.is_empty(), "{rep:?}");
         assert_eq!(seams.task_reads.get(), 1, "one tasks read a pass");
         assert!(!seams.task_names.borrow().iter().any(|s| s == "paused-seat"), "the paused seat never reaches the tasks read: {:?}", seams.task_names.borrow());
+        assert!(!seams.task_names.borrow().iter().any(|s| s == "working-seat"), "a seat that is not Listening never reaches the tasks read: {:?}", seams.task_names.borrow());
         seams.tasks_unread.clear();
         let rep = watch.run(&cfg(), t0 + 3660.0, &seams);
         assert_eq!(rep.sent.len(), 3, "{rep:?}");

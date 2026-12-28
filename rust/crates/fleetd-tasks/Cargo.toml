@@ -19,18 +19,10 @@ fleetd-bones = { path = "../fleetd-bones" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "=1.0.154"
 
-[features]
-# Opt-in only from integration-test dev dependencies, not a default runtime API.
-test-support = []
-
 [dev-dependencies]
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
-# Self dev-dep keeps fleetd-tasks' test-build feature set unified with `--workspace` for warm-slot reuse.
-fleetd-tasks = { path = ".", features = ["test-support"] }
-# No fleetd-front here: with it these tests are checked last at every change, after all the front stands on. A test that
-# starts a front stands in fleetd-front tests/tasks.
-# Duty 10's census, which the lane census takes its running verdicts from (lane_census::seat_rows' `running`), as the front
-# binds it: the unit and black-box teeth read through the same census the lane-end tick does.
-fleetd-planner = { path = "../fleetd-planner" }
+# No fleetd-front and no fleetd-planner here: fleetd-planner depends on fleetd-tasks, so a dev-dependency on it would
+# create a cycle that recompiles fleetd-planner on every fleetd-tasks test build. Cross-crate tests that wire
+# fleetd-planner readers into fleetd-tasks stand in fleetd-planner/tests/.
 # A test writes a Devin session store in the CLI's own shape; the features are fleetd-seats', so the build is shared.
 rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }

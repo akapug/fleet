@@ -18,9 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 pub const WORKING: &str = "WORKING";
-/// The setting: how recent a hook call or a subagent transcript write after the turn end must be to read as work.
-pub const WORKING_WRITE_S: &str = "seats.working_write_s";
-/// Its shipped default (rust/crates/fleetd-store/src/settings/shipped_fleet.json), for a reader whose settings lack it.
+/// How recent a hook call or a subagent transcript write after the turn end must be to read as work (prior default of seats.working_write_s).
 pub const WORKING_WRITE_DEFAULT_S: f64 = 300.0;
 /// How a WORKING reason starts, so the state's reason names the signal ([`crate::state::Facts::classify`]).
 pub const LEAD: &str = "work in flight after its turn ended";
@@ -84,7 +82,7 @@ fn goes_on(transcript: &Path, ended: f64, now: f64, tail_bytes: u64) -> Option<S
     // Only a mid-turn record dated after the turn end: a fold or a resume writes a prompt or a tool result the seat
     // never answers, and such a record is older than the turn end its hooks recorded since.
     match ending(transcript, tail_bytes)? {
-        Ending::Mid(what, Some(at)) if at > ended => Some(format!("its transcript's newest record, {} ago, is mid-turn ({what})", age(now.max(at) - at))),
+        Ending::Mid(what, Some(at)) | Ending::ToolCall(what, Some(at)) if at > ended => Some(format!("its transcript's newest record, {} ago, is mid-turn ({what})", age(now.max(at) - at))),
         _ => None,
     }
 }
@@ -121,6 +119,8 @@ pub enum Ending {
     Ended,
     /// What the record is, and its own timestamp (None when it carries none that reads).
     Mid(String, Option<f64>),
+    /// Mid-turn and held by an OPEN TOOL CALL: the model asked for tools and one of them has no result yet.
+    ToolCall(String, Option<f64>),
 }
 
 type Stamp = (i64, i64, u64);
@@ -151,7 +151,7 @@ pub fn ending(path: &Path, tail_bytes: u64) -> Option<Ending> {
 /// The newest main-chain record that decides: an assistant message's stop reason (end_turn, stop_sequence, max_tokens,
 /// refusal or an API error end a turn; tool_use or another reason is mid-turn; none decides nothing), a user record (a tool result or a prompt opens
 /// work; an interruption notice ends it), Claude Code's own turn-end records (stop_hook_summary, turn_duration,
-/// away_summary). A sidechain, meta, local-command or compact-summary record, an attachment and every bookkeeping type
+/// away_summary, a hook's hook_stopped_continuation). A sidechain, meta, local-command or compact-summary record, any other attachment and every bookkeeping type
 /// (queue-operation, file-history-snapshot, ...) decide nothing.
 pub fn main_ending(lines: &[String]) -> Option<Ending> {
     for line in lines.iter().rev() {
@@ -169,7 +169,7 @@ pub fn main_ending(lines: &[String]) -> Option<Ending> {
                 let message = rec.get("message");
                 return match message.and_then(|m| m.get("stop_reason")).and_then(Value::as_str) {
                     Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal") => Some(Ending::Ended),
-                    Some("tool_use") => Some(Ending::Mid(format!("a tool call{}", tool_names(message)), at)),
+                    Some("tool_use") => Some(Ending::ToolCall(format!("a tool call{}", tool_names(message)), at)),
                     Some(other) => Some(Ending::Mid(format!("an assistant message that stopped on {other}"), at)),
                     None => continue,
                 };
@@ -180,6 +180,9 @@ pub fn main_ending(lines: &[String]) -> Option<Ending> {
                     Some(Value::String(s)) => s.clone(),
                     Some(Value::Array(blocks)) => {
                         if blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")) {
+                            if let Some(what) = open_call(lines, rec.get("message").and_then(Value::as_object)) {
+                                return Some(Ending::ToolCall(what, at));
+                            }
                             return Some(Ending::Mid("a tool result the model has not answered".to_owned(), at));
                         }
                         blocks.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" ")
@@ -199,10 +202,45 @@ pub fn main_ending(lines: &[String]) -> Option<Ending> {
                 Some("stop_hook_summary" | "turn_duration" | "away_summary") => return Some(Ending::Ended),
                 _ => continue,
             },
+            // A hook's answer ended the turn between two tool calls: no reply follows the tool result before it.
+            Some("attachment") if rec.get("attachment").and_then(|a| a.get("type")).and_then(Value::as_str) == Some("hook_stopped_continuation") => return Some(Ending::Ended),
             _ => continue,
         }
     }
     None
+}
+
+/// The tool call of the reply above `result` that no record below it answered: Claude Code writes one record per
+/// tool_use, so a reply that called two tools in parallel and had one answered leaves the other running. Every id
+/// its `tool_use` blocks asked for, matched against the `tool_use_id` of the `tool_result` blocks of the records
+/// BELOW it — an assistant record's own blocks never hold a result. None decides nothing, as this crate's gauges
+/// always do: no reply that reads, no call that reads, or every call answered (the hung request after a tool result,
+/// which must still read jammed) — only a call whose id no record answered is held.
+fn open_call(lines: &[String], msg: Option<&Map<String, Value>>) -> Option<String> {
+    let parsed: Vec<Value> = lines.iter().rev().skip(1).filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
+    // ONE REPLY: every record of the message id this result answers, not only the newest — Claude Code writes one
+    // record per tool_use, so a reply that called two tools in parallel is several records under one `message.id`.
+    let id = msg.and_then(|m| m.get("tool_use_id")).and_then(Value::as_str);
+    let replies: Vec<&Value> = match id {
+        Some(id) => parsed.iter().filter(|r| r.get("type").and_then(Value::as_str) == Some("assistant")
+            && r.get("message").and_then(|m| m.get("content")).and_then(Value::as_array).is_some_and(|blocks| blocks.iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use") && b.get("id").and_then(Value::as_str) == Some(id)))).collect(),
+        None => vec![],
+    };
+    let asked = block_ids(replies.iter().copied(), "tool_use", "id");
+    let head = asked.first()?;
+    let answered: BTreeSet<String> = block_ids(parsed.iter().filter(|r| r.get("type").and_then(Value::as_str) == Some("user")), "tool_result", "tool_use_id").into_iter().collect();
+    if answered.contains(head) { None } else { Some(format!("{} of its {} tool calls with no result yet", asked.len().saturating_sub(answered.len()), asked.len())) }
+}
+
+/// Every `key` of the blocks of kind `kind` in `records` (one read for a reply's `tool_use` ids and a result's
+/// `tool_use_id`, the two that stand apart only in the kind and the key).
+fn block_ids<'a>(records: impl Iterator<Item = &'a Value>, kind: &str, key: &str) -> Vec<String> {
+    records.filter_map(|r| r.get("message").and_then(|m| m.get("content")).and_then(Value::as_array))
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some(kind))
+        .filter_map(|b| b.get(key).and_then(Value::as_str).map(str::to_owned))
+        .collect()
 }
 
 fn tool_names(message: Option<&Value>) -> String {
@@ -239,7 +277,7 @@ fn hook_call_after(
         .filter_map(|(key, whose)| at(key).map(|t| (t, whose)))
         .filter(|(t, _)| *t > ended && now - *t <= window)
         .max_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(t, whose)| format!("its hooks saw {whose} call {} ago, after its turn end ({WORKING_WRITE_S} {})", age((now - t).max(0.0)), window as i64))
+        .map(|(t, whose)| format!("its hooks saw {whose} call {} ago, after its turn end (working window {} s)", age((now - t).max(0.0)), window as i64))
 }
 
 /// A subagent transcript (`<project>/<session>/subagents/*.jsonl`) written after the turn end and within `window`.
@@ -259,7 +297,7 @@ fn subagent_write_after(transcript: &Path, ended: f64, now: f64, window: f64) ->
         }
     }
     let (at, name) = newest?;
-    (at > ended && now - at <= window).then(|| format!("its subagent transcript {name} was written {} ago, after its turn end ({WORKING_WRITE_S} {})", age((now - at).max(0.0)), window as i64))
+    (at > ended && now - at <= window).then(|| format!("its subagent transcript {name} was written {} ago, after its turn end (working window {} s)", age((now - at).max(0.0)), window as i64))
 }
 
 // -- a pane-read seat (a vendor CLI: pi, Devin, OpenCode) ---------------------------------------------------------
@@ -268,19 +306,19 @@ fn subagent_write_after(transcript: &Path, ended: f64, now: f64, window: f64) ->
 pub fn pane_in_flight(global: &Path, proc_root: &Path, record: &Map<String, Value>, leader: Option<i64>, chat_seen: Option<f64>, now: f64, window: f64) -> Option<String> {
     if window > 0.0 {
         if let Some(at) = chat_seen.filter(|at| *at <= now + 60.0 && now - *at <= window) {
-            return Some(format!("it was active in chat {} ago ({WORKING_WRITE_S} {})", age((now - at).max(0.0)), window as i64));
+            return Some(format!("it was active in chat {} ago (working window {} s)", age((now - at).max(0.0)), window as i64));
         }
         // A named run directory wins even if its ledger is absent: an old default ledger is not this turn.
         let dir = crate::recipe::pi_run_dir(record).map(PathBuf::from).or_else(|| {
             let seat = record.get("seat").and_then(Value::as_str).filter(|s| crate::record::valid_name(s));
             record.get("directory").and_then(Value::as_str).filter(|d| !d.is_empty()).map(PathBuf::from)
-                .or_else(|| seat.map(|s| global.join("seats").join(s))).map(|d| d.join("pi"))
+                .or_else(|| seat.map(|s| crate::record::kept_dir(global, &global.join("seats"), s, "pi"))).map(|d| d.join("pi"))
         });
         let ledger = dir.map(|d| d.join("pi-local-ledger.jsonl"));
         if let Some((ledger, st)) = ledger.and_then(|l| std::fs::metadata(&l).ok().map(|st| (l, st))) {
             let at = st.mtime() as f64 + st.mtime_nsec() as f64 / 1e9;
             if now - at <= window && !pi_turn_ended(&ledger) {
-                return Some(format!("its pi ledger recorded a model call {} ago ({WORKING_WRITE_S} {})", age((now - at).max(0.0)), window as i64));
+                return Some(format!("its pi ledger recorded a model call {} ago (working window {} s)", age((now - at).max(0.0)), window as i64));
             }
         }
     }
@@ -291,13 +329,14 @@ pub fn pane_in_flight(global: &Path, proc_root: &Path, record: &Map<String, Valu
 /// The tail of a pi ledger one look reads. Its longest row of 3,938 was 5.7 KB.
 const PI_LEDGER_TAIL_BYTES: u64 = 64 * 1024;
 
-/// Whether the newest record of a pi ledger that decides is its turn's end: a `Stop` hook that held nothing.
+/// Whether the newest record of a pi ledger that decides leaves no turn running: a `Stop` hook that held nothing, or a session start nothing has followed (a new agent's first words waited out the working window).
 fn pi_turn_ended(ledger: &Path) -> bool {
     let lines = crate::gather::tail_lines(ledger, PI_LEDGER_TAIL_BYTES).unwrap_or_default();
     lines.iter().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find_map(|r| {
         match (r.get("ev").and_then(Value::as_str)?, r.get("event").and_then(Value::as_str)) {
             ("request" | "response", _) => Some(false),
             ("hook", Some("Stop")) => Some(!crate::pytext::py_truthy(r.get("blocked"))),
+            ("hook", Some("SessionStart")) => Some(true),
             ("hook", Some("UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure")) => Some(false),
             _ => None,
         }
@@ -329,7 +368,7 @@ impl crate::gather::ChatReads for BeatChat {
 // -- 3 and 4. its live process ----------------------------------------------------------------------------------------
 
 /// The seat's recorded process when it is still that process (its pid and start identity), else None.
-fn live_pid(proc_root: &Path, record: &Map<String, Value>) -> Option<i64> {
+pub fn live_pid(proc_root: &Path, record: &Map<String, Value>) -> Option<i64> {
     let pid = record.get("session_pid").filter(|v| !v.is_boolean()).and_then(Value::as_i64).filter(|p| *p > 0)?;
     let identity = record.get("session_pid_identity").and_then(Value::as_str);
     (crate::lifecycle::alive(&crate::lifecycle::RealStat::at(proc_root), pid, identity) == Some(true)).then_some(pid)

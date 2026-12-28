@@ -2,7 +2,6 @@ package fabd
 
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,13 +21,6 @@ import (
 	"github.com/akapug/fleet/client/internal/fabdtest"
 	"github.com/akapug/fleet/client/internal/proto"
 )
-
-func TestMain(m *testing.M) {
-	if os.Getenv("FABC_FAKE_SSH") != "" {
-		os.Exit(fakeSSH(os.Args[1:]))
-	}
-	os.Exit(m.Run())
-}
 
 // fakeSSH is ssh as the client drives it. ControlMaster=auto on a path with no master makes one there, on the route in
 // FAKE_ROUTE; on a path whose master was made on another route, or marked silent, it is a channel on a master whose peer
@@ -94,9 +86,12 @@ func fakeSSH(args []string) int {
 			if fakeSharedRefused() {
 				return 255 // a channel the door's sshd refused on a full master: ssh exits 255 at once and says nothing
 			}
-		} else if err := os.WriteFile(path, []byte("live "+route), 0o600); err != nil {
-			fmt.Fprintln(os.Stderr, "fake ssh:", err)
-			return 255
+		} else {
+			os.Remove(path) // a socket no one listens on is taken over, as ssh does
+			if err := os.WriteFile(path, []byte("live "+route), 0o600); err != nil {
+				fmt.Fprintln(os.Stderr, "fake ssh:", err)
+				return 255
+			}
 		}
 	}
 	conn, err := net.Dial("unix", os.Getenv("FAKE_FABD"))
@@ -164,7 +159,11 @@ func newFakeDoor(t *testing.T, door map[string]any) *fakeDoor {
 	savedSSH, savedBase, savedRoute, savedUnit := sshPath, controlBase, routeSource, masterUnit
 	sshPath, controlBase, masterUnit = os.Args[0], base, func() []string { return nil }
 	routeSource = func(host, port string) string { return os.Getenv("FAKE_ROUTE") }
-	t.Cleanup(func() { sshPath, controlBase, routeSource, masterUnit = savedSSH, savedBase, savedRoute, savedUnit })
+	savedEnding := ending.Swap(false) // an earlier test may have ended this process's sharing
+	t.Cleanup(func() {
+		sshPath, controlBase, routeSource, masterUnit = savedSSH, savedBase, savedRoute, savedUnit
+		ending.Store(savedEnding)
+	})
 	b, err := Bind(root)
 	if err != nil {
 		t.Fatalf("Bind: %v", err)
@@ -173,21 +172,6 @@ func newFakeDoor(t *testing.T, door map[string]any) *fakeDoor {
 		t.Fatalf("binding has no gateway: %+v", b)
 	}
 	return &fakeDoor{binding: b, log: log, control: fmt.Sprintf("%s/fabc-%d", base, os.Getuid())}
-}
-
-func (d *fakeDoor) lines(t *testing.T, word string) []string {
-	t.Helper()
-	data, err := os.ReadFile(d.log)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		t.Fatal(err)
-	}
-	var out []string
-	for _, line := range strings.Split(string(bytes.TrimSpace(data)), "\n") {
-		if strings.HasPrefix(line, word+" ") {
-			out = append(out, line)
-		}
-	}
-	return out
 }
 
 func option(line, name string) string {
@@ -249,26 +233,6 @@ func (d *fakeDoor) whoami(t *testing.T, timeout time.Duration) (time.Duration, e
 		t.Fatalf("reply = %v", reply)
 	}
 	return time.Since(began), err
-}
-
-// shippedClient is a client.* setting as fabd/defaults.json ships it: the one table both clients read.
-func shippedClient(t *testing.T, key string) int64 {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join("..", "..", "..", "fabd", "defaults.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc struct {
-		Service map[string]any `json:"service"`
-	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		t.Fatal(err)
-	}
-	value, ok := doc.Service[key].(float64)
-	if !ok {
-		t.Fatalf("fabd/defaults.json service has no %s", key)
-	}
-	return int64(value)
 }
 
 // The silent peer: a master that stands on the live route but whose peer stopped answering. A call through it gets no
@@ -354,40 +318,9 @@ func TestARouteChangeNeverReusesTheOldRoutesMaster(t *testing.T) {
 	}
 }
 
-// Keepalive: a master whose peer goes silent ends itself within interval x count; the door's values win, else the
-// shipped client.* settings. The packets go unmarked (IPQoS none), as transport.py's.
-func TestTheClientSshKeepsAliveFromTheSettings(t *testing.T) {
-	d := newFakeDoor(t, map[string]any{"server_alive_s": 4, "server_alive_count": 2})
-	if _, err := d.whoami(t, 6*time.Second); err != nil {
-		t.Fatalf("call: %v", err)
-	}
-	dial := d.lines(t, "dial")[0]
-	if option(dial, "ServerAliveInterval") != "4" || option(dial, "ServerAliveCountMax") != "2" || option(dial, "IPQoS") != "none" {
-		t.Fatalf("argv = %s", dial)
-	}
-	if option(dial, "ConnectTimeout") != "2" {
-		t.Fatalf("argv = %s", dial)
-	}
-
-	shipped := newFakeDoor(t, nil)
-	if _, err := shipped.whoami(t, 6*time.Second); err != nil {
-		t.Fatalf("call: %v", err)
-	}
-	dial = shipped.lines(t, "dial")[0]
-	if option(dial, "ServerAliveInterval") != fmt.Sprint(shippedClient(t, "client.ssh_server_alive_s")) ||
-		option(dial, "ServerAliveCountMax") != fmt.Sprint(shippedClient(t, "client.ssh_server_alive_count")) {
-		t.Fatalf("argv = %s", dial)
-	}
-	if option(dial, "cwd") != "/" {
-		t.Fatalf("ssh spawned outside root cwd: %s", dial)
-	}
-}
-
 // A follow on an admitted job reads through a fabd outage longer than call_retrying's budget, for the patience window.
 func TestFollowReadsThroughAFabdOutage(t *testing.T) {
-	saved := retryDelays
-	retryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond}
-	t.Cleanup(func() { retryDelays = saved })
+	t.Cleanup(SetReconnectDraw(func(time.Duration) time.Duration { return time.Millisecond }))
 	t.Setenv("FABD_FOLLOW_PATIENCE_S", "30")
 	var calls atomic.Int32
 	s := fabdtest.New(t, func(op string, fields map[string]any) map[string]any {
@@ -428,9 +361,7 @@ func TestFollowPastItsPatienceNamesTheRefollow(t *testing.T) {
 // pins that a follow reading through no-answer rounds reaps every ssh it ran, so one follow holds at most one
 // connection.
 func TestAFollowReapsEverySshItRan(t *testing.T) {
-	saved := retryDelays
-	retryDelays = []time.Duration{time.Millisecond}
-	t.Cleanup(func() { retryDelays = saved })
+	t.Cleanup(SetReconnectDraw(func(time.Duration) time.Duration { return time.Millisecond }))
 	t.Setenv("FABD_FOLLOW_PATIENCE_S", "30")
 	d := newFakeDoor(t, nil)
 	var waits atomic.Int32
@@ -463,9 +394,7 @@ func TestAFollowReapsEverySshItRan(t *testing.T) {
 // A follow of an admitted job reads a full fabd (stream.max_connections, refused at the hello before any request
 // frame) as no answer within its patience; every other refusal stays an answer.
 func TestFollowRidesOutAFullFabd(t *testing.T) {
-	saved := retryDelays
-	retryDelays = []time.Duration{time.Millisecond}
-	t.Cleanup(func() { retryDelays = saved })
+	t.Cleanup(SetReconnectDraw(func(time.Duration) time.Duration { return time.Millisecond }))
 	t.Setenv("FABD_FOLLOW_PATIENCE_S", "30")
 	full := map[string]any{"ok": false, "error": "BACKPRESSURE", "detail": "stream.max_connections"}
 	var hellos atomic.Int32

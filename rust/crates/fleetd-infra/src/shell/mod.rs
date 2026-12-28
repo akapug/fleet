@@ -588,10 +588,25 @@ impl<'o, 'e> Reader<'o, 'e> {
         }
     }
 
+    /// Variable `name` gets a value here (`Read.made_vars`). In a branch, a loop, a pipeline, the background or a subshell, or a
+    /// second time, nobody can say what it holds later; `mktemp` wants three X, and only a parent the words name counts.
+    fn var_set(&mut self, name: &str, value: &str) {
+        let mut next = (self.i..self.n).map(|k| self.s[k]).skip_while(|c| matches!(c, ' ' | '\t'));
+        let own = match (next.next(), next.next()) {
+            (Some('|'), after) => after == Some('|'),
+            (Some('&'), after) => after == Some('&'),
+            _ => true,
+        };
+        let sure = own && self.folders.settled_so_far() && self.mktemp_dirs.get(name).is_some_and(|dir| {
+            basename(dir).contains("XXX") && value.contains(&parent_dir(dir))
+        });
+        self.out.made_vars.entry(name.to_string()).and_modify(|once| *once = false).or_insert(sure);
+    }
+
     /// Resolve a dynamic `cd` operand (`$d`, `${d}`, `$d/..`, `${d}/sub`) when `d` came from `mktemp -d`.
     /// Returns `(resolved_path, mktemp_parent_to_stat)` where `mktemp_parent_to_stat` is `Some(parent)` when the resolved
-    /// path is the `mktemp -d` directory itself (created at runtime iff `parent` exists on disk).
-    fn resolve_mktemp_cd(&self, w: &Word) -> Option<(String, Option<String>)> {
+    /// path is the `mktemp -d` directory itself (created at runtime iff `parent` exists on disk); last, that parent in any case.
+    fn resolve_mktemp_cd(&self, w: &Word) -> Option<(String, Option<String>, String)> {
         if !w.dynamic || w.glob {
             return None;
         }
@@ -625,14 +640,14 @@ impl<'o, 'e> Reader<'o, 'e> {
         }
         let dir = self.mktemp_dirs.get(name)?;
         if tail.is_empty() {
-            return Some((dir.clone(), Some(parent_dir(dir))));
+            return Some((dir.clone(), Some(parent_dir(dir)), parent_dir(dir)));
         }
         if self.out.cd_physical && tail.split('/').any(|p| p == "..") {
             return None;
         }
         let resolved = normpath(&join(dir, tail.trim_start_matches('/')));
         let parent = (resolved == *dir).then(|| parent_dir(&resolved));
-        Some((resolved, parent))
+        Some((resolved, parent, parent_dir(dir)))
     }
 
     fn at(&self, i: usize) -> Option<char> {
@@ -1650,7 +1665,8 @@ impl<'o, 'e> Reader<'o, 'e> {
         Ok(())
     }
 
-    fn push(&mut self, command: Command) -> Step<usize> {
+    fn push(&mut self, mut command: Command) -> Step<usize> {
+        command.before_opaque = self.depth == 0 && self.folders.settled_so_far() && !self.out.cwd_opaque && !self.out.cwd_unsettled;
         let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
         let words: usize = command.words.iter().map(word_floor).sum::<usize>()
             + command.args().iter().map(word_floor).sum::<usize>();
@@ -1762,6 +1778,7 @@ impl<'o, 'e> Reader<'o, 'e> {
         if head.first().is_some_and(|w| w.text == "for" && !w.dynamic) {
             self.out.cwd_control = true;
             if let Some(var) = head.get(1) {
+                self.var_set(&var.text, "");
                 self.mktemp_dirs.remove(&var.text);
                 self.dynamic_vars.insert(var.text.clone());
             }
@@ -1811,6 +1828,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                         self.mktemp_dirs.remove(name);
                     }
                 }
+                self.var_set(name, &value.text);
             }
             if !redirects.is_empty() {
                 let mut command = Command::new(
@@ -1835,6 +1853,7 @@ impl<'o, 'e> Reader<'o, 'e> {
             for (idx, w) in head[1..].iter().enumerate() {
                 if let Some((name, end)) = assign_match(&w.text) {
                     let value = after(&w.text, end);
+                    let (var, said) = (name.clone(), value.clone());
                     let word = Word::plain(value.clone(), w.dynamic, w.glob);
                     self.charge(word_floor(&word))?;
                     self.out.assigned.push(word);
@@ -1852,6 +1871,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                             self.mktemp_dirs.remove(&name);
                         }
                     }
+                    self.var_set(&var, &said);
                 }
             }
             return Ok(None);
@@ -1883,6 +1903,14 @@ impl<'o, 'e> Reader<'o, 'e> {
         if command.program() == "eval" {
             self.out.cwd_control = true;
             self.out.cwd_opaque = true;
+        }
+        if matches!(command.program(), "read" | "unset" | "printf" | "mapfile" | "readarray" | "getopts") {
+            command.args().iter().for_each(|w| self.var_set(&w.text, ""));
+        }
+        if command.program() == "git" {
+            // Where `mktemp` failed, `$d/sub` is `/sub`, any folder at all: the parent must be there for it too.
+            let made = command.args().iter().filter_map(|w| self.resolve_mktemp_cd(w).map(|(dir, _, need)| (w.text.clone(), dir, need)));
+            command.made_dirs = made.collect();
         }
         if command.program() == "read" {
             for w in command.args() {
@@ -1943,7 +1971,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                     }
                 };
                 let mktemp_hit = operand.and_then(|w| self.resolve_mktemp_cd(w));
-                if let Some((resolved, probe_parent)) = mktemp_hit {
+                if let Some((resolved, probe_parent, _)) = mktemp_hit {
                     if let Some(ref parent) = probe_parent {
                         self.out.cd_needs.insert(resolved.clone(), parent.clone());
                     }
@@ -2310,12 +2338,13 @@ fn docs_settle(out: &mut Read, max_depth: usize, max_paren_frames: usize) -> Ste
             } else {
                 "heredoc"
             };
-            let (text, cwd, host, after_chain, body_line) = (
+            let (text, cwd, host, after_chain, body_line, unknown_cd) = (
                 chars_exact(body),
                 command.cwd.clone(),
                 command.host.clone(),
                 command.cwd_unsettled,
                 command.stdin_body_line.unwrap_or(1),
+                command.cwd_unknown_cd.clone(),
             );
             let cwds = command
                 .cwds
@@ -2337,6 +2366,9 @@ fn docs_settle(out: &mut Read, max_depth: usize, max_paren_frames: usize) -> Ste
             nested.cwd_after_chain = after_chain;
             nested.folders = Folders::new(Dirs::of(cwds));
             nested.folders.own = true;
+            if let Some(cd) = unknown_cd {
+                nested.folders.here.unknown_cd = Some(cd);
+            }
             nested.statements()?;
         } else if INTERPRETERS.contains(&name) {
             out.scripts.push((name.to_string(), body.clone()));
@@ -2487,7 +2519,8 @@ fn read_inner(
         }
     });
     // A reading that stopped short closed no loop: what its commands' folders may be is not settled.
-    out.cwd_opaque |= got.is_err();
+    let stopped = got.is_err();
+    out.cwd_opaque |= stopped;
     match got {
         Ok(()) => {}
         // The earliest reason is the true cause: a stop at the end never overwrites one the reading met first.
@@ -2508,7 +2541,13 @@ fn read_inner(
     // What moves the whole call's folder (pushd, source, env -C), or a cd in a form [`folders`] does not follow.
     let lost = out.cwd_unsettled || (out.cwd_opaque && out.cwd_change);
     out.cwd_unsettled |= out.cwd_control && out.cwd_change;
+    // A function, an eval or a sourced file may set any variable.
+    let vars = if out.cwd_opaque || out.moved_unseen { BTreeMap::new() } else { std::mem::take(&mut out.made_vars) };
+    let made = |w: &str| w.trim_start_matches(['$', '{']).split(|c| !ascii_name(c)).next().and_then(|name| vars.get(name)) == Some(&true);
     for command in &mut out.commands {
+        // One such form leaves the commands from it on unknown, not those that ran before it.
+        command.made_dirs.retain(|(w, ..)| made(w));
+        let lost = lost && (stopped || !command.before_opaque);
         if lost || command.cwds.as_ref().is_some_and(|cwds| cwds.contains(&None)) {
             command.cwds = Some(Vec::new());
         } else {

@@ -1,6 +1,7 @@
 //! What the line of a phone's calls needs from the system: a listener tied to one network device, a wait on several files,
 //! and a child that is handed an open connection and one line of words, and nothing else of this process.
 use std::ffi::CString;
+use std::fs::File;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -65,25 +66,25 @@ pub fn readable(files: &[BorrowedFd<'_>], most: Duration) -> io::Result<Vec<bool
     }
 }
 
-/// Start `words` in a process group of its own. File 3 is `line`, file 4 is `note`; files 0 to 2 are /dev/null, and no other
-/// file of this process stays open in it. Its environment is PATH, LANG and HOME (`home`), and SIGTERM, SIGINT and SIGHUP
+/// Start `words` in a process group of its own. File 3 is `line`, file 4 is `note`; files 0 and 1 are /dev/null, file 2 is
+/// `log` or without one /dev/null, and no other file of this process stays open in it. Its environment is PATH, LANG and HOME (`home`), and SIGTERM, SIGINT and SIGHUP
 /// act on it although this process holds them back for itself. The system kills it when the
 /// thread that starts it here ends, however that comes about: call this from a thread that outlives the child.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-pub fn start_child(words: &[String], home: &Path, line: OwnedFd, note: OwnedFd) -> io::Result<Child> {
+pub fn start_child(words: &[String], home: &Path, line: OwnedFd, note: OwnedFd, log: Option<File>) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
     let (program, args) = words.split_first().ok_or(io::ErrorKind::InvalidInput)?;
     let word = |key: &str, other: &str| std::env::var_os(key).unwrap_or_else(|| other.into());
     // Files 3 and 4 stay taken while the child is started, so that none of Command's own files is put there and lost below.
     let mut taken = Vec::new();
-    while let Ok(file) = std::fs::File::open("/dev/null") {
+    while let Ok(file) = File::open("/dev/null") {
         if file.as_raw_fd() > 4 { break }
         taken.push(file);
     }
     let mut cmd = Command::new(program);
     cmd.args(args).env_clear().env("PATH", word("PATH", "/usr/bin:/bin")).env("LANG", word("LANG", "C.UTF-8")).env("HOME", home)
-        .current_dir(home).stdin(Stdio::from(line)).stdout(Stdio::from(note)).stderr(Stdio::null()).process_group(0);
+        .current_dir(home).stdin(Stdio::from(line)).stdout(Stdio::from(note)).stderr(log.map_or_else(Stdio::null, Stdio::from)).process_group(0);
     // SAFETY: getpid(2) takes nothing.
     let console = unsafe { libc::getpid() };
     // SAFETY: only async-signal-safe calls, on integers and a static path, run between fork and exec.
@@ -109,6 +110,6 @@ pub fn start_child(words: &[String], home: &Path, line: OwnedFd, note: OwnedFd) 
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn start_child(_: &[String], _: &Path, _: OwnedFd, _: OwnedFd) -> io::Result<Child> {
+pub fn start_child(_: &[String], _: &Path, _: OwnedFd, _: OwnedFd, _: Option<File>) -> io::Result<Child> {
     Err(io::ErrorKind::Unsupported.into())
 }

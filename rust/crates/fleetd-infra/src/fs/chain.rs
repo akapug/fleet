@@ -77,6 +77,7 @@ struct Identity {
     ctime: (i64, i64),
 }
 
+/// own-stamp: holds mode beside the identity, and pairs both times
 fn identity(meta: &Metadata) -> Identity {
     Identity {
         key: (meta.dev(), meta.ino()),
@@ -289,14 +290,6 @@ pub fn verify(ledger: &File, ledger_path: &Path, chain_path: &Path) -> Result<Se
 }
 
 /// `verify` that also hands back every ledger byte it hashed, in order: the file is covered end to end exactly once (the chain's records are checked contiguous from 0 and the unsealed suffix is hashed too), and the closing compares prove nothing moved while they were read, so the collected bytes ARE the verified file.
-pub fn verify_collect(
-    ledger: &File,
-    ledger_path: &Path,
-    chain_path: &Path,
-) -> Result<(Seal, Vec<u8>), String> {
-    verify_collect_bounded(ledger, ledger_path, chain_path, None)
-}
-
 pub(crate) fn verify_collect_bounded(
     ledger: &File,
     ledger_path: &Path,

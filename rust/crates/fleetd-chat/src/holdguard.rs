@@ -4,8 +4,7 @@ use crate::settings::Settings;
 use crate::store::ChatStore;
 use serde_json::{json, Map, Value};
 use std::fs;
-use std::os::unix::fs::OpenOptionsExt;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The --hold-why words, one per exception the rule names (holdguard.REASONS).
 pub const REASONS: [&str; 4] = ["design-fork", "owner", "large", "in-progress"];
@@ -52,7 +51,7 @@ impl Door {
 
 /// The refusal of one door: the rule's one line, then that door's accepted forms. The label sits on the
 /// head line, where a reader sees which door spoke, and the cure follows.
-pub fn refusal_of(text: &str, hold_why: Option<&str>, door: Door) -> Option<String> {
+fn refusal_of(text: &str, hold_why: Option<&str>, door: Door) -> Option<String> {
     bare_hold(text, hold_why).then(|| format!("{}: {}\n  {}", door.label(), HEAD_LINE, accepted(door)))
 }
 
@@ -608,7 +607,25 @@ fn bare_hold(text: &str, hold_why: Option<&str>) -> bool {
         && !(hold_why.is_some_and(|h| REASONS.contains(&h)) || reason_named(text) || cure_named(text) || diff_posted(text))
 }
 
-pub fn counted(store: &ChatStore, settings: &Settings, seat: &str, door: Door) {
+/// What the door says of `text`: `Err` the refusal, counted; `Ok` the notes of a guard the owner turned down
+/// (`judge.guard_modes`), which a post answers with. Both doors ask twice, before the row is signed and of the row itself
+/// (`last`), and only the row that goes in is counted as let through.
+pub fn judge(store: &ChatStore, settings: &Settings, seat: &str, text: &str, hold_why: Option<&str>, door: Door, last: bool) -> std::result::Result<Vec<String>, String> {
+    use fleetd_infra::guardmodes::BYPASS_PREFIX;
+    use fleetd_store::settings::products::{fleet_at, guard_modes};
+    let Some(refusal) = refusal_of(text, hold_why, door) else { return Ok(Vec::new()) };
+    let mut turned = Vec::new();
+    if let Some(refusal) = guard_modes(&fleet_at(store.fleet_global())).stands(GUARD, refusal, &mut turned) {
+        counted(store, settings, seat, door);
+        return Err(refusal);
+    }
+    if last {
+        turned.iter().for_each(|t| t.count(store.fleet_global(), BYPASS_PREFIX, Some(seat)));
+    }
+    Ok(turned.into_iter().filter_map(|t| t.said).collect())
+}
+
+fn counted(store: &ChatStore, settings: &Settings, seat: &str, door: Door) {
     let _ = counted_inner(store, settings, seat, door);
 }
 
@@ -619,7 +636,7 @@ fn counted_inner(store: &ChatStore, settings: &Settings, seat: &str, door: Door)
         fs::create_dir_all(parent)?;
     }
     let wait = fleetd_infra::time::safe_duration_secs(settings.number("chat.shared_lock_wait_s"));
-    let poll = Duration::from_millis(settings.int("chat.lock_poll_ms").max(1) as u64);
+    let poll = crate::settings::LOCK_POLL;
     let _guard = fleetd_infra::fs::LockGuard::exclusive_until(&lock, Instant::now() + wait, poll)?;
     let mut doc = match fleetd_infra::fs::read_regular(&path) {
         Ok(raw) => serde_json::from_slice::<Value>(&raw).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default(),
@@ -649,30 +666,14 @@ fn counted_inner(store: &ChatStore, settings: &Settings, seat: &str, door: Door)
 }
 
 fn record_row(store: &ChatStore, seat: &str, door: Door) -> std::io::Result<()> {
-    let dest = store.fleet_global().join(".state").join("friction.jsonl");
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let id = fleetd_infra::crypto::random_bytes::<8>()?;
-    let row = json!({
-        "id": fleetd_infra::crypto::hex_encode(&id),
-        "ts": fleetd_infra::time::epoch_ts(crate::readop::now_epoch()),
+    fleetd_infra::friction::append(store.fleet_global(), json!({
         "guard": GUARD,
         "seat": seat,
         "session": seat,
         "reason": REASON,
         "facts": {"family": "unknown"},
         "why": friction_why(door),
-    });
-    let mut file = fleetd_infra::fs::open_no_follow(
-        &dest,
-        std::fs::OpenOptions::new().append(true).create(true).mode(0o600),
-        false,
-    )?;
-    use std::io::Write as _;
-    file.write_all(format!("{}\n", serde_json::to_string(&row).unwrap_or_default()).as_bytes())
-        .map_err(std::io::Error::other)?;
-    Ok(())
+    }))
 }
 
 const WHY: &str = "review HOLD/SPLIT/REFUTE with no cure sha and no allowed reason; cure: commit the tested cure as a child of the exact tip, run: fleet chat post 'MELD AGREE <cure-sha>', or add --hold-why design-fork|owner|large|in-progress";

@@ -1,6 +1,7 @@
 //! It holds no checkout: the repo it reads is `fire.repo`. It lands nothing; what of a proven patch may go in by itself, cure_land.rs says.
 
 use crate::fire::{FireConfig, FireHome, StepAnswer};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -12,7 +13,7 @@ use std::time::Duration;
 pub const BRIDGE_MJS: &str = include_str!("fire_bridge.mjs");
 
 /// One red the cure reads: main's own, or that of a change the landing engine refused or took out again (resident.rs `reds_in`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandRed {
     pub lane: String,
     pub tip: String,
@@ -82,6 +83,8 @@ pub struct ProofAsk<'a> {
     pub small: bool,
     /// How long its answer is waited for; a job that is not through by then is stopped.
     pub wait: Duration,
+    /// The least core speed of a second run beside it (fire.proof_fast_speed); empty: one run, where Fab puts it.
+    pub fast: &'a str,
 }
 
 /// What a proof run answered: its job id (empty when none was made), its exit (None: no verdict) and Fab's words.
@@ -235,6 +238,12 @@ pub fn job_exit(job: &Value) -> (String, Option<i32>) {
 /// The longest log that is read.
 const LOG_BYTES: usize = 64 << 20;
 
+const FAST_START_S: u64 = 45;
+
+fn stop(fab: &std::ffi::OsStr, job: &str, why: &str) {
+    let _ = run_bounded(Command::new(fab).args(["job", "cancel", job, "--reason", why]), None, Duration::from_secs(20), 1 << 20);
+}
+
 impl FabCli {
     /// A job's whole log through `fab`, or a stub in tests.
     pub fn log_with(&self, fab: &std::ffi::OsStr, job: &str) -> Option<String> {
@@ -259,9 +268,63 @@ impl FabCli {
             return Proved { said: "its cure's time is over before the proof started".into(), ..Proved::default() };
         }
         let until = std::time::Instant::now() + ask.wait;
+        let first = match self.submitted(fab, ask, until, false) {
+            Ok(job) => job,
+            Err(no) => return no,
+        };
+        // A second run that is not taken costs nothing: the first goes on as if it had not been asked.
+        let second = Some(ask.fast).filter(|f| !f.is_empty()).and_then(|_| self.submitted(fab, ask, until, true).ok());
+        match second {
+            Some(second) => self.first_of(fab, &first, &second, until),
+            None => self.followed(fab, &first, until),
+        }
+    }
+
+    /// The two runs of one proof: what comes to an end first is its answer, and the other is stopped. The first stands where Fab puts
+    /// every job, so an answer never comes later than from it alone; the second takes a fast box or none.
+    fn first_of(&self, fab: &std::ffi::OsStr, first: &str, second: &str, until: std::time::Instant) -> Proved {
+        let (tell, ended) = std::sync::mpsc::channel::<(usize, Proved)>();
+        let node = |job: &str| self.job_with(fab, job).and_then(|rec| rec["node"].as_str().map(str::to_owned));
+        std::thread::scope(|s| {
+            let other = tell.clone();
+            s.spawn(move || tell.send((0, self.followed(fab, first, until))));
+            s.spawn(move || {
+                let _ = run_bounded(Command::new(fab).args(["job", "wait", second, "--timeout", &FAST_START_S.to_string()]), None, Duration::from_secs(FAST_START_S + 15), 1 << 20);
+                // A box of its own by now, or it only takes room.
+                let went = match node(second) {
+                    Some(at) if node(first).as_deref() != Some(&at) => self.followed(fab, second, until),
+                    _ => {
+                        stop(fab, second, "no fast box took it in time");
+                        Proved::default()
+                    }
+                };
+                other.send((1, went))
+            });
+            let mut none = Proved::default();
+            for (nth, went) in ended.iter().take(2) {
+                if went.exit.is_some() {
+                    let left = [second, first][nth];
+                    stop(fab, left, "the other run of this proof came to its end first");
+                    return Proved { said: format!("{}, before {left}{}", went.said, if nth == 1 { " (fast box)" } else { "" }), ..went };
+                }
+                if nth == 0 {
+                    none = went;
+                }
+            }
+            none
+        })
+    }
+
+    /// The job of one ask, or what stood against it. fast: the run that takes a box of ask.fast or more.
+    fn submitted(&self, fab: &std::ffi::OsStr, ask: &ProofAsk<'_>, until: std::time::Instant, fast: bool) -> Result<String, Proved> {
+        let key = if fast { format!("{}-fast", ask.key) } else { ask.key.clone() };
         let mut cmd = Command::new(fab);
-        cmd.arg("test").arg("--repo").arg(ask.repo).args(["--ref", ask.tip, "--key", &ask.key, "--detach", "--compiler-use", "rust", "--wall-min", &REDS_WALL_MIN.to_string()]);
+        cmd.arg("test").arg("--repo").arg(ask.repo).args(["--ref", ask.tip, "--key", &key, "--detach", "--compiler-use", "rust", "--wall-min", &REDS_WALL_MIN.to_string()]);
         cmd.args(asks_of(ask));
+        if fast {
+            // It is not the newer push of the first run's branch, which would stop that one.
+            cmd.args(["--min-core-speed", ask.fast, "--no-supersede"]);
+        }
         if let Some(patch) = ask.patch {
             cmd.arg("--patch").arg(patch);
         }
@@ -269,20 +332,20 @@ impl FabCli {
         let submit_left = until.saturating_duration_since(std::time::Instant::now()).max(Duration::from_secs(1));
         let submitted = match run_bounded(&mut cmd, None, submit_left, 1 << 20) {
             Ok(got) => got,
-            Err(e) => return Proved { said: format!("fab test did not start: {e}"), ..Proved::default() },
+            Err(e) => return Err(Proved { said: format!("fab test did not start: {e}"), ..Proved::default() }),
         };
         let text = format!("{}{}", submitted.out_text(), submitted.err_text());
-        let Some(job) = job_id_in(&text) else {
-            return Proved { said: format!("fab test answered no job: {}", last_line(&text)), ..Proved::default() };
-        };
-        // Followed to its end (`fab job wait`); the verdict is the record's own exit, not the client's.
+        job_id_in(&text).ok_or_else(|| Proved { said: format!("fab test answered no job: {}", last_line(&text)), ..Proved::default() })
+    }
+
+    /// Followed to its end (`fab job wait`); the verdict is the record's own exit, not the client's.
+    fn followed(&self, fab: &std::ffi::OsStr, job: &str, until: std::time::Instant) -> Proved {
+        let job = job.to_owned();
         let wait_left = until.saturating_duration_since(std::time::Instant::now());
         if !wait_left.is_zero() {
             let _ = run_bounded(Command::new(fab).args(["job", "wait", &job]), None, wait_left, 1 << 20);
         }
-        let cancel = |job: &str| {
-            let _ = run_bounded(Command::new(fab).args(["job", "cancel", job, "--reason", "its cure's time is over"]), None, Duration::from_secs(20), 1 << 20);
-        };
+        let cancel = |job: &str| stop(fab, job, "its cure's time is over");
         match self.job_with(fab, &job) {
             Some(rec) => {
                 let (state, exit) = job_exit(&rec);
@@ -384,6 +447,7 @@ const OTHER_CHARS: usize = 500;
 /// The least room the lane's diff gets, however long the rest is; it takes all that CONTEXT_CHARS leaves.
 const DIFF_CHARS: usize = 3500;
 const WINDOWS_CHARS: usize = 4000;
+const PURPOSE_CHARS: usize = 2400;
 const TEST_CHARS: usize = 3000;
 /// What the names of the reds get in the request, and how many of them are asked for their file: one change that
 /// kept the front from starting made 644 tests red.
@@ -589,6 +653,15 @@ fn test_place(repo: &Path, tip: &str, id: &str) -> Option<(String, usize)> {
     // <tip>:<path>:<line>:<text>
     let mut f = hits.lines().next()?.splitn(4, ':').skip(1);
     Some((f.next()?.to_owned(), f.next()?.parse().ok()?))
+}
+
+/// What a test says of itself: the comment that stands above it. Empty where there is none.
+pub(crate) fn guards(repo: &Path, tip: &str, id: &str) -> String {
+    let Some((text, line)) = test_place(repo, tip, id).and_then(|(path, line)| Some((text_at(repo, tip, &path)?, line))) else { return String::new() };
+    let above: Vec<&str> = text.lines().take(line.saturating_sub(1)).map(str::trim).collect();
+    let mut said: Vec<&str> = above.iter().rev().take_while(|l| l.starts_with("//") || l.starts_with("#[")).filter(|l| l.starts_with("//")).map(|l| l.trim_start_matches('/').trim()).collect();
+    said.reverse();
+    cap(&said.join(" "), 600)
 }
 
 /// What the log says failed, the red's own message first. A failure is a test's `---- <name> stdout ----` block from
@@ -826,17 +899,56 @@ Never weaken, skip or delete a test or an assertion, never add a lint allowance,
 allow-list or its baseline to silence it. Leave Cargo.lock out of a diff that changes a Cargo.toml: cargo writes it. A Fab job reruns the reds on the tip plus your patch, \
 and only a green run is offered.";
 
+/// The first words of the no in [SYSTEM], and what stands there for a red of main. "A red that belongs to main or
+/// that the lane's diff did not cause" is a true no at a lane's own red; on main it was the end of 11 reds a day
+/// whose cause the model had named.
+const NO_FORM: &str = "3) A line starting NO: and the reason, when the cure is not a change to the lane (an infrastructure fault, a timing or \
+load flake, a red that belongs to main or that the lane's diff did not cause). ";
+const NO_ON_MAIN: &str = "3) A line starting NO: then one word for why no change of a file cures it, then the reason. The word is race (a timing or load \
+flake), box (an infrastructure fault), person (somebody has to decide first: say what) or run (only a real run can write what is missing). This red is on \
+main: no other lane is there to cure it, so what the change behind it forgot or broke is yours to cure, in whatever file that is. ";
+
+/// Which words a cure was asked with: what fleet-demohc-expert judges is counted by them.
+const WORDS: u32 = 2;
+/// What a green patch gets wrong on main. The right ones added what the change had forgotten.
+const FORGOT: &str = "The change behind this red was made on purpose, and it stays: never take out, narrow or put back a line of it. Look for what it forgot: \
+a second list, table or place that has to know the new thing too, the client's own copy, a caller, a recorded answer, or a test whose date or text is from before the change. \
+Cure every such place, not only the one the red names; look with grep: for the new name first. ";
+
+/// A no of a red of main, asked for once more. A race and a box are taken at the first word; "person" and "run"
+/// were said of three reds of 11 whose cure stood in the no itself.
+const PRESS: &str = "That names a cause, and no other lane is there to cure it: if a change of a file cures it, make that change now, in whatever file it is. \
+Only if none does, answer NO: with race, box, person or run as its first word.";
+
+/// Whether a no of a red of main stands at once.
+fn stands(no: &str) -> bool {
+    let word = no.trim_start_matches(|c: char| !c.is_alphanumeric()).split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+    ["race", "box"].iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
 /// The form of an answer that asks for a look: the last ask does not offer it.
 const LOOK_FORM: &str = "2) A look at the repository at the tip: one line need_files: [\"path\", \"path:120-260\", \"grep:words@folder\"] with at most \
 four looks (a file, a range of its lines, or the lines git grep finds for a basic regular expression), and you are asked again with what they show. \
 Look as often as the cure needs: never answer NO because something was not shown, look at it. ";
 
 /// The system words of an ask.
-fn system(last: bool, by_edits: bool) -> String {
+fn system(last: bool, by_edits: bool, on_main: bool) -> String {
     let form = SYSTEM.find("1) ").zip(SYSTEM.find("2) ")).map(|(a, b)| &SYSTEM[a..b]).filter(|_| by_edits).unwrap_or_default();
     let copy = "Copy the diff's context lines from what was shown, without the line numbers. ";
     let said = if form.is_empty() { SYSTEM.to_owned() } else { SYSTEM.replace(copy, "").replace(form, crate::cure_edits::FORM) };
+    let said = if on_main { said.replace(NO_FORM, &format!("{NO_ON_MAIN}{FORGOT}")) } else { said };
     if last { said.replace(LOOK_FORM, "").replace("one of three forms", "one of two forms").replace("3) A line", "2) A line") } else { said }
+}
+
+/// What the changes on main say of themselves, the newest first: a landing's own line names only its lane.
+fn purposes(repo: &Path, from: &str, tip: &str) -> String {
+    if from.is_empty() {
+        return String::new();
+    }
+    let said = git(repo, &["log", "--no-merges", "-n", "8", "--format=%x00%h by %an: %B", &format!("{from}..{tip}")], &[]).unwrap_or_default(); // fail-open-allow: the request says less
+    let all: Vec<String> = said.split('\0').map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_owned()).collect();
+    let each = PURPOSE_CHARS / all.len().max(1);
+    if all.is_empty() { all.concat() } else { format!("What the change says of itself, and why it was made:\n{}\n\n", all.iter().map(|s| cap(s, each)).collect::<Vec<_>>().join("\n")) }
 }
 
 /// Build the request's prompt for one red (2 to 5 thousand tokens): the red, the failing job's failure lines, the
@@ -894,7 +1006,7 @@ pub fn build_context(red: &LandRed, repo: &Path, log: Option<&str>) -> Context {
              The test: {}\nFirst red at {}, last green at {}. The changes between:\n{}\n",
             if crate::resident::early(red) { "no change is named for it yet: most likely one of those below brought it, one that touches what the failure names".to_owned() } else if red.guilty.is_empty() { "no single change was found guilty of it".to_owned() } else { format!("commit {} brought it: without that one the test passes", red.guilty) },
             cap(&red.ids.join(", "), IDS_CHARS), red.tip, unknown(&red.base), cap(&since, 1500),
-        )
+        ) + &purposes(repo, &mb, &red.tip)
     } else { format!(
         "A change was refused, or taken out of main again, for a red. Lane {}, tip {}, author {}, main as judged {}, the lane's merge-base with it {}.\n\
          What was red: {}\n\n",
@@ -1080,7 +1192,7 @@ fn prose(text: &str) -> String {
     if said.is_empty() { String::new() } else { format!("The model's word on the cause: {}", cap(&said, 700)) }
 }
 
-fn is_test_path(path: &str) -> bool {
+pub(crate) fn is_test_path(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     path.starts_with("tests/")
         || path.contains("/tests/")
@@ -1108,301 +1220,8 @@ const SKIP_ATTRS: [&str; 8] = [
     "#[ignore", "#[allow(", "#![allow(", "#[expect(", "#![expect(", "#[cfg(any())]", "#[cfg(false)]", "#[cfg(not(test))]",
 ];
 
-/// Whether `new` is the line `old` with one thing changed: the struct pattern a `let` takes apart also names fields that were
-/// added to it, as `field: _` or `..`. All from the `=` on, so the assertion too, is the same to the letter, the type and the
-/// fields of old are the same, and no name is bound that was not: such a line fails where the old one failed.
-fn only_pattern_grew(old: &str, new: &str) -> bool {
-    let parts = |l: &str| -> Option<(String, Vec<String>, String)> {
-        let (pattern, rest) = l.split_once(" = ")?;
-        let (head, fields) = pattern.strip_suffix(" }")?.split_once(" { ")?;
-        let path = head.trim_start().strip_prefix("let ")?;
-        let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | ' '));
-        let fields: Vec<String> = fields.trim_end_matches(',').split(", ").map(str::to_owned).collect();
-        (plain(path) && fields.iter().all(|f| plain(f))).then(|| (head.to_owned(), fields, rest.to_owned()))
-    };
-    let (Some((head, was, rest)), Some((new_head, is, new_rest))) = (parts(old), parts(new)) else { return false };
-    let mut left = was.iter().peekable();
-    let last = is.len() - 1;
-    let grew = is.iter().enumerate().all(|(k, f)| {
-        left.next_if(|w| *w == f).is_some() || (f == ".." && k == last) || f.strip_suffix(": _").is_some_and(|name| !name.contains([':', ' ', '.']))
-    });
-    head == new_head && rest == new_rest && grew && left.next().is_none()
-}
-
-/// Scan one Rust line marking each byte outside string/raw-string/char literals and comments as code.
-/// Also returns `true` if a top-level `;` has non-whitespace code after it (more than one statement on the line).
-fn scan_rust_code(line: &str) -> (Vec<bool>, bool) {
-    let b = line.as_bytes();
-    let mut code = vec![false; b.len()];
-    let (mut i, mut depth, mut saw_semi, mut multi_stmt) = (0usize, 0usize, false, false);
-    while i < b.len() {
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
-            break;
-        }
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
-            continue;
-        }
-        if b[i] == b'"' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(b.len());
-                } else if b[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b[i] == b'r' && !i.checked_sub(1).is_some_and(|p| b[p].is_ascii_alphanumeric() || b[p] == b'_') {
-            let mut j = i + 1;
-            while j < b.len() && b[j] == b'#' {
-                j += 1;
-            }
-            if b.get(j) == Some(&b'"') {
-                let hashes = j - (i + 1);
-                i = j + 1;
-                while i < b.len() {
-                    if b[i] == b'"' && b[i + 1..].starts_with(&vec![b'#'; hashes]) {
-                        i += 1 + hashes;
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        if b[i] == b'\'' {
-            // Char literal ('x', '\'', '"', '\n') vs lifetime ('a).
-            if b.get(i + 1) == Some(&b'\\') {
-                if let Some(end) = b[i + 2..].iter().position(|&c| c == b'\'') {
-                    i += 3 + end;
-                    continue;
-                }
-            } else if b.get(i + 2) == Some(&b'\'') {
-                i += 3;
-                continue;
-            }
-        }
-        code[i] = true;
-        if saw_semi && !b[i].is_ascii_whitespace() {
-            multi_stmt = true;
-        }
-        if b"([{".contains(&b[i]) {
-            depth += 1;
-        } else if b")]}".contains(&b[i]) {
-            depth = depth.saturating_sub(1);
-        } else if b[i] == b';' && depth == 0 {
-            saw_semi = true;
-        }
-        i += 1;
-    }
-    (code, multi_stmt)
-}
-
-/// Immediate enclosing `(delim, byte_pos)` of `at` among `(` / `[` / `{` outside strings/comments.
-fn enclosing_opener(b: &[u8], code: &[bool], at: usize) -> Option<(u8, usize)> {
-    let (mut dp, mut db, mut dc) = (0usize, 0usize, 0usize);
-    for j in (0..at).rev() {
-        if !code[j] {
-            continue;
-        }
-        let ch = b[j];
-        if ch == b')' {
-            dp += 1;
-        } else if ch == b']' {
-            db += 1;
-        } else if ch == b'}' {
-            dc += 1;
-        } else if ch == b'(' {
-            if dp == 0 {
-                return Some((b'(', j));
-            }
-            dp -= 1;
-        } else if ch == b'[' {
-            if db == 0 {
-                return Some((b'[', j));
-            }
-            db -= 1;
-        } else if ch == b'{' {
-            if dc == 0 {
-                return Some((b'{', j));
-            }
-            dc -= 1;
-        }
-    }
-    None
-}
-
-/// True only for neutral zero/empty defaults (never `true`, non-zero literals, or expressions referencing actuals like `got.x`).
-fn is_neutral_field_value(value: &str) -> bool {
-    matches!(
-        value,
-        "None"
-            | "Option::None"
-            | "false"
-            | "0"
-            | "0.0"
-            | "\"\""
-            | "vec![]"
-            | "&[]"
-            | "[]"
-            | "Default::default()"
-            | "Vec::new()"
-            | "String::new()"
-            | "BTreeMap::new()"
-            | "BTreeSet::new()"
-            | "HashMap::new()"
-            | "HashSet::new()"
-            | "PathBuf::new()"
-    ) || value
-        .strip_prefix('0')
-        .is_some_and(|rest| matches!(rest, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" | "f32" | "f64" | ".0f32" | ".0f64"))
-}
-
-/// True when the token immediately preceding a `{` at `open` is an uppercase-initial Rust struct/variant path (`Swept {`, `Foo::Bar<T> {`).
-fn brace_has_struct_type(b: &[u8], code: &[bool], open: usize) -> bool {
-    let mut end = open;
-    while end > 0 && code[end - 1] && b[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    if end == 0 || !code[end - 1] {
-        return false;
-    }
-    // Skip trailing generic args `<...>` if present (e.g. `Foo<T> {`).
-    if b[end - 1] == b'>' {
-        let mut depth = 0usize;
-        while end > 0 && code[end - 1] {
-            end -= 1;
-            match b[end] {
-                b'>' => depth += 1,
-                b'<' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        while end > 0 && code[end - 1] && b[end - 1].is_ascii_whitespace() {
-            end -= 1;
-        }
-    }
-    let mut start = end;
-    while start > 0 && code[start - 1] && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
-        start -= 1;
-    }
-    start < end && b[start].is_ascii_uppercase()
-}
-
-/// Whether `new` is the line `old` with one thing put in, to the letter: a `None` more among a plain function/method call's
-/// arguments, or a neutral zero/empty field more at the end of a struct literal on a non-negated single-statement line.
-/// Rust has no optional argument and no field left out unsaid, so what was asserted still is, and the old line did not compile
-/// beside the new one.
-fn only_an_argument_grew(old: &str, new: &str) -> bool {
-    let field = |put: &str| {
-        put.strip_prefix(", ").and_then(|f| f.split_once(": ")).is_some_and(|(name, value)| {
-            !name.is_empty()
-                && (name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && is_neutral_field_value(value)
-        })
-    };
-    let Some(more) = new.len().checked_sub(old.len()).filter(|n| *n > 0) else { return false };
-    let (code, multi_stmt) = scan_rust_code(old);
-    if multi_stmt {
-        return false;
-    }
-    let b = old.as_bytes();
-    let code_only: String = old
-        .bytes()
-        .enumerate()
-        .map(|(i, ch)| if code[i] && ch.is_ascii() { ch as char } else { ' ' })
-        .collect();
-    let compact_code: String = code_only.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let disallows_field_growth = code_only.contains("let ")
-        || code_only.contains("match ")
-        || code_only.contains("matches!")
-        || code_only.contains("assert_ne!")
-        || code_only.contains("debug_assert_ne!")
-        || code_only.contains("!=")
-        || compact_code.contains("assert!(!")
-        || compact_code.contains("debug_assert!(!");
-    old.char_indices().any(|(at, _)| {
-        if !code[at] {
-            return false;
-        }
-        let (before, after) = old.split_at(at);
-        new.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)).is_some_and(|put| {
-            if put.len() != more {
-                return false;
-            }
-            match put {
-                ", None" | "None, " => {
-                    let Some((b'(', open)) = enclosing_opener(b, &code, at) else { return false };
-                    // Plain function/method call only: byte before `(` must be an ident/generic closer, never `!` (macro like `vec!(`/`assert!(`) or tuple.
-                    let prev = b[..open]
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|&(j, ch)| code[j] && !ch.is_ascii_whitespace())
-                        .map(|(_, &ch)| ch);
-                    let plain_call = prev.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'>');
-                    if !plain_call {
-                        return false;
-                    }
-                    if put == ", None" {
-                        let prev_arg = before.trim_end();
-                        after.starts_with([',', ')']) && !prev_arg.ends_with(['(', ','])
-                    } else {
-                        before.ends_with('(') || before.ends_with(", ")
-                    }
-                }
-                _ => {
-                    if !field(put) || disallows_field_growth || !(after.starts_with(" }") || after.starts_with('}')) {
-                        return false;
-                    }
-                    let Some((b'{', open)) = enclosing_opener(b, &code, at) else { return false };
-                    brace_has_struct_type(b, &code, open)
-                        && (open + 1..at).any(|j| code[j] && b[j] == b':')
-                }
-            }
-        })
-    })
-}
-
-/// The removed lines of a patch whose own replacement, in the same run of changed lines, is [`only_pattern_grew`] or
-/// [`only_an_argument_grew`]: each needs a replacement of its own, in order, so no assertion is lost.
-fn kept_assertions(patch: &str) -> std::collections::HashSet<usize> {
-    let lines: Vec<&str> = patch.lines().collect();
-    let run = |from: usize, sign: char, head: &str| (from..lines.len()).find(|&k| !lines[k].starts_with(sign) || lines[k].starts_with(head)).unwrap_or(lines.len());
-    let mut kept = std::collections::HashSet::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let removed = run(i, '-', "--- ");
-        let added = run(removed, '+', "+++ ");
-        let mut next = removed;
-        for k in i..removed {
-            if let Some(at) = (next..added).find(|&a| only_pattern_grew(&lines[k][1..], &lines[a][1..]) || only_an_argument_grew(&lines[k][1..], &lines[a][1..])) {
-                kept.insert(k);
-                next = at + 1;
-            }
-        }
-        i = added.max(i + 1);
-    }
-    kept
-}
-
 /// Why a patch weakens a test, or None. The check is code, not the model's word: a patch that removes an assertion or a
-/// test attribute (but for [`kept_assertions`]), adds a skip, an ignore or a lint/check allowance, deletes or renames a test file, writes a symlink,
+/// test attribute, adds a skip, an ignore or a lint/check allowance, deletes or renames a test file, writes a symlink,
 /// gitlink or binary diff, or edits/renames a check (`checks/`: its code, allow-lists and baselines) is refused before any
 /// job runs, however green it might go.
 pub fn weakens_a_test(patch: &str) -> Option<String> {
@@ -1413,8 +1232,7 @@ pub fn weakens_a_test(patch: &str) -> Option<String> {
     };
     let mut path = String::new();
     let mut deleting = false;
-    let kept = kept_assertions(patch);
-    for (at, line) in patch.lines().enumerate() {
+    for line in patch.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let (a, b) = rest.rsplit_once(" b/").unwrap_or(("", rest));
             let a = a.strip_prefix("a/").unwrap_or(a);
@@ -1478,7 +1296,7 @@ pub fn weakens_a_test(patch: &str) -> Option<String> {
             }
             continue;
         }
-        if let Some(removed) = line.strip_prefix('-').filter(|_| !kept.contains(&at)) {
+        if let Some(removed) = line.strip_prefix('-') {
             let compact: String = removed.chars().filter(|c| !c.is_ascii_whitespace()).collect();
             // A Go program's own error carries the letters of a test's: "fmt.Errorf(".
             let words = removed.replace("fmt.Errorf(", "");
@@ -1753,8 +1571,8 @@ pub enum Verdict {
     Patch { patch: String, job: String, red_job: String, on: String },
     No(String),
     Unready(String),
-    /// A stop placed while the cure ran, by its id: no end at all. The red stays due and goes on when the stop is lifted.
-    Held(String),
+    /// fire.cure_red went off while the cure ran: no end at all. The red stays due and goes on when it is on again.
+    Held,
 }
 
 /// What one cure reads besides its red: the settings' answers, the Fab it asks, and the bridge.
@@ -1767,6 +1585,8 @@ pub struct CureEnv<'a> {
     /// The budget and the day's cap the request is held to (`fire.budget_*`, `fire.cures_per_day`).
     pub(crate) cfg: FireConfig,
     pub fab: &'a dyn Fab,
+    /// `fire.proof_fast_speed`, as ProofAsk takes it.
+    pub fast: String,
     /// `fire.prove_in_rooms`: a patch for what did not compile is proven by the landing engine first.
     pub rooms: bool,
     pub home: &'a FireHome,
@@ -1780,10 +1600,17 @@ pub struct CureEnv<'a> {
     pub late: &'a (dyn Fn() + Sync),
     /// Whether main's red is over by now: no proof is spent on it then.
     pub over: &'a dyn Fn() -> bool,
+    /// `fire.cure_red` as it reads now: off holds a cure that runs, too.
+    pub on: &'a dyn Fn() -> bool,
 }
 
 /// Does the work, and says so once it takes longer than this.
 fn or_late<T>(within: u64, late: &(dyn Fn() + Sync), work: impl FnOnce() -> T) -> T {
+    // Late already: said before the work, for a thread that starts slowly would come after its end and say nothing.
+    if within == 0 {
+        late();
+        return work();
+    }
     let (done, ended) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|s| {
         s.spawn(move || {
@@ -1816,16 +1643,8 @@ const AGAIN: &str = "again";
 /// The ledger kind of a cure's one model request, written before it is sent.
 const REQUEST: &str = "request";
 
-/// The ledger kind of a cure a stop held: `at` says before which step, `no` the first answer when that step is the look.
+/// The ledger kind of a cure held because fire.cure_red went off: `at` says before which step, `no` the first answer when that step is the look.
 pub(crate) const HELD: &str = "cure_held";
-
-/// The stop that holds the trajectory `id` now. Stops that do not read hold it: a corrupt ledger never reads as no stop.
-fn held(home: &FireHome, id: &str) -> Option<String> {
-    match home.active_stops(Some(id)) {
-        Ok(stops) => stops.into_iter().next().map(|s| s.stop_id),
-        Err(e) => Some(format!("the stops do not read ({e})")),
-    }
-}
 
 /// Held over the count and the `request` event it admits, so cures running together cannot pass the cap together.
 static ADMIT: Mutex<()> = Mutex::new(());
@@ -1915,9 +1734,7 @@ const EFFORTS: [&str; 2] = ["low", "none"];
 /// The step: the request on the bridge's stdin, its JSON answer read back.
 fn step(bridge: &Path, door: &crate::superfan::SeatDoor, (system, prompt): (&str, &str), (most, within): (u64, u64), effort: &str, id: &str) -> Result<Value, String> {
     let request = json!({"url": door.url, "key": door.key, "runner": id, "model": door.model, "system": system, "prompt": prompt, "max_tokens": most, "effort": effort, "timeout_s": within.min(240)});
-    let mut env = BTreeMap::new();
-    env.insert(crate::fire_store::TRAJ_ENV.to_string(), id.to_string());
-    let StepAnswer { answer, failure } = crate::fire::run_step(bridge, &request.to_string(), &env);
+    let StepAnswer { answer, failure } = crate::fire::run_step(bridge, &request.to_string());
     if !failure.is_empty() {
         return Err(failure);
     }
@@ -1970,7 +1787,7 @@ pub(crate) fn patched(repo: &Path, tip: &str, patch: &Path, dir: &Path) -> Resul
 }
 
 /// A commit under no name, so no lane has it. The same tree on the same parent is the same commit, and a proof of it the same job.
-fn made(repo: &Path, tree: &str, parent: &str) -> Result<String, String> {
+pub(crate) fn made(repo: &Path, tree: &str, parent: &str) -> Result<String, String> {
     made_as(repo, tree, parent, 1_767_225_600, "a patch that is tried and lands nothing")
 }
 
@@ -1983,7 +1800,7 @@ pub(crate) fn made_as(repo: &Path, tree: &str, parent: &str, at: i64, words: &st
 
 /// Main as it is now with the red's change and the patch in: what the door will judge. Ok(None): main is not known
 /// here. Err: main no longer takes it, and why.
-fn on_main(red: &LandRed, judged: bool, (repo, patch): (&Path, &str), main: Option<(PathBuf, String)>, program: &OsStr) -> Result<Option<(String, String)>, String> {
+pub(crate) fn on_main(red: &LandRed, judged: bool, (repo, patch): (&Path, &str), main: Option<(PathBuf, String)>, program: &OsStr) -> Result<Option<(String, String)>, String> {
     let Some((store, head)) = main else { return Ok(None) };
     let in_main = red.lane.starts_with(crate::resident::MAIN) && !red.lane.starts_with(crate::resident::OUT);
     // What the change is measured from: nothing for one that main has, main before it for one the engine merged there.
@@ -2264,7 +2081,7 @@ fn as_judged(red: &LandRed, repo: &Path, stores: &[PathBuf]) -> Option<LandRed> 
 }
 
 /// Whether `repo` has this commit, from one of the engine's stores if it had not.
-fn brought(repo: &Path, commit: &str, stores: &[PathBuf]) -> bool {
+pub(crate) fn brought(repo: &Path, commit: &str, stores: &[PathBuf]) -> bool {
     let here = || git(repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")], &[]).is_ok();
     let bring = |store: &PathBuf| {
         let from = store.display().to_string();
@@ -2298,7 +2115,7 @@ fn with_lock(patch: String, files: &Path, run: impl Fn(&Path, String, &[String])
 }
 
 /// Cure one red, recording each stage on the trajectory `id`: context, step, the looks it asks for and a step
-/// after each, checks, proof. A stop is read before each model request and before the proofs; a cure it held goes on from that step.
+/// after each, checks, proof. fire.cure_red is read before each model request and before the proofs; a cure held there goes on from that step.
 pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
     let home = env.home;
     // What is left of the time the author was promised, but for `keep` of it. The first call is the promise.
@@ -2342,16 +2159,18 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
     let files = home.traj_dir(id).join("files");
     let _ = crate::ensure_dir_0700(&files);
     let _ = crate::atomic_write(&files.join("context.txt"), ctx.prompt.as_bytes(), true);
-    note(home, id, "context", json!({"chars": ctx.prompt.len() + SYSTEM.len(), "files": ctx.files, "log_read": ctx.log_read, "merge_base": ctx.merge_base, "at": red.tip}));
+    note(home, id, "context", json!({"chars": ctx.prompt.len() + SYSTEM.len(), "files": ctx.files, "log_read": ctx.log_read, "merge_base": ctx.merge_base, "at": red.tip, "words": WORDS}));
 
     let hold = |at: &str, prompt: &str, (round, effort): (usize, usize), no: Option<&str>| {
-        let stop = held(home, id)?;
+        if (env.on)() {
+            return None;
+        }
         let _ = crate::atomic_write(&files.join("held.txt"), prompt.as_bytes(), true);
-        note(home, id, HELD, json!({"at": at, "stop": stop, "no": no, "round": round, "effort": effort}));
-        Some(Verdict::Held(stop))
+        note(home, id, HELD, json!({"at": at, "no": no, "round": round, "effort": effort}));
+        Some(Verdict::Held)
     };
     let kept = |name: &str| fleetd_infra::fs::read_regular(&files.join(name)).ok().and_then(|b| String::from_utf8(b).ok());
-    // Where a stop held this cure, when no request went out since: its answers are paid for and are not asked again.
+    // Where this cure was held, when no request went out since: its answers are paid for and are not asked again.
     let resume = home.log_ledger(id).verify_and_read().ok()
         .and_then(|events| events.into_iter().rev().find(|e| e.kind == HELD || e.kind == REQUEST))
         .filter(|e| e.kind == HELD)
@@ -2368,6 +2187,7 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
     // 60 to 130 s each, and the proof of a right patch ran out of time; at "none" it was right in 59 s.
     let mut effort = usize::from(ctx.many);
     let mut refused = false;
+    let (of_main, mut pressed, mut took) = (red.lane.starts_with(crate::resident::MAIN), false, false);
     // The form asked for: a diff, or edits once a diff did not apply.
     let mut by_edits = false;
     let mut longest = if ctx.many { LONG_ANSWER_TOKENS } else { MAX_ANSWER_TOKENS };
@@ -2379,7 +2199,7 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
         (round, effort) = (at["round"].as_u64().unwrap_or(1) as usize, at["effort"].as_u64().unwrap_or(0) as usize);
         first = at["no"].as_str().map(str::to_owned);
     }
-    // A stop or a restart cut this cure after its answer: the patch is in hand, and Fab's keys name the same proofs.
+    // Off or a restart cut this cure after its answer: the patch is in hand, and Fab's keys name the same proofs.
     let mut in_hand = kept("patch.diff");
     loop {
         let (patch, reason) = if let Some(patch) = in_hand.take() { (patch, kept("reason.txt").unwrap_or_default()) } else { loop {
@@ -2402,7 +2222,7 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                 let why = first.unwrap_or_else(|| "a restart cut it".into());
                 return Verdict::No(format!("no patch in the time this cure has. Its last word: {why}"));
             }
-            let answered = match step(&bridge, door, (&system(last, by_edits), &prompt), (most, within.max(10)), EFFORTS[effort_now], id) {
+            let answered = match step(&bridge, door, (&system(last, by_edits, of_main), &prompt), (most, within.max(10)), EFFORTS[effort_now], id) {
                 Ok(a) => a,
                 Err(why) => {
                     note(home, id, "step", json!({"failure": why}));
@@ -2461,14 +2281,29 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                             return Verdict::No(why);
                         }
                         refused = true;
-                        prompt.push_str(&format!("\n\nYour last answer was:\n{text}\n{why}\nCure it without that. An assertion's line stays as it is; where it does not compile, only put in what is missing: a `None` more in the call, or after the struct's last field the new one with the empty value of its type (`0`, `false`, `None`, `vec![]`). If the assertion itself is wrong now, answer NO: and the reason."));
+                        prompt.push_str(&format!("\n\nYour last answer was:\n{text}\n{why}\nCure it without that. An assertion's line stays as it is. If it has to change, answer NO: and say what it should be."));
                         round += 1;
                         first = Some(why);
                         continue;
                     }
                     let whole = unfit.map_or_else(|| canonical_patch(&repo, &red.tip, &p, &files), Err);
                     match whole.and_then(|p| broken_json(&repo, &red.tip, &p, &files).map_or(Ok(p), Err)) {
-                        Ok(p) => break (p, reason),
+                        Ok(p) => {
+                            // Once, and before its proof: a second one like it is proven, and told as what it is.
+                            let ask = of_main && !took && left(proof_s.get()) >= LAST_S;
+                            let takes = if ask { crate::cure_land::finding(&repo, red, &p).filter(|f| f.takes) } else { None };
+                            let Some(f) = takes else { break (p, reason) };
+                            took = true;
+                            // What was forgotten stands elsewhere: one more look, while there is time for it and the answer after it.
+                            if left(proof_s.get()) >= 2 * LAST_S {
+                                (last, looked) = (false, LOOKS - 1);
+                            }
+                            let look = if last { "" } else { ", with a look" };
+                            round += 1;
+                            prompt.push_str(&format!("\n\nYour last answer was:\n{text}\nIt was not run: {}.\n{FORGOT}\nAnswer with another diff{look}, or with NO: person, if its author has to choose.", f.why));
+                            note(home, id, "took_back", json!({"why": f.why, "patch": p}));
+                            first = Some(f.why);
+                        }
                         // Git's own words go back to the model once more, while there is time for an answer, with the lines it meant.
                         Err(why) => {
                             let why = format!("{why}. {reason}");
@@ -2490,6 +2325,14 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                     // The files the last ask still names are given, once, while there is time to read them.
                     let give = last && !given && !fresh.is_empty() && left(proof_s.get()) >= LAST_S + LOOK_S;
                     given |= give;
+                    if of_main && !pressed && need.is_empty() && !stands(&why) && left(proof_s.get()) >= LAST_S {
+                        pressed = true;
+                        round += 1;
+                        prompt.push_str(&format!("\n\nYour last answer was:\nNO: {why}\n{PRESS}"));
+                        note(home, id, "pressed", json!({"no": why}));
+                        first = Some(why);
+                        continue;
+                    }
                     if !give && (last || fresh.is_empty() || left(proof_s.get()) < LAST_S + LOOK_S) {
                         // Asking for a look is no answer to an author: with no look left it says what it has, once.
                         if need.is_empty() || last || left(proof_s.get()) < LOOK_S {
@@ -2549,7 +2392,7 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
             if lock_wait.is_zero() {
                 return Err("its cure's time is over before cargo could update Cargo.lock".into());
             }
-            let ask = ProofAsk { repo: &repo, tip: &red.tip, patch: Some(patch), key: format!("fire-{id}-{key}"), argv, since: red.at, small: true, wait: lock_wait };
+            let ask = ProofAsk { repo: &repo, tip: &red.tip, patch: Some(patch), key: format!("fire-{id}-{key}"), argv, since: red.at, small: true, fast: "", wait: lock_wait };
             let ran = env.fab.prove(&ask);
             note(home, id, "lock", json!({"job": ran.job, "exit": ran.exit, "said": ran.said}));
             let log = env.fab.log(&ran.job).unwrap_or_default();
@@ -2607,10 +2450,10 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
         let missed = beyond.then(|| unproven(roomed.as_ref().and_then(|r| r.as_ref().err())));
         let roomed = roomed.and_then(Result::ok).or(missed);
         let proof_wait = wait();
-        let alone = ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key("red"), argv: &argv, since: red.at, small, wait: proof_wait };
+        let alone = ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key("red"), argv: &argv, since: red.at, small, fast: &env.fast, wait: proof_wait };
         // With main known the commit holds the patch, and is in the proof's name; else Fab lays the patch on the tip.
         let named = if on.is_empty() { &sha[..12] } else { &stands[..12] };
-        let cured = ProofAsk { repo: &repo, tip: if on.is_empty() { &red.tip } else { &stands }, patch: on.is_empty().then_some(patch_file.as_path()), key: key(&format!("cure-{named}")), argv: &argv_cured, since: red.at, small, wait: proof_wait };
+        let cured = ProofAsk { repo: &repo, tip: if on.is_empty() { &red.tip } else { &stands }, patch: on.is_empty().then_some(patch_file.as_path()), key: key(&format!("cure-{named}")), argv: &argv_cured, since: red.at, small, fast: &env.fast, wait: proof_wait };
         let (red_run, mut cure_run) = if roomed.is_none() && proof_wait.is_zero() {
             let expired = || Proved { said: "its cure's time is over before the proof started".into(), ..Proved::default() };
             (expired(), expired())
@@ -2635,7 +2478,7 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
             lost = if of(&red.ids).is_empty() { of(&own) } else { Vec::new() };
             if let Some(theirs) = with_own(lost.clone()).filter(|_| !lost.is_empty() && !wait().is_zero()) {
                 let tells = |run: &Proved| run.exit.is_some();
-                let before = prove(&ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key(&format!("own-{}", &fleetd_infra::crypto::sha256_hex(theirs.join("\n").as_bytes())[..8])), argv: &theirs, since: red.at, small, wait: wait() });
+                let before = prove(&ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key(&format!("own-{}", &fleetd_infra::crypto::sha256_hex(theirs.join("\n").as_bytes())[..8])), argv: &theirs, since: red.at, small, fast: &env.fast, wait: wait() });
                 let log = env.fab.log(&before.job).unwrap_or_default(); // fail-open-allow: as above
                 let had = crate::cure_beside::failed_in(&log);
                 lost.retain(|id| tells(&before) && !had.contains(crate::cure_beside::name_of(id)));
@@ -2779,7 +2622,7 @@ pub fn verdict_text(red: &LandRed, verdict: &Verdict, patch_path: &Path) -> Opti
             cap(patch, 6000)
         )),
         Verdict::No(why) => Some(format!("[FYI] cure-a-red: no patch for {about}: {why}")),
-        Verdict::Unready(_) | Verdict::Held(_) => None,
+        Verdict::Unready(_) | Verdict::Held => None,
     }
 }
 

@@ -1,0 +1,32 @@
+{
+  "name": "movie-production",
+  "places": {
+    "person": "Executive Producer",
+    "chief": "Producer",
+    "lead": "Director",
+    "expert": "Department Head",
+    "reviewer": "Editor",
+    "builder": "Cinematographer",
+    "worker": "Camera Operator",
+    "helper": "Production Assistant",
+    "front door": "Casting Desk"
+  },
+  "areas": {
+    "console": "Art Director",
+    "change to main": "Final Cut",
+    "landing": "Final Cut",
+    "accounts": "Studio Security",
+    "rules": "Script Supervisor",
+    "boxes": "Key Grip",
+    "local models": "Visual Effects",
+    "memory": "Film Archivist",
+    "cv search": "Film Archivist",
+    "orca": "Gaffer",
+    "seat guides": "Call Sheet Writer",
+    "chat": "Sound Mixer",
+    "voice": "Sound Mixer",
+    "tasks": "Assistant Director",
+    "planning": "Line Producer",
+    "review": "Test Screening"
+  }
+}

@@ -16,12 +16,12 @@ pub struct SpeedPolicy {
 impl SpeedPolicy {
     pub fn of(config: &FabConfig) -> Self {
         Self {
-            half_life_ms: config.measured_speed_half_life_s.saturating_mul(1000),
+            half_life_ms: crate::MEASURED_SPEED_HALF_LIFE_S * 1000,
             prior: config.measured_speed_prior,
             factor_min: config.measured_speed_factor_min,
             factor_max: config.measured_speed_factor_max,
             min_wall_ms: config.measured_speed_min_wall_s.saturating_mul(1000),
-            runs_kept: config.finish_runs_kept.max(1),
+            runs_kept: crate::FINISH_RUNS_KEPT,
         }
     }
 }
@@ -116,9 +116,6 @@ impl SpeedSums {
 /// Every node with at least one comparison at `now` (ms), by host. Empty when the half-life is 0. Read off the sums of the
 /// last finished run (RunHistory::speed_sums), so a placement pass reads no run for it.
 pub fn measured_speeds(snap: &StoreSnapshot, now: u64, policy: &SpeedPolicy) -> BTreeMap<String, MeasuredSpeed> {
-    if policy.half_life_ms == 0 {
-        return BTreeMap::new();
-    }
     snap.wall_samples.speed_sums(snap, now, policy).sums.into_iter()
         .map(|(host, (pull, w, comparisons))| {
             let factor = (pull / (w + policy.prior)).exp().clamp(policy.factor_min, policy.factor_max);

@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +17,7 @@ import (
 
 func shippedTable(t *testing.T) *routeTable {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", routesFile))
+	raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), routesFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +313,7 @@ func TestEveryLocalHelpExitsZeroWithAndWithoutAnOldRelease(t *testing.T) {
 // exits 3.
 func TestEveryHelpInTheTreeExitsZeroWithoutAnOldRelease(t *testing.T) {
 	client := buildClient(t)
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", routesFile))
+	raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), routesFile))
 	if err != nil {
 		t.Fatal(err)
 	}

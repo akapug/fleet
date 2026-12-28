@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,7 @@ import (
 // `fleet help TOPIC` answers from fleet 0.1's own catalog on the shipped table, which since the cut names no old
 // release: none runs the verb it names, and each prints what a seat reads there.
 func TestHelpTopicsAnswerHereAndNeverReachTheOldRelease(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", routesFile))
+	raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), routesFile))
 	if err != nil {
 		t.Fatal(err)
 	}

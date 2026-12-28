@@ -60,7 +60,7 @@ pub type SigningSeats = Arc<dyn Fn() -> Value + Send + Sync>;
 pub type SigningEntry = Arc<dyn Fn(&str, u64) -> Value + Send + Sync>;
 
 /// Fresh `fab capacity --json` reader callback bound from `fleetd-front` (`fleetd-bones`'s `stack-fab` look),
-/// returning `Some(doc)` when the resident already holds a fresh reading for `argv` so `/nodes`, `/pulse`, and
+/// returning `Some(doc)` when the resident already holds a fresh reading for `argv` so `/nodes` and
 /// `/supply` avoid spawning duplicate `fab capacity --json` subprocesses.
 pub type FabCapacity = Arc<dyn Fn(&[String]) -> Option<Value> + Send + Sync>;
 
@@ -198,22 +198,6 @@ impl PageData {
     }
 }
 
-const SLICE_STORE: &str = "<global>/.state/owner-actuators.sqlite";
-
-pub fn slice_page(record: Value) -> PageData {
-    let mut facts = match record {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
-    let state = facts.remove("state");
-    if matches!(facts.get("lines"), None | Some(Value::Null)) {
-        let why = facts.get("why").and_then(Value::as_str).unwrap_or("unread").to_owned();
-        return PageData::unknown(SourceReport::unknown("slice record", Path::new(SLICE_STORE), true, why));
-    }
-    facts.insert("record".into(), state.unwrap_or(Value::Null));
-    PageData::ready(vec![SourceReport::ready("slice record", Path::new(SLICE_STORE), true, 0)], facts)
-}
-
 #[derive(Clone, Debug)]
 pub(crate) enum ReadError {
     NotFound,
@@ -278,7 +262,7 @@ impl BackingStore {
         self
     }
 
-    /// Bind a seat notary reader (`fleetd-front`'s `NotaryDuty`) so `/signing`, `/seats`, `/health`, and `/sensors`
+    /// Bind a seat notary reader (`fleetd-front`'s `NotaryDuty`) so `/signing`, `/seats` and `/health`
     /// serve live seat notary status and cards.
     pub fn with_signing_seats(mut self, reader: SigningSeats) -> Self {
         self.signing_seats = Some(SigningSeatsReader(reader));
@@ -293,7 +277,7 @@ impl BackingStore {
     }
 
     /// Bind a fresh in-process `fab capacity --json` reader (from `fleetd-bones`'s `stack-fab` look)
-    /// so `/nodes`, `/pulse`, and `/supply` reuse the resident's reading instead of spawning `fab` again.
+    /// so `/nodes` and `/supply` reuse the resident's reading instead of spawning `fab` again.
     pub fn with_fab_capacity(mut self, reader: FabCapacity) -> Self {
         self.fab_capacity = Some(FabCapacityReader(reader));
         self
@@ -405,7 +389,7 @@ impl BackingStore {
         self.user_home().map(|h| h.join(".cache/fleet"))
     }
 
-    pub fn read_page(&self, page: &Page, arg: &str, query: &Map<String, Value>) -> PageData {
+    pub fn read_page(&self, page: &Page, query: &Map<String, Value>) -> PageData {
         // The console's own settings, for the one reader that names a count in the owner's day.
         let settings = &self.settings;
         match page.source {
@@ -461,7 +445,6 @@ impl BackingStore {
             SourceKind::Features => self.read_features(),
             SourceKind::Experts => self.read_directory_page("experts", &self.root.join("experts")),
             SourceKind::Nodes => self.read_document_page("node capacity", self.global("capacity.json")),
-            SourceKind::BigAsks => self.read_document_page("big asks", self.global("big-asks.json")),
             SourceKind::Actuators => self.read_document_page("actuators", self.global("actuators.json")),
             SourceKind::Plan => self.read_document_page("planner read-out", self.global("plan.json")),
             SourceKind::Health => PageData::unknown(SourceReport::unknown(
@@ -478,37 +461,16 @@ impl BackingStore {
             SourceKind::Configs => self.read_document_page("configs", self.global("configs.json")),
             // The front's one map index, the reader `fleet map` answers from (crate::map_page), never a file of its own.
             SourceKind::AgentMap => crate::map_page::read(self.map.as_deref(), query),
-            SourceKind::Sensors => {
-                let seat_arg = if !arg.trim().is_empty() {
-                    arg
-                } else {
-                    query.get("seat").and_then(Value::as_str).unwrap_or("")
-                };
-                self.read_sensors(seat_arg)
-            }
-            SourceKind::Loop => crate::estate_readers::read_loop(
-                self,
-                self.global("loop-state.json"),
-                query.get("seat").and_then(Value::as_str).unwrap_or(""),
-            ),
             SourceKind::Models => self.read_document_page("models", self.global("models.json")),
             SourceKind::MorningLog => self.read_jsonl_page("morning satisfaction", self.morning_trend_path()),
-            SourceKind::Whispers => self.read_jsonl_page("whisper fire log", self.run("hooks-fire.jsonl")),
-            // Duty 14's record, bound by the composition (`Console::with_slice`); never a file of the console's own.
-            SourceKind::Slice => PageData::unknown(SourceReport::unknown(
-                "slice record",
-                Path::new(SLICE_STORE),
-                true,
-                "duty 14's slice record is not bound to this console",
-            )),
-            SourceKind::Trace => self.read_jsonl_page("trace index", self.global("trace-index.jsonl")),
             SourceKind::Landed => self.read_jsonl_page("land ledger", self.global("lands.jsonl")),
             SourceKind::Signing => self.read_signing_with_query(query),
             // The Rainbow Compact's read: the weekly friction census `fleet friction --days 7 --json`
             // (console.friction_argv) with the three counts beside it, the console's own settings naming the
             // owner's day. `settings` is what `read_page` hands every reader that needs one.
             SourceKind::RainbowCompact => crate::estate_readers::read_compact(self, settings, None),
-            SourceKind::Pulse => crate::estate_readers::read_pulse(self),
+            SourceKind::Climbs => crate::climbs_page::read(self),
+            SourceKind::Guards => crate::estate_readers::read_guards(self, None, None),
         }
     }
 
@@ -523,11 +485,6 @@ impl BackingStore {
         data.facts.insert("part".into(), Value::String("receipts".into()));
         data.facts.insert("rows".into(), Value::Null);
         data
-    }
-
-    pub fn sensors_generation(&self, seat: &str) -> Option<u64> {
-        let global = self.global_dir();
-        crate::sensors::generation(&self.root, &global, &self.limits, seat)
     }
 
     fn global(&self, name: &str) -> PathBuf {
@@ -718,6 +675,7 @@ impl BackingStore {
                 let shared_carry = books.as_ref().map(|(global, _, now)| {
                     crate::seat_card::CarrySnapshot::load(&self.root, global, self.limits.max_json_document_bytes, *now)
                 });
+                let host_isolation = books.as_ref().map(|(global, _, _)| crate::seat_card::HostIsolation::read(global));
                 // Each seat's land share over the window (crate::land_share), read once for every row from the ledger
                 // Landed reads; a seat with no decided ticket carries no field.
                 let lands = crate::land_share::read_shares(self);
@@ -754,7 +712,7 @@ impl BackingStore {
                             let global = books.as_ref().map(|(global, _, _)| *global).or(self.global_root.as_deref());
                             obj.insert("behind".into(), fleetd_seats::seathome::home_of(global, seat, map).behind.into());
                         }
-                        if let Some((global, faces, _)) = &books {
+                        if let (Some((global, faces, _)), Some(host_isolation)) = (&books, &host_isolation) {
                             let waiter = match walked.as_ref().and_then(|w| w.waiters.as_ref()) {
                                 Some(map) => match map.get(seat) {
                                     Some(ids) if !ids.is_empty() => crate::seat_culture::WaiterState::Live(ids.clone()),
@@ -784,6 +742,7 @@ impl BackingStore {
                                 hub_snap,
                                 shared_carry.as_ref(),
                                 walked_state.as_deref(),
+                                host_isolation,
                             );
                             if let (Some((v, now)), Some(badges)) = (&versions, traits.as_object_mut()) {
                                 badges.insert("harness".into(), crate::seat_card::eval_harness(seat, v, *now));
@@ -871,12 +830,6 @@ impl BackingStore {
 
     /// What each of these agents last said has changed (crate::sensors::statuses).
     pub(crate) fn statuses(&self, seats: &[(&str, &str, &str)]) -> Vec<Value> { crate::sensors::statuses(seats, &self.root, &self.global_dir(), &self.limits) }
-
-    fn read_sensors(&self, arg: &str) -> PageData {
-        let global = self.global_dir();
-        let signing_seats = self.read_signing_seats_if_bound();
-        crate::sensors::read_page(&self.root, &global, &self.limits, arg, signing_seats.as_ref())
-    }
 
     pub(crate) fn read_signing_with_query(&self, query: &Map<String, Value>) -> PageData {
         let mut data = self.read_signing();
@@ -1616,24 +1569,27 @@ pub(crate) fn read_jsonl_tail<T: for<'de> Deserialize<'de>>(
     Ok((rows, bytes_read))
 }
 
+/// The records of a folder, in order. The bound counts records alone: a lock, a log or a queue beside them takes
+/// the place of none, or an agent past the bound left every page without a word.
+pub(crate) fn record_paths(path: &Path, max_records: usize) -> Result<Vec<PathBuf>, ReadError> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(path).map_err(map_io)? {
+        let entry = entry.map_err(map_io)?;
+        if entry.file_name().to_str().and_then(fleetd_infra::seat_name::record_of).is_none() { continue; }
+        if paths.len() == max_records { return Err(ReadError::TooLarge); }
+        paths.push(entry.path());
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 /// [`read_json_dir_named`], each row beside its file's stem.
 pub(crate) fn read_json_dir_named<T: for<'de> Deserialize<'de>>(
     path: &Path,
     max_records: usize,
     max_document_bytes: usize,
 ) -> Result<(Vec<(String, T)>, u64), ReadError> {
-    let entries = fs::read_dir(path).map_err(map_io)?;
-    let mut names = Vec::new();
-    for entry in entries.take(max_records + 1) {
-        let entry = entry.map_err(map_io)?;
-        if entry.file_name().to_str().and_then(fleetd_infra::seat_name::record_of).is_some() {
-            names.push(entry.path());
-        }
-    }
-    if names.len() > max_records {
-        return Err(ReadError::TooLarge);
-    }
-    names.sort();
+    let names = record_paths(path, max_records)?;
     let mut rows = Vec::new();
     let mut bytes_read = 0;
     for name in names {
@@ -1982,7 +1938,8 @@ mod p3_read_rate_tests {
         fs::write(seats_dir.join("me.json"), r#"{"seat":"me","config_home":"/h"}"#).unwrap();
         fs::write(fleetd_seats::helperdoor::path(&seats_dir, "me"), r#"{"seat":"me","phase":"done","helpers":[]}"#).unwrap();
 
-        let (rows, _) = read_json_dir_named::<Map<String, Value>>(&seats_dir, 512, 1 << 20).unwrap();
+        for i in 0..64 { fs::write(seats_dir.join(format!("a{i}.lock")), "").unwrap(); }
+        let (rows, _) = read_json_dir_named::<Map<String, Value>>(&seats_dir, 1, 1 << 20).unwrap();
         let register = fleetd_seats::record::Register::new(&seats_dir, root.join("_global/seats"));
         let (shown, named) = (rows.into_iter().map(|(stem, _)| stem).collect::<Vec<_>>(), register.own_names().unwrap());
         let _ = fs::remove_dir_all(&root);

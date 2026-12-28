@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/proto"
@@ -269,13 +268,6 @@ func chatForwardBlockFor(t chatTransport, block *chatBlock, scope chatFabScope, 
 	return true
 }
 
-// chatHearBlock has fleetd's agreement record hear one block, carrying only the caller's explicit patch consent.
-// It runs before the block's row posts when fleetd supplies that block: a refusal closes nothing.
-func chatHearBlock(t chatTransport, block *chatBlock, patch ...json.RawMessage) error {
-	scope, _ := chatResolveFabScope(chatFabScope{})
-	return chatHearBlockFor(t, block, scope, patch...)
-}
-
 func chatHearBlockFor(t chatTransport, block *chatBlock, scope chatFabScope, patch ...json.RawMessage) error {
 	tree, err := chatTipTreeFor(block.Tip, scope)
 	if err != nil {
@@ -360,13 +352,6 @@ func chatBlockFields(block *chatBlock, tree, project, repo string, patch ...json
 		fields["key"] = fmt.Sprintf("block-patch:%x", digest)
 	}
 	return fields, nil
-}
-
-// chatHearFirst has fleetd hear every block a meld line owes before any of its rows post. On a failure nothing posts, the seat's side
-// stays open to run again, and the line exits 2 naming the one recipe (naive r5 task 12: it closed the side and exited 0).
-func chatHearFirst(t chatTransport, rows []chatRow, patch ...json.RawMessage) int {
-	scope, _ := chatResolveFabScope(chatFabScope{})
-	return chatHearFirstFor(t, rows, scope, patch...)
 }
 
 func chatHearFirstFor(t chatTransport, rows []chatRow, scope chatFabScope, patch ...json.RawMessage) int {
@@ -475,7 +460,7 @@ func chatMeldNoText(rest []string) bool {
 	words := 0
 	for i := 0; i < len(rest); i++ {
 		switch rest[i] {
-		case "--marker", "--seat", "--room":
+		case "--marker", "--seat", "--room", "--hold-why", "--hold-class":
 			if i+1 < len(rest) {
 				i++
 			}
@@ -556,12 +541,6 @@ func runChatMeld(args []string) {
 	if session := chatSession(); session != "" {
 		fields["session"] = session
 	}
-	if len(t.rest) > 0 && t.rest[0] == "rapid" && (t.stdin || t.bodyFile != "") {
-		// A rapid line comes from stdin or a file only when asked: with no text the call just listens, and must never block on a tty.
-		if body, given := chatBodyOrExit(t, "post"); given {
-			fields["body"] = body
-		}
-	}
 	if len(t.rest) > 0 && (t.rest[0] == "say" || chatMeldStandingSays(t.rest)) {
 		probe := chatTransport{bodyFile: t.bodyFile, stdin: t.stdin}
 		if !chatMeldNoText(t.rest) {
@@ -630,7 +609,6 @@ func chatMeldCallWithScope(t chatTransport, fields map[string]any, scope chatFab
 		RecvAfter *struct {
 			Room string `json:"room"`
 		} `json:"recv_after"`
-		RapidWait *chatRapidWait `json:"rapid_wait"`
 	}
 	if err := json.Unmarshal(resp.Data, &data); err != nil {
 		fmt.Fprintln(os.Stderr, "fleetc: chat.meld answer:", err)
@@ -674,46 +652,10 @@ func chatMeldCallWithScope(t chatTransport, fields map[string]any, scope chatFab
 	data.Lines, data.Notes = chatFillCheckoutFor(data.Lines, scope), chatFillCheckoutFor(data.Notes, scope)
 	chatPrint(data.chatAnswer)
 	chatMeldDeliver(t, data.Receipts, cut)
-	if data.RC == 0 && data.RapidWait != nil {
-		return chatRapidHold(t, *data.RapidWait, fields["client"])
-	}
 	if data.RC == 0 && data.RecvAfter != nil {
 		fields["args"], fields["body"] = []string{"recv", data.RecvAfter.Room}, nil
 		return chatMeldCall(t, fields)
 	}
-	return data.RC
-}
-
-// chatRapidWait is the wait a `meld rapid` call makes once its rows are in: fleetd holds it until the next line from another party,
-// the rapid meld's end, or the hold (parts/rapid.py). One call, held by the server: nothing here sleeps or polls.
-type chatRapidWait struct {
-	Room   string `json:"room"`
-	HoldMs int    `json:"hold_ms"`
-}
-
-// chatRapidHold asks fleetd for the lines this caller has not read, holding up to HoldMs, and prints them. The client's own timeout
-// is the hold and a margin, so fleetd always answers first (its handler deadline is 175 s; a harness moves a call to the background
-// at 180).
-func chatRapidHold(t chatTransport, w chatRapidWait, client any) int {
-	fields := map[string]any{"room": w.Room, "hold_ms": w.HoldMs, "client": client}
-	if session := chatSession(); session != "" {
-		fields["session"] = session
-	}
-	resp, err := callOp(t.sock, t.keyFile, time.Duration(w.HoldMs)*time.Millisecond+10*time.Second, proto.Request{Op: "chat.rapid_wait", Fields: fields})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "fleetc: the line is posted; the wait did not answer:", err)
-		return 2
-	}
-	if !resp.OK {
-		fmt.Fprintln(os.Stderr, "fleetc: the line is posted; the wait refused:", resp.Text())
-		return 2
-	}
-	var data chatAnswer
-	if err := json.Unmarshal(resp.Data, &data); err != nil {
-		fmt.Fprintln(os.Stderr, "fleetc: chat.rapid_wait answer:", err)
-		return 2
-	}
-	chatPrint(data)
 	return data.RC
 }
 
@@ -743,14 +685,6 @@ func chatMeldDeliver(t chatTransport, receipts []json.RawMessage, cut string) {
 // runs in. fleetd may not see the caller's folders at all (a try copy's fleetd runs in a namespace of its own).
 const chatCheckoutStep = "--repo <checkout> --tip "
 
-// chatFillCheckout puts the caller's own checkout into each land step fleetd printed with the placeholder: the checkout this folder is
-// in, when it holds the tip; else no --repo at all, when fabd holds the tip (a land of a held tip ships nothing); else the line stays
-// as fleetd said it (naive r11 #2: `fab land --repo <checkout>` sent a newcomer to work out which folder).
-func chatFillCheckout(lines []string) []string {
-	scope, _ := chatResolveFabScope(chatFabScope{})
-	return chatFillCheckoutFor(lines, scope)
-}
-
 func chatFillCheckoutFor(lines []string, scope chatFabScope) []string {
 	for i, line := range lines {
 		at := strings.Index(line, chatCheckoutStep)
@@ -777,12 +711,6 @@ func chatFillCheckoutFor(lines []string, scope chatFabScope) []string {
 		}
 	}
 	return lines
-}
-
-// chatFabdHolds says whether fabd's copy for this client's project and repo holds tip; any failed read is no.
-func chatFabdHolds(tip string) bool {
-	project, repo := chatFabTarget()
-	return chatFabdHoldsTarget(tip, project, repo)
 }
 
 func chatFabdHoldsTarget(tip, project, repo string) bool {

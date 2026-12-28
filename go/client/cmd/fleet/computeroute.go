@@ -25,6 +25,8 @@ import (
 	"github.com/akapug/fleet/client/internal/fabsettings"
 	"github.com/akapug/fleet/client/internal/jobroot"
 	"github.com/akapug/fleet/client/internal/proto"
+	"github.com/akapug/fleet/client/internal/seatkey"
+	"github.com/akapug/fleet/client/internal/sock"
 )
 
 // The words routewrap.py names (VERBS, READS, NODE_READS, SELF_READS), the files and keys it reads.
@@ -52,18 +54,20 @@ const (
 	routeKey           = "fabd.route"
 	clientRootKey      = "fabd.client_root"
 	boxRootKey         = "fabd.box_client_root"
-	unregisteredKey    = "fabd.unregistered_project"
 	namePrefixKey      = "fabd.reserved_project_prefix"
 	moduleRunnerKey    = "fabd.module_runner"
-	probeWorkersKey    = "routewrap.job_root_probe_workers"
 	boundMaxKey        = "routewrap.job_root_bound_max"
 	engineMark         = `"$FAB_AUDIT_ENGINE"`
 	engineModuleRun    = engineMark + ` --serial "$1"`
-	projectHops        = 4
-	onboardTimeout     = 60 * time.Second
-	nodePinTimeout     = 10 * time.Second
+	// The project a dispatch from a checkout of no registered project runs as.
+	unregisteredProject = "scratch"
+	// Roots a job read asks at once while it looks for the one that holds the job.
+	probeWorkers   = 4
+	projectHops    = 4
+	onboardTimeout = 60 * time.Second
+	nodePinTimeout = 10 * time.Second
 	// The job-root probe's fast window and its patience for a root that only went silent (routewrap.py
-	// JOB_ROOT_PROBE_TIMEOUT_S, JOB_ROOT_PROBE_PATIENCE_S); the worker and binding bounds are fab settings.
+	// JOB_ROOT_PROBE_TIMEOUT_S, JOB_ROOT_PROBE_PATIENCE_S); the binding bound is a fab setting.
 	probeFast     = 1500 * time.Millisecond
 	probePatience = 30 * time.Second
 )
@@ -72,6 +76,9 @@ const (
 type routeState struct {
 	tree, fabHome, registry string
 	settings                *fabsettings.Reader
+	frontRegOnce            sync.Once
+	frontReg                []registryRecord
+	frontRegErr             error
 }
 
 func newRouteState(release string) (*routeState, error) {
@@ -190,11 +197,13 @@ type registryRecord struct {
 	key, name, path string
 }
 
-// registered reads the registry's live git projects in key order; a missing registry registers none.
 func (s *routeState) registered() ([]registryRecord, error) {
 	raw, err := os.ReadFile(s.registry)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return s.registeredViaFront(err)
 	}
 	if err != nil {
 		return nil, err
@@ -226,6 +235,76 @@ func (s *routeState) registered() ([]registryRecord, error) {
 	return out, nil
 }
 
+func (s *routeState) registeredViaFront(permErr error) ([]registryRecord, error) {
+	s.frontRegOnce.Do(func() {
+		socket, sockErr := resolveFrontSocketForTree(s.tree)
+		if sockErr != nil || socket == "" {
+			s.frontRegErr = fmt.Errorf("%w (no fleetd.sock resolved for isolated project lookup: %v)", permErr, sockErr)
+			return
+		}
+		keyPath := chatKeyPath("")
+		if keyPath == "" {
+			s.frontRegErr = fmt.Errorf("%w (no seat key for isolated project lookup over fleetd.sock)", permErr)
+			return
+		}
+		key, err := seatkey.Load(keyPath)
+		if err != nil {
+			s.frontRegErr = fmt.Errorf("%w (seat key load for fleetd.sock failed: %v)", permErr, err)
+			return
+		}
+		cwd, _ := os.Getwd()
+		conn, err := sock.DialKey(socket, 5*time.Second, key)
+		if err != nil {
+			s.frontRegErr = fmt.Errorf("%w (fleetd.sock dial failed: %v)", permErr, err)
+			return
+		}
+		defer conn.Close()
+		resp, err := conn.Call(proto.Request{
+			Op: "cli.run",
+			Fields: map[string]any{
+				"words":   []string{"projects", "list", "--git-only", "--json"},
+				"cwd":     cwd,
+				"session": chatSession(),
+			},
+		}, 5*time.Second)
+		if err != nil {
+			s.frontRegErr = fmt.Errorf("%w (fleetd.sock projects list failed: %v)", permErr, err)
+			return
+		}
+		if !resp.OK {
+			s.frontRegErr = fmt.Errorf("%w (fleetd.sock projects list refused: %s)", permErr, resp.Text())
+			return
+		}
+		var answer cliAnswer
+		if err := json.Unmarshal(resp.Data, &answer); err != nil {
+			s.frontRegErr = fmt.Errorf("%w (fleetd.sock projects list answer unreadable: %v)", permErr, err)
+			return
+		}
+		if answer.RC != 0 {
+			s.frontRegErr = fmt.Errorf("%w (fleetd.sock projects list exited %d)", permErr, answer.RC)
+			return
+		}
+		var rows []struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal([]byte(strings.Join(answer.Lines, "\n")), &rows); err != nil {
+			s.frontRegErr = fmt.Errorf("%w (fleetd.sock projects list JSON invalid: %v)", permErr, err)
+			return
+		}
+		out := make([]registryRecord, 0, len(rows))
+		for _, row := range rows {
+			if row.Name == "" {
+				continue
+			}
+			out = append(out, registryRecord{key: row.Name, name: row.Name, path: row.Path})
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
+		s.frontReg = out
+	})
+	return s.frontReg, s.frontRegErr
+}
+
 // namedProjectKnown reports whether a named --project is one the registry knows. A read of an
 // unknown name answers "no project named X; known: ..." with exit 2 and writes nothing; it never
 // onboards. A call that names no project is not checked here: it falls to the unregistered
@@ -242,6 +321,17 @@ func (s *routeState) namedProjectKnown(project string) (bool, error) {
 	for _, rec := range records {
 		if rec.name == project {
 			return true, nil
+		}
+	}
+	var authored struct {
+		Projects map[string]struct{ Aliases []string } `json:"projects"`
+	}
+	raw, err := os.ReadFile(filepath.Join(s.fabHome, "_global", "registry-authored.json"))
+	if err == nil && json.Unmarshal(raw, &authored) == nil {
+		for _, rec := range authored.Projects {
+			if slices.Contains(rec.Aliases, project) {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
@@ -750,6 +840,28 @@ func flagValue(args []string, name string) string {
 	return ""
 }
 
+// isConfigRead reports whether a `fab config ...` call is read-only (`get` or bare `fab config`),
+// so binding a known project through the box root never triggers `project.onboard`.
+func isConfigRead(args []string) bool {
+	if len(args) == 0 || args[0] != "config" {
+		return false
+	}
+	for i := 1; i < len(args); i++ {
+		w := args[i]
+		if w == "--" {
+			break
+		}
+		if strings.HasPrefix(w, "--") {
+			if !strings.Contains(w, "=") && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		return w == "get"
+	}
+	return true
+}
+
 // ------------------------------------------------------------------------------------------------- binding a project
 
 // fabdName is routewrap.py fabd_name: a NEW enrollment's fabd project name.
@@ -996,7 +1108,9 @@ func computeBind(release string, args []string) {
 	if s.readRefusesUnknownProject(args) {
 		return
 	}
-	root, bound, refused, err := s.resolve(project, !slices.Contains(routeSelfReads, args[0]))
+	canonical := !slices.Contains(routeSelfReads, args[0])
+	onboard := canonical && !isConfigRead(args)
+	root, bound, refused, err := s.resolveBinding(project, canonical, onboard)
 	if err != nil {
 		routeRefuse(2, "fab: REFUSED: the front could not read this call's project or client root (%v); nothing was sent", err)
 	}
@@ -1276,7 +1390,7 @@ func (s *routeState) dispatch(line []string) {
 		}
 	}
 	if err == nil && project == "" {
-		project, err = s.text(unregisteredKey, "")
+		project = unregisteredProject
 	}
 	var root, refused string
 	var bound map[string]string
@@ -1616,7 +1730,6 @@ func (s *routeState) rootHolding(job string) (string, map[string]string, []strin
 	for _, real := range order {
 		roots = append(roots, groups[real])
 	}
-	workers := s.probeLimit(probeWorkersKey, 4, 1)
 	boundMax := s.probeLimit(boundMaxKey, 8, 0)
 	batches := [][]*rootGroup{roots}
 	if split >= 0 {
@@ -1626,7 +1739,7 @@ func (s *routeState) rootHolding(job string) (string, map[string]string, []strin
 	var silent []*rootGroup
 	var notes []string
 	for _, batch := range batches {
-		found, quiet, said := probeOrdered(batch, job, probeFast, workers, boundMax)
+		found, quiet, said := probeOrdered(batch, job, probeFast, probeWorkers, boundMax)
 		silent = append(silent, quiet...)
 		notes = append(notes, said...)
 		if hit = found; hit != nil {
@@ -1634,7 +1747,7 @@ func (s *routeState) rootHolding(job string) (string, map[string]string, []strin
 		}
 	}
 	if hit == nil && len(silent) > 0 {
-		found, _, said := probeOrdered(silent, job, probePatience, workers, boundMax)
+		found, _, said := probeOrdered(silent, job, probePatience, probeWorkers, boundMax)
 		hit = found
 		notes = append(notes, said...)
 	}

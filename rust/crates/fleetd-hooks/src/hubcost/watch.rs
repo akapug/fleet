@@ -5,6 +5,7 @@ use std::hash::Hash;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::MetadataExt;
+use fleetd_bones::stack_pass::toolcall::AT_LINE_PCT;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -127,7 +128,7 @@ fn parse_pending_row(row: &Value) -> CachedPending {
 struct QuietAnchor {
     t: f64,
     used: i64,
-    io: Option<(Vec<i64>, u64)>,
+    io: Option<(Vec<i64>, u64, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +137,7 @@ struct OpenCall {
     age_known: bool,
     samples: VecDeque<(f64, i64)>,
     quiet: Option<QuietAnchor>,
+    stand: Option<f64>,
 }
 
 impl OpenCall {
@@ -151,6 +153,7 @@ impl OpenCall {
             age_known,
             samples: VecDeque::new(),
             quiet: None,
+            stand: None,
         }
     }
 }
@@ -452,7 +455,7 @@ fn stop_note(cpu: f64, key: &str, bound: f64) -> String {
 /// The stop of a call let run for a tree walk of unproven size: what was stopped, why, and the forms that need no stop.
 fn walk_stop_note(cpu: f64, bound: f64) -> String {
     format!(
-        "{} It walks a tree whose size could not be proven small, and ran under that stop instead of being refused. Name a smaller folder, add -maxdepth, or inside a repo use `git grep -n PATTERN -- PATH`, which reads the index; a heavy read runs on a node: `fab test --repo <path> -- <cmd>`.\n",
+        "{} It walks a tree whose size could not be proven small, and ran under that stop instead of being refused. Name a smaller folder, or inside a repo use `git grep -n PATTERN -- PATH`, which reads the index; a heavy read runs on a node: `fab test --repo <path> -- <cmd>`.\n",
         stop_note(cpu, "hub_cost.walk_cpu_s", bound).trim_end()
     )
 }
@@ -465,7 +468,19 @@ fn rate_stop_note(rate: f64, rate_window_s: f64, rate_cores: f64) -> String {
 
 fn stuck_stop_note(cores: f64, span: f64, head: &str, cpu: f64, runaway_cores: f64, runaway_quiet_s: f64) -> String {
     format!(
-        "[fleet] stopped as stuck: this call ran {cores:.2} CPU cores for {span:.0} s while nothing in it read or wrote a byte ({head}, {cpu:.0} CPU s), at least hub_cost.runaway_cores ({runaway_cores:.2}) for hub_cost.runaway_quiet_s ({runaway_quiet_s:.0}): spinning, not working.\n"
+        "[fleet] stopped as stuck: this call ran {cores:.2} CPU cores for {span:.0} s while nothing in it read or wrote a byte or faulted a page ({head}, {cpu:.0} CPU s), at least hub_cost.runaway_cores ({runaway_cores:.2}) for hub_cost.runaway_quiet_s ({runaway_quiet_s:.0}). It used {cpu:.0} CPU s on the machine every seat shares without reading or writing: it may have been spinning, or it may have been computing. Over a minute of computing goes to a build machine, not to the hub: `fab run -- CMD`.\n"
+    )
+}
+
+fn stall_stop_note(mb: u64, pct: f64, span: f64, head: &str) -> String {
+    let gb = mb as f64 / 1024.0;
+    format!(
+        "[fleet] stopped: this call stood at its memory limit of {mb} MB for {:.0} minutes and was ended ({head}): its \
+         processes hold {AT_LINE_PCT} percent or more of memory.high while memory.pressure full stands at {pct:.0} % of \
+         the time, over box_weight.tool_stall_pct ({pct:.0}), for box_weight.tool_stall_stop_s. memory.high never kills \
+         a call, so it only crawls. Read by lines (`head -c`, `sed -n`, a line range), or run it as a fab job: \
+         `fab run --memory-gb {gb:.0} -- CMD`.\n",
+        span / 60.0
     )
 }
 
@@ -554,11 +569,12 @@ fn window_cpu(open: &OpenCall, start: i64, used: i64, now: f64, rate_window_s: f
     ((spent as f64) / 1e6 / denom).max(0.0)
 }
 
-fn proc_io_bytes(proc_root: &Path, pids: &[i64]) -> Option<(Vec<i64>, u64)> {
+fn proc_io_bytes(proc_root: &Path, pids: &[i64]) -> Option<(Vec<i64>, u64, u64)> {
     if pids.is_empty() {
         return None;
     }
     let mut total = 0u64;
+    let mut faults = 0u64;
     for &pid in pids {
         if pid <= 0 {
             return None;
@@ -572,10 +588,30 @@ fn proc_io_bytes(proc_root: &Path, pids: &[i64]) -> Option<(Vec<i64>, u64)> {
                 total = total.saturating_add(n);
             }
         }
+        faults = faults.saturating_add(proc_faults(proc_root, pid));
     }
     let mut sorted = pids.to_vec();
     sorted.sort_unstable();
-    Some((sorted, total))
+    Some((sorted, total, faults))
+}
+
+/// `minflt + majflt` of one pid from `<proc_root>/<pid>/stat`, fields 10 and 12. `comm` may hold spaces and a
+/// parenthesis, so the fields are counted after the LAST `)` (the same reading `watchrenew`'s `proc_starttime` uses).
+/// fail-open-allow: an unreadable or short `stat` reads as no faults, which is what the watch already saw before
+/// item 149; a call is never stopped on a reading that did not come.
+fn proc_faults(proc_root: &Path, pid: i64) -> u64 {
+    let path = proc_root.join(pid.to_string()).join("stat");
+    let Ok((bytes, _)) = read_no_follow(&path, MAX_CGROUP_STAT_BYTES, false) else {
+        return 0;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let Some((_, rest)) = text.rsplit_once(')') else {
+        return 0;
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // Field 3 (`state`) is the first after `)`, so field N sits at index N - 3.
+    let field = |n: usize| fields.get(n).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    field(7).saturating_add(field(9))
 }
 
 fn check_stuck(
@@ -610,6 +646,37 @@ fn check_stuck(
     }
     open.quiet = Some(QuietAnchor { t: now, used, io });
     None
+}
+
+/// One file of a call's cgroup scope, as text; `None` when the scope is gone or the file does not read. A call is
+/// never stopped on what did not read.
+fn cgroup_text(cgroup_root: &Path, cgroup: &str, file: &str) -> Option<String> {
+    let dir = cgroup_dir(cgroup_root, cgroup)?;
+    let (bytes, _) = read_no_follow(&dir.join(file), MAX_CGROUP_STAT_BYTES, false).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn check_stall(
+    cgroup_root: &Path,
+    cgroup: &str,
+    open: &mut OpenCall,
+    now: f64,
+    stall_pct: f64,
+    stall_stop_s: f64,
+) -> Option<(u64, f64, f64)> {
+    if stall_stop_s <= 0.0 || stall_pct <= 0.0 {
+        return None;
+    }
+    let high: u64 = cgroup_text(cgroup_root, cgroup, "memory.high")?.trim().parse().ok()?;
+    let held: u64 = cgroup_text(cgroup_root, cgroup, "memory.current")?.trim().parse().ok()?;
+    let pct = cgroup_text(cgroup_root, cgroup, "memory.pressure")
+        .and_then(|psi| fleetd_bones::stack_pass::toolcall::full_pct(&psi))?;
+    if high == 0 || held < high / 100 * AT_LINE_PCT || pct < stall_pct {
+        open.stand = None;
+        return None;
+    }
+    let span = now - *open.stand.get_or_insert(now);
+    (span >= stall_stop_s).then_some((high >> 20, pct, span))
 }
 
 struct LiveSeatCall {
@@ -754,6 +821,8 @@ pub fn pass_with_state(
     let runaway_quiet_s = num(settings, "hub_cost.runaway_quiet_s", 180.0).clamp(0.0, 86400.0);
     let watch_s = num(settings, "hub_cost.watch_s", 2.0).clamp(0.1, 3600.0);
     let stop_grace_s = num(settings, "hub_cost.stop_grace_s", 3.0);
+    let stall_pct = num(settings, "box_weight.tool_stall_pct", 20.0).clamp(0.0, 100.0);
+    let stall_stop_s = num(settings, "box_weight.tool_stall_stop_s", 900.0).clamp(0.0, 86_400.0);
     let call_file_age_s = num(settings, "hub_cost.call_file_age_s", 172800.0);
     let sweep_s = num(settings, "hub_cost.sweep_s", 30.0).clamp(1.0, 3600.0);
     let mut seen_pending: HashSet<PathBuf> = HashSet::new();
@@ -868,10 +937,14 @@ pub fn pass_with_state(
         over |= walked;
         let transport = !walked && is_fab_transport(command, settings);
         let mut stuck_info: Option<(f64, f64)> = None;
+        let mut stall: Option<(u64, f64, f64)> = None;
         if !over && !transport {
             if let Some((cores, span)) = check_stuck(open, used, &pids, now, proc_root, runaway_cores, runaway_quiet_s) {
                 over = true;
                 stuck_info = Some((cores, span));
+            } else if let Some(at) = check_stall(cgroup_root, &cgroup, open, now, stall_pct, stall_stop_s) {
+                over = true;
+                stall = Some(at);
             }
         }
         if !over {
@@ -903,13 +976,15 @@ pub fn pass_with_state(
         }
         let note = if walked {
             walk_stop_note(cpu, walk_cpu_s)
+        } else if let Some((mb, pct, span)) = stall {
+            stall_stop_note(mb, pct, span, &call_head(command, &pids))
         } else if let Some((cores, span)) = stuck_info {
             let head = call_head(command, &pids);
             stuck_stop_note(cores, span, &head, cpu, runaway_cores, runaway_quiet_s)
         } else if let Some(r) = last_rate {
             rate_stop_note(r, rate_window_s, rate_cores)
         } else {
-            stop_note(cpu, bound_key, bound)
+            format!("{} Run it on a build machine: `fab test --repo DIR [--input FILE] -- COMMAND`; --input takes along what the job would lack.\n", stop_note(cpu, bound_key, bound).trim_end())
         };
         if write_no_follow(&stop_path, &note).is_err() {
             continue;
@@ -1059,6 +1134,92 @@ mod hardening_tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// One live call scope standing at its memory line: `high` its `memory.high`, `held` its `memory.current`, and
+    /// `pressure` its `memory.pressure` (`None`: the file does not read). Returns the root, the cgroup root and the
+    /// scope dir, so a test can move the call off its line before its next pass.
+    fn standing_call(tag: &str, command: &str, high: u64, held: u64, pressure: Option<&str>) -> (PathBuf, PathBuf, PathBuf) {
+        let root = tmpdir(tag);
+        let pending_dir = root.join(".state/hubcost/pending");
+        let traps_dir = root.join(".state/hub-cost");
+        let cgroup_root = root.join("cgroup");
+        fs::create_dir_all(&pending_dir).unwrap();
+        fs::create_dir_all(&traps_dir).unwrap();
+        fs::create_dir_all(&cgroup_root).unwrap();
+        let scope = "/user.slice/agents-cap.slice/fleet-call-stand.scope";
+        fs::write(
+            pending_dir.join("call-stand.json"),
+            serde_json::json!({"command": command, "recorded_at": "2026-12-13T18:00:00Z"}).to_string(),
+        )
+        .unwrap();
+        fs::write(traps_dir.join("call-stand"), format!("c {scope}\ns 0\n")).unwrap();
+        let sdir = cgroup_root.join(scope.trim_start_matches('/'));
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(sdir.join("cpu.stat"), "usage_usec 1000000\n").unwrap();
+        fs::write(sdir.join("cgroup.procs"), "2000000001\n").unwrap();
+        fs::write(sdir.join("memory.high"), format!("{high}\n")).unwrap();
+        fs::write(sdir.join("memory.current"), format!("{held}\n")).unwrap();
+        if let Some(psi) = pressure {
+            fs::write(sdir.join("memory.pressure"), psi).unwrap();
+        }
+        (root, cgroup_root, sdir)
+    }
+
+    #[test]
+    fn a_call_that_stands_at_its_memory_line_is_ended_after_tool_stall_stop_s() {
+        let settings = BTreeMap::from([
+            ("box_weight.tool_stall_pct".into(), serde_json::json!(20)),
+            ("box_weight.tool_stall_stop_s".into(), serde_json::json!(900)),
+            ("hub_cost.transport_shapes".into(), serde_json::json!(["fab job"])),
+        ]);
+        let now = 1_797_200_100.0;
+        // The stand anchor lives in the watch cache: one pass without it sees a call anew and never ages it.
+        let mut cache = WatchCache::default();
+        let stands = "some\nfull avg10=39.00 avg60=41.00 avg300=41.00 total=9000\n";
+
+        // Stands 15 minutes at 2048 MB: ended, with the words saying why and which way on.
+        let (root, cgroup_root, _) = standing_call("stand-15min", "python3 -", 2_147_483_648, 2_000_000_000, Some(stands));
+        let stop_path = root.join(".state/hub-cost/call-stand.stop");
+        assert_eq!(pass_with_state(&root, &settings, now, &cgroup_root, &root.join("proc"), Some(&mut cache)).stopped, 0);
+        let rep = pass_with_state(&root, &settings, now + 900.0, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        assert_eq!(rep.stopped, 1, "a call standing 15 min at its line is ended");
+        let note = fs::read_to_string(&stop_path).unwrap();
+        assert!(note.contains("stood at its memory limit of 2048 MB for 15 minutes"), "{note}");
+        assert!(note.contains("fab run --memory-gb 2 -- CMD"), "{note}");
+        let _ = fs::remove_dir_all(&root);
+
+        // Stands 5 minutes: lives, nothing written.
+        let (root, cgroup_root, _) = standing_call("stand-5min", "python3 -", 2_147_483_648, 2_000_000_000, Some(stands));
+        pass_with_state(&root, &settings, now, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        let rep = pass_with_state(&root, &settings, now + 300.0, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        assert_eq!(rep.stopped, 0, "5 min standing is not yet a stop");
+        assert!(!root.join(".state/hub-cost/call-stand.stop").exists());
+        let _ = fs::remove_dir_all(&root);
+
+        // Stands 15 minutes with its memory.pressure unread: lives (nothing is stopped on what did not read).
+        let (root, cgroup_root, _) = standing_call("stand-unread", "python3 -", 2_147_483_648, 2_000_000_000, None);
+        pass_with_state(&root, &settings, now, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        let rep = pass_with_state(&root, &settings, now + 900.0, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        assert_eq!(rep.stopped, 0, "an unread memory.pressure stops nothing");
+        assert!(!root.join(".state/hub-cost/call-stand.stop").exists());
+        let _ = fs::remove_dir_all(&root);
+
+        // Peaks at its line and goes on: lives.
+        let (root, cgroup_root, sdir) = standing_call("stand-peak", "python3 -", 2_147_483_648, 2_000_000_000, Some(stands));
+        pass_with_state(&root, &settings, now, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        fs::write(sdir.join("memory.current"), "400000000\n").unwrap();
+        let rep = pass_with_state(&root, &settings, now + 900.0, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        assert_eq!(rep.stopped, 0, "a call that peaks and goes on is not stopped");
+        let _ = fs::remove_dir_all(&root);
+
+        // A fab transport stands 15 minutes: lives, as the anti-recursion exception has always let it.
+        let (root, cgroup_root, _) =
+            standing_call("stand-transport", "fab job list", 2_147_483_648, 2_000_000_000, Some(stands));
+        pass_with_state(&root, &settings, now, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        let rep = pass_with_state(&root, &settings, now + 900.0, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        assert_eq!(rep.stopped, 0, "fab transport is noted, never stopped");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

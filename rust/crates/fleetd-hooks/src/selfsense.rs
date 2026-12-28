@@ -49,22 +49,6 @@ fn words_setting(settings: &BTreeMap<String, Value>, key: &str, default: &[&str]
     }
 }
 
-fn int_setting(settings: &BTreeMap<String, Value>, key: &str, default: i64, min: i64, max: i64) -> i64 {
-    settings
-        .get(key)
-        .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)))
-        .unwrap_or(default)
-        .clamp(min, max)
-}
-
-fn float_setting(settings: &BTreeMap<String, Value>, key: &str, default: f64, min: f64, max: f64) -> f64 {
-    settings
-        .get(key)
-        .and_then(|v| v.as_f64().filter(|f| f.is_finite()))
-        .unwrap_or(default)
-        .clamp(min, max)
-}
-
 fn parse_people(raw: &[String]) -> Vec<PersonSpec> {
     let mut out = Vec::new();
     for entry in raw {
@@ -98,20 +82,20 @@ impl SelfSenseConfig {
             .into_iter()
             .map(|s| s.to_ascii_lowercase())
             .collect();
-        let first_read_mb = int_setting(settings, "selfsense.first_read_mb", 16, 1, 512) as u64;
-        let step_read_mb = int_setting(settings, "selfsense.step_read_mb", 16, 1, 512) as u64;
+        let first_read_mb = 16_u64;
+        let step_read_mb = 16_u64;
         let journal_dir = settings
             .get("selfsense.journal_dir")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("")
             .to_owned();
-        let opened_share = float_setting(settings, "selfsense.opened_share", 0.5, 0.0, 1.0);
+        let opened_share = 0.5_f64;
         let people_raw = words_setting(settings, "selfsense.people", &["owner=owner|you|your"]);
         let people = parse_people(&people_raw);
-        let wait_days = float_setting(settings, "selfsense.wait_days", 7.0, 0.0, 365.0);
-        let wait_overlap = int_setting(settings, "selfsense.wait_overlap", 2, 1, 20) as usize;
-        let wait_rare_share = float_setting(settings, "selfsense.wait_rare_share", 0.02, 0.0, 1.0);
+        let wait_days = 7.0_f64;
+        let wait_overlap = 2_usize;
+        let wait_rare_share = 0.02_f64;
         Self {
             seats,
             first_read_mb,
@@ -427,10 +411,24 @@ pub(crate) fn sense_turn(
     now_s: f64,
     budget: usize,
 ) -> Option<String> {
+    let cfg = SelfSenseConfig::from_settings(settings);
+    sense_turn_with_cfg(global_dir, settings, &cfg, seat, session, transcript_path, now_s, budget)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sense_turn_with_cfg(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    cfg: &SelfSenseConfig,
+    seat: Option<&str>,
+    session: Option<&str>,
+    transcript_path: Option<&str>,
+    now_s: f64,
+    budget: usize,
+) -> Option<String> {
     if budget == 0 {
         return None;
     }
-    let cfg = SelfSenseConfig::from_settings(settings);
     if !cfg.enabled_for(seat) {
         return None;
     }

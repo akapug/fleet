@@ -430,10 +430,7 @@ pub(crate) fn run_start_rehearsal_for(
         .map(|root| root.join("fleetd-front").display().to_string())
         .unwrap_or_default();
     let release = release_dir.display().to_string();
-    let wait = match start_rehearsal_timeout_secs(&settings.door) {
-        Ok(secs) => secs.to_string(),
-        Err(_) => return None,
-    };
+    let wait = settings.door.start_rehearsal_timeout_secs.to_string();
     let rehearsal_args = [
         "--release",
         release.as_str(),
@@ -462,29 +459,6 @@ pub(crate) fn run_start_rehearsal(
 }
 
 const START_REHEARSAL_KEY: &str = "deploy.start_rehearsal";
-
-const START_REHEARSAL_TIMEOUT_KEY: &str = "deploy.start_rehearsal_timeout_s";
-
-fn start_rehearsal_timeout_secs(settings: &DoorSettings) -> Result<u64, String> {
-    let value = crate::gc_holds::door_setting_override(settings, START_REHEARSAL_TIMEOUT_KEY)
-        .map_err(|e| format!("{START_REHEARSAL_TIMEOUT_KEY} will not read: {e}"))?
-        .or_else(|| {
-            fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
-                .default_of(START_REHEARSAL_TIMEOUT_KEY)
-                .map(fleetd_store::settings::val::to_serde)
-        });
-    match value {
-        None => Err(format!("the shipped catalog has no {START_REHEARSAL_TIMEOUT_KEY}")),
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| {
-                format!(
-                    "{START_REHEARSAL_TIMEOUT_KEY} is {} and not an int",
-                    serde_json::to_string(&v).unwrap_or_else(|_| "an unusable value".to_owned())
-                )
-            }),
-    }
-}
 
 fn start_rehearsal_choice(settings: &DoorSettings) -> Result<bool, String> {
     let value = crate::gc_holds::door_setting_override(settings, START_REHEARSAL_KEY)

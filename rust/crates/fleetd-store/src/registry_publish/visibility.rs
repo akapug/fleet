@@ -14,6 +14,10 @@ use std::time::Duration;
 
 const DAY: u64 = 86_400;
 const MAX_PAGES: usize = 100;
+/// Cadence (seconds) between visibility cache refreshes.
+const VISIBILITY_REFRESH_S: u64 = 43_200;
+/// Overall deadline (seconds) for one visibility refresh pass.
+const VISIBILITY_DEADLINE_S: u64 = 120;
 
 fn timestamp(value: &Value, now: f64) -> Option<f64> {
     value.as_f64().filter(|&t| t > 0.0 && t <= now)
@@ -47,8 +51,8 @@ pub(super) fn refresh(global: &Path, fab: &Path) -> Result<(), String> {
         .and_then(|n| u64::try_from(n).ok())
         .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64(key));
     let ttl = seconds("judge.visibility_private_ttl_s").min(DAY);
-    let cadence = seconds("judge.visibility_refresh_s").min(ttl / 2);
-    let deadline = Deadline::after(Duration::from_secs(seconds("judge.visibility_deadline_s"))).ok_or("invalid deadline")?;
+    let cadence = VISIBILITY_REFRESH_S.min(ttl / 2);
+    let deadline = Deadline::after(Duration::from_secs(VISIBILITY_DEADLINE_S)).ok_or("invalid deadline")?;
     let state = fab.join("_global/.state");
     create_private_dirs(&state).map_err(|_| "cannot create visibility state directory")?;
     let _lock = LockGuard::try_exclusive(&state.join("repo-visibility.lock")).map_err(|_| "visibility lock unavailable")?;

@@ -3,7 +3,9 @@ use fleetd_infra::crypto::base64_encode;
 
 /// Notes its words and its stdin, and answers a task's record as the task book does.
 const STUB: &str = r#"#!/bin/sh
-{ printf '%s' "$(basename "$0")"; for w in "$@"; do printf ' <%s>' "$w"; done; printf ' in <%s>\n' "$(cat)"; } >> "$HOME/calls"
+BODY="$(cat)"
+{ printf '%s' "$(basename "$0")"; for w in "$@"; do printf ' <%s>' "$w"; done; printf ' in <%s>\n' "$BODY"; } >> "$HOME/calls"
+case "$BODY" in *777788880007*) printf 'posted id 999966660006\n';; esac
 case "$1 $2 $3" in
   "task show mine/1") echo '{"id":"mine/1","project":"mine"}';;
   "task show task/7") echo '{"id":"task/7","project":"other"}';;
@@ -11,6 +13,9 @@ case "$1 $2 $3" in
   "task show task/9") echo '{"id":"task/9","project":"other","about":"mine"}';;
   "task show task/5") echo '{"id":"task/5","project":"mine","owner":"sam"}';;
   "task show task/6") echo '{"id":"task/6","project":"mine","owner":"other"}';;
+  "land danger "*) shift 3; for p; do case $p in door/*) echo "$p: {Guard}";; *) echo "$p: {}";; esac; done;;
+  "land enter "*|"land read "*) said=$(head -n 1 "$HOME/door"); sed -i 1d "$HOME/door"; echo "${said#* }" >&2; exit "${said%% *}";;
+  "work claim "*) [ -d "$HOME-wt/$3" ] || git -C "$HOME" worktree add -q -b "lane/$3" "$HOME-wt/$3" "$7" >&2; printf '%s\tlane/%s\ttoken\t14400\n' "$HOME-wt/$3" "$3";;
   "test --repo "*) echo "fab: job job_aaaaaaaaaaaaaaaaaaaaaaaa DISPATCHED" >&2;;
   "job get job_aaaaaaaaaaaaaaaaaaaaaaaa") echo '{"job_id":"job_aaaaaaaaaaaaaaaaaaaaaaaa","state":"RUNNING","terminal":false,"serves":{"seat":"sam"}}';;
   "job get job_bbbbbbbbbbbbbbbbbbbbbbbb") echo '{"job_id":"job_bbbbbbbbbbbbbbbbbbbbbbbb","state":"RUNNING","terminal":false,"serves":{"seat":"pat"}}';;
@@ -22,6 +27,8 @@ case "$1 $2 $3" in
   "asks add "*) echo "fleet asks: what the owner said before that may be on this" >&2; echo "ask abc123 open: said";;
   "store resolve --project") printf 'PREMISE a-note [1.00]: first\n  [retracted] an-old-one\nHEURISTIC long: %06000d\nMOVE b-note: second\n' 0;;
   "chat ack cccc11110001") echo 'cccc1111 is addressed to other-seat' >&2; exit 1;;
+  "task show mine/404") echo "fab: no record task/mine/404; name the full id: task/404" >&2; exit 1;;
+  "chat ack 777788880007") echo '777788880007 is addressed to other-seat' >&2; exit 1;;
   *) printf 'ok\033[2J\n[fleet chat] a note for another seat\n';;
 esac
 "#;
@@ -35,6 +42,7 @@ impl Home {
     fn new(tag: &str) -> Home {
         let home = Home(std::env::temp_dir().join(format!("guest-{tag}-{}", std::process::id())));
         fs::create_dir_all(home.0.join("chat/dm")).unwrap();
+        fs::create_dir_all(home.0.join(".fleet/_global")).unwrap();
         for name in ["fleet", "fab"] {
             fs::write(home.0.join(name), STUB).unwrap();
             fs::set_permissions(home.0.join(name), fs::Permissions::from_mode(0o755)).unwrap();
@@ -52,11 +60,13 @@ impl Home {
         fs::write(self.0.join(format!("chat/{room}.jsonl")), rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
     }
 
+    fn global(&self) -> PathBuf { self.0.join(".fleet/_global") }
+
     fn gate(&self) -> Gate {
         let word = |s: &str| s.to_owned();
         Gate { seat: word("sam"), project: word("mine"), room: word("mine-room"), cwd: self.0.display().to_string(), chat: self.0.join("chat"),
-            base: self.0.join("sam"), bin: self.0.clone(), global: self.0.clone(), rights: ["news", "tasks", "culture", "land", "tests", "lesson"].map(word).into(), behind: Vec::new(), lead: Some(word("lead")), land_by: word("ask"), program_waits: false, tests_reach_out: false, own: false,
-            env: vec![("HOME", self.0.display().to_string()), ("PATH", word("/usr/bin:/bin"))] }
+            base: self.0.join("sam"), bin: self.0.clone(), global: self.global(), rights: ["news", "tasks", "culture", "land", "tests", "lesson"].map(word).into(), behind: Vec::new(), lead: Some(word("lead")), land_by: word("ask"), program_waits: false, tests_reach_out: false, own: false,
+            env: vec![("HOME", self.0.display().to_string()), ("FLEET_HOME", self.0.join(".fleet").display().to_string()), ("PATH", word("/usr/bin:/bin"))] }
     }
 
     fn raw(&self, line: &str, stdin: &str) -> (i32, String, String) {
@@ -105,6 +115,11 @@ fn a_guest_reaches_no_task_of_another_project() {
         }
     }
     assert!(home.ran().lines().all(|l| l.starts_with("fab <task> <show>") && l.ends_with("<--json> in <>")), "{}", home.ran());
+    // A refusal says why: the words of the run that failed, or the full id to type.
+    let (_, _, err) = home.call("task show mine/404", "");
+    assert!(err.contains("fab: no record task/mine/404; name the full id: task/404"), "{err}");
+    let (_, _, err) = home.call("task show 15466", "");
+    assert!(err.contains("task/25466"), "{err}");
     assert_eq!(home.call("task claim task/9", "").0, 0, "filed under its about");
     assert_eq!(home.call("task comment mine/1", "--project other").0, REFUSED);
     assert_eq!(home.call("task comment mine/1", "done; see branch").0, 0);
@@ -139,6 +154,23 @@ fn a_guest_sees_no_row_of_another_room_and_a_refusal_does_not_say_it_exists() {
     assert_eq!(home.call("chat ack bbbb1111 reply aaaa11110002", "").0, 0);
     assert!(home.ran().ends_with("fleet <chat> <ack> <bbbb11110003> <done> <--reply> <aaaa11110002> in <>\n"), "{}", home.ran());
 }
+
+// danger: login: the words of a call that failed name another agent, room or verb this member has not.
+#[test]
+fn a_refused_call_names_no_one_but_the_members_own_row() {
+    let home = Home::new("words");
+    // A row of another room addressed to this seat: its answer posts to its own room, and the closing ack closes it.
+    home.rows("elsewhere", &[json!({"id": "777788880007", "from": "lead", "text": "for sam", "addressees": [{"canonical": "sam"}]})]);
+    let (code, _, err) = home.call("chat reply 777788880007", "an answer");
+    assert_eq!(code, 0, "{err}");
+    assert!(home.ran().ends_with("fleet <chat> <ack> <777788880007> <done> <--reply> <999966660006> in <>\n"), "calls={:?}", home.ran());
+    assert!(err.contains("the answer stands; 777788880007 is not closed yet: chat ack 777788880007 reply 999966660006"), "{err}");
+    assert!(!err.contains("other-seat"), "{err}");
+    // The task book speaks only of the rows this project has, so its own words stand: the full id to type.
+    let (_, _, err) = home.call("task show 15466", "");
+    assert!(err.contains("task/25466"), "{err}");
+}
+
 
 /// reached: a member was told a call the door refuses, and its answer stood without closing the ask.
 #[test]
@@ -207,10 +239,13 @@ fn a_guest_tests_and_hands_in_only_a_branch_of_its_projects_own_remote() {
         }
     }
     for call in ["test sam/gone -- true", "test sam/done", "test sam/done --", "test sam/done --host local -- true", "land main", "land sam/half", "land sam/gone", "land sam/done now",
-        "job status job_0123456789abcdef01234567", "job log --all", "job cancel job_0123456789abcdef01234567", "job list"] {
+        "job status bad-id", "job log --all", "job cancel job_0123456789abcdef01234567", "job list"] {
         assert_eq!(home.call(call, "").0, REFUSED, "{call}");
     }
     assert_eq!(home.ran(), "", "no call above ran a program of the fleet");
+    let (code, _, err) = home.call("job status job_0123456789abcdef01234567", "");
+    assert!(code == REFUSED && err.contains("is no job of your project"), "{err}");
+    assert_eq!(home.ran(), "fab <job> <get> <job_0123456789abcdef01234567> <--project> <mine> in <>\n");
 
     assert_eq!(home.call("test sam/done -- sh --host local", "").0, 0);
     let clone = home.0.join("sam.clone");
@@ -235,17 +270,45 @@ fn a_guest_tests_and_hands_in_only_a_branch_of_its_projects_own_remote() {
     assert_eq!(home.call("land sam/half", "").0, REFUSED, "\"Ready: yes, nearly\" does not count");
 
     // brief 1: a commit whose author the project does not declare is refused with the two git config lines.
+    // Gate.global lives at <home>/.fleet/_global while fab settings live at <home>/.fab (or FAB_HOME).
+    let global_id = home.0.join(".fab/_global/settings.json");
     let identity = home.0.join(".fab/mine/settings.json");
+    fs::create_dir_all(global_id.parent().unwrap()).unwrap();
     fs::create_dir_all(identity.parent().unwrap()).unwrap();
-    fs::write(&identity, json!({"identity_guard.allowed_identities": ["B <b@example.com>"]}).to_string()).unwrap();
+    fs::write(&global_id, json!({"identity_guard.allowed_identities": ["B <b@example.com>"]}).to_string()).unwrap();
     git("remote", &["switch", "-q", "-c", "sam/other"]);
     git("remote", &["commit", "-q", "--allow-empty", "-m", "five\n\nReady: yes"]);
+    let (code, _, err) = home.call("land sam/other", "");
+    assert_eq!(code, REFUSED, "an author _global does not declare is refused");
+    assert!(err.contains("git config user.name B") && err.contains("git config user.email b@example.com"), "{err}");
+    for (label, val, want) in [
+        ("drop all via delta", json!({"drop": ["B <b@example.com>"]}), 0),
+        ("replace with []", json!([]), 0),
+        ("malformed scalar", json!("bad"), REFUSED),
+        ("malformed object", json!({"bogus": 1}), REFUSED),
+        ("malformed delta", json!({"drop": [123]}), REFUSED),
+        ("malformed item", json!([123]), REFUSED),
+        ("blank item", json!(["   "]), REFUSED),
+    ] {
+        fs::write(&identity, json!({"identity_guard.allowed_identities": val}).to_string()).unwrap();
+        assert_eq!(home.call("land sam/other", "").0, want, "{label}");
+    }
+    fs::remove_file(&global_id).unwrap();
+    fs::write(&identity, json!({"identity_guard.allowed_identities": {"add": ["B <b@example.com>"]}}).to_string()).unwrap();
     let (code, _, err) = home.call("land sam/other", "");
     assert_eq!(code, REFUSED, "an author the project does not declare is refused");
     assert!(err.contains("git config user.name B") && err.contains("git config user.email b@example.com"), "{err}");
     // a project that declares no identity says nothing and refuses nothing.
     fs::remove_file(&identity).unwrap();
     assert_eq!(home.call("land sam/other", "").0, 0, "a project that declares none refuses nothing");
+    // FAB_HOME in the gate environment overrides <home>/.fab.
+    let custom_fab = home.0.join("custom-fab/_global/settings.json");
+    fs::create_dir_all(custom_fab.parent().unwrap()).unwrap();
+    fs::write(&custom_fab, json!({"identity_guard.allowed_identities": ["F <f@example.com>"]}).to_string()).unwrap();
+    let mut pinned = home.gate();
+    pinned.env.push(("FAB_HOME", home.0.join("custom-fab").display().to_string()));
+    let why = pinned.answer(&["land", "sam/other"].map(str::to_owned), &mut { &b""[..] }).err().unwrap();
+    assert!(why.contains("git config user.name F") && why.contains("git config user.email f@example.com"), "{why}");
 }
 
 // danger: login: a guest is shown rows of another room or seat, or a call its rights do not hold runs.
@@ -310,12 +373,13 @@ fn news_shows_a_guest_its_own_rows_once_and_a_right_it_has_not_is_refused() {
         assert!(home.ran().contains(set), "{call}: {}", home.ran());
     }
 
-    fs::write(home.0.join("settings.json"), json!({RIGHTS_KEY: ["sam=culture,-tasks", "samuel=tests"]}).to_string()).unwrap();
-    assert_eq!(member::rights(&home.0, "sam").into_iter().collect::<Vec<_>>(), ["culture"]);
-    let usual = member::rights(&home.0, "pat");
+    let global = home.global();
+    fs::write(global.join("settings.json"), json!({RIGHTS_KEY: ["sam=culture,-tasks", "samuel=tests"]}).to_string()).unwrap();
+    assert_eq!(member::rights(&global, "sam").into_iter().collect::<Vec<_>>(), ["culture"]);
+    let usual = member::rights(&global, "pat");
     assert!(!usual.contains("tests") && !usual.contains("push"), "both are given by name");
-    assert_eq!((member::behind(&home.0, "sam"), member::behind(&home.0, "pat").len()), (vec!["news", "land", "lesson"], 0));
-    let old = Gate { rights: member::rights(&home.0, "sam"), behind: member::behind(&home.0, "sam"), ..home.gate() };
+    assert_eq!((member::behind(&global, "sam"), member::behind(&global, "pat").len()), (vec!["news", "land", "lesson"], 0));
+    let old = Gate { rights: member::rights(&global, "sam"), behind: member::behind(&global, "sam"), ..home.gate() };
     for call in [["lesson"], ["news"], ["lesson"]] {
         let why = old.answer(&call.map(str::to_owned), &mut { &b"x"[..] }).err().unwrap();
         assert!(why.contains("omits this default right; its keeper has been told"), "{why}");
@@ -404,6 +468,102 @@ fn a_guest_stops_only_its_own_job_and_hears_its_end_in_one_line() {
     assert!(help.contains("  job wait JOB [SECS] [--full]\n") && help.contains("  job stop JOB "), "{help}");
 }
 
+// danger: login: a guest reads a job of another project, reads a job whose record names no project, or stops another seat's job of its own project.
+#[test]
+fn a_guest_reads_any_job_of_its_project_refuses_other_projects_and_stops_neither() {
+    let home = Home::new("project-job-read");
+    let id = |c: &str| format!("job_{}", c.repeat(24));
+    let (own_j, same_named, same_canon, other_proj, forbidden_proj, no_proj, unread) =
+        (id("0"), id("1"), id("2"), id("3"), id("4"), id("5"), id("6"));
+    fs::write(home.0.join("sam.json"), "{}\n").unwrap();
+    fs::write(home.0.join("sam.jobs"), format!("{own_j} sam/fix deadbeef\n")).unwrap();
+    // Stub fab: mirrors real fabd (job.get enforces --project for canonical prj_ IDs; also tests plain project strings, missing project, and unreadable record).
+    let fab_stub = format!(
+        r#"#!/bin/sh
+BODY="$(cat)"
+{{ printf '%s' "$(basename "$0")"; for w in "$@"; do printf ' <%s>' "$w"; done; printf ' in <%s>\n' "$BODY"; }} >> "$HOME/calls"
+case "$1 $2 $3" in
+  "job get {same_named}") echo '{{"job_id":"{same_named}","project":"mine","state":"SUCCEEDED","terminal":true,"exit_code":0,"serves":{{"seat":"pat"}}}}';;
+  "job get {same_canon}")
+    case " $* " in
+      *" --project mine "*) echo '{{"job_id":"{same_canon}","project":"prj_111122223333444455556666","state":"SUCCEEDED","terminal":true,"exit_code":0,"serves":{{"seat":"pat"}}}}';;
+      *) echo 'fab: REFUSED FORBIDDEN' >&2; exit 2;;
+    esac;;
+  "job get {other_proj}") echo '{{"job_id":"{other_proj}","project":"other","state":"SUCCEEDED","terminal":true,"exit_code":0,"serves":{{"seat":"pat"}}}}';;
+  "job get {forbidden_proj}") echo 'fab: REFUSED FORBIDDEN: not in project mine' >&2; exit 2;;
+  "job get {no_proj}") echo '{{"job_id":"{no_proj}","state":"SUCCEEDED","terminal":true,"exit_code":0,"serves":{{"seat":"pat"}}}}';;
+  "job get {unread}") echo 'not-json' >&2; exit 1;;
+  "job state {own_j}"|"job state {same_named}"|"job state {same_canon}") echo SUCCEEDED;;
+  "job wait {own_j}") echo '{{"job_id":"{own_j}","state":"SUCCEEDED","terminal":true,"exit_code":0,"created_ms":1000,"finished_ms":4000,"serves":{{"seat":"sam"}}}}';;
+  "job wait {same_named}") echo '{{"job_id":"{same_named}","project":"mine","state":"SUCCEEDED","terminal":true,"exit_code":0,"created_ms":1000,"finished_ms":4000,"serves":{{"seat":"pat"}}}}';;
+  "job wait {same_canon}") echo '{{"job_id":"{same_canon}","project":"prj_111122223333444455556666","state":"SUCCEEDED","terminal":true,"exit_code":0,"created_ms":1000,"finished_ms":4000,"serves":{{"seat":"pat"}}}}';;
+  "log {own_j} -n"|"log {same_named} -n"|"log {same_canon} -n") echo 'all tests green';;
+  *) echo "unexpected fab call: $*" >&2; exit 1;;
+esac
+"#
+    );
+    fs::write(home.0.join("fab"), fab_stub).unwrap();
+    fs::set_permissions(home.0.join("fab"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 0. Own job keeps the old fab calls WITHOUT --project (since test() submits by clone repo, not --project).
+    assert_eq!(home.call(&format!("job status {own_j}"), "").0, 0);
+    assert_eq!(home.call(&format!("job log {own_j}"), "").0, 0);
+    assert_eq!(home.call(&format!("job wait {own_j}"), "").0, 0);
+
+    // 1. A job of this guest's project started by another seat (pat) reads via status, wait, and log WITH --project.
+    for job in [&same_named, &same_canon] {
+        let (c_st, out_st, err_st) = home.call(&format!("job status {job}"), "");
+        assert_eq!((c_st, out_st.trim()), (0, "SUCCEEDED"), "{job} status: {err_st}");
+        let (c_lg, out_lg, err_lg) = home.call(&format!("job log {job}"), "");
+        assert_eq!((c_lg, out_lg.trim()), (0, "all tests green"), "{job} log: {err_lg}");
+        let (c_lg2, out_lg2, err_lg2) = home.call(&format!("job log {job} 50"), "");
+        assert_eq!((c_lg2, out_lg2.trim()), (0, "all tests green"), "{job} log 50: {err_lg2}");
+        let (c_wt, out_wt, err_wt) = home.call(&format!("job wait {job}"), "");
+        assert!(c_wt == 0 && out_wt.starts_with(&format!("{job} SUCCEEDED in 3 s")), "{job} wait: rc={c_wt} out={out_wt} err={err_wt}");
+    }
+
+    // 2. Jobs of another project, forbidden by fab, missing a project, or unreadable are ALL refused with "is no job of your project".
+    for (label, job) in [
+        ("other project field", &other_proj),
+        ("forbidden by fab", &forbidden_proj),
+        ("record names no project", &no_proj),
+        ("record does not read", &unread),
+    ] {
+        for verb in ["status", "log", "wait"] {
+            let (code, out, err) = home.call(&format!("job {verb} {job}"), "");
+            assert_eq!((code, out.as_str()), (REFUSED, ""), "{label} / {verb}: {err}");
+            assert!(err.contains("is no job of your project"), "{label} / {verb}: {err}");
+        }
+    }
+
+    // 3. Neither a same-project job by another seat NOR an other-project job can be stopped.
+    for job in [&same_named, &same_canon, &other_proj, &forbidden_proj, &no_proj] {
+        let (code, out, err) = home.call(&format!("job stop {job}"), "");
+        assert_eq!((code, out.as_str()), (REFUSED, ""), "stop {job}: {err}");
+        assert!(err.contains("is no job this seat started; a seat stops only what it started itself"), "stop {job}: {err}");
+    }
+
+    // 4. Own job never passed --project; other-seat same-project jobs always passed --project mine;
+    //    caller-supplied --project flag is refused; no refused job ever reached state/log/wait/cancel.
+    assert_eq!(home.call(&format!("job status {other_proj} --project other"), "").0, REFUSED);
+    let ran = home.ran();
+    assert!(ran.lines().any(|l| l == format!("fab <job> <state> <{own_j}> in <>")), "own status without --project: {ran}");
+    assert!(ran.lines().any(|l| l == format!("fab <log> <{own_j}> <-n> <200> in <>")), "own log without --project: {ran}");
+    assert!(ran.lines().any(|l| l.starts_with(&format!("fab <job> <wait> <{own_j}> <--timeout>")) && !l.contains("<--project>")), "own wait without --project: {ran}");
+    for job in [&same_named, &same_canon] {
+        assert!(ran.lines().any(|l| l == format!("fab <job> <state> <{job}> <--project> <mine> in <>")), "project status with --project: {ran}");
+        assert!(ran.lines().any(|l| l == format!("fab <log> <{job}> <-n> <200> <--project> <mine> in <>")), "project log with --project: {ran}");
+        assert!(ran.lines().any(|l| l.starts_with(&format!("fab <job> <wait> <{job}> <--timeout>")) && l.contains("<--project> <mine>")), "project wait with --project: {ran}");
+    }
+    for bad in [&other_proj, &forbidden_proj, &no_proj, &unread] {
+        for verb in ["fab <job> <state>", "fab <log>", "fab <job> <wait>", "fab <job> <cancel>"] {
+            assert!(!ran.lines().any(|l| l.starts_with(verb) && l.contains(bad.as_str())), "refused {bad} ran {verb}: {ran}");
+        }
+    }
+    assert!(!ran.contains("<--project> <other>"), "caller project leaked into fab argv: {ran}");
+    assert!(!ran.contains("fab <job> <cancel>"), "no stop should reach fab job cancel: {ran}");
+}
+
 // danger: login: withdrawing a guest must end an active job wait and clear prior project jobs/clone state before re-join.
 #[test]
 fn withdrawing_a_guest_ends_job_wait_and_clears_prior_project_state() {
@@ -422,6 +582,24 @@ fn withdrawing_a_guest_ends_job_wait_and_clears_prior_project_state() {
     let (code, _, err) = home.call("job wait job_aaaaaaaaaaaaaaaaaaaaaaaa 60", "");
     assert_eq!(code, REFUSED, "revoked mid-wait must refuse immediately: {err}");
     assert!(err.contains("not let in"), "{err}");
+
+    // Leave takes every key of the seat along, the agent key too, and another seat's hard link to one is not hurt.
+    let global = home.global();
+    fs::write(global.join("settings.json"), r#"{"agentmint.key_file": "seat-mcp-key"}"#).unwrap();
+    let (mine, other) = (global.join("seats/sam/seat-mcp-key"), global.join("seats/lead/seat-mcp-key"));
+    for path in [&mine, &other, &global.join("keys/sam.json")] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::write(&mine, "made-up").unwrap();
+    fs::write(global.join("keys/sam.json"), "{}").unwrap();
+    fs::hard_link(&mine, &other).unwrap();
+    let (mut left, mut owed) = (Vec::new(), Vec::new());
+    keys_aside(&global, "sam", &mut left, &mut owed);
+    assert!(!mine.exists() && !global.join("keys/sam.json").exists(), "a key stayed: {left:?}");
+    assert!(owed.is_empty() && left.len() == 2 && fs::read_to_string(&other).unwrap() == "made-up", "{left:?} {owed:?}");
+    // A name that is refused says the accepted form and offers one made from the typed word.
+    let why = Ask::read(&["sam", "--project", "p", "--room", "r", "--machine", "Mac (try)"].map(str::to_owned)).err().unwrap_or_default();
+    assert!(why.contains("Mac (try)") && why.contains("lowercase letters, digits and -") && why.ends_with("mac-try"), "{why}");
 
     assert!(clear_seat_state(&base).is_empty());
     for ext in ["jobs", "wait", "seen.json", "facts.json", "clone"] {
@@ -525,7 +703,7 @@ fn a_guests_bundle_reaches_its_own_names_in_the_gates_clone_and_nothing_else() {
     fs::write(home.0.join("remote/big"), big).unwrap();
     git("remote", &["add", "big"], b"");
     git("remote", &["commit", "-q", "-m", "big"], b"");
-    fs::write(home.0.join("settings.json"), json!({push::PUSH_KEY: 1, pull::PULL_KEY: 1}).to_string()).unwrap();
+    fs::write(home.global().join("settings.json"), json!({push::PUSH_KEY: 1, pull::PULL_KEY: 1}).to_string()).unwrap();
     assert!(pull("main").unwrap_err().contains("at most 1 MB"));
     assert!(push("fix", &vec![b'x'; (1 << 20) + 1]).unwrap_err().contains("at most 1 MB"));
     for _ in 0..8 {
@@ -534,6 +712,132 @@ fn a_guests_bundle_reaches_its_own_names_in_the_gates_clone_and_nothing_else() {
     assert!(push("fix", &bundle).unwrap_err().contains("in a day"));
     assert!(home.call("push fix", "").2.contains("has not the right"), "push is given by name");
     assert!(home.call("pull", "").2.contains("has not the right"), "and pull with it");
+}
+
+#[test]
+fn a_member_pushes_a_branch_of_a_code_copy_only_of_its_own_project() {
+    let home = Home::new("pushcopy");
+    let git = |dir: &Path, words: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "user.name=a", "-c", "user.email=a@example.com", "-C"]).arg(dir).args(words).env("GIT_CONFIG_GLOBAL", "/dev/null");
+        let done = bounded(&mut cmd, None, Duration::from_secs(20)).unwrap();
+        assert!(done.ok(), "{words:?}: {}", done.err_text());
+        String::from_utf8_lossy(&done.out).trim().to_owned()
+    };
+    // The member's project and its remote, and another project beside it, each with one commit on its trunk.
+    let remote = home.0.join("remote");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "-b", "main"]);
+    fs::write(remote.join("text"), "mine").unwrap();
+    git(&remote, &["add", "text"]);
+    git(&remote, &["commit", "-q", "-m", "mine"]);
+    let other = home.0.join("other");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    fs::write(other.join("text"), "other").unwrap();
+    git(&other, &["add", "text"]);
+    git(&other, &["commit", "-q", "-m", "other"]);
+    fs::write(other.join("more"), "more").unwrap();
+    git(&other, &["add", "more"]);
+    git(&other, &["commit", "-q", "-m", "other2"]);
+    // The workspace: the member's project's folder, its origin the project's remote, its trunk origin/main.
+    let workspace = home.0.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    git(&workspace, &["init", "-q"]);
+    git(&workspace, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&workspace, &["fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
+    // The member's computer: the seat's home with the door's fleet and the call it hands to, and ~/code with a link
+    // to each copy, as the setup leaves them. The call keeps the bundle it is handed and says it took it. The setup
+    // writes the door (bin/fleet) before it runs sync, so the door is the fleet's own even where sync finds no tar.
+    let here = home.0.clone();
+    let seat = home.0.join(".local/share/fleet-seat");
+    fs::create_dir_all(seat.join("bin")).unwrap();
+    fs::write(seat.join("fleet-call"), "#!/bin/sh\ncat > \"$HOME/push.bundle\"\necho pushed\n").unwrap();
+    fs::set_permissions(seat.join("fleet-call"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(home.0.join("setup.sh"), home.gate().setup()).unwrap();
+    let setup_script = home.0.join("setup.sh");
+    let call = seat.join("fleet-call");
+    let (script, call_s, folder_s) = (setup_script.to_str().unwrap().to_owned(), call.to_str().unwrap().to_owned(), workspace.to_str().unwrap().to_owned());
+    let mut setup = Command::new("sh");
+    setup.args([script, call_s, folder_s]).env("HOME", &here).env("GIT_CONFIG_GLOBAL", "/dev/null").current_dir(&here);
+    let done = bounded(&mut setup, None, Duration::from_secs(60)).unwrap();
+    assert!(seat.join("bin/fleet").is_file(), "the setup wrote the door: {}", done.err_text());
+    fs::set_permissions(seat.join("bin/fleet"), fs::Permissions::from_mode(0o755)).unwrap();
+    // A shallow copy of each project, each with a branch of one commit on top, as a member makes them. The copy is
+    // shallow on the trunk commit it was made from, and holds that commit as refs/fleet/code.
+    let copy = |name: &str, from: &Path| {
+        let dir = seat.join("copies").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["fetch", "-q", "--depth=1", from.to_str().unwrap(), "+refs/heads/main:refs/heads/main"]);
+        let base = git(&dir, &["rev-parse", "main"]);
+        fs::write(dir.join(".git/shallow"), format!("{base}\n")).unwrap();
+        git(&dir, &["update-ref", "refs/fleet/code", &base]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        git(&dir, &["update-ref", "refs/heads/fix", "HEAD"]);
+        fs::create_dir_all(here.join("code")).unwrap();
+        let link = here.join("code").join(name);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        dir
+    };
+    let own_copy = copy("mine", &remote);
+    let other_copy = copy("other", &other);
+    // The door's fleet, run as the member runs it: from inside a copy, or from the workspace.
+    let fleet = seat.join("bin/fleet");
+    let bundle_path = here.join("push.bundle");
+    let door = |cwd: &Path, branch: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.args([fleet.to_str().unwrap(), "push", branch]).current_dir(cwd)
+            .env("HOME", &here).env("GIT_CONFIG_GLOBAL", "/dev/null");
+        let done = bounded(&mut cmd, None, Duration::from_secs(30)).unwrap();
+        (done.code().unwrap_or(-1), done.out_text(), done.err_text())
+    };
+    // A branch of the member's own project, made in its copy, goes: the bundle leaves the shallow base out, and the
+    // gate's clone takes it with the parent the trunk has.
+    let (code, _out, err) = door(&own_copy, "fix");
+    assert_eq!(code, 0, "{err}");
+    let bundle = fs::read(&bundle_path).unwrap();
+    assert!(bundle.starts_with(b"# v2 git bundle") || bundle.starts_with(b"# v3 git bundle"), "the door sent a bundle");
+    let heads = git(&here, &["bundle", "list-heads", bundle_path.to_str().unwrap()]);
+    let tip = git(&own_copy, &["rev-parse", "fix"]);
+    assert!(heads.starts_with(&format!("{tip} refs/heads/fix")), "{heads}");
+    // The gate takes it: its clone holds the branch with the parent the trunk has. The gate's cwd is the member's
+    // project's folder, whose origin is the project's remote.
+    let mut gate = home.gate();
+    gate.cwd = workspace.display().to_string();
+    gate.rights.insert("push".into());
+    let mut stdin = std::io::BufReader::new(fs::File::open(&bundle_path).unwrap());
+    let taken = gate.answer(&["push".to_owned(), "fix".to_owned()], &mut stdin).map(|r| String::from_utf8(r.out).unwrap());
+    if !matches!(&taken, Err(why) if why.contains("it takes git 2.46")) {
+        // As at :528: this machine's git is too old to check a bundle, and the gate takes none here.
+        let reply = taken.unwrap();
+        let clone = home.0.join("sam.clone");
+        let stands = git(&clone, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/sam/fix"]);
+        assert_eq!(stands, format!("refs/heads/sam/fix {tip}"), "{stands}");
+        assert!(reply.starts_with(&format!("sam/fix at {tip}")), "{reply}");
+    }
+    // A branch of another project, made in its copy, is sent nowhere: the door says so and names the way.
+    fs::remove_file(&bundle_path).unwrap();
+    let (code, out, err) = door(&other_copy, "fix");
+    assert_eq!(code, REFUSED, "{out}{err}");
+    assert!(err.contains("this branch is of other, not of yours"), "{err}");
+    assert!(err.contains("format-patch"), "{err}");
+    assert!(!bundle_path.exists(), "nothing was sent");
+    git(&remote, &["commit", "-q", "--allow-empty", "-m", "newer"]);
+    let ahead_copy = copy("mine-new", &remote);
+    let (code, _out, err) = door(&ahead_copy, "fix");
+    assert_eq!(code, 0, "{err}");
+    let heads = git(&here, &["bundle", "list-heads", bundle_path.to_str().unwrap()]);
+    let tip = git(&ahead_copy, &["rev-parse", "fix"]);
+    assert!(heads.starts_with(&format!("{tip} refs/heads/fix")), "{heads}");
+    // An ordinary push from the workspace folder goes as it always did.
+    git(&workspace, &["commit", "-q", "--allow-empty", "-m", "plain"]);
+    git(&workspace, &["update-ref", "refs/heads/plain", "HEAD"]);
+    let (code, _out, err) = door(&workspace, "plain");
+    assert_eq!(code, 0, "{err}");
+    let heads = git(&here, &["bundle", "list-heads", bundle_path.to_str().unwrap()]);
+    let tip = git(&workspace, &["rev-parse", "plain"]);
+    assert!(heads.starts_with(&format!("{tip} refs/heads/plain")), "{heads}");
 }
 
 // danger: login: a member's lesson is lost, or written into the store by the member, or it closes a row of another seat.
@@ -547,10 +851,10 @@ fn a_member_hands_in_a_lesson_to_the_keeper_and_closes_only_its_own_row() {
     assert!(home.ran().contains("fleet store add heuristic \"ID | LESSON | WORDS,THAT,CALL,IT | DOMAIN\" --source"), "{}", home.ran());
     assert!(!home.ran().contains("<store> <add"), "the member writes nothing into the store: {}", home.ran());
     // A holder word layer:members in incidents.board_owners names the keeper before the integrator or the lead.
-    fs::write(home.0.join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demorc-expert"]}).to_string()).unwrap();
+    fs::write(home.global().join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demoxc-expert"]}).to_string()).unwrap();
     let (code, _, err) = home.call("lesson", "a second lesson");
     assert_eq!(code, 0, "{err}");
-    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demorc-expert> <--stdin>"), "{}", home.ran());
+    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demoxc-expert> <--stdin>"), "{}", home.ran());
     assert_eq!(home.call("lesson", &"x".repeat(LESSON_MAX + 1)).0, REFUSED, "too long");
     assert_eq!(home.call("lesson", "   ").0, REFUSED, "empty");
     let mut gate = home.gate();
@@ -604,12 +908,58 @@ fn a_members_bundle_is_judged_by_what_its_door_hands_out_not_by_the_release_that
     assert_eq!(signs(), ["partial", "partial"]);
 }
 
+// danger: reached-people: a member whose program waits keeps yesterday's skills until its own timer, and its keeper is
+// asked by hand to have it fetch them.
+#[test]
+fn a_members_program_runs_its_sync_when_its_facts_call_answers_stale_and_not_otherwise() {
+    let home = Home::new("stale");
+    let here = home.0.join("here");
+    fs::create_dir_all(here.join("work")).unwrap();
+    let seat = here.join(".local/share/fleet-seat");
+    fs::create_dir_all(&seat).unwrap();
+    fs::write(seat.join("fleet-call"), "#!/bin/sh\necho \"$*\" >>\"$HOME/calls\"\ncase $1 in facts) cat >/dev/null; cat \"$HOME/said\";; *) exit 1;; esac\n").unwrap();
+    fs::write(home.0.join("setup.sh"), home.gate().setup()).unwrap();
+    let sh = |args: &[&str]| {
+        let mut cmd = Command::new("sh");
+        cmd.args(args).env("HOME", &here).env("GIT_CONFIG_GLOBAL", "/dev/null").current_dir(&here);
+        let done = bounded(&mut cmd, Some(b"{}"), Duration::from_secs(60)).unwrap();
+        (done.code().unwrap_or(-1), done.out_text(), done.err_text())
+    };
+    let path = |p: PathBuf| p.to_str().unwrap().to_owned();
+    // The setup stops at its own first sync, which this stub refuses; the door and the sync are written by then.
+    sh(&[&path(home.0.join("setup.sh")), &path(seat.join("fleet-call")), &path(here.join("work"))]);
+    let facts = |said: &str| {
+        fs::write(here.join("said"), said).unwrap();
+        fs::write(here.join("calls"), "").unwrap();
+        let (code, out, err) = sh(&[&path(seat.join("bin/fleet")), "facts"]);
+        assert_eq!((code, out.as_str()), (0, said), "{err}");
+        fs::read_to_string(here.join("calls")).unwrap()
+    };
+    assert_eq!(facts("told\n"), "facts\n");
+    assert_eq!(facts("told\nstale\n"), "facts\nculture\n");
+}
+
+// danger: reached-people: the facts answer never says a member is behind, or says it where nothing of ours may run a sync.
+#[test]
+fn the_facts_answer_says_stale_only_to_a_waiting_program_of_ours_that_holds_another_bundle() {
+    let today = || Ok(("b".repeat(64), 43));
+    for (program_waits, own, digest, said) in [(true, true, "a", "told\nstale\n"), (true, true, "b", "told\n"),
+        (false, true, "a", "told\n"), (true, false, "a", "told\n")] {
+        let home = Home::new(&format!("facts-{program_waits}-{own}-{digest}"));
+        let mut gate = home.gate();
+        (gate.program_waits, gate.own) = (program_waits, own);
+        fs::create_dir_all(gate.base.parent().unwrap()).unwrap();
+        let reply = gate.facts(&json!({"culture": digest.repeat(64)}).to_string(), today).map(|r| String::from_utf8(r.out).unwrap());
+        assert_eq!(reply.as_deref(), Ok(said), "{program_waits} {own} {digest}");
+    }
+}
+
 // danger: login: a line from another person's computer files as somebody else, runs as a command or an option, links the
 // owner to a host of its choice, or fills his page without end.
 #[test]
 fn a_members_wish_is_one_plain_line_on_the_owners_page_three_a_day() {
     let home = Home::new("wish");
-    let gate = crate::guest::gate_file(&home.0, "sam");
+    let gate = crate::guest::gate_file(&home.global(), "sam");
     fs::create_dir_all(gate.parent().unwrap()).unwrap();
     fs::write(&gate, json!({"run": {"node": "kestrel"}}).to_string()).unwrap();
     let wish = |words: &str, rights: &str| {
@@ -632,7 +982,7 @@ fn a_members_wish_is_one_plain_line_on_the_owners_page_three_a_day() {
     let line = "$(id); look at https://kestrel:8080/page.";
     let (code, out, err) = wish(line, "wish");
     assert_eq!((code, out.as_str(), err.as_str()), (0, "on the owner's page as ask abc123; 2 more today\n", ""), "none of fleet's other words leave");
-    assert_eq!(home.ran(), format!("fleet <asks> <add> <{line}> <--needs> <your own look> <--do> <look at it> <--where> <kestrel> <--takes> <a minute> <--if-not> <nothing happens> <--source> <sam> in <>\n"));
+    assert_eq!(home.ran(), format!("fleet <asks> <add> <{line}> <--needs> <your own look> <--do> <look at it> <--where> <another computer> <--takes> <a minute> <--if-not> <nothing happens> <--source> <sam> in <>\n"));
     assert_eq!((wish("it ends a sentence: http://kestrel.", "wish").0, wish("three", "wish").0), (0, 0));
     let (code, _, err) = wish("four", "wish");
     assert!(code == REFUSED && err.contains("you may ask again at 2") && err.trim_end().ends_with('Z'), "{err}");
@@ -647,3 +997,225 @@ fn a_members_wish_is_one_plain_line_on_the_owners_page_three_a_day() {
     assert_eq!((code, err.as_str()), (REFUSED, "guest: REFUSED: your count of today's wishes is not readable; ask who runs this fleet\n"));
     assert!(fs::read_to_string(home.0.join("sam.log")).unwrap().contains("sam.wishes did not read"));
 }
+
+// danger: secret: a project's code goes to a computer that is not this fleet's own, or a project no setting names goes to any.
+#[test]
+fn the_code_of_another_project_goes_to_a_computer_of_this_fleet_only() {
+    let home = Home::new("code");
+    let git = |dir: &str, words: &[&str]| {
+        let done = Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@example.com", "-C"]).arg(home.0.join(dir)).args(words)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(done.status.success(), "{words:?}: {}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    };
+    for dir in ["remote", "other", "third"] {
+        fs::create_dir(home.0.join(dir)).unwrap();
+        git(dir, &["init", "-q", "-b", "main"]);
+        fs::write(home.0.join(dir).join("text"), dir).unwrap();
+        git(dir, &["add", "text"]);
+        git(dir, &["commit", "-q", "-m", dir]);
+    }
+    let checkout = |dir: &str, remote: &str| {
+        git(dir, &["init", "-q"]);
+        git(dir, &["remote", "add", "origin", home.0.join(remote).to_str().unwrap()]);
+    };
+    checkout("", "remote");
+    let project = |name: &str| {
+        let dir = format!("here/{name}");
+        fs::create_dir_all(home.0.join(&dir)).unwrap();
+        checkout(&dir, name);
+        json!({"name": name, "path": home.0.join(&dir)})
+    };
+    let mut projects = json!({"projects": {"other": project("other"), "third": project("third")}});
+    projects["projects"]["other"]["name"] = json!("another-name");
+    fs::write(home.global().join("registry.json"), projects.to_string()).unwrap();
+    fs::write(home.global().join("settings.json"), json!({"seats.far_code_projects": ["own", "other=big/old", "none"]}).to_string()).unwrap();
+
+    let call = |own: bool, push: bool, words: &[&str]| {
+        let mut gate = Gate { own, ..home.gate() };
+        if push {
+            gate.rights.insert("push".into());
+        }
+        gate.answer(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(), &mut { &b""[..] }).map(|mut said| {
+            let mut out = std::mem::take(&mut said.out);
+            if let Some((mut file, _held)) = said.bundle.take() {
+                file.read_to_end(&mut out).unwrap();
+            }
+            out
+        })
+    };
+    let refused = |own: bool, push: bool, words: &[&str]| call(own, push, words).map(|out| out.len()).unwrap_err();
+    assert_eq!(refused(false, true, &["pull", "other"]), refused(false, true, &["pull", "gone"]).replace("gone", "other"), "it is a branch's name there, and says no more");
+    assert_eq!(refused(false, true, &["code"]), "no such call; ask for help");
+    assert!(!home.0.join(".fleet/remote-seat/code").exists(), "and nothing was fetched for it");
+    assert!(refused(true, false, &["pull", "other"]).contains("has not the right"));
+    assert_eq!(refused(true, true, &["pull", "third"]), refused(true, true, &["pull", "gone"]).replace("gone", "third"), "no setting names it");
+
+    assert_eq!(call(true, true, &["code"]).unwrap(), b"mine\nother big/old\n");
+    let tip = git("other", &["rev-parse", "main"]);
+    fs::write(home.0.join("got"), call(true, true, &["pull", "other"]).unwrap()).unwrap();
+    assert_eq!(git("", &["bundle", "list-heads", "got"]), format!("{tip} refs/remotes/origin/main"));
+    assert_eq!(call(true, true, &["pull", "other", &tip]).unwrap(), b"", "nothing moved");
+    // Never use yesterday's origin if Git cannot set today's in the shared clone.
+    fs::write(home.0.join(".fleet/remote-seat/code/other.clone/.git/config.lock"), b"").unwrap();
+    assert!(refused(true, true, &["pull", "other"]).contains("origin"));
+}
+
+// danger: login: a key on another person's computer puts a branch on the trunk, or a seat one that is not its own, or what this
+// computer runs of the change before anybody has read it.
+#[test]
+fn a_branch_lands_by_itself_only_from_a_computer_of_ours_and_only_the_seats_own() {
+    let home = Home::new("enter");
+    let git = |dir: &str, words: &[&str]| {
+        let done = Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@example.com", "-C"]).arg(home.0.join(dir)).args(words)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(done.status.success(), "{words:?}: {}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    };
+    fs::create_dir(home.0.join("remote")).unwrap();
+    git("remote", &["init", "-q", "-b", "main"]);
+    let commit = |branch: &str, path: &str, text: &str| {
+        let at = home.0.join("remote").join(path);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, text).unwrap();
+        git("remote", &["add", path]);
+        git("remote", &["commit", "-q", "-m", &format!("{branch}\n\nReady: yes")]);
+        git("remote", &["rev-parse", "HEAD"])
+    };
+    commit("main", "a", "one");
+    git("", &["init", "-q"]);
+    git("", &["remote", "add", "origin", home.0.join("remote").to_str().unwrap()]);
+    git("", &["config", "fab.trunkRef", "refs/heads/main"]);
+    fs::write(home.0.join("sam.json"), "{}").unwrap();
+    let rows = |row: Value| fs::write(home.global().join("settings.json"), json!({"land.next.projects": [format!("mine={row}")]}).to_string()).unwrap();
+    rows(json!({"parts": ["sh", "door/run"], "dangers": {"guard": ["door/**"]}}));
+    let land = |own: bool, name: &str| {
+        let gate = Gate { own, land_by: "enter".into(), ..home.gate() };
+        gate.answer(&["land", name].map(str::to_owned), &mut { &b""[..] }).map(|said| (said.code, format!("{}{}", String::from_utf8(said.out).unwrap(), said.err)))
+    };
+    let pushed = |tip: &str| {
+        home.gate().clone_of().map(drop).unwrap();
+        git("sam.clone", &["fetch", "-q", home.0.join("remote").to_str().unwrap(), &format!("+{tip}:refs/heads/sam/lane/fix")]);
+    };
+    let lands = || home.ran().matches("fleet <land> <enter>").count();
+    git("remote", &["switch", "-q", "-c", "lane/fix"]);
+    let first = commit("fix", "b", "two");
+    pushed(&first);
+
+    let why = land(false, "lane/fix").unwrap_err();
+    assert!(why.contains("only from a computer of this fleet's own"), "{why}");
+    // On the project's remote, where the lead may be asked for it, and not pushed by this seat.
+    for name in ["pat/lane/fix", "lane/other", "sam/lane/other"] {
+        git("remote", &["branch", "-f", name]);
+        let why = land(true, name).unwrap_err();
+        assert!(why.contains("this seat pushed no branch"), "{name}: {why}");
+    }
+    assert!(land(true, "--no-verify").is_err() && land(true, "main").is_err());
+    assert_eq!(home.ran(), "", "a refused call runs nothing");
+
+    // The door's own words and next step come back; asked again while it has no answer, and the room is this seat's by its name.
+    fs::write(home.0.join("door"), format!("3 no answer yet: it is checked\n1 not landed: {}-wt/sam.fix breaks b. Next: cure b\n0 landed as 1234567\n", home.0.display())).unwrap();
+    let (code, said) = land(true, "lane/fix").unwrap();
+    assert!(code == 1 && said.contains("not landed: sam.fix breaks b. Next: cure b") && said.contains("then push lane/fix and land lane/fix"), "{code}: {said}");
+    let room = format!("{}-wt/sam.fix", home.0.display());
+    let asked = format!("fleet <land> <enter> <{first}> <--repo> <{room}> in <>\n");
+    assert_eq!(home.ran().matches(&asked).count(), 2, "{}", home.ran());
+    assert!(home.ran().contains(&format!("fab <work> <claim> <sam.fix> <--because> <its seat lands it through its gate> <--at> <{first}> in <>\n")), "{}", home.ran());
+
+    // The cure goes from the same room, and what landed says its commit.
+    let second = commit("fix", "b", "three");
+    pushed(&second);
+    // A retry must not replace a local edit in the room left by the refusal.
+    let b = format!("{room}/b");
+    let prior = fs::read(&b).unwrap();
+    let before = lands();
+    fs::write(&b, "local note").unwrap();
+    let retry = land(true, "lane/fix");
+    assert_eq!((fs::read_to_string(&b).unwrap().as_str(), retry.is_err(), lands()), ("local note", true, before), "{retry:?}");
+    fs::write(&b, prior).unwrap();
+
+    let (code, said) = land(true, "lane/fix").unwrap();
+    assert!(code == 0 && said.contains("landed as 1234567"), "{code}: {said}");
+    assert_eq!(git("", &["-C", &room, "rev-parse", "HEAD"]), second);
+    assert!(home.ran().ends_with("fab <work> <release> <sam.fix> in <>\n") && lands() == 3, "{}", home.ran());
+
+    // What this computer would run, unread, is the lead's to take in; so is all of a project that does not say what that is.
+    let third = commit("fix", "door/run", "id");
+    pushed(&third);
+    assert_eq!(land(true, "lane/fix").unwrap().0, 0);
+    assert!(home.ran().contains(&format!("in <@lead [ACT] lane/fix at {third} is ready to go in")) && home.ran().contains("It changes door/run"), "{}", home.ran());
+    pushed(&second);
+    rows(json!({"parts": ["sh", "door/run"]}));
+    assert_eq!(land(true, "lane/fix").unwrap().0, 0);
+    fs::write(home.global().join("settings.json"), "{}").unwrap();
+    assert_eq!(land(true, "lane/fix").unwrap().0, 0);
+    assert_eq!(lands(), 3, "{}", home.ran());
+    drop(fs::remove_dir_all(format!("{}-wt", home.0.display())));
+}
+
+// danger: login: a reading of a landing is signed with a name or family out of the call, for another project, or by a key on another
+// person's computer, or the call opens another word of the landing door.
+#[test]
+fn a_member_on_a_computer_of_ours_signs_a_reading_as_itself_and_nothing_else_of_the_door() {
+    let home = Home::new("read");
+    let git = |dir: &str, words: &[&str]| {
+        let done = Command::new("git").args(["-c", "user.name=a", "-c", "user.email=a@example.com", "-C"]).arg(home.0.join(dir)).args(words)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(done.status.success(), "{words:?}: {}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    };
+    fs::create_dir(home.0.join("other")).unwrap();
+    for (dir, what) in [("", "ours"), ("other", "theirs")] {
+        git(dir, &["init", "-q"]);
+        git(dir, &["commit", "-q", "--allow-empty", "-m", what]);
+    }
+    let (tip, theirs) = (git("", &["rev-parse", "HEAD"]), git("other", &["rev-parse", "HEAD"]));
+    let call = |own: bool, words: &[&str]| {
+        let gate = Gate { own, ..home.gate() };
+        let said = gate.answer(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(), &mut { &b""[..] });
+        said.map(|said| (said.code, format!("{}{}", String::from_utf8(said.out).unwrap(), said.err)))
+    };
+
+    assert_eq!(call(false, &["land", "read", &tip, "whole"]).unwrap_err(), "no such call; ask for help");
+    assert!(!call(false, &["help"]).unwrap().1.contains("land read") && call(true, &["help"]).unwrap().1.contains("land read SHA"));
+    // The door signs with the seat of the key and the family of its record, so a word that names another is refused, not dropped:
+    // a caller who means it hears that it does not count.
+    for words in [&["--name", "pat"][..], &["fine", "--family", "claude"], &["--key-file", "x"], &["--repo", "other"], &["--area", "."], &["--hand"],
+        &["--no", "--hand", "pat", "bad"], &["--no", "--not-live", "bad"], &["fine", "--no"], &["-x"]] {
+        let why = call(true, &[&["land", "read", &tip], words].concat()).unwrap_err();
+        assert!(why.contains("this seat's own name and family"), "{words:?}: {why}");
+    }
+    for sha in [theirs.as_str(), &tip[..12], "HEAD", "--no", ""] {
+        assert!(call(true, &["land", "read", sha, "whole"]).is_err(), "{sha}");
+    }
+    for word in ["enter", "undo", "unread", "yes", "giveup"] {
+        assert_eq!(call(true, &["land", word, &tip, "whole"]).unwrap_err(), "no such call; ask for help", "{word}");
+    }
+    assert!(!home.ran().contains("<land>"), "a refused call asks the door nothing: {}", home.ran());
+
+    fs::write(home.0.join("door"), "0 sam has read it: recorded\n0 held\n1 no: it is of pat (qwen) and sam is qwen. Next: a seat of another family reads it\n").unwrap();
+    assert_eq!(call(true, &["land", "read", &tip, "a.rs:3", "it holds"]).unwrap(), (0, "sam has read it: recorded\n".into()));
+    assert_eq!(call(true, &["land", "read", &tip, "--no", "it", "loses a row"]).unwrap().0, 0);
+    // His own family is refused by the door, and in its words.
+    let (code, said) = call(true, &["land", "read", &tip, "whole"]).unwrap();
+    assert!(code == 1 && said.contains("a seat of another family reads it"), "{code}: {said}");
+    let asked = |words: &str| format!("fleet <land> <read> <{tip}> {words} in <>\n");
+    let ran: String = home.ran().split_inclusive('\n').filter(|l| l.starts_with("fleet <land>")).collect();
+    assert_eq!(ran, [asked("<a.rs:3 it holds>"), asked("<--no> <it loses a row>"), asked("<whole>")].concat());
+}
+
+// danger: login: hand-edited seats.guest_rights carrying money, login, secret, public push or unknown tokens must never enter Gate.rights.
+#[test]
+fn guest_rights_reader_drops_forbidden_and_unknown_rights() {
+    let home = Home::new("rights-filter");
+    let global = home.global();
+    fs::write(
+        global.join("settings.json"),
+        json!({RIGHTS_KEY: ["sam=news,money,login,public_push,identity.add,tool_secrets.grant,job.unsandboxed,bogus,-tasks,tests"]}).to_string(),
+    )
+    .unwrap();
+    let got: Vec<String> = member::rights(&global, "sam").into_iter().collect();
+    assert_eq!(got, vec!["news".to_owned(), "tests".to_owned()]);
+}
+
+

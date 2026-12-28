@@ -32,13 +32,9 @@ pub fn swallow_effect(where_: &str, exc: &str, msg: &str) -> ValidatedEffect {
 pub const DEFAULT_MAX_BYTES: u64 = 4 << 20;
 /// The fewest whole lines a trim keeps: ~8 days at the live ~260 rows/day, over the 7-day `saiddone.window_days` fold.
 pub const MIN_LINES: usize = 2048;
-/// `saiddone.ledger_max_bytes`: the settings layer's value, else the shipped catalog's, else [`DEFAULT_MAX_BYTES`].
-pub fn ledger_max_bytes(settings: &BTreeMap<String, Value>) -> u64 {
-    settings
-        .get("saiddone.ledger_max_bytes")
-        .or_else(|| crate::facts::catalog_default("saiddone.ledger_max_bytes"))
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_MAX_BYTES)
+/// Shipped byte cap for `said-done.jsonl` trimming (formerly `saiddone.ledger_max_bytes`).
+pub fn ledger_max_bytes(_settings: &BTreeMap<String, Value>) -> u64 {
+    DEFAULT_MAX_BYTES
 }
 
 pub fn record(global_dir: &Path, effect: &ValidatedEffect) {

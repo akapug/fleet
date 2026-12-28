@@ -106,22 +106,22 @@ impl NeedsSettings {
         let switch_default = span_secs(&fleetd_infra::settings_read::fleet_default_text("autoswitch.every"))
             .expect("shipped autoswitch.every is a valid span");
         Self {
-            wall_route_grace_s: num("stack.tokens.wall_route_grace_s"),
-            wall_short_s: num("stack.tokens.wall_short_s"),
+            wall_route_grace_s: 600.0,
+            wall_short_s: 3600.0,
             switch_every_s: values
                 .get("autoswitch.every")
                 .and_then(Value::as_str)
                 .and_then(span_secs)
                 .unwrap_or(switch_default),
             unanswered_max_s: num("stack.comms.unanswered_max_s"),
-            memory_window_s: num("stack.memory.window_s"),
-            carry_grace_s: num("stack.memory.carry_grace_s"),
+            memory_window_s: 86_400.0,
+            carry_grace_s: 600.0,
             fold_scan_bytes: values
                 .get("compaction.powercompact_stale_scan_bytes")
                 .and_then(Value::as_u64)
                 .filter(|b| (4096..=268_435_456).contains(b))
                 .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("compaction.powercompact_stale_scan_bytes")),
-            esteem_disagree_max: count("stack.esteem.disagree_max"),
+            esteem_disagree_max: 0,
             holders: crate::holder::Holders::read(values, crate::settings::now_secs()),
             fold_child_memory_bytes: count("compaction.fold_child_memory_bytes"),
             fold_working_set_ratio: num("compaction.fold_working_set_ratio"),
@@ -325,6 +325,7 @@ pub struct CommsSeat {
 /// The `comms` layer: one sensor over every live seat's wake path and its addressed rows.
 pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow {
     let mut judged = Vec::new();
+    let mut owed = Vec::new();
     for s in seats {
         if matches!(&s.wake, Read::Known(w) if w == "RESTING") {
             judged.push(Judged::Ok);
@@ -350,6 +351,7 @@ pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow
         });
         judged.push(match &s.owed {
             Read::Known(Some((n, at, id))) if now - s.walled_until.map_or(*at, |until| at.max(until)) > set.unanswered_max_s => {
+                owed.push((s.seat.clone(), *n, id.clone()));
                 Judged::Broken(format!(
                     "{} owes {} addressed row{} unanswered, oldest {} (row {id}: answer it, or fleet chat ack {id} done)",
                     s.seat,
@@ -364,7 +366,12 @@ pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow
     }
     let bar = format!("no live seat DEAF, none owing an addressed row past {}s", fmt_g(set.unanswered_max_s));
     let ok = format!("{} live seat(s) wakeable and answering", seats.len());
-    row("comms", set.owner_of("comms"), vec![item("seat wake and answers", bar, judged, ok)], Some(now))
+    let owes = (owed.len() == 1 && judged.iter().filter(|j| matches!(j, Judged::Broken(_))).count() == 1)
+        .then(|| owed.into_iter().next())
+        .flatten();
+    let mut item = item("seat wake and answers", bar, judged, ok);
+    item.owes = owes;
+    row("comms", set.owner_of("comms"), vec![item], Some(now))
 }
 
 // -- Layer 8: memory ---------------------------------------------------------------------------------------------------

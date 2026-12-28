@@ -188,6 +188,9 @@ fn require_dir_mount(st: &EntryStat, dev: u64, mnt: Option<u64>, write_uid: Opti
     Ok(())
 }
 
+/// The one file of the folder a lane's room leaves behind for a day (fleetd-tasks gone.rs). No room holds it: a claim takes it away.
+pub const GONE_ROOM: &str = ".room-gone";
+
 /// The kernel's lock table.
 pub const LOCK_TABLE: &str = "/proc/locks";
 
@@ -799,16 +802,6 @@ pub fn open_shared_locked(path: &Path) -> io::Result<SharedLocked> {
     let file = File::open(path)?;
     file.lock_shared()?;
     Ok(SharedLocked(file))
-}
-
-/// Probe an existing file on a newly opened descriptor. Never creates a file
-/// or waits; if acquired, release the lock before reporting it was free.
-pub fn exclusive_lock_is_held(file: &File) -> io::Result<bool> {
-    match try_lock(file) {
-        Ok(()) => file.unlock().map(|()| false),
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(true),
-        Err(err) => Err(err),
-    }
 }
 
 /// The `WouldBlock` of a lock file that no longer names the inode just locked (its holder unlinked or replaced it),
@@ -1492,6 +1485,7 @@ pub fn capture_no_follow(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
     capture_opened(path, file)
 }
 
+/// own-stamp: the tuple a captured open returns to its caller beside the bytes
 fn capture_opened(path: &Path, mut file: File) -> io::Result<(Vec<u8>, fs::Metadata)> {
     use std::io::Read;
     let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());

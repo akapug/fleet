@@ -49,6 +49,7 @@ const SPAWN_TOOLS: [&str; 3] = ["Agent", "Task", "invoke_subagent"];
 const SETTLE_TOOLS: [&str; 5] = ["Agent", "Task", "invoke_subagent", "SendMessage", "manage_subagents"];
 /// The mark the front leaves on a Devin call that wakes a finished helper: its input is not handed over, and it starts none.
 pub const WAKES: &str = "_fleet_wakes";
+const DIFF_SETTLE_S: f64 = 30.0;
 const OFFERS_WHY: &str = "fleetd's producer names no offer rows (offer fold is not carried in fleet 0.1)";
 const GATE_EVENTS: [&str; 2] = ["PreToolUse", "Stop"];
 const MEASURED: &str = ".measured";
@@ -177,6 +178,14 @@ pub trait Readers: Send + Sync {
     fn record(&self, _seat: &str) -> Option<Value> {
         None
     }
+    /// The running helpers of a pi seat ([`crate::census::pi_count`]); None for a seat of another program.
+    fn pi_helpers(&self, seat: &str) -> Option<Result<i64, String>> {
+        crate::census::pi_count(self.record(seat).as_ref(), &self.proc_root())
+    }
+    /// Where the processes are read.
+    fn proc_root(&self) -> PathBuf {
+        PathBuf::from("/proc")
+    }
     fn started_at(&self, _pid: i64) -> Option<f64> {
         None
     }
@@ -223,7 +232,7 @@ struct Seat {
     waiting: Option<i64>,
     /// Those that have reported and still count as open though nothing of their own runs.
     reported: Vec<Value>,
-    /// The background tasks that have printed nothing for `subagent_cap.quiet_task_s`.
+    /// The background tasks that have printed nothing for the quiet-task threshold (1800 s).
     quiet: Vec<Value>,
     /// The helpers that stand at a permission question.
     asked: Vec<Value>,
@@ -231,6 +240,7 @@ struct Seat {
     written: f64,
     /// Its memo was told to differ from its living helpers, and has not agreed since.
     told: bool,
+    diff_at: Option<f64>,
     recounts: VecDeque<f64>,
     filed: Option<(Harness, String)>,
     /// When the count was last taken: an unread one is taken again no sooner than `stopguard.unread_recount_s` after it.
@@ -301,6 +311,8 @@ pub struct SeatLive<R: Readers> {
     agy_parents: Mutex<BTreeMap<String, CachedAgyParent>>,
     /// Census rows read by the most recent `adopt()` call so `tick()` reuses them in the same pass.
     last_adopt_rows: Mutex<Option<BTreeMap<String, Vec<Value>>>>,
+    /// How long a published-vs-living difference must persist across looks before it is told ([`DIFF_SETTLE_S`]).
+    diff_settle_s: f64,
 }
 
 fn guard_of(err: &str) -> String {
@@ -311,7 +323,7 @@ fn guard_of(err: &str) -> String {
     }).unwrap_or_else(|| "unnamed".into())
 }
 
-fn measure(refusals: &[(f64, String)], now: f64, words: impl Fn(&str) -> Vec<String>, number: impl Fn(&str) -> f64) -> Value {
+fn measure(refusals: &[(f64, String)], now: f64, words: impl Fn(&str) -> Vec<String>) -> Value {
     let read = |key: &str| -> BTreeMap<String, i64> {
         words(key).iter().filter_map(|w| w.split_once('=')).filter(|(_, v)| !v.trim().is_empty() && v.trim().bytes().all(|c| c.is_ascii_digit()))
             .filter_map(|(k, v)| Some((k.trim().to_owned(), v.trim().parse().ok()?))).collect()
@@ -344,13 +356,13 @@ fn measure(refusals: &[(f64, String)], now: f64, words: impl Fn(&str) -> Vec<Str
     if run >= get(&looped, "at", 4) {
         return json!({"state": "stuck", "score": score, "reason": format!("{run} refusals in a row by {}", guard.unwrap_or_default()), "cause": "loop:refusal"});
     }
-    let state = if score as f64 >= number("mood.measured_stuck_at") { "stuck" } else if score as f64 >= number("mood.measured_grind_at") { "grinding" } else { "flowing" };
+    let state = if score as f64 >= 60.0 { "stuck" } else if score as f64 >= 25.0 { "grinding" } else { "flowing" };
     json!({"state": state, "score": score, "cause": if why.is_some() { "refusals" } else { "none" },
            "reason": why.unwrap_or_else(|| "no refusal in the window".into())})
 }
 
 pub fn memo_path(dir: &Path, seat: &str) -> PathBuf {
-    crate::pace::memo_path(dir, seat)
+    crate::reading::memo_path(dir, seat)
 }
 
 /// The session scope a Claude-shaped payload's census reads: `<session dir>.jsonl` named by the session dir.
@@ -372,6 +384,7 @@ impl<R: Readers> SeatLive<R> {
             renames: Mutex::new(BTreeMap::new()),
             agy_parents: Mutex::new(BTreeMap::new()),
             last_adopt_rows: Mutex::new(None),
+            diff_settle_s: DIFF_SETTLE_S,
         }
     }
 
@@ -422,7 +435,7 @@ impl<R: Readers> SeatLive<R> {
             return name.to_owned();
         }
         let mut renames = self.renames.lock().unwrap_or_else(|p| p.into_inner());
-        let kept = renames.get(name).filter(|(at, to)| to.is_some() || now - at < self.readers.number("stopguard.unread_recount_s"));
+        let kept = renames.get(name).filter(|(at, to)| to.is_some() || now - at < 30.0);
         let to = match kept {
             Some((_, to)) => to.clone(),
             None => {
@@ -500,7 +513,7 @@ impl<R: Readers> SeatLive<R> {
         let tool = n.payload.get("tool_name").and_then(Value::as_str).unwrap_or_default();
         let spawn = n.event == "PreToolUse" && SPAWN_TOOLS.contains(&tool);
         let settled = matches!(n.event.as_str(), "PostToolUse" | "PostToolUseFailure") && SETTLE_TOOLS.contains(&tool);
-        let unread_due = rec.running.is_none() && now - rec.tried >= self.readers.number("stopguard.unread_recount_s");
+        let unread_due = rec.running.is_none() && now - rec.tried >= 30.0;
         let recount = unread_due || COUNT_EVENTS.contains(&n.event.as_str()) || spawn || settled;
         // The harness process's own agy record is read once per process, at a session start, and while unread.
         let read_own = recount && rec.harness.is_some()
@@ -535,11 +548,12 @@ impl<R: Readers> SeatLive<R> {
     }
 
     fn write_mood(&self, seat: &str, rec: &mut Seat, now: f64, force: bool) {
-        let window = self.readers.number("mood.measured_window_s");
+        const MEASURED_WINDOW_S: f64 = 3600.0;
+        let window = MEASURED_WINDOW_S;
         while rec.refusals.front().is_some_and(|(at, _)| *at < now - window) {
             rec.refusals.pop_front();
         }
-        let got = measure(rec.refusals.make_contiguous(), now, |k| self.readers.words(k), |k| self.readers.number(k));
+        let got = measure(rec.refusals.make_contiguous(), now, |k| self.readers.words(k));
         if !force && rec.mood.as_ref().is_some_and(|m| m["state"] == got["state"]) {
             return;
         }
@@ -688,6 +702,11 @@ impl<R: Readers> SeatLive<R> {
                 }
             }
             rec.devin_cache = None;
+            return;
+        }
+        if let Some(count) = self.readers.pi_helpers(seat) {
+            (rec.running, rec.waiting) = (count.ok(), None);
+            (rec.reported, rec.quiet, rec.asked) = Default::default();
             return;
         }
         let got = if rec.own_unread() { None } else { rec.payload.as_ref().and_then(|p| self.readers.count(p, now)) };
@@ -884,13 +903,15 @@ impl<R: Readers> SeatLive<R> {
             let rewritten = wrote && both_agree;
             wrong = wrong.or(after);
             if let Some(line) = wrong {
-                if !rec.told {
+                let first = rec.diff_at.get_or_insert(now);
+                if !rec.told && now - *first >= self.diff_settle_s {
                     rec.told = true;
                     self.readers.tell_result(&seat, &line, rewritten, now);
                 }
             } else if both_agree {
                 // Clear only after a look where both published and living read and agree, never on an unread look.
                 rec.told = false;
+                rec.diff_at = None;
             }
             stamped += 1;
         }
@@ -1048,13 +1069,17 @@ fn advisory_mode_for(
 
 /// Whether `seat` (or its `family`) has a configured prepaid API-credit account that is NOT currently draining.
 /// Resolves the same key `Credit::gate` uses (seat first, else family), so a family-keyed draining account (such as
-/// `openai-api-astra` for `fleet-astra-demorb`) is never mistaken for non-draining prepaid credit.
+/// `openai-api-astra` for `fleet-astra-demosb`) is never mistaken for non-draining prepaid credit.
 fn prepaid_non_draining(credit: &crate::apicredit::Credit, seat: &str, family: Option<&str>) -> bool {
     let key = [Some(seat), family]
         .into_iter()
         .flatten()
         .find(|k| credit.accounts.contains_key(*k) || credit.broken.contains_key(*k));
-    key.and_then(|k| credit.accounts.get(k))
+    // A key that is the reserve of a family that has NOT walled (`fallback_of=<family>`, `apicredit::Fallback`) is held
+    // at 0 lanes: it is not prepaid room for a first-rank read. Once that family walls, the key opens.
+    let open_reserve = |k: &str| credit.fallbacks.get(k).is_none_or(|f| f.state() == "open");
+    key.filter(|k| open_reserve(k))
+        .and_then(|k| credit.accounts.get(k))
         .is_some_and(|a| a.as_ref().is_ok_and(|a| !a.is_draining()))
 }
 
@@ -1194,9 +1219,10 @@ impl Readers for Wired {
     }
     fn tell_result(&self, seat: &str, line: &str, rewritten: bool, now: f64) {
         let Some((lead, tell)) = self.red.get() else { return };
-        let Some(to) = lead() else { return };
+        let to = fleetd_seats::realms::keeper_of(&self.root, None, &[fleetd_seats::here!()]).or_else(|| lead());
+        let Some(to) = to else { return };
         let outcome = if rewritten { "it is written anew now" } else { "it could not be written anew" };
-        let text = format!("[ACT] @{to} one count of helpers: {line}. The board, lane-fill and the pages read the published one; {outcome}. Told once until both agree.");
+        let text = format!("[FYI] @{to} one count of helpers: {line}. The board, lane-fill and the pages read the published one; {outcome}. Told once until both agree.");
         let _ = tell(&to, &text, &format!("one-count/{seat}/{}", now as i64));
     }
     fn count(&self, payload: &Map<String, Value>, _now: f64) -> Option<LiveSplit> {
@@ -1786,7 +1812,6 @@ mod tests {
             match key {
                 "stopguard.slots_memo_s" => 4.0,
                 "stopguard.spawn_recount_s" => 2.0,
-                "stopguard.unread_recount_s" => 30.0,
                 "planner.slots_memo_max_bytes" => 65536.0,
                 _ => 0.0,
             }
@@ -1871,12 +1896,11 @@ mod tests {
     }
 
     // danger: stuck: every reader takes the published count, so a wrong one stops or doubles every agent at once.
-    /// The red of the one count: a memo that says 3 where 1 lives is one line and is written anew at once; a helper that
-    /// only began to wait, with no event of its own, is published by the clock and told to nobody.
     #[test]
     fn a_published_count_that_differs_from_the_living_is_told_once_and_written_anew() {
         let r = Counting::new("red", false);
-        let live = SeatLive::new(Arc::clone(&r));
+        let mut live = SeatLive::new(Arc::clone(&r));
+        live.diff_settle_s = 2.0;
         live.note(&fake_note("seat-a", "SessionStart"));
         let path = memo_path(&r.dir, "seat-a");
         let read = || -> Value { fleetd_infra::json::decode(&std::fs::read(&path).unwrap()).unwrap() };
@@ -1889,19 +1913,63 @@ mod tests {
         let plant = || {
             let mut planted = read();
             planted["running"] = json!(3);
+            planted["waiting"] = json!(1); // published waits where the living count does not: "alive and waiting"
             std::fs::write(&path, planted.to_string()).unwrap();
         };
         plant();
         live.tick(false);
-        assert_eq!(*r.told.lock().unwrap(), ["seat-a, published 3 alive (1 waiting) 0 s ago, living 1 alive (1 waiting), which: alive"]);
+        assert!(r.told.lock().unwrap().is_empty(), "a first sighting is publish lag, not yet a divergence: {:?}", r.told.lock().unwrap());
         assert_eq!(read()["running"], json!(1), "the count is written anew");
-        live.tick(false);
-        assert_eq!(r.told.lock().unwrap().len(), 1, "told once");
         plant();
-        r.waiting.store(0, Ordering::SeqCst);
+        r.at(1001.5);
         live.tick(false);
-        assert_eq!(r.told.lock().unwrap()[1..], ["seat-a, published 3 alive (1 waiting) 0 s ago, living 1 alive (0 waiting), which: alive and waiting"], "a new one is told again, also when the count moves at that look");
+        assert!(r.told.lock().unwrap().is_empty(), "a difference inside the settle interval still tells nobody: {:?}", r.told.lock().unwrap());
+        plant();
+        r.at(1003.5);
+        live.tick(false);
+        assert_eq!(*r.told.lock().unwrap(), ["seat-a, published 3 alive (1 waiting) 2 s ago, living 1 alive (1 waiting), which: alive"]);
+        assert_eq!(read()["running"], json!(1), "the count is written anew");
+        plant();
+        live.tick(false);
+        assert_eq!(r.told.lock().unwrap().len(), 1, "told once while it persists");
+        live.tick(false);
+        r.waiting.store(0, Ordering::SeqCst);
+        plant();
+        r.at(1004.5);
+        live.tick(false);
+        assert_eq!(r.told.lock().unwrap().len(), 1, "a new difference inside the settle interval tells nobody yet");
+        plant();
+        r.at(1006.5);
+        live.tick(false);
+        assert_eq!(r.told.lock().unwrap()[1..], ["seat-a, published 3 alive (1 waiting) 2 s ago, living 1 alive (0 waiting), which: alive and waiting"], "a new one is told again once it persists, also when the count moves at that look");
         assert_eq!((&read()["running"], &read()["waiting"]), (&json!(1), &json!(0)));
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    #[test]
+    fn a_count_difference_that_clears_before_the_settle_interval_tells_nobody() {
+        let r = Counting::new("lag", false);
+        let mut live = SeatLive::new(Arc::clone(&r));
+        live.diff_settle_s = 2.0;
+        live.note(&fake_note("seat-a", "SessionStart"));
+        let path = memo_path(&r.dir, "seat-a");
+        let plant = || {
+            let mut planted: Value = fleetd_infra::json::decode(&std::fs::read(&path).unwrap()).unwrap();
+            planted["running"] = json!(3);
+            std::fs::write(&path, planted.to_string()).unwrap();
+        };
+        r.waiting.store(1, Ordering::SeqCst);
+        r.at(1000.5);
+        live.tick(false);
+        plant();
+        live.tick(false);
+        plant();
+        r.at(1001.0);
+        live.tick(false);
+        assert!(r.told.lock().unwrap().is_empty(), "a difference seen on two looks inside the settle interval tells nobody: {:?}", r.told.lock().unwrap());
+        r.at(1003.5);
+        live.tick(false);
+        assert!(r.told.lock().unwrap().is_empty(), "once the published count agrees again the episode ends having told nobody: {:?}", r.told.lock().unwrap());
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 
@@ -1925,18 +1993,25 @@ mod tests {
         let now = fleetd_infra::time::now_epoch();
         let memo_file = memo_path(&slots, "seat-a");
         std::fs::write(&memo_file, json!({"v": 1, "seat": "seat-a", "at": now - 1.0, "running": 3, "waiting": 0}).to_string()).unwrap();
-        let posted: Arc<Mutex<Vec<String>>> = Arc::default();
+        let front = root.join("fleetd-front");
+        std::fs::create_dir_all(front.join("seats")).unwrap();
+        std::fs::create_dir_all(front.join("chat")).unwrap();
+        std::fs::write(front.join("seats/seat-a.json"), std::fs::read(seats.join("seat-a.json")).unwrap()).unwrap();
+        std::fs::write(front.join("seats/seat-keeper.json"), json!({"v": 2, "seat": "seat-keeper", "area": "rust/crates/fleetd-planner | planner"}).to_string()).unwrap();
+        std::fs::write(front.join("chat/.roster.json"), r#"{"seat-keeper": {}}"#).unwrap();
+        let posted: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let sink = Arc::clone(&posted);
         let red: Red = Red::default();
         let _ = red.set((
             Arc::new(|| Some("lead-a".to_owned())),
-            Arc::new(move |_to: &str, text: &str, _key: &str| { sink.lock().unwrap().push(text.to_owned()); Ok(()) }),
+            Arc::new(move |to: &str, text: &str, _key: &str| { sink.lock().unwrap().push((to.to_owned(), text.to_owned())); Ok(()) }),
         ));
         let transcript = root.join("s1.jsonl");
         std::fs::write(&transcript, format!("{}\n", json!({"type": "assistant", "message": {"stop_reason": "end_turn"}}))).unwrap();
         let resident = Arc::new(crate::resident::Resident::start(&root));
         let wired = Wired { resident, root: root.clone(), rows: None, chat_dir: Some(chat), sessions_dir: None, red };
-        let live = SeatLive::new(wired);
+        let mut live = SeatLive::new(wired);
+        live.diff_settle_s = 0.0; // this test reads the first sighting; the settle interval has its own tests
         let mut start = fake_note("seat-a", "SessionStart");
         start.payload.insert("transcript_path".into(), json!(transcript));
         start.harness = Some((std::process::id() as i64, start_ticks(std::process::id() as i64).unwrap()));
@@ -1945,8 +2020,10 @@ mod tests {
         {
             let msgs = posted.lock().unwrap();
             assert_eq!(msgs.len(), 1, "expected one red alert for stale memo: {msgs:?}");
-            assert!(!msgs[0].contains("it is written anew now"), "must not claim written anew when write_slots failed: {}", msgs[0]);
-            assert!(msgs[0].contains("could not be written anew"), "must state it could not be written anew: {}", msgs[0]);
+            assert!(!msgs[0].1.contains("it is written anew now"), "must not claim written anew when write_slots failed: {}", msgs[0].1);
+            assert!(msgs[0].1.contains("could not be written anew"), "must state it could not be written anew: {}", msgs[0].1);
+            assert_eq!(msgs[0].0, "seat-keeper", "the area's keeper is told, not the lead: {msgs:?}");
+            assert!(msgs[0].1.starts_with("[FYI] @seat-keeper one count of helpers:"), "an [FYI], not an [ACT]: {}", msgs[0].1);
         }
         // An unread look (missing memo) must NOT clear `told`, so a following disagreeing look does not re-ring.
         let _ = std::fs::remove_file(&memo_file);
@@ -2074,15 +2151,16 @@ mod tests {
             drain_usd,
             orchestration_usd: 0.0,
             drain_campaign_usd: drain_usd,
+            empty_since: None,
             requests: 1,
             unread: 0,
             gated: None,
         };
         credit.accounts.insert("openai-api-astra".into(), Ok(acct(0.0)));
-        assert!(prepaid_non_draining(&credit, "fleet-astra-demorb", Some("openai-api-astra")));
+        assert!(prepaid_non_draining(&credit, "fleet-astra-demosb", Some("openai-api-astra")));
         // Family-keyed account actively draining must NOT count as non-draining prepaid credit.
         credit.accounts.insert("openai-api-astra".into(), Ok(acct(40.0)));
-        assert!(!prepaid_non_draining(&credit, "fleet-astra-demorb", Some("openai-api-astra")));
+        assert!(!prepaid_non_draining(&credit, "fleet-astra-demosb", Some("openai-api-astra")));
         // Advisory order must match the seat's actual mode, not merely name the family.
         let rules = vec!["codex=SIP".to_owned()];
         assert!(advisory_mode_for(&rules, "codex", "codex", Some("SIP")));

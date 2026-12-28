@@ -9,8 +9,8 @@
 //! then opened 75,050 files and inflated as many commits: 1.7 to 2.1 CPU-seconds a call, more than one core of the
 //! hub day and night. Packed and with a graph: 0.16.
 //!
-//! The one lock is the store's own `fabd-compact.lock`, taken once and never waited on: a second roll-up finds it
-//! held and goes away, and no reader or writer of the store (a fetch, a merge, a cat-file) ever takes it.
+//! Only a roll-up takes `fabd-compact.lock`. The graph step alone also takes the source writer's ingest lock;
+//! if an upload is writing, the graph waits for a later roll-up. Neither lock is waited on by the roll-up.
 
 use crate::child;
 use crate::fs::LockGuard;
@@ -40,37 +40,56 @@ pub fn loose_objects(bare: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Rolls a source store's packs, refs and commit graph up when it holds more packs than `max_packs`. -> Some(packs after), or None when none was
-/// owed or another roll-up holds the store's fabd-compact.lock.
-pub fn compact_store(bare: &Path, git_exe: &str, max_packs: usize, timeout: Duration) -> io::Result<Option<usize>> {
-    if pack_count(bare) <= max_packs {
-        return Ok(None);
-    }
-    // The refs before the graph: the graph names every commit a ref reaches. Its own fsync, since a torn graph is a store
-    // whose every read fails.
-    let refs: [&[&str]; 2] = [
-        &["pack-refs", "--all"],
-        &["-c", "core.fsync=commit-graph", "commit-graph", "write", "--reachable", "--split", "--no-progress"],
-    ];
-    roll(bare, git_exe, timeout, &[&[REPACK], &refs[..]].concat())
+const PACK_REFS: &[&str] = &["pack-refs", "--all"];
+
+/// A store can have few packs but thousands of loose tips from before the roll-up packed refs.
+/// Nobody writes the old namespace now, so its first such pass is also its last. Bound the look
+/// in the current namespace: a put of an already held commit can add a ref without adding a pack.
+fn refs_due(bare: &Path, limit: usize) -> bool {
+    fs::read_dir(bare.join("refs/fabd/tips")).is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
+        || fs::read_dir(bare.join("refs/fab-tips")).is_ok_and(|mut entries| matches!(entries.nth(limit), Some(Ok(_))))
 }
 
-/// The roll-up itself, for a caller whose own measure says one is owed (packs, or loose objects a repack packs away
-/// the same way). -> Some(packs after), or None while another roll-up holds the store's fabd-compact.lock.
+pub fn compact_due(bare: &Path, max_packs: usize) -> bool {
+    pack_count(bare) > max_packs || refs_due(bare, max_packs)
+}
+
+/// Recheck after the handoff: another upload may have rolled the store up already.
+/// Below the pack bound skip the object repack, not the graph: choosing 32 tips still reads every commit date.
+pub fn compact_store(bare: &Path, git_exe: &str, max_packs: usize, timeout: Duration, graph_timeout: Duration) -> io::Result<Option<usize>> {
+    let packs = pack_count(bare) > max_packs;
+    if !packs && !refs_due(bare, max_packs) { return Ok(None); }
+    roll(bare, git_exe, timeout, packs, Some(graph_timeout))
+}
+
+/// For a land store whose own measure says a repack is owed. No source refs or ingest lock here.
 pub fn roll_up(bare: &Path, git_exe: &str, timeout: Duration) -> io::Result<Option<usize>> {
-    roll(bare, git_exe, timeout, &[REPACK])
+    roll(bare, git_exe, timeout, true, None)
 }
 
 const REPACK: &[&str] = &["-c", "pack.threads=1", "repack", "-d", "-q", "--geometric=2"];
+// Its own fsync, since a torn graph is a store whose every read fails.
+const GRAPH: &[&str] = &["-c", "core.fsync=commit-graph", "commit-graph", "write", "--reachable", "--split", "--no-progress"];
 
-fn roll(bare: &Path, git_exe: &str, timeout: Duration, steps: &[&[&str]]) -> io::Result<Option<usize>> {
+fn roll(bare: &Path, git_exe: &str, timeout: Duration, packs: bool, source_graph: Option<Duration>) -> io::Result<Option<usize>> {
     let Ok(lock) = LockGuard::try_exclusive(&bare.join("fabd-compact.lock")) else {
         return Ok(None);
     };
-    for step in steps {
-        let got = run_git_bounded(Command::new(git_exe).arg("--git-dir").arg(bare).args(*step), timeout)?;
+    let run = |step: &[&str], bound| {
+        let got = run_git_bounded(Command::new(git_exe).arg("--git-dir").arg(bare).args(step), bound)?;
         if !got.ok() {
             return Err(io::Error::other(format!("git {} failed: {}", step.join(" "), got.err_text().trim())));
+        }
+        Ok(())
+    };
+    if packs { run(REPACK, timeout)?; }
+    if let Some(bound) = source_graph {
+        run(PACK_REFS, timeout)?;
+        // Only the short Git bound under the writer lock, never the longer object repack timeout.
+        match LockGuard::try_exclusive(&bare.join("fabd-ingest.lock")) {
+            Ok(_ingest) => run(GRAPH, bound)?,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
         }
     }
     drop(lock);
@@ -98,7 +117,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gitstore-compact-under-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("objects").join("pack")).unwrap();
-        assert_eq!(compact_store(&dir, "git", 0, Duration::from_secs(5)).unwrap(), None);
+        assert_eq!(compact_store(&dir, "git", 0, Duration::from_secs(5), Duration::from_secs(5)).unwrap(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

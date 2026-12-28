@@ -6,10 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/akapug/fleet/client/internal/byname"
 )
 
 // byName is the ready line for every case here: `fab test NAME` finds the test in the tree it ships and builds the
-// command for its crate, package or folder (byname.go), so no flag and no folder is typed by hand.
+// command for its crate, package or folder (internal/byname), so no flag and no folder is typed by hand.
 const byName = "Name the test instead: fab test NAME (it finds the test in the tree this job ships and builds the command), or hand the shell the command: fab test -- sh -c 'cd rust && cargo test ...'"
 
 // testName is the name a command holds for `fab test NAME`: the last word that is no flag and no `--`. A flag or a
@@ -25,10 +27,13 @@ func testName(command []string) string {
 	return ""
 }
 
-// readyLine is the one line to type instead: the command's own name when it holds one, NAME when it holds none.
-func readyLine(command []string) string {
-	if name := testName(command); name != "" {
-		return "Name the test instead: fab test " + name
+// readyLine is the one line to type instead: the command's own name when it finds a test in the tree the job ships,
+// else the two forms with no name in them.
+func readyLine(repo, tip string, command []string) string {
+	if name := testName(command); name != "" && byname.Word(name) {
+		if _, _, err := byname.Command(repo, tip, "", []string{name}); err == nil {
+			return "Name the test instead: fab test " + name
+		}
 	}
 	return byName
 }
@@ -40,7 +45,7 @@ func unrunnable(repo, tip string, command []string) string {
 	}
 	first := command[0]
 	if strings.HasPrefix(first, "-") {
-		return fmt.Sprintf("fab test: REFUSED, nothing sent: the first word after --, %q, is a flag, not a program, so the node could only answer command not found. %s", first, readyLine(command))
+		return fmt.Sprintf("fab test: REFUSED, nothing sent: the first word after --, %q, is a flag, not a program, so the node could only answer command not found. %s", first, readyLine(repo, tip, command))
 	}
 	// A path (./run.sh, /usr/bin/x) is a command this does not read: it passes. So does own-kernel, the node's (probe=own-kernel).
 	if first == "own-kernel" || strings.Contains(first, "/") && !strings.ContainsAny(first, " \t") {
@@ -66,5 +71,121 @@ func unrunnable(repo, tip string, command []string) string {
 	if err != nil || len(out) > 0 {
 		return ""
 	}
-	return fmt.Sprintf("fab test: REFUSED, nothing sent: %q is no program on PATH and no file in the tree this job ships, so the node could only answer command not found. %s", first, readyLine(command))
+	return fmt.Sprintf("fab test: REFUSED, nothing sent: %q is no program on PATH and no file in the tree this job ships, so the node could only answer command not found. %s", first, readyLine(repo, tip, command))
+}
+
+// manifestNeed is the file a command's --manifest-path / -C points at, or `root` when it names none. asked says the
+// command named one. pass is true when it points somewhere this cannot read — a folder in the path, a value built at
+// run time, more than one, or a .go file named — and wrongRoot then says nothing.
+func manifestNeed(args []string, root []string) (need []string, asked, pass bool) {
+	file := ""
+	for i, w := range args {
+		if strings.HasSuffix(w, ".go") {
+			return nil, false, true
+		}
+		var value string
+		switch {
+		case w == "-C" || w == "--manifest-path":
+			if i+1 >= len(args) {
+				return nil, false, true
+			}
+			value = args[i+1]
+		case strings.HasPrefix(w, "--manifest-path="):
+			value = strings.TrimPrefix(w, "--manifest-path=")
+		case len(w) > 2 && strings.HasPrefix(w, "-C"):
+			value = strings.TrimPrefix(w, "-C")
+		default:
+			continue
+		}
+		if strings.ContainsAny(value, "$*?") || file != "" || strings.Contains(value, "/") {
+			return nil, false, true
+		}
+		file = value
+	}
+	if file != "" {
+		return []string{file}, true, false
+	}
+	return root, false, false
+}
+
+// wrongRoot reads a `cargo test|check|clippy` or `go test` in a tree with nothing to build where the command points. A
+// cargo command that names no manifest, over a tree with one workspace manifest one folder down, has its folder: the job
+// runs there. Anything else could only fail and is refused. Its own --manifest-path is read too: `--manifest-path
+// Cargo.toml` at a root with no Cargo.toml is the same fault, and says so with the path it named.
+func wrongRoot(repo, tip string, command []string) (folder, why string) {
+	if len(command) < 2 {
+		return "", ""
+	}
+	var root []string
+	switch {
+	case command[0] == "cargo" && (command[1] == "test" || command[1] == "check" || command[1] == "clippy"):
+		root = []string{"Cargo.toml"}
+	case command[0] == "go" && command[1] == "test":
+		root = []string{"go.mod", "go.work"}
+	default:
+		return "", ""
+	}
+	need, asked, pass := manifestNeed(command[2:], root)
+	if pass {
+		return "", ""
+	}
+	out, err := exec.Command("git", append([]string{"-C", repo, "ls-tree", "--name-only", "--full-tree", tip, "--"}, need...)...).Output()
+	if err != nil || len(out) > 0 {
+		return "", ""
+	}
+	verb := command[0] + " " + command[1]
+	if asked {
+		return "", fmt.Sprintf("fab test: REFUSED, nothing sent: --manifest-path names %s and the tree this job ships has no such file, so `%s` there fails; no job was sent. %s", need[0], verb, readyLine(repo, tip, command))
+	}
+	several := ""
+	if command[0] == "cargo" {
+		found := foldersWithManifest(repo, tip)
+		if len(found) == 1 {
+			return found[0], ""
+		}
+		if len(found) > 1 {
+			several = " More than one folder has one: " + strings.Join(found, "/, ") + "/."
+		}
+	}
+	return "", fmt.Sprintf("fab test: the job starts at the checkout's root, which has no %s, so `%s` there fails; no job was sent.%s "+
+		"Run tests by name from any folder: fab test NAME|FILE... (or `cd` to it: fab test -- sh -c 'cd DIR && %s')", need[0], verb, several, strings.Join(command, " "))
+}
+
+// foldersWithManifest is the folders one level down whose Cargo.toml the command could mean: those that declare a
+// workspace, or, when none does, every one that has a Cargo.toml (a lone package is its own workspace).
+func foldersWithManifest(repo, tip string) []string {
+	list := func(args ...string) (folders []string) {
+		out, _ := exec.Command("git", append([]string{"-C", repo}, args...)...).Output()
+		for _, line := range strings.Split(string(out), "\n") {
+			// git grep names a hit TIP:PATH.
+			if folder, file, ok := strings.Cut(strings.TrimPrefix(line, tip+":"), "/"); ok && file == "Cargo.toml" {
+				folders = append(folders, folder)
+			}
+		}
+		return folders
+	}
+	if workspaces := list("grep", "--full-name", "-l", "-E", `^\[workspace[].]`, tip, "--", ":(top,glob)*/Cargo.toml"); len(workspaces) > 0 {
+		return workspaces
+	}
+	return list("ls-tree", "-r", "--name-only", "--full-tree", tip)
+}
+
+// askedWhole carries the caller's own FAB_WHOLE=1 into a cargo command: fabd reads that word in the command (reds_first.rs
+// WHOLE), and typed before `fab test` it stayed on this machine, so the run came back a part with nothing said.
+func askedWhole(command []string) []string {
+	const whole = "FAB_WHOLE=1"
+	words := strings.Join(command, " ")
+	if os.Getenv("FAB_WHOLE") != "1" || !strings.Contains(words, "cargo") || strings.Contains(words, "FAB_WHOLE=") {
+		return command
+	}
+	return append([]string{"env", whole}, command...)
+}
+
+// inFolder is command run from folder, spelled as a seat would type it: fabd sizes a job by its script's first program.
+func inFolder(folder string, command []string) []string {
+	words := make([]string, len(command))
+	for i, w := range command {
+		words[i] = byname.Quote(w)
+	}
+	return []string{"sh", "-c", "cd " + byname.Quote(folder) + " && " + strings.Join(words, " ")}
 }

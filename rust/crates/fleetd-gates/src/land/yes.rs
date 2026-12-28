@@ -123,7 +123,7 @@ impl LandDuty {
             }
             // What is in only through another change was not looked at under its own name.
             Entered::Landed(l) if l.change == change.id => {
-                let looked = std::fs::read_to_string(alone::looked(&store, &l.place.commit)).unwrap_or_default(); // fail-open-allow: one that landed before there was this look
+                let looked = std::fs::read_to_string(alone::looked(&store, &l.place.tree)).unwrap_or_default(); // fail-open-allow: one that landed before there was this look
                 lines.extend((!looked.is_empty()).then_some(looked));
                 // fail-open-allow: the yes stands in the landing itself; here it is only said again
                 if let Some(by) = self.desk.said_yes(project, &change.tip).ok().flatten() {

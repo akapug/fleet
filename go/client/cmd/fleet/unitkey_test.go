@@ -2,11 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/ownkey"
 )
 
 const gcCgroup = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-tools.slice/fleet-gc.service\n"
@@ -49,8 +52,8 @@ func TestUnitOfReadsTheOutermostServiceBelowTheUserManager(t *testing.T) {
 		"12:pids:/x.service\n": "",
 		"":                     "",
 	} {
-		if got := unitOf(cgroup); got != want {
-			t.Errorf("unitOf(%q) = %q, want %q", cgroup, got, want)
+		if got := ownkey.UnitOf(cgroup); got != want {
+			t.Errorf("UnitOf(%q) = %q, want %q", cgroup, got, want)
 		}
 	}
 }
@@ -263,11 +266,10 @@ func TestAMovedVerbWithNoKeyIsRefusedNotHandedOld(t *testing.T) {
 	}
 }
 
-// fleet settings is served here for every key, a write carrying --owner-said included: fleetd resolves the citation against
-// the owner's decisions ledger (fleet/139), so the spelling routes new and no not_yet row names it. revert --all is served
-// here, and refused: the owner cut it.
+// fleet settings is served here for every key, a write carrying --owner-said included (taken, not read), so the spelling
+// routes new and no not_yet row names it. revert --all is served here, and refused: the owner cut it.
 func TestSettingsServesTheOwnerDoorSpellings(t *testing.T) {
-	table, err := readRoutes(filepath.Clean(filepath.Join("..", "..", "..")))
+	table, err := readRoutes(testdir.Dir(t))
 	if err != nil {
 		t.Fatalf("routes.json did not load: %v", err)
 	}
@@ -285,7 +287,7 @@ func TestSettingsServesTheOwnerDoorSpellings(t *testing.T) {
 	}
 	for spelling := range table.NotYet {
 		if strings.Contains(spelling, "--owner-said") {
-			t.Errorf("not_yet still names %q; fleetd verifies the card now", spelling)
+			t.Errorf("not_yet still names %q; fleetd takes it", spelling)
 		}
 	}
 }
@@ -294,7 +296,7 @@ func TestSettingsServesTheOwnerDoorSpellings(t *testing.T) {
 // serve directly, never main/runRouted, so it reads no live process or estate.
 func TestMovedHandoffCheckIsRefusedWithoutNativeAnswer(t *testing.T) {
 	if mode := os.Getenv("FLEET_TEST_HANDOFF_FALLBACK"); mode != "" {
-		raw, err := os.ReadFile(filepath.Join("..", "..", "..", "routes.json"))
+		raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), "routes.json"))
 		if err != nil {
 			t.Fatal(err)
 		}

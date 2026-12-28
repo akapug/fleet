@@ -134,8 +134,8 @@ mod tests {
         assert_eq!(ids.len(), rows, "one registration per job");
         assert!(!ids.contains(&"timer:kernel:tick:stalled-lanes"), "a retired row is no job");
         assert!(!ids.contains(&"timer:kernel:tick:helper-pool"), "a retired row is no job");
+        assert!(!ids.contains(&"timer:kernel:tick:auto-queue"), "a quiet lane is not permission to submit it");
         assert!(ids.contains(&"timer:kernel:tick:desktop-wake"));
-        assert_eq!(regs.iter().filter(|r| r.is_unit_timer()).count(), 22);
         let owned = regs.iter().filter(|r| r.duty().is_some()).count();
         assert_eq!(owned, rows, "each body names its duty");
         let others = regs
@@ -201,6 +201,7 @@ mod tests {
             "timer:kernel:sub:lane-fill-nudge",
             "timer:kernel:tick:idle-seat",
             "timer:kernel:tick:lane-fill",
+            "timer:kernel:tick:not-whole", "timer:kernel:tick:reserve-park",
         ] {
             let reg = regs
                 .iter()

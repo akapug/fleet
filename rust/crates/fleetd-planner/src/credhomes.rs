@@ -472,6 +472,7 @@ fn block_cache() -> &'static Mutex<BlockCache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// own-stamp: a saturating ns fold of the identity for the credhome's own block
 fn stat_identity(meta: &std::fs::Metadata) -> StatIdentity {
     let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
     (meta.dev(), meta.ino(), meta.size(), ns(meta.mtime(), meta.mtime_nsec()), ns(meta.ctime(), meta.ctime_nsec()))
@@ -675,11 +676,11 @@ pub fn pool_member_key(input: &PoolMemberInput<'_>) -> (Option<String>, bool) {
 }
 
 /// Named concurrency baseline for a member with no authored plan policy (`codexhomes.baseline_*_seats`).
-pub fn seat_capacity(settings: &Settings, tier_word: &str) -> i64 {
+pub fn seat_capacity(_settings: &Settings, tier_word: &str) -> i64 {
     if tier_word == tier(Some("pro")) {
-        (settings.number("codexhomes.baseline_pro_seats").unwrap_or(3.0) as i64).max(1)
+        3
     } else {
-        settings.number("codexhomes.baseline_other_seats").unwrap_or(1.0) as i64
+        1
     }
 }
 
@@ -713,12 +714,8 @@ where
 }
 
 /// Trailing bytes per source Codex rollout inspected by the native launch-headroom gate (`codexhomes.tail_bytes`).
-pub(crate) fn codex_tail_bytes(settings: &Settings) -> u64 {
-    settings
-        .number("codexhomes.tail_bytes")
-        .filter(|v| v.is_finite())
-        .unwrap_or(65_536.0)
-        .clamp(1.0, 16_777_216.0) as u64
+pub(crate) fn codex_tail_bytes(_settings: &Settings) -> u64 {
+    65_536
 }
 
 pub(crate) fn latest_codex_rate_limits(real_home: &Path, settings: &Settings) -> Option<Value> {
@@ -789,19 +786,16 @@ mod wave3_hardening_tests {
         let sess = dir.join("sessions/2026");
         std::fs::create_dir_all(&sess).unwrap();
         let rl_line = json!({"rate_limits": {"primary": {"used_percent": 42}}}).to_string();
-        let pad_line = json!({"note": "x".repeat(400)}).to_string();
-        let content = format!("{rl_line}\n{pad_line}\n");
-        std::fs::write(sess.join("rollout-001.jsonl"), content).unwrap();
+        let big_pad = json!({"note": "x".repeat(70_000)}).to_string();
+        std::fs::write(sess.join("rollout-001.jsonl"), format!("{rl_line}\n{big_pad}\n")).unwrap();
 
-        // Small tail_bytes cuts off the earlier rate_limits line -> None (UNKNOWN)
-        let mut small = serde_json::Map::new();
-        small.insert("codexhomes.tail_bytes".into(), json!(128));
-        assert!(latest_codex_rate_limits(&dir, &Settings::from_doc(small)).is_none());
+        // Trailing bytes past 65_536 cut off the earlier rate_limits line -> None (UNKNOWN)
+        assert!(latest_codex_rate_limits(&dir, &Settings::empty()).is_none());
 
-        // Larger tail_bytes reaches the rate_limits line -> Some(...)
-        let mut big = serde_json::Map::new();
-        big.insert("codexhomes.tail_bytes".into(), json!(4096));
-        let got = latest_codex_rate_limits(&dir, &Settings::from_doc(big)).expect("should read rate_limits");
+        // Within the 65_536-byte tail -> Some(...)
+        let small_pad = json!({"note": "x".repeat(400)}).to_string();
+        std::fs::write(sess.join("rollout-001.jsonl"), format!("{rl_line}\n{small_pad}\n")).unwrap();
+        let got = latest_codex_rate_limits(&dir, &Settings::empty()).expect("should read rate_limits");
         assert_eq!(got["primary"]["used_percent"], json!(42));
 
         let _ = std::fs::remove_dir_all(&dir);

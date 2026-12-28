@@ -14,6 +14,9 @@
 //! State also moves the entries INSIDE the flat seat-keyed files `seats.rename_keyed_state_files` names (by default
 //! the power-compaction opt-in file), in [`keyed`]; the same undo rule holds.
 //!
+//! Every project's authored team that names the old name names the new one, in the same role ([`crate::team::relabels`]),
+//! after the record and lineage steps.
+//!
 //! 5. **pane** — the pane host's own retitle, read back from its list. Step 5 never undoes the rename: a pane
 //!    that would not retitle is said, and the answer exits 1.
 //!
@@ -177,7 +180,13 @@ pub struct Plan {
     keyed: keyed::Keyed,
     wall: Option<Value>,
     moves: Vec<Move>,
+    /// The project teams that name the old name.
+    teams: Vec<crate::team::Relabel>,
     record: Map<String, Value>,
+    /// Where the seat's conversation is looked for after the rename.
+    conversation: Option<String>,
+    /// The proxy folder to write into the moved record: one found by the old name alone, which a new name would lose.
+    folder: Option<String>,
     /// The key binding, when a key dir and a key file exist.
     key: Option<KeyPlan>,
     /// The seat's agent-service key (crate::agentmint), when the old name holds one.
@@ -197,7 +206,7 @@ pub struct Plan {
 }
 
 /// Why the old name's key links go: nothing will read them again.
-const OLD_LINK_GOES: &str = "the seat rests and no live process runs under the old name";
+const OLD_LINK_GOES: &str = "the seat rests or was never started, and no live process runs under the old name";
 
 /// What happens to the old name's link, said beside the link the key steps make.
 fn old_link_word(goes: bool) -> String {
@@ -262,6 +271,9 @@ impl Plan {
         let mut lines = self.state.counts();
         if self.keyed.len() > 0 { lines.push(format!("  seat-keyed files: {}", self.keyed.len())); }
         lines.push(format!("  wall-door: {}", usize::from(self.wall.is_some())));
+        lines.extend(self.conversation.iter().map(|line| format!("  conversation: {line}")));
+        lines.extend(self.folder.iter().map(|dir| format!("  proxy folder: the record names {dir}")));
+        lines.extend(self.teams.iter().map(|team| format!("  {}", team.line())));
         for step in &self.moves { lines.extend(step.counts.iter().map(|line| format!("  {line}"))); }
         lines
     }
@@ -269,6 +281,7 @@ impl Plan {
 
 impl<'a> Rename<'a> {
     #[allow(clippy::too_many_arguments)]
+    // writes: the seat's key links; named seats.key_dir
     pub fn new(
         register: &'a Register,
         global_dir: &'a Path,
@@ -466,6 +479,8 @@ impl<'a> Rename<'a> {
                 }
             }
         }
+        let conversation = conversation_after(self.global_dir, &record, old, new)?;
+        let folder = unnamed_proxy_folder(self.global_dir, &record, old);
         let agent_key = self.agent_key_plan(&record)?;
         let face = match key.as_ref() {
             Some(key) => self.face_plan(&key.public)?,
@@ -487,10 +502,14 @@ impl<'a> Rename<'a> {
             None => Vec::new(),
         };
         for step in &mut moves { authority.append(&mut step.authority); }
+        let teams = crate::team::relabels(self.global_dir, old, new, &self.who).map_err(PlanStop::Refused)?;
         // The rest is the plan's own read of the rest book; the process is the caller's census, never a second reader here.
         let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
-        let old_links_go = self.process == crate::wake::relaunch::ProcessGone::Gone && state.rests(now);
-        Ok(Plan { state, keyed, wall, moves, record, key, agent_key, face, identity: enrolled, chat_done, authority, title, old_links_go })
+        // A seat nobody has started has no process to keep them for, and the next seat given the old name would find them.
+        let unstarted = record.contains_key("ts") && record::never_started(&record) && ["handle", "pid"].iter().all(|k| record.get(*k).is_none_or(Value::is_null));
+        let old_links_go = unstarted && self.process != crate::wake::relaunch::ProcessGone::Live
+            || self.process == crate::wake::relaunch::ProcessGone::Gone && state.rests(now);
+        Ok(Plan { state, keyed, wall, moves, teams, record, conversation, folder, key, agent_key, face, identity: enrolled, chat_done, authority, title, old_links_go })
     }
 
     pub fn preview(&self, plan: &Plan) -> Answer {
@@ -614,6 +633,25 @@ impl<'a> Rename<'a> {
         match side.step_undos(&mut said) {
             Ok(undos) => done.extend(undos),
             Err(err) => return rolled_back(&self.old, &self.new, "record", &err.to_string(), done, said),
+        }
+        // A rename moves no folder, so the record says where the proxy's is (the record step's undo takes it back).
+        if let Some(dir) = plan.folder.as_ref() {
+            let named = self.register.get_map(&self.new).and_then(|moved| {
+                let mut moved = moved.ok_or_else(|| Error::refused(format!("no seat record names {} after the record step", self.new)))?;
+                moved.insert("directory".into(), Value::from(dir.as_str()));
+                record::put_map(self.register, &self.new, &mut moved)
+            });
+            if let Err(err) = named {
+                return rolled_back(&self.old, &self.new, "proxy folder", &err.to_string(), done, said);
+            }
+        }
+        // The teams: a list names the seat by its name alone, so it moves with the name.
+        for team in std::mem::take(&mut plan.teams) {
+            if let Err(why) = team.apply(self.global_dir, &self.who) {
+                return rolled_back(&self.old, &self.new, "team", &why, done, said);
+            }
+            let (global, who) = (self.global_dir.to_path_buf(), self.who.clone());
+            done.push(("team", Box::new(move || team.undo(&global, &who).map_err(Error::refused))));
         }
         // The new record exists, and both names still have their rest. Retire neither until
         // every duty has accepted the same move. Roll back only the rows each one actually wrote.
@@ -744,6 +782,7 @@ impl<'a> Rename<'a> {
         Ok(Some(Box::new(move || crate::identity::put_name(&state, &public, was.name).map_err(|err| Error::refused(format!("the face's name was not put back ({err})"))))))
     }
 
+    // writes: the seat's key links; named seats.key_dir
     fn key_step(&self, plan: &Plan, said: &mut Vec<String>) -> Result<Option<StepUndo>, Error> {
         let Some(key) = plan.key.as_ref() else {
             said.push(format!("key: no key file names {}; nothing to link", self.old));
@@ -822,6 +861,7 @@ impl<'a> Rename<'a> {
     /// new record back), then the key linked under the new name, its folder made when there was none. The undo removes
     /// the link and a folder this step made. The old name's link stays for a live process and goes as the seat key's does
     /// ([`retire_old_link`]); the old name's folder stays either way.
+    // writes: fleet's own
     fn agent_key_step(&self, plan: &Plan, said: &mut Vec<String>) -> Result<Option<StepUndo>, Error> {
         let Some(agent) = plan.agent_key.as_ref() else { return Ok(None) };
         if let Some(id) = agent.keep.as_ref() {
@@ -948,6 +988,41 @@ impl<'a> Rename<'a> {
     }
 }
 
+/// Where `record`'s program will look for its conversation once it is called `new`; refused when one stands under `old`
+/// and the new name would read another.
+fn conversation_after(global_dir: &Path, record: &Map<String, Value>, old: &str, new: &str) -> Result<Option<String>, PlanStop> {
+    if let Some(before) = crate::opencodestore::store_of(global_dir, old, record) {
+        // No lineage joins the names yet: this reads what `new` holds of its own.
+        let own = crate::opencodestore::store_of(global_dir, new, record).filter(|path| path.is_file() && *path != before);
+        if let Some(other) = own.as_ref().filter(|_| before.is_file()) {
+            return Err(PlanStop::Refused(format!(
+                "{old}'s OpenCode conversation is {}, and as {new} it would read {}; nothing was written",
+                before.display(), other.display()
+            )));
+        }
+        let looked = own.unwrap_or(before);
+        let there = if looked.is_file() { "" } else { " (none there yet)" };
+        return Ok(Some(format!("OpenCode store {}{there}", looked.display())));
+    }
+    if let Some(store) = crate::devinstore::store_of(record) {
+        return Ok(Some(format!("Devin store {}, by its record", store.display())));
+    }
+    if let Some(session) = crate::recipe::own_session_file(record) {
+        return Ok(Some(session.map_or_else(|why| why, |path| format!("session file {}, by its launch line", path.display()))));
+    }
+    Ok(record.get("config_home").and_then(Value::as_str).filter(|home| !home.is_empty()).map(|home| format!("home {home}, by its record")))
+}
+
+/// The folder of a proxy seat whose record names none, while `old` still finds it.
+fn unnamed_proxy_folder(global_dir: &Path, record: &Map<String, Value>, old: &str) -> Option<String> {
+    let named = record.get("directory").and_then(Value::as_str).is_some_and(|dir| !dir.is_empty());
+    if named || record.get("harness").and_then(Value::as_str) != Some(crate::recipe::CLAUDE_PROXY) {
+        return None;
+    }
+    let dir = record::kept_dir(global_dir, &global_dir.join("seats"), old, "config.yaml");
+    dir.join("config.yaml").is_file().then(|| dir.display().to_string())
+}
+
 pub fn unchanged_line(old: &str, new: &str) -> String {
     format!("fleet seat rename {old} {new}: already renamed: nothing was written and nobody was told")
 }
@@ -1039,6 +1114,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// as the link undo checks. A link that no longer is that file, or will not go, stays and is said: the rename stands
 /// either way. The undo links the old name again BEFORE the new link is undone, so a rollback never leaves the key under
 /// neither name, and puts the estate back as the plan found it.
+// writes: the old name's key links; named seats.key_dir
 fn retire_old_link(what: &str, old_key: &Path, new_key: &Path, goes: bool, made: Option<StepUndo>, said: &mut Vec<String>) -> Option<StepUndo> {
     // A writer may replace either name before rollback. Only undo a link while
     // the other name still holds the same file, even when retirement was skipped.
@@ -1088,5 +1164,6 @@ fn title_of(record: &Map<String, Value>, old: &str, new: &str, global_dir: &Path
             }
         }
     }
-    crate::identity::pane_name(&Value::Object(moved), Some(&settings))
+    crate::identity::pane_name(Some(global_dir), &Value::Object(moved), Some(&settings))
 }
+

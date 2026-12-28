@@ -176,12 +176,11 @@ impl Body for Monitor {
 /// the sealed obligation; retries reuse the same key and the original body.
 pub fn mount(bones: &Bones, hub: &Held, tell: crate::bnw::Tell) -> Result<(), String> {
     let source = Arc::clone(hub);
-    let live = bones.live();
     bones.remedy(
         PAGE,
         true,
         Box::new(move |b| {
-            let after = live.now().secs("stack.fab_look_s");
+            let after = fleetd_infra::time::safe_duration_secs(super::FAB_LOOK_S);
             let valid = current(&hold(&source).layers, secs(crate::clock::now_system_time()))
                 .is_ok_and(|r| {
                     r.breaches.get(b.id).and_then(|p| p.author.as_deref()) == Some(b.owner)

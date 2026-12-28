@@ -3,11 +3,11 @@
 //! THE READING. Each trash-reap pass the gc loop runs appends one sample (when, available bytes, size) of the filesystem
 //! holding each trash root to `disk-fill.json` in the trash reap's record dir (`trash.manifest_dir`, beside its pass
 //! manifests; default `<global>/.state/trash-reap/`), keyed by the root, keeping the samples inside
-//! `disk.fill.window_h` (at most `disk.fill.max_samples`). Over the kept span:
+//! [`FILL_WINDOW_H`] (at most [`FILL_MAX_SAMPLES`]). Over the kept span:
 //! - filled: the sum of every drop in available bytes between two samples in a row. A rise (something freed it) is not
 //!   subtracted: the reading is what the writers wrote, the rate the disk fills at when nothing is reaped.
 //! - burst: the largest single drop, the biggest write the disk took between two passes.
-//! - rate: filled over the span, per hour. A span under `disk.fill.min_span_h` is UNMEASURED.
+//! - rate: filled over the span, per hour. A span under [`FILL_MIN_SPAN_H`] is UNMEASURED.
 //!
 //! THE BAR. need = max(rate x `disk.fill.runway_h`, burst): free space must absorb that many hours of the measured
 //! fill, and never less than the biggest burst seen. An unmeasured fill (no history, a span too short, a state that will
@@ -85,12 +85,16 @@ fn samples_of(state: &Map<String, Value>, key: &str, total: u64) -> Vec<(f64, u6
     }).collect()).unwrap_or_default()
 }
 
+const FILL_WINDOW_H: f64 = 24.0;
+const FILL_MIN_SPAN_H: f64 = 1.0;
+const FILL_MAX_SAMPLES: usize = 2048;
+
 /// Append this pass's sample of the filesystem under `key` to the history at `state` and measure the kept span.
 /// -> (the fill, or None when unmeasured; why it is unmeasured, or the write that failed).
-pub fn record(settings: &Settings, state: &Path, key: &str, now: f64, avail: u64, total: u64) -> (Option<Fill>, Option<String>) {
-    let window_s = settings.number("disk.fill.window_h") * HOUR;
-    let min_span_s = settings.number("disk.fill.min_span_h") * HOUR;
-    let max_samples = usize::try_from(settings.int("disk.fill.max_samples")).unwrap_or(2).max(2);
+pub fn record(_settings: &Settings, state: &Path, key: &str, now: f64, avail: u64, total: u64) -> (Option<Fill>, Option<String>) {
+    let window_s = FILL_WINDOW_H * HOUR;
+    let min_span_s = FILL_MIN_SPAN_H * HOUR;
+    let max_samples = FILL_MAX_SAMPLES;
     let mut doc = match read_state(state) {
         Ok(doc) => doc,
         Err(e) => return (None, Some(format!("the fill history {e}"))),
@@ -109,8 +113,8 @@ pub fn record(settings: &Settings, state: &Path, key: &str, now: f64, avail: u64
     let fill = measure(&kept, min_span_s);
     let why = match (&fill, written) {
         (_, Err(e)) => Some(format!("the fill history {} cannot be written ({e})", state.display())),
-        (None, Ok(())) => Some(format!("{} sample(s) over {:.2} h, under disk.fill.min_span_h {}", kept.len(),
-                                       (kept.last().map_or(0.0, |l| l.0) - kept[0].0) / HOUR, settings.number("disk.fill.min_span_h"))),
+        (None, Ok(())) => Some(format!("{} sample(s) over {:.2} h, under min span {:.0} h", kept.len(),
+                                       (kept.last().map_or(0.0, |l| l.0) - kept[0].0) / HOUR, FILL_MIN_SPAN_H)),
         (Some(_), Ok(())) => None,
     };
     (fill, why)

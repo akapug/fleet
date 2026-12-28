@@ -15,9 +15,9 @@ mod testwait;
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "fab: jobs, nodes, placement, execution";
 
-pub mod accepts; pub(crate) mod cache_ram; pub(crate) mod claim_pool; pub mod client_cli; pub mod cold_outputs; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed; mod job_log;
+pub mod accepts; mod cache_carry; pub(crate) mod cache_ram; pub(crate) mod claim_pool; pub mod client_cli; pub mod cold_outputs; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed; mod job_log;
 pub mod write_rate;
-pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod fabtest_trial; pub mod incremental; pub mod job_tmp; pub mod job_view; pub mod jobmeter; pub mod kind_identity; pub mod programs;
+pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod fabtest_trial; pub mod incremental; pub mod job_tmp; pub mod job_view; mod job_top; pub mod jobmeter; pub mod kind_identity; pub mod programs;
 pub mod measured_speed;
 mod node_defaults;
 mod own_cores;
@@ -31,8 +31,9 @@ pub mod resource_meter;
 pub mod retention; pub mod rows; pub mod spec_text;
 mod requirements;
 pub mod node_contact; pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_reboot; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
-pub mod policy_file; pub mod project_config; pub mod site_settings; pub mod relay; pub mod route_read; pub mod scoreboard; pub mod server; pub mod sources; pub mod sqlite_store;
-mod reds_first; pub mod start_use; pub(crate) mod lent; pub(crate) mod visit; pub mod storage; pub mod store; pub mod test_options; pub mod wire;
+pub mod policy_file;
+mod refusal_notice; pub mod project_config; pub mod site_settings; pub mod route_read; pub mod server; pub mod sources; pub mod sqlite_store;
+mod reds_first; pub mod start_use; pub(crate) mod lent; pub(crate) mod visit; pub mod storage; pub mod store; pub mod test_options; pub mod wire; pub mod witness;
 
 pub use fleetd_infra::crypto::base64_encode;
 use crate::engine::{Executor, JobEngine, LocalProcessExecutor};
@@ -70,8 +71,13 @@ pub const LAND_RESERVE_WILDCARD_HOST: &str = "*"; pub const DEFAULT_LAND_DISK_RE
 pub const DEFAULT_NODE_MIN_FREE_GB: u64 = 25;
 pub const DEFAULT_SCHEDULER_RESERVE_THREADS: u32 = 2;
 pub const DEFAULT_NODE_FLOOR_PATIENCE_S: u64 = 300; pub(crate) const DEFAULT_GC_KEEP_DAYS: u64 = 7; pub const DEFAULT_RESERVE_PRIORITIES: &[&str] = &["p0"];
-pub const DEFAULT_CLIENT_KEEP_ON_LOSS: bool = true; pub const DEFAULT_CLIENT_KEPT_WALL_MS: u64 = 86_400_000;
-pub const DEFAULT_CLIENT_LOST_GRACE_S: u64 = 1800; pub const DEFAULT_CLIENT_KEEP_KINDS: &[&str] = &["land", "keeper", "gate-authority"];
+/// A client asks for its job to be kept, so losing the client ends none; a door may carry another word of its own.
+pub const CLIENT_KEEP_ON_LOSS: bool = true;
+/// The wall of a kept job that names none: a day, after which nobody still waits for it. A longer one is asked with --wall.
+pub const CLIENT_KEPT_WALL_MS: u64 = 86_400_000;
+/// How long a running attached job lives without its client: half an hour, a laptop's nap. --detach keeps a job always.
+pub const CLIENT_LOST_GRACE_S: u64 = 1800;
+pub const CLIENT_KEEP_KINDS: &str = "client.keep_kinds"; pub const DEFAULT_CLIENT_KEEP_KINDS: &[&str] = &["land", "keeper", "gate-authority"];
 pub const DEFAULT_TARGET_SLOTS_RESERVE: u32 = 1; pub const DEFAULT_DISK_CLAIMS_ENABLED: bool = true;
 pub const DEFAULT_LEARNED_SCRATCH_ENABLED: bool = true; pub const DEFAULT_JOB_PRIORITY: &str = "normal";
 pub const DEFAULT_JOB_MIN_CORES: u32 = 1; pub const DEFAULT_JOB_MAX_CORES: u32 = 64;
@@ -83,8 +89,8 @@ pub const DEFAULT_JOB_MAX_ATTEMPTS: u32 = 3; pub const DEFAULT_JOB_TIMEOUT_SECS:
 pub const DEFAULT_JOB_WAIT_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_BOOKING_TTL_SECS: u64 = 3600;
 /// Maximum time a booking may wait in DRAINING before ending (`node.book_drain_max_hours`, 12 h).
-pub const DEFAULT_BOOKING_DRAIN_MAX_SECS: u64 = 12 * 3600; pub const DEFAULT_STATE_LEASE_TTL_SECS: u64 = 300;
-pub const DEFAULT_INPUT_BLOB_STORE_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024; pub const DEFAULT_INPUT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const DEFAULT_BOOKING_DRAIN_MAX_SECS: u64 = 12 * 3600;
+pub const DEFAULT_INPUT_BLOB_STORE_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024; pub const DEFAULT_INPUT_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub const DEFAULT_INPUT_RETENTION_MIN: u64 = 10080;
 /// input.store_min_free_gb (GiB): the inputs' disk keeps this free, never more than 3% of it
 /// (SourceStore::keep_disk_floor); an upload evicts unheld inputs to keep it, else refuses.
@@ -124,9 +130,6 @@ pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 5_000; pub const DEFAULT_PROBE_INTERVA
 /// `node.first_probe_deadline_s`: every node has a completed probe this long after serve, or fabd logs it with its reason.
 /// Three probe bounds: the first sweep starts at serve and ends within one probe timeout.
 pub const DEFAULT_FIRST_PROBE_DEADLINE_MS: u64 = 15_000;
-pub const DEFAULT_ROOM_POST_MAX_BYTES: u64 = 4096; pub const DEFAULT_ROOM_SENDER_POSTS_PER_MIN: u64 = 30;
-pub const DEFAULT_ROOM_POSTS_PER_MIN: u64 = 60; pub const DEFAULT_ROOM_BACKLOG_MAX: u64 = 200;
-pub const DEFAULT_ROOM_PULL_MAX: u64 = 50; pub const DEFAULT_ROOM_FINAL_ACK_WINDOW_S: u64 = 300;
 pub const DEFAULT_LOCK_FILE_NAME: &str = "fabd.lock"; pub const DEFAULT_STATE_FILE_NAME: &str = "state.json";
 pub const DEFAULT_CONFIG_FILE_NAME: &str = "fabd.json";
 pub const DEFAULT_SOCKET_FILE_NAME: &str = "fabd.sock";
@@ -135,11 +138,12 @@ pub const DEFAULT_RANK_TIE_MARGIN: f64 = 0.2;
 /// placement.floor_reads_measured_speed: a speed floor reads the speed the ranking reads (declared x measured factor).
 pub const DEFAULT_FLOOR_READS_MEASURED_SPEED: bool = true;
 pub const DEFAULT_MEASURED_SPEED_MIN_WALL_S: u64 = 30;
-pub const DEFAULT_MEASURED_SPEED_HALF_LIFE_S: u64 = 10_800;
+pub const MEASURED_SPEED_HALF_LIFE_S: u64 = 10_800;
 pub const DEFAULT_MEASURED_SPEED_PRIOR: f64 = 2.0;
 pub const DEFAULT_MEASURED_SPEED_FACTOR_MIN: f64 = 1.0 / 32.0;
 pub const DEFAULT_MEASURED_SPEED_FACTOR_MAX: f64 = 4.0;
-pub const DEFAULT_FINISH_RUNS_KEPT: usize = 12;
+/// The newest walls of one work on one node its median reads.
+pub const FINISH_RUNS_KEPT: usize = 12;
 pub const DEFAULT_FINISH_RUNS_MIN: usize = 2;
 pub const DEFAULT_FINISH_WAIT_MAX_S: u64 = 120;
 /// `placement.gate_min_cores`: the usual gate guarantee; at this default, a lower land ask sets its own guarantee.
@@ -168,7 +172,7 @@ pub const DEFAULT_FAMILY_PREFER: &[(&str, FamilyLean)] = &[
     ("checks/run", FamilyLean::Fast), ("cargo check", FamilyLean::Fast), ("cargo clippy", FamilyLean::Fast),
     ("go test", FamilyLean::Fast),
 ];
-pub const DEFAULT_JOB_SILENCE_S: u64 = 900;
+pub const DEFAULT_JOB_SILENCE_S: u64 = 300;
 pub const DEFAULT_JOB_SILENCE_BUSY_CPU_S: u64 = 1;
 pub const DEFAULT_JOB_SILENCE_DECLARED_MAX_S: u64 = 86_400;
 pub const DEFAULT_JOB_SERVICE_IDLE_HELD_S: u64 = 60;
@@ -277,7 +281,7 @@ pub struct FabConfig {
     pub target_slots_reserve: u32, pub default_min_cores: u32, pub default_max_cores: u32,
     pub max_job_attempts: u32, pub default_job_timeout_secs: u64,
     pub job_wait_default_timeout_ms: u64,
-    pub default_booking_ttl_secs: u64, pub booking_drain_max_secs: u64, pub default_state_lease_ttl_secs: u64,
+    pub default_booking_ttl_secs: u64, pub booking_drain_max_secs: u64,
     pub input_blob_store_max_bytes: u64, pub input_max_bytes: u64, pub input_retention_min: u64, pub input_store_min_free_gb: u64,
     pub drain_poll_ms: u64, pub drain_wait_s: u64,
     pub max_connections: usize, pub max_waits: usize, pub conn_stack_bytes: usize,
@@ -307,18 +311,17 @@ pub struct FabConfig {
     /// once that evidence weighs at least placement.measured_speed_prior (JobEngine::floor_speeds); false reads the
     /// catalog speed alone.
     pub floor_reads_measured_speed: bool,
-    /// placement.pack_sleepable_last: inside that band, after the class and before the busier node, an always-on node
-    /// takes the job before one autosleep can turn off (node_power::can_autosleep), so the node that can sleep drains
-    /// and does.
-    pub pack_sleepable_last: bool,
+    /// No setting: job.submit refuses a strict pin whose least passes its node's threads (JobEngine::unplaceable_cores), or a
+    /// requirement every node lacks (JobEngine::unplaceable_requires), with PLACEMENT_UNSATISFIABLE, and an ask that waits for a
+    /// node to come back says which (JobEngine::requires_wait_note). Tests that queue such an ask turn it off.
+    pub refuse_unplaceable: bool,
+    /// No setting: what a node's jobs are charged of its disk together (JobEngine::charged_together); tests of one job's charge sum.
+    pub disk_claim_pooled: bool,
     pub family_prefer: BTreeMap<String, FamilyLean>,
     pub measured_gate_enabled: bool, pub reading_max_age_ms: u64,
     pub local_cgroup_root: Option<PathBuf>, pub local_executor_host: Option<String>,
     pub probe_timeout_ms: u64, pub probe_interval_ms: u64, pub probe_initial_delta_ms: u64, pub first_probe_deadline_ms: u64,
     pub auto_probe_on_serve: bool,
-    pub room_post_max_bytes: u64, pub room_sender_posts_per_min: u64,
-    pub room_posts_per_min: u64, pub room_backlog_max: u64,
-    pub room_pull_max: u64, pub room_final_ack_window_s: u64,
     #[serde(skip)] pub memory_policy: node_runner::PlacementMemoryPolicy,
     #[serde(skip)] pub disk_policy: compiler_use::DiskClaimPolicy,
     #[serde(skip)] pub book_policy: compiler_use::BookPolicy,
@@ -328,16 +331,16 @@ pub struct FabConfig {
     pub shell_compiler_use: compiler_use::ShellCompilerUse, pub compiler_use_default: compiler_use::CompilerUseDefault,
     pub target_slot_max_gb: u64,
     pub dispatch_class_first: Vec<String>, pub push_proof_key_prefix: String,
-    pub admit_io_pressure_max_pct: f64, pub stall_psi_scope: String,
-    /// `placement.host_io_pressure_max_pct`: set above 0, under stall_psi_scope fab, a node whose host-wide I/O full
-    /// avg60 is past this bar reads stalled at that figure though fab's own slices read calm (probe::StallScope).
+    pub admit_io_pressure_max_pct: f64,
+    /// `placement.host_io_pressure_max_pct`: set above 0, a node whose host-wide I/O full avg60 is past this bar reads
+    /// stalled at that figure though fab's own slices read calm (probe::scoped_stall).
     pub host_io_pressure_max_pct: f64,
     pub job_tmp_min_mb: u64, pub disk_full_requeue: bool,
     /// `job.restart_requeue` (default true): at open, a RUNNING job this fabd's last process ran, whose node no longer runs
     /// its attempt (a node attempt outlives its lost session node.lifeline_adopt_grace_s, and one still running or exited is
     /// re-adopted instead), goes back to the queue; false reads it UNKNOWN for `job.reconcile` (`JobEngine::recover_orphans`).
     pub restart_requeue: bool,
-    pub node_exit_watch: bool, pub node_watch_calls: bool,
+    pub node_watch_calls: bool,
     #[serde(skip)] pub node_ssh_config: Option<PathBuf>,
     /// Which nodes fabd may dial; every clone of this config shares it.
     #[serde(skip)] pub node_contact: Arc<node_contact::NodeContact>,
@@ -353,16 +356,18 @@ pub struct FabConfig {
     /// The fleet's settings file, whose device map a new node must be in (server::enrol_refusal); `fabd serve` sets it.
     /// None: a service no console reads.
     #[serde(skip)] pub fleet_settings: Option<PathBuf>,
+    /// Explicit `fleetd.sock` override for forwarding missing-right refusal notices (tests).
+    #[serde(skip)] pub refusal_notice_sock: Option<PathBuf>,
     pub reboot_refuse_transient_listeners: bool,
     pub reboot_drop_ok: Vec<String>, pub reboot_listeners_back_s: u64,
     pub wait_mux_max_jobs: usize, pub max_connections_per_principal: usize,
-    pub seat_unknown_max_share: f64,
-    pub autorun_reattach_attempts: usize,
     pub job_sandbox: String, pub job_sandbox_network: String, pub capacity_stall_bar: Option<f64>,
     pub dispatch_blocked_wait_rank: bool, pub unplaced_reason_chars: usize, pub disk_written_fresh_s: u64,
     pub disk_refusal_claims_max: usize, pub node_floor_patience_s: u64, pub max_argv_items: usize, pub pack_max_bytes: u64,
     pub gc_keep_days: u64,
-    pub client_keep_on_loss: bool, pub client_kept_wall_ms: u64,
+    /// How a retention round goes; tests set it.
+    #[serde(skip)] pub retention: retention::Pace,
+    /// [`CLIENT_LOST_GRACE_S`], a field so that a test need not wait it out.
     pub client_lost_grace_s: u64, pub client_keep_kinds: Vec<String>,
     pub placement_health: placement_health::PlacementHealthConfig,
     pub node_lifecycle: node_lifecycle::NodeLifecyclePolicy,
@@ -370,8 +375,10 @@ pub struct FabConfig {
     pub disk_work_path: String, pub disk_work_warn_pct: u64, pub disk_work_refuse_pct: u64,
     pub rank_tie_margin: f64,
     pub measured_speed_min_wall_s: u64,
-    pub measured_speed_half_life_s: u64, pub measured_speed_prior: f64,
-    pub measured_speed_factor_min: f64, pub measured_speed_factor_max: f64, pub finish_runs_kept: usize,
+    pub measured_speed_prior: f64,
+    pub measured_speed_factor_min: f64, pub measured_speed_factor_max: f64,
+    /// engine/round_share.rs: how long a placement pass may hold the store lock, and how long it then stays off it, in percent of the hold. No setting; tests make a pass let go after each job.
+    pub lock_hold_max_ms: u64, pub lock_rest_pct: u64,
     pub job_silence_s: u64, pub job_silence_busy_cpu_s: u64, pub job_silence_declared_max_s: u64, pub job_service_idle_held_s: u64, pub job_silent_snapshot_bytes: usize,
     pub book_max_hours: u64, pub book_ended_list_hours: u64,
     pub read_waits_window_s: u64, pub read_waits_window_max_s: u64,
@@ -398,7 +405,7 @@ impl Default for FabConfig {
             default_min_cores: DEFAULT_JOB_MIN_CORES, default_max_cores: DEFAULT_JOB_MAX_CORES,
             max_job_attempts: DEFAULT_JOB_MAX_ATTEMPTS, default_job_timeout_secs: DEFAULT_JOB_TIMEOUT_SECS,
             job_wait_default_timeout_ms: DEFAULT_JOB_WAIT_DEFAULT_TIMEOUT_MS,
-            default_booking_ttl_secs: DEFAULT_BOOKING_TTL_SECS, booking_drain_max_secs: DEFAULT_BOOKING_DRAIN_MAX_SECS, default_state_lease_ttl_secs: DEFAULT_STATE_LEASE_TTL_SECS,
+            default_booking_ttl_secs: DEFAULT_BOOKING_TTL_SECS, booking_drain_max_secs: DEFAULT_BOOKING_DRAIN_MAX_SECS,
             input_blob_store_max_bytes: DEFAULT_INPUT_BLOB_STORE_MAX_BYTES, input_max_bytes: DEFAULT_INPUT_MAX_BYTES, input_retention_min: DEFAULT_INPUT_RETENTION_MIN, input_store_min_free_gb: DEFAULT_INPUT_STORE_MIN_FREE_GB,
             drain_poll_ms: DEFAULT_DRAIN_POLL_MS, drain_wait_s: DEFAULT_DRAIN_WAIT_S,
             max_connections: DEFAULT_MAX_CONNECTIONS, max_waits: DEFAULT_MAX_WAITS,
@@ -416,16 +423,13 @@ impl Default for FabConfig {
             node_quarantine_ms: DEFAULT_NODE_QUARANTINE_MS, min_measured_idle_pct: 15.0,
             admit_overcommit_max: 1.6, admit_idle_floor_pct: 15.0, admit_by_measured: true, pin_hold_overcommit: None, gate_min_cores: DEFAULT_GATE_MIN_CORES,
             rank_by_finish_all: true, finish_wait_max_s: DEFAULT_FINISH_WAIT_MAX_S, finish_runs_min: DEFAULT_FINISH_RUNS_MIN,
-            pack_first: true, pack_sleepable_last: true, floor_reads_measured_speed: DEFAULT_FLOOR_READS_MEASURED_SPEED,
+            pack_first: true, refuse_unplaceable: true, disk_claim_pooled: true, floor_reads_measured_speed: DEFAULT_FLOOR_READS_MEASURED_SPEED,
             family_prefer: DEFAULT_FAMILY_PREFER.iter().map(|(f, l)| ((*f).to_owned(), *l)).collect(),
             max_cpu_pressure_some_pct: 25.0, measured_gate_enabled: true,
             reading_max_age_ms: DEFAULT_READING_MAX_AGE_MS, local_cgroup_root: None, local_executor_host: None,
             probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS, probe_interval_ms: DEFAULT_PROBE_INTERVAL_MS,
             probe_initial_delta_ms: DEFAULT_PROBE_INITIAL_DELTA_MS, first_probe_deadline_ms: DEFAULT_FIRST_PROBE_DEADLINE_MS,
             auto_probe_on_serve: true,
-            room_post_max_bytes: DEFAULT_ROOM_POST_MAX_BYTES, room_sender_posts_per_min: DEFAULT_ROOM_SENDER_POSTS_PER_MIN,
-            room_posts_per_min: DEFAULT_ROOM_POSTS_PER_MIN, room_backlog_max: DEFAULT_ROOM_BACKLOG_MAX,
-            room_pull_max: DEFAULT_ROOM_PULL_MAX, room_final_ack_window_s: DEFAULT_ROOM_FINAL_ACK_WINDOW_S,
             memory_policy: node_runner::PlacementMemoryPolicy::default(), disk_policy: compiler_use::DiskClaimPolicy::default(),
             book_policy: compiler_use::BookPolicy::default(),
             grant_policy: grant_release::GrantReleasePolicy::default(),
@@ -433,22 +437,20 @@ impl Default for FabConfig {
             compute_memory_percent: 90.0,
             shell_compiler_use: compiler_use::ShellCompilerUse::None, compiler_use_default: compiler_use::CompilerUseDefault::Auto, target_slot_max_gb: 0,
             dispatch_class_first: vec!["release-build".to_owned(), "push-proof".to_owned(), "keeper".to_owned()], push_proof_key_prefix: "push-proof-".to_owned(),
-            admit_io_pressure_max_pct: 5.0, stall_psi_scope: "fab".to_owned(), host_io_pressure_max_pct: crate::probe::DEFAULT_HOST_IO_BAR,
+            admit_io_pressure_max_pct: 5.0, host_io_pressure_max_pct: crate::probe::DEFAULT_HOST_IO_BAR,
             job_tmp_min_mb: node_runner::DEFAULT_JOB_TMP_MIN_MB, disk_full_requeue: true, restart_requeue: true,
-            node_exit_watch: true, node_watch_calls: node_runner::NODE_WATCH_CALLS_DEFAULT_OFF.default,
+            node_watch_calls: node_runner::NODE_WATCH_CALLS_DEFAULT_OFF.default,
             node_ssh_config: None, node_contact: Arc::default(), settings_ledger: None, rounds_wait: false, settings_overlay: None,
-            site_settings: None, fleet_settings: None,
+            site_settings: None, fleet_settings: None, refusal_notice_sock: None,
             reboot_refuse_transient_listeners: true,
             reboot_drop_ok: Vec::new(), reboot_listeners_back_s: 600,
             wait_mux_max_jobs: 0, max_connections_per_principal: DEFAULT_MAX_CONNECTIONS_PER_PRINCIPAL,
-            seat_unknown_max_share: scoreboard::DEFAULT_SEAT_UNKNOWN_MAX_SHARE,
-            autorun_reattach_attempts: scoreboard::DEFAULT_REATTACH_ATTEMPTS,
             job_sandbox: "bwrap".to_owned(), job_sandbox_network: "shared".to_owned(), capacity_stall_bar: Some(5.0),
             dispatch_blocked_wait_rank: true, unplaced_reason_chars: 600, disk_written_fresh_s: 180,
             disk_refusal_claims_max: 8, node_floor_patience_s: DEFAULT_NODE_FLOOR_PATIENCE_S, max_argv_items: 512, pack_max_bytes: 1_879_048_192,
             gc_keep_days: DEFAULT_GC_KEEP_DAYS,
-            client_keep_on_loss: DEFAULT_CLIENT_KEEP_ON_LOSS, client_kept_wall_ms: DEFAULT_CLIENT_KEPT_WALL_MS,
-            client_lost_grace_s: DEFAULT_CLIENT_LOST_GRACE_S,
+            retention: retention::Pace::default(),
+            client_lost_grace_s: CLIENT_LOST_GRACE_S,
             client_keep_kinds: DEFAULT_CLIENT_KEEP_KINDS.iter().map(|s| (*s).to_owned()).collect(),
             placement_health: placement_health::PlacementHealthConfig::default(),
             node_lifecycle: node_lifecycle::NodeLifecyclePolicy::default(),
@@ -456,9 +458,9 @@ impl Default for FabConfig {
             disk_work_path: DEFAULT_DISK_WORK_PATH.to_owned(), disk_work_warn_pct: DEFAULT_DISK_WORK_WARN_PCT, disk_work_refuse_pct: DEFAULT_DISK_WORK_REFUSE_PCT,
             rank_tie_margin: DEFAULT_RANK_TIE_MARGIN,
             measured_speed_min_wall_s: DEFAULT_MEASURED_SPEED_MIN_WALL_S,
-            measured_speed_half_life_s: DEFAULT_MEASURED_SPEED_HALF_LIFE_S, measured_speed_prior: DEFAULT_MEASURED_SPEED_PRIOR,
+            measured_speed_prior: DEFAULT_MEASURED_SPEED_PRIOR,
             measured_speed_factor_min: DEFAULT_MEASURED_SPEED_FACTOR_MIN, measured_speed_factor_max: DEFAULT_MEASURED_SPEED_FACTOR_MAX,
-            finish_runs_kept: DEFAULT_FINISH_RUNS_KEPT,
+            lock_hold_max_ms: engine::round_share::LOCK_HOLD_MAX_MS, lock_rest_pct: engine::round_share::LOCK_REST_PCT,
             job_silence_s: DEFAULT_JOB_SILENCE_S, job_silence_busy_cpu_s: DEFAULT_JOB_SILENCE_BUSY_CPU_S,
             job_silence_declared_max_s: DEFAULT_JOB_SILENCE_DECLARED_MAX_S, job_service_idle_held_s: DEFAULT_JOB_SERVICE_IDLE_HELD_S, job_silent_snapshot_bytes: DEFAULT_JOB_SILENT_SNAPSHOT_BYTES,
             book_max_hours: DEFAULT_BOOK_MAX_HOURS, book_ended_list_hours: DEFAULT_BOOK_ENDED_LIST_HOURS,
@@ -485,14 +487,9 @@ impl FabConfig {
     pub(crate) fn pin_patience_ms(&self) -> u64 {
         self.extra.get("node.pin_patience_s").and_then(Value::as_u64).unwrap_or(60).saturating_mul(1000)
     }
-    pub fn effective_client_keep_on_loss(&self) -> bool {
-        self.extra.get("client.keep_on_loss").and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0))).unwrap_or(self.client_keep_on_loss)
-    }
-    pub fn effective_client_kept_wall_ms(&self) -> u64 {
-        self.extra.get("client.kept_wall_ms").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(self.client_kept_wall_ms)
-    }
-    pub fn effective_client_keep_kinds(&self) -> Vec<String> {
-        self.extra.get("client.keep_kinds").and_then(Value::as_array)
+    /// The job classes whose followed jobs outlive their client, live (`client.keep_kinds`).
+    pub(crate) fn client_keep_kinds_now(&self, settings: &BTreeMap<String, Value>) -> Vec<String> {
+        settings.get(CLIENT_KEEP_KINDS).and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
             .unwrap_or_else(|| self.client_keep_kinds.clone())
     }
@@ -505,9 +502,10 @@ impl FabConfig {
     pub(crate) fn live_reserve_words<T: std::str::FromStr + PartialOrd + From<u8>>(settings: &BTreeMap<String, Value>, key: &str) -> Option<BTreeMap<String, T>> {
         settings.get(key).and_then(|v| daemon::parse_reserve_words(key, v).ok())
     }
-    /// Resolve core reserve for `host` from `fab.land_reserve`, live (exact host, then `*`, else none),
-    /// falling back to `land_reserve_cores` when `land_reserve` is empty at start. A machine lent for a time holds nothing back
-    /// for landings unless its own name is there: two cores can be all it has.
+    /// What `fab.land_reserve` names for `host`, live (exact host, then `*`, else none), falling back to
+    /// `land_reserve_cores` when `land_reserve` is empty at start: above 0, the `*` word of `fab.land_disk_reserve_gb` covers its
+    /// disk. No core is kept by it (engine/keep_none.rs). A machine lent for a time holds nothing back for landings unless its
+    /// own name is there.
     pub fn land_reserve_cores_for(&self, settings: &BTreeMap<String, Value>, host: &str) -> u32 {
         if self.node_contact.lent(host).is_some() {
             return Self::live_reserve_words::<u32>(settings, "fab.land_reserve").as_ref().unwrap_or(&self.land_reserve).get(host).copied().unwrap_or(0);
@@ -520,7 +518,7 @@ impl FabConfig {
     }
     /// Resolve the disk reserve ceiling in GiB for `host` from `fab.land_disk_reserve_gb`.
     /// Explicit `<host>=<gb>` matches its node directly; wildcard `*=<gb>` applies
-    /// only to nodes holding a nonzero `fab.land_reserve` core hold; empty disables. Placement holds the largest end
+    /// only to nodes `fab.land_reserve` names above 0; empty disables. Placement holds the largest end
     /// use the scratch book measured of a land-class kind under it, capped at half the disk above the floor (engine land_disk_reserve_on).
     pub fn land_disk_reserve_gb_for(&self, settings: &BTreeMap<String, Value>, host: &str) -> u64 {
         let live = Self::live_reserve_words::<u64>(settings, "fab.land_disk_reserve_gb");
@@ -710,7 +708,7 @@ pub struct FabService {
 }
 
 impl FabService {
-    fn default_executor(config: &FabConfig, snapshot: &crate::store::StoreSnapshot) -> Arc<dyn Executor> {
+    pub fn default_executor(config: &FabConfig, snapshot: &crate::store::StoreSnapshot) -> Arc<dyn Executor> {
         let art_err_exit = effective_artifact_error_exit(
             snapshot.settings.get("artifact.error_exit"),
             config.extra.get("artifact.error_exit"),
@@ -722,6 +720,7 @@ impl FabService {
         let local: Arc<dyn Executor> = Arc::new(
             LocalProcessExecutor::new(config.data_dir.join("results"), config.default_job_timeout_secs)
                 .with_poll(Duration::from_millis(config.executor_poll_ms))
+                .with_stop_policy(config)
                 .with_env_allowlist(config.child_env_allowlist.clone())
                 .with_local_cpu_weight(config.local_cpu_weight)
                 .with_local_cgroup_root(config.local_cgroup_root.clone())
@@ -772,13 +771,9 @@ impl FabService {
         Self::with_executor_and_prober(config, store, executor, prober)
     }
 
-    /// Construct a `FabService` on `store` with a custom `NodeProber` (e.g. remote/test prober).
-    pub fn with_prober(config: FabConfig, store: Box<dyn FabStore>, prober: Arc<dyn NodeProber>) -> Result<Self, FabError> {
-        let executor = Self::default_executor(&config, store.snapshot());
-        Self::with_executor_and_prober(config, store, executor, prober)
-    }
-
-    fn with_executor_and_prober(config: FabConfig, store: Box<dyn FabStore>, executor: Arc<dyn Executor>, prober: Arc<dyn NodeProber>) -> Result<Self, FabError> {
+    /// Construct a `FabService` on `store` with `executor` and a custom `NodeProber` (e.g. remote/test prober);
+    /// `tests/common/file_store.rs` builds one from these two doors.
+    pub fn with_executor_and_prober(config: FabConfig, store: Box<dyn FabStore>, executor: Arc<dyn Executor>, prober: Arc<dyn NodeProber>) -> Result<Self, FabError> {
         std::fs::create_dir_all(&config.data_dir)?;
         let sources = Arc::new(SourceStore::new(config.data_dir.join("repos"), config.data_dir.join("inputs"), config.input_blob_store_max_bytes, config.state_file_mode)?
             .with_input_limits(config.input_max_bytes, config.input_retention_min, config.input_store_min_free_gb));
@@ -889,6 +884,9 @@ impl FabService {
         };
         if slot.is_some() {
             return;
+        }
+        if nodes {
+            let _ = cache_carry::spawn(&book, Arc::clone(&self.store), Arc::clone(&self.node_runner), self.node_power.as_ref().map(Arc::downgrade));
         }
         if let Ok(handle) = node_gc::NodeGcBook::spawn_loop(
             &book,
@@ -1188,9 +1186,43 @@ impl FabService {
         if self.is_draining() {
             return Err(FabError::draining(op, is_resend_safe(op, has_idempotency)));
         }
+        let grant_target = (op == "admin.grant.add")
+            .then(|| params.get("principal").and_then(Value::as_str).map(str::to_owned))
+            .flatten();
         let gw_ref = self.gateway.lock().ok().and_then(|g| g.clone());
         let ctx = self.rpc_context(gw_ref.as_ref());
-        RpcDispatcher::dispatch_with_raw(&ctx, actor, op, params, raw_bytes)
+        let res = RpcDispatcher::dispatch_with_raw(&ctx, actor, op, params, raw_bytes);
+        match &res {
+            Err(err) if err.code == ErrorCode::Forbidden && err.message.contains(" \u{2014} ask @") => {
+                let caller = self.principal_seat_name(actor);
+                crate::refusal_notice::notify_refusal(&self.config, &caller, &format!("fab:{op}"), &err.message);
+            }
+            Ok(_) if op == "admin.grant.add" => {
+                if let Some(target) = grant_target.as_deref() {
+                    let caller = self.principal_seat_name(target);
+                    let granter = self.principal_seat_name(actor);
+                    crate::refusal_notice::notify_grant_added(&self.config, &caller, &granter);
+                }
+            }
+            _ => {}
+        }
+        res
+    }
+
+    fn principal_seat_name(&self, actor: &str) -> String {
+        self.store
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get_principal(actor)
+                    .and_then(|p| p.extra.get("display_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| actor.to_owned())
     }
 
     /// Serve a single framed connection (1 `hello` + 1 `op` over `u32` BE frames).
@@ -1219,13 +1251,15 @@ impl FabService {
         Ok(actor)
     }
 
-    fn serve_wait_mux<S: WireStream>(&self, stream: &mut S, actor: &str, cred: Option<&ConnCred>, params: Value, slot: Option<&AdmissionSlot>, principal_guard: &std::cell::RefCell<Option<BucketGuard>>) -> Result<(), FabError> {
+    #[allow(clippy::too_many_arguments)]
+    fn serve_wait_mux<S: WireStream>(&self, stream: &mut S, peer: Peer, actor: &str, cred: Option<&ConnCred>, params: Value, slot: Option<&AdmissionSlot>, principal_guard: &std::cell::RefCell<Option<BucketGuard>>) -> Result<(), FabError> {
         let (width, max_frame) = (self.config.wait_mux_max_jobs, self.config.max_frame_bytes);
         let conn_limit = self.config.max_connections_per_principal.min(self.config.max_connections.saturating_sub(1).max(1));
         if width == 0 { return Err(FabError::bad_request("job.wait.mux is disabled")); }
         let obj = params.as_object().filter(|m| m.len() == 1).ok_or_else(|| FabError::bad_request("job.wait.mux requires a project"))?;
         let project = obj.get("project").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| FabError::bad_request("job.wait.mux requires a project"))?;
         self.verify_conn_cred(cred)?;
+        self.verify_peer_for_actor(peer, actor)?;
         // The mux skips ordinary RPC dispatch. Resolve the same display name once and pin the ID for every wait.
         let project = {
             let g = self.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
@@ -1247,7 +1281,7 @@ impl FabService {
             }
             inbox.end();
         })?;
-        let served = self.hold_waits(stream, waiter, actor, cred, &project, conn_limit);
+        let served = self.hold_waits(stream, peer, waiter, actor, cred, &project, conn_limit);
         stream.end_reads();
         let _ = reader.join();
         served
@@ -1257,7 +1291,8 @@ impl FabService {
     /// read, and between turns the stream sleeps: a waiting job costs a turn when it is asked for, when it changes and
     /// when its timeout ends; a followed log (`job_log`) is looked at besides, without the store. Each turn judges the caller's key and standing again, and a change to them is a turn of its
     /// own: a credential revoked ends the waits it holds. The stream ends with its caller, at a drain, or after `wait.max_ms` with no wait on it.
-    fn hold_waits<S: WireStream>(&self, stream: &mut S, mut waiter: job_feed::Waiter, actor: &str, cred: Option<&ConnCred>, project: &str, conn_limit: usize) -> Result<(), FabError> {
+    #[allow(clippy::too_many_arguments)]
+    fn hold_waits<S: WireStream>(&self, stream: &mut S, peer: Peer, mut waiter: job_feed::Waiter, actor: &str, cred: Option<&ConnCred>, project: &str, conn_limit: usize) -> Result<(), FabError> {
         // Naming a job makes nobody its follower: `follower` comes with the first look that finds the caller may read it.
         struct Member<'a> { job: String, seen: Option<u64>, until: Instant, follower: Option<engine::FollowerGuard<'a>>, log: Option<job_log::LogWait>, _charge: BucketGuard }
         let (width, max_frame, idle) = (self.config.wait_mux_max_jobs, self.config.max_frame_bytes, Duration::from_millis(self.config.job_wait_max_ms));
@@ -1306,7 +1341,9 @@ impl FabService {
             let mut stands = Ok(());
             if !look.is_empty() || turn.ready.contains(&job_feed::CALLER) {
                 let guard = self.engine.lock_store()?;
-                stands = Self::cred_principal(guard.as_ref(), cred).and_then(|_| self.policy.ensure_credential_stands(guard.as_ref(), actor));
+                stands = Self::cred_principal(guard.as_ref(), cred)
+                    .and_then(|_| self.policy.ensure_credential_stands(guard.as_ref(), actor))
+                    .and_then(|()| self.verify_peer_for_actor(peer, actor));
                 if stands.is_err() { look = members.keys().copied().collect(); } // a caller cut off loses every wait, and the stream
                 for id in look {
                     let Some(m) = members.get_mut(&id) else { continue };
@@ -1368,10 +1405,56 @@ impl FabService {
         }
     }
 
+    fn enrolled_seat_for_peer_uid(&self, uid: u32) -> Result<Option<String>, FabError> {
+        let Some(path) = self.config.fleet_settings.as_deref() else {
+            return Ok(None);
+        };
+        let policy = fleetd_infra::os_user::IsolationPolicy::load_from_settings_file(path)
+            .map_err(|e| FabError::unauthorized(format!("isolated-seat settings unreadable: {e}")))?;
+        let served_uid = fab_os_user_served_uid();
+        policy
+            .seat_for_peer_uid(uid, served_uid, &fab_os_user_lookup)
+            .map_err(|e| FabError::unauthorized(format!("isolated-seat UID mapping error: {e}")))
+    }
+
+    fn admit_peer(&self, peer: Peer) -> bool {
+        peer.admitted(|uid| matches!(self.enrolled_seat_for_peer_uid(uid), Ok(Some(_))))
+    }
+
+    fn verify_peer_for_actor(&self, peer: Peer, actor: &str) -> Result<(), FabError> {
+        match peer {
+            Peer::Same => Ok(()),
+            Peer::Other(uid) => match self.enrolled_seat_for_peer_uid(uid)? {
+                Some(enrolled) if enrolled == actor => Ok(()),
+                Some(_) => Err(FabError::unauthorized(format!(
+                    "peer uid {uid} does not match authenticated isolated seat '{actor}'"
+                ))),
+                None => Err(FabError::unauthorized(format!(
+                    "peer uid {uid} is not enrolled for isolated seat access"
+                ))),
+            },
+        }
+    }
+
+    fn socket_mode(&self) -> u32 {
+        self.config
+            .fleet_settings
+            .as_deref()
+            .map(fleetd_infra::os_user::socket_mode_for_settings_file)
+            .unwrap_or(fleetd_infra::os_user::SOCKET_MODE_PRIVATE)
+    }
+
     /// Serve a single framed connection with an optional shared accept-loop [`AdmissionSlot`].
     /// Long-poll ops (`job.wait`) park their slot in the wait pool so they never starve fast ops.
     pub fn serve_stream_with_slot<S: WireStream>(&self, stream: &mut S, slot: Option<&AdmissionSlot>) -> Result<(), FabError> {
-        self.serve_stream_inner(stream, slot, None)
+        let peer = slot.map(AdmissionSlot::peer).unwrap_or(Peer::Same);
+        self.serve_stream_inner(stream, slot, peer, None)
+    }
+
+    /// Serve a single framed connection under an explicit [`Peer`] (used to verify `Peer::Other(uid)` end to end).
+    #[cfg(test)]
+    fn serve_stream_with_peer<S: WireStream>(&self, stream: &mut S, peer: Peer) -> Result<(), FabError> {
+        self.serve_stream_inner(stream, None, peer, None)
     }
 
     /// Serve a single bridged connection from `bridge.sock`: reads the forced-command handshake
@@ -1384,16 +1467,18 @@ impl FabService {
         } else {
             None
         };
-        self.serve_stream_inner(stream, slot, Some(bridged_key))
+        let peer = slot.map(AdmissionSlot::peer).unwrap_or(Peer::Same);
+        self.serve_stream_inner(stream, slot, peer, Some(bridged_key))
     }
 
-    fn serve_stream_inner<S: WireStream>(&self, stream: &mut S, slot: Option<&AdmissionSlot>, bridged_key: Option<Option<String>>) -> Result<(), FabError> {
+    fn serve_stream_inner<S: WireStream>(&self, stream: &mut S, slot: Option<&AdmissionSlot>, peer: Peer, bridged_key: Option<Option<String>>) -> Result<(), FabError> {
         let is_bridged = bridged_key.is_some();
         let (wire_cfg, writer_epoch, draining) = (self.config.wire_config(), self.writer_epoch()?, self.is_draining());
         let conn_limit = self.config.max_connections_per_principal.min(self.config.max_connections.saturating_sub(1).max(1));
-        let mut features = vec!["proto:1".into(), "idempotency:fabd-canon/1".into(), "raw-streams".into(), "relay".into()];
+        let mut features = vec!["proto:1".into(), "idempotency:fabd-canon/1".into(), "raw-streams".into()];
         if self.config.wait_mux_max_jobs > 0 { features.extend([WAIT_MUX_FEATURE.into(), WAIT_MUX_FOLLOW_FEATURE.into(), WAIT_MUX_HELD_FEATURE.into(), LOG_WAIT_FEATURE.into()]); }
         features.push(gate_calm::PLACEMENT_QUIET_FEATURE.into());
+        features.push("speed-floor-source/1".into());
         features.push(job_kinds::FEATURE.into());
         features.push(server::SUBMIT_FIELDS_CLOSED_FEATURE.into());
         if draining { features.push("draining".into()); }
@@ -1404,6 +1489,9 @@ impl FabService {
             stream,
             &wire_cfg,
             |hello: &HelloRequest, challenge: &str| {
+                if !self.admit_peer(peer) {
+                    return Err(FabError::unauthorized("peer uid is not enrolled for isolated seat access"));
+                }
                 if self.is_draining() {
                     let wait_s = self.acceptor.lock().ok().and_then(|g| g.as_ref().map(|a| drain_wait_s(a.remaining_drain()))).unwrap_or(wire_cfg.drain_wait_s);
                     refused_draining = true;
@@ -1427,7 +1515,10 @@ impl FabService {
                         None => None,
                     }
                 };
-                if let Some(hp) = &hello_principal { *principal_guard.borrow_mut() = Some(acquire_bucket(&self.conn_accounting, hp, None, conn_limit)?); }
+                if let Some(hp) = &hello_principal {
+                    self.verify_peer_for_actor(peer, hp)?;
+                    *principal_guard.borrow_mut() = Some(acquire_bucket(&self.conn_accounting, hp, None, conn_limit)?);
+                }
                 Ok(HelloResponse {
                     ok: true, proto: wire_cfg.proto_version, server: SERVER_BANNER.into(),
                     min_proto: wire_cfg.proto_version, max_proto: wire_cfg.proto_version,
@@ -1437,12 +1528,18 @@ impl FabService {
                 })
             },
             |proved_key, hello_principal, claimed_actor, op, params, raw_bytes| {
-                if op == "ping" { return self.dispatch_with_raw("", op, params, raw_bytes); }
+                if op == "ping" {
+                    if !self.admit_peer(peer) {
+                        return Err(FabError::unauthorized("peer uid is not enrolled for isolated seat access"));
+                    }
+                    return self.dispatch_with_raw("", op, params, raw_bytes);
+                }
                 let cred_guard = conn_cred.borrow();
                 let verified_principal = self.verify_conn_cred(cred_guard.as_ref())?;
                 let eff_hello = verified_principal.as_deref().or(hello_principal);
                 let eff_proved = if is_bridged { None } else { proved_key };
                 let actor = self.resolve_wire_actor(eff_proved, eff_hello, claimed_actor)?;
+                self.verify_peer_for_actor(peer, &actor)?;
                 if op == "job.wait" {
                     if let Some(s) = slot { if !s.park() { return Err(stream_full("waits", self.config.max_waits)); } }
                     drop(principal_guard.borrow_mut().take());
@@ -1460,7 +1557,8 @@ impl FabService {
                 let eff_hello = verified_principal.as_deref().or(hello_principal);
                 let eff_proved = if is_bridged { None } else { proved_key };
                 let actor = self.resolve_wire_actor(eff_proved, eff_hello, claimed_actor)?;
-                self.serve_wait_mux(stream, &actor, cred_guard.as_ref(), params, slot, &principal_guard)
+                self.verify_peer_for_actor(peer, &actor)?;
+                self.serve_wait_mux(stream, peer, &actor, cred_guard.as_ref(), params, slot, &principal_guard)
             },
         );
         if res.is_ok() && refused_draining { self.record_draining_refusal(); }
@@ -1473,7 +1571,13 @@ impl FabService {
         if let Some(parent) = bridge_sock.parent() { std::fs::create_dir_all(parent)?; }
         let mut limits = self.config.accept_limits();
         limits.thread_name = "fabd-bridge".to_owned();
-        let acceptor = Acceptor::bind(bridge_sock.to_path_buf(), limits).map_err(FabError::internal)?;
+        // bridge.sock trusts pre-authenticated gateway key_id frames; always bind 0600 private.
+        let acceptor = Acceptor::bind_with_mode(
+            bridge_sock.to_path_buf(),
+            fleetd_infra::os_user::SOCKET_MODE_PRIVATE,
+            limits,
+        )
+        .map_err(FabError::internal)?;
         acceptor.keep_threads(KEPT_CONN_THREADS);
         {
             let mut guard = self.bridge_acceptor.lock().map_err(|_| FabError::internal("bridge acceptor lock poisoned"))?;
@@ -1487,7 +1591,7 @@ impl FabService {
         let max_calls = self.config.max_connections;
         let served = acceptor.serve_draining(
             move |slot, mut stream| {
-                if stream.set_read_timeout(io).is_err() || stream.set_write_timeout(io).is_err() || slot.peer() != Peer::Same { return; }
+                if stream.set_read_timeout(io).is_err() || stream.set_write_timeout(io).is_err() || !svc.admit_peer(slot.peer()) { return; }
                 let _ = svc.serve_bridge_stream_with_slot(&mut stream, Some(&slot));
             },
             move |mut stream| {
@@ -1497,7 +1601,7 @@ impl FabService {
                 }
             },
             move |mut stream, peer, remaining| {
-                if stream.set_read_timeout(full_io).is_err() || stream.set_write_timeout(full_io).is_err() || peer != Peer::Same { return; }
+                if stream.set_read_timeout(full_io).is_err() || stream.set_write_timeout(full_io).is_err() || !svc_drain.admit_peer(peer) { return; }
                 if wire::read_frame::<_, Value>(&mut stream, max_frame).is_ok() && wire::read_frame::<_, Value>(&mut stream, max_frame).is_ok() {
                     let refusal = draining_hello_refusal(drain_wait_s(remaining)).to_wire_json();
                     if wire::write_frame(&mut stream, &refusal, max_frame).is_ok() {
@@ -1521,7 +1625,7 @@ impl FabService {
         if let Some(parent) = sock_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let acceptor = Acceptor::bind(sock_path.to_path_buf(), self.config.accept_limits())
+        let acceptor = Acceptor::bind_with_mode(sock_path.to_path_buf(), self.socket_mode(), self.config.accept_limits())
             .map_err(FabError::internal)?;
         acceptor.keep_threads(KEPT_CONN_THREADS);
         {
@@ -1549,9 +1653,7 @@ impl FabService {
                 if stream.set_read_timeout(io).is_err() || stream.set_write_timeout(io).is_err() {
                     return;
                 }
-                // The acceptor's one peer gate read SO_PEERCRED at accept (a dial it cannot read never
-                // reaches here); another uid is closed, never served.
-                if slot.peer() != Peer::Same {
+                if !svc.admit_peer(slot.peer()) {
                     return;
                 }
                 let _ = svc.serve_stream_with_slot(&mut stream, Some(&slot));
@@ -1573,8 +1675,8 @@ impl FabService {
                 {
                     return;
                 }
-                // The acceptor's one peer gate, as for an admitted call: another uid is closed.
-                if peer != Peer::Same {
+                // The acceptor's one peer gate, as for an admitted call: another uid is closed unless enrolled.
+                if !svc_drain.admit_peer(peer) {
                     return;
                 }
                 if wire::read_frame::<_, Value>(&mut stream, max_frame).is_ok() {
@@ -1713,5 +1815,176 @@ impl Duty for FabService {
 
     fn stop(&self) {
         self.begin_drain();
+    }
+}
+
+#[cfg(test)]
+type FabOsUserLookup = Box<dyn Fn(&str) -> std::io::Result<Option<fleetd_infra::account::PasswdEntry>>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAB_SERVED_UID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static TEST_FAB_LOOKUP: std::cell::RefCell<Option<FabOsUserLookup>> = const { std::cell::RefCell::new(None) };
+}
+
+fn fab_os_user_served_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(u) = TEST_FAB_SERVED_UID.with(|c| c.get()) {
+        return u;
+    }
+    fleetd_infra::peer::effective_uid()
+}
+
+fn fab_os_user_lookup(name: &str) -> std::io::Result<Option<fleetd_infra::account::PasswdEntry>> {
+    #[cfg(test)]
+    if let Some(res) = TEST_FAB_LOOKUP.with(|c| c.borrow().as_ref().map(|f| f(name))) {
+        return res;
+    }
+    fleetd_infra::os_user::lookup_system_user(name)
+}
+
+#[cfg(test)]
+mod peer_other_uid_tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    struct ResetFabPeerHooks;
+    impl Drop for ResetFabPeerHooks {
+        fn drop(&mut self) {
+            TEST_FAB_SERVED_UID.with(|c| c.set(None));
+            TEST_FAB_LOOKUP.with(|c| *c.borrow_mut() = None);
+        }
+    }
+
+    fn run_wire_call(
+        svc: &FabService,
+        peer: Peer,
+        token: Option<&str>,
+        op: &str,
+        params: Value,
+    ) -> (Value, Option<Value>) {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let token_owned = token.map(str::to_owned);
+        let op_owned = op.to_owned();
+        let client_t = std::thread::spawn(move || {
+            let mut hello = json!({"proto": 1});
+            if let Some(tok) = token_owned {
+                hello["token"] = json!(tok);
+            }
+            wire::write_frame(&mut client, &hello, 65536).unwrap();
+            let hello_resp: Value = wire::read_frame(&mut client, 65536).unwrap();
+            let op_resp = if hello_resp["ok"] == Value::Bool(true) {
+                wire::write_frame(&mut client, &json!({"op": op_owned, "params": params}), 65536).unwrap();
+                wire::read_frame(&mut client, 65536).ok()
+            } else {
+                None
+            };
+            drop(client);
+            (hello_resp, op_resp)
+        });
+        let _ = svc.serve_stream_with_peer(&mut server, peer);
+        drop(server);
+        client_t.join().unwrap()
+    }
+
+    #[test]
+    fn fab_peer_other_uid_admits_only_enrolled_matching_seat_and_rechecks_reconnect() {
+        let _reset = ResetFabPeerHooks;
+        let dir = std::env::temp_dir().join(format!("g5-fab-peer-uid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("fleet-settings.json");
+        std::fs::write(
+            &settings_path,
+            json!({
+                fleetd_infra::os_user::ISOLATED_SEATS_KEY: ["seat-a", "seat-b"],
+                fleetd_infra::os_user::OS_USER_MAP_KEY: ["seat-a=stage_a", "seat-b=stage_b"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        TEST_FAB_SERVED_UID.with(|c| c.set(Some(1000)));
+        TEST_FAB_LOOKUP.with(|c| {
+            *c.borrow_mut() = Some(Box::new(|name: &str| {
+                Ok(match name {
+                    "stage_a" => Some(fleetd_infra::account::PasswdEntry {
+                        name: "stage_a".into(),
+                        uid: 2001,
+                        gid: 2001,
+                        home: PathBuf::from("/tmp/stage_a"),
+                    }),
+                    "stage_b" => Some(fleetd_infra::account::PasswdEntry {
+                        name: "stage_b".into(),
+                        uid: 2002,
+                        gid: 2002,
+                        home: PathBuf::from("/tmp/stage_b"),
+                    }),
+                    _ => None,
+                })
+            }));
+        });
+
+        crate::sqlite_store::SqliteStore::initialize(&dir, "fab").unwrap();
+        let mut cfg = FabConfig::for_dir(&dir);
+        cfg.auto_probe_on_serve = false;
+        cfg.fleet_settings = Some(settings_path.clone());
+        let svc = FabService::open(cfg).unwrap();
+        {
+            let mut store = svc.store.lock().unwrap();
+            let snap = store.snapshot_mut();
+            let mk_tok = |id: &str, raw: &[u8]| crate::store::PrincipalToken {
+                token_id: id.into(),
+                token_sha256: sha256_hex(raw),
+                revoked: false,
+                added_ms: 1,
+                extra: BTreeMap::new(),
+            };
+            let mut pa = snap.principals["root"].clone();
+            pa.name = "seat-a".into();
+            pa.tokens = vec![mk_tok("ta", b"tok-a")];
+            let mut pb = snap.principals["root"].clone();
+            pb.name = "seat-b".into();
+            pb.tokens = vec![mk_tok("tb", b"tok-b")];
+            snap.principals.insert("seat-a".into(), pa);
+            snap.principals.insert("seat-b".into(), pb);
+        }
+
+        // Socket admission gate checks enrolled UIDs only.
+        assert!(svc.admit_peer(Peer::Same));
+        assert!(svc.admit_peer(Peer::Other(2001)));
+        assert!(svc.admit_peer(Peer::Other(2002)));
+        assert!(!svc.admit_peer(Peer::Other(2999)));
+        assert!(!svc.admit_peer(Peer::Other(0)));
+
+        // Enrolled uid 2001 authenticating as seat-a -> admitted end-to-end.
+        let (h, r) = run_wire_call(&svc, Peer::Other(2001), Some("tok-a"), "ping", json!({}));
+        assert_eq!(h["ok"], json!(true), "{h}");
+        assert_eq!(r.as_ref().and_then(|v| v.get("ok")), Some(&json!(true)), "{r:?}");
+
+        // Cross-seat mismatch: uid 2001 authenticating with seat-b's token -> refused.
+        let (h_bad, _) = run_wire_call(&svc, Peer::Other(2001), Some("tok-b"), "ping", json!({}));
+        assert_eq!(h_bad["ok"], json!(false), "{h_bad}");
+
+        // Unenrolled uid 2999 -> refused.
+        let (h_un, _) = run_wire_call(&svc, Peer::Other(2999), Some("tok-a"), "ping", json!({}));
+        assert_eq!(h_un["ok"], json!(false), "{h_un}");
+
+        // Revoke seat-a from isolated_seats -> reconnect immediately refused.
+        std::fs::write(
+            &settings_path,
+            json!({
+                fleetd_infra::os_user::ISOLATED_SEATS_KEY: ["seat-b"],
+                fleetd_infra::os_user::OS_USER_MAP_KEY: ["seat-a=stage_a", "seat-b=stage_b"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!svc.admit_peer(Peer::Other(2001)));
+        let (h_rev, _) = run_wire_call(&svc, Peer::Other(2001), Some("tok-a"), "ping", json!({}));
+        assert_eq!(h_rev["ok"], json!(false), "{h_rev}");
+
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

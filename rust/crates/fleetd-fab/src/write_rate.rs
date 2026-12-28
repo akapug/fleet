@@ -1,13 +1,12 @@
 //! How fast each kind of job writes, and the I/O stall bar of one that hardly writes.
 //!
 //! A run's written bytes are read at each watchdog sweep against its node's own uptime, on one boot and device; the peak of
-//! a kind's runs is kept for a day. A kind whose peak is under WRITER_BPS is judged by `placement.write_light_io_max_pct`
+//! a kind's runs is kept for a day. A kind whose peak is under WRITER_BPS is judged by `LIGHT_IO_MAX_PCT`
 //! where that is above the shared bar; a kind with no measured peak keeps the shared one.
 use crate::{
     compiler_use::KindKey,
     engine::JobEngine,
     store::{NodeRecord, StoreSnapshot},
-    FabConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -31,10 +30,9 @@ const BOOK: &str = "disk_write_rates";
 pub(crate) const SAMPLE: &str = "write_sample";
 const DEVICE: &str = "hot_io";
 
-/// The I/O stall bar (full avg60, percent) of a kind that hardly writes.
-pub(crate) const LIGHT_IO: &str = "placement.write_light_io_max_pct";
-/// A chosen start, not a measured limit: above a slow disk's ordinary stall, below one that has all its tasks waiting most of the time.
-const DEFAULT_LIGHT_IO_MAX_PCT: f64 = 40.0;
+/// The I/O stall bar (full avg60, percent) of a kind that hardly writes: a chosen start, not a measured limit, above a slow
+/// disk's ordinary stall, below one that has all its tasks waiting most of the time.
+const LIGHT_IO_MAX_PCT: f64 = 40.0;
 
 /// The shortest time between two readings that gives a rate.
 const WINDOW_MS: u64 = 30_000;
@@ -44,10 +42,6 @@ const HISTORY_MS: u64 = 86_400_000;
 const MAX_KINDS: usize = 1024;
 /// A kind whose peak is under this hardly writes.
 const WRITER_BPS: u64 = 2_000_000;
-
-pub(crate) fn validate(value: &Value) -> Result<(), String> {
-    if value.as_f64().is_some_and(|v| (0.0..=100.0).contains(&v)) { Ok(()) } else { Err(format!("{LIGHT_IO} must be 0..=100 (0: one bar for every kind)")) }
-}
 
 fn rate(bytes: u128, ms: u64) -> u64 {
     u64::try_from((bytes * 1000).div_ceil(u128::from(ms))).unwrap_or(u64::MAX)
@@ -196,10 +190,8 @@ fn measured(snap: &StoreSnapshot, kind: &KindKey, now: u64) -> Option<u64> {
 }
 
 /// The I/O stall bar of its own a kind has: its runs were measured and hardly write.
-pub(crate) fn light_io_bar(config: &FabConfig, snap: &StoreSnapshot, kind: &KindKey, now: u64) -> Option<f64> {
-    measured(snap, kind, now).filter(|bps| *bps < WRITER_BPS).map(|_| {
-        snap.settings.get(LIGHT_IO).or_else(|| config.extra.get(LIGHT_IO)).filter(|v| validate(v).is_ok()).and_then(Value::as_f64).unwrap_or(DEFAULT_LIGHT_IO_MAX_PCT)
-    })
+pub(crate) fn light_io_bar(snap: &StoreSnapshot, kind: &KindKey, now: u64) -> Option<f64> {
+    measured(snap, kind, now).filter(|bps| *bps < WRITER_BPS).map(|_| LIGHT_IO_MAX_PCT)
 }
 
 // The new scope owned zero bytes at the pre-dispatch probe. Use that earlier node

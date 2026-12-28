@@ -179,14 +179,10 @@ pub fn resolve_lookback_turns(setting: &dyn Fn(&str) -> Option<Value>) -> i64 {
 }
 
 const LOOKBACK_BY_ROLE_SETTING: &str = "fold.lookback_by_role";
-const LOOKBACK_BY_PROJECT_SETTING: &str = "fold.lookback_by_project";
 const REPLY_WHOLE_HOURS_SETTING: &str = "fold.reply_whole_hours";
-const LEAN_TYPED_NOTES_SETTING: &str = "fold.lean_typed_notes";
-const LEAN_OWNER_RECALL_SETTING: &str = "fold.lean_owner_recall";
 const LEAN_RECALL_BUDGET_SETTING: &str = "fold.lean_recall_budget_tokens";
 const LEAN_LOOKBACK_HOURS_SETTING: &str = "fold.lean_lookback_hours";
 const RECENT_VERBATIM_SHARE_SETTING: &str = "fold.recent_verbatim_share";
-const EXPERT_PACK_MAX_BYTES_SETTING: &str = "fold.expert_pack_max_bytes";
 const DEFAULT_EXPERT_PACK_MAX_BYTES: usize = 120_000;
 
 fn parse_lookback_entries(raw: Option<&Value>) -> HashMap<String, i64> {
@@ -234,15 +230,9 @@ pub(crate) fn resolve_lookback_turns_for(
     let role_key = role.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let project_key = project.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let by_role = parse_lookback_entries(setting(LOOKBACK_BY_ROLE_SETTING).as_ref());
-    let by_project = parse_lookback_entries(setting(LOOKBACK_BY_PROJECT_SETTING).as_ref());
     if let (Some(r), Some(p)) = (role_key.as_deref(), project_key.as_deref()) {
         let compound = format!("{r}@{p}");
-        if let Some(&turns) = by_project.get(&compound).or_else(|| by_role.get(&compound)) {
-            return turns;
-        }
-    }
-    if let Some(p) = project_key.as_deref() {
-        if let Some(&turns) = by_project.get(p) {
+        if let Some(&turns) = by_role.get(&compound) {
             return turns;
         }
     }
@@ -252,13 +242,6 @@ pub(crate) fn resolve_lookback_turns_for(
         }
     }
     valid_lookback(&setting(LOOKBACK_TURNS_SETTING).unwrap_or(Value::Null)).unwrap_or(DEFAULT_LOOKBACK_TURNS)
-}
-
-fn setting_bool(setting: &dyn Fn(&str) -> Option<Value>, key: &str, default: bool) -> bool {
-    match setting(key) {
-        Some(Value::Bool(b)) => b,
-        _ => default,
-    }
 }
 
 fn setting_i64(setting: &dyn Fn(&str) -> Option<Value>, key: &str, default: i64, min: i64, max: i64) -> i64 {
@@ -281,8 +264,8 @@ pub(crate) fn lean_selection_options(
     project: Option<&str>,
 ) -> Value {
     let reply_whole_hours = setting_i64(setting, REPLY_WHOLE_HOURS_SETTING, LEAN_REPLY_WHOLE_HOURS, 0, 8760);
-    let typed_notes = setting_bool(setting, LEAN_TYPED_NOTES_SETTING, true);
-    let owner_recall = setting_bool(setting, LEAN_OWNER_RECALL_SETTING, true);
+    let typed_notes = true;
+    let owner_recall = true;
     let recall_budget_tokens = setting_i64(setting, LEAN_RECALL_BUDGET_SETTING, 16_000, 0, 200_000);
     let lookback_hours = setting_f64(setting, LEAN_LOOKBACK_HOURS_SETTING, 24.0, 0.0, 8760.0);
     let lookback_turns = if role.is_none() && project.is_none() {
@@ -302,8 +285,8 @@ pub(crate) fn lean_selection_options(
     })
 }
 
-pub(crate) fn expert_pack_max_bytes(setting: &dyn Fn(&str) -> Option<Value>) -> usize {
-    setting_i64(setting, EXPERT_PACK_MAX_BYTES_SETTING, DEFAULT_EXPERT_PACK_MAX_BYTES as i64, 1024, 4_000_000) as usize
+pub(crate) fn expert_pack_max_bytes(_setting: &dyn Fn(&str) -> Option<Value>) -> usize {
+    DEFAULT_EXPERT_PACK_MAX_BYTES
 }
 
 /// Structured envelope key for a grouped pointer record.

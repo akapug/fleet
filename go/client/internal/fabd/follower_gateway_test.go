@@ -1,6 +1,7 @@
 package fabd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,16 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akapug/fleet/client/internal/fabdtest"
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
 func TestOverlappingWaitFollowersShareOneGateway(t *testing.T) {
 	door := newFakeDoor(t, nil)
 	b := door.binding
-	if _, err := Call(b, proto.Request{Op: "ping"}, "", 5*time.Second); err != nil {
-		t.Fatalf("warm fake SSH master: %v", err)
-	}
 	warmDials := len(door.lines(t, "dial"))
 	t.Setenv(PatienceEnv, "1")
 	if err := b.EnableWaitMux("proj"); err != nil {
@@ -136,7 +133,7 @@ func TestOverlappingWaitFollowersShareOneGateway(t *testing.T) {
 			}
 		}
 		for _, wait := range round {
-			wait.doc <- fabdtest.Job(state, map[string]any{
+			wait.doc <- jobDoc(state, map[string]any{
 				"job_id": wait.job, "revision": wait.seen + 1, "terminal": i == len(states)-1,
 			})
 		}
@@ -291,6 +288,8 @@ func TestWaitMuxLegacyAndRefusals(t *testing.T) {
 
 func TestWaitMuxLateMemberCancelAndReconnect(t *testing.T) {
 	b := newFakeDoor(t, nil).binding
+	// When it reconnects is TestFollowersReconnectSpreadAfterFabdRestart's; here the reconnect itself.
+	t.Cleanup(SetReconnectDraw(func(time.Duration) time.Duration { return time.Millisecond }))
 	if err := b.EnableWaitMux("proj"); err != nil {
 		t.Fatal(err)
 	}
@@ -472,9 +471,6 @@ func TestFollowRidesOneGatewayChannel(t *testing.T) {
 func followChannels(t *testing.T, features []string, want int32) {
 	door := newFakeDoor(t, nil)
 	b := door.binding
-	if _, err := Call(b, proto.Request{Op: "ping"}, "", 5*time.Second); err != nil {
-		t.Fatalf("warm fake SSH master: %v", err)
-	}
 	warmDials := len(door.lines(t, "dial"))
 	const job = "job_cccccccccccccccccccccccc"
 	const revisions = 6
@@ -483,7 +479,7 @@ func followChannels(t *testing.T, features []string, want int32) {
 		if revision >= revisions {
 			state = "SUCCEEDED"
 		}
-		return fabdtest.Job(state, map[string]any{"job_id": job, "revision": revision, "terminal": revision >= revisions})
+		return jobDoc(state, map[string]any{"job_id": job, "revision": revision, "terminal": revision >= revisions})
 	}
 	deadline := time.Now().Add(15 * time.Second)
 	var bridges atomic.Int32
@@ -542,6 +538,204 @@ func fixtureWait(job string, seen int64) proto.Request {
 	}}
 }
 
+func TestFollowersReconnectSpreadAfterFabdRestart(t *testing.T) {
+	const followers, terminalAt = 6, 4
+	const windowMS, leadMS = 600, 100
+	door := newFakeDoor(t, map[string]any{"follow_reconnect_window_ms": windowMS, "follow_reconnect_lead_ms": leadMS})
+	b := door.binding
+	var drawMu sync.Mutex
+	var windows []time.Duration
+	// Each draw is a distinct slice of its window, so the arrivals say whether the drawn wait was slept.
+	t.Cleanup(SetReconnectDraw(func(window time.Duration) time.Duration {
+		drawMu.Lock()
+		defer drawMu.Unlock()
+		k := len(windows)
+		windows = append(windows, window)
+		return window * time.Duration(k%followers) / followers
+	}))
+	jobs := make([]string, followers)
+	for i := range jobs {
+		jobs[i] = fmt.Sprintf("job_%024d", i)
+	}
+	leadJob := jobs[0]
+	doc := func(job string, revision int64) map[string]any {
+		state, kind := "RUNNING", "TEST"
+		if revision >= terminalAt {
+			state = "SUCCEEDED"
+		}
+		if job == leadJob {
+			kind = "LAND"
+		}
+		return jobDoc(state, map[string]any{"job_id": job, "kind": kind, "revision": revision, "terminal": revision >= terminalAt})
+	}
+	var mu sync.Mutex
+	restarted := make(chan struct{})
+	var restartAt time.Time
+	parked := 0
+	arrivals := map[string]time.Time{}
+	// answer is one wait's reply; false parks it until every follower is parked, then the restart cuts them all.
+	answer := func(job string, seen int64) (map[string]any, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if seen == 1 && restartAt.IsZero() {
+			if parked++; parked == followers {
+				restartAt = time.Now()
+				close(restarted)
+			}
+			return nil, false
+		}
+		if _, ok := arrivals[job]; !ok && seen == 1 {
+			arrivals[job] = time.Now()
+		}
+		return doc(job, seen+1), true
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	var bridges atomic.Int32
+	stop := serveFollowerPeer(t, deadline, &bridges, func(conn net.Conn, done <-chan struct{}) {
+		if !followerHello(t, conn, okReply(map[string]any{"features": []string{WaitMuxFeature, WaitMuxFollowFeature}})) {
+			return
+		}
+		var first map[string]any
+		if proto.ReadFrame(conn, &first) != nil {
+			return
+		}
+		if first["op"] == "job.wait" { // legacy: one wait on this channel
+			if reply, ok := answer(Str(first["job"]), NumInt(first["seen_revision"])); ok {
+				proto.WriteFrame(conn, okReply(map[string]any{"job": reply}))
+				return
+			}
+			select { // the restart drops this channel
+			case <-restarted:
+			case <-done:
+			}
+			return
+		}
+		if first["op"] != "job.wait.mux" || proto.WriteFrame(conn, okReply(map[string]any{"max_jobs": 2})) != nil {
+			t.Errorf("bad first op %v", first)
+			return
+		}
+		for {
+			var wait map[string]any
+			if proto.ReadFrame(conn, &wait) != nil {
+				return
+			}
+			reply, ok := answer(Str(wait["job"]), NumInt(wait["seen_revision"]))
+			if !ok {
+				select { // the restart drops this stream and every wait on it
+				case <-restarted:
+				case <-done:
+				}
+				return
+			}
+			proto.WriteFrame(conn, okReply(map[string]any{"id": wait["id"], "job": reply}))
+		}
+	})
+	t.Cleanup(stop)
+
+	results := make(chan error, followers)
+	for _, job := range jobs {
+		go func() {
+			final, err := Follow(b, "proj", job, true)
+			if err == nil && (NumInt(final["revision"]) != terminalAt || !Truthy(final["terminal"])) {
+				err = fmt.Errorf("%s ended at %v", job, final)
+			}
+			results <- err
+		}()
+	}
+	for range jobs {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Until(deadline)):
+			t.Fatal("followers did not finish after the restart")
+		}
+	}
+	drawMu.Lock()
+	defer drawMu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
+	var leads, normals int
+	for _, w := range windows {
+		switch w {
+		case leadMS * time.Millisecond:
+			leads++
+		case windowMS * time.Millisecond:
+			normals++
+		default:
+			t.Errorf("a reconnect drew over %s; want client.follow_reconnect_window_ms %d ms or its lead %d ms", w, windowMS, leadMS)
+		}
+	}
+	if leads != 1 || normals != followers-1 {
+		t.Fatalf("reconnect windows %v: want one lead (%d ms) and %d over the window (%d ms)", windows, leadMS, followers-1, windowMS)
+	}
+	var first, last time.Time
+	for _, job := range jobs[1:] {
+		at := arrivals[job]
+		if first.IsZero() || at.Before(first) {
+			first = at
+		}
+		if at.After(last) {
+			last = at
+		}
+	}
+	spread := last.Sub(first)
+	t.Logf("restart at %s; %d followers back over %s; %d door bridges", restartAt.Format("15:04:05.000"), followers, spread, bridges.Load())
+	if spread < windowMS*time.Millisecond/3 {
+		t.Fatalf("followers came back within %s of each other; want them spread over the %d ms window", spread, windowMS)
+	}
+	if got := bridges.Load(); got != 2*followers {
+		t.Fatalf("%d followers through one restart opened %d door bridges; want %d, one stream each before and after", followers, got, 2*followers)
+	}
+}
+
+func okReply(fields map[string]any) map[string]any {
+	out := map[string]any{"ok": true}
+	for k, v := range fields {
+		out[k] = v
+	}
+	return out
+}
+
+// jobDoc is a job.wait job document in state, with fields over it; SUCCEEDED carries exit_code 0.
+func jobDoc(state string, fields map[string]any) map[string]any {
+	doc := map[string]any{"job_id": "job_test", "state": state, "node": "node_test", "revision": 1, "terminal": false}
+	if state == "SUCCEEDED" {
+		doc["exit_code"] = 0
+	}
+	for k, v := range fields {
+		doc[k] = v
+	}
+	return doc
+}
+
+// This binary stands in for ssh in the gateway tests, and for fabclient under the carrier's own words.
+func TestMain(m *testing.M) {
+	if os.Getenv("FABC_FAKE_SSH") != "" {
+		os.Exit(fakeSSH(os.Args[1:]))
+	}
+	if len(os.Args) == 3 && os.Args[1] == WaitCarrierVerb { // fabclient's carrier arm (go/client/cmd/fabclient/main.go)
+		os.Exit(ServeWaitCarrier(os.Args[2], os.Stdin))
+	}
+	os.Exit(m.Run())
+}
+
+func (d *fakeDoor) lines(t *testing.T, word string) []string {
+	t.Helper()
+	data, err := os.ReadFile(d.log)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, line := range strings.Split(string(bytes.TrimSpace(data)), "\n") {
+		if strings.HasPrefix(line, word+" ") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
 // TestWaitMuxFollowRidesThroughAFullFabd: a follow's job.wait on the wait mux reads fabd refusing it as full
 // (connectionsFull) as no answer, as CallFollowing's legacy read does, and asks again within
 // client.follow_patience_s, whether the refusal answers the hello or a member wait (the per-principal count); the
@@ -591,6 +785,7 @@ func TestWaitMuxFollowRidesThroughAFullFabd(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newFakeDoor(t, nil).binding
+			t.Cleanup(SetReconnectDraw(func(time.Duration) time.Duration { return time.Millisecond }))
 			if err := b.EnableWaitMux("proj"); err != nil {
 				t.Fatal(err)
 			}
@@ -711,97 +906,4 @@ func TestSharedChannelEndedBeforeHello(t *testing.T) {
 	if stops := door.lines(t, "stop"); len(stops) != 2 {
 		t.Fatalf("want each full master retired once, got %v", stops)
 	}
-}
-
-// TestWaitMuxLossForgetsOnlyItsOwnAddress: a wait-mux stream that drops from an old address must not forget the address
-// another caller has moved to.
-func TestWaitMuxLossForgetsOnlyItsOwnAddress(t *testing.T) {
-	t.Cleanup(func(d []time.Duration) func() { return func() { retryDelays = d } }(retryDelays))
-	retryDelays = []time.Duration{time.Millisecond}
-	d := newFakeDoor(t, map[string]any{"hosts": []string{"one.example", "two.example"}})
-	was := ending.Swap(false)
-	t.Cleanup(func() { ending.Store(was) })
-	door := d.binding.Gateway
-	t.Cleanup(func() { forgetHost(door) })
-	var bridges atomic.Int32
-	heldAtReconnect := make(chan string, 1)
-	t.Cleanup(serveFollowerPeer(t, time.Now().Add(8*time.Second), &bridges, func(conn net.Conn, done <-chan struct{}) {
-		n := bridges.Load()
-		if n == 2 {
-			select {
-			case heldAtReconnect <- heldHost(door):
-			default:
-			}
-		}
-		if !openFollowerFixture(t, conn) {
-			return
-		}
-		var doc map[string]any
-		if proto.ReadFrame(conn, &doc) != nil {
-			return
-		}
-		if n == 1 {
-			holdHost(door, "two.example") // another caller moved to two.example while this stream rode one.example
-			return                        // cut the stream on one.example
-		}
-		proto.WriteFrame(conn, okReply(map[string]any{"id": doc["id"], "job": map[string]any{"revision": 2}}))
-	}))
-	b := *d.binding
-	if err := b.EnableWaitMux("proj"); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(b.CloseWaitMux)
-	if _, err := CallFollowingContext(context.Background(), &b, fixtureWait("job_aaaaaaaaaaaaaaaaaaaaaaaa", 1)); err != nil {
-		t.Fatalf("follow across stream loss: %v", err)
-	}
-	if got := <-heldAtReconnect; got != "two.example" {
-		t.Fatalf("remembered at reconnect = %q, want two.example (stream loss on one.example wiped it)", got)
-	}
-}
-
-// TestWaitMuxRetireMasterLeavesGoneAndReplacedSocketsAlone: retireMaster must not stop a gone socket or unlink a fresh
-// socket that replaced the old master while ssh -O stop was running.
-func TestWaitMuxRetireMasterLeavesGoneAndReplacedSocketsAlone(t *testing.T) {
-	d := newFakeDoor(t, nil)
-	path := controlPath(d.binding.Gateway)
-	ln1, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	was, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln1.Close()
-	retireMaster(path, was)
-	if stops := d.lines(t, "stop"); len(stops) != 0 {
-		t.Fatalf("retireMaster ran stop on a gone socket: %v", stops)
-	}
-	ln2, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln2.SetUnlinkOnClose(false)
-	defer ln2.Close()
-	was2, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	swap := filepath.Join(t.TempDir(), "swap-ssh")
-	script := "#!/bin/sh\nrm -f " + path + "\npython3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)' " + path + "\n"
-	if err := os.WriteFile(swap, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	savedSSH := sshPath
-	sshPath = swap
-	t.Cleanup(func() { sshPath = savedSSH })
-	retireMaster(path, was2)
-	st, err := os.Lstat(path)
-	if err != nil {
-		t.Fatalf("fresh socket created during stop was unlinked: %v", err)
-	}
-	if os.SameFile(st, was2) {
-		t.Fatal("test setup failed: socket was not replaced")
-	}
-	os.Remove(path)
 }

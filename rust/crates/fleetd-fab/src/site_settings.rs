@@ -13,9 +13,14 @@ use std::collections::BTreeMap;
 pub const FILE_REL: &str = "_global/settings.json";
 /// The names fabd's own settings go by there; every other key of the file is a client's or the land door's.
 const OWN: &[&str] = &["placement.", "job.", "node.", "fabd."];
+const OWN_OTHER: &[&str] = &["fab.", "disk.", "artifact.", "client.", "ci.", "read."];
 
-/// Whether fabd takes `key` from the file: its own, and none the fab node door writes from a fleet setting.
-pub fn takes(key: &str) -> bool { OWN.iter().any(|p| key.starts_with(p)) && crate::fabd_node::door_setting(key).is_none() }
+/// Whether fabd takes `key` from the file: its own by name, by prefix, or because config.set reads it live, and none the
+/// fab node door writes from a fleet setting.
+pub fn takes(key: &str) -> bool {
+    (OWN.iter().chain(OWN_OTHER).any(|p| key.starts_with(p)) || crate::server::RpcDispatcher::reads_live(key) == Some(true))
+        && crate::fabd_node::door_setting(key).is_none()
+}
 
 fn shipped_fab_words(key: &str) -> Option<Vec<String>> {
     let catalog = fleetd_infra::json::compiled_in(fleetd_infra::tree_text!(include_str!(

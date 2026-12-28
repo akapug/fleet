@@ -43,7 +43,7 @@ const ID_MAX_BYTES: usize = 256;
 const MAX_JSON_ITEMS: usize = 4096;
 const STDIN_WINDOW: &str = "argv.stdin_body_window_ms";
 const READ_BUDGET: &str = "chat.read_budget_bytes";
-const MISS_KIN_WORDS: &str = "store.miss_kin_words";
+const MISS_KIN_WORDS_DEFAULT: usize = 5;
 
 const RESOLVE_CAP: usize = 4;
 const NO_MATCH: &str = "fleet store resolve: no JIT match (salience law — generic-only matches never fire); try `fleet store get <id>` for direct lookup\n";
@@ -806,7 +806,8 @@ impl ResolveDuty {
                     .iter()
                     .any(|f| matches!(*f, "--set" | "--clear"))
             {
-                let (out, err, rc) = cmd_gloss_write(&self.state_root, &tail, project, now);
+                let (out, err, rc) =
+                    cmd_gloss_write(&self.state_root, &tail, project, actor, is_owner, now);
                 return Ok(answer(&out, &format!("{scope_err}{err}"), rc));
             }
         }
@@ -834,7 +835,7 @@ impl ResolveDuty {
                 "lint" => cmd_lint(&self.state_root, project, now),
                 "doctor" => cmd_doctor(&self.state_root, project, ns.has("--fix")),
                 "miss" => {
-                    let floor = self.int_setting(MISS_KIN_WORDS, 5, now);
+                    let floor = MISS_KIN_WORDS_DEFAULT;
                     cmd_miss(
                         &self.state_root,
                         &self.settings,

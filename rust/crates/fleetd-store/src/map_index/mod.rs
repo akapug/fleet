@@ -45,6 +45,48 @@ use wordindex::WORD_CHARS;
 /// `fleetd-console`'s map page prints each source's header line through the crate root.
 pub use render::header;
 
+pub(super) const MAP_CAP_STORE: usize = 5;
+pub(super) const MAP_CAP_TASKS: usize = 6;
+pub(super) const MAP_CAP_JOURNALS: usize = 5;
+pub(super) const MAP_CAP_DOCS: usize = 4;
+pub(super) const MAP_CAP_CHAT: usize = 4;
+pub(super) const MAP_CAP_CV: usize = 3;
+pub(super) const MAP_CAP_VERBS: usize = 4;
+pub(super) const MAP_CAP_COMMITS: usize = 4;
+const MAP_COMMITS_MAX_INDEX: usize = 20_000;
+const MAP_COVERAGE_SLOP: usize = 1;
+const MAP_COVERAGE_STRICT_MAX: usize = 2;
+pub(super) const MAP_CV_LIMIT: usize = 10;
+pub(super) const MAP_CV_MAX_INFLIGHT: usize = 4;
+const MAP_GIST_CHARS: usize = 60;
+pub(super) const MAP_MD_PARSE_FACTOR: usize = 3;
+pub(super) const MAP_TRAILHEAD_EACH: usize = 3;
+pub(super) const MAP_TRAILHEAD_LINES: usize = 24;
+pub(super) const MAP_PARSE_CAP_BYTES: u64 = 4_194_304;
+const MAP_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "what", "where", "when", "how", "did", "does", "was", "were", "are", "is",
+    "of", "to", "in", "on", "we", "our", "it", "this", "that", "a", "an", "or", "be", "do", "have", "has",
+    "any", "about", "should", "would", "could", "think", "please", "make", "sure", "just", "like", "want",
+    "need", "really", "also", "then", "them", "they", "there", "their", "every", "everything", "something",
+    "because", "which", "while", "into", "from", "your", "you", "can", "will", "not", "but", "all", "one",
+    "get", "see", "now", "let", "its", "been", "more", "some", "than", "only", "very", "much", "such", "i",
+    "me", "my", "us", "so", "if", "as", "at", "by", "up", "out", "no", "yes", "ok",
+];
+
+pub(super) fn map_source_cap(source: &str) -> usize {
+    match source {
+        "store" => MAP_CAP_STORE,
+        "tasks" => MAP_CAP_TASKS,
+        "journals" => MAP_CAP_JOURNALS,
+        "docs" => MAP_CAP_DOCS,
+        "chat" => MAP_CAP_CHAT,
+        "cv" => MAP_CAP_CV,
+        "verbs" => MAP_CAP_VERBS,
+        "commits" => MAP_CAP_COMMITS,
+        _ => 4,
+    }
+}
+
 /// A whole task row as the routed union holds it; every field the fold reads is a scalar or an array of objects.
 pub(super) type TaskValue = JsonMap<String, JsonValue>;
 
@@ -379,6 +421,7 @@ pub struct StatSig {
 }
 
 impl StatSig {
+/// own-stamp: a saturating ns fold of the identity for the map index
     fn of(meta: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         let at = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
@@ -572,7 +615,7 @@ impl MapIndex {
     }
 
     fn stopwords(&self) -> HashSet<String> {
-        self.words_setting("map.stopwords").into_iter().collect()
+        MAP_STOPWORDS.iter().map(|s| (*s).to_string()).collect()
     }
 
     // -- registry & paths ------------------------------------------------
@@ -718,8 +761,10 @@ impl MapIndex {
             faults.insert("tasks".to_string(), e);
         }
         let crepos = self.commit_repos();
-        let days = self.float_setting("map.commits_days");
-        let cap = self.int_setting("map.commits_max_index");
+        /// Days of git commit history indexed by the map.
+        const MAP_COMMITS_DAYS: f64 = 14.0;
+        let days = MAP_COMMITS_DAYS;
+        let cap = MAP_COMMITS_MAX_INDEX;
         if let Err(e) = self.commits.refresh(&crepos, days, cap) {
             faults.insert("commits".to_string(), e);
         }
@@ -780,7 +825,7 @@ impl MapIndex {
 
     /// Trigger a background refresh when stale; wait only on the first build when `wait == true`.
     pub fn current(self: &Arc<Self>, wait: bool, budget_s: Option<f64>) -> bool {
-        let refresh_s = self.float_setting("map.refresh_s");
+        let refresh_s = 30.0;
         let (built, start_now) = {
             let mut st = relock(&self.refresh_state);
             let stale = match st.refreshed {
@@ -853,7 +898,7 @@ impl MapIndex {
     // -- hit & gist helpers ----------------------------------------------
 
     fn gist(&self, text: &str) -> String {
-        let n = self.int_setting("map.gist_chars");
+        let n = MAP_GIST_CHARS;
         let cleaned = launder(text);
         let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
         if collapsed.chars().count() <= n {
@@ -889,8 +934,8 @@ impl MapIndex {
     }
 
     fn floor(&self, terms: &[String]) -> usize {
-        let strict = self.int_setting("map.coverage_strict_max");
-        let slop = self.int_setting("map.coverage_slop");
+        let strict = MAP_COVERAGE_STRICT_MAX;
+        let slop = MAP_COVERAGE_SLOP;
         if terms.len() <= strict {
             terms.len()
         } else {

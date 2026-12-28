@@ -204,10 +204,6 @@ impl TrashPlan {
         TrashPlan { only: Some(room), ..TrashPlan::default() }
     }
 
-    pub fn bound(&self, settings: &Settings) -> Result<Value, String> {
-        self.bound_with(settings, &TrashBoundOpts::default())
-    }
-
     pub fn bound_with(&self, settings: &Settings, opts: &TrashBoundOpts) -> Result<Value, String> {
         trash_bound_with(settings, &self.sources, opts)
     }
@@ -248,6 +244,9 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
     let standalone = step.as_ref().is_none_or(|s| s.only.is_some());
     let forecast = step.unwrap_or(&mut single);
     let only = forecast.only.clone();
+    if let (true, None, Some(rooms)) = (apply, &only, &lane_opt) {
+        for path in crate::gone::over(rooms, settings.retire.gone_room_h, now_s) { crate::gone::take(&path); }
+    }
     let grants_ref = forecast.grants.get_or_insert_with(|| Book::open(state_root, settings).read().ok()).as_ref();
     let Plan { mut rooms, judged, max_deferred, storage_checked } = plan(state_root, repo, settings, &gc, now_s, trunk.as_deref(), common.as_deref(), grants_ref, apply, only.as_deref())?;
     if let Some(only) = only.as_deref() {
@@ -540,6 +539,23 @@ struct MoveChecks<'a> {
     at_aside: &'a dyn Fn(&Path) -> Result<(), String>,
 }
 
+/// Move git's record of a room whose folder is gone into the trash, as a gc pass does; answers where it went.
+// writes: ~/.trash, for a lane whose folder is gone; asked fab work claim, fab work release
+pub(crate) fn record_aside(admin: &Path, room: &str, root: &Path, settings: &Settings) -> Result<PathBuf, String> {
+    let trash = trash_root(&settings.gc_trash_dir)?;
+    create_dir_0700(&trash.dir).map_err(|e| format!("the trash root did not create ({e})"))?;
+    let name = admin.file_name().map_or_else(|| "room".to_owned(), |n| n.to_string_lossy().into_owned());
+    let now_s = crate::clock::now() as i64;
+    let dest = reserve_stamp(&trash.dir, &format!("{name}-record"), now_s).map_err(|e| format!("the trash stamp did not create ({e})"))?;
+    move_entry(admin, &dest.join("admin"), None).map_err(|e| {
+        let _ = std::fs::remove_dir(&dest);
+        format!("git's record of it did not move to the trash ({e})")
+    })?;
+    let _ = std::fs::write(dest.join("collect.json"), json!({"room": room, "repo": root.display().to_string(), "collected_at": now_s,
+        "why": "its folder was gone", "record_only": true}).to_string());
+    Ok(dest.join("admin"))
+}
+
 /// Move one collected room (or gone room's registry record) into the trash, keeping its branch.
 /// A same-mount move is a rename; a victim whose trash sits on another mount (a `/tmp` room,
 /// `trash.copy_out_fstypes`) is copied, verified complete, and only then removed — never deleted.
@@ -589,6 +605,7 @@ fn collect(room: &Room, root: &Path, trash: &Trash, settings: &Settings, mount_t
     // The manifest lands before the outcome is reported: a verified copy whose source would not
     // fully remove is still a collected room — the residue is named, never lost to "move failed".
     let _ = std::fs::write(dest.join("collect.json"), record.to_string());
+    if !record_only { crate::gone::leave(root, &room.path, settings.retire.gone_room_h); }
     let tag = if record_only { "record " } else { "" };
     let why = if kept.is_empty() { String::new() } else { format!("; not removed: {kept}") };
     Ok(match residue {
@@ -703,17 +720,6 @@ static LAND_READER: std::sync::RwLock<Option<LandReader>> = std::sync::RwLock::n
 pub fn bind_land_reader(reader: LandReader) {
     *LAND_READER.write().unwrap_or_else(|e| e.into_inner()) = Some(reader);
 }
-
-// The fixture land-record reader the tests bind lives under tests/, where it does not ship: the include gates it on
-// `test` or the `test-support` feature the tests' dev-dependency turns on (fleetd-infra's tests/support/ pattern).
-#[cfg(any(test, feature = "test-support"))]
-#[path = "../tests/support/landdoc.rs"]
-#[doc(hidden)]
-mod landdoc_fixture;
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub use landdoc_fixture::{land_doc_file_reader, land_doc_fixture, land_doc_write};
 
 fn land_doc(settings: &Settings) -> std::sync::Arc<LandDoc> {
     let reader = LAND_READER.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -832,7 +838,7 @@ fn ended_by_landing(room: &Path, admin: &Path, common: &Path, root: &Path, trunk
 /// opened again, keeps its lease.
 fn drop_ended(state_root: &Path, settings: &Settings, room: &Path, (res, grant): &Ended) -> Result<(), String> {
     Book::open(state_root, settings).change(|g: &mut Grants| {
-        let same = !room.exists() && g.live(res) == Some(grant);
+        let same = crate::gone::went(room) && g.live(res) == Some(grant);
         if same { g.rows.remove(res); }
         Ok::<((), bool), String>(((), same))
     })
@@ -1967,7 +1973,7 @@ fn plan(
 
     match &lane {
         Ok(lane_dir) => match std::fs::read_dir(lane_dir) {
-            Ok(entries) => for path in entries.flatten().map(|e| e.path()).filter(|p| asked(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())) {
+            Ok(entries) => for path in entries.flatten().map(|e| e.path()).filter(|p| asked(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) && !crate::gone::is(p)) {
                 if let Some(why) = room_admin(&path).and_then(|a| admin_branch(&a, settings)).and_then(|b| seat_home(&b, settings)) {
                     rooms.push(keep(path, why, Scope::Lane));
                     continue;
@@ -3829,7 +3835,7 @@ mod hardening_w3_tests {
         fs::write(
             state_root.join("settings.json"),
             json!({
-                "work.gc_trash_dir": trash.to_string_lossy(),
+                "work.gone_room_h": 0, "work.gc_trash_dir": trash.to_string_lossy(),
                 "work.gc_per_pass": 32,
                 "work.gc_landed_idle_s": 3_600,
                 "work.gc_idle_s": 3 * 86_400,
@@ -4112,7 +4118,7 @@ mod hardening_w3_tests {
         fs::write(
             state.join("settings.json"),
             json!({
-                "work.gc_trash_dir": trash.to_string_lossy(),
+                "work.gone_room_h": 0, "work.gc_trash_dir": trash.to_string_lossy(),
                 "work.gc_per_pass": 32,
                 "work.gc_landed_idle_s": 0,
                 "work.gc_idle_s": 0,
@@ -4291,7 +4297,7 @@ mod hardening_w3_tests {
         fs::write(
             state_root.join("settings.json"),
             json!({
-                "work.gc_trash_dir": trash.to_string_lossy(),
+                "work.gone_room_h": 0, "work.gc_trash_dir": trash.to_string_lossy(),
                 "work.gc_per_pass": TEST_PER_PASS,
                 "work.gc_landed_idle_s": TEST_LANDED_IDLE_S,
                 "work.gc_idle_s": TEST_IDLE_DAYS * TEST_DAY_S,
@@ -4493,7 +4499,7 @@ mod hardening_w3_tests {
             fs::write(
                 state_root.join("settings.json"),
                 json!({
-                    "work.gc_trash_dir": trash.to_string_lossy(),
+                    "work.gone_room_h": 0, "work.gc_trash_dir": trash.to_string_lossy(),
                     "work.gc_per_pass": 32,
                     "work.gc_landed_idle_s": 3_600,
                     "work.gc_idle_s": 3 * 86_400,
@@ -4570,7 +4576,7 @@ mod hardening_w3_tests {
         git(&["init", "-q", "-b", "main"]);
         git(&["commit", "-q", "--allow-empty", "-m", "trunk"]);
         git(&["worktree", "add", "-q", "--detach", room.to_str().unwrap(), "main"]);
-        fs::write(state.join("settings.json"), json!({"work.gc_trash_dir": dir.join("trash"), "trash.mount_dir": ""}).to_string()).unwrap();
+        fs::write(state.join("settings.json"), json!({"work.gone_room_h": 0, "work.gc_trash_dir": dir.join("trash"), "trash.mount_dir": ""}).to_string()).unwrap();
         let settings = Settings::load(&state).unwrap();
         let made = now_unix();
         // -> whether a dry pass that long after the checkout was made would take it, and what it says.

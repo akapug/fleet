@@ -6,7 +6,7 @@
 //! and its last commit is safe elsewhere: on the trunk, or on the remote branch of its own name.
 //!
 //! A lane whose lease ended is in no ledger, but its branch still records who held it (`fabLeaseHolder`). Pushed, not on the
-//! trunk and untouched for `stalled_lanes.idle_hours`, it is named to that seat too: nothing else would ask for it again.
+//! trunk and untouched for the stalled-lane idle window, it is named to that seat too: nothing else would ask for it again.
 
 use super::{refused, release_lane, Opts, Panes, Stop, BUSY};
 use crate::custody::Book;
@@ -74,6 +74,7 @@ struct Held {
     old: Vec<Lane>,
     /// Pushed lanes of an ended lease that are not on the trunk, by name.
     stalled: Vec<(f64, String)>,
+    not_old: BTreeMap<String, String>,
 }
 
 /// Every seat's lanes, or `only` one's, and why a checkout did not answer.
@@ -123,9 +124,18 @@ fn held(tasks_root: &Path, book: &Book, settings: &Settings, only: Option<&str>)
         for (lane, seat, lease, since) in lanes {
             let grew = std::fs::metadata(logs.join(lane)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
             // A branch whose log does not read may have moved a moment ago.
-            let Some(moved) = grew.map(|t| t.as_secs_f64().max(since)).filter(|at| *at <= before) else { continue };
-            if landed.contains(lane) || pushed.contains(lane) {
-                let row = Lane { name: lane.to_owned(), root: root.clone(), lease: lease.to_owned(), landed: landed.contains(lane), moved };
+            let moved = grew.map(|t| t.as_secs_f64().max(since));
+            let why = match moved {
+                None => Some("its branch log did not read, so its age is UNKNOWN".to_owned()),
+                Some(at) if at > before => Some(format!("it moved {:.1} h ago, inside work.old_lane_h {} h", (grants.now - at) / 3600.0, settings.old_lane_h)),
+                Some(_) if !landed.contains(lane) && !pushed.contains(lane) => Some("it is neither landed on the trunk nor pushed to a remote".to_owned()),
+                // Old: it is given back, and there is nothing to say.
+                Some(_) => None,
+            };
+            let row = Lane { name: lane.to_owned(), root: root.clone(), lease: lease.to_owned(), landed: landed.contains(lane), moved: moved.unwrap_or_default() };
+            if let Some(why) = why {
+                seats.entry(seat.to_owned()).or_default().not_old.insert(lane.to_owned(), why);
+            } else {
                 seats.entry(seat.to_owned()).or_default().old.push(row);
             }
         }
@@ -326,10 +336,12 @@ pub(super) fn release(tasks: &crate::Tasks, settings: &Settings, opts: &Opts, po
     let seat = super::actor("release", opts, caller)?;
     let book = &Book::open(tasks.root(), settings);
     let (mut seats, unread) = held(tasks.root(), book, settings, Some(seat))?;
-    let old = seats.remove(seat).unwrap_or_default().old;
+    let mut own = seats.remove(seat).unwrap_or_default();
+    let old = std::mem::take(&mut own.old);
+    let not_old = std::mem::take(&mut own.not_old);
     let mut lines: Vec<String> = unread.into_iter().map(|why| format!("fab work: UNKNOWN, not looked at: {why}")).collect();
     lines.extend(pos.iter().filter(|p| !old.iter().any(|l| l.name == **p)).map(|p| {
-        format!("fab work: lane/{p} is not an old lane of yours (landed or pushed, and untouched for work.old_lane_h {} h); it stays", settings.old_lane_h)
+        format!("fab work: lane/{p} is not an old lane of yours: {}; it stays", not_old.get(p.as_str()).map(String::as_str).unwrap_or("you hold no live lease on it"))
     }));
     let (started, mut left) = (Instant::now(), 0);
     for lane in old.iter().filter(|l| pos.is_empty() || pos.contains(&l.name)) {
@@ -354,7 +366,10 @@ pub(super) fn release(tasks: &crate::Tasks, settings: &Settings, opts: &Opts, po
         lines.push(format!("fab work: {left} more: run it again"));
     }
     if lines.is_empty() {
-        lines.push("fab work: you hold no old lane".into());
+        // "you hold no old lane" was read as "you hold no lane".
+        lines.push(if own.leases == 0 { "fab work: you hold no lane".into() } else {
+            format!("fab work: none of your {} lanes is old (landed or pushed, and untouched for {} h); nothing released. fab work list shows them, fab work release LANE --lease ID gives one back now", own.leases, settings.old_lane_h)
+        });
     }
     Ok(lines)
 }

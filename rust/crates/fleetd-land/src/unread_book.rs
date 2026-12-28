@@ -21,12 +21,13 @@ const UNREAD_ROWS_CACHE_CAP: usize = 16;
 #[derive(Default)]
 struct CachedUnreadRows {
     rows: Vec<Row>,
+    lines: usize,
     whole_len: u64,
 }
 
 impl CachedUnreadRows {
     fn approx_bytes(&self) -> u64 {
-        std::mem::size_of::<Self>() as u64 + (self.rows.capacity() * std::mem::size_of::<Row>()) as u64
+        std::mem::size_of::<Self>() as u64 + (self.rows.capacity() * std::mem::size_of::<Row>()) as u64 + self.rows.iter().map(Row::text_bytes).sum::<u64>()
     }
 }
 
@@ -196,8 +197,8 @@ fn rows_of(path: &Path) -> Result<(Vec<Row>, u64), Fault> {
     unread_rows_cache().read(
         path,
         |file, read_to, state| {
-            let mut line_no = state.rows.len();
-            scan_unread_rows(path, file, read_to, &mut line_no, |row| state.rows.push(row))?;
+            scan_unread_rows(path, file, read_to, &mut state.lines, |row| state.rows.push(row))?;
+            unread::drop_spent(&mut state.rows);
             state.whole_len = *read_to;
             Ok(())
         },
@@ -241,8 +242,15 @@ fn held(log: &Path) -> Result<Held, Fault> {
     let said = log.with_extension("said.jsonl");
     let (said_to, heard): (Vec<Row>, Vec<Row>) = whole_rows(&said)?.into_iter().partition(|r| matches!(r, Row::ReadTo { .. }));
     rows.extend(heard);
-    // Without an engine there is no log: nobody has anything in hand then.
-    let entries = if log.is_file() { unread_log_entries(log)? } else { Vec::new() };
+    // Without an engine there is no log: nobody has anything in hand then. The tip a change was asked
+    // with stands only in the lifecycle rows, which the count joins to the landing: they are merged in
+    // by sequence so the log it walks stays one order.
+    let mut entries = if log.is_file() { unread_log_entries(log)? } else { Vec::new() };
+    if log.is_file() {
+        let asked = crate::heads::with_lifecycle(log, true, |rows| rows.iter().filter(|e| matches!(e.event, Event::Asked(_))).cloned().collect::<Vec<_>>())?;
+        entries.extend(asked);
+        entries.sort_by_key(|e| e.seq);
+    }
     Ok((rows, said_to, said, entries))
 }
 
@@ -344,15 +352,42 @@ impl<'a> Book<'a> {
         }
     }
 
-    /// The one unread change whose id, or that of one of its commits, starts so.
+    /// The one change on main whose id, or that of one of its commits, starts so: every landing of the project,
+    /// read or not, drawn or not. found, clean and fix take any change on main; the sample decides only who is asked.
     pub fn named(&self, name: &str) -> Result<Change, Fault> {
         let fits = |id: &Oid| name.len() >= 7 && id.as_str().starts_with(name);
         let mut found: Vec<Change> = self.count.unread.iter().filter(|c| fits(&c.id) || c.commits.iter().any(fits)).cloned().collect();
+        if found.is_empty() {
+            let of_landing = |l: &crate::unread::Landing| Change {
+                id: l.id.clone(),
+                came_ms: l.came_ms,
+                seat: l.seat.clone(),
+                subject: l.subject.clone(),
+                commits: l.commits.clone(),
+                lines: 0,
+                dangers: l.dangers.clone(),
+                rank: l.rank,
+                engine: false,
+                held: None,
+            };
+            found = self.count.landings.iter().filter(|l| fits(&l.id) || l.commits.iter().any(fits)).map(of_landing).collect();
+        }
         match found.len() {
             1 => Ok(found.remove(0)),
-            0 => Err(Fault(format!("{name} names no unread change (at least 7 signs of its id). Next: fleet-land unread PROJECT"))),
-            n => Err(Fault(format!("{name} fits {n} unread changes: {}. Next: name the one that is meant", found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ")))),
+            0 => Err(Fault(self.went_out(name).unwrap_or_else(|| format!("{name} names no change of main (at least 7 signs of its id). Next: fleet land where {name}")))),
+            n => Err(Fault(format!("{name} fits {n} changes: {}. Next: name the one that is meant", found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ")))),
         }
+    }
+
+    /// What is said of a change that went out of main: no reading is owed of it any more, and by which commit it went.
+    fn went_out(&self, name: &str) -> Option<String> {
+        let full = self.commit(name).ok().filter(|_| name.len() >= 7)?;
+        let after = self.git(&["rev-list", "--topo-order", "--reverse", "--ancestry-path", &format!("{}..{}", full.as_str(), self.s.main)], None).ok()?;
+        let landings: Vec<_> = self.log.iter().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None }).collect();
+        let (at, landed) = std::iter::once(full.as_str()).chain(after.lines()).find_map(|c| landings.iter().enumerate().find(|(_, l)| l.place.commit.as_str() == c))?;
+        let out = landings[at..].iter().find(|l| landed.undoes.is_none() && l.undoes.as_ref() == Some(&landed.change))?;
+        Some(format!("{name} is not on main: {} was taken out by {}, so no reading of it is owed. Once it lands again it is read as that landing. Next: fleet land where {name}",
+            landed.change.0, &out.place.commit.as_str()[..12]))
     }
 
     /// The full id of a commit this clone has. A name it does not hold says WHICH of the two commits that is: `--quiet`
@@ -767,7 +802,13 @@ mod tests {
         let mut room = String::new();
         let rows: Vec<Row> = lines.iter().filter_map(|l| heard(l, &mut room).map(Row::Said)).collect();
         let (a, e) = (tip('a'), tip('e'));
-        assert_eq!(unread::bare_reads(&rows), HashSet::from([("bare", a.as_str()), ("far", e.as_str())]), "{rows:?}");
+        let bare = HashSet::from([("bare", a.as_str()), ("far", e.as_str())]);
+        assert_eq!(unread::bare_reads(&rows), bare, "{rows:?}");
+        // A day later what is held of them still gives that answer: only the row that was too far from its line is let go.
+        let mut left = rows.clone();
+        left.extend(heard(&row("other", "2026-01-02T10:00:00Z", &format!("{}: main.go:4 leaks", tip('f'))), &mut room).map(Row::Said));
+        unread::drop_spent(&mut left);
+        assert_eq!((unread::bare_reads(&left), left.len()), (bare, rows.len()), "{left:?}");
     }
 
     // danger: false-green: unread_book fails to decode catalog-indexed Landed/Listed or PassedBatch rows in a mixed long+short log
@@ -805,8 +846,8 @@ mod tests {
                 200,
                 vec![
                     Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "cy".into(), place: at_head(2), touched: Touched::default(), chosen: vec![test_b.clone(), test_a.clone()], asked_at_ms: 190, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None }),
-                    Event::Answered(Proof { check: Check::Test(test_a.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 }),
-                    Event::Answered(Proof { check: Check::Test(test_b.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d2".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 }),
+                    Event::Answered(Proof { check: Check::Test(test_a.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 , tests_ms: 0 }),
+                    Event::Answered(Proof { check: Check::Test(test_b.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d2".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 , tests_ms: 0 }),
                     Event::Read { tip: make_oid(12), by: "dee".into(), family: "g".into() },
                 ],
             )

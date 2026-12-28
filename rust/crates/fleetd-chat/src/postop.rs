@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// A post that does not go: its stderr text and exit code (post.py Refused, rc 2 unless named).
 #[derive(Debug)]
@@ -143,6 +143,7 @@ pub struct Poster<'a> {
     party: bool,
     read_any_lane: bool,
     helper: Option<String>,
+    helper_to: Option<String>,
 }
 
 /// The post door's pane waker: the beacon census whose waker types, and the pane side it types through.
@@ -153,7 +154,7 @@ pub(crate) type Down = Option<(String, Option<bool>, Map<String, Value>)>;
 
 impl<'a> Poster<'a> {
     pub fn new(store: &'a ChatStore, settings: &'a Settings, wake: &'a WakePlane, me: Caller) -> Self {
-        Poster { store, settings, wake, me, seats: None, down_seen: Default::default(), rows: None, pane: None, party: true, read_any_lane: false, helper: None }
+        Poster { store, settings, wake, me, seats: None, down_seen: Default::default(), rows: None, pane: None, party: true, read_any_lane: false, helper: None, helper_to: None }
     }
 
     pub fn with_helper(mut self, helper: Option<String>) -> Self {
@@ -218,7 +219,7 @@ impl<'a> Poster<'a> {
 
 const ROW_FIELDS: [&str; 24] = [
     "ts", "from", "text", "id", "addressees", "dm", "dm_display", "slot", "reply_to", "rts", "rfrom", "rtext", "display_from",
-    "meld_marker", "foreign", "tagged", "rapid", "hold_why", "relay_owner", "routed_to", "helper",
+    "meld_marker", "foreign", "tagged", "hold_why", "relay_owner", "routed_to", "helper", "helper_to",
     crate::ownerproof::FIELD, crate::modelstamp::FIELD, crate::meld::MELD_UNTIL,
 ];
 const FOREIGN_FLAGS: [(&str, &str); 4] = [
@@ -336,7 +337,7 @@ fn protect(args: &mut Words, positionals: usize) {
     let (first, end, spelled): (usize, usize, Vec<&str>) = if args.at(i) == Some("--") {
         (i + 1, args.0.len(), valued.iter().chain(bare.iter()).copied().collect())
     } else {
-        let tail: Vec<&str> = BODY_TAIL_VALUED.iter().copied().chain(["--to-integrator", crate::rowask::FLAG]).collect();
+        let tail: Vec<&str> = BODY_TAIL_VALUED.iter().copied().chain([crate::rowask::FLAG]).collect();
         let mut j = args.0.len();
         while j > i {
             if tail.contains(&args.0[j - 1].0.as_str()) {
@@ -404,14 +405,16 @@ fn dash_refusal(label: &str) -> Refused {
     ))
 }
 
-pub(crate) fn one_body(text: String, body: Option<&str>, label: &str) -> R<String> {
+/// `room` is the room the positional word named, when it named one: the ONE case where a positional word beside a piped body is not a second body.
+pub(crate) fn one_body(text: String, body: Option<&str>, label: &str, room: Option<&str>, stdin_named: bool) -> R<String> {
     let Some(body) = body else {
         if text == "-" {
             return Err(dash_refusal(label));
         }
         return Ok(text);
     };
-    if !text.is_empty() {
+    let room_named_it = stdin_named && room.is_some_and(|r| r == text.as_str());
+    if !text.is_empty() && !room_named_it {
         return Err(no(format!("fleet chat {label}: REFUSING — both a positional message and --stdin are present, and choosing either silently discards the other. Send ONE body: drop the positional text to read the pipe, or drop --stdin to use the positional form.")));
     }
     Ok(body.strip_suffix('\n').unwrap_or(body).to_string())
@@ -429,6 +432,7 @@ pub struct Parsed {
     pub require_recipient: bool,
     pub foreign: Option<Map<String, Value>>,
     pub integrator: bool,
+    pub stdin: bool,
     pub text: String,
 }
 
@@ -488,9 +492,6 @@ impl Poster<'_> {
         if !self.store.room_path(word).exists() {
             return Ok(None);
         }
-        if self.settings.text("chat.post_positional_room") == "honour" && !room_named {
-            return Ok(Some(word.to_string()));
-        }
         let q = crate::locate::py_quote(word);
         let mut refusal = format!(
             "fleet chat {label}: {} names the room #{}, and the LEADING positional word of a post is its BODY — so this command reads either as a room you meant to address or as a message that starts with that word, and NOTHING was sent.\n  name the room with its flag:  fleet chat {label} --room {q} <text...>\n  or send that word as text:    fleet chat {label} -- {q} <text...>",
@@ -543,7 +544,7 @@ impl Poster<'_> {
             out.hold_why = pop_hold_why(&mut args)?;
             out.relay_owner = pop_relay_owner(&mut args)?;
             refuse_leading_flags(&mut args, 1, &["--seat", "--hold-why", "--relay-owner"], "dm", "<seat> <text...> [--seat S]", false)?;
-            let text = one_body(args.joined(1).trim().to_string(), body, "dm")?;
+            let text = one_body(args.joined(1).trim().to_string(), body, "dm", None, out.stdin)?;
             if text.trim().is_empty() {
                 return Err(no(DM_USAGE));
             }
@@ -593,7 +594,15 @@ impl Poster<'_> {
         }
         out.basis = bases.pop();
         let escaped = args.at(0) == Some("--") && !args.0[0].1;
+        let literal = escaped && args.has("--stdin");
+        out.stdin = args.has("--stdin") && !literal;
         if !escaped {
+            if let Some(i) = args.find("--stdin") {
+                args.0.remove(i);
+            }
+        }
+        if !escaped && !literal {
+            // --body-file still refuses here: its value is a PATH, and a trailing path cannot be told from body text.
             for flag in ["--body-file", "--stdin"] {
                 if args.has(flag) {
                     return Err(no(format!("fleet chat: {flag} appeared AFTER the body began, so it would either be sent as text or silently eaten — nothing was sent. Put options before the message, or write \u{60}--\u{60} before the body to send the token literally.")));
@@ -607,7 +616,8 @@ impl Poster<'_> {
                 args.0.remove(0);
             }
         }
-        let text = one_body(args.joined(0).trim().to_string(), body, "post")?;
+        let positional = args.joined(0).trim().to_string();
+        let text = one_body(positional, body, "post", out.room.as_deref().or(out.dm.as_deref()), out.stdin)?;
         if text.trim().is_empty() {
             return Err(no(post_usage()));
         }
@@ -677,8 +687,12 @@ impl Poster<'_> {
 
     /// posttime.destination: a retired product's room lands in the room that replaced it.
     fn destination(&self, room: &str) -> String {
-        if self.settings.words("chat.retired_rooms").iter().any(|r| *r == slug(room)) {
-            self.settings.text("chat.retired_room_target")
+        /// Retired product room names redirected to the replacement room.
+        const RETIRED_ROOMS: &[&str] = &["helm"];
+        /// Target room for messages addressed to a retired product room.
+        const RETIRED_ROOM_TARGET: &str = "fleet";
+        if RETIRED_ROOMS.iter().any(|r| *r == slug(room)) {
+            RETIRED_ROOM_TARGET.to_string()
         } else {
             room.to_string()
         }
@@ -1015,7 +1029,16 @@ impl Poster<'_> {
             let r = slug(room);
             return Err(no(format!("fleet chat reply: row {shown} is in #{where_}, and --room named #{r}; a reply goes in its parent's room, where the parent's readers are. Nothing was sent.\n  reply there:  drop --room, or give --room {where_}\n  or post it unlinked in #{where_}:  fleet chat post --room {where_} <text...>")));
         }
-        let note = format!("fleet chat reply: row {shown} is in #{where_}, so the reply goes there");
+        let note = if let Some(parent_row) = parent.as_ref() {
+            let aliases: Vec<String> = roster::aliases_for(self.store, seat).into_iter().collect();
+            if crate::pending::is_ask(parent_row, &aliases) {
+                format!("fleet chat reply: row {shown} is in #{where_}, and this reply closes it")
+            } else {
+                format!("fleet chat reply: row {shown} is in #{where_}, so the reply goes there")
+            }
+        } else {
+            format!("fleet chat reply: row {shown} is in #{where_}, so the reply goes there")
+        };
         Ok((where_, fields, vec![note]))
     }
 
@@ -1041,8 +1064,8 @@ impl Poster<'_> {
         if gap {
             value.push('-');
         }
-        let cap = self.settings.usize("subaddress.label_cap");
-        let value: String = value.trim_matches(|c| matches!(c, '.' | '_' | '-')).chars().take(cap).collect();
+        const SUBADDRESS_LABEL_CAP: usize = 48;
+        let value: String = value.trim_matches(|c| matches!(c, '.' | '_' | '-')).chars().take(SUBADDRESS_LABEL_CAP).collect();
         let value = value.trim_end_matches(['.', '_', '-']).to_string();
         (!value.is_empty()).then(|| format!("{seat}/{value}"))
     }
@@ -1073,6 +1096,20 @@ impl Poster<'_> {
         Ok((text, warned))
     }
 
+    /// `Err` the refusal; `Ok` the note of a check the owner turned down (`judge.guard_modes`).
+    fn hand_back(&self, text: &str, prog: &str, owner_reply: bool, counted: bool) -> Result<Option<String>, String> {
+        use fleetd_store::settings::products::{fleet_at, guard_modes};
+        if owner_reply || is_machine(&self.me.name) {
+            return Ok(None);
+        }
+        let owners = self.owner_names();
+        if owners.iter().any(|n| n.eq_ignore_ascii_case(&self.me.name)) {
+            return Ok(None);
+        }
+        let global = self.store.fleet_global();
+        fleetd_infra::owner_wait::hand_back_at(text, &owners, prog, || guard_modes(&fleet_at(global)), global, &self.me.name, counted)
+    }
+
     /// meld.py _seal: one row the meld door builds and the client signs, with the fields a post's row has (`meld_marker`
     /// seals a turn the door's own rules marked, `tagged` the form the tag door sealed). -> {row, room, sign_hex[, note]}.
     pub(crate) fn seal(&self, room: &str, text: &str, client: Option<&Value>, marker: Option<&str>) -> R<Map<String, Value>> {
@@ -1083,14 +1120,13 @@ impl Poster<'_> {
         let seat = self.me.name.clone();
         let (text, _warned) = self.door_text(text, client, "fleet chat meld")?;
         let text = text.as_str();
+        let handed_back = self.hand_back(text, "fleet chat meld", false, false).map_err(no)?;
         // holdguard at the meld door: a SPLIT on a commit closes with an outcome block the client says to fleetd
         // (meld.block) BEFORE the row commits, so a verdict refused only at commit would leave its block heard and the
         // room reading SPLIT with no row. Refused here, nothing is handed out; commit still asks (a client that skipped
         // the door).
-        if let Some(hold_refusal) = crate::holdguard::refusal_of(text, hold_why.as_deref(), crate::holdguard::Door::Meld) {
-            crate::holdguard::counted(self.store, self.settings, &seat, crate::holdguard::Door::Meld);
-            return Err(no(hold_refusal));
-        }
+        let mut notes = crate::holdguard::judge(self.store, self.settings, &seat, text, hold_why.as_deref(), crate::holdguard::Door::Meld, false).map_err(no)?;
+        notes.extend(handed_back);
         let (rows, failed) = roster::roster_checked(self.store);
         let mut row = Map::new();
         row.insert("ts".into(), json!(now_ts()));
@@ -1130,12 +1166,17 @@ impl Poster<'_> {
         out.insert("row".into(), Value::Object(row));
         out.insert("room".into(), json!(room));
         out.insert("sign_hex".into(), json!(crypto::hex_encode(&sign)));
-        if let Some(note) = note {
-            out.insert("note".into(), json!(note));
+        notes.extend(note);
+        if !notes.is_empty() {
+            out.insert("note".into(), json!(notes.join("\n")));
         }
         Ok(out)
     }
 
+    /// Words of the owner passed on, the row quoting the same prompt of his ([`crate::ownerproof::FIELD`]), are held
+    /// for [`RELAYED_WINDOW_S`]: his front door had sent one, told him "Not sent yet, shall I?", and his yes sent it
+    /// again. Typed anew by him it is another prompt, and it goes.
+    ///
     /// A row the exact words pass is then asked about by `chat.row_ask` (rowask.rs): near-equal once, or overlong (asked
     /// once more if a rewritten answer is still over the limit, at most two asks).
     fn resend_refusal(&self, row: &Map<String, Value>, room: &str) -> Option<String> {
@@ -1154,12 +1195,13 @@ impl Poster<'_> {
         }
         let text = row.get("text").and_then(Value::as_str)?;
         let now = epoch_now();
-        let (id, at) = sent_since(&self.store.room_path(target), &self.me.name, text, row.get("reply_to"), now - window)?;
+        let relays = row.get(crate::ownerproof::FIELD);
+        let (id, at) = sent_since(&self.store.room_path(target), &self.me.name, text, row.get("reply_to"), relays, now - window, now)?;
         let place = row.get("dm").and_then(Value::as_str).map_or_else(|| format!("#{target}"), |to| format!("@{to}"));
         Some(format!(
-            "fleet chat: already sent as {id} {}s ago to {place}. The same words to the same place inside {DUP_SEND_WINDOW} ({}s) are a resend, so nothing more was sent and nothing more is needed. If a note found the first one wrong, send ONE new row that says what it corrects.",
+            "fleet chat: already sent as {id} {}s ago to {place}: it went out at {}. The same words to the same place are a resend, so nothing more was sent and nothing more is needed. If a note found the first one wrong, send ONE new row that says what it corrects.",
             (now - at).max(0.0) as i64,
-            window as i64,
+            crate::ownerclock::OwnerClock::of(self.settings).when_epoch(at as i64),
         ))
     }
 
@@ -1216,21 +1258,18 @@ impl Poster<'_> {
         }
         let mut text = got.text.clone();
         let mut to = got.dm.clone();
-        if let Some(t) = to.as_deref().filter(|t| t.contains('/')) {
-            if let Some((seat, id)) = crate::render::helper_address(t) {
-                let mine = self.helper.as_deref().is_some_and(|_| crate::names::recipient_matches(&seat, &self.me.name));
-                if !mine {
-                    return Err(no1(format!(
-                        "fleet chat: {} names the helper {} of {}, and this resident addresses no helper: nothing was sent. Tell {}, its parent passes it on by SendMessage to {}.",
-                        launder(t), launder(&id), launder(&seat), launder(&seat), launder(&id))));
-                }
-                let caller_id = self.helper.clone().unwrap_or_default();
-                let id = id.strip_prefix(&format!("{caller_id}/")).unwrap_or(&id).to_owned();
-                text = format!("@{t} {text}");
-                self.helper = Some(id);
-            } else {
-                return Err(no1(format!("fleet chat: {} names a lane slot, and lane-slot addressing is not served by this resident yet; nothing was sent.", launder(t))));
+        if let Some((addr_seat, addr_id)) = to.as_deref().filter(|t| t.contains('/')).and_then(crate::render::helper_address) {
+            let t = format!("@{addr_seat}/helper/{addr_id}");
+            if !self.helper.as_deref().is_some_and(|_| crate::names::recipient_matches(&addr_seat, &self.me.name)) {
+                return Err(no1(format!(
+                    "fleet chat: {} names the helper {} of {}, and this resident addresses no helper: nothing was sent. Tell {}, its parent passes it on by SendMessage to {}.",
+                    launder(&addr_seat), launder(&addr_id), launder(&addr_seat), launder(&addr_seat), launder(&addr_id))));
             }
+            self.helper_to = Some(addr_id);
+            text = format!("@{t} {text}");
+            to = Some(addr_seat);
+        } else if let Some(t) = to.as_deref().filter(|t| t.contains('/')) {
+            return Err(no1(format!("fleet chat: {} names a lane slot, and lane-slot addressing is not served by this resident yet; nothing was sent.", launder(t))));
         }
         let (rows, failed) = roster::roster_checked(self.store);
         if got.require_recipient {
@@ -1245,6 +1284,11 @@ impl Poster<'_> {
             validate_room_name(raw_room).map_err(no)?;
         }
         let mut room = self.destination(raw_room.strip_prefix('#').unwrap_or(raw_room));
+        let turned = if to.is_none() && !failed { fleetd_infra::pair_room::turned(&room, rows.keys()) } else { None }.map(|right| {
+            let note = format!("fleet chat: sent to {right}, the room of these two; {room} names them the other way round");
+            room = right;
+            note
+        });
         if to.is_none() {
             validate_room_name(&room).map_err(no)?;
         }
@@ -1272,10 +1316,9 @@ impl Poster<'_> {
         }
         let (expanded, mut warned) = self.door_text(&text, client, "fleet chat")?;
         text = expanded;
-        if let Some(hold_refusal) = crate::holdguard::refusal_of(&text, got.hold_why.as_deref(), crate::holdguard::Door::Post) {
-            crate::holdguard::counted(self.store, self.settings, &seat, crate::holdguard::Door::Post);
-            return Err(no(hold_refusal));
-        }
+        warned.extend(turned);
+        warned.extend(self.hand_back(&text, "fleet chat", owner_reply, false).map_err(no)?);
+        warned.extend(crate::holdguard::judge(self.store, self.settings, &seat, &text, got.hold_why.as_deref(), crate::holdguard::Door::Post, false).map_err(no)?);
         let mut before_rows: Vec<Value> = Vec::new();
         if got.reference.is_none() && !got.integrator {
             if let Some(peer) = self.asked_seat(&seat, &text, to.as_deref(), room_chosen || got.room.is_some(), &rows, failed, epoch_now()) {
@@ -1303,17 +1346,25 @@ impl Poster<'_> {
         }
         if let Some(target) = to.clone() {
             let (canon, display) = Self::resolve_against(&target, &rows).map_err(|e| no1(format!("fleet chat: {e}")))?;
-            if recipient_matches(&seat, &canon) {
+            let helper_to_helper = if recipient_matches(&seat, &canon) {
                 let Some(helper_id) = self.helper.as_deref().filter(|s| crate::delivery::valid_helper_id(s)) else {
                     return Err(no1("fleet chat: a DM to yourself would never deliver (own posts don't)"));
                 };
                 row.insert("helper".into(), json!(helper_id));
-            }
-            if let Some(refusal) = self.unknown_addressee_refusal(&canon, &rows, failed) {
-                return Err(no1(refusal));
+                self.helper_to.as_deref().filter(|s| crate::delivery::valid_helper_id(s))
+            } else {
+                None
+            };
+            if helper_to_helper.is_none() {
+                if let Some(refusal) = self.unknown_addressee_refusal(&canon, &rows, failed) {
+                    return Err(no1(refusal));
+                }
             }
             row.insert("dm".into(), json!(canon));
             row.insert("dm_display".into(), json!(display));
+            if let Some(helper_to) = helper_to_helper {
+                row.insert("helper_to".into(), json!(helper_to));
+            }
             // A DM to a resting seat is copied to its route target's own lane once it is in (`restroute::deliver`); the
             // stamp is signed with the row, so the sender is told where it went and the copy is written once.
             if let Some(lead) = self.rest_route(&canon, epoch_now()) {
@@ -1420,7 +1471,7 @@ impl Poster<'_> {
             let _ = fs::create_dir_all(parent);
         }
         let wait = fleetd_infra::time::safe_duration_secs(self.settings.number("chat.shared_lock_wait_s"));
-        let poll = Duration::from_millis(self.settings.int("chat.lock_poll_ms").max(1) as u64);
+        let poll = crate::settings::LOCK_POLL;
         fleetd_infra::fs::LockGuard::exclusive_until(&lock, Instant::now() + wait, poll)
             .map_err(|e| no(fleetd_infra::fs::lock_refusal(&lock, &e, "chat.post: operation key stayed locked; retry the same key")))
     }
@@ -1559,13 +1610,6 @@ impl Poster<'_> {
         if let Some(why) = row.get(crate::modelstamp::FIELD).and_then(|f| crate::modelstamp::commit_check(self.store, &self.me.name, text, f)) {
             return Some(why);
         }
-        if row.contains_key("rapid") {
-            // A rapid meld's line: its seal names its lead, its length is the door's, and an OPEN carries the opener/room
-            // policy and the bounds the door would have given it (rapid.py commit_check).
-            if let Some(why) = crate::meld::rapid_commit_check(self.settings, &self.owner_names(), row, room) {
-                return Some(why);
-            }
-        }
         if let Some(field) = row.get(crate::tags::FIELD) {
             if let Some(why) = crate::tags::commit_check(text, field, &self.me.name, Some(room), self) {
                 return Some(why);
@@ -1651,8 +1695,10 @@ impl Poster<'_> {
             return Some(refusal);
         }
         let door = if meld { crate::holdguard::Door::Meld } else { crate::holdguard::Door::Post };
-        if let Some(hold_refusal) = crate::holdguard::refusal_of(text, row.get("hold_why").and_then(Value::as_str), door) {
-            crate::holdguard::counted(self.store, self.settings, &self.me.name, door);
+        if let Err(refusal) = self.hand_back(text, if meld { "fleet chat meld" } else { "fleet chat" }, owner_reply, true) {
+            return Some(refusal);
+        }
+        if let Err(hold_refusal) = crate::holdguard::judge(self.store, self.settings, &self.me.name, text, row.get("hold_why").and_then(Value::as_str), door, true) {
             return Some(hold_refusal);
         }
         if meld {
@@ -1760,11 +1806,21 @@ impl Poster<'_> {
         let mut stored = row.clone();
         stored.insert("ksig".into(), json!({"v": crate::store::KSIG_VERSION, "pk": self.me.public_key_hex.to_lowercase(), "sig": signature.to_lowercase()}));
         let dm = crate::render::truthy(row.get("dm"));
-        let target = if dm {
+        let mut target = if dm {
             self.store.resolve_dm_target(room).unwrap_or_else(|_| room.to_string())
         } else {
             room.strip_prefix('#').unwrap_or(room).to_string()
         };
+        if dm && row.get("helper").and_then(Value::as_str).is_some_and(|h| !h.trim().is_empty()) {
+            if let (Some(helper_to), Some(from)) = (
+                row.get("helper_to").and_then(Value::as_str).filter(|s| !s.trim().is_empty()),
+                row.get("from").and_then(Value::as_str).filter(|s| !s.trim().is_empty()),
+            ) {
+                if !self.helper_to_alive(from, helper_to) {
+                    target = dm_room(from);
+                }
+            }
+        }
         let id = row.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let locked = self.store.room_lock(&target).map_err(|e| no(format!("chat.post: the room stayed locked and nothing was written; retry ({e})")))?;
         // The final encoded row, stamped under the lock, is checked against the room line bound before the room changes.
@@ -1815,6 +1871,9 @@ impl Poster<'_> {
         file.write_all(&line).map_err(|e| no(format!("chat.post: {e}")))?;
         if durable {
             file.sync_data().map_err(|e| no(format!("chat.post: {e}")))?;
+        }
+        if let Ok(said) = serde_json::from_slice::<crate::types::ChatRow>(&line) {
+            crate::rotate_flush::journal_posted(self.store, &target, &said);
         }
         drop(locked);
         self.touch_seen(&self.me.name);
@@ -1951,7 +2010,7 @@ impl Poster<'_> {
         if self.wake.parked(name) {
             return true;
         }
-        if self.wake.rang_within(name, now, self.settings.number("beacons.rearm_grace_s")) {
+        if self.wake.rang_within(name, now, crate::beacons::REARM_GRACE_S) {
             return false;
         }
         let down = match self.seats {
@@ -1972,6 +2031,7 @@ impl Poster<'_> {
             std::path::Path::new("/proc"),
             self.settings,
             &self.store.global_dir,
+            self.store,
         );
         verdict == crate::beacons::COVERED
     }
@@ -1988,7 +2048,7 @@ impl Poster<'_> {
         let target = live.as_deref().unwrap_or(name);
         let pane_wakes = self.pane_woken(target);
         let pane = matches!(pane_wakes, Reading::Known(true));
-        let grace = self.settings.number("beacons.rearm_grace_s");
+        let grace = crate::beacons::REARM_GRACE_S;
         let awake = |s: &str| self.wake.parked(s) || self.wake.rang_within(s, now, grace);
         if !pane && (awake(target) || (target != name && awake(name))) {
             return None;
@@ -2004,7 +2064,7 @@ impl Poster<'_> {
             down,
             ..crate::beacons::Readings::default()
         };
-        Some(crate::beacons::wake_path(target, &readings, now, std::path::Path::new("/proc"), self.settings, &self.store.global_dir))
+        Some(crate::beacons::wake_path(target, &readings, now, std::path::Path::new("/proc"), self.settings, &self.store.global_dir, self.store))
     }
 
     /// `name`'s DOWN verdict from duty 2's census, read once per answer (`SeatSide::down_verdict`, which confirms a DOWN
@@ -2020,7 +2080,9 @@ impl Poster<'_> {
         if self.beating(name, now) {
             return None;
         }
-        let posted_s = self.settings.number("chat.recipient_posted_fresh_s");
+        /// Seconds a recipient's recent room post overrules a stale DOWN verdict.
+        const RECIPIENT_POSTED_FRESH_S: f64 = 1_800.0;
+        let posted_s = RECIPIENT_POSTED_FRESH_S;
         let posted = room.filter(|_| posted_s > 0.0).and_then(|r| last_post_at(&self.store.room_path(r), name));
         if posted.is_some_and(|t| (-60.0..posted_s).contains(&(now - t))) {
             return None;
@@ -2029,7 +2091,8 @@ impl Poster<'_> {
     }
 
     pub(crate) fn beating(&self, name: &str, now: f64) -> bool {
-        let fresh_s = match self.settings.number("chat.roster_fresh_s") { v if v > 0.0 => v, _ => 120.0 };
+        const ROSTER_FRESH_S: f64 = 120.0;
+        let fresh_s = ROSTER_FRESH_S;
         let rows = roster::load_roster_shared(self.store);
         roster::last_seen(self.store, name, roster::seat_row(name, &rows)).is_some_and(|seen| (0.0..fresh_s).contains(&(now - seen)))
     }
@@ -2040,7 +2103,9 @@ impl Poster<'_> {
         let record = self.seats.map_or_else(|| crate::restroute::record_of(self.store, target), |s| s.record(target));
         let (topic, ended) = fleetd_seats::wake::rest::sleeping_expert(&record, now)?;
         let say = |s: &str, cap: usize| crate::names::clip(launder(s).replace('\t', " ").trim(), cap);
-        Some(self.settings.text("chat.asleep_expert_sender_line").replace("{seat}", &launder(target))
+        /// Notice returned to senders addressing a sleeping expert seat.
+        const ASLEEP_EXPERT_SENDER_LINE: &str = "fleet chat: addressee @{seat} is ASLEEP with its goal ended at {ended}; no post, pane or wait of its own opens it. Ask it with `fleet expert ask {topic}`. The post was written and its row waits in {seat}'s inbox.";
+        Some(ASLEEP_EXPERT_SENDER_LINE.replace("{seat}", &launder(target))
             .replace("{topic}", &launder(&topic)).replace("{ended}", &launder(&ended))
             .replace("{seat_quoted}", &say(target, 64)).replace("{topic_quoted}", &say(&topic, 64)))
     }
@@ -2058,11 +2123,17 @@ impl Poster<'_> {
                     seat = say(target, 64),
                     why = say(&why, 240)
                 );
-                Some(self.settings.text("chat.rest_unknown_sender_line").replace("{seat}", &launder(target)).replace("{reason}", &reason))
+                /// Notice returned to senders when addressee delivery hold status is unknown.
+                const REST_UNKNOWN_SENDER_LINE: &str = "fleet chat: addressee @{seat} delivery hold is UNKNOWN ({reason}), so whether its wait rings is unknown; the post was still written.";
+                Some(REST_UNKNOWN_SENDER_LINE.replace("{seat}", &launder(target)).replace("{reason}", &reason))
             }
             Reader::Read(rec) if rest::over(&rec, now) || rest::any_word(&rec) => None,
             Reader::Read(rec) if rest::answers_only(&rec) => rest::answers_words(&rec).map(|words| format!("fleet chat: addressee @{}: {words}. A row that names a commit or asks a question reaches it now, any other waits until then; the post was written.", launder(target))),
-            Reader::Read(rec) => Some(self.settings.text("chat.rest_held_sender_line").replace("{seat}", &launder(target)).replace("{reason}", &launder(&rest::phrase_named(&rec, &rest::owner_names(self.store.settings_root()))))),
+            Reader::Read(rec) => {
+                /// Notice returned to senders when addressee deliveries are held by rest.
+                const REST_HELD_SENDER_LINE: &str = "fleet chat: addressee @{seat} is {reason}: its deliveries are held and its wait will not ring until `fleet seat rest {seat} --end`; the post was still written.";
+                Some(REST_HELD_SENDER_LINE.replace("{seat}", &launder(target)).replace("{reason}", &launder(&rest::phrase_named(&rec, &rest::owner_names(self.store.settings_root())))))
+            }
         }
     }
 
@@ -2086,8 +2157,22 @@ impl Poster<'_> {
         self.rests_known(seat, now) || (!crate::look::answers_only(self.store, self.settings, target, now) && self.held_line(seat, now).is_some())
     }
 
-    /// Where a row this caller addresses to `seat` goes while `seat` rests (`restroute::target`): the seat side's record
-    /// of it (the store's register read where none is bound), and duty 2's DOWN reading, cached a candidate an answer.
+    /// Where a row this caller addresses to `seat` goes while `seat` rests (`restroute::target`): the seat side's record of it (the store's register read where none is bound), and duty 2's DOWN reading, cached a candidate an answer.
+    fn helper_to_alive(&self, seat: &str, id: &str) -> bool {
+        let Ok(Some(record)) = fleetd_seats::record::record_read(&self.store.global_dir, seat) else { return true };
+        let Some(session) = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return true };
+        let Some(dirs) = fleetd_seats::helperdoor::folders(&record, session, f64::MIN) else { return true };
+        let (flow, child) = match id.split_once('/') {
+            Some((flow, child)) => (Some(flow), child),
+            None => (None, id),
+        };
+        let leaf = format!("agent-{child}");
+        dirs.iter().any(|dir| {
+            let dir = flow.map_or_else(|| dir.clone(), |f| dir.join("workflows").join(f));
+            fleetd_seats::helperdoor::stands_in(&dir, &format!("{leaf}.meta.json")) || fleetd_seats::helperdoor::stands_in(&dir, &format!("{leaf}.jsonl"))
+        })
+    }
+
     pub(crate) fn rest_route(&self, seat: &str, now: f64) -> Option<String> {
         let record = || self.seats.map_or_else(|| crate::restroute::record_of(self.store, seat), |s| s.record(seat));
         crate::restroute::target(self.store, self.settings, seat, &self.me.name, now, &record, &|c| self.down_of(c).is_some())
@@ -2116,7 +2201,8 @@ impl Poster<'_> {
             Reader::Read(rec) => launder(&rest::phrase_named(&rec, &rest::owner_names(self.store.settings_root()))),
             Reader::Unknown(why) => format!("UNREADABLE as a rest record ({}), which every waker holds as a rest", launder(&why)),
         };
-        Some(self.settings.text("chat.rest_routed_sender_line").replace("{seat}", &launder(seat)).replace("{reason}", &reason).replace("{to}", &launder(to)))
+        const REST_ROUTED_SENDER_LINE: &str = "fleet chat: addressee @{seat} is {reason}; routed to @{to}, who owes this row now (seats.rest_rows_to is lead); it still reaches @{seat} when its rest ends.";
+        Some(REST_ROUTED_SENDER_LINE.replace("{seat}", &launder(seat)).replace("{reason}", &reason).replace("{to}", &launder(to)))
     }
 
     /// post.py echo: (lines, notes) after the append.
@@ -2204,11 +2290,11 @@ impl Poster<'_> {
         }
         let lead = address::lead_tokens(text);
         let low = text[lead.len()..].to_lowercase();
-        for word in self.settings.words("chat.report_leads") {
+        for word in crate::needs_act::REPORT_LEADS {
             let w = word.to_lowercase();
             if let Some(after) = low.strip_prefix(w.as_str()) {
                 if after.chars().next().is_none_or(|c| !crate::address::py_word(c)) {
-                    return Some(word.clone());
+                    return Some((*word).to_string());
                 }
             }
         }
@@ -2425,13 +2511,16 @@ const POSTED_TAIL_BYTES: u64 = 512 * 1024;
 /// room that took more than this in the window reads no resend, and the send goes on.
 const RESEND_TAIL_BYTES: u64 = 64 * 1024;
 
+/// How long words of the owner a seat passed on are not passed on to the same place again: as long as he may take to answer.
+const RELAYED_WINDOW_S: f64 = 1800.0;
+
 /// The setting that bounds how long a resend of the same words to the same place is refused (`Poster::resend_refusal`).
 const DUP_SEND_WINDOW: &str = "chat.dup_send_window_s";
 
 /// `seat`'s rows in the room file `path`, newest first, each with its time, read from the file's last `bytes`.
 /// An unreadable file reads as no rows. A cut first line (start > 0) is no row; serde refuses it and the scan moves on.
 pub(crate) fn rows_from(path: &std::path::Path, seat: &str, bytes: u64) -> Vec<(Value, f64)> {
-    let tail = crate::delivery::read_last_bytes_cached(path, bytes)
+    let tail = crate::delivery::read_last_bytes(path, bytes)
         .map(|buf| String::from_utf8_lossy(&buf).into_owned())
         .unwrap_or_default();
     tail.lines()
@@ -2454,13 +2543,14 @@ pub(crate) fn last_post_at(path: &std::path::Path, seat: &str) -> Option<f64> {
 }
 
 /// The id and time of `seat`'s newest row in the room file `path` from `since` on that says `text` (whitespace aside) under
-/// the parent `reply_to`, else None.
-fn sent_since(path: &std::path::Path, seat: &str, text: &str, reply_to: Option<&Value>, since: f64) -> Option<(String, f64)> {
+/// the parent `reply_to`, else None. A row that `relays` the same prompts of the owner counts from [`RELAYED_WINDOW_S`] before `now`.
+fn sent_since(path: &std::path::Path, seat: &str, text: &str, reply_to: Option<&Value>, relays: Option<&Value>, since: f64, now: f64) -> Option<(String, f64)> {
     // fail-open-allow: an unreadable room is no proof of a resend, so the send goes on (this read can only refuse).
     let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
     let want = words(text);
-    rows_from(path, seat, RESEND_TAIL_BYTES).into_iter().find_map(|(row, at)| {
-        let same = at >= since
+    let tail = if relays.is_some() { POSTED_TAIL_BYTES } else { RESEND_TAIL_BYTES };
+    rows_from(path, seat, tail).into_iter().find_map(|(row, at)| {
+        let same = (at >= since || at >= now - RELAYED_WINDOW_S && relays.is_some() && row.get(crate::ownerproof::FIELD) == relays)
             && row.get("reply_to").filter(|v| crate::render::truthy(Some(v))) == reply_to.filter(|v| crate::render::truthy(Some(v)))
             && row.get("text").and_then(Value::as_str).is_some_and(|t| words(t) == want);
         same.then(|| (row.get("id").and_then(Value::as_str).unwrap_or("?").to_string(), at))
@@ -2657,7 +2747,7 @@ mod tests {
         // Real time, as `wake_notes` reads it: the record's `until` is measured against the pass's own clock.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let mark = |until: f64| json!({"topic": "fleetd front", "sid": "sid", "until": until});
-        let stopped = json!({"by": "fleet-demorc-expert", "at": "2026-12-25T20:38:03Z"});
+        let stopped = json!({"by": "fleet-demoxc-expert", "at": "2026-12-25T20:38:03Z"});
         // The last three are the controls: each must read exactly as it did before.
         for (seat, expert, stop) in [
             ("expert-sleeping", Some(mark(now - 3600.0)), Some(stopped.clone())),
@@ -2707,6 +2797,7 @@ mod tests {
     fn wake_notes_names_only_an_addressee_the_census_reads_deaf() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-wakenotes-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         let (store, settings, wake) = poster(&dir);
+        std::fs::create_dir_all(store.chat_dir.join(".roster.json")).unwrap();
         let p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
         let row = |seat: &str| {
             let mut m = Map::new();
@@ -2738,6 +2829,7 @@ mod tests {
         use std::time::{Duration, Instant};
         let dir = std::env::temp_dir().join(format!("fleetd-chat-rang-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         let (store, settings, wake) = poster(&dir);
+        crate::testkit::write_roster(&store, serde_json::json!({"xray": {}}));
         let seed = [0x21u8; 32];
         let pk = crypto::hex_encode(&crypto::ed25519_public_key(&seed));
         let p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: pk, principal_id: None, project_id: None });
@@ -2760,7 +2852,7 @@ mod tests {
             assert!(!wake.parked("xray"), "a one-shot wait that rang has left the plane");
             let (_, notes) = p.echo(&stored, &target, false, None, wrote);
             assert!(!notes.iter().any(|n| n.contains("xray has no live beacon")), "the post's own ring is not deafness: {notes:?}");
-            let grace = settings.number("beacons.rearm_grace_s");
+            let grace = crate::beacons::REARM_GRACE_S;
             let later = crate::readop::now_epoch_f64() + grace + 1.0;
             assert!(deaf(&p, "xray", later).is_some_and(|w| w.starts_with("no live beacon")), "past the re-arm grace, never re-armed, it reads deaf again");
             wake.wait_down("xray", None);
@@ -2885,6 +2977,17 @@ mod tests {
         sent(&lane, "aa00000000a3", "please take the parity pins", 3.0);
         let dm = p.prepare("dm", &w(&["seat-c", "please take the parity pins"]), None, "ops", "aa00000000b5", None).unwrap_err();
         assert!(dm.text.contains("already sent as aa00000000a3") && dm.text.contains("to @seat-c"), "{}", dm.text);
+        // danger: reached-people: a yes to "shall I?" sent the owner's words a second time. The same prompt of his is held
+        // for half an hour; typed anew by him, past that, or with other words, it goes.
+        let relayed = |text: &str, prompt: &str| json!({"text": text, "owner_words": [prompt]}).as_object().unwrap().clone();
+        let path = store.room_path("relay");
+        let line = |id: &str, text: &str, prompt: &str, ago: f64| json!({"id": id, "from": "a", "ts": crate::readop::epoch_ts((now - ago) as i64), "text": text, "owner_words": [prompt]}).to_string();
+        std::fs::write(&path, [line("aa00000000c1", "his old line", "p0", 2000.0), line("aa00000000c2", "his line", "p1", 1500.0)].join("\n") + "\n").unwrap();
+        let said = p.same_words_refusal(&relayed("his line", "p1"), "relay").unwrap();
+        assert!(said.contains("already sent as aa00000000c2") && said.contains("it went out at "), "{said}");
+        assert_eq!(p.same_words_refusal(&relayed("his line", "p2"), "relay"), None, "he typed it anew");
+        assert_eq!(p.same_words_refusal(&relayed("his line, and the ipad too", "p1"), "relay"), None, "other words");
+        assert_eq!(p.same_words_refusal(&relayed("his old line", "p0"), "relay"), None, "past the half hour");
         std::fs::write(dir.join("settings.json"), json!({DUP_SEND_WINDOW: 0}).to_string()).unwrap();
         assert_eq!(settings.number(DUP_SEND_WINDOW), 0.0, "the override reads");
         p.prepare("post", &w(&["the gate is green at the lane tip"]), None, "ops", "aa00000000b6", None).expect("0 turns the guard off");
@@ -3015,7 +3118,6 @@ mod tests {
             json!({
                 "chat.owner_names": ["owner-one"],
                 "chat.row_ask": ["*=200/600"],
-                "chat.wait.service_senders": ["custom-alarm"],
             })
             .to_string(),
         )
@@ -3044,8 +3146,8 @@ mod tests {
         p.prepare("dm", &["owner-one".into(), long.clone()], None, "ops", "aa00000000d3", None)
             .expect("DM reply to owner must not be held back by chat.row_ask");
 
-        // 4. Configured service sender in chat.wait.service_senders must never be asked.
-        let svc_caller = Caller { name: "custom-alarm".into(), ..me() };
+        // 4. Built-in service sender must never be asked.
+        let svc_caller = Caller { name: "voice-front".into(), ..me() };
         let mut svc = Poster::new(&store, &settings, &wake, svc_caller);
         svc.prepare("post", std::slice::from_ref(&long), None, "ops", "aa00000000d4", None)
             .expect("service sender in chat.wait.service_senders must not be held back by chat.row_ask");
@@ -3063,7 +3165,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-posted-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         let (store, settings, wake) = poster(&dir);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-        assert!(settings.number("chat.recipient_posted_fresh_s") > 120.0, "the shipped window");
         mid_turn(&store, "poster", now);
         let room = store.room_path("ops");
         std::fs::create_dir_all(room.parent().unwrap()).unwrap();
@@ -3157,6 +3258,15 @@ mod tests {
         assert_eq!((got.reference.as_deref(), got.text.as_str()), (Some("3"), "on it"));
         assert!(p.parse("post", &w(&["--measured", "--inferred", "x"]), None).unwrap_err().text.contains("ONE basis"));
         assert!(p.parse("post", &w(&["--subject", "x"]), None).unwrap_err().text.contains("no subject field"));
+        let got = p.parse("post", &w(&["--room", "ops", "--stdin"]), Some("the pipe")).unwrap();
+        assert_eq!((got.room.as_deref(), got.text.as_str(), got.stdin), (Some("ops"), "the pipe", true));
+        let got = p.parse("post", &w(&["--", "--stdin", "hi"]), None).unwrap();
+        assert_eq!((got.text.as_str(), got.stdin), ("--stdin hi", false));
+        // Both present refuses, unless the positional named the room: a real message beside the pipe is not dropped.
+        let two = w(&["real message", "--stdin"]);
+        let said = p.parse("post", &two, Some("the pipe")).unwrap_err().text;
+        assert!(said.contains("ONE body"), "{two:?}: {said}");
+        assert!(p.parse("post", &w(&["ops"]), Some("the pipe")).unwrap_err().text.contains("ONE body"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3280,18 +3390,18 @@ mod tests {
             &store,
             &settings,
             &wake,
-            Caller { name: "demoxc-claude".into(), public_key_hex: String::new(), principal_id: None, project_id: None },
+            Caller { name: "demojd-claude".into(), public_key_hex: String::new(), principal_id: None, project_id: None },
         );
         // The token is the one the read printed: built by the renderer, not typed by hand.
-        let row: serde_json::Map<String, Value> = json!({"from": "fleet-demojc-qwen-2", "helper": "5fc57022ded8abcdef"}).as_object().unwrap().clone();
+        let row: serde_json::Map<String, Value> = json!({"from": "fleet-demonc-qwen-2", "helper": "5fc57022ded8abcdef"}).as_object().unwrap().clone();
         let label = crate::render::helper_sender_label(&row).expect("a helper row prints its label");
-        assert_eq!(label, "fleet-demojc-qwen-2/helper/5fc57022ded8");
+        assert_eq!(label, "fleet-demonc-qwen-2/helper/5fc57022ded8");
         let refusal = p
             .prepare("dm", &[label.clone(), "the parser edge case is fixed".into()], None, "ops", "aa00000000d1", None)
             .expect_err("a dm to a helper's label is refused");
         let said = refusal.text.clone();
         assert!(
-            said.contains("Tell fleet-demojc-qwen-2, its parent passes it on by SendMessage to 5fc57022ded8."),
+            said.contains("Tell fleet-demonc-qwen-2, its parent passes it on by SendMessage to 5fc57022ded8."),
             "the refusal must name the way that works, got: {said}"
         );
         assert!(!said.contains("lane slot"), "a helper label is not a lane slot, got: {said}");
@@ -3299,6 +3409,60 @@ mod tests {
             .prepare("dm", &["flash/3".into(), "take lane 3".into()], None, "ops", "aa00000000d2", None)
             .expect_err("a dm to a lane designator is refused");
         assert!(slot.text.contains("names a lane slot"), "got: {}", slot.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_helper_of_a_seat_reaches_a_helper_of_the_same_seat_once_and_stays_with_the_agent_when_it_has_ended() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-helperdm-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        std::fs::create_dir_all(dir.join("chat").join("dm")).unwrap();
+        let (store, settings, wake) = poster(&dir);
+        let seat = "democd-claude";
+        let (caller_id, to_id) = ("a7c8f414a791", "a9a96f9beb97cbad5");
+        let seed = [0x42u8; 32];
+        let pk = crypto::hex_encode(&crypto::ed25519_public_key(&seed));
+        let caller = |name: &str| Caller { name: name.into(), public_key_hex: pk.clone(), principal_id: None, project_id: None };
+        let token = |seat: &str, id: &str| format!("{seat}/helper/{id}");
+
+        // The seat itself naming the helper: still refused, naming the way over its parent.
+        let mut p = Poster::new(&store, &settings, &wake, caller(seat));
+        let refusal = p.prepare("dm", &[token(seat, to_id), "the fact".into()], None, "ops", "aa0000002101", None).expect_err("the seat addresses no helper");
+        assert!(refusal.text.contains(&format!("its parent passes it on by SendMessage to {to_id}")), "{}", refusal.text);
+
+        // Both forms from a helper of the seat: they pass, stamped helper=caller and helper_to=addressed.
+        let mut n = 0;
+        for verb in ["dm", "post"] {
+            n += 1;
+            let mut p = Poster::new(&store, &settings, &wake, caller(seat)).with_helper(Some(caller_id.to_string()));
+            let args = match verb {
+                "dm" => vec![token(seat, to_id), "the fact".to_string()],
+                _ => vec!["--dm".to_string(), token(seat, to_id), "the fact".to_string()],
+            };
+            let ready = p.prepare(verb, &args, None, "ops", &format!("aa00000021{n:02}"), None).unwrap_or_else(|e| panic!("{verb}: {}", e.text));
+            let row = ready["row"].as_object().unwrap().clone();
+            assert_eq!(row.get("helper"), Some(&json!(caller_id)), "{verb}: the caller keeps its own id");
+            assert_eq!(row.get("helper_to"), Some(&json!(to_id)), "{verb}: the row names the helper it is handed to");
+            assert_eq!(row.get("dm"), Some(&json!(seat)), "{verb}: the seat is the addressee");
+        }
+
+        // A helper of ANOTHER seat naming this helper: still refused with the way over its parent.
+        let mut p = Poster::new(&store, &settings, &wake, caller("other-seat")).with_helper(Some(caller_id.to_string()));
+        let refusal = p.prepare("dm", &[token(seat, to_id), "the fact".into()], None, "ops", "aa0000002103", None).expect_err("another seat's helper is refused");
+        assert!(refusal.text.contains(&format!("Tell {seat}, its parent passes it on by SendMessage to {to_id}")), "{}", refusal.text);
+
+        // An ended helper (no record, so nothing proves it runs): the row is written to the seat's own lane.
+        let mut p = Poster::new(&store, &settings, &wake, caller(seat)).with_helper(Some(caller_id.to_string()));
+        p.helper_to = Some(to_id.to_string());
+        let ready = p.prepare("dm", &[token(seat, to_id), "the fact".into()], None, "ops", "aa0000002104", None).unwrap();
+        let row = ready["row"].as_object().unwrap().clone();
+        let sig = crypto::hex_encode(&crypto::ed25519_sign(&seed, &canonical_row_bytes(&Value::Object(row.clone())).unwrap()));
+        let (_stored, target, _wrote) = p.commit(&Value::Object(row.clone()), ready["room"].as_str().unwrap(), Some(&sig), false).unwrap();
+        let lane = store.room_path(&crate::store::dm_room(seat));
+        let lines: Vec<Value> = std::fs::read_to_string(&lane).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let stored = lines.iter().find(|r| r.get("id") == row.get("id")).expect("the row is in the seat's lane");
+        assert_eq!(stored.get("helper_to"), Some(&json!(to_id)));
+        assert_eq!(stored.get("dm"), Some(&json!(seat)));
+        assert_eq!(target, crate::store::dm_room(seat), "an ended helper's row stays with the agent");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3337,4 +3501,36 @@ mod tests {
         assert!(field.is_none() && note.as_deref().is_some_and(|n| n.contains("no task/99")), "{note:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // danger: refusal: pre-send owner hand-back check must refuse third-person hand-backs without ASKED: across post/dm/meld while allowing ASKED:, quoted lines, and peer phrasing
+    #[test]
+    fn owner_handback_guard_refuses_without_asked_and_allows_asked_and_peer_phrasing() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-handback-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, _, wake) = poster(&dir);
+        std::fs::write(dir.join("settings.json"), json!({"chat.owner_names": ["owner-one"]}).to_string()).unwrap();
+        let settings = Settings::new(&dir);
+        let mut p = Poster::new(&store, &settings, &wake, me());
+        let err = p.prepare("post", &["He is in your pane now, so ask him there".into()], None, "ops", "aa0000003101", None)
+            .expect_err("third-person pane hand-back without ASKED: must be refused");
+        assert!(err.text.contains("ASKED:") && err.text.contains("YOYE"), "{}", err.text);
+        let err = p.prepare("dm", &["b".into(), "Ask owner-one before merging".into()], None, "ops", "aa0000003102", None)
+            .expect_err("DM naming configured owner hand-back must be refused");
+        assert!(err.text.contains("ASKED:"), "{}", err.text);
+        let err = p.seal("meld-r", "He is in your pane now, so ask him there", None, None)
+            .expect_err("meld hand-back without ASKED: must be refused");
+        assert!(err.text.contains("ASKED:"), "{}", err.text);
+        for ok in [
+            "He is in your pane now, so ask him there. ASKED: checked owner-words, owner-only.",
+            "Your call on whether to land this first.",
+            "Shall I rebase onto main?",
+            "> He is in your pane now, so ask him there",
+            "Do not ask the owner; we already have standing go.",
+        ] {
+            p.prepare("post", &[ok.into()], None, "ops", "aa0000003103", None)
+                .unwrap_or_else(|e| panic!("{ok:?} should pass: {}", e.text));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

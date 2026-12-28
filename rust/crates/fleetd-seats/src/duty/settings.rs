@@ -49,30 +49,18 @@ fn until_window(raw: &Map<String, Value>, now: f64) -> (f64, f64) {
 
 fn merge_keyed_words(map: &mut Map<String, Value>) {
     let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
-    let defaults = shipped_defaults();
-    for (key, over) in map.iter_mut() {
-        let Some(base) = defaults.get(key).and_then(words) else { continue };
-        if let Some(merged) = fleetd_infra::settings_keyed::resolve_delta(&base, over) {
-            *over = merged.into();
-        }
-    }
-    let own_traits = map.get(role_traits::KEY).and_then(words).unwrap_or_default();
-    for key in shipped_keyed() {
-        let Some((base, over)) = defaults.get(key).and_then(words).zip(map.get(key).and_then(words)) else { continue };
-        let merged = if key == role_traits::KEY {
-            role_traits::merge_rows(&base, &over)
-        } else {
-            fleetd_infra::settings_keyed::merge_words(&base, &over)
-        };
-        map.insert(key.clone(), merged.into());
-    }
+    let own_traits = map.get(role_traits::KEY).cloned();
+    fleetd_infra::settings_keyed::merge_shipped(map, fleetd_infra::settings_read::shipped_fleet_json());
     // The lists seats.role_traits replaced, while the file still holds one: rows of their own between the shipped ones and
-    // the host's, as the store's resolver lays them.
+    // the host's, as the store's resolver lays them. A host `{add, drop}` is applied to those rows, not merged by word
+    // (the store's resolve_words_override); a whole list is merged over them.
     let carried = role_traits::carried(&|k| map.get(k).cloned());
     if !carried.is_empty() {
         let shipped = shipped_defaults().get(role_traits::KEY).and_then(words).unwrap_or_default();
         let beneath = role_traits::merge_rows(&shipped, &carried);
-        map.insert(role_traits::KEY.to_owned(), role_traits::merge_rows(&beneath, &own_traits).into());
+        let rows = own_traits.as_ref().and_then(|v| fleetd_infra::settings_keyed::resolve_delta(&beneath, v))
+            .unwrap_or_else(|| role_traits::merge_rows(&beneath, &own_traits.as_ref().and_then(words).unwrap_or_default()));
+        map.insert(role_traits::KEY.to_owned(), rows.into());
     }
 }
 
@@ -194,7 +182,7 @@ pub fn pane_census(global: &Path, state_root: &Path, word: &str) -> Result<crate
 
 /// The seat facts' settings over one read of the settings file, resolved as [`DutyHostSettings`] resolves them: unbound
 /// (no fold from the front), an unreadable file is every key's error, named.
-pub(super) struct FileSettings<'a> { pub(super) map: &'a Result<std::sync::Arc<Map<String, Value>>, String>, pub(super) state_root: &'a Path }
+pub(crate) struct FileSettings<'a> { pub(crate) map: &'a Result<std::sync::Arc<Map<String, Value>>, String>, pub(crate) state_root: &'a Path }
 impl crate::host::Settings for FileSettings<'_> {
     fn get(&self, key: &str) -> Result<Value, String> {
         match self.map {
@@ -272,10 +260,6 @@ fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Opt
         Some(dir) if dir.starts_with('/') => map.insert(crate::seathooks::STATUSLINE_DIR_KEY.to_owned(), json!(dir)),
         _ => map.remove(crate::seathooks::STATUSLINE_DIR_KEY),
     };
-    match fleet_setting(&map, crate::seathooks::STATUSLINE_REFRESH_KEY, global_dir).ok().filter(Value::is_u64) {
-        Some(every) => map.insert(crate::seathooks::STATUSLINE_REFRESH_KEY.to_owned(), every),
-        None => map.remove(crate::seathooks::STATUSLINE_REFRESH_KEY),
-    };
     // Where the planner keeps them (planner.slots_dir; its default, `.state`, is no catalog row).
     let memos = fleet_setting(&map, "planner.slots_dir", global_dir).ok().and_then(|v| v.as_str().map(|w| w.trim().replace("{global}", &global)));
     let memos = global_dir.join(memos.as_deref().unwrap_or(".state"));
@@ -335,6 +319,45 @@ pub fn live_estate_root(global_dir: &Path) -> Option<PathBuf> {
     release_roots(global_dir).map(|(estate_root, _)| estate_root)
 }
 
+/// What the fabd binary is built from: its crate and those it links (a test reads its manifest), the shipped settings
+/// compiled into it, and the workspace's pins.
+const FABD_FROM: [&str; 6] = ["rust/crates/fleetd-fab", "rust/crates/fleetd-infra", "rust/crates/fleetd-judge", "rust/crates/fleetd-store/src/settings", "rust/Cargo.toml", "rust/Cargo.lock"];
+
+/// What is said of a live `commit` of `repo` that the fabd beside the front does not hold yet and that changed what fabd is
+/// built from: fabd restarts at most once in fabd_node.restart_min_interval_s. None: it holds it, the change is none of
+/// fabd's, or nothing says which release it runs (the newest restart in <fabd_node.root>/follow.jsonl).
+/// native-only: the node's release follow, another file of that name
+pub fn fabd_follows(global_dir: &Path, repo: &Path, commit: &str) -> Option<String> {
+    let file = read_settings_map(global_dir).ok()?;
+    let text = std::fs::read_to_string(path_setting(&file, "fabd_node.root", global_dir)?.join("follow.jsonl")).ok()?; // fail-open-allow: with no reading it is said as before
+    let (at, runs) = text.lines().rev().find_map(|line| {
+        let row: Value = serde_json::from_str(line).ok()?;
+        Some((fleetd_infra::time::UtcTimestamp::parse_rfc3339(row["at"].as_str()?)?.unix_parts().0, row["now"].as_str()?.to_owned()))
+    })?;
+    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(repo).args(args).env_remove("GIT_DIR").output().ok()?.status.code();
+    // 1 is git's "no" to the one and "they differ" to the other; anything else is no reading.
+    if git(&["merge-base", "--is-ancestor", commit, &runs]) != Some(1) || git(&[&["diff", "--quiet", &format!("{commit}^1"), commit, "--"], &FABD_FROM[..]].concat()) != Some(1) {
+        return None;
+    }
+    let due = at + fleet_setting(&file, "fabd_node.restart_min_interval_s", global_dir).ok()?.as_i64()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let zone = fleetd_infra::time::Zone::local();
+    Some(if due > now { format!("fabd follows by {} {}", zone.clock_12h(due), zone.abbr_at(due)) } else { "fabd has not followed yet".into() })
+}
+
+/// A directory a setting names: `{global}` and a leading `~` expanded, a relative one under the fleet global dir.
+fn path_setting(file: &Map<String, Value>, key: &str, global_dir: &Path) -> Option<PathBuf> {
+    let raw = fleet_setting(file, key, global_dir).ok()?.as_str()?.trim().replace("{global}", &global_dir.to_string_lossy());
+    if raw.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(match raw.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", std::env::var("HOME").ok().filter(|h| !h.is_empty())?.trim_end_matches('/')),
+        None if raw.starts_with('/') => raw,
+        None => format!("{}/{raw}", global_dir.to_string_lossy()),
+    }))
+}
+
 /// The estate root (`release.follow.estate_root`) and the door's artifact root (`seats.artifact_root`) as the
 /// settings file, else the shipped default, names them: `{global}` and a leading `~` expanded, a relative one under the
 /// fleet global dir. None when the estate root does not read; the artifact root is optional.
@@ -344,22 +367,7 @@ pub(crate) fn release_roots(global_dir: &Path) -> Option<(PathBuf, Option<PathBu
 }
 
 fn release_roots_in(file: &Map<String, Value>, global_dir: &Path, running: Option<&Path>) -> Option<(PathBuf, Option<PathBuf>)> {
-    let global = global_dir.to_string_lossy();
-    let resolve = |key: &str| -> Option<PathBuf> {
-        let raw = fleet_setting(file, key, global_dir).ok()?.as_str()?.trim().replace("{global}", &global);
-        if raw.is_empty() {
-            return None;
-        }
-        let expanded = match raw.strip_prefix("~/") {
-            Some(rest) => {
-                let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
-                format!("{}/{rest}", home.trim_end_matches('/'))
-            }
-            None if raw.starts_with('/') => raw,
-            None => format!("{global}/{raw}"),
-        };
-        Some(PathBuf::from(expanded))
-    };
+    let resolve = |key: &str| path_setting(file, key, global_dir);
     let estate_root = match own_setting(file, crate::seathooks::ESTATE_ROOT_KEY) {
         Some(_) => resolve(crate::seathooks::ESTATE_ROOT_KEY)?,
         None => running.map(Path::to_path_buf).or_else(|| resolve(crate::seathooks::ESTATE_ROOT_KEY))?,
@@ -526,15 +534,6 @@ pub(crate) fn shipped_defaults() -> &'static Map<String, Value> {
 /// The shipped default of a number key: what a reader of the settings file alone falls back to.
 pub(crate) fn shipped_num(key: &str) -> f64 { shipped_defaults().get(key).and_then(Value::as_f64).unwrap_or_default() }
 
-/// The shipped fleet catalog's keyed words keys (`<word>=<value>` rows an override merges into by word).
-fn shipped_keyed() -> &'static [String] {
-    static KEYED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    KEYED.get_or_init(|| {
-        let catalog = fleetd_infra::json::compiled_in(shipped_fleet_catalog());
-        let keys = catalog.get("keys").and_then(Value::as_object);
-        keys.into_iter().flatten().filter(|(_, entry)| entry["keyed"] == true).map(|(k, _)| k.clone()).collect()
-    })
-}
 fn shipped_fleet_catalog() -> &'static str {
     fleetd_infra::tree_text!(include_str!("../../../fleetd-store/src/settings/shipped_fleet.json"))
 }
@@ -683,7 +682,7 @@ pub(super) fn setting_words_of(hs: &DutyHostSettings<'_>, key: &str) -> Vec<Stri
     hs.get(key).ok().and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())).unwrap_or_default()
 }
 
-fn words_from_setting(file: &Map<String, Value>, key: &str, global_dir: &Path) -> Vec<String> {
+pub(super) fn words_from_setting(file: &Map<String, Value>, key: &str, global_dir: &Path) -> Vec<String> {
     fleet_setting(file, key, global_dir).ok()
         .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()))
         .unwrap_or_default()
@@ -765,6 +764,21 @@ pub(super) fn converge_seat_code_mode(global_dir: &Path, state_root: &Path, seat
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fabd_is_built_from_every_crate_its_manifest_links() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates");
+        let mut linked = vec!["fleetd-fab".to_owned()];
+        let mut at = 0;
+        while let Some(name) = linked.get(at).cloned() {
+            let manifest = std::fs::read_to_string(crates.join(&name).join("Cargo.toml")).expect("manifest");
+            let normal = manifest.split("[dev-dependencies]").next().unwrap_or_default();
+            let more = normal.lines().filter_map(|l| Some(l.split_once("path = \"../")?.1.split('"').next()?.to_owned()));
+            linked.extend(more.filter(|c| !linked.contains(c)).collect::<Vec<_>>());
+            at += 1;
+        }
+        assert!(linked.len() > 1 && linked.iter().all(|c| FABD_FROM.contains(&format!("rust/crates/{c}").as_str())), "FABD_FROM lacks one of {linked:?}");
+    }
 
     #[test]
     fn release_roots_follows_the_running_release_only_when_the_setting_is_unset() {
@@ -938,5 +952,10 @@ mod tests {
         let c = role_traits::Traits::new(&rows, "seat-c", Some("lead"));
         assert!(c.on(role_traits::REVIEWS), "mixed-case seat:Seat-C=reviews:on must beat carried seat:seat-c=reviews:off: {rows:?}");
         assert_eq!(c.get(role_traits::GOAL_PERIOD).value, "6h", "carried *=goal_period:6h must survive *=brief:worker: {rows:?}");
+
+        // This list gives rights: the shipped row a delta drops stays out.
+        let mut map = json!({"seats.role_grants": {"add": [], "drop": ["expert=seats.manage,settings.set"]}}).as_object().unwrap().clone();
+        merge_keyed_words(&mut map);
+        assert_eq!(map["seats.role_grants"], json!([]));
     }
 }

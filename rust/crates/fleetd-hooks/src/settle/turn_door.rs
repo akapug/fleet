@@ -17,7 +17,7 @@
 //! gated, the record is not); a candidate line that fails to parse aborts the whole read; a
 //! needle line whose `sessionId` disagrees is UNKNOWN.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
@@ -380,53 +380,25 @@ impl PromptMemoVal {
     }
 }
 
-#[derive(Default)]
-struct PromptMemo {
-    tick: u64,
-    total_bytes: usize,
-    entries: HashMap<PromptMemoKey, (u64, usize, PromptMemoVal)>,
-    order: BTreeMap<u64, PromptMemoKey>,
+struct PromptMemo(fleetd_infra::filecache::StatCache<PromptMemoKey, PromptMemoVal, ()>);
+
+impl Default for PromptMemo {
+    fn default() -> Self {
+        Self(
+            fleetd_infra::filecache::StatCache::new(PROMPT_MEMO_MAX)
+                .with_max_bytes(PROMPT_MEMO_MAX_BYTES),
+        )
+    }
 }
 
 impl PromptMemo {
     fn get_clone(&mut self, key: &PromptMemoKey) -> Option<PromptMemoVal> {
-        let old_tick = self.entries.get(key)?.0;
-        self.tick = self.tick.wrapping_add(1);
-        if let Some(k) = self.order.remove(&old_tick) {
-            self.order.insert(self.tick, k);
-        }
-        let slot = self.entries.get_mut(key)?;
-        slot.0 = self.tick;
-        Some(slot.2.clone())
-    }
-
-    fn remove(&mut self, key: &PromptMemoKey) {
-        if let Some((old_tick, bytes, _)) = self.entries.remove(key) {
-            self.order.remove(&old_tick);
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
-        }
+        self.0.get_if(key, |_, _| true).cloned()
     }
 
     fn put(&mut self, key: PromptMemoKey, val: PromptMemoVal) {
-        self.remove(&key);
         let cost = val.approx_bytes(&key);
-        if cost > PROMPT_MEMO_MAX_BYTES {
-            return;
-        }
-        while self.entries.len() >= PROMPT_MEMO_MAX
-            || self.total_bytes.saturating_add(cost) > PROMPT_MEMO_MAX_BYTES
-        {
-            let Some((_, oldest)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some((_, bytes, _)) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(bytes);
-            }
-        }
-        self.tick = self.tick.wrapping_add(1);
-        self.order.insert(self.tick, key.clone());
-        self.entries.insert(key, (self.tick, cost, val));
-        self.total_bytes = self.total_bytes.saturating_add(cost);
+        self.0.put(key, (), val, cost);
     }
 }
 
@@ -448,7 +420,7 @@ pub(crate) fn census() -> Vec<Reading> {
     )
     .bound(PROMPT_MEMO_MAX)
     .bound_bytes(PROMPT_MEMO_MAX_BYTES as u64)
-    .read(memo, |r, held| r.entries(held.entries.len()).bytes(held.total_bytes as u64))]
+    .read(memo, |r, held| r.entries(held.0.len()).bytes(held.0.total_bytes() as u64))]
 }
 
 fn stat_ns(secs: i64, nsec: i64) -> Option<i64> {
@@ -686,6 +658,7 @@ fn probe_prompt_memo(
     }
 }
 
+/// own-stamp: fold: the tail read holds the identity of the file it read
 /// `punt._tail_read(path, session, ident, events, with_identity=True)` over
 /// `_bounded_transcript_snapshot(path, limit, tail=True)`: the FIRST record in window order whose
 /// `promptId` is the hook's own, its `(record, (dev, ino, start+hi+1, uuid))`. A candidate line that

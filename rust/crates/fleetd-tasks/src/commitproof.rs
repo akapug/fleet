@@ -5,10 +5,11 @@
 //! the first and often only lookup, and the refusal names it.
 
 use crate::git::{has_git_bin_override, Git, How, Ran};
+use crate::settings::FIELD_MAX;
 use fleetd_bones::seat_passes::lifecycle::same_seat;
-use crate::record::{s, Row};
+use crate::record::Row;
 use crate::text;
-use crate::vcs::{self, Repo, SELECTION_ENV};
+use crate::vcs::{self, full_sha, Repo, SELECTION_ENV};
 use crate::{kept::Kept, vcs::Caps};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -241,6 +242,7 @@ pub(crate) fn named_paths(row: &Row) -> Vec<String> {
             _ => continue,
         };
         if let Some(path) = named_path(&t) {
+            let path = path.strip_prefix("testsize/").map(str::to_owned).unwrap_or(path);
             if !out.iter().any(|p| p == &path) {
                 out.push(path);
             }
@@ -323,15 +325,24 @@ pub(crate) fn classify_ref(text: &str) -> Option<TaskRef> {
     None
 }
 
-/// Validator for `fab task update --ref`: enforces `tasks.field_max`, non-emptiness, and [`classify_ref`],
+fn slash_word(text: &str) -> bool {
+    text.contains('/')
+        && !text.starts_with('/')
+        && !text.starts_with('~')
+        && !text.contains("://")
+        && !text.contains(':')
+        && text.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Validator for `fab task update --ref`: enforces [`FIELD_MAX`], non-emptiness, and [`classify_ref`],
 /// accepting repo-relative paths and well-formed typed refs (`mood:SEAT`, `meld:...`, `waits-on:...`, `lane/NAME`, ...)
 /// while refusing bare/untyped non-path strings, URL schemes, absolute/tilde paths, and `claimed:` spoofing.
-pub(crate) fn validate_task_ref(raw: &str, field_max: usize) -> Result<TaskRef, String> {
+pub(crate) fn validate_task_ref(raw: &str) -> Result<TaskRef, String> {
     let trimmed = raw.trim();
     let text = crate::text::field(trimmed);
-    if text.chars().count() > field_max {
+    if text.chars().count() > FIELD_MAX {
         return Err(format!(
-            "--ref carries {} characters, over the {field_max}-character bound (tasks.field_max)",
+            "--ref carries {} characters, over the {FIELD_MAX}-character bound",
             text.chars().count()
         ));
     }
@@ -562,10 +573,64 @@ fn close_scope(row: &Row) -> (Vec<String>, Vec<String>) {
     (paths, lanes)
 }
 
-/// Declaration only. Whether the repository can actually prove a citation is `commit_proof`'s job.
-pub(crate) fn has_close_scope(row: &Row) -> bool {
-    let (paths, lanes) = close_scope(row);
-    !paths.is_empty() || !named_dir_prefixes(row).is_empty() || !lanes.is_empty()
+/// Declaration only.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn has_close_scope(
+    root: &Path,
+    st: &crate::settings::Settings,
+    row: &Row,
+    cwd: Option<&str>,
+    override_repo: Option<&str>,
+) -> bool {
+    let (mut paths, lanes) = close_scope(row);
+    let dirs = named_dir_prefixes(row);
+    if !paths.is_empty() || !dirs.is_empty() || !lanes.is_empty() {
+        return true;
+    }
+    let project = tagged_project(row);
+    let fab_home = fab_home_for(root, &st.union_fab_home);
+    let (repos, _) = project_repos(
+        root,
+        &fab_home,
+        row,
+        project.as_deref(),
+        cwd,
+        override_repo,
+        &st.claims_file,
+        &st.commit_proof_lane_repos,
+    );
+    let git = Git { timeout: st.git_timeout };
+    add_tracked_paths(&mut paths, row, &repos, &git);
+    !paths.is_empty()
+}
+
+fn add_tracked_paths(paths: &mut Vec<String>, row: &Row, repos: &[Where], git: &Git) -> Vec<String> {
+    let Some(refs) = row.get("refs").and_then(Value::as_array) else { return Vec::new() };
+    let mut untracked: Vec<String> = Vec::new();
+    for r in refs {
+        let Some(word) = r.as_str().map(str::trim).filter(|w| !w.is_empty()) else { continue };
+        if !slash_word(word) {
+            continue;
+        }
+        // The spelling already reads it, or the row already names it: nothing to ask git.
+        if paths.iter().any(|p| p == word) || path_ref(word) || crate::handoff::names_dir(word) {
+            continue;
+        }
+        // `cat-file -e` also succeeds for a tree, so require the type: a folder ref (rust/crates) names no file.
+        let ask = format!("main:{word}");
+        let tracked = repos.iter().any(|at| {
+            let ran = git.call(&at.path, &["cat-file", "-t", &ask], How { unset: &SELECTION_ENV, ..How::default() });
+            ran.ok() && ran.out.trim() == "blob"
+        });
+        if tracked {
+            if !paths.iter().any(|p| p == word) {
+                paths.push(word.to_owned());
+            }
+        } else if !untracked.iter().any(|w| w == word) {
+            untracked.push(word.to_owned());
+        }
+    }
+    untracked
 }
 
 /// danger: false-green — a reader takes a close on the project lead's word for a machine proof of the change. What
@@ -833,7 +898,11 @@ fn project_setting_list_under(root: &Path, project: &str, key: &str) -> Vec<Stri
     let path = root.join(project).join("settings.json");
     let Ok(bytes) = crate::custody::read_no_follow(&path) else { return Vec::new() };
     match fleetd_infra::json::decode::<Value>(&bytes) {
-        Ok(Value::Object(doc)) => doc.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default(),
+        Ok(Value::Object(doc)) => doc.get(key).and_then(|v| {
+            fleetd_infra::settings_keyed::resolve_delta(&[], v).or_else(|| {
+                v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            })
+        }).unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -912,7 +981,15 @@ fn read_projects(root: &Path) -> Result<serde_json::Map<String, Value>, String> 
         Err(e) => return Err(format!("{}: {}", named.display(), crate::text::strerror(&e))),
     };
     match fleetd_infra::json::decode::<Value>(&bytes) {
-        Ok(Value::Object(doc)) => Ok(doc.get("projects").and_then(Value::as_object).cloned().unwrap_or_default()),
+        Ok(Value::Object(doc)) => {
+            let mut projects = doc.get("projects").and_then(Value::as_object).cloned().unwrap_or_default();
+            for (old, now) in crate::custodyserve::led_on(root) {
+                if let Some(record) = projects.get(&now).cloned() {
+                    projects.entry(old).or_insert(record);
+                }
+            }
+            Ok(projects)
+        }
         Ok(_) => Err(format!("{}: not a JSON object", named.display())),
         Err(e) => Err(format!("{}: {e}", named.display())),
     }
@@ -1099,6 +1176,12 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
                 }
             }
             if hit.is_empty() {
+                let changed = || {
+                    // A row with no path scope read no diff above; read it for the refusal only.
+                    let mut f = if has_path_scope { files.clone() } else { touched_files(repo, sha, strict, git).unwrap_or_default() };
+                    f.sort();
+                    if f.is_empty() { "no file".to_owned() } else { f.iter().take(8).cloned().collect::<Vec<_>>().join(", ") }
+                };
                 match fit {
                     Fit::Observation(Some(id)) if message_cites(repo, sha, id, git) => continue,
                     Fit::Close { lanes, row_id, observed_shas, .. } => {
@@ -1113,8 +1196,9 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
                         }
                         if !lanes.is_empty() {
                             return Verdict::Refused(format!(
-                                "{} has no named path hit, proof of authorship on a lane bound to this row, or proof it is a land merge of such a lane",
-                                text::repr(token)
+                                "{} has no named path hit, proof of authorship on a lane bound to this row, or proof it is a land merge of such a lane; it changed {}",
+                                text::repr(token),
+                                changed()
                             ));
                         }
                     }
@@ -1130,13 +1214,15 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
                         }
                         if lanes.is_empty() {
                             return Verdict::Refused(format!(
-                                "{} cannot prove a close: this row names no usable path or lane",
-                                text::repr(token)
+                                "{} cannot prove a close: this row names no usable path or lane; it changed {}",
+                                text::repr(token),
+                                changed()
                             ));
                         }
                         return Verdict::Refused(format!(
-                            "{} has no named path hit, proof of authorship on a lane bound to this row, or proof it is a land merge of such a lane",
-                            text::repr(token)
+                            "{} has no named path hit, proof of authorship on a lane bound to this row, or proof it is a land merge of such a lane; it changed {}",
+                            text::repr(token),
+                            changed()
                         ));
                     }
                     _ => {}
@@ -1146,11 +1232,7 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
                     "{} touches none of the paths this row names ({}); it changed {}",
                     text::repr(token),
                     scope_names.join(", "),
-                    {
-                        let mut f = files.clone();
-                        f.sort();
-                        if f.is_empty() { "no file".to_owned() } else { f.iter().take(8).cloned().collect::<Vec<_>>().join(", ") }
-                    }
+                    changed()
                 ));
             }
             touched.extend(hit);
@@ -1230,15 +1312,20 @@ fn is_reverted_on_trunk(repo: &Path, target_sha: &str, trunk_sha: &str, git: &Gi
     is_reverted_on_trunk_depth(repo, target_sha, trunk_sha, git, 0)
 }
 
+/// What takes the undo back is looked for in whole history: a lane that reverts it lands that commit behind a merge.
 fn is_reverted_on_trunk_depth(repo: &Path, target_sha: &str, trunk_sha: &str, git: &Git, depth: usize) -> bool {
     if target_sha == trunk_sha || depth >= 8 {
         return false;
     }
     let range = format!("{target_sha}..{trunk_sha}");
     let grep = format!("--grep=This reverts commit {target_sha}");
+    let mut args = vec!["log", "--fixed-strings", &grep, "--format=%H%x00%B%x1e", &range];
+    if depth == 0 {
+        args.push("--first-parent");
+    }
     let ran = git.call(
         repo,
-        &["log", "--first-parent", "--fixed-strings", &grep, "--format=%H%x00%B%x1e", &range],
+        &args,
         How { unset: &SELECTION_ENV, raw: true, ..How::default() },
     );
     if !ran.ok() {
@@ -1268,6 +1355,42 @@ pub fn commit_lane(message: &str) -> Option<String> {
     land_merge_lane_from_message(message).and_then(|landed| land_lane_base(&landed))
 }
 
+/// Whether `message` is a commit OF the row: it names the row (`message_attributes`), or it lands a lane of that row (one of `lanes`, or a helper lane named for the exact row id).
+pub fn commit_of_lane(message: &str, lanes: &[String], row_id: Option<&str>) -> bool {
+    land_merge_lane_from_message(message)
+        .and_then(|landed| land_lane_matches_row(&landed, lanes, row_id))
+        .is_some()
+        || row_id.is_some_and(|id| message_attributes(message, id))
+}
+
+/// Whether a commit is THIS row's: its own message attributes to the row, it lands a lane of the row (`lanes`, or a helper lane named for the exact row id), or, a land merge, the message of its second parent (the landed lane tip) attributes to it or names its lane.
+pub fn commit_is_row(repo: &Path, sha: &str, git: &Git, row_id: &str, lanes: &[String]) -> Option<bool> {
+    let message = commit_message(repo, sha, git)?;
+    if commit_of_lane(&message, lanes, Some(row_id)) {
+        return Some(true);
+    }
+    // Only a land merge has a second parent worth reading: a plain commit's own message is the whole reading, and
+    // `cat-file` on it would spawn git where the estate spawns none.
+    commit_lane(&message)?;
+    let tip = second_parent(repo, sha, git)?;
+    commit_message(repo, &tip, git).map(|tip_message| commit_of_lane(&tip_message, lanes, Some(row_id)))
+}
+
+pub fn subject_names_another_row(repo: &Path, sha: &str, git: &Git, row_id: &str) -> Option<bool> {
+    commit_message(repo, sha, git).map(|message| {
+        message
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-'))
+            .filter(|tok| *tok != row_id)
+            .filter(|tok| !tok.is_empty())
+            .filter_map(|tok| tok.strip_prefix("task/"))
+            .any(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+
 /// Extracts the landed lane name (`lane/<name>[~<digits>]`) from a non-revert land merge commit message.
 fn land_merge_lane_from_message(body: &str) -> Option<String> {
     if let Some(raw) = body.lines().rev().find_map(|l| l.strip_prefix("Land-Record: ")) {
@@ -1292,12 +1415,17 @@ fn land_merge_lane_from_message(body: &str) -> Option<String> {
 }
 
 fn land_merge_proof(repo: &Path, sha: &str, trunk_sha: &str, lanes: &[String], row_id: Option<&str>, git: &Git) -> Option<String> {
+    land_merge_of(repo, sha, trunk_sha, lanes, row_id, git).map(|(lane, _)| lane)
+}
+
+/// [`land_merge_proof`]'s lane, and the message of the land merge that proves it.
+fn land_merge_of(repo: &Path, sha: &str, trunk_sha: &str, lanes: &[String], row_id: Option<&str>, git: &Git) -> Option<(String, String)> {
     if second_parent(repo, sha, git).is_some() {
         if let Some(msg) = commit_message(repo, sha, git) {
             if let Some(landed) = land_merge_lane_from_message(&msg) {
                 if let Some(matched) = land_lane_matches_row(&landed, lanes, row_id) {
                     if !is_reverted_on_trunk(repo, sha, trunk_sha, git) {
-                        return Some(format!("lane/{matched}"));
+                        return Some((format!("lane/{matched}"), msg));
                     }
                 }
             }
@@ -1342,10 +1470,46 @@ fn land_merge_proof(repo: &Path, sha: &str, trunk_sha: &str, lanes: &[String], r
             && !is_reverted_on_trunk(repo, merge_sha, trunk_sha, git)
             && !is_reverted_on_trunk(repo, sha, trunk_sha, git)
         {
-            return Some(format!("lane/{matched}"));
+            return Some((format!("lane/{matched}"), body.to_owned()));
         }
     }
     None
+}
+
+/// Whether `by` asked for the landing that put `sha` on the main of `repo`, and it landed from a lane of row `id`.
+pub(crate) fn landed_for_row(repo: &Path, id: &str, sha: &str, by: &str) -> bool {
+    let Some(repo) = normalize_checkout(repo.to_path_buf()) else { return false };
+    let Some(trunk_sha) = trunk_tip(&repo) else { return false };
+    let git = Git { timeout: std::time::Duration::from_secs(30) };
+    let lanes = bound_lane_names(&[Where { path: repo.clone(), branch: None }], Some(id));
+    let Some((_, message)) = land_merge_of(&repo, sha, &trunk_sha, &lanes, Some(id), &git) else { return false };
+    message
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("Land-Record: "))
+        .and_then(|raw| fleetd_infra::json::decode::<Value>(raw.as_bytes()).ok())
+        .is_some_and(|record| record.get("author").and_then(Value::as_str).is_some_and(|a| a.eq_ignore_ascii_case(by.trim())))
+}
+
+/// The tip of the main of `repo`, with no process started where the ref reads from its file.
+pub(crate) fn trunk_tip(repo: &Path) -> Option<String> {
+    let repo = normalize_checkout(repo.to_path_buf())?;
+    trunk(&repo, &Git { timeout: std::time::Duration::from_secs(30) }, 1 << 20).ok().map(|(_, sha)| sha)
+}
+
+/// Whether `sha`, or the landing that brought it, was taken out of main at `trunk_sha` and has not come back. A commit
+/// stays an ancestor of main after its undo, so ancestry alone reads it as there.
+pub(crate) fn taken_out(repo: &Path, sha: &str, trunk_sha: &str) -> bool {
+    let git = Git { timeout: std::time::Duration::from_secs(30) };
+    if is_reverted_on_trunk(repo, sha, trunk_sha, &git) {
+        return true;
+    }
+    let range = format!("{sha}..{trunk_sha}");
+    let ran = git.call(repo, &["log", "--first-parent", "--merges", "--ancestry-path", "--reverse", "--format=%H %P", &range], How { unset: &SELECTION_ENV, ..How::default() });
+    let first = ran.out.lines().next().filter(|_| ran.ok()).unwrap_or_default();
+    let mut words = first.split_whitespace();
+    let (Some(merge), Some(before)) = (words.next(), words.next()) else { return false };
+    is_ancestor_commit(repo, sha, before, &git) == Ok(false) && is_reverted_on_trunk(repo, merge, trunk_sha, &git)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1403,6 +1567,35 @@ fn lane_authorship(repo: &Path, lanes: &[String], shas: &[(String, String)], git
 }
 
 pub(crate) fn resolve(repo: &Path, token: &str, git: &Git) -> Result<String, String> {
+    let trimmed = token.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !has_git_bin_override() && full_sha(&lower) {
+        let mut resolved_other: Option<String> = None;
+        let mut err: Option<String> = None;
+        let ok = fleetd_infra::revlist_cache::commit_exists(repo, &lower, || {
+            let spec = format!("{token}^{{commit}}");
+            let ran = git.call(repo, &["rev-parse", "--verify", "-q", &spec], How { unset: &SELECTION_ENV, ..How::default() });
+            let sha = ran.out.trim();
+            if ran.code == 0 && sha == lower {
+                true
+            } else if ran.code == 0 && full_sha(sha) {
+                resolved_other = Some(sha.to_owned());
+                false
+            } else {
+                err = Some(format!("{} names no commit here: {}", text::repr(token), said(&ran)));
+                false
+            }
+        });
+        if ok {
+            return Ok(lower);
+        }
+        if let Some(other) = resolved_other {
+            return Ok(other);
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
     let spec = format!("{token}^{{commit}}");
     let ran = git.call(repo, &["rev-parse", "--verify", "-q", &spec], How { unset: &SELECTION_ENV, ..How::default() });
     let sha = ran.out.trim();
@@ -1507,7 +1700,7 @@ fn branch_trunk(repo: &Path, branch: &str, git: &Git) -> Result<(String, String)
     Err(format!("the declared trunk {branch} does not read here: {}", said(&last.1)))
 }
 
-fn touched_files(repo: &Path, sha: &str, strict: bool, git: &Git) -> Result<Vec<String>, String> {
+pub(crate) fn touched_files(repo: &Path, sha: &str, strict: bool, git: &Git) -> Result<Vec<String>, String> {
     let cache_key = (!has_git_bin_override() && full_sha(sha)).then(|| (common_cache_key(repo), sha.to_owned(), strict));
     if let Some(key) = &cache_key {
         let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -1555,7 +1748,7 @@ fn touched_files(repo: &Path, sha: &str, strict: bool, git: &Git) -> Result<Vec<
 }
 
 /// `sha`'s commit message, read once and cached the way [`commit_message_cites`] reads it.
-fn commit_message(repo: &Path, sha: &str, git: &Git) -> Option<String> {
+pub(crate) fn commit_message(repo: &Path, sha: &str, git: &Git) -> Option<String> {
     let cache_key = (!has_git_bin_override() && full_sha(sha)).then(|| (common_cache_key(repo), sha.to_owned()));
     let body = if let Some(key) = &cache_key {
         let mut c = commit_meta_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -1677,7 +1870,7 @@ fn line_keyword_attributes(before: &str) -> bool {
         "fix" | "fixes" | "fixed" | "close" | "closes" | "closed" | "resolve" | "resolves" | "resolved"
         | "cure" | "cures" | "cured" | "complete" | "completes" | "completed" | "address" | "addresses"
         | "addressed" | "implement" | "implements" | "implemented" | "finish" | "finishes" | "finished" => true,
-        "task" => had_colon,
+        "task" | "tasks" => had_colon,
         _ => false,
     }
 }
@@ -1805,10 +1998,6 @@ fn citation_path(citation: &str) -> &str {
     citation.split(':').next().unwrap_or(citation)
 }
 
-fn full_sha(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn said(ran: &Ran) -> String {
     let first = ran.err.lines().map(str::trim).find(|l| !l.is_empty()).or_else(|| {
         let o = ran.out.trim();
@@ -1821,13 +2010,7 @@ fn said(ran: &Ran) -> String {
 }
 
 pub fn tagged_project(row: &Row) -> Option<String> {
-    for key in ["about", "project"] {
-        let v = s(row, key);
-        if !v.is_empty() {
-            return Some(v.to_owned());
-        }
-    }
-    None
+    crate::verbs::tagged_project(row).map(str::to_owned)
 }
 
 pub(crate) enum Purpose {
@@ -1861,7 +2044,7 @@ pub(crate) fn commit_proof(
     let root = t.root();
     let project = tagged_project(row);
     let fab_home = fab_home_for(root, &st.union_fab_home);
-    let (row_paths, row_lanes) = close_scope(row);
+    let (mut row_paths, row_lanes) = close_scope(row);
     let row_dirs = named_dir_prefixes(row);
     let row_id = row.get("id").and_then(Value::as_str);
     let (repos, registry_unread) = project_repos(
@@ -1874,6 +2057,7 @@ pub(crate) fn commit_proof(
         &st.claims_file,
         &st.commit_proof_lane_repos,
     );
+    let untracked = add_tracked_paths(&mut row_paths, row, &repos, git);
     let (paths, dirs, fit) = match purpose {
         Purpose::Observation => (row_paths, row_dirs, Fit::Observation(row_id)),
         Purpose::Close | Purpose::LeadReview => {
@@ -1915,6 +2099,12 @@ pub(crate) fn commit_proof(
                 let rid = row.get("id").and_then(Value::as_str).unwrap_or("ID");
                 why.push_str(&format!(
                     " {rid} is tagged {project}, and a commit only another project's repository holds proves that project's row, not this one: retag it with `fab task update {rid} --project NAME --because TEXT`, declare the repository in {EXTRA_REPOS_KEY} for {project}, or pass --repo DIR naming the checkout the commit lives in."
+                ));
+            }
+            if !untracked.is_empty() {
+                why.push_str(&format!(
+                    " The ref {} is not tracked on main of any repository this close asked, so it names no path.",
+                    untracked.iter().map(|w| format!("'{}'", crate::text::repr(w))).collect::<Vec<_>>().join(", ")
                 ));
             }
             if text::cites_bare_sha(note) {
@@ -2142,6 +2332,11 @@ mod close_tests {
             repo
         }
 
+        fn scope(&self, row: &Row) -> bool {
+            let st = Settings::from_values(&Row::new()).unwrap();
+            has_close_scope(&self.0, &st, row, None, Some(self.0.to_str().unwrap()))
+        }
+
         /// A chat row named `id` in the test checkout's chat dir, so `commit_proof` can ask the chat store about it.
         fn chat_room(&self, id: &str) {
             let dir = self.0.join("chat");
@@ -2214,11 +2409,15 @@ mod close_tests {
 
     #[test]
     fn close_scope_requires_a_declared_path_or_valid_lane() {
+        let root = std::env::temp_dir().join(format!("g5-close-scope-none-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let st = Settings::from_values(&Row::new()).unwrap();
         let mut row = Row::new();
         row.insert("refs".into(), json!(["task/123", "https://example.invalid/src/a.rs", "../src/a.rs", "lane/foo~1", "lane/"]));
-        assert!(!has_close_scope(&row));
+        assert!(!has_close_scope(&root, &st, &row, None, None));
         row.insert("branch".into(), json!("refs/heads/lane/fix"));
-        assert!(has_close_scope(&row));
+        assert!(has_close_scope(&root, &st, &row, None, None));
         assert_eq!(close_scope(json!({"refs":["lane/fix.rs"]}).as_object().unwrap()), (vec![], vec!["fix.rs".to_owned()]));
     }
 
@@ -2230,12 +2429,12 @@ mod close_tests {
         let mentions = repo.change("src/b.rs", "reference task/123");
         let spaced = repo.change("src/a.rs ", "not the same path");
         let mut row = Row::from_iter([("id".to_owned(), json!("task/123"))]);
-        assert!(!has_close_scope(&row));
+        assert!(!repo.scope(&row));
         assert_eq!(repo.check(&row, "no citation", true).unwrap(), None);
         assert!(repo.check(&row, &topic, true).unwrap_err().contains(&topic));
         assert!(repo.check(&row, &topic, false).unwrap().is_some());
         row.insert("refs".into(), json!(["src/a.rs"]));
-        assert!(has_close_scope(&row));
+        assert!(repo.scope(&row));
         assert_eq!(repo.check(&row, &hit, true).unwrap().unwrap()["paths"], json!(["src/a.rs"]));
         assert!(repo.check(&row, &format!("{hit} {topic}"), true).unwrap_err().contains(&topic));
         assert!(repo.check(&row, &spaced, true).unwrap_err().contains("touches none"));
@@ -2254,7 +2453,7 @@ mod close_tests {
         };
         for cite in ["src/a.rs:88", "src/a.rs:10-20,30", "src/a.rs:10:20"] {
             let r = row(&[cite]);
-            assert!(has_close_scope(&r), "{cite} names no close scope");
+            assert!(repo.scope(&r), "{cite} names no close scope");
             let record = repo.check(&r, &hit, true).unwrap().unwrap();
             assert_eq!(record["paths"], json!(["src/a.rs"]), "{cite}");
         }
@@ -2264,11 +2463,11 @@ mod close_tests {
         assert!(repo.check(&miss, &hit, true).unwrap_err().contains("touches none"));
         assert!(repo.check(&miss, &other, true).unwrap().is_some());
         // A `:` whose tail is no line number still names no path (`claimed:SEAT`, `lane/NAME`, `mood:SEAT`, `pain:SLUG`).
-        assert!(named_paths(&row(&["claimed:fleet-demofc"])).is_empty());
+        assert!(named_paths(&row(&["claimed:fleet-demojc"])).is_empty());
         assert!(named_paths(&row(&["lane/qwen-proxyusage-skip-1216"])).is_empty());
         assert!(named_paths(&row(&["mood:seat-support", "pain:slow-land"])).is_empty());
         assert!(named_dir_prefixes(&row(&["mood:seat-support", "pain:slow-land"])).is_empty());
-        assert!(!has_close_scope(&row(&["mood:seat-support"])));
+        assert!(!repo.scope(&row(&["mood:seat-support"])));
         let with_mood = row(&["src/a.rs", "mood:seat-support"]);
         assert_eq!(repo.check(&with_mood, &hit, true).unwrap().unwrap()["paths"], json!(["src/a.rs"]));
         assert!(repo.check(&with_mood, &other, true).unwrap_err().contains("touches none"));
@@ -2286,7 +2485,7 @@ mod close_tests {
         let row = |refs: &[&str]| Row::from_iter([("id".to_owned(), json!("task/25435")), ("refs".to_owned(), json!(refs))]);
         // The ref names the file itself: the commit that changed it proves.
         let r = row(&["rust/crates/Makefile"]);
-        assert!(has_close_scope(&r), "rust/crates/Makefile names no close scope");
+        assert!(repo.scope(&r), "rust/crates/Makefile names no close scope");
         let proof = repo.check(&r, &hit, true);
         assert!(proof.is_ok(), "check: {:?}", proof);
         assert_eq!(repo.check(&r, &hit, true).unwrap().unwrap()["paths"], json!(["rust/crates/Makefile"]));
@@ -2380,6 +2579,22 @@ mod close_tests {
     }
 
     #[test]
+    fn a_testsize_ref_names_the_path_under_it() {
+        let repo = Checkout::new("testsize");
+        let hit = repo.change("src/a.rs", "cure");
+        let other = repo.change("src/b.rs", "elsewhere");
+        let row = Row::from_iter([
+            ("id".to_owned(), json!("task/25663")),
+            ("refs".to_owned(), json!(["testsize/src/a.rs"])),
+        ]);
+        assert!(repo.scope(&row), "testsize/src/a.rs names no close scope");
+        assert_eq!(named_paths(&row), vec!["src/a.rs".to_owned()]);
+        assert_eq!(repo.check(&row, &hit, true).unwrap().unwrap()["paths"], json!(["src/a.rs"]));
+        // THE TOOTH: a commit that touched another file only still refuses; the strip names one path, no more.
+        assert!(repo.check(&row, &other, true).unwrap_err().contains("touches none"));
+    }
+
+    #[test]
     fn a_land_merge_proves_the_lane_that_wrote_its_second_parent() {
         let repo = Checkout::new("landmerge");
         repo.change("src/base.rs", "shared");
@@ -2441,6 +2656,8 @@ mod close_tests {
 
         // 1. Trusted `observed.commit` on trunk with genuine attribution vs passing mentions.
         let obs_attr = repo.change("src/other.rs", "fix(hooks): handle record");
+        let obs_tasks_trailer = repo.change("src/other.rs", "fix(reboot): excuse limited seat\n\nTasks: task/24220.");
+        let obs_tasks_multi = repo.change("src/other.rs", "fix(reboot): multi trailer\n\nTasks: task/20000, task/24220");
         repo.git(&["checkout", "-qb", "tmp-obs"]);
         let obs_tip = repo.change("src/obs_tip.rs", "fix(hooks): close edge\n\nCloses task/24220");
         repo.git(&["checkout", "-q", "main"]);
@@ -2459,6 +2676,8 @@ mod close_tests {
             ])
         };
         assert!(repo.check(&obs_row("measured", &obs_attr, &obs_merge), &obs_attr, true).unwrap().is_some());
+        assert!(repo.check(&obs_row("measured", &obs_tasks_trailer, &obs_tasks_trailer), &obs_tasks_trailer, true).unwrap().is_some());
+        assert!(repo.check(&obs_row("measured", &obs_tasks_multi, &obs_tasks_multi), &obs_tasks_multi, true).unwrap().is_some());
         assert!(repo.check(&obs_row("measured", &obs_tip, &obs_merge), &obs_merge, true).unwrap().is_some());
         assert!(repo.check(&obs_row("told", &obs_attr, &obs_merge), &obs_attr, true).is_err());
         for passing in [
@@ -2468,6 +2687,7 @@ mod close_tests {
             "per task/24220",
             "like task/24220",
             "after task/24220",
+            "other tasks task/24220",
         ] {
             let pass_sha = repo.change("src/other.rs", passing);
             assert!(repo.check(&obs_row("measured", &pass_sha, &pass_sha), &pass_sha, true).is_err(), "{passing}");
@@ -2480,12 +2700,12 @@ mod close_tests {
             ("id".to_owned(), json!("task/25161")),
             ("refs".to_owned(), json!(["rust/crates/fleetd-planner/src"])),
         ]);
-        assert!(has_close_scope(&scoped_dir));
+        assert!(repo.scope(&scoped_dir));
         let rec = repo.check(&scoped_dir, &dir_hit, true).unwrap().unwrap();
         assert_eq!(rec["paths"], json!(["rust/crates/fleetd-planner/src/board.rs"]));
         for wide in ["rust/crates", "rust", "go", "src"] {
             let r = Row::from_iter([("id".to_owned(), json!("task/25161")), ("refs".to_owned(), json!([wide]))]);
-            assert!(!has_close_scope(&r), "{wide}");
+            assert!(!repo.scope(&r), "{wide}");
             assert!(repo.check(&r, &dir_hit, true).is_err(), "{wide}");
             let r2 = Row::from_iter([("id".to_owned(), json!("task/25161")), ("refs".to_owned(), json!([wide, "src/unrelated.rs"]))]);
             assert!(repo.check(&r2, &dir_hit, true).is_err(), "{wide} + untouched file");
@@ -2502,11 +2722,11 @@ mod close_tests {
             repo.git(&["branch", "-D", tmp]);
             (merge, tip)
         };
-        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demofc-task-15033~3");
+        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demojc-task-15033~3");
         let (other_merge, other_tip) = land_as("tmp-other", "src/other2.rs", "lane/other-seat-work~3");
-        let lane_row = lanes_only(&["lane/helper-fleet-demofc-task-15033"]);
-        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demofc-task-15033");
-        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demofc-task-15033");
+        let lane_row = lanes_only(&["lane/helper-fleet-demojc-task-15033"]);
+        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demojc-task-15033");
+        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demojc-task-15033");
         assert!(repo.check(&lane_row, &other_merge, true).is_err());
         assert!(repo.check(&lane_row, &other_tip, true).is_err());
 
@@ -2570,6 +2790,66 @@ mod close_tests {
             assert!(repo.check(&row_diff_path, sha, true).is_err(), "plain commit must refuse: {sha}");
             assert!(repo.check(&row_unscoped, sha, true).is_err(), "plain commit (unscoped) must refuse: {sha}");
         }
+    }
+
+    #[test]
+    fn a_slash_word_with_no_extension_passes_when_tracked_on_main() {
+        let repo = Checkout::new("slashnoext");
+        fs::create_dir_all(repo.0.join("scripts")).unwrap();
+        let tracked = repo.change("scripts/land-secrets-check", "add scripts/land-secrets-check");
+        let row = Row::from_iter([
+            ("id".to_owned(), json!("task/25575")),
+            ("project".to_owned(), json!("fleet")),
+            ("repo".to_owned(), json!(repo.0.to_str().unwrap())),
+            ("refs".to_owned(), json!(["scripts/land-secrets-check"])),
+        ]);
+        // The word is tracked on main: it classifies as a path and the commit that added it proves.
+        let proof = repo.check(&row, &tracked, true).unwrap().unwrap();
+        assert_eq!(proof["paths"], json!(["scripts/land-secrets-check"]));
+        // A word no repository tracks on its main names no path, and the refusal says so by name.
+        let row2 = Row::from_iter([
+            ("id".to_owned(), json!("task/25575")),
+            ("project".to_owned(), json!("fleet")),
+            ("repo".to_owned(), json!(repo.0.to_str().unwrap())),
+            ("refs".to_owned(), json!(["scripts/not-tracked-here"])),
+        ]);
+        let err = repo.check(&row2, &tracked, true).unwrap_err();
+        assert!(err.contains("not tracked on main"), "{err}");
+        fs::create_dir_all(repo.0.join("rust/crates")).unwrap();
+        repo.change("rust/crates/x.rs", "under rust/crates");
+        let row3 = Row::from_iter([
+            ("id".to_owned(), json!("task/25575")),
+            ("project".to_owned(), json!("fleet")),
+            ("repo".to_owned(), json!(repo.0.to_str().unwrap())),
+            ("refs".to_owned(), json!(["rust/crates"])),
+        ]);
+        let err = repo.check(&row3, &tracked, true).unwrap_err();
+        assert!(err.contains("not tracked on main"), "{err}");
+    }
+
+    #[test]
+    fn has_close_scope_reads_a_ref_the_way_commit_proof_reads_it() {
+        let repo = Checkout::new("scope-agrees");
+        fs::create_dir_all(repo.0.join("scripts")).unwrap();
+        repo.change("scripts/land-secrets-check", "add scripts/land-secrets-check");
+        let tracked_word = Row::from_iter([
+            ("id".to_owned(), json!("task/25951")),
+            ("project".to_owned(), json!("fleet")),
+            ("repo".to_owned(), json!(repo.0.to_str().unwrap())),
+            ("refs".to_owned(), json!(["scripts/land-secrets-check"])),
+        ]);
+        assert!(repo.scope(&tracked_word), "scripts/land-secrets-check names no close scope");
+        // A word no repository tracks on its main names no path: still no scope, and the refusal names it.
+        let untracked_word = Row::from_iter([
+            ("id".to_owned(), json!("task/25951")),
+            ("project".to_owned(), json!("fleet")),
+            ("repo".to_owned(), json!(repo.0.to_str().unwrap())),
+            ("refs".to_owned(), json!(["scripts/not-tracked-here"])),
+        ]);
+        assert!(!repo.scope(&untracked_word), "an untracked word named a close scope");
+        // Must not change: a row that names no file at all still has no scope.
+        let no_file = Row::from_iter([("id".to_owned(), json!("task/25951")), ("refs".to_owned(), json!(["task/25951"]))]);
+        assert!(!repo.scope(&no_file));
     }
 }
 
@@ -2683,6 +2963,20 @@ mod hardening_w3_tests {
         let (_, updated) = claim_repos_and_lanes(&root, "claims.json", &projects, Some("task/999"), &[]);
         assert!(updated.iter().any(|l| l == "added"), "new config binding must be observed: {updated:?}");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_setting_list_resolves_words_delta() {
+        let root = std::env::temp_dir().join(format!("commitproof-delta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("demo")).unwrap();
+        std::fs::write(
+            root.join("demo").join("settings.json"),
+            serde_json::json!({"tasks.commit_proof.extra_repos": {"add": ["~/repo-a", "~/repo-b"], "drop": ["~/repo-b"]}}).to_string(),
+        ).unwrap();
+        let got = project_setting_list_under(&root, "demo", EXTRA_REPOS_KEY);
+        assert_eq!(got, vec!["~/repo-a".to_owned()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

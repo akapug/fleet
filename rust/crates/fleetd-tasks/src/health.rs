@@ -14,7 +14,7 @@
 //!   * **trend** — the open count 7 days ago is `open − (opened_7d − ended_7d)`; the ledger burns down when more
 //!     ended than opened over the 7 days.
 
-use crate::argv::{self, TASK_FLAGS, TASK_USAGE};
+use crate::argv::{self, task_usage, TASK_FLAGS};
 use crate::clock;
 use crate::duetruth;
 use crate::legacy;
@@ -30,6 +30,7 @@ use std::path::Path;
 
 const DAY: f64 = 86_400.0;
 const QUIET_DAYS: f64 = 3.0;
+const OLD_S: f64 = 30.0 * DAY;
 
 /// One scope's figures: the counts over the rows the scope holds.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -55,6 +56,9 @@ pub struct Figures {
     ended_7d: u64,
     done_7d: u64,
     retired_7d: u64,
+    old: u64,
+    old_undated: u64,
+    old_week: u64,
 }
 
 impl Figures {
@@ -79,6 +83,10 @@ impl Figures {
     pub fn ends_waiting_for_event(&self) -> u64 {
         self.ends_waiting_for_event
     }
+
+    pub fn old_tasks(&self) -> (u64, u64, u64) {
+        (self.old, self.old_undated, self.old_week)
+    }
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -100,13 +108,13 @@ impl Snapshot {
 
 /// Fold task rows once into whole-ledger and per-project health figures at `now`, over the exact rows
 /// `fab task list` names so open counts never disagree across `fab task health`, `/work`, and `/`.
-pub fn snapshot_rows<'a>(rows: impl Iterator<Item = &'a Row>, now: f64, owners: &[String]) -> Snapshot {
+pub fn snapshot_rows<'a>(rows: impl Iterator<Item = &'a Row>, now: f64, owners: &[String], root: Option<&Path>) -> Snapshot {
     let mut all = Figures::default();
     let mut by_project: std::collections::BTreeMap<String, Figures> = std::collections::BTreeMap::new();
     for row in rows {
-        count(row, now, owners, &mut all);
+        count(row, now, owners, root, &mut all);
         let key = tagged_project(row).unwrap_or("(no project)").to_owned();
-        count(row, now, owners, by_project.entry(key).or_default());
+        count(row, now, owners, root, by_project.entry(key).or_default());
     }
     let mut ordered: Vec<(String, Figures)> = by_project.into_iter().collect();
     ordered.sort_by(|a, b| b.1.open.cmp(&a.1.open).then(a.0.cmp(&b.0)));
@@ -116,7 +124,7 @@ pub fn snapshot_rows<'a>(rows: impl Iterator<Item = &'a Row>, now: f64, owners: 
 /// One-pass snapshot over the native rows that speak for their id and the routed ones, as `fab task list` reads them.
 pub(crate) fn snapshot_record(record: &Record, routed: &Rows, now: f64) -> Snapshot {
     let owners = crate::owner::owner_names(&record.settings);
-    snapshot_rows(listed(record, routed), now, &owners)
+    snapshot_rows(listed(record, routed), now, &owners, Some(record.root()))
 }
 
 /// What the open rows of one scope wait for.
@@ -226,26 +234,51 @@ pub fn left<'a>(global: &Path, rules: &Rules, rows: impl Iterator<Item = &'a Row
     })
 }
 
-/// The resident's one count of what is left, and when it was made.
+/// The resident's one count of what is left, and when it was made. `generation` is the record's generation as it stood
+/// when the count was made: it stands while nothing was folded into the record after it.
 pub struct Reading {
     at: f64,
+    generation: u64,
     remains: Result<Remains, String>,
 }
+
+/// How long a count stands when nothing was folded into the record after it. A date or an event that comes due is
+/// counted anew within it, so a row waiting on one is never held longer than this.
+const KEEP_S: f64 = 300.0;
 
 /// Make the count over the open rows `fab task list` names and keep it on `tasks` for the verb. The record is held only to
 /// copy them (and one ended row of each project, so that a project with none open is still named): the judge reads lanes
 /// and helpers without it. `global` holds the settings, lanes and registry the judge reads.
+///
+/// The resident makes this every `bones.reserve_park.look_s` whether or not anything moved. Judging every open row is
+/// dear, so the last count stands while the record's own generation is the one it was made on and it is under
+/// [`KEEP_S`] old; a count that did not read never stands, so an unread source stays UNKNOWN.
 pub(crate) fn read_left(tasks: &crate::Tasks, global: &Path, now: f64) -> Result<std::sync::Arc<Reading>, String> {
-    let count = || {
+    // The generation is taken where the rows are copied, so it is the one the count stands on: a row folded between
+    // the look above and here is in this count and moves the mark.
+    let count = || -> Result<(u64, Result<Remains, String>), String> {
         let union = tasks.union_rows(&crate::settings::Settings::load(tasks.root())?)?;
-        let rows: Vec<Row> = tasks.with_record(|record| {
+        let (mark, rows): (u64, Vec<Row>) = tasks.with_record(|record| {
             record.refresh()?;
             let mut ended = BTreeSet::new();
-            Ok(listed(record, &union).filter(|row| !closed(row) || ended.insert(tagged_project(row).unwrap_or("").to_owned())).cloned().collect())
+            Ok((record.generation(), listed(record, &union).filter(|row| !closed(row) || ended.insert(tagged_project(row).unwrap_or("").to_owned())).cloned().collect()))
         })?;
-        left(global, &Rules::of_root(global), rows.iter(), now)
+        Ok((mark, left(global, &Rules::of_root(global), rows.iter(), now)))
     };
-    let reading = std::sync::Arc::new(Reading { at: now, remains: count() });
+    let standing = tasks.left_reading.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // The record is asked only where a count stands that may be kept: without one, its look would be made twice.
+    if let Some(kept) = standing.filter(|r| r.remains.is_ok() && now - r.at < KEEP_S) {
+        let mark = tasks.with_record(|record| {
+            record.refresh()?;
+            Ok(record.generation())
+        })?;
+        if kept.generation == mark {
+            return Ok(kept);
+        }
+    }
+    // A count that did not read stays the last Reading, as UNKNOWN, never an empty one; it never stands (above), whatever its mark.
+    let (made_on, remains) = match count() { Ok(pair) => pair, Err(why) => (0, Err(why)) };
+    let reading = std::sync::Arc::new(Reading { at: now, generation: made_on, remains });
     *tasks.left_reading.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::clone(&reading));
     Ok(reading)
 }
@@ -265,6 +298,7 @@ fn next_count(tasks: &crate::Tasks, now: f64) -> String {
 }
 
 /// The rows `fab task list` names: the native ones that speak for their id, and the routed ones beside them.
+/// native-only: with `legacy::routed` beside it
 fn listed<'a>(record: &'a Record, routed: &'a Rows) -> impl Iterator<Item = &'a Row> {
     record
         .records()
@@ -284,13 +318,13 @@ pub(crate) fn command(tasks: &crate::Tasks, mut say: Say, args: &[String], union
     if !foreign.is_empty() {
         let named: Vec<String> = foreign.iter().map(|k| format!("--{}", k.replace('_', "-"))).collect();
         let be = if foreign.len() == 1 { "is" } else { "are" };
-        return Ok(say.fail(2, &format!("fab task health: {} {be} not read by this verb\n{TASK_USAGE}", named.join(", "))));
+        return Ok(say.fail(2, &format!("fab task health: {} {be} not read by this verb\n{}", named.join(", "), task_usage())));
     }
     if let Some(stray) = words.iter().find(|w| w.starts_with('-')) {
-        return Ok(say.fail(2, &format!("fab task health: unknown flag {stray}\n{TASK_USAGE}")));
+        return Ok(say.fail(2, &format!("fab task health: unknown flag {stray}\n{}", task_usage())));
     }
     if let Some(word) = words.first() {
-        return Ok(say.fail(2, &format!("fab task health: unexpected {}\n{TASK_USAGE}", repr(word))));
+        return Ok(say.fail(2, &format!("fab task health: unexpected {}\n{}", repr(word), task_usage())));
     }
     let project = flag(&fields, "project");
     if switch(&fields, "all_projects") {
@@ -375,9 +409,18 @@ pub(crate) fn command(tasks: &crate::Tasks, mut say: Say, args: &[String], union
 }
 
 /// Fold one row into the figures at `now`.
-fn count(row: &Row, now: f64, owners: &[String], fig: &mut Figures) {
+fn count(row: &Row, now: f64, owners: &[String], root: Option<&Path>, fig: &mut Figures) {
     let native = !s(row, "state").is_empty();
     let created = if native { f(row, "created") } else { legacy::filed(row) }.unwrap_or(0.0);
+    let age = [row.get("created"), row.get("created_at"), row.get("ts")]
+        .into_iter()
+        .flatten()
+        .find_map(|v| {
+            v.as_f64().filter(|t| t.is_finite() && *t > 0.0)
+                .or_else(|| v.as_str().and_then(crate::clock::parse_stamp).filter(|t| t.is_finite() && *t > 0.0))
+        });
+    let undated = age.is_none();
+    let old_at = |at: f64| age.is_none_or(|t| at - t > OLD_S);
     // Opened: every row's creation falls in the window, open or closed — a row opened and ended inside the window
     // was opened in it, and the trend's net movement needs both sides counted.
     if now - created <= DAY {
@@ -415,7 +458,8 @@ fn count(row: &Row, now: f64, owners: &[String], fig: &mut Figures) {
         }
         // Ended: the close instant, split done and retired (abandoned).
         let done = u64::from(if native { s(row, "state") == "done" } else { s(row, "status") == "closed" });
-        if let Some(at) = if native { duetruth::closed_at(row) } else { legacy::ended(row) } {
+        let ended_at = if native { duetruth::closed_at(row) } else { legacy::ended(row) };
+        if let Some(at) = ended_at {
             if now - at <= DAY {
                 fig.ended_24h += 1;
                 fig.done_24h += done;
@@ -425,18 +469,33 @@ fn count(row: &Row, now: f64, owners: &[String], fig: &mut Figures) {
                 fig.ended_7d += 1;
                 fig.done_7d += done;
                 fig.retired_7d += 1 - done;
+                // It ended inside the week, so it was still open a week ago; an older end was not.
+                if old_at(now - 7.0 * DAY) {
+                    fig.old_week += 1;
+                }
             }
         }
         return;
     }
     // Open.
     fig.open += 1;
+    if old_at(now) {
+        fig.old += 1;
+        if undated {
+            fig.old_undated += 1;
+        }
+        // Open now reads as open a week ago — the same standing assumption the trend's was_open
+        // makes — and the bound then sat a week deeper.
+        if old_at(now - 7.0 * DAY) {
+            fig.old_week += 1;
+        }
+    }
     if let Some(due) = f(row, "due") {
         if due < now {
             fig.late += 1;
         }
     }
-    let proposal_stands = fleetd_bones::seat_passes::lifecycle::close_proposal_stands(row, now);
+    let proposal_stands = crate::close_proposal::proposal_stands(row, now, root);
     if owner_wait::marked_waits_on_owner(&Value::from(row.clone())) || s(row, "state") == "met" || proposal_stands {
         fig.waiting += 1;
     }
@@ -477,6 +536,7 @@ fn json_figures(fig: &Figures) -> Value {
         "trend": {"open_was_7d_ago": fig.was_open(), "burning_down": fig.burning_down()},
         "today": {"opened": fig.opened_24h, "ended": fig.ended_24h, "done": fig.done_24h, "retired": fig.retired_24h, "closes_waiting_on_lead": fig.closes_waiting_on_lead_24h, "closes_look_first": fig.closes_look_first_24h, "ends_reopened": fig.ends_reopened_24h},
         "seven_days": {"opened": fig.opened_7d, "ended": fig.ended_7d, "done": fig.done_7d, "retired": fig.retired_7d, "ends_reopened": fig.ends_reopened_7d},
+        "old_tasks": {"open_over_30d": fig.old, "undated": fig.old_undated, "a_week_ago": fig.old_week},
     })
 }
 
@@ -628,5 +688,50 @@ mod tests {
         ] {
             assert_eq!(decide(agent, 1800.0), want, "{agent:?}");
         }
+    }
+
+    // The resident makes the count every `bones.reserve_park.look_s` whether or not anything moved: while the record's
+    // generation stands and the count is under `KEEP_S`, the last one stands; past it, a new one is made.
+    #[test]
+    fn the_last_count_stands_while_the_record_stands_and_a_new_one_is_made_past_keep() {
+        let now = 1_800_000_000.0;
+        let dir = std::env::temp_dir().join(format!("g5-left-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tasks = crate::Tasks::open(&dir);
+        let first = read_left(&tasks, &dir, now).unwrap_or_else(|e| panic!("the count did not read: {e}"));
+        let standing = read_left(&tasks, &dir, now + 30.0).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &standing), "nothing moved, so the count was made again");
+        let past = read_left(&tasks, &dir, now + KEEP_S + 1.0).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &past), "a count older than KEEP_S stands past KEEP_S");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_open_tasks_count_undated_as_old_and_the_same_count_a_week_ago() {
+        let now = 1_800_000_000.0;
+        let day = 86_400.0;
+        let task = |id: &str, state: &str, created: Option<f64>, closed_at: Option<f64>| {
+            let mut r = json!({"id": id, "kind": "task", "state": state, "about": "fleet", "title": "t", "owner": "ann"});
+            if let Some(c) = created { r["created"] = json!(c); }
+            if let Some(at) = closed_at { r["closed"] = json!({"at": at}); }
+            r.as_object().unwrap().clone()
+        };
+        let rows = [
+            task("task/1", "open", Some(now - 40.0 * day), None),                  // 40d old; 33d a week ago: old both times
+            task("task/2", "open", Some(now - 33.0 * day), None),                  // 33d old; 26d a week ago: old now only
+            task("task/3", "open", None, None),                                    // undated: old at every age
+            task("task/4", "open", Some(now - 10.0 * day), None),                   // young
+            task("task/5", "done", Some(now - 60.0 * day), Some(now - 2.0 * day)),  // ended in the week: open+old a week ago
+            task("task/6", "done", Some(now - 60.0 * day), Some(now - 10.0 * day)), // ended before the week: not open then
+            task("task/7", "done", Some(now - 20.0 * day), Some(now - 2.0 * day)),  // ended in the week but 13d old then
+        ];
+        let snap = snapshot_rows(rows.iter(), now, &[], None);
+        // open+old now: task/1, task/2, task/3 — 3, of them 1 undated;
+        // a week ago: task/1 (33d then), task/3 (undated), task/5 (53d then, still open) — 3.
+        assert_eq!(snap.all.old_tasks(), (3, 1, 3));
+        assert_eq!(snap.for_project("fleet").old_tasks(), (3, 1, 3));
+        // A routed row carries no created/ts: undated, so old, and said.
+        let routed = [json!({"id": "task/8", "kind": "task", "status": "open", "about": "fleet", "title": "r"}).as_object().unwrap().clone()];
+        assert_eq!(snapshot_rows(routed.iter(), now, &[], None).all.old_tasks(), (1, 1, 1));
     }
 }

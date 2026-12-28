@@ -164,12 +164,10 @@ impl EventsDuty {
         .map_err(|_| refusal("storage_io", "events/writer.lock held past its wait"))
     }
 
-    /// `fleetd.events_receipts_max`: the most receipts the in-process ledger holds.
+    /// The most receipts the in-process ledger holds.
     fn receipts_max(&self) -> usize {
-        crate::settings::products::host_setting(&self.state_root, "fleetd.events_receipts_max")
-            .and_then(|v| v.as_u64())
-            .filter(|n| *n > 0)
-            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("fleetd.events_receipts_max")) as usize
+        const RECEIPTS_MAX: usize = 16_384;
+        RECEIPTS_MAX
     }
 
     /// Fold the receipt lines appended since the last read (the caller holds the lock). A line that
@@ -902,12 +900,6 @@ pub mod receipts {
         home.join(".state").join("events.jsonl")
     }
 
-    fn rotated(path: &Path) -> PathBuf {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".1");
-        PathBuf::from(name)
-    }
-
     pub fn record(home: &Path, actor: &str, verb: &str, target: &str, summary: &str, now: f64) {
         let path = path(home);
         let Some(dir) = path.parent() else {
@@ -917,7 +909,7 @@ pub mod receipts {
             return;
         }
         if fs::metadata(&path).map(|m| m.len() > EVENTS_MAX).unwrap_or(false) {
-            let _ = fs::rename(&path, rotated(&path));
+            let _ = fs::rename(&path, super::rotated_path(&path));
         }
         let mut row = json!({
             "v": 1,
@@ -941,7 +933,7 @@ pub mod receipts {
         let path = path(home);
         let mut lines = tail_lines(&path, limit);
         if lines.len() < limit {
-            let mut older = tail_lines(&rotated(&path), limit - lines.len());
+            let mut older = tail_lines(&super::rotated_path(&path), limit - lines.len());
             older.append(&mut lines);
             lines = older;
         }
@@ -1010,11 +1002,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let duty = EventsDuty::new(&root);
-        assert_eq!(duty.receipts_max(), fleetd_infra::settings_read::fleet_default_usize("fleetd.events_receipts_max"));
-        fs::write(root.join("settings.json"), br#"{"fleetd.events_receipts_max": 3}"#).unwrap();
-        assert_eq!(duty.receipts_max(), 3);
+        assert_eq!(duty.receipts_max(), 16_384);
         let r = duty.census().into_iter().next().unwrap();
-        assert_eq!((r.bound_kind.as_str(), r.bound), ("fleetd.events_receipts_max", Some(3)));
+        assert_eq!((r.bound_kind.as_str(), r.bound), ("fleetd.events_receipts_max", Some(16_384)));
         let _ = fs::remove_dir_all(&root);
     }
 

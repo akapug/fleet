@@ -1,8 +1,14 @@
 package fabd
 
 import (
+	"context"
+	"net"
 	"os"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/akapug/fleet/client/internal/proto"
 )
 
 // Choosing connects to nothing now: an address a shared connection stands to is taken before one that needs a
@@ -50,5 +56,49 @@ func TestALostAddressForgetsOnlyItself(t *testing.T) {
 	}
 	if _, err := callHosts(&b, func(one *Binding) (int, error) { return 0, &Unreachable{Msg: "cut " + one.Gateway.Host} }); err == nil || heldHost(&door) != "" {
 		t.Fatalf("err %v, remembered %q, want none once it is lost itself", err, heldHost(&door))
+	}
+}
+
+// A wait-mux stream that drops from an old address must not forget the address another call has moved to.
+func TestWaitMuxLossForgetsOnlyItsOwnAddress(t *testing.T) {
+	t.Cleanup(SetReconnectDraw(func(time.Duration) time.Duration { return time.Millisecond }))
+	d := newFakeDoor(t, map[string]any{"hosts": []string{"one.example", "two.example"}})
+	was := ending.Swap(false)
+	t.Cleanup(func() { ending.Store(was) })
+	door := d.binding.Gateway
+	t.Cleanup(func() { forgetHost(door) })
+	var bridges atomic.Int32
+	heldAtReconnect := make(chan string, 1)
+	t.Cleanup(serveFollowerPeer(t, time.Now().Add(8*time.Second), &bridges, func(conn net.Conn, done <-chan struct{}) {
+		n := bridges.Load()
+		if n == 2 {
+			select {
+			case heldAtReconnect <- heldHost(door):
+			default:
+			}
+		}
+		if !openFollowerFixture(t, conn) {
+			return
+		}
+		var doc map[string]any
+		if proto.ReadFrame(conn, &doc) != nil {
+			return
+		}
+		if n == 1 {
+			holdHost(door, "two.example") // another caller moved to two.example while this stream rode one.example
+			return                        // cut the stream on one.example
+		}
+		proto.WriteFrame(conn, okReply(map[string]any{"id": doc["id"], "job": map[string]any{"revision": 2}}))
+	}))
+	b := *d.binding
+	if err := b.EnableWaitMux("proj"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.CloseWaitMux)
+	if _, err := CallFollowingContext(context.Background(), &b, fixtureWait("job_aaaaaaaaaaaaaaaaaaaaaaaa", 1)); err != nil {
+		t.Fatalf("follow across stream loss: %v", err)
+	}
+	if got := <-heldAtReconnect; got != "two.example" {
+		t.Fatalf("remembered at reconnect = %q, want two.example (stream loss on one.example wiped it)", got)
 	}
 }

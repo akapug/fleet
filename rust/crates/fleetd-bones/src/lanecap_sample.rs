@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 pub const LEDGER: &str = "lane-capacity.jsonl";
 
+/// A memo older than this is a gone seat's (`SampleInput::gone_after_s`, and capacity.rs's sum of a word's agents).
+pub const GONE_AFTER_S: f64 = 21_600.0;
+
 /// One seat as a row counts it: the memo's fields, its age judged by the caller's `now`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SampleSeat {
@@ -26,6 +29,63 @@ pub struct SampleSeat {
     pub at: f64,
 }
 
+/// One seat's waiting work at a sample. `rows` None: its rows did not read, which is never 0.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatWaiting {
+    pub project: String,
+    pub rows: Option<i64>,
+}
+
+/// `("waiting", "waiting_seats")`: per project the sum of its seats' rows, and each seat's own. A zero is left out; a null
+/// is unread: a seat with a free place that did not read, and its project when no seat of it counts a row.
+fn waiting_maps(waiting: &BTreeMap<String, SeatWaiting>, sampled: &[Value]) -> (Map<String, Value>, Map<String, Value>) {
+    let (mut sums, mut unread): (BTreeMap<String, i64>, Vec<String>) = Default::default();
+    let mut seats = Map::new();
+    // A sampled seat is counted under the project word its own entry carries: the one its free place stands under.
+    let project_of = |seat: &str| sampled.iter().find(|e| e[0].as_str() == Some(seat)).and_then(|e| e[1].as_str());
+    for (seat, w) in waiting {
+        if let Some(n) = w.rows.filter(|n| *n > 0) {
+            *sums.entry(project_of(seat).unwrap_or(&w.project).to_owned()).or_default() += n;
+            seats.insert(seat.clone(), json!(n));
+        }
+    }
+    for e in sampled {
+        let (Some(seat), Some(project)) = (e[0].as_str(), e[1].as_str()) else { continue };
+        let free = e[3].as_i64().zip(e[4].as_i64()).is_some_and(|(run, limit)| run < limit);
+        if free && project != "-" && waiting.get(seat).and_then(|w| w.rows).is_none() {
+            seats.insert(seat.to_owned(), Value::Null);
+            unread.push(project.to_owned());
+        }
+    }
+    let mut projects: Map<String, Value> = unread.into_iter().map(|p| (p, Value::Null)).collect();
+    projects.extend(sums.into_iter().map(|(p, n)| (p, json!(n))));
+    (projects, seats)
+}
+
+/// A project's waiting rows in a sample's `waiting` map: 0 for a project it does not name, None for one it names unread.
+fn waiting_of(map: &Map<String, Value>, project: &str) -> Option<i64> {
+    map.get(project).map_or(Some(0), Value::as_i64)
+}
+
+/// Whether one sample shows a free place beside waiting work of its own project (`project` narrows to one). None: it did
+/// not read. The one judge of the console's page and [`free_beside`].
+pub fn beside(seats: Option<&Value>, waiting: Option<&Value>, project: Option<&str>) -> Option<bool> {
+    let map = waiting.and_then(Value::as_object)?;
+    let free: std::collections::BTreeSet<&str> = seats.and_then(Value::as_array).into_iter().flatten()
+        .filter(|s| s[3].as_i64().is_some_and(|run| run < s[4].as_i64().unwrap_or(i64::MAX)))
+        .filter_map(|s| s.get(1).and_then(Value::as_str))
+        .collect();
+    let mut unread = false;
+    for name in project.map_or_else(|| free.iter().copied().collect(), |p| vec![p]) {
+        match waiting_of(map, name) {
+            Some(n) if n > 0 && free.contains(name) => return Some(true),
+            Some(_) => {}
+            None => unread = true,
+        }
+    }
+    (!unread).then_some(false)
+}
+
 /// Inputs of one sample: what the caller read this minute.
 pub struct SampleInput<'a> {
     pub now: f64,
@@ -35,15 +95,13 @@ pub struct SampleInput<'a> {
     /// The capacity modes' rows in their own order, `(key, mode, lanes)`: a row keyed `base@project` is homed and only
     /// adds its lanes to `base`; a row keyed `base` sets `base`'s label and adds to whatever is held.
     pub families: &'a [(String, String, Option<i64>)],
-    /// `{seat: share}` from the per-minute plan controller; empty when nothing was measured.
-    pub pace: &'a BTreeMap<String, f64>,
     /// `stopguard.slots_memo_s`: a memo older than this is UNKNOWN.
     pub memo_s: f64,
     /// `bones.lanecap.gone_after_s`: a memo older than this is a gone seat, left out.
     pub gone_after_s: Option<f64>,
-    /// The ready rows waiting per project (`{project: count}`), read this minute by the tick's own offer read:
-    /// None when they did not read, and then the row says none and [`free_beside`] counts the minute UNKNOWN.
-    pub waiting: Option<&'a BTreeMap<String, i64>>,
+    /// The held rows that could start now, seat by seat, as the board counts them: None when no seat was read this
+    /// minute, and then the row says none and [`free_beside`] counts the minute UNKNOWN.
+    pub waiting: Option<&'a BTreeMap<String, SeatWaiting>>,
 }
 
 pub const WORKING: &str = "Working";
@@ -51,16 +109,9 @@ pub const WORKING: &str = "Working";
 pub fn sample(input: &SampleInput<'_>) -> Value {
     let mut seats: Vec<Value> = Vec::new();
     let mut unknown: Vec<Value> = Vec::new();
-    let mut paced: BTreeMap<String, f64> = BTreeMap::new();
     for m in input.seats {
         if input.gone_after_s.is_some_and(|g| input.now - m.at > g) {
             continue;
-        }
-        if let Some(share) = input.pace.get(&m.seat).copied().filter(|s| *s >= 0.0) {
-            let e = paced.entry(m.family.clone()).or_insert(0.0);
-            if share > *e {
-                *e = round3(share);
-            }
         }
         let fresh = m.at.is_finite() && (0.0..=input.memo_s).contains(&(input.now - m.at));
         let (Some(subs), Some(effective)) = (m.subs, m.effective) else {
@@ -111,11 +162,10 @@ pub fn sample(input: &SampleInput<'_>) -> Value {
     out.insert("seats".into(), Value::Array(seats));
     out.insert("unknown".into(), Value::Array(unknown));
     out.insert("families".into(), Value::Object(families));
-    if !paced.is_empty() {
-        out.insert("pace".into(), serde_json::to_value(paced).unwrap_or(Value::Null));
-    }
     if let Some(waiting) = input.waiting {
-        out.insert("waiting".into(), serde_json::to_value(waiting).unwrap_or(Value::Null));
+        let (projects, seats) = waiting_maps(waiting, out["seats"].as_array().map_or(&[], Vec::as_slice));
+        out.insert("waiting".into(), Value::Object(projects));
+        out.insert("waiting_seats".into(), Value::Object(seats));
     }
     Value::Object(out)
 }
@@ -320,7 +370,6 @@ fn roll_up(state_dir: &Path, now: f64) -> std::io::Result<()> {
 }
 
 fn round1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
-fn round3(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Hour {
@@ -349,20 +398,6 @@ pub fn free_beside(rows: &[&Value], project: Option<&str>, from: f64, span: f64,
         // `at` is a UTC second; the wall clock it names is `at + offset`, and the hour's own start converts back.
         let at_i = at as i64;
         let at = zone.wall_to_utc((at_i + zone.offset_at(at_i)).div_euclid(3600) * 3600) as f64;
-        let mut free_per_project: BTreeMap<&str, i64> = BTreeMap::new();
-        row.get("seats")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|s| s[3].as_i64().is_some_and(|run| run < s[4].as_i64().unwrap_or(i64::MAX)))
-            .for_each(|s| {
-                if let Some(name) = s.get(1).and_then(Value::as_str) {
-                    *free_per_project.entry(name).or_insert(0) += 1;
-                }
-            });
-        // `waiting` present: the tick read it, and a project the map does not name had no ready rows (0). Absent or
-        // null: the tick did not read it, and the minute is UNKNOWN.
-        let waiting = row.get("waiting").and_then(Value::as_object);
         let hour = out.iter().position(|h| h.at == at).unwrap_or_else(|| {
             out.push(Hour { at, ..Hour::default() });
             out.len() - 1
@@ -372,19 +407,8 @@ pub fn free_beside(rows: &[&Value], project: Option<&str>, from: f64, span: f64,
         if hour.when.is_empty() {
             hour.when = zone.clock_12h(at as i64);
         }
-        match waiting {
-            Some(m) => {
-                let counted = match project {
-                    Some(name) => free_per_project.get(name).copied().unwrap_or(0) > 0
-                        && m.get(name).and_then(Value::as_i64).unwrap_or(0) > 0,
-                    None => free_per_project
-                        .keys()
-                        .any(|name| m.get(*name).and_then(Value::as_i64).unwrap_or(0) > 0),
-                };
-                if counted {
-                    hour.count += 1;
-                }
-            }
+        match beside(row.get("seats"), row.get("waiting"), project) {
+            Some(counted) => hour.count += u64::from(counted),
             None => {
                 hour.unknown += 1;
                 if hour.why.is_empty() {
@@ -455,9 +479,8 @@ pub fn free_beside_hours(ledger: &str, since: f64) -> Vec<ProjectHour> {
             let waiting = row.get("waiting").and_then(Value::as_object);
             for (proj, (ph, streak)) in &mut acc {
                 ph.minutes += 1;
-                match waiting {
-                    Some(m) => {
-                        let ready = m.get(proj.as_str()).and_then(Value::as_i64).unwrap_or(0);
+                match waiting.and_then(|m| waiting_of(m, proj)) {
+                    Some(ready) => {
                         if ready > 0 && free_proj.contains(proj.as_str()) {
                             ph.ready_beside_free_min += 1;
                             ph.peak_ready = ph.peak_ready.max(ready);

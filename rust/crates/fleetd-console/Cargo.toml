@@ -6,6 +6,10 @@ license.workspace = true
 description = "Duty 12: console."
 autotests = false
 
+[features]
+# The browser the tests press with (console_follow::hands), for fleetd-front's tests; never on in a release.
+test-support = []
+
 [dependencies]
 # Whether this box uses Orca has one reader, `fleetd_bones::panehost::orca_used`; seat_lands' test folds into its projection too.
 fleetd-bones = { path = "../fleetd-bones" }
@@ -26,5 +30,7 @@ rustls = { version = "=0.23.41", default-features = false, features = ["std", "r
 rustls-pki-types = { version = "=1.14.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+# The one test that asks the public-push rule what a press on the Guards page did.
+fleetd-hooks = { path = "../fleetd-hooks" }
 rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

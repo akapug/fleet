@@ -2,13 +2,12 @@
 //! `threads_over`, `runaway`, `duplicate`, `stuck`,
 //! and `hold_without_work`. Each newly-latched finding emits one fab event
 //! (`events.jsonl`) and one owner-kind row (`owner_rows.jsonl`) via `event_ledger`,
-//! and executes reversible cures when enabled (`placement_health.cure_enabled`).
+//! and executes reversible cures. `placement_health.enabled` off stops the sweep whole; its bounds are constants.
 
 use crate::engine::JobEngine;
 use crate::event_ledger::{append_checked, AppendOptions};
-use crate::node_lifecycle::{MAINT_HOLD_PREFIX, POWER_HOLD_PREFIX};
 use crate::programs::Programs;
-use crate::store::{AttemptRecord, BookingState, JobRecord, JobState, NodeBooking, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
+use crate::store::{AttemptRecord, BookingState, JobRecord, JobState, NodeBooking, NodeRecord, NodeStatus, StoreSnapshot};
 use crate::FabError;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -21,7 +20,7 @@ pub const DEFAULT_EVENTS_FILE_NAME: &str = "events.jsonl";
 pub const DEFAULT_OWNER_ROWS_FILE_NAME: &str = "owner_rows.jsonl";
 
 const STUCK_UNKNOWN_REASON: &str = "stuck_no_live_process";
-/// `placement_health.hold_without_work_warn_s`'s shipped default: a booking warned at grace is released no sooner than this.
+/// `PlacementHealthConfig::hold_without_work_warn_s`: a booking warned at grace is released no sooner than this.
 pub const DEFAULT_HOLD_WITHOUT_WORK_WARN_S: u64 = 900;
 /// The booking's warning record (`extra`): when hold_without_work warned it, when it may release it, whom it told, and
 /// the notice's delivery state (`pending` until engine::booking_notice delivers it).
@@ -33,7 +32,7 @@ pub const YIELDED_KEY: &str = "yielded";
 pub const BOOKED_FROM_KEY: &str = "booked_from";
 /// Who made a booking (`extra`): the caller of `fab book ... set`, which differs from the holder under `--holder`.
 pub const BOOKED_BY_KEY: &str = "booked_by";
-/// `placement_health.runaway_min_s`'s shipped default: ten minutes, under which a submitter still watches the job itself.
+/// `PlacementHealthConfig::runaway_min_s`: ten minutes, under which a submitter still watches the job itself.
 const DEFAULT_RUNAWAY_MIN_S: u64 = 600;
 /// A running job's notice that it is far past its family's time (`extra`): when, whom it told, its words and its delivery
 /// state, as `IDLE_WARNED_KEY`'s. A job that has one is never judged again.
@@ -51,6 +50,12 @@ pub const CI_BACKLOG_NEW_ASK: &str = "ask";
 /// acts first, whom it told and the notice's delivery state, as `IDLE_WARNED_KEY`'s.
 pub const CI_BACKLOG_ASK_KEY: &str = "ci_backlog_ask";
 const P90_QUANTILE: f64 = 0.9;
+/// Under this load past fab's own jobs a held node's holder counts as doing nothing on it (hold_has_backing).
+const IDLE_MAX_LOAD_PCT: f64 = 10.0;
+/// A node whose load is past this share of its threads is named: more runs there than it has threads for.
+const THREADS_OVER_PCT: f64 = 100.0;
+/// The finished runs a p90 needs before a job is called past it: with fewer it is the slowest run alone.
+const RUNAWAY_MIN_SAMPLES: usize = 3;
 
 /// A running job to its programs, the wall nine of ten of their finished runs kept within (ms), and how many those are.
 type UsualWalls = BTreeMap<String, Option<Usual>>;
@@ -64,14 +69,12 @@ const QUIET_CORES: f64 = 0.1;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlacementHealthConfig {
-    pub enabled: bool, pub interval_s: u64, pub cure_enabled: bool,
-    /// Under this load past fab's own jobs a held node's holder counts as doing nothing on it (hold_has_backing).
-    pub idle_fast_max_load_pct: f64,
-    pub threads_over_pct: f64, pub runaway_p90_mult: f64, pub runaway_min_samples: usize,
-    /// `placement_health.runaway_min_s`: a job is never called past its family's time before it ran this long.
-    pub runaway_min_s: u64,
-    pub duplicate_enabled: bool, pub stuck_enabled: bool,
-    pub hold_without_work_enabled: bool, pub hold_without_work_grace_s: u64, pub hold_without_work_warn_s: u64,
+    pub enabled: bool, pub runaway_p90_mult: f64,
+    /// No settings, and fields only so that a test need not wait: the seconds between full sweeps, how long a job runs
+    /// before it is called past its family's time, how long a booking shows no work before it is warned, and then released.
+    pub interval_s: u64, pub runaway_min_s: u64, pub hold_without_work_grace_s: u64, pub hold_without_work_warn_s: u64,
+    /// Always on but in a test whose running jobs have no process.
+    pub stuck_enabled: bool,
     /// `booking.ci_backlog_yield_*`: a live booking yields its cores and memory once fab work has queued past the window.
     pub ci_backlog_yield_enabled: bool, pub ci_backlog_yield_s: u64, pub ci_backlog_check_s: u64,
     /// `booking.ci_backlog_new`: a booking made while such work waits starts yielded (`yield`) or asks its holder (`ask`),
@@ -88,12 +91,9 @@ pub struct PlacementHealthConfig {
 impl Default for PlacementHealthConfig {
     fn default() -> Self {
         Self {
-            enabled: true, interval_s: 3600, cure_enabled: true,
-            idle_fast_max_load_pct: 10.0,
-            threads_over_pct: 100.0, runaway_p90_mult: 2.0, runaway_min_samples: 3, runaway_min_s: DEFAULT_RUNAWAY_MIN_S,
-            duplicate_enabled: true, stuck_enabled: true,
-            hold_without_work_enabled: true, hold_without_work_grace_s: 300,
-            hold_without_work_warn_s: DEFAULT_HOLD_WITHOUT_WORK_WARN_S,
+            enabled: true, runaway_p90_mult: 2.0,
+            interval_s: 3600, runaway_min_s: DEFAULT_RUNAWAY_MIN_S, hold_without_work_grace_s: 300, hold_without_work_warn_s: DEFAULT_HOLD_WITHOUT_WORK_WARN_S,
+            stuck_enabled: true,
             ci_backlog_yield_enabled: true, ci_backlog_yield_s: DEFAULT_CI_BACKLOG_YIELD_S, ci_backlog_check_s: DEFAULT_CI_BACKLOG_CHECK_S,
             ci_backlog_new: CI_BACKLOG_NEW_YIELD.to_owned(), ci_backlog_keep: Vec::new(), cards_hold_cpu: false,
         }
@@ -120,18 +120,7 @@ fn parse_bool(k: &str, v: &Value) -> Result<bool, String> {
 pub fn apply_policy_entry(cfg: &mut PlacementHealthConfig, k: &str, v: &Value) -> Result<bool, String> {
     match k {
         "placement_health.enabled" => cfg.enabled = parse_bool(k, v)?,
-        "placement_health.interval_s" => cfg.interval_s = parse_u64_bound(k, v, 0, 86_400)?,
-        "placement_health.cure_enabled" => cfg.cure_enabled = parse_bool(k, v)?,
-        "placement_health.idle_fast_max_load_pct" => cfg.idle_fast_max_load_pct = parse_f64_bound(k, v, 0.0, 100.0)?,
-        "placement_health.threads_over_pct" => cfg.threads_over_pct = parse_f64_bound(k, v, 0.0, 1_000.0)?,
         "placement_health.runaway_p90_mult" => cfg.runaway_p90_mult = parse_f64_bound(k, v, 0.0, 100.0)?,
-        "placement_health.runaway_min_s" => cfg.runaway_min_s = parse_u64_bound(k, v, 0, 86_400)?,
-        "placement_health.runaway_min_samples" => cfg.runaway_min_samples = parse_u64_bound(k, v, 1, 1_000)? as usize,
-        "placement_health.duplicate_enabled" => cfg.duplicate_enabled = parse_bool(k, v)?,
-        "placement_health.stuck_enabled" => cfg.stuck_enabled = parse_bool(k, v)?,
-        "placement_health.hold_without_work_enabled" => cfg.hold_without_work_enabled = parse_bool(k, v)?,
-        "placement_health.hold_without_work_grace_s" => cfg.hold_without_work_grace_s = parse_u64_bound(k, v, 0, 86_400)?,
-        "placement_health.hold_without_work_warn_s" => cfg.hold_without_work_warn_s = parse_u64_bound(k, v, 0, 86_400)?,
         "booking.ci_backlog_yield_enabled" => cfg.ci_backlog_yield_enabled = parse_bool(k, v)?,
         "booking.ci_backlog_yield_s" => cfg.ci_backlog_yield_s = parse_u64_bound(k, v, 0, 86_400)?,
         "booking.ci_backlog_check_s" => cfg.ci_backlog_check_s = parse_u64_bound(k, v, 1, 86_400)?,
@@ -152,7 +141,7 @@ pub(crate) fn effective_config(base: &PlacementHealthConfig, runtime: &BTreeMap<
 }
 
 /// Whether a key is one `apply_policy_entry` reads, so a live `config.set` of it reaches the sweep (and is judged there).
-pub fn live_key(k: &str) -> bool { k.starts_with("placement_health.") || k.starts_with("booking.ci_backlog_") || k == "booking.cards_hold_cpu" }
+pub fn live_key(k: &str) -> bool { matches!(k, "placement_health.enabled" | "placement_health.runaway_p90_mult") || k.starts_with("booking.ci_backlog_") || k == "booking.cards_hold_cpu" }
 
 #[derive(Debug, Clone)]
 pub struct PlacementHealthState {
@@ -172,7 +161,7 @@ impl PlacementHealthState {
         Self { last_scheduled_ms: now_ms, last_backlog_ms: now_ms, active_latches: BTreeSet::new(), usual: BTreeMap::new() }
     }
     pub(crate) fn is_due(&self, now_ms: u64, cfg: &PlacementHealthConfig) -> bool {
-        cfg.enabled && cfg.interval_s > 0 && now_ms.saturating_sub(self.last_scheduled_ms) >= cfg.interval_s.saturating_mul(1000)
+        cfg.enabled && now_ms.saturating_sub(self.last_scheduled_ms) >= cfg.interval_s.saturating_mul(1000)
     }
     pub(crate) fn mark_scheduled(&mut self, now_ms: u64) { self.last_scheduled_ms = now_ms; self.last_backlog_ms = now_ms; }
     fn backlog_due(&self, now_ms: u64, cfg: &PlacementHealthConfig) -> bool {
@@ -193,7 +182,7 @@ pub struct PlacementHealthReport {
 }
 
 enum CureAction {
-    None, ReleaseGameHold(String),
+    None,
     ReleaseBooking { host: String, book_id: String },
     WarnBooking { host: String, book_id: String, warning: Value },
     /// `used`: its holder had work on what it gives, and hears that it went.
@@ -271,14 +260,8 @@ fn is_running_job_live(job: &JobRecord, snap: &StoreSnapshot, engine: &JobEngine
     job.current_attempt_id.as_deref().and_then(|aid| engine.executor_attempt_alive(aid))
 }
 
-fn is_game_mode_hold(hold: &NodeHold) -> bool {
-    if hold.reason.starts_with(POWER_HOLD_PREFIX) || hold.reason.starts_with(MAINT_HOLD_PREFIX) { return false; }
-    [hold.extra.get("kind").and_then(Value::as_str).unwrap_or(""), &hold.reason, &hold.holder]
-        .iter().any(|s| s.to_ascii_lowercase().contains("game"))
-}
-
 fn extra_backing_alive(extra: &BTreeMap<String, Value>) -> bool {
-    extra.get("work_active").or_else(|| extra.get("game_active")).and_then(Value::as_bool) == Some(true)
+    extra.get("work_active").and_then(Value::as_bool) == Some(true)
         || extra_u32(extra, "pid").is_some_and(pid_alive)
 }
 
@@ -293,9 +276,9 @@ fn load_pct_outside_fab(snap: &StoreSnapshot, node: &NodeRecord) -> Option<f64> 
     node_load_1m(node).filter(|_| threads > 0).map(|l| ((l - f64::from(fab)).max(0.0) / f64::from(threads)) * 100.0)
 }
 
-fn hold_has_backing(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, host: &str, owner: &str, purpose: Option<&str>, extra: &BTreeMap<String, Value>) -> bool {
-    let busy = snap.nodes.get(host).and_then(|n| load_pct_outside_fab(snap, n)).is_some_and(|p| p >= cfg.idle_fast_max_load_pct);
-    purpose.is_some_and(purpose_names_cards) || has_attributed_job_on_or_pinned(snap, host, owner, booking_key_of(extra)) || extra_backing_alive(extra) || busy
+fn hold_has_backing(snap: &StoreSnapshot, host: &str, owner: &str, purpose: &str, extra: &BTreeMap<String, Value>) -> bool {
+    let busy = snap.nodes.get(host).and_then(|n| load_pct_outside_fab(snap, n)).is_some_and(|p| p >= IDLE_MAX_LOAD_PCT);
+    purpose_names_cards(purpose) || has_attributed_job_on_or_pinned(snap, host, owner, booking_key_of(extra)) || extra_backing_alive(extra) || busy
 }
 
 /// A booking's id, as its record keeps it.
@@ -312,17 +295,16 @@ fn has_attributed_job_on_or_pinned(snap: &StoreSnapshot, host: &str, owner: &str
     })
 }
 
-fn check_threads_over(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, out: &mut Vec<Candidate>) {
-    if cfg.threads_over_pct <= 0.0 { return; }
+fn check_threads_over(snap: &StoreSnapshot, out: &mut Vec<Candidate>) {
     for node in snap.nodes.values().filter(|n| n.status == NodeStatus::Online) {
         let (threads, Some(load)) = (node_threads(node), node_load_1m(node)) else { continue; };
         if threads == 0 { continue; }
         let pct = (load / f64::from(threads)) * 100.0;
-        if pct > cfg.threads_over_pct {
+        if pct > THREADS_OVER_PCT {
             out.push(Candidate::new(
                 "threads_over", node.host.clone(),
-                format!("node {} load {:.2} exceeds {:.0}% of {} threads ({:.1}%)", node.host, load, cfg.threads_over_pct, threads, pct),
-                json!({ "host": node.host, "load_1m": load, "threads": threads, "load_pct": pct, "threshold_pct": cfg.threads_over_pct }),
+                format!("node {} load {:.2} exceeds {:.0}% of {} threads ({:.1}%)", node.host, load, THREADS_OVER_PCT, threads, pct),
+                json!({ "host": node.host, "load_1m": load, "threads": threads, "load_pct": pct, "threshold_pct": THREADS_OVER_PCT }),
                 CureAction::None,
             ));
         }
@@ -335,7 +317,7 @@ fn elapsed_ms(snap: &StoreSnapshot, job: &JobRecord, now_ms: u64) -> u64 {
 }
 
 /// What nine of ten finished runs of each long-running job's own command took on its node, or of its programs there
-/// when the command has fewer than `runaway_min_samples`; None when both have. Read once a job, when it first
+/// when the command has fewer than [`RUNAWAY_MIN_SAMPLES`]; None when both have. Read once a job, when it first
 /// passes `runaway_min_s`: `known` has those read. `live` is the sweep's copy, which holds no finished job; `all`
 /// is the store itself.
 fn usual_walls(live: &StoreSnapshot, all: &StoreSnapshot, cfg: &PlacementHealthConfig, known: &UsualWalls, now_ms: u64) -> UsualWalls {
@@ -357,7 +339,7 @@ fn usual_walls(live: &StoreSnapshot, all: &StoreSnapshot, cfg: &PlacementHealthC
     walls.values_mut().for_each(|runs| runs.sort_unstable());
     out.extend(unread.into_iter().map(|(id, family, works)| {
         let usual = works.iter().find_map(|work| {
-            let runs = walls.get(work).filter(|runs| runs.len() >= cfg.runaway_min_samples)?;
+            let runs = walls.get(work).filter(|runs| runs.len() >= RUNAWAY_MIN_SAMPLES)?;
             let p90 = runs.get(((runs.len() as f64 * P90_QUANTILE).ceil() as usize).saturating_sub(1))?;
             Some(Usual { own: work.3, family: family.clone(), p90_ms: (*p90).max(1), runs: runs.len() })
         });
@@ -375,6 +357,11 @@ fn check_runaway(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &Job
         let Usual { own, family, p90_ms, runs } = usual;
         let elapsed_ms = elapsed_ms(snap, job, now_ms);
         if elapsed_ms as f64 <= *p90_ms as f64 * cfg.runaway_p90_mult { continue; }
+        // Judged by other runs of the same programs, a job inside the wall its sender named is not told: work that waits
+        // on purpose (a landing room standing by for commits) declared how long one run of it may take, and what its
+        // programs usually took says nothing of that. Judged by its own command's runs, or with no wall named, it is told
+        // as before.
+        if !own && job.extra.get(crate::engine::WALL_KEY).and_then(Value::as_u64).is_some_and(|wall| elapsed_ms <= wall) { continue; }
         if !own && engine.busy_of(&job.job_id).is_none_or(|cores| cores >= QUIET_CORES) { continue; }
         let to: Vec<&str> = job.extra.get("serves").and_then(|s| s.get("seat")).and_then(Value::as_str).filter(|s| crate::route_read::is_fabd_atom(s)).into_iter().collect();
         let told = json!({ "at": now_ms / 1000, "to": to, "text": slow_words(engine, job, usual, elapsed_ms),
@@ -411,8 +398,7 @@ fn slow_words(engine: &JobEngine, job: &JobRecord, Usual { own, family, p90_ms, 
 
 type DupGroupKey = (String, String, String, Vec<String>);
 
-fn check_duplicate(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, out: &mut Vec<Candidate>) {
-    if !cfg.duplicate_enabled { return; }
+fn check_duplicate(snap: &StoreSnapshot, out: &mut Vec<Candidate>) {
     let mut groups: BTreeMap<DupGroupKey, Vec<(u64, String)>> = BTreeMap::new();
     for job in snap.jobs.values().filter(|j| matches!(j.state, JobState::Accepted | JobState::Dispatched | JobState::Running)) {
         groups.entry((job.project.clone(), job.repo.clone(), job_tree_key(job), job.command.clone())).or_default().push((job.created_ms, job.job_id.clone()));
@@ -458,7 +444,6 @@ pub fn booking_recipients(holder: &str, extra: &BTreeMap<String, Value>) -> Vec<
 
 /// A booking that shows no work past grace is warned once, addressed to its holder and its maker, and released only at a sweep `hold_without_work_warn_s` after the warning (0: released at grace, unwarned).
 fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, now_ms: u64, out: &mut Vec<Candidate>, rearm: &mut Vec<(String, String)>) {
-    if !cfg.hold_without_work_enabled { return; }
     let grace_ms = cfg.hold_without_work_grace_s.saturating_mul(1000);
     let warn_ms = cfg.hold_without_work_warn_s.saturating_mul(1000);
     for b in snap.bookings.values() {
@@ -467,7 +452,7 @@ fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, no
         let age_ms = now_ms.saturating_sub(b.active_since_ms.unwrap_or(b.created_ms));
         let warned_s = b.extra.get(IDLE_WARNED_KEY).and_then(|w| w.get("at")).and_then(Value::as_u64);
         if age_ms < grace_ms { continue; }
-        if hold_has_backing(snap, cfg, host, &b.owner, Some(b.purpose()), &b.extra) {
+        if hold_has_backing(snap, host, &b.owner, b.purpose(), &b.extra) {
             if warned_s.is_some() { rearm.push((host.clone(), b.key())); }
             continue;
         }
@@ -490,18 +475,6 @@ fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, no
                 format!("booking {book_id} on {host} by {} ('{}') has no backing work after {}s: warned {}; released at the first sweep from {release_s} unless work loads {host} outside fab or its purpose names its cards (cards=CARD)",
                     b.owner, b.reason, age_ms / 1000, to.join(", ")),
                 details, CureAction::WarnBooking { host: host.clone(), book_id, warning },
-            ));
-        }
-    }
-    for (host, h) in &snap.node_holds {
-        if h.expires_ms.is_none_or(|e| e > now_ms) && is_game_mode_hold(h) && now_ms.saturating_sub(h.created_ms) >= grace_ms
-            && !hold_has_backing(snap, cfg, host, &h.holder, None, &h.extra) {
-            let age_ms = now_ms.saturating_sub(h.created_ms);
-            out.push(Candidate::with_cause(
-                "hold_without_work", format!("placement_health:hold_without_work:game_hold:{host}"), host.clone(),
-                format!("game-mode hold on {host} by {} ('{}') has no backing work after {}s", h.holder, h.reason, age_ms / 1000),
-                json!({ "host": host, "hold_type": "game_mode", "holder": h.holder, "reason": h.reason, "age_s": age_ms / 1000 }),
-                CureAction::ReleaseGameHold(host.clone()),
             ));
         }
     }
@@ -561,7 +534,7 @@ fn check_ci_backlog(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &
         };
         let why = ci_backlog_why(cfg, host, &queued);
         // Idle cores given away are the booking doing its work: its own record says when.
-        let used = extra_backing_alive(&b.extra) || snap.nodes.get(host).and_then(|n| load_pct_outside_fab(snap, n)).is_some_and(|p| p >= cfg.idle_fast_max_load_pct);
+        let used = extra_backing_alive(&b.extra) || snap.nodes.get(host).and_then(|n| load_pct_outside_fab(snap, n)).is_some_and(|p| p >= IDLE_MAX_LOAD_PCT);
         out.push(Candidate::with_cause(
             CI_BACKLOG_SENSOR, format!("placement_health:{CI_BACKLOG_SENSOR}:{host}:{book_id}"), host.clone(),
             format!("booking {book_id} on {host} held by {} yields {held} to {} fab jobs queued past {}s (oldest {oldest_s}s): {}; told {}",
@@ -620,12 +593,6 @@ fn execute_cure(engine: &JobEngine, action: &CureAction, now_ms: u64, details: &
             });
             (false, told.then(|| "told_submitter".to_owned()))
         }
-        CureAction::ReleaseGameHold(host) => {
-            if commit_store_cure(engine, |s| s.node_holds.get(host).is_some_and(is_game_mode_hold) && crate::node_drain::end(s, host, is_game_mode_hold, now_ms).is_some()) {
-                engine.ring_dispatch();
-                (true, Some("released_game_hold".to_owned()))
-            } else { (false, None) }
-        }
         CureAction::MarkStuckUnknown { job_id, attempt_id } => {
             let transitioned = commit_store_cure(engine, |s| {
                 let Some(job) = s.jobs.get_mut(job_id) else { return false; };
@@ -680,8 +647,8 @@ fn run_scoped(engine: &JobEngine, now_ms: u64, scope: SweepScope) -> Result<Plac
     let (newly_latched, active_latches) = {
         let mut st = lock_or(engine.placement_health_state(), "placement_health")?;
         if scope == SweepScope::Full {
-            check_threads_over(&snap, &cfg, &mut candidates);
-            check_duplicate(&snap, &cfg, &mut candidates);
+            check_threads_over(&snap, &mut candidates);
+            check_duplicate(&snap, &mut candidates);
             check_stuck(&snap, &cfg, engine, &in_flight, &mut candidates);
             check_hold_without_work(&snap, &cfg, now_ms, &mut candidates, &mut rearm);
         }
@@ -695,16 +662,14 @@ fn run_scoped(engine: &JobEngine, now_ms: u64, scope: SweepScope) -> Result<Plac
         let fresh: Vec<Candidate> = candidates.into_iter().filter(|c| st.active_latches.insert(c.cause.clone())).collect();
         (fresh, st.active_latches.iter().cloned().collect::<Vec<_>>())
     };
-    if cfg.cure_enabled {
-        for (host, key) in &rearm {
-            commit_store_cure(engine, |s| s.bookings.find_mut(host, key).is_some_and(|b| b.extra.remove(IDLE_WARNED_KEY).is_some()));
-        }
+    for (host, key) in &rearm {
+        commit_store_cure(engine, |s| s.bookings.find_mut(host, key).is_some_and(|b| b.extra.remove(IDLE_WARNED_KEY).is_some()));
     }
     let data_dir = &engine.config_ref().data_dir;
     let mut findings = Vec::with_capacity(newly_latched.len());
     let (mut events_emitted, mut owner_rows_emitted, mut cures_applied) = (0usize, 0usize, 0usize);
     for mut cand in newly_latched {
-        let (cured, cure) = if cfg.cure_enabled { execute_cure(engine, &cand.cure, now_ms, &mut cand.details) } else { (false, None) };
+        let (cured, cure) = execute_cure(engine, &cand.cure, now_ms, &mut cand.details);
         if cured { cures_applied += 1; }
         let event_id = new_event_id();
         let finding = PlacementHealthFinding {
@@ -719,7 +684,7 @@ fn run_scoped(engine: &JobEngine, now_ms: u64, scope: SweepScope) -> Result<Plac
     Ok(PlacementHealthReport { enabled: true, checked_at_ms: now_ms, findings, active_latches, events_emitted, owner_rows_emitted, cures_applied })
 }
 
-/// Run a scheduled sweep when `placement_health.interval_s` has elapsed since the previous one.
+/// Run a scheduled sweep when `interval_s` has elapsed since the previous one.
 pub(crate) fn maybe_run_scheduled(engine: &JobEngine, now_ms: u64) -> Result<Option<PlacementHealthReport>, FabError> {
     let cfg = effective_config(&engine.config_ref().placement_health, &lock_or(engine.store_ref(), "store")?.snapshot().settings);
     let scope = {

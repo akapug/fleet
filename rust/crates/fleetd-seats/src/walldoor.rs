@@ -32,10 +32,9 @@ pub const LINE_KEY: &str = "seats.wall_continue_line";
 pub const RETRY_KEY: &str = "seats.wall_continue_retry_s";
 pub const MAX_MISSES_KEY: &str = "seats.wall_continue_max_misses";
 pub const SKEW_KEY: &str = "seats.wall_continue_skew_s";
-pub const TOLERANCE_KEY: &str = "evenpace.reset_tolerance_s";
-/// How long after a wall rest a non-Claude seat's write still counts as the walled turn's own, not progress past the wall.
-pub const RAN_PAST_GRACE_KEY: &str = "seats.wall_ran_past_grace_s";
-/// Shipped value of [`RAN_PAST_GRACE_KEY`].
+/// Seconds within which two stated resets count as one wall (matches `fleetd_planner::publisher::RESET_TOLERANCE_S`).
+pub const RESET_TOLERANCE_S: i64 = 300;
+/// How long after a wall rest a non-Claude seat's write still counts as the walled turn's own, not progress past the wall (prior default of seats.wall_ran_past_grace_s).
 pub const RAN_PAST_GRACE_DEFAULT_S: f64 = 120.0;
 pub const LINE_DEFAULT: &str = "[fleet wall-wake] your wall reset at {reset} and nothing ran after it. Please continue the work you were doing, and re-arm your beacon if it is down.";
 /// The waker's answers that END a wall's continue.
@@ -67,7 +66,7 @@ impl Knobs {
             Lookup::Value(Value::String(line)) => line,
             _ => LINE_DEFAULT.to_owned(),
         };
-        Knobs { line, retry_s: int(RETRY_KEY, 120), max_misses: int(MAX_MISSES_KEY, 5), skew_s: int(SKEW_KEY, 30), tolerance_s: int(TOLERANCE_KEY, 300) }
+        Knobs { line, retry_s: int(RETRY_KEY, 120), max_misses: int(MAX_MISSES_KEY, 5), skew_s: int(SKEW_KEY, 30), tolerance_s: RESET_TOLERANCE_S }
     }
 
     /// Continue line with `{reset}` replaced by the stated reset's `HH:MMZ`, whitespace collapsed. Empty is off.
@@ -730,14 +729,10 @@ impl Door {
     }
 
     /// Bind the planner's mode picture (seat, its meter, percent left) and the line to whoever set a hand rest. Unbound,
-    /// wall rests wait for their date ([`Self::refilled`]).
+    /// wall rests wait for their date ([`Self::refilled_for`]).
     pub fn with_meters(mut self, read: MetersFn, setter: SetterFn) -> Self {
         self.meters = Some((read, setter));
         self
-    }
-
-    pub fn refilled(&self, seams: &Seams<'_>, now: f64) -> Vec<String> {
-        self.refilled_for(seams, true, now)
     }
 
     pub(crate) fn refilled_for(&self, seams: &Seams<'_>, hands_on: bool, now: f64) -> Vec<String> {
@@ -1433,6 +1428,11 @@ impl Door {
             use crate::wake::policy::{derived_rest_gate, DerivedRestAction};
             if told.is_some() && derived_rest_gate(&read::rest_record(&self.global_dir, seat), now).action != DerivedRestAction::Write {
                 return format!("the wall door left {seat}'s existing or unreadable rest alone");
+            }
+            if let Reader::Read(standing) = read::rest_record(&self.global_dir, seat) {
+                if let Some(his) = rest::owners_pause(&standing, &rest::owner_names(&self.global_dir), now) {
+                    return format!("the wall door left {seat}'s rest alone: {} set it himself", his.by);
+                }
             }
             // REFUSED BEFORE ITS HOME MOVED: the refusal is the account's the home left, so no rest is written. The tick types
             // the one line it owes.

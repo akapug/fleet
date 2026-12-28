@@ -26,19 +26,43 @@ func doorFixture(t *testing.T, port string, hosts ...string) *Door {
 	return door
 }
 
-func TestDoorShippedDefaultsMatchDefaultsJSON(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "..", "fabd", "defaults.json"))
-	if err != nil {
+// TestClientSettingsMatchTheFabCatalog keeps what the client ships honest: every setting the door names is one fabd
+// ships in client-settings.json, the door's carried values win over the shipped one, and the shipped door settings the
+// door reads are the table's own. A client setting that differs from fabd's shipped default turns this red.
+func TestClientSettingsMatchTheFabCatalog(t *testing.T) {
+	var table map[string]any
+	if err := json.Unmarshal(shippedRaw, &table); err != nil {
 		t.Fatal(err)
 	}
-	var doc struct {
-		Service map[string]any `json:"service"`
+	for name, key := range doorSettings {
+		if _, ok := table[key]; !ok {
+			t.Fatalf("client-settings.json has no %s for the door's %s", key, name)
+		}
+		if _, ok := shipped[name]; !ok {
+			t.Fatalf("the shipped table has no %s", name)
+		}
 	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		t.Fatal(err)
+	if shippedDoorProbeS != shipped["door_probe_s"] || shippedDoorRememberS != shipped["door_remember_s"] {
+		t.Fatalf("the door reads %d/%d, the shipped table holds %v/%v", shippedDoorProbeS, shippedDoorRememberS,
+			shipped["door_probe_s"], shipped["door_remember_s"])
 	}
-	if doc.Service["client.door_probe_s"] != float64(shippedDoorProbeS) || doc.Service["client.door_remember_s"] != float64(shippedDoorRememberS) {
-		t.Fatalf("shipped door settings drifted: %v %v", doc.Service["client.door_probe_s"], doc.Service["client.door_remember_s"])
+	// The door's own value wins: a door that names a setting carries it, and the client reads that value, not the one
+	// fabd ships.
+	for name, key := range doorSettings {
+		gw := map[string]any{name: json.Number("7"), "host": "192.0.2.1", "port": json.Number("8724"), "user": "u", "identity": "id", "known_hosts": "kh"}
+		door, err := doorFromConf(gw, "/r")
+		if err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if door.Tuned[name] != 7 {
+			t.Fatalf("%s: the door carries %d, not the 7 it was given", name, door.Tuned[name])
+		}
+		if got := doorSetting(door, name); got != 7 {
+			t.Fatalf("%s: reads %d, the door's %d", name, got, door.Tuned[name])
+		}
+		if got := doorSetting(nil, name); got != shipped[name] {
+			t.Fatalf("%s: a door that names none reads %d, not the shipped %d", name, got, shipped[name])
+		}
 	}
 }
 

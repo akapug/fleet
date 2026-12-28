@@ -25,16 +25,16 @@ pub struct ProcRow {
     pub start: u64,
     /// `/proc/<pid>/stat` fields 14 + 15 (`utime` + `stime`), the CPU the process has spent since its start.
     pub cpu_ticks: u64,
-    pub rchar: Option<u64>,
-    pub wchar: Option<u64>,
+    pub read_bytes: Option<u64>,
+    pub write_bytes: Option<u64>,
     /// `/proc/<pid>/cmdline` as the kernel writes it: argv joined with NUL bytes.
     pub cmdline: Option<String>,
 }
 
 impl ProcRow {
     /// A row that reads IO and nothing else: what `resident read rate` and `resident write rate` are judged on.
-    pub fn io(start: u64, rchar: Option<u64>, wchar: Option<u64>) -> Self {
-        Self { start, rchar, wchar, ..Self::default() }
+    pub fn io(start: u64, read_bytes: Option<u64>, write_bytes: Option<u64>) -> Self {
+        Self { start, read_bytes, write_bytes, ..Self::default() }
     }
 
     /// A row that runs a script and spends CPU: what `children cpu` is judged on.
@@ -79,11 +79,11 @@ impl ProcTree {
         let _ = std::fs::remove_dir_all(&io_path);
         let _ = std::fs::remove_file(&io_path);
         let mut io = String::new();
-        if let Some(r) = row.rchar {
-            io.push_str(&format!("rchar: {r}\n"));
+        if let Some(r) = row.read_bytes {
+            io.push_str(&format!("read_bytes: {r}\n"));
         }
-        if let Some(w) = row.wchar {
-            io.push_str(&format!("wchar: {w}\n"));
+        if let Some(w) = row.write_bytes {
+            io.push_str(&format!("write_bytes: {w}\n"));
         }
         std::fs::write(&io_path, io).unwrap();
         if let Some(cmd) = &row.cmdline {

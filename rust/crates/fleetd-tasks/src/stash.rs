@@ -13,7 +13,7 @@ use crate::Caller;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-const USAGE: &str = "usage: fab work stash push <msg> | stash list|apply|pop|drop|show <msg> [--lane] [--force --reason TEXT] [--repo PATH]";
+const USAGE: &str = "usage: fab work stash push <msg> | stash list|apply|pop|drop|show <msg|stamp|commit> [--lane: only this lane's own] [--force --reason TEXT] [--repo PATH]";
 
 const STASH_FLAGS: [(&str, bool); 4] = [
     ("--lane", false),
@@ -156,6 +156,37 @@ fn lane_here(git: &Git, root: &Path, where_: Option<&Path>) -> Result<Option<Str
     Ok(None)
 }
 
+/// The lane room `venue` lies in, as (shared checkout, room, lane); None where it lies in none, or in no repository.
+fn own_room(git: &Git, opts: &Opts, cwd: &str, venue: &Path) -> Result<Option<(PathBuf, PathBuf, String)>, Stop> {
+    let Ok(root) = root_of(opts, cwd) else { return Ok(None) };
+    let Some(lane) = lane_here(git, &root, Some(venue))? else { return Ok(None) };
+    let top = git.run(venue, &["rev-parse", "--show-toplevel"]);
+    if !top.ok() || top.out.is_empty() {
+        return Err(Stop::Unknown(format!("the toplevel of {} did not read ({})", venue.display(), top.err.trim())));
+    }
+    Ok(Some((root, PathBuf::from(top.out), lane)))
+}
+
+/// Whether `sub` may act in `lane`'s room: None when nobody else holds it, the note of a forced write, or the refusal.
+fn foreign_write(settings: &Settings, book_root: &Path, root: &Path, lane: &str, sub: &str, opts: &Opts, caller: &Caller) -> Result<Option<String>, Stop> {
+    let token = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some(holder) = holder_of(settings, book_root, &token, lane)?.filter(|h| h != &actor(caller)) else {
+        return Ok(None);
+    };
+    if !opts.contains_key("--force") {
+        return refused(
+            format!(
+                "fab work stash: REFUSED: lane {lane}'s room is leased by {holder}; `fab work stash {sub}` writes inside their worktree, so it is the holder's to run. Routing one anyway takes `--force --reason \"<why>\"`"
+            ),
+            2,
+        );
+    }
+    Ok(Some(format!(
+        "lane {lane} lease held by {holder}; this is a forced foreign write (--reason: {})",
+        opts.get("--reason").map(String::as_str).unwrap_or("")
+    )))
+}
+
 fn run(settings: &Settings, book_root: &Path, args: &[String], cwd: &str, caller: &Caller) -> Result<Vec<String>, Stop> {
     let (opts, pos) = parse(args)?;
     if actor(caller).is_empty() {
@@ -216,23 +247,8 @@ fn run(settings: &Settings, book_root: &Path, args: &[String], cwd: &str, caller
         };
         lane = found;
         venue = Path::new(&top.out).to_path_buf();
-        if sub != "list" {
-            let token = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let holder = holder_of(settings, book_root, &token, &lane)?;
-            if let Some(holder) = holder.filter(|h| h != &actor(caller)) {
-                if !opts.contains_key("--force") {
-                    return refused(
-                        format!(
-                            "fab work stash: REFUSED: lane {lane}'s room is leased by {holder}; `fab work stash {sub}` writes inside their worktree, so it is the holder's to run. Routing one anyway takes `--force --reason \"<why>\"`"
-                        ),
-                        2,
-                    );
-                }
-                note = Some(format!(
-                    "lane {lane} lease held by {holder}; this is a forced foreign write (--reason: {})",
-                    opts.get("--reason").map(String::as_str).unwrap_or("")
-                ));
-            }
+        if !matches!(sub, "list" | "show") {
+            note = foreign_write(settings, book_root, &root, &lane, sub, &opts, caller)?;
         }
     }
     let mut lines: Vec<String> = note.into_iter().collect();
@@ -245,8 +261,7 @@ fn run(settings: &Settings, book_root: &Path, args: &[String], cwd: &str, caller
         let rows = lane_entries(&git, &venue, &lane)?;
         if sub == "list" {
             if rows.is_none() {
-                lines.push(format!("cannot read refs/lanes/{lane}/stash/*: UNKNOWN, not empty"));
-                return Ok(lines);
+                return Err(Stop::Unknown(format!("cannot read refs/lanes/{lane}/stash/*, which is not the same as empty")));
             }
             let rows = rows.unwrap_or_default();
             if rows.is_empty() {
@@ -258,7 +273,7 @@ fn run(settings: &Settings, book_root: &Path, args: &[String], cwd: &str, caller
                     "{} lane stash(es) for {lane}, private to this room, addressed by MESSAGE:",
                     rows.len()
                 ));
-                lines.extend(rows.iter().map(|(r, m)| format!("  {m}  [{r}]")));
+                lines.extend(rows.iter().map(|r| format!("  {}  [{}]", r.msg, r.reference)));
             }
             return Ok(lines);
         }
@@ -266,25 +281,49 @@ fn run(settings: &Settings, book_root: &Path, args: &[String], cwd: &str, caller
         lines.append(&mut acted);
         return Ok(lines);
     }
+    // No `--lane`: in a lane room its own stashes first (`push` put them there), then the shared stack.
+    let own = own_room(&git, &opts, cwd, &venue)?;
+    let own_rows = match &own {
+        Some((_, top, lane)) => lane_entries(&git, top, lane)?
+            .ok_or_else(|| Stop::Unknown(format!("cannot read refs/lanes/{lane}/stash/*, which is not the same as empty")))?,
+        None => Vec::new(),
+    };
+    if let Some((root, top, lane)) = own.as_ref().filter(|_| sub != "list" && !hits(&own_rows, needle).is_empty()) {
+        if sub != "show" {
+            lines.extend(foreign_write(settings, book_root, root, lane, sub, &opts, caller)?);
+        }
+        lines.append(&mut lane_act(&git, top, sub, needle, Some(own_rows), "fab work stash list")?);
+        return Ok(lines);
+    }
     let rows = shared_entries(&git, &venue)?;
     if sub == "list" {
-        if rows.is_none() {
-            lines.push("cannot read the stash list: UNKNOWN, not empty".into());
-            return Ok(lines);
-        }
-        let rows = rows.unwrap_or_default();
-        if rows.is_empty() {
+        let Some(rows) = rows else {
+            return Err(Stop::Unknown(format!("cannot read the stash list of {}, which is not the same as empty", venue.display())));
+        };
+        if own_rows.is_empty() && rows.is_empty() {
             lines.push("no stashes".into());
-        } else {
-            lines.push(format!(
-                "{} stash(es); address these by MESSAGE, never by position:",
-                rows.len()
-            ));
-            lines.extend(rows.iter().map(|(_r, m)| format!("  {m}")));
+        }
+        if let Some((_, _, lane)) = own.as_ref().filter(|_| !own_rows.is_empty()) {
+            lines.push(format!("{} stash(es) of this lane, {lane}; address these by MESSAGE:", own_rows.len()));
+            lines.extend(own_rows.iter().map(|r| format!("  {}  [{}]", r.msg, r.id)));
+        }
+        if !rows.is_empty() {
+            let whose = if own.is_some() { " on the stack all lanes share" } else { "" };
+            lines.push(format!("{} stash(es){whose}; address these by MESSAGE, never by position:", rows.len()));
+            lines.extend(rows.iter().map(|r| format!("  {}  [{}]", r.msg, r.id)));
         }
         return Ok(lines);
     }
-    let (reference, msg) = resolve(rows, needle, "fab work stash list")?;
+    let Row { reference, id, msg } = resolve(rows, needle, "fab work stash list")?;
+    let here = own.as_ref().map(|(_, _, lane)| lane.as_str());
+    if let Some(theirs) = lane_of_row(&msg).filter(|l| sub != "show" && Some(*l) != here) {
+        if needle != id && !needle.to_lowercase().contains(&format!("lane/{theirs}").to_lowercase()) {
+            return refused(
+                format!("fab work stash: REFUSED: that stash was made on lane/{theirs}, not here; nothing changed. If you mean it, name its lane too: fab work stash {sub} {msg:?}"),
+                2,
+            );
+        }
+    }
     let words: Vec<&str> = if sub == "show" {
         vec!["stash", "show", "-p", &reference]
     } else {
@@ -332,22 +371,30 @@ fn holder_of(settings: &Settings, book_root: &Path, token: &str, lane: &str) -> 
         .map(str::to_owned))
 }
 
-fn shared_entries(git: &Git, venue: &Path) -> Result<Option<Vec<(String, String)>>, Stop> {
-    let ran = git.run(venue, &["stash", "list", "--format=%gd\t%gs"]);
+/// One stash: the revision git acts on, the word that names it alone (a lane stash's stamp, a shared one's commit), and
+/// its message.
+struct Row {
+    reference: String,
+    id: String,
+    msg: String,
+}
+
+fn shared_entries(git: &Git, venue: &Path) -> Result<Option<Vec<Row>>, Stop> {
+    let ran = git.run(venue, &["stash", "list", "--format=%gd\t%h\t%gs"]);
     if !ran.ok() {
         return Ok(None);
     }
     Ok(Some(parse_rows(&ran.out)))
 }
 
-fn lane_entries(git: &Git, venue: &Path, lane: &str) -> Result<Option<Vec<(String, String)>>, Stop> {
+fn lane_entries(git: &Git, venue: &Path, lane: &str) -> Result<Option<Vec<Row>>, Stop> {
     let pattern = format!("refs/lanes/{lane}/stash/");
     let ran = git.run(
         venue,
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname)\t%(contents:subject)",
+            "--format=%(refname)\t%(refname:lstrip=4)\t%(contents:subject)",
             &pattern,
         ],
     );
@@ -357,18 +404,38 @@ fn lane_entries(git: &Git, venue: &Path, lane: &str) -> Result<Option<Vec<(Strin
     Ok(Some(parse_rows(&ran.out)))
 }
 
-fn parse_rows(out: &str) -> Vec<(String, String)> {
+fn parse_rows(out: &str) -> Vec<Row> {
     out.lines()
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(a, b)| (a.trim().to_owned(), b.trim().to_owned()))
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t').map(|p| p.trim().to_owned());
+            Some(Row { reference: parts.next()?, id: parts.next()?, msg: parts.next()? })
+        })
         .collect()
 }
 
+/// The rows `needle` names: the one whose id or full ref it is, else each whose message contains it.
+fn hits<'a>(rows: &'a [Row], needle: &str) -> Vec<&'a Row> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if let Some(row) = rows.iter().find(|r| r.id == needle || r.reference == needle) {
+        return vec![row];
+    }
+    let lower = needle.to_lowercase();
+    rows.iter().filter(|r| r.msg.to_lowercase().contains(&lower)).collect()
+}
+
+/// The lane a stash's message says it was made on (`On lane/X: ...`, `WIP on lane/X: ...`).
+fn lane_of_row(msg: &str) -> Option<&str> {
+    let branch = msg.strip_prefix("On ").or_else(|| msg.strip_prefix("WIP on "))?;
+    Some(branch.strip_prefix("lane/")?.split_once(':')?.0)
+}
+
 fn resolve(
-    rows: Option<Vec<(String, String)>>,
+    rows: Option<Vec<Row>>,
     needle: &str,
     hint: &str,
-) -> Result<(String, String), Stop> {
+) -> Result<Row, Stop> {
     if needle.is_empty() {
         return refused(
             format!("fab work stash: name the stash by a distinctive part of its MESSAGE ({hint})"),
@@ -389,19 +456,17 @@ fn resolve(
             2,
         );
     };
-    let lower = needle.to_lowercase();
-    let hits: Vec<&(String, String)> = rows.iter().filter(|(_r, m)| m.to_lowercase().contains(&lower)).collect();
-    match hits.as_slice() {
+    match hits(&rows, needle).as_slice() {
         [] => refused(
             format!("fab work stash: no stash message contains {needle:?} ({hint})"),
             2,
         ),
-        [one] => Ok((one.0.clone(), one.1.clone())),
+        [one] => Ok(Row { reference: one.reference.clone(), id: one.id.clone(), msg: one.msg.clone() }),
         many => {
-            let listing: Vec<String> = many.iter().map(|(_r, m)| format!("    {m}")).collect();
+            let listing: Vec<String> = many.iter().map(|r| format!("    {}  [{}]", r.msg, r.id)).collect();
             refused(
                 format!(
-                    "fab work stash: AMBIGUOUS: {} stashes match {needle:?}; refusing to guess:\n{}",
+                    "fab work stash: AMBIGUOUS: {} stashes match {needle:?}; refusing to guess. Name one by the word in its brackets:\n{}",
                     many.len(),
                     listing.join("\n")
                 ),
@@ -545,10 +610,10 @@ fn lane_act(
     venue: &Path,
     action: &str,
     needle: &str,
-    rows: Option<Vec<(String, String)>>,
+    rows: Option<Vec<Row>>,
     hint: &str,
 ) -> Result<Vec<String>, Stop> {
-    let (reference, msg) = resolve(rows, needle, hint)?;
+    let Row { reference, msg, .. } = resolve(rows, needle, hint)?;
     let sha = git.run(venue, &["rev-parse", "--verify", "-q", &reference]);
     if !sha.ok() || sha.out.is_empty() {
         return refused(

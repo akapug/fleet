@@ -31,7 +31,7 @@ fn reason(v: Option<&Value>, default: &str) -> String {
 /// members' one current account its \`current\`, its stamp this settings' stamp, and its order unique account keys.
 fn known(s: &Settings, e: &Map<String, Value>, members: &[Map<String, Value>], now: f64) -> bool {
     let (Some(at), Some(until)) = (num(e.get("at")), num(e.get("until"))) else { return false };
-    let max_age = s.number("switchrule.reading_max_age_s").unwrap_or_default();
+    let max_age = 86_400.0;
     let current: Vec<&Value> = members.iter().filter(|m| m.get("current") == Some(&Value::Bool(true))).map(|m| m.get("key").unwrap_or(&Value::Null)).collect();
     let unique = e.get("order").and_then(Value::as_array).is_some_and(|o| {
         let keys: Vec<&str> = o.iter().filter_map(Value::as_str).collect();

@@ -19,8 +19,8 @@ const RING_FILE: &str = "working-set.jsonl";
 const RING_ROWS: usize = 400;
 /// Bounded tail read for `trim_ring` so an oversized ring file cannot OOM the daemon.
 const TRIM_TAIL_MAX_BYTES: u64 = 2 * 1024 * 1024;
-/// The setting a ring past it is trimmed at.
-const TRIM_BYTES_KEY: &str = "workingset.trim_bytes";
+/// Byte size past which the ring is trimmed.
+const TRIM_BYTES: u64 = 163_840;
 /// `workingset.SCAN_CHARS`: how much of the output is searched for ids.
 const SCAN_CHARS: usize = 4000;
 /// `workingset.PROGS`: fleet's own CLIs, git and cv; the pane hosts' programs, `judge.forge_clis` and the configured
@@ -518,8 +518,7 @@ pub(super) fn note(
         return;
     }
     let size = f.seek(SeekFrom::End(0)).unwrap_or(0);
-    let trim = env.settings.get(TRIM_BYTES_KEY).and_then(Value::as_u64);
-    if trim.is_some_and(|trim| size > trim) {
+    if size > TRIM_BYTES {
         trim_ring(&path);
     }
 }

@@ -1,6 +1,6 @@
 
 use crate::backing::{read_json_document, BackingStore, PageData};
-use crate::home_work::TaskRows;
+use crate::home_work::{TaskHealth, TaskRows};
 use crate::live::LiveSources;
 use crate::registry::Page;
 use crate::settings::ConsoleSettings;
@@ -58,10 +58,10 @@ fn team_value(doc: Option<&Map<String, Value>>, key: &str, path: &str, policy: &
     }
 }
 
-fn light_value(row: &Value, entry: Option<&Map<String, Value>>) -> Value {
+fn light_value(entry: Option<&Map<String, Value>>) -> Value {
     let said = entry.and_then(|e| e.get("state")).and_then(Value::as_object);
     let authored = said.and_then(|s| s.get("colour")).and_then(Value::as_str).filter(|c| LIGHTS.contains(c));
-    let colour = authored.or_else(|| row.get("status").and_then(Value::as_str)).unwrap_or("dormant");
+    let colour = authored.unwrap_or("");
     let text = |k: &str| said.and_then(|s| s.get(k)).and_then(Value::as_str).unwrap_or("").to_owned();
     json!({
         "colour": colour, "authored": authored.is_some(),
@@ -87,45 +87,68 @@ pub(crate) fn leads(global: &Path, projects: &BTreeSet<&str>) -> BTreeSet<String
     }).collect()
 }
 
-/// Home's Projects tile counts (`green`, `active`, `total`) over the registry document, applying the same
-/// `registry-authored.json` overlay for `light` and `retired` that `/projects` uses without running per-card
-/// worktree, land, claims, or task scans.
+/// Which projects are retired, which rest on the shelf and who leads each: the one read that Home, Projects, the voice
+/// and the lead words take, over the authored layer and the seats under the console's own state root.
+pub(crate) struct Standing {
+    pub authored: Option<Map<String, Value>>,
+    pub policy: fleetd_seats::team::Policy,
+    named: Option<BTreeSet<String>>,
+}
+
+impl Standing {
+    pub(crate) fn of(authored: Option<Map<String, Value>>, state_root: &Path, global: &Path) -> Self {
+        let policy = fleetd_seats::team::home_policy(global).unwrap_or_else(|_| fleetd_seats::team::Policy {
+            share_min: 0, share_max: 100, roles: ["lead", "builder", "reviewer", "checker"].iter().map(|r| (*r).to_owned()).collect(),
+        });
+        Self { authored, policy, named: fleetd_seats::record::seat_projects_at(state_root, global) }
+    }
+
+    fn read(store: &BackingStore, global: &Path) -> Self {
+        let doc = read_json_document(&fleetd_seats::team::authored_path(global), store.limits().max_json_document_bytes);
+        Self::of(doc.ok().and_then(|(v, _)| v.as_object().cloned()), store.root(), global)
+    }
+
+    /// The authored lead; Err when the team does not read.
+    pub(crate) fn lead(&self, key: &str, path: &str) -> Result<Option<String>, String> {
+        let Some(doc) = &self.authored else { return Ok(None) };
+        fleetd_seats::team::team_in(doc, key, path, &self.policy).map(|team| team.and_then(|t| t.lead()))
+    }
+
+    /// The project is on the shelf (`team::shelved`); a team that does not read keeps it open.
+    pub(crate) fn shelved(&self, key: &str, path: &str) -> bool {
+        fleetd_seats::team::shelved(!matches!(self.lead(key, path), Ok(None)), key, &self.named)
+    }
+
+    fn entry(&self, key: &str, path: &str) -> Option<&Map<String, Value>> {
+        authored_for(self.authored.as_ref()?.get("projects")?.as_object()?, key, path)
+    }
+
+    /// Retired: the row's own word where it has one, else the authored entry's.
+    fn retired(&self, row: Option<&Value>, key: &str, path: &str) -> bool {
+        row.or_else(|| self.entry(key, path).and_then(|e| e.get("retired"))).is_some_and(fleetd_infra::json::truthy)
+    }
+}
+
+/// Home's Projects tile counts (`green`, `active`, `total`) over the registry document, applying the same `registry-authored.json` overlay for `light` and `retired` that `/projects` uses without running per-card worktree, land, claims, or task scans.
 pub(crate) fn home_counts(store: &BackingStore, doc: &Value) -> Value {
     let rows = doc
         .get("rows")
         .and_then(Value::as_array)
         .or_else(|| doc.get("projects").and_then(Value::as_array))
         .map_or(&[][..], Vec::as_slice);
-    let global = store.global_dir();
-    let limit = store.limits().max_json_document_bytes;
-    let authored_doc = read_json_document(&fleetd_seats::team::authored_path(&global), limit)
-        .ok()
-        .and_then(|(v, _)| v.as_object().cloned());
-    let authored_projects = authored_doc
-        .as_ref()
-        .and_then(|d| d.get("projects"))
-        .and_then(Value::as_object);
-    let (mut green, mut active, mut total) = (0usize, 0usize, 0usize);
+    let stand = Standing::read(store, &store.global_dir());
+    let (mut green, mut total) = (0usize, 0usize);
     for r in rows {
         let key = [str_of(r, "project"), str_of(r, "name")]
             .into_iter()
             .find(|k| !k.is_empty())
             .unwrap_or("");
         let path = str_of(r, "path");
-        let entry = authored_projects.and_then(|p| authored_for(p, key, path));
-        let retired = match r.get("retired") {
-            Some(v) => fleetd_infra::json::truthy(v),
-            None => entry
-                .and_then(|e| e.get("retired"))
-                .is_some_and(fleetd_infra::json::truthy),
-        };
-        if retired || str_of(r, "status") == "shelf" {
+        let entry = stand.entry(key, path);
+        if stand.retired(r.get("retired"), key, path) || stand.shelved(key, path) {
             continue;
         }
         total += 1;
-        if str_of(r, "status") == "active" {
-            active += 1;
-        }
         let is_green = if r.get("light").is_some_and(|v| !v.is_null()) {
             crate::pages_ops_supply::proj_light(r).0 == "green"
         } else if let Some(c) = entry
@@ -143,7 +166,7 @@ pub(crate) fn home_counts(store: &BackingStore, doc: &Value) -> Value {
             green += 1;
         }
     }
-    json!({"state": "ok", "green": green, "active": active, "total": total})
+    json!({"state": "ok", "green": green, "active": total, "total": total})
 }
 
 fn ship_record(project: &str, raw: &Value, now: f64) -> Option<Value> {
@@ -198,6 +221,9 @@ fn ship_modes(settings: &Map<String, Value>, now: f64) -> Map<String, Value> {
         Some(v) => v.clone(),
         None => return Map::new(),
     };
+    let raw = fleetd_infra::settings_keyed::resolve_delta(&[], &raw)
+        .map(|words| Value::Array(words.into_iter().map(Value::String).collect()))
+        .unwrap_or(raw);
     let mut out = Map::new();
     match raw {
         Value::Array(words) => {
@@ -253,10 +279,10 @@ fn open_work(tasks: Option<&TaskRows>, live: &LiveSources) -> Option<Work> {
 
 /// The Projects page data: the registry read enriched in place. A row that already carries a card field keeps it.
 pub(crate) fn read(
-    store: &BackingStore, _settings: &ConsoleSettings, tasks: Option<&TaskRows>, live: &LiveSources,
-    page: &Page, arg: &str, query: &Map<String, Value>,
+    store: &BackingStore, _settings: &ConsoleSettings, tasks: Option<&TaskRows>, task_health: Option<&TaskHealth>, live: &LiveSources,
+    page: &Page, query: &Map<String, Value>,
 ) -> PageData {
-    let mut base = store.read_page(page, arg, query);
+    let mut base = store.read_page(page, query);
     if base.state != "ok" {
         return base;
     }
@@ -264,21 +290,28 @@ pub(crate) fn read(
     let limit = store.limits().max_json_document_bytes;
     let now = now_s();
 
-    let authored_doc = read_json_document(&fleetd_seats::team::authored_path(&global), limit)
-        .ok()
-        .and_then(|(v, _)| v.as_object().cloned());
-    let authored_projects = authored_doc.as_ref().and_then(|d| d.get("projects")).and_then(Value::as_object);
-    let default_policy = fleetd_seats::team::Policy {
-        share_min: 0, share_max: 100, roles: ["lead", "builder", "reviewer", "checker"].iter().map(|r| (*r).to_owned()).collect(),
-    };
-    let policy = fleetd_seats::team::home_policy(&global).unwrap_or(default_policy);
+    let stand = Standing::read(store, &global);
 
     let work = open_work(tasks, live);
+    let age = task_health.and_then(|th| th().ok());
+    let age_rows: Vec<(String, String, (u64, u64, u64))> = age.as_ref().map_or_else(Vec::new, |snap| {
+        snap.by_project.iter().map(|(name, fig)| (name.clone(), fleetd_tasks::health::known(&global, name), fig.old_tasks())).collect()
+    });
+    let age_for = |key: &str| -> Option<(u64, u64, u64)> {
+        let ck = fleetd_tasks::health::known(&global, key);
+        age_rows.iter().find(|(n, c, _)| n.as_str() == key || c == &ck)
+            .or_else(|| age_rows.iter().find(|(n, _, _)| n.as_str() == ck.as_str()))
+            .map(|(_, _, t)| *t)
+    };
+    // The canonical names of the projects this page itself calls working (not retired, not shelved);
+    // the page-level count sums only those, so parked projects' old rows stay out of it.
+    let mut working: BTreeSet<String> = BTreeSet::new();
     let lands = crate::estate_readers::newest_land_by_repo(store);
-    let settings_map = read_json_document(&store.global_path("settings.json"), limit)
+    let mut settings_map = read_json_document(&store.global_path("settings.json"), limit)
         .ok()
         .and_then(|(v, _)| v.as_object().cloned())
         .unwrap_or_default();
+    fleetd_infra::settings_keyed::merge_shipped(&mut settings_map, fleetd_infra::settings_read::shipped_fleet_json());
     let ships = ship_modes(&settings_map, now);
 
     let claims = crate::estate_readers::active_lane_claims(store, now);
@@ -291,17 +324,26 @@ pub(crate) fn read(
         let field = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
         let key = [field("project"), field("name")].into_iter().find(|k| !k.is_empty()).unwrap_or_default();
         let path = row.get("path").and_then(Value::as_str).unwrap_or("").to_owned();
-        let entry = authored_projects.and_then(|p| authored_for(p, &key, &path)).cloned();
+        let entry = stand.entry(&key, &path);
         if !row.contains_key("light") {
-            row.insert("light".into(), light_value(&Value::Object(row.clone()), entry.as_ref()));
+            row.insert("light".into(), light_value(entry));
         }
-        if !row.contains_key("retired")
-            && entry.as_ref().and_then(|e| e.get("retired")).is_some_and(fleetd_infra::json::truthy)
-        {
+        let retired = stand.retired(row.get("retired"), &key, &path);
+        if retired && !row.contains_key("retired") {
             row.insert("retired".into(), json!(true));
         }
+        let shelved = stand.shelved(&key, &path);
+        row.insert("shelf".into(), json!(shelved));
+        if !retired && !shelved {
+            working.insert(fleetd_tasks::health::known(&global, &key));
+        }
+        if !row.contains_key("old_tasks") {
+            if let Some((open, undated, week_ago)) = age_for(&key) {
+                row.insert("old_tasks".into(), json!({"open": open, "undated": undated, "week_ago": week_ago}));
+            }
+        }
         if !row.contains_key("team") {
-            row.insert("team".into(), team_value(authored_doc.as_ref(), &key, &path, &policy));
+            row.insert("team".into(), team_value(stand.authored.as_ref(), &key, &path, &stand.policy));
         }
         if !row.contains_key("work") {
             if let Some(c) = work.as_ref().and_then(|w| w.counts.get(key.as_str())) {
@@ -339,8 +381,25 @@ pub(crate) fn read(
             }
         }
     }
+    // The page's own number: the same counts summed over the projects the page calls working.
+    // Health read or not decides whether the field stands at all; a read with nothing old still
+    // writes its zeros, so the line never confuses "no count" with "none old".
+    let old_totals = age.as_ref().map(|_| {
+        let (mut open, mut undated, mut week_ago) = (0u64, 0u64, 0u64);
+        for (_, ck, counts) in &age_rows {
+            if working.contains(ck) {
+                open += counts.0;
+                undated += counts.1;
+                week_ago += counts.2;
+            }
+        }
+        (open, undated, week_ago)
+    });
     if let Some(root) = base.facts.get_mut("document").and_then(Value::as_object_mut) {
         root.insert(rows_key.into(), Value::Array(rows));
+        if let Some((open, undated, week_ago)) = old_totals {
+            root.insert("old_tasks".into(), json!({"open": open, "undated": undated, "week_ago": week_ago}));
+        }
         if let Some(work) = work.as_ref() {
             root.insert("work_state".into(), work.state.clone());
             root.insert("work_notes".into(), json!(work.notes));
@@ -357,4 +416,22 @@ pub(crate) fn read(
         root.insert("read_at".into(), json!(now));
     }
     base
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+
+    #[test]
+    fn ship_modes_resolves_words_delta_override() {
+        let mut settings = Map::new();
+        settings.insert(
+            "ship.mode_by_project".into(),
+            json!({"add": ["alpha=gate", "beta=auto"], "drop": ["beta=auto"]}),
+        );
+        let modes = ship_modes(&settings, 1_800_000_000.0);
+        assert!(modes.contains_key("alpha"), "delta-added project must resolve: {modes:?}");
+        assert!(!modes.contains_key("beta"), "delta-dropped project must be omitted: {modes:?}");
+        assert!(!modes.contains_key("add") && !modes.contains_key("drop"), "delta keys must not be treated as projects: {modes:?}");
+    }
 }

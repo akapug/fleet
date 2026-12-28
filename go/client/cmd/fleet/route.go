@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	"github.com/akapug/fleet/client/internal/commandhelp"
 	"github.com/akapug/fleet/client/internal/envhome"
 	"github.com/akapug/fleet/client/internal/hookcount"
+	"github.com/akapug/fleet/client/internal/ownkey"
 	"github.com/akapug/fleet/client/internal/proto"
 	"github.com/akapug/fleet/client/internal/sock"
 )
@@ -140,13 +142,12 @@ var frontEntrances = map[string]bool{"fleet door": true}
 // verb here is refused when the door mints the release (`fleetc routes check`).
 var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab init-local":         initLocalHandler,
-	"fab gate":               serveGateService,
+	"fab gate":               serveGateGone,
 	"fab land":               serveFabLand,
 	"fab train":              serveTrain,
 	"fleet land":             serveLandService,
 	"fleet corpus backup":    serveCorpusTick,
 	"fleet memory check":     serveCLI("memory", "check"),
-	"fleet fire":             serveFire,
 	"fleet chat join":        servedBy(runChatJoin),
 	"fleet chat seat rename": servedBy(chatSeatAs("rename")),
 	"fleet chat seat disown": servedBy(chatSeatAs("disown")),
@@ -155,6 +156,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet chat rooms":       servedBy(runChatRooms),
 	"fleet chat post":        servedBy(chatPostAs("post")),
 	"fleet chat reply":       servedBy(chatPostAs("reply")),
+	"fleet chat send":        servedBy(runChatSend),
 	"fleet chat dm":          servedBy(chatPostAs("dm")),
 	"fleet chat meld":        servedBy(runChatMeld),
 	"fleet chat standup":     serveCLI("chat", "standup"),
@@ -209,82 +211,83 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet unit enrol":           servedBy(runUnitEnrol),
 	"fleet identity free-slots":  serveCLI("identity", "free-slots"),
 	// Fab's words whose record the fleet service holds: the fleet socket, never fabd.
-	"fab goal":               servedBy(ownerVerb("fab goal")),
-	"fab dispatch":           servedBy(ownerVerb("fab dispatch")),
-	"fab owed":               servedBy(ownerVerb("fab owed")),
-	"fab review":             servedBy(ownerVerb("fab review")),
-	"fab preread":            servedBy(ownerVerb("fab preread")),
-	"fab projections":        servedBy(ownerVerb("fab projections")),
-	"fab work list":          serveWorkList,
-	"fab work claim":         serveWorkVerb("claim"),
-	"fab work peek":          serveWorkVerb("peek"),
-	"fab work release":       serveWorkVerb("release"),
-	"fab work stash":         serveWorkVerb("stash"),
-	"fab work gc":            serveWorkVerb("gc"),
-	"fab work reap":          serveWorkVerb("reap"),
-	"fab work":               serveWorkBare,
+	"fab goal":                            servedBy(ownerVerb("fab goal")),
+	"fab dispatch":                        servedBy(ownerVerb("fab dispatch")),
+	"fab owed":                            servedBy(ownerVerb("fab owed")),
+	"fab review":                          servedBy(ownerVerb("fab review")),
+	"fab preread":                         servedBy(ownerVerb("fab preread")),
+	"fab projections":                     servedBy(ownerVerb("fab projections")),
+	"fab work list":                       serveWorkList,
+	"fab work claim":                      serveWorkVerb("claim"),
+	"fab work peek":                       serveWorkVerb("peek"),
+	"fab work release":                    serveWorkVerb("release"),
+	"fab work stash":                      serveWorkVerb("stash"),
+	"fab work gc":                         serveWorkVerb("gc"),
+	"fab work reap":                       serveWorkVerb("reap"),
+	"fab work":                            serveWorkBare,
 	"fab release":                         serveCLI("release"),
 	"fab release nightly status":          serveCLI("release", "nightly", "status"),
 	"fab release nightly run":             serveCLI("release", "nightly", "run"),
 	"fab release nightly --install-timer": serveCLI("release", "nightly", "--install-timer"),
-	"fab work install-guard": serveInstallGuard,
-	"fab work clone":         serveWorkClone,
-	"fab test split":         serveTestSplit,
-	"fab task show":          serveTaskRead("show"),
-	"fab task history":       serveTaskRead("history"),
-	"fab task list":          serveTaskRead("list"),
-	"fab task priorities":    serveTaskRead("priorities"),
-	"fab task handoff":       serveTaskRead("handoff"),
-	"fab task add":           serveTaskRead("add"),
-	"fab task claim":         serveTaskRead("claim"),
-	"fab task comment":       serveTaskRead("comment"),
-	"fab task close":         serveTaskRead("close"),
-	"fab task observed":      serveTaskRead("observed"),
-	"fab task standdown":     serveTaskRead("standdown"),
-	"fab task place":         serveTaskRead("place"),
-	"fab task update":        serveTaskRead("update"),
-	"fab task report":        serveTaskRead("report"),
-	"fab task reopen":        serveTaskRead("reopen"),
-	"fab task health":       serveTaskRead("health"),
-	"fab task burn":         serveTaskRead("burn"),
-	"fab task mirror":        serveCLI("task", "mirror"),
-	"fleet seat":             serveCLI("seat"),
-	"fleet seat where":       serveCLI("seat", "where"),
-	"fleet seat state":       serveCLI("seat", "state"),
-	"fleet seat list":        serveSeatList,
-	"fleet seat status":      serveCLI("seat", "status"),
-	"fleet seat recipe":      serveCLI("seat", "recipe"),
-	"fleet seat names":       serveCLI("seat", "names"),
-	"fleet seat who":         serveCLI("seat", "who"),
-	"fleet seat rest":        serveCLI("seat", "rest"),
-	"fleet seat archive":     serveCLI("seat", "archive"),
-	"fleet seat freeze":      serveCLI("seat", "freeze"),
-	"fleet seat thaw":        serveCLI("seat", "thaw"),
-	"fleet seat window":      serveCLI("seat", "window"),
-	"fleet seat type":        serveCLI("seat", "type"),
-	"fleet seat add":         serveSeatAdd,
-	"fleet seat set":         serveCLI("seat", "set"),
-	"fleet seat rehome":      serveCLI("seat", "rehome"),
-	"fleet seat spawn":       serveSeatSpawn,
-	"fleet seat resume":      serveCLI("seat", "resume"),
-	"fleet seat model":       serveCLI("seat", "model"),
-	"fleet seat silent-drop": serveCLI("seat", "silent-drop"),
-	"fleet seat relaunch":    serveCLI("seat", "relaunch"),
-	"fleet seat stop":        serveCLI("seat", "stop"),
-	"fleet seat up":          serveCLI("seat", "up"),
-	"fleet seat down":        serveCLI("seat", "down"),
-	"fleet seat launch":      serveSeatLaunch,
-	"fleet seat supervise":   serveCLI("seat", "supervise"),
-	"fleet seat rebind":      serveCLI("seat", "rebind"),
-	"fleet launch":           serveLaunch,
-	"fleet seat mood":        serveCLI("seat", "mood"),
-	"fleet seat mood set":    serveCLI("seat", "mood", "set"),
-	"fleet seat mood kudos":  serveCLI("seat", "mood", "kudos"),
-	"fleet seat face":        serveCLI("seat", "face"),
-	"fleet seat faces":       serveCLI("seat", "faces"),
-	"fleet seat guest":       serveCLI("seat", "guest"),
-	"fleet seat best":        serveCLI("seat", "best"),
-	"fleet seat settled":     serveCLI("seat", "settled"),
+	"fab work install-guard":              serveInstallGuard,
+	"fab work clone":                      serveWorkClone,
+	"fab test split":                      serveTestSplit,
+	"fab task show":                       serveTaskRead("show"),
+	"fab task history":                    serveTaskRead("history"),
+	"fab task list":                       serveTaskRead("list"),
+	"fab task priorities":                 serveTaskRead("priorities"),
+	"fab task handoff":                    serveTaskRead("handoff"),
+	"fab task add":                        serveTaskRead("add"),
+	"fab task claim":                      serveTaskRead("claim"),
+	"fab task comment":                    serveTaskRead("comment"),
+	"fab task close":                      serveTaskRead("close"),
+	"fab task observed":                   serveTaskRead("observed"),
+	"fab task standdown":                  serveTaskRead("standdown"),
+	"fab task place":                      serveTaskRead("place"),
+	"fab task update":                     serveTaskRead("update"),
+	"fab task report":                     serveTaskRead("report"),
+	"fab task reopen":                     serveTaskRead("reopen"),
+	"fab task health":                     serveTaskRead("health"),
+	"fab task burn":                       serveTaskRead("burn"),
+	"fab task mirror":         serveCLI("task", "mirror"),
+	"fleet seat":              serveCLI("seat"),
+	"fleet seat where":        serveCLI("seat", "where"),
+	"fleet seat state":        serveCLI("seat", "state"),
+	"fleet seat list":         serveSeatList,
+	"fleet seat status":       serveCLI("seat", "status"),
+	"fleet seat helpers":      serveCLI("seat", "helpers"),
+	"fleet seat recipe":       serveCLI("seat", "recipe"),
+	"fleet seat names":        serveCLI("seat", "names"),
+	"fleet seat who":          serveCLI("seat", "who"),
+	"fleet seat rest":         serveCLI("seat", "rest"),
+	"fleet seat archive":      serveCLI("seat", "archive"),
+	"fleet seat freeze":       serveCLI("seat", "freeze"),
+	"fleet seat thaw":         serveCLI("seat", "thaw"),
+	"fleet seat window":       serveCLI("seat", "window"),
+	"fleet seat type":         serveCLI("seat", "type"),
+	"fleet seat add":          serveSeatAdd,
+	"fleet seat set":          serveCLI("seat", "set"),
+	"fleet seat rehome":       serveCLI("seat", "rehome"),
+	"fleet seat spawn":        serveSeatSpawn,
+	"fleet seat resume":       serveCLI("seat", "resume"),
+	"fleet seat model":        serveCLI("seat", "model"),
+	"fleet seat silent-drop":  serveCLI("seat", "silent-drop"),
+	"fleet seat relaunch":     serveCLI("seat", "relaunch"),
+	"fleet seat stop":         serveCLI("seat", "stop"),
+	"fleet seat up":           serveCLI("seat", "up"),
+	"fleet seat down":         serveCLI("seat", "down"),
+	"fleet seat launch":       serveSeatLaunch,
+	"fleet seat supervise":    serveCLI("seat", "supervise"),
+	"fleet seat rebind":       serveCLI("seat", "rebind"),
+	"fleet launch":            serveLaunch,
+	"fleet seat mood":         serveCLI("seat", "mood"),
+	"fleet seat mood set":     serveCLI("seat", "mood", "set"),
+	"fleet seat mood kudos":   serveCLI("seat", "mood", "kudos"),
+	"fleet seat face":         serveCLI("seat", "face"),
+	"fleet seat faces":        serveCLI("seat", "faces"),
+	"fleet seat guest":        serveCLI("seat", "guest"),
+	"fleet seat best":         serveCLI("seat", "best"),
+	"fleet seat settled":      serveCLI("seat", "settled"),
 	"fleet seat agent-mint":   serveCLI("seat", "agent-mint"),
 	"fleet seat lead-handoff": serveCLI("seat", "lead-handoff"),
 
@@ -328,7 +331,6 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet stale":                 serveCLI("stale"),
 	"fleet stale sweep":           serveCLI("stale", "sweep"),
 	"fleet stale doctor":          serveCLI("stale", "doctor"),
-	"fleet superfan":              serveCLI("superfan"),
 	"fleet upgrades":              serveCLI("upgrades"),
 	"fleet web read":              serveWebRead,
 	"fleet upstream-watch":        serveCLI("upstream-watch"),
@@ -367,7 +369,6 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet capsule":               serveCLI("capsule"),
 	"fleet hooks":                 serveCLI("hooks"),
 	"fleet skills":                serveCLI("skills"),
-	"fleet interview":             serveCLI("interview"),
 	"fleet watch":                 serveWatch,
 	"fleet elder":                 serveHistorical("elder"),
 	"fleet note":                  serveHistorical("note"),
@@ -469,8 +470,7 @@ func servedBy(run func(args []string)) func(args []string, call routeCall) route
 }
 
 // settingsAs serves `fleet settings [sub] ...` here for every key (fleetd settings_products.py), a write carrying
-// --owner-said included: fleetd resolves the citation against the owner's decisions ledger (fleet/139). sub is the
-// subverb the route's own words took off the argv.
+// --owner-said included (taken, not read). sub is the subverb the route's own words took off the argv.
 func settingsAs(sub string) func(args []string, call routeCall) routeOutcome {
 	return func(args []string, call routeCall) routeOutcome {
 		if sub != "" {
@@ -497,11 +497,10 @@ func nativeCompute(verb string) bool { return nativeComputeVerbs[verb] }
 // fabVerbs are the words the compiled fabd client serves: every word fabc's run
 // dispatches, whether or not routes.json routes it here (routing is routes.json's).
 var fabVerbs = map[string]bool{"fab test": true, "fab build": true, "fab run": true, "fab job": true,
-	"fab gate": true, "fab gate list": true, "fab gate show": true,
 	"fab ci": true, "fab ci show": true, "fab cell status": true, "fab derive": true,
 	"fab cell": true, "fab modules": true, "fab testset": true, "fab compose": true,
 	"fab trunk": true, "fleet pr": true,
-	"fab config": true, "fab catalog": true, "fab mirror": true, "fab src": true, "fab whoami": true, "fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true, "fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true, "fab node add": true, "fab storage-matrix": true, "fab book": true, "fab gc": true, "fab wake": true, "fab want": true,
+	"fab config": true, "fab catalog": true, "fab mirror": true, "fab src": true, "fab whoami": true, "fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true, "fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true, "fab node add": true, "fab storage-matrix": true, "fab book": true, "fab gc": true, "fab input": true, "fab wake": true, "fab want": true,
 	"fab sleep": true, "fab down": true, "fab up": true,
 	"fab scratch small": true, "fab scratch big": true, "fab scratch durable": true, "fab scratch restore": true, "fab scratch evicted": true,
 	"fab release": true, "fab release nightly run": true, "fab work peek": true,
@@ -905,6 +904,37 @@ func (t *routeTable) servedUnder(prefix string) []string {
 	return out
 }
 
+func publishedSubverb(table *routeTable, verb string, rest []string) string {
+	if len(rest) == 0 {
+		return ""
+	}
+	word := rest[0]
+	// Only a plain word, never a flag or a path.
+	if strings.HasPrefix(word, "-") || strings.ContainsAny(word, "/\\") {
+		return ""
+	}
+	// The command's own published words are the sub-verbs the front knows for this verb.
+	// For "fleet projects", the front's projects.rs SUBVERBS names: state, say, residency, credhome, add, forget,
+	// restore, forgotten, repoint, remove-clone, publish, gate, list, move, onboard.
+	// The routes table only has the routes that are actually routed (list, move, publish), but the front knows more.
+	// Check both the routes table and the front's known sub-verbs.
+	if slices.Contains(table.servedUnder(verb), word) {
+		return word
+	}
+	// The front's published sub-verbs for "fleet projects" (from rust/crates/fleetd-front/src/projects.rs SUBVERBS).
+	// This is a hardcoded list because the Go client cannot read the Rust front's constants at runtime.
+	if verb == "fleet projects" {
+		frontProjectsSubverbs := []string{
+			"state", "say", "residency", "credhome", "add", "forget",
+			"restore", "forgotten", "repoint", "remove-clone", "publish", "gate", "list", "move", "onboard",
+		}
+		if slices.Contains(frontProjectsSubverbs, word) {
+			return word
+		}
+	}
+	return ""
+}
+
 // domainOf is the domain whose prefix the argv's leading words start with.
 func (t *routeTable) domainOf(product string, args []string) (string, routeDomain) {
 	prefix := matchRoute(func(w string) bool {
@@ -932,19 +962,91 @@ func (t *routeTable) serviceFor(product string) (routeService, bool) {
 	return routeService{}, false
 }
 
-// frontSocket is the fleet service's socket this release's table names, under the fleet global dir: the one every routed
-// verb dials. It is the table's answer, never the home's default (<global>/run/fleetd.sock), which on a paired estate is
-// the old release's hook resident. Each caller keeps its own failure policy: the error says which half was missing.
 func (t *routeTable) frontSocket() (string, error) {
 	service, ok := t.serviceFor("fleet")
 	if !ok || service.Socket == "" {
 		return "", fmt.Errorf("%s names no fleet service", routesFile)
 	}
+	return resolveFrontSocketPath(service.Socket)
+}
+
+// resolveFrontSocketForTree resolves the front socket for a release tree through the same single path as frontSocket:
+// routes.json when present, falling back to FLEETD_SOCK -> front.socket_dir -> default fleetd-front/run/fleetd.sock.
+func resolveFrontSocketForTree(tree string) (string, error) {
+	if table, err := loadRoutes(tree); err == nil {
+		if sockPath, err := table.frontSocket(); err == nil {
+			return sockPath, nil
+		}
+	}
+	return resolveFrontSocketPath(filepath.Join("fleetd-front", "run", "fleetd.sock"))
+}
+
+func resolveFrontSocketPath(serviceSocket string) (string, error) {
+	if envSock := strings.TrimSpace(os.Getenv("FLEETD_SOCK")); envSock != "" {
+		return envSock, nil
+	}
 	global, err := envhome.GlobalDir()
 	if err != nil {
 		return "", fmt.Errorf("no fleet home: %w", err)
 	}
-	return filepath.Join(global, service.Socket), nil
+	if dir, err := frontSocketDirFromSettings(global); err != nil {
+		return "", err
+	} else if dir != "" {
+		return filepath.Join(dir, "fleetd.sock"), nil
+	}
+	return filepath.Join(global, serviceSocket), nil
+}
+
+// frontSocketDirFromSettings reads `front.socket_dir` from `<global>/settings.json` (falling back to
+// `$HOME/.fleet/_global/settings.json` only on EACCES for an isolated OS user whose FLEET_HOME is 0700).
+// Like fleetd-front, use the table socket if settings cannot be read or decoded,
+// but refuse an invalid explicit override in a readable settings object.
+func frontSocketDirFromSettings(global string) (string, error) {
+	readDir := func(path string) (string, bool, error) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", errors.Is(err, os.ErrPermission), nil
+		}
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return "", false, nil
+		}
+		val, ok := doc["front.socket_dir"]
+		if !ok {
+			return "", false, nil
+		}
+		var str string
+		if err := json.Unmarshal(val, &str); err != nil {
+			return "", false, fmt.Errorf("%s: front.socket_dir must be a string path", path)
+		}
+		trimmed := strings.TrimSpace(str)
+		if trimmed == "" {
+			return "", false, nil
+		}
+		if !filepath.IsAbs(trimmed) {
+			return "", false, fmt.Errorf("front.socket_dir must be an absolute path")
+		}
+		for _, part := range strings.Split(filepath.ToSlash(trimmed), "/") {
+			if part == ".." {
+				return "", false, fmt.Errorf("front.socket_dir must not contain ..")
+			}
+		}
+		return filepath.Clean(trimmed), false, nil
+	}
+	dir, denied, err := readDir(filepath.Join(global, "settings.json"))
+	if err != nil || dir != "" {
+		return dir, err
+	}
+	if denied {
+		if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+			fallback := filepath.Join(home, ".fleet", "_global", "settings.json")
+			if fallback != filepath.Join(global, "settings.json") {
+				dir, _, err = readDir(fallback)
+				return dir, err
+			}
+		}
+	}
+	return "", nil
 }
 
 func routeFail(format string, args ...any) {
@@ -973,9 +1075,13 @@ func runRouted(product string, args []string) {
 		if hint := inputDirHint(args, os.Getenv("FAB_INPUT_DIR")); hint != "" { // inputdirhint.go
 			fmt.Fprintln(os.Stderr, hint)
 		}
+		if hint := dashedTestHint(args, "."); hint != "" { // dashedtesthint.go
+			fmt.Fprintln(os.Stderr, hint)
+		}
 	}
-	unitIdentity() // a systemd unit's enrolled key, before any call or exec reads FLEETD_KEY_FILE (unitkey.go)
-	seatIdentity() // a seat's own key in a fresh shell, from its place; or its place recorded (seatplace.go)
+	ownkey.Take(selfCgroup, args) // an agent's own key, where its shell's profile named the administrator's (internal/ownkey)
+	unitIdentity()                // a systemd unit's enrolled key, before any call or exec reads FLEETD_KEY_FILE (unitkey.go)
+	seatIdentity()                // a seat's own key in a fresh shell, from its place; or its place recorded (seatplace.go)
 	if product == "fleet" && len(args) >= 1 && args[0] == "routes" {
 		runRoutes(args[1:]) // the release's own table, read where a user types: `fleet routes notyet` lists what is not in 0.1 yet
 		return
@@ -1112,8 +1218,17 @@ func runRouted(product string, args []string) {
 		door = table.fallback(product, verb, args)
 	} else if door == doorServe {
 		serve(release, table, product, verb, domain, args)
-		// The handler declined this spelling: this release has no handler for it yet.
-		answerNotYet(table.declinedSpelling(verb, args[len(strings.Fields(verb))-1:]), args)
+		// The handler declined this spelling. A verb with a usage page is here, and only these words are wrong.
+		spelling := table.declinedSpelling(verb, args[len(strings.Fields(verb))-1:])
+		if usage := localUsage(verb); usage != "" {
+			if asksHelp(args) {
+				fmt.Print(commandhelp.Render(usage + "\n"))
+				os.Exit(0)
+			}
+			fmt.Fprintf(os.Stderr, "%s: not a spelling this verb takes, nothing ran\n%s\n", spelling, usage)
+			os.Exit(2)
+		}
+		answerNotYet(spelling, args)
 	}
 	switch door {
 	case doorNotYet:
@@ -1228,7 +1343,7 @@ func uninstalled(release, product string, args []string) (piece, run string) {
 	}
 	raw, err := os.ReadFile(filepath.Join(global, piecesOff))
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
 			fmt.Fprintf(os.Stderr, "fleet front: %s does not read (%v); every piece serves as installed\n", piecesOff, err)
 		}
 		return "", ""
@@ -1267,6 +1382,10 @@ func uninstalled(release, product string, args []string) (piece, run string) {
 // serve runs a routed verb and only returns when its handler declined this spelling (runRouted answers not-yet).
 func serve(release string, table *routeTable, product, verb string, domain routeDomain, args []string) {
 	rest := args[len(strings.Fields(verb))-1:]
+	event := verb
+	if sub := publishedSubverb(table, verb, rest); sub != "" {
+		event = verb + " " + sub
+	}
 	began := time.Now()
 	hookcount.Begin(began)
 	if product == "fab" && verb == "fab settings" && os.Getenv("FLEETD_SOCK") == "" {
@@ -1280,6 +1399,10 @@ func serve(release string, table *routeTable, product, verb string, domain route
 		if root := settingsRoot(release); root != "" {
 			os.Setenv("FABD_CLIENT_ROOT", root)
 		}
+	}
+	if verb == "fleet projects" && len(args) > 1 && args[1] == "rename" && !asksHelp(args) {
+		// Signed here with the caller's own fab login, which the front does not hold (project_rename.go).
+		os.Exit(renameAtFab(release, args[2:]))
 	}
 	handler, ok := routeHandlers[verb]
 	if (product == "fab" || verb == "fleet pr") && !ok {
@@ -1306,8 +1429,16 @@ func serve(release string, table *routeTable, product, verb string, domain route
 	timeout := service.timeoutFor(verb, rest)
 	call := routeCall{socket: socket, timeout: timeout, verb: verb, release: release}
 	outcome := handler(rest, call)
-	if dial, ok := sock.IsDialError(outcome.miss); ok && dial.FrontStarting() {
-		bound := time.Duration(max(0, service.ReadyWait)) * time.Millisecond
+	dial, dialed := sock.IsDialError(outcome.miss)
+	starting := dialed && dial.FrontStarting()
+	bound := time.Duration(max(0, service.ReadyWait)) * time.Millisecond
+	if dialed && !starting && sock.NobodyListens(dial.Err) {
+		if back := min(bound, sock.ComingBack(dial.Path)); back > 0 {
+			fmt.Fprintf(os.Stderr, "fleet: the server was stopped on purpose a moment ago; waiting up to %s for its start\n", back.Round(time.Second))
+			bound, starting = back, true
+		}
+	}
+	if starting {
 		if sock.WaitReady(dial.Path, bound) {
 			call.beforeReady = outcome.miss
 			outcome = handler(rest, call)
@@ -1387,7 +1518,7 @@ func serve(release string, table *routeTable, product, verb string, domain route
 		why = ""
 	}
 	if why != "" {
-		hookcount.AppendDetail(socket, verb, why, outcome.miss.Error())
+		hookcount.AppendDetail(socket, event, why, outcome.miss.Error())
 	}
 	fmt.Fprintf(os.Stderr, "fleet front: %s: %v\n", verb, outcome.miss)
 	os.Exit(2)
@@ -1430,7 +1561,7 @@ func fabBound() bool {
 
 var bindHops = map[string]bool{"fab trunk": true, "fleet pr": true,
 	"fab sleep": true, "fab down": true, "fab up": true, "fab whoami": true,
-	"fab gc": true, "fab book": true, "fab wake": true, "fab want": true, "fab config": true,
+	"fab gc": true, "fab input": true, "fab book": true, "fab wake": true, "fab want": true, "fab config": true,
 	"fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true,
 	"fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true, "fab node add": true}
 
@@ -1451,20 +1582,6 @@ func bindHop(release, verb string, args []string) bool {
 // hopReady: the call's wrap is the front's dispatch normalizer (computeServe) and the call asks no help.
 func (t *routeTable) hopReady(product string, args []string) bool {
 	return !asksHelp(args) && t.wrapOf(product, args) == bindHopFile
-}
-
-// hostVerb is the verb word of a dispatch line: its first word, or a host-first line's (`fab NODE test|build`, `fab NODE -- CMD`).
-func hostVerb(args []string) string {
-	if len(args) == 0 {
-		return ""
-	}
-	if fabVerbs["fab "+args[0]] {
-		return args[0]
-	}
-	if len(args) > 1 && (args[1] == "test" || args[1] == "build" || args[1] == "run") {
-		return args[1]
-	}
-	return "test"
 }
 
 // execFabc hands a routed fab verb to the compiled fabd client; `fleetc routes check`
@@ -1608,8 +1725,8 @@ func serveChatWait(args []string, call routeCall) routeOutcome {
 }
 
 // serveChatSearch serves `chat search <pattern> [--room R] [--seat S]
-// [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full] [--no-discharge]`. Any other spelling (a
-// second positional, an unknown flag, --help) is declined: not in fleet 0.1 yet.
+// [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--limit N] [--full] [--no-discharge]`. Any other spelling (an
+// unknown flag, a flag with no value) is declined, and the front answers it with the usage.
 //
 // --until and --count are the daemon's: --until drops every row at or after that instant, and --count seat,day answers
 // one line per seat and day plus a total over ALL matching rows, past the read budget. --limit is this client's own:
@@ -1661,10 +1778,11 @@ func serveChatSearch(args []string, call routeCall) routeOutcome {
 				return routeOutcome{}
 			}
 		default:
-			if strings.HasPrefix(word, "-") || pattern != "" {
+			if strings.HasPrefix(word, "-") {
 				return routeOutcome{}
 			}
-			pattern = word
+			// Words typed without quotes are one pattern.
+			pattern = strings.TrimSpace(pattern + " " + word)
 		}
 	}
 	if pattern == "" {

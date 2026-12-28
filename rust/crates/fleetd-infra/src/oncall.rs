@@ -3,12 +3,16 @@
 use std::path::Path;
 
 /// The newest call sheet of the console under `front` (`voice-calls/<start>.json`): open until it says `ended`, or
-/// until neither it nor the newest recording of a turn has changed for `quiet_s`. One that does not read is no call.
-pub fn call_is_open(front: &Path, now: u64, quiet_s: u64) -> bool {
+/// until neither it nor the newest recording of a turn has changed for `quiet_s`; one that says `ended` still counts for
+/// `redial_s` after it. One that does not read is no call.
+pub fn call_is_open(front: &Path, now: u64, quiet_s: u64, redial_s: u64) -> bool {
     let files = |dir: &str| std::fs::read_dir(front.join(dir)).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "json"));
     let Some(raw) = files("voice-calls").max().and_then(|p| crate::fs::read_regular(&p).ok()) else { return false };
     let Ok(sheet) = serde_json::from_slice::<serde_json::Value>(&raw) else { return false };
-    let Some(updated) = sheet["updated_ms"].as_u64().filter(|_| sheet["ended"] == false) else { return false };
+    let Some(updated) = sheet["updated_ms"].as_u64() else { return false };
+    if sheet["ended"] != false {
+        return sheet["ended"] == true && now.saturating_sub(updated / 1000) < redial_s;
+    }
     let turn = files("console/voice-turns").filter_map(|p| p.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).max();
     now.saturating_sub((updated / 1000).max(turn.unwrap_or(0))) <= quiet_s
 }

@@ -7,7 +7,7 @@ use crate::cursor;
 use crate::deliverable::{hold_row, pair_fyi, pair_row};
 use crate::delivery;
 use crate::error::{ChatError, Result};
-use crate::names::{names_match, owner_header, scrub_cut, MAX_BYTES, OWNER_HEADER, PEER_HEADER, PHONE_MARK, SERVICE_HEADER};
+use crate::names::{names_match, owner_header, quoting_header, scrub_cut, MAX_BYTES, OWNER_HEADER, PEER_HEADER, PHONE_MARK, SERVICE_HEADER};
 use crate::needs_act;
 use crate::render::{launder, py_str, truthy, whole_command, Row};
 use crate::rows::read_checked;
@@ -51,7 +51,7 @@ pub struct DoorbellState {
     pub owed: Vec<Map<String, Value>>,
     pub closed: Vec<Map<String, Value>>,
     pub orphaned: Vec<Map<String, Value>>,
-    /// Ordered `(ring_id, offer_obj)` so trimming to `beacon_doorbell.offers_kept` drops the oldest.
+    /// Ordered `(ring_id, offer_obj)` so trimming to `OFFERS_KEPT` drops the oldest.
     pub offers: Vec<(String, Map<String, Value>)>,
     pub fyi_rung: BTreeMap<String, f64>,
 }
@@ -275,11 +275,17 @@ pub fn headline(settings: &Settings, line: &str, rows: &[Row]) -> (String, bool)
             }
         }
         let rendered = scrub_cut(text, MAX_BYTES).0;
-        for hdr in ["", PEER_HEADER, SERVICE_HEADER, &format!("{PHONE_MARK} ")] {
+        let quoting = line[head_len..].split_once(": ").map_or("", |(_, after)| quoting_header(after));
+        for hdr in ["", PEER_HEADER, SERVICE_HEADER, &format!("{PHONE_MARK} "), quoting] {
             if let Some(rel) = line[head_len..].find(&format!(": {hdr}{rendered}")) {
                 let (body, whole) = body_cut(settings, text, rid, None);
                 return (format!("{}{body}", &line[..head_len + rel + 2 + hdr.len()]), whole);
             }
+        }
+        // A cut row: this header stands beside the cut too, or it would leave none of the row's words.
+        if let Some(at) = line[head_len..].find(quoting).filter(|_| !quoting.is_empty()) {
+            let body = head_len + at + quoting.len();
+            return (format!("{}{}", &line[..body], chars_cut(strip_tail(&line[body..]), rid)), false);
         }
     }
     (format!("{}{}", &line[..head_len], chars_cut(strip_tail(&line[head_len..]), rid)), false)
@@ -305,11 +311,20 @@ fn pointed(settings: &Settings, row: &Row, names: &[String]) -> bool {
     !row_is_broadcast(settings, row) && ["canonical", "raw"].iter().any(|k| mstr(first, k).filter(|s| !s.is_empty()).is_some_and(|v| names_match(v, names.iter())))
 }
 
+/// A row the post door sends ahead of a question: the opening of the pair's room, or the pointer to it.
+fn sent_ahead(row: &Row) -> bool {
+    let text = mstr_or(row, "text", "");
+    address::has_tag(text, "STANDING-OPEN") || text.split_once(' ').is_some_and(|(_, said)| said.starts_with("I asked you something in meld-0-standing-"))
+}
+
 /// Hold one wake event in `st`. Returns `false` if already held (`doorbell.record`).
 pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat: &str, names: &[String], now: f64) -> bool {
     let key = format!("{}|{}|{}|{}", ev.room, ev.at[0], ev.at[1], ev.at[2]);
     if st.unrung.iter().chain(st.owed.iter()).any(|e| mstr(e, "key") == Some(key.as_str())) { return false; }
     let Some(row) = ev.rows.first() else { return false };
+    if ev.room != crate::store::dm_room(seat) && !pair_row(settings, row, &ev.room, names) && needs_act::named_only_below(settings, row, names) {
+        return false;
+    }
     let (kind, owner, (lead, whole)) = (row_kind(settings, row, &ev.room, seat, names), needs_act::owner_message(row, settings), headline(settings, &ev.line, &ev.rows));
     let mut entry = obj(json!({
         "key": key, "room": ev.room, "at": ev.at, "kind": kind, "owner": owner,
@@ -318,18 +333,19 @@ pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat:
     }));
     if whole && row.get("id").is_some_and(|v| truthy(Some(v))) { entry.insert("whole".into(), json!(true)); }
     let pair_q = pair_row(settings, row, &ev.room, names) && needs_act::has_question_or_ask(mstr_or(row, "text", ""));
-    // chat.wake_coalesce_s 0 holds nothing, so nothing is quiet either.
-    let quiet = !pair_q && settings.int("chat.wake_coalesce_s") > 0 && needs_act::asks_nothing(settings, row, &ev.room, names);
-    let is_fyi = quiet || (!pair_q && !truthy(row.get("react"))
+    let at_once = pair_q || needs_act::from_fleet(settings, row, "OWNER");
+    let quiet = !at_once && settings.int("chat.wake_coalesce_s") > 0 && needs_act::asks_nothing(settings, row, &ev.room, names);
+    let is_fyi = quiet || (!at_once && !truthy(row.get("react"))
         && (if pair_row(settings, row, &ev.room, names) { pair_fyi(settings, row, names) } else { !needs_act::needs_act(settings, row, names) }
             || needs_act::named_report(settings, row, &ev.room, names)));
     if quiet { entry.insert("quiet".into(), json!(true)); }
     if is_fyi { entry.insert("fyi".into(), json!(true)); }
     else if kind == "addressed" && pointed(settings, row, names) { entry.insert("pointed".into(), json!(true)); }
+    if sent_ahead(row) { entry.insert("ahead".into(), json!(true)); }
     if hold_row(settings, row, &ev.room, names) { entry.insert("hold".into(), json!(true)); }
     if needs_act::never_waits(row, &ev.room) { entry.insert("nowait".into(), json!(true)); }
     st.unrung.push(entry);
-    trim_front(&mut st.unrung, settings.usize("beacon_doorbell.keep"));
+    trim_front(&mut st.unrung, DOORBELL_KEEP);
     true
 }
 
@@ -426,7 +442,7 @@ fn ack_ids_since(store: &ChatStore, room: &str, group: &[&Map<String, Value>], s
     if let (Some(meta), Some(from)) = (meta.as_ref(), matched_from) {
         if meta.size().saturating_sub(from) <= SMALL_TAIL_BYTES {
             if let Some(data) =
-                delivery::read_range_from_cached(&path, meta.dev(), meta.ino(), from, SMALL_TAIL_BYTES)
+                delivery::read_range_from(&path, meta.dev(), meta.ino(), from, SMALL_TAIL_BYTES)
             {
                 let mut out = BTreeSet::new();
                 for row in &crate::rows::parse(&data).rows {
@@ -488,7 +504,7 @@ fn cursor_obj(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, 
 
 /// Drop acked, cursor-crossed, or restored-orphaned entries, and remap rotated rows (`doorbell.forget_read`).
 /// Returns `true` when any row's offset/key changed.
-pub fn forget_read(store: &ChatStore, settings: &Settings, st: &mut DoorbellState, seat: &str, session: Option<&str>, now: f64) -> bool {
+pub fn forget_read(store: &ChatStore, _settings: &Settings, st: &mut DoorbellState, seat: &str, session: Option<&str>, now: f64) -> bool {
     let acked = {
         let combined: Vec<&Map<String, Value>> = st.owed.iter().chain(st.unrung.iter()).collect();
         acked_keys(store, &combined, seat)
@@ -547,7 +563,7 @@ pub fn forget_read(store: &ChatStore, settings: &Settings, st: &mut DoorbellStat
                 "key": e.get("key").cloned().unwrap_or(Value::Null), "orphaned": "no live room on this host",
             })));
         }
-        trim_front(&mut st.orphaned, settings.usize("beacon_doorbell.keep"));
+        trim_front(&mut st.orphaned, DOORBELL_KEEP);
     }
     if st.unrung.is_empty() { st.since = None; }
     !moved.is_empty()
@@ -560,10 +576,15 @@ fn unshown(owed: &[Map<String, Value>]) -> Vec<&Map<String, Value>> { owed.iter(
 fn waking(unrung: &[Map<String, Value>]) -> Vec<&Map<String, Value>> { unrung.iter().filter(|e| !truthy(e.get("hold"))).collect() }
 
 fn ripe_at(settings: &Settings, st: &DoorbellState, e: &Map<String, Value>, now: f64) -> Option<f64> {
-    if !truthy(e.get("fyi")) { return None; }
+    let ahead = truthy(e.get("ahead"));
+    if !ahead && !truthy(e.get("fyi")) { return None; }
     let at = crate::readop::parse_ts_epoch(mstr(e, "ts")?)? as f64;
-    let skew = settings.int("chat.wake_future_skew_s") as f64;
+    const WAKE_FUTURE_SKEW_S: f64 = 5.0;
+    let skew = WAKE_FUTURE_SKEW_S;
     if at - now > skew { return None; }
+    /// The question of rows sent ahead of it is there well within these seconds.
+    const AHEAD_S: f64 = 10.0;
+    if ahead { return Some(at + AHEAD_S); }
     let mut window = settings.int("chat.wake_coalesce_s") as f64;
     // A row that asks nothing waits the longer window, its debounce inside it, so it rings no later than that.
     if truthy(e.get("quiet")) {
@@ -593,6 +614,7 @@ fn debounce_since(settings: &Settings, st: &DoorbellState, now: f64) -> Option<f
 fn held_at(st: &DoorbellState, e: &Map<String, Value>, now: f64) -> f64 { num_val(e.get("held_at")).or(st.since).unwrap_or(now) }
 
 fn urgent_reason(settings: &Settings, w: &[&Map<String, Value>]) -> Option<&'static str> {
+    let w: Vec<_> = w.iter().filter(|e| !truthy(e.get("ahead"))).collect();
     if w.iter().any(|e| truthy(e.get("owner"))) { Some("owner") }
     else if w.iter().any(|e| mstr(e, "kind") == Some("direct") && !truthy(e.get("quiet"))) { Some("direct") }
     else if settings.flag("beacon_doorbell.pointed_rings_now") && w.iter().any(|e| truthy(e.get("pointed"))) { Some("pointed") }
@@ -628,10 +650,11 @@ pub fn due(settings: &Settings, st: &DoorbellState, now: f64, catch_up: bool, bu
     if held_by_gap(settings, st, &w, now).is_some() { return None; }
     if let Some(why) = urgent_reason(settings, &w) { return Some(why); }
     if catch_up && w.iter().any(|e| !young(settings, st, e, now)) { return Some("catch-up"); }
-    if recent(&st.rings, now).len() >= settings.usize("beacon_doorbell.rings_per_h") { return None; }
+    const RINGS_PER_H: usize = 12;
+    if recent(&st.rings, now).len() >= RINGS_PER_H { return None; }
     if gap_waited(settings, st, &w, now).is_some_and(|end| now >= end) { return Some("debounce"); }
     if !w.is_empty() { return (now - debounce_since(settings, st, now)? >= settings.number("beacon_doorbell.debounce_s")).then_some("debounce"); }
-    if !unshown(&st.owed).is_empty() { return (now - st.last? >= settings.number("beacon_doorbell.backstop_s")).then_some("backstop"); }
+    if !unshown(&st.owed).is_empty() { return (now - st.last? >= BACKSTOP_S).then_some("backstop"); }
     None
 }
 
@@ -645,11 +668,12 @@ pub fn next_check(settings: &Settings, st: &DoorbellState, now: f64, busy: bool)
         let debounced = debounce_since(settings, st, now).unwrap_or(now) + settings.number("beacon_doorbell.debounce_s");
         gap_waited(settings, st, &w, now).map_or(debounced, |end| debounced.min(end))
     } else if !unshown(&st.owed).is_empty() {
-        st.last? + settings.number("beacon_doorbell.backstop_s")
+        st.last? + BACKSTOP_S
     } else { return None };
     let mut rec = recent(&st.rings, now);
     rec.sort_by(|a, b| a.total_cmp(b));
-    let cap = settings.usize("beacon_doorbell.rings_per_h");
+    const RINGS_PER_H: usize = 12;
+    let cap = RINGS_PER_H;
     if cap > 0 && rec.len() >= cap { at = at.max(rec[rec.len() - cap] + HOUR_S); }
     Some(held.map_or(at, |end| at.max(end)))
 }
@@ -706,12 +730,23 @@ fn pull_start(store: &ChatStore, room: &str, ids: &BTreeSet<String>) -> Option<S
     Some(format!("--since {k}"))
 }
 
-fn room_pulls(store: &ChatStore, settings: &Settings, unread: &[&Map<String, Value>], seat: &str) -> String {
+/// Maximum entries kept per doorbell bucket (`unrung`, `owed`, `orphaned`).
+const DOORBELL_KEEP: usize = 500;
+/// Seconds after the last ring before unshown owed rows trigger a backstop ring.
+const BACKSTOP_S: f64 = 720.0;
+/// Maximum rooms shown in a doorbell pull clause.
+const PULL_ROOMS: usize = 3;
+/// Maximum UTF-16 character width of a whole event line in a doorbell offer.
+const EVENT_WHOLE_CHARS: usize = 500;
+/// Maximum recent doorbell offers retained in state.
+const OFFERS_KEPT: usize = 8;
+
+fn room_pulls(store: &ChatStore, _settings: &Settings, unread: &[&Map<String, Value>], seat: &str) -> String {
     let mut by_room: BTreeMap<String, Vec<&Map<String, Value>>> = BTreeMap::new();
     for e in unread { by_room.entry(mstr_or(e, "room", "").to_string()).or_default().push(*e); }
     let mut order: Vec<String> = by_room.keys().cloned().collect();
     order.sort_by(|a, b| (!a.starts_with(DM_PREFIX)).cmp(&(!b.starts_with(DM_PREFIX))).then_with(|| by_room[b].len().cmp(&by_room[a].len())).then_with(|| a.cmp(b)));
-    let shown = settings.usize("beacon_doorbell.pull_rooms");
+    let shown = PULL_ROOMS;
     let mut out: Vec<String> = order.iter().take(shown).map(|room| {
         let group = &by_room[room];
         let where_ = if room.starts_with(DM_PREFIX) { format!("--dm --seat {seat}") } else { format!("--room {room}") };
@@ -733,7 +768,7 @@ fn pulls(store: &ChatStore, settings: &Settings, unread: &[&Map<String, Value>],
         is_l2.cmp(&is_l1).then_with(|| mstr_or(e2, "ts", "").cmp(mstr_or(e1, "ts", ""))).then_with(|| i2.cmp(i1))
     });
     let named: Vec<usize> = asked.iter().enumerate().filter(|(_, (_, e))| mstr(e, "id").is_some_and(pull_id_ok))
-        .take(settings.usize("beacon_doorbell.pull_ids")).map(|(pos, _)| pos).collect();
+        .take(24).map(|(pos, _)| pos).collect();
     let named_set: BTreeSet<usize> = named.iter().copied().collect();
     let rest: Vec<&Map<String, Value>> = asked.iter().enumerate().filter(|(pos, _)| !named_set.contains(pos)).map(|(_, (_, e))| *e).collect();
     let mut out = if !named.is_empty() {
@@ -773,7 +808,7 @@ pub fn offer(store: &ChatStore, settings: &Settings, st: &mut DoorbellState, sea
     let mut rec = obj(json!({"keys": unrung_keys, "why": why}));
     if let (Some(sess), Some((is_u, idx))) = (session.filter(|s| !s.is_empty()), pick_lead_index(st)) {
         let first = entry_at_idx(st, is_u, idx);
-        if truthy(first.get("whole")) && mstr_or(first, "lead", "").encode_utf16().count() <= settings.usize("beacon_doorbell.event_whole_chars") {
+        if truthy(first.get("whole")) && mstr_or(first, "lead", "").encode_utf16().count() <= EVENT_WHOLE_CHARS {
             rec.insert("shown".into(), json!({
                 "room": first.get("room").cloned().unwrap_or(Value::Null),
                 "id": first.get("id").cloned().unwrap_or(Value::Null), "session": sess,
@@ -782,7 +817,7 @@ pub fn offer(store: &ChatStore, settings: &Settings, st: &mut DoorbellState, sea
     }
     st.offers.retain(|(k, _)| k != &rid);
     st.offers.push((rid.clone(), rec));
-    trim_front(&mut st.offers, settings.usize("beacon_doorbell.offers_kept"));
+    trim_front(&mut st.offers, OFFERS_KEPT);
     (rid, line)
 }
 
@@ -819,13 +854,13 @@ pub fn rung(settings: &Settings, st: &mut DoorbellState, rid: &str, now: f64) ->
     }
     let (moved, remaining): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(|e| mstr(e, "key").is_some_and(|k| keys.contains(k)));
     st.owed.extend(moved);
-    trim_front(&mut st.owed, settings.usize("beacon_doorbell.keep"));
+    trim_front(&mut st.owed, DOORBELL_KEEP);
     st.unrung = remaining;
     if st.unrung.is_empty() { st.since = None; }
     true
 }
 
-pub fn settle_uncarried(store: &ChatStore, settings: &Settings, st: &mut DoorbellState, carried: &BTreeSet<String>, whole: bool) -> bool {
+pub fn settle_uncarried(store: &ChatStore, _settings: &Settings, st: &mut DoorbellState, carried: &BTreeSet<String>, whole: bool) -> bool {
     let found = |e: &Map<String, Value>| mstr(e, "key").is_some_and(|k| carried.contains(k));
     let unreadable = |e: &Map<String, Value>| {
         // fail-open-allow: nothing is read here, and an open that fails keeps the row where it rings
@@ -839,7 +874,7 @@ pub fn settle_uncarried(store: &ChatStore, settings: &Settings, st: &mut Doorbel
     (st.owed, st.unrung) = (owed, unrung);
     if back.is_empty() && gone.is_empty() { return false; }
     st.owed.extend(gone.into_iter().map(|mut e| { e.insert("uncarried".into(), json!(true)); e }));
-    trim_front(&mut st.owed, settings.usize("beacon_doorbell.keep"));
+    trim_front(&mut st.owed, DOORBELL_KEEP);
     st.unrung.extend(back.into_iter().map(|mut e| { e.remove("uncarried"); e }));
     // The wait's `since` is that of the oldest row still unrung, never of one that left.
     let oldest = waking(&st.unrung).iter().filter_map(|e| num_val(e.get("held_at"))).reduce(f64::min);

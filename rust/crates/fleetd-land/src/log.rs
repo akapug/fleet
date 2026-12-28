@@ -3,7 +3,7 @@
 //! Main itself stays the truth about what is on main. A part that swaps the head and dies before it appends finds, at its
 //! next start, a commit on main that the log does not name, and appends it then.
 
-use crate::kinds::{Answer, Because, Change, ChangeId, Check, Fault, Landed, LineCounts, NAMED_CHOSEN, NoneOwed, Oid, Place, Proof, Refusal, TestId, Through, Touched, Waited};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Digest, Fault, Landed, LineCounts, NAMED_CHOSEN, NoneOwed, Oid, Place, Proof, Refusal, TestId, Through, Touched, Waited};
 use fleetd_infra::fs::LockGuard;
 use ruzstd::decoding::StreamingDecoder;
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ pub enum Event {
     ReadingOver { change: Oid, by: String },
     /// Somebody of another family has read these commits of it. A finding is `fix`, the reader's own commit.
     ReadAfter { change: Oid, commits: Vec<Oid>, by: String, family: String, fix: Option<Oid>, why: String },
-    Refused { change: ChangeId, author: String, why: Refusal },
+    Refused { change: ChangeId, author: String, why: Refusal, #[serde(default, skip_serializing_if = "Vec::is_empty")] legs: Vec<String> },
     Answered(Proof),
     /// Multiple passing single-test proofs sharing `(place, runner, job, started_ms, ended_ms)`.
     /// On disk when compact writing is enabled, tests reference the journal's `Listed` catalog by index (with run-length spans and sparse overrides).
@@ -43,7 +43,7 @@ pub enum Event {
     /// `guards` are the tests that begin (true) or cease to name a danger with this listing; `gone` those that are no longer there.
     Listed {
         place: Place,
-        reads: Vec<(TestId, Option<String>)>,
+        reads: Vec<(TestId, Option<Digest>)>,
         #[serde(default)]
         guards: Vec<(TestId, bool)>,
         #[serde(default)]
@@ -114,7 +114,7 @@ pub(crate) fn is_zero(n: &u64) -> bool {
 pub struct PassedTest {
     pub test: TestId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inputs: Option<String>,
+    pub inputs: Option<Digest>,
     /// Set only when this test's `core_ms` differs from its batch's shared `core_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_ms: Option<u64>,
@@ -145,7 +145,7 @@ impl PassedBatch {
             job: self.job.clone(),
             started_ms: self.started_ms,
             ended_ms: self.ended_ms,
-            core_ms: item.core_ms.unwrap_or(self.core_ms),
+            core_ms: item.core_ms.unwrap_or(self.core_ms), tests_ms: 0,
         }
     }
 
@@ -196,7 +196,7 @@ pub enum Line {
     /// `gone`: chosen for a change in the step and not there, because the test itself came with one that is left out.
     Listed {
         commit: Oid,
-        reads: Vec<(TestId, Option<String>)>,
+        reads: Vec<(TestId, Option<Digest>)>,
         #[serde(default)]
         guards: Vec<TestId>,
         #[serde(default)]
@@ -284,7 +284,7 @@ impl fmt::Debug for Entry {
 }
 
 /// Shared handle to a [`Landed`] inside a log [`Entry`]. Cloning bumps the `Arc` count and allocates nothing.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LandedRef(Entry);
 
 impl LandedRef {
@@ -471,7 +471,7 @@ pub(crate) struct Catalog {
     /// Rebuilt from `tests` on every load: a `TestId` is no JSON object key, so the map itself never serializes.
     #[serde(skip_serializing)]
     index: HashMap<TestId, u32>,
-    digests: Vec<Option<String>>,
+    digests: Vec<Option<Digest>>,
 }
 
 impl<'de> Deserialize<'de> for Catalog {
@@ -479,7 +479,7 @@ impl<'de> Deserialize<'de> for Catalog {
         #[derive(Deserialize)]
         struct Wire {
             tests: Vec<TestId>,
-            digests: Vec<Option<String>>,
+            digests: Vec<Option<Digest>>,
         }
         let wire = Wire::deserialize(d)?;
         let mut digests = wire.digests;
@@ -499,7 +499,7 @@ impl Catalog {
 }
 
 impl Catalog {
-    pub(crate) fn observe_listed(&mut self, reads: &[(TestId, Option<String>)], gone: &[TestId]) {
+    pub(crate) fn observe_listed(&mut self, reads: &[(TestId, Option<Digest>)], gone: &[TestId]) {
         for (test, digest) in reads {
             if let Some(&idx) = self.index.get(test) {
                 self.digests[idx as usize] = digest.clone();
@@ -519,7 +519,7 @@ impl Catalog {
     pub(crate) fn approx_bytes(&self) -> u64 {
         (self.tests.capacity() * std::mem::size_of::<TestId>()
             + self.index.capacity() * std::mem::size_of::<(TestId, u32)>()
-            + self.digests.capacity() * std::mem::size_of::<Option<String>>()) as u64
+            + self.digests.capacity() * std::mem::size_of::<Option<Digest>>()) as u64
     }
 
     fn encode_ref(&self, test: &TestId) -> TestRef {
@@ -538,8 +538,8 @@ impl Catalog {
 
     /// Encodes `reads` in exact order as a per-row unique digest table plus RLE spans `(TestSpan, Option<digest_idx>)`.
     /// Contiguous catalog index runs of length >= 2 sharing the same digest collapse into `TestSpan::Range(start, count)`.
-    fn encode_read_runs(&self, reads: &[(TestId, Option<String>)]) -> (Vec<String>, Vec<(TestSpan, Option<u32>)>) {
-        let mut digests: Vec<String> = Vec::new();
+    fn encode_read_runs(&self, reads: &[(TestId, Option<Digest>)]) -> (Vec<Digest>, Vec<(TestSpan, Option<u32>)>) {
+        let mut digests: Vec<Digest> = Vec::new();
         let mut dig_index: HashMap<&str, u32> = HashMap::new();
         let refs: Vec<(TestRef, Option<u32>)> = reads
             .iter()
@@ -577,10 +577,10 @@ impl Catalog {
 
     fn decode_reads(
         &self,
-        reads: Vec<(TestRef, Option<String>)>,
-        digests: Vec<String>,
+        reads: Vec<(TestRef, Option<Digest>)>,
+        digests: Vec<Digest>,
         read_runs: Vec<(TestSpan, Option<u32>)>,
-    ) -> Result<Vec<(TestId, Option<String>)>, String> {
+    ) -> Result<Vec<(TestId, Option<Digest>)>, String> {
         if read_runs.is_empty() {
             if !digests.is_empty() {
                 return Err("listed row carries digests without read_runs".into());
@@ -590,7 +590,7 @@ impl Catalog {
         if !reads.is_empty() {
             return Err("listed row carries both reads and read_runs".into());
         }
-        let mut out: Vec<(TestId, Option<String>)> = Vec::new();
+        let mut out: Vec<(TestId, Option<Digest>)> = Vec::new();
         for (span, dig_idx) in read_runs {
             let digest = match dig_idx {
                 None => None,
@@ -621,7 +621,7 @@ impl Catalog {
 
     fn encode_batch(&self, batch: &PassedBatch, compact_digests: bool) -> WirePassedBatch {
         let mut refs: Vec<TestRef> = Vec::with_capacity(batch.tests.len());
-        let mut raw_inputs: Vec<(u32, Option<String>)> = Vec::new();
+        let mut raw_inputs: Vec<(u32, Option<Digest>)> = Vec::new();
         let mut cores: Vec<(u32, u64)> = Vec::new();
         for (pos, item) in batch.tests.iter().enumerate() {
             let pos_u32 = pos as u32;
@@ -776,20 +776,20 @@ impl Catalog {
 }
 
 /// Interns an optional digest string into a per-row unique digest table, returning its index.
-fn intern_digest<'a>(digest: Option<&'a str>, digests: &mut Vec<String>, dig_index: &mut HashMap<&'a str, u32>) -> Option<u32> {
+fn intern_digest<'a>(digest: Option<&'a str>, digests: &mut Vec<Digest>, dig_index: &mut HashMap<&'a str, u32>) -> Option<u32> {
     let s = digest?;
     if let Some(&di) = dig_index.get(s) {
         return Some(di);
     }
     let di = u32::try_from(digests.len()).ok()?;
-    digests.push(s.to_owned());
+    digests.push(s.into());
     dig_index.insert(s, di);
     Some(di)
 }
 
 /// Encodes per-position input overrides as a per-row unique digest table plus RLE position spans.
-fn encode_input_runs(inputs: &[(u32, Option<String>)]) -> (Vec<String>, Vec<(PosSpan, Option<u32>)>) {
-    let mut digests: Vec<String> = Vec::new();
+fn encode_input_runs(inputs: &[(u32, Option<Digest>)]) -> (Vec<Digest>, Vec<(PosSpan, Option<u32>)>) {
+    let mut digests: Vec<Digest> = Vec::new();
     let mut dig_index: HashMap<&str, u32> = HashMap::new();
     let indexed: Vec<(u32, Option<u32>)> = inputs
         .iter()
@@ -863,9 +863,9 @@ struct WireLanded {
 struct WireListed {
     place: Place,
     #[serde(default)]
-    reads: Vec<(TestRef, Option<String>)>,
+    reads: Vec<(TestRef, Option<Digest>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    digests: Vec<String>,
+    digests: Vec<Digest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     read_runs: Vec<(TestSpan, Option<u32>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -878,9 +878,9 @@ struct WireListed {
 struct WireLineListed {
     commit: Oid,
     #[serde(default)]
-    reads: Vec<(TestRef, Option<String>)>,
+    reads: Vec<(TestRef, Option<Digest>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    digests: Vec<String>,
+    digests: Vec<Digest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     read_runs: Vec<(TestSpan, Option<u32>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -900,9 +900,9 @@ struct WirePassedBatch {
     core_ms: u64,
     tests: Vec<TestSpan>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    inputs: Vec<(u32, Option<String>)>,
+    inputs: Vec<(u32, Option<Digest>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    digests: Vec<String>,
+    digests: Vec<Digest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     input_runs: Vec<(PosSpan, Option<u32>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1050,6 +1050,7 @@ pub(crate) struct FileStamp {
 }
 
 impl FileStamp {
+/// own-stamp: the land log's own record of a file, cfg(unix) about dev and ino
     pub(crate) fn of(meta: &std::fs::Metadata) -> Self {
         Self {
             len: meta.len(),
@@ -1113,24 +1114,23 @@ pub(crate) struct IncrementalCache<S> {
 
 struct BoundedMap<V> {
     cap: usize,
-    clock: u64,
-    entries: std::collections::HashMap<PathBuf, (u64, std::sync::Arc<CacheSlot<V>>)>,
+    /// By path, with when it was last asked for.
+    entries: std::collections::HashMap<PathBuf, (std::time::Instant, std::sync::Arc<CacheSlot<V>>)>,
 }
 
 impl<V> BoundedMap<V> {
     fn new(cap: usize) -> Self {
-        Self { cap, clock: 0, entries: std::collections::HashMap::new() }
+        Self { cap, entries: std::collections::HashMap::new() }
     }
 
     fn slot(&mut self, path: &Path) -> std::sync::Arc<CacheSlot<V>> {
-        self.clock = self.clock.wrapping_add(1);
-        let clock = self.clock;
+        let now = std::time::Instant::now();
         if let Some((t, slot)) = self.entries.get_mut(path) {
-            *t = clock;
+            *t = now;
             return std::sync::Arc::clone(slot);
         }
         let slot = std::sync::Arc::new(CacheSlot { state: Mutex::new(None), bytes: std::sync::atomic::AtomicU64::new(0) });
-        self.entries.insert(path.to_path_buf(), (clock, std::sync::Arc::clone(&slot)));
+        self.entries.insert(path.to_path_buf(), (now, std::sync::Arc::clone(&slot)));
         while self.entries.len() > self.cap {
             let Some(oldest) = self.entries.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) else {
                 break;
@@ -1153,6 +1153,9 @@ impl<S: Default + Send + 'static> IncrementalCache<S> {
         let weak = std::sync::Arc::downgrade(&inner);
         fleetd_infra::heap::register(move || {
             let cache = weak.upgrade()?;
+            if let Ok(mut held) = cache.try_lock() {
+                held.entries.retain(|_, (t, _)| t.elapsed() < fleetd_infra::filecache::IDLE);
+            }
             Some(vec![fleetd_infra::heap::Reading::new(owner, field, bound_kind).bound(cap).read(&cache, |r, c| {
                 let bytes = c.entries.iter()
                     .map(|(k, (_, slot))| k.as_os_str().len() as u64 + slot.bytes.load(std::sync::atomic::Ordering::Relaxed))
@@ -1246,6 +1249,118 @@ pub(crate) fn read_probes(file: &mut File, read_to: u64) -> std::io::Result<(Vec
     file.seek(SeekFrom::Start(read_to - n as u64))?;
     file.read_exact(&mut tail)?;
     Ok((head, tail))
+}
+
+pub(crate) fn scan_checkpoint(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".scan.ckpt");
+    std::path::PathBuf::from(name)
+}
+
+pub(crate) fn watch_checkpoint(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".watch.ckpt");
+    std::path::PathBuf::from(name)
+}
+
+pub(crate) fn ser_pairs<K: serde::Serialize, V: serde::Serialize, S: serde::Serializer>(
+    map: &std::collections::BTreeMap<K, V>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&map.iter().collect::<Vec<_>>(), s)
+}
+
+/// [`ser_pairs`] for a `HashMap`.
+pub(crate) fn ser_pairs_hash<K: serde::Serialize, V: serde::Serialize, S: serde::Serializer>(
+    map: &std::collections::HashMap<K, V>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&map.iter().collect::<Vec<_>>(), s)
+}
+
+/// [`ser_pairs`]'s read side, into a `BTreeMap`.
+pub(crate) fn de_pairs<'de, K, V, D>(d: D) -> Result<std::collections::BTreeMap<K, V>, D::Error>
+where
+    K: serde::de::DeserializeOwned + Ord,
+    V: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    <Vec<(K, V)> as serde::Deserialize>::deserialize(d).map(|v| v.into_iter().collect())
+}
+
+/// [`de_pairs`] into a `HashMap`.
+pub(crate) fn de_pairs_hash<'de, K, V, D>(d: D) -> Result<std::collections::HashMap<K, V>, D::Error>
+where
+    K: serde::de::DeserializeOwned + Eq + std::hash::Hash,
+    V: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    <Vec<(K, V)> as serde::Deserialize>::deserialize(d).map(|v| v.into_iter().collect())
+}
+
+/// The identity a scan checkpoint carries for `stamp`: device and inode first — the two an append-only file
+/// keeps, and all a reader compares (`identity[..2]`, as the task union's `within_tail` does) — then the rest of
+/// the stamp for the record. Off unix there is no device or inode: the pair is two zeros, which always compares
+/// equal, and the offset and byte probes carry the proof, as `FileStamp::same_inode` already answers `true`.
+pub(crate) fn scan_ident(stamp: &FileStamp) -> Vec<i64> {
+    #[cfg(unix)]
+    {
+        vec![stamp.dev as i64, stamp.ino as i64, stamp.len as i64, stamp.mtime_s, stamp.mtime_ns, stamp.ctime_s, stamp.ctime_ns]
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stamp;
+        vec![0, 0]
+    }
+}
+
+/// The payload of a scan checkpoint of `path`: `head` as its first line, then each row serialized a line, as
+/// the file writes them. The head carries the byte probes and counts that prove and continue the scan.
+pub(crate) fn scan_ckpt_payload<H: serde::Serialize, R: serde::Serialize>(head: &H, rows: &[R]) -> Result<Vec<u8>, String> {
+    let mut payload = serde_json::to_vec(head).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    for row in rows {
+        payload.extend_from_slice(&serde_json::to_vec(row).map_err(|e| e.to_string())?);
+        payload.push(b'\n');
+    }
+    Ok(payload)
+}
+
+/// `path`'s scan checkpoint when its cursor still names this file — same device and inode, no shorter than the
+/// offset it folded to — as (offset, payload). The caller proves the prefix with the probes its payload head
+/// carries; anything else is no checkpoint and the scan reads the file whole, never a wrong state.
+pub(crate) fn scan_ckpt(path: &Path, file: &mut File) -> Option<(u64, Vec<u8>)> {
+    scan_ckpt_at(&scan_checkpoint(path), path, file)
+}
+
+pub(crate) fn scan_ckpt_at(ckpt: &Path, path: &Path, file: &mut File) -> Option<(u64, Vec<u8>)> {
+    let cp = fleetd_infra::checkpoint::load(ckpt).ok()?;
+    let cursor = cp.cursors.iter().find(|c| c.path == path.to_string_lossy().as_ref())?;
+    let stamp = FileStamp::of(&file.metadata().ok()?);
+    let ident = scan_ident(&stamp);
+    if cursor.identity.len() < 2 || ident.len() < 2 || cursor.identity[..2] != ident[..2] || stamp.len < cursor.offset {
+        return None;
+    }
+    Some((cursor.offset, cp.payload))
+}
+
+/// Writes `payload` as `path`'s scan checkpoint through `read_to`, one cursor naming the file's device, inode
+/// and offset. Best-effort is the caller's policy: a checkpoint that cannot be written costs the next cold
+/// scan a whole read, never a wrong one.
+pub(crate) fn save_scan_ckpt(path: &Path, file: &mut File, read_to: u64, stamp: &str, payload: &[u8]) -> Result<(), String> {
+    save_scan_ckpt_at(&scan_checkpoint(path), path, file, read_to, stamp, payload)
+}
+
+/// [`save_scan_ckpt`] writing to the checkpoint file `ckpt` instead of `path`'s own [`scan_checkpoint`].
+pub(crate) fn save_scan_ckpt_at(ckpt: &Path, path: &Path, file: &mut File, read_to: u64, stamp: &str, payload: &[u8]) -> Result<(), String> {
+    let meta = FileStamp::of(&file.metadata().map_err(|e| e.to_string())?);
+    let cursor = fleetd_infra::checkpoint::Cursor {
+        path: path.to_string_lossy().into_owned(),
+        identity: scan_ident(&meta),
+        offset: read_to,
+        sha256: None,
+    };
+    fleetd_infra::checkpoint::save(ckpt, stamp, &[cursor], payload).map(drop)
 }
 
 /// True when `line`'s event header is one of the catalog-decodable kinds (`listed`, `landed`, compact `passed_batch`,
@@ -1715,6 +1830,11 @@ impl Lifecycle {
 }
 
 impl Rows {
+    /// The rows that `keep` keeps, out of what is held here: [Log::after] copies every row before anybody drops one.
+    pub fn only(&self, keep: impl Fn(&Event) -> bool) -> Vec<Entry> {
+        self.lock().rows.iter().filter(|e| keep(&e.event)).cloned().collect()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Held> {
         self.shared.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -2166,7 +2286,7 @@ mod tests {
         let place = |n: u64| Place { commit: oid(n + 1000), tree: oid(n + 2000), parent: oid(n + 999) };
         let test = |t: u64| TestId::try_from(["crate-a".to_string(), "suite".into(), format!("some_module::a_test_with_a_name_as_long_as_ours_are_{t}")]).unwrap();
         // Every head changes what nearly every test reads, and twenty names with it.
-        let reads = |n: u64| Some(format!("{n:064x}"));
+        let reads = |n: u64| Some(format!("{n:064x}").into());
         let mut events: Vec<(u64, Event)> = vec![(0, Event::Line(Line::Begun { place: place(0), of: oid(1000), left_out: vec![] }))];
         for n in 1..=HEADS {
             let (at, first) = (n * APART_MS, (n - 1) * 20);
@@ -2178,7 +2298,7 @@ mod tests {
             events.extend(listed.iter().map(|&t| {
                 // One stays red from the fifth head on.
                 let answer = if t == 1_500 && n >= 5 { Answer::Failed } else { Answer::Passed };
-                let proof = Proof { check: Check::Test(test(t)), place: place(n), answer, inputs: reads(n), runner: "box".into(), job: format!("job_{n}"), started_ms: at + t, ended_ms: at + t + 1, core_ms: 1 };
+                let proof = Proof { check: Check::Test(test(t)), place: place(n), answer, inputs: reads(n), runner: "box".into(), job: format!("job_{n}"), started_ms: at + t, ended_ms: at + t + 1, core_ms: 1 , tests_ms: 0 };
                 (at + 1, Event::Answered(proof))
             }));
         }
@@ -2242,12 +2362,12 @@ mod tests {
         for n in 1..=8 {
             let at_ms = n * 3 * HOUR;
             let landed = Landed::plain(ChangeId(format!("c{n}")), "a".into(), place(n), at_ms);
-            let reads = |t: u64| Some(format!("{:064x}", if t.is_multiple_of(2) { n } else { 1 }));
+            let reads = |t: u64| Some(format!("{:064x}", if t.is_multiple_of(2) { n } else { 1 }).into());
             both(at_ms, vec![Event::Landed(landed), Event::Listed { place: place(n), reads: (0..TESTS).filter(|t| n == 1 || t.is_multiple_of(2)).map(|t| (test(t), reads(t))).collect(), guards: vec![], gone: vec![] }]);
             // Two are red: one from the second head to the third, one since the seventh. A tenth is asked at the first head only.
             let red = |t: u64| t == 4 && (n == 2 || n == 3) || t == 6 && n >= 7;
             let asked = (0..TESTS).filter(|t| n == 1 || !t.is_multiple_of(10));
-            let answer = |t: u64| Proof { check: Check::Test(test(t)), place: place(n), answer: if red(t) { Answer::Failed } else { Answer::Passed }, inputs: reads(t), runner: "box".into(), job: format!("job_{n}"), started_ms: at_ms, ended_ms: at_ms + 1, core_ms: 1 };
+            let answer = |t: u64| Proof { check: Check::Test(test(t)), place: place(n), answer: if red(t) { Answer::Failed } else { Answer::Passed }, inputs: reads(t), runner: "box".into(), job: format!("job_{n}"), started_ms: at_ms, ended_ms: at_ms + 1, core_ms: 1 , tests_ms: 0 };
             both(at_ms + 1, asked.map(|t| Event::Answered(answer(t))).collect());
             // Live stands still from the first head on, and that keeps no row.
             if n == 1 {
@@ -2302,7 +2422,7 @@ mod tests {
         // A test that was last green at the first head turns red now: its hunt still begins there.
         let now = |mut rows: Vec<Entry>| {
             let (seq, place) = (rows.last().map_or(0, |e| e.seq) + 1, place(8));
-            let proof = Proof { check: Check::Test(test(10)), place, answer: Answer::Failed, inputs: None, runner: "box".into(), job: "job_9".into(), started_ms: 0, ended_ms: 31 * HOUR, core_ms: 1 };
+            let proof = Proof { check: Check::Test(test(10)), place, answer: Answer::Failed, inputs: None, runner: "box".into(), job: "job_9".into(), started_ms: 0, ended_ms: 31 * HOUR, core_ms: 1 , tests_ms: 0 };
             rows.push(Entry::new(seq, 31 * HOUR, Event::Answered(proof)));
             let red = says(&rows).red(&test(10)).unwrap();
             (red.last_green.map(|g| g.commit), red.between.len())
@@ -2373,8 +2493,7 @@ mod tests {
             job: job.into(),
             started_ms: at,
             ended_ms: at + 10,
-            core_ms: 10,
-        })
+            core_ms: 10, tests_ms: 0 })
     }
 
     fn temp_log_dir(tag: &str) -> PathBuf {
@@ -2526,19 +2645,18 @@ mod tests {
         // Head 1: initial landing + 1,000-test catalog listing + initial greens for the 2 tests that will go red on head 2.
         let h1 = place(1);
         let land1 = Landed::plain(ChangeId("c1".into()), "neon".into(), h1.clone(), 100);
-        let catalog_reads: Vec<(TestId, Option<String>)> = (0..1000).map(|t| (test(t), Some(digest(t, 1)))).collect();
+        let catalog_reads: Vec<(TestId, Option<Digest>)> = (0..1000).map(|t| (test(t), Some(digest(t, 1).into()))).collect();
         let listed1 = Event::Listed { place: h1.clone(), reads: catalog_reads.clone(), guards: vec![], gone: vec![] };
         let seed_green = |t: usize| Proof {
             check: Check::Test(test(t)),
             place: h1.clone(),
             answer: Answer::Passed,
-            inputs: Some(digest(t, 1)),
+            inputs: Some(digest(t, 1).into()),
             runner: "box-a".into(),
             job: "job_seed".into(),
             started_ms: 100,
             ended_ms: 110,
-            core_ms: 10,
-        };
+            core_ms: 10, tests_ms: 0 };
         let h1_events = vec![
             Event::Landed(land1),
             listed1,
@@ -2566,7 +2684,7 @@ mod tests {
                 paths: ["rust/crates/fleetd-land/src/log.rs".into()].into(),
                 parts: ["rust/crates/fleetd-land".into()].into(),
                 ..Touched::default()
-            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demofc".into(), h2.clone(), 200) };
+            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demojc".into(), h2.clone(), 200) };
 
         let h2_events = vec![
             Event::Landed(land2),
@@ -2579,8 +2697,7 @@ mod tests {
                 job: "job_sec".into(),
                 started_ms: 200,
                 ended_ms: 205,
-                core_ms: 5,
-            }),
+                core_ms: 5, tests_ms: 0 }),
             Event::Answered(Proof {
                 check: Check::Types(["rust/crates/fleetd-land".into()].into()),
                 place: h2.clone(),
@@ -2590,8 +2707,7 @@ mod tests {
                 job: "job_types".into(),
                 started_ms: 200,
                 ended_ms: 250,
-                core_ms: 50,
-            }),
+                core_ms: 50, tests_ms: 0 }),
         ];
 
         // 733 passing tests sharing (place, runner, job, started_ms, ended_ms), with 2 having non-default core_ms
@@ -2600,11 +2716,11 @@ mod tests {
         for (i, t) in chosen.iter().enumerate() {
             let orig_idx = (i * 17 + 3) % 998;
             let inputs = if i == 5 {
-                Some(digest(orig_idx, 99))
+                Some(digest(orig_idx, 99).into())
             } else if i == 10 {
                 None
             } else {
-                Some(digest(orig_idx, 1))
+                Some(digest(orig_idx, 1).into())
             };
             let core_ms = if i == 7 { 999 } else { 472 };
             h2_answers.push(Event::Answered(Proof {
@@ -2616,33 +2732,30 @@ mod tests {
                 job: "job_73a6eb48b13f05e75a3ca73e".into(),
                 started_ms: 250,
                 ended_ms: 900,
-                core_ms,
-            }));
+                core_ms, tests_ms: 0 }));
             if i == 100 {
                 h2_answers.push(Event::Answered(Proof {
                     check: Check::Test(test(998)),
                     place: h2.clone(),
                     answer: Answer::Failed,
-                    inputs: Some(digest(998, 2)),
+                    inputs: Some(digest(998, 2).into()),
                     runner: "box-a".into(),
                     job: "job_red_1".into(),
                     started_ms: 250,
                     ended_ms: 910,
-                    core_ms: 120,
-                }));
+                    core_ms: 120, tests_ms: 0 }));
             }
             if i == 400 {
                 h2_answers.push(Event::Answered(Proof {
                     check: Check::Test(test(999)),
                     place: h2.clone(),
                     answer: Answer::Failed,
-                    inputs: Some(digest(999, 2)),
+                    inputs: Some(digest(999, 2).into()),
                     runner: "box-b".into(),
                     job: "job_red_2".into(),
                     started_ms: 250,
                     ended_ms: 920,
-                    core_ms: 130,
-                }));
+                    core_ms: 130, tests_ms: 0 }));
             }
         }
 
@@ -2710,7 +2823,7 @@ mod tests {
             e.event.for_each_proof(|p| disk_proofs.push(p));
         }
         let find_p = |t: &TestId| disk_proofs.iter().find(|p| p.place == h2 && p.check == Check::Test(t.clone())).unwrap();
-        assert_eq!(find_p(&chosen[5]).inputs, Some(digest(5 * 17 + 3, 99)));
+        assert_eq!(find_p(&chosen[5]).inputs, Some(digest(5 * 17 + 3, 99).into()));
         assert_eq!(find_p(&chosen[10]).inputs, None);
         assert_eq!(find_p(&chosen[7]).core_ms, 999);
         assert_eq!(find_p(&chosen[8]).core_ms, 472);
@@ -2776,8 +2889,7 @@ mod tests {
                 job: "j2".into(),
                 started_ms: 40,
                 ended_ms: 50,
-                core_ms: 12,
-            }),
+                core_ms: 12, tests_ms: 0 }),
             Event::Answered(Proof {
                 check: Check::Test(t2.clone()),
                 place: p2.clone(),
@@ -2787,8 +2899,7 @@ mod tests {
                 job: "j2".into(),
                 started_ms: 40,
                 ended_ms: 50,
-                core_ms: 12,
-            }),
+                core_ms: 12, tests_ms: 0 }),
         ]).unwrap();
         drop(log);
 
@@ -2811,7 +2922,7 @@ mod tests {
         let oid = |n: u64| Oid::try_from(format!("{n:040x}")).unwrap();
         let place = Place { commit: oid(1), tree: oid(2), parent: oid(3) };
         let test = |n: &str| TestId::try_from(["crate-a".to_string(), "suite".into(), n.into()]).unwrap();
-        let answer = |n: &str, answer: Answer| Event::Answered(Proof { check: Check::Test(test(n)), place: place.clone(), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 1, ended_ms: 2, core_ms: 1 });
+        let answer = |n: &str, answer: Answer| Event::Answered(Proof { check: Check::Test(test(n)), place: place.clone(), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 1, ended_ms: 2, core_ms: 1 , tests_ms: 0 });
         let written = vec![answer("again", Answer::Failed), answer("again", Answer::Passed), answer("other", Answer::Passed)];
         let mut read = Vec::new();
         for event in compact_events(written) {
@@ -3004,7 +3115,7 @@ mod tests {
         let h0 = test_place(10, 1);
         let listed = Event::Listed {
             place: h0.clone(),
-            reads: tests.iter().zip(&digests).map(|(t, d)| (t.clone(), Some(d.clone()))).collect(),
+            reads: tests.iter().zip(&digests).map(|(t, d)| (t.clone(), Some(d.clone().into()))).collect(),
             guards: vec![],
             gone: vec![],
         };
@@ -3094,7 +3205,7 @@ mod tests {
         let legacy_events: Vec<Event> = std::iter::once(Event::Landed(Landed::plain(ChangeId("c1".into()), "a".into(), p1.clone(), HOUR)))
         .chain(std::iter::once(Event::Listed {
             place: p1.clone(),
-            reads: tests.iter().zip(&digests).map(|(t, d)| (t.clone(), Some(d.clone()))).collect(),
+            reads: tests.iter().zip(&digests).map(|(t, d)| (t.clone(), Some(d.clone().into()))).collect(),
             guards: vec![], gone: vec![],
         }))
         .chain((0..120).map(|i| test_proof(&tests[i], &p1, Answer::Passed, &digests[i], "box", "j1", HOUR)))
@@ -3130,6 +3241,19 @@ mod tests {
         assert_eq!(clock_snap(&c_folded), clock_snap(&c_oracle));
         assert_eq!(crate::heads::open_reds(&rows).len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cache_entry_nobody_asked_for_goes_at_the_census() {
+        let cache = IncrementalCache::<u64>::new(8, "test.idle", "test", "cap", |_| 8);
+        cache.read(Path::new("/dev/null"), |_, _, _| Ok(()), |_| ()).unwrap();
+        fleetd_infra::heap::registered();
+        assert_eq!(cache.entries_len(), 1, "just asked: it stays");
+        for (asked, _) in cache.inner.lock().unwrap().entries.values_mut() {
+            *asked -= fleetd_infra::filecache::IDLE;
+        }
+        fleetd_infra::heap::registered();
+        assert_eq!(cache.entries_len(), 0);
     }
 
     #[test]
@@ -3502,7 +3626,7 @@ mod tests {
             got[1].event,
             Event::Listed {
                 place: p2.clone(),
-                reads: vec![(t0.clone(), Some(d_new.clone())), (t1.clone(), Some(d_new.clone())), (t2.clone(), Some(d_other.clone()))],
+                reads: vec![(t0.clone(), Some(d_new.clone().into())), (t1.clone(), Some(d_new.clone().into())), (t2.clone(), Some(d_other.clone().into()))],
                 guards: vec![],
                 gone: vec![],
             }
@@ -3517,8 +3641,8 @@ mod tests {
                 ended_ms: 300,
                 core_ms: 10,
                 tests: vec![
-                    PassedTest { test: t0, inputs: Some(d_other.clone()), core_ms: None },
-                    PassedTest { test: t1, inputs: Some(d_other), core_ms: None },
+                    PassedTest { test: t0, inputs: Some(d_other.clone().into()), core_ms: None },
+                    PassedTest { test: t1, inputs: Some(d_other.into()), core_ms: None },
                     PassedTest { test: t2, inputs: None, core_ms: None },
                 ],
             })
@@ -3551,14 +3675,14 @@ mod tests {
         let p3 = test_place(803, 3);
         let extra = test_id("brand_new_test");
 
-        let reads1: Vec<(TestId, Option<String>)> = tests.iter().enumerate().map(|(i, t)| (t.clone(), Some(d1[i / 500].clone()))).collect();
+        let reads1: Vec<(TestId, Option<Digest>)> = tests.iter().enumerate().map(|(i, t)| (t.clone(), Some(d1[i / 500].clone().into()))).collect();
         // Round 2: all 2,000 cataloged tests get new crate digests, plus a None digest, plus a brand-new test at the end.
-        let mut reads2: Vec<(TestId, Option<String>)> = tests
+        let mut reads2: Vec<(TestId, Option<Digest>)> = tests
             .iter()
             .enumerate()
-            .map(|(i, t)| (t.clone(), if i == 777 { None } else { Some(d2[i / 500].clone()) }))
+            .map(|(i, t)| (t.clone(), if i == 777 { None } else { Some(d2[i / 500].clone().into()) }))
             .collect();
-        reads2.push((extra.clone(), Some(d2[0].clone())));
+        reads2.push((extra.clone(), Some(d2[0].clone().into())));
 
         // PassedBatch written BEFORE round 2's Event::Listed (matching round_parts), so every test's digest differs from catalog!
         let batch_before_listed = Event::PassedBatch(PassedBatch {
@@ -3573,7 +3697,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, t)| PassedTest {
                     test: t.clone(),
-                    inputs: if i == 1234 { None } else { Some(d2[i / 500].clone()) },
+                    inputs: if i == 1234 { None } else { Some(d2[i / 500].clone().into()) },
                     core_ms: (i == 5).then_some(99),
                 })
                 .collect(),
@@ -3581,7 +3705,7 @@ mod tests {
         let empty_listed = Event::Listed { place: p3.clone(), reads: vec![], guards: vec![], gone: vec![] };
         let line_listed = Event::Line(Line::Listed {
             commit: p2.commit.clone(),
-            reads: tests.iter().take(400).map(|t| (t.clone(), Some(d2[0].clone()))).collect(),
+            reads: tests.iter().take(400).map(|t| (t.clone(), Some(d2[0].clone().into()))).collect(),
             guards: vec![tests[0].clone()],
             gone: vec![],
         });

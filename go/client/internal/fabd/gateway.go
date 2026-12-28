@@ -3,8 +3,8 @@ package fabd
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -13,6 +13,12 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+)
+
+const (
+	maxPubKeyBytes    = 64 << 10
+	maxSSHStderrBytes = 64 << 10
+	maxSSHStderrHead  = 8 << 10
 )
 
 // ending is set once this process is ending on a signal (EndShared): every
@@ -53,7 +59,7 @@ func controlDir() string {
 // master — a path does not name a key, since a relative client root is
 // another key in another directory. "" when unreadable: then no sharing.
 func masterName(identity string) string {
-	data, err := os.ReadFile(identity + ".pub")
+	data, err := readRegularBounded(identity+".pub", maxPubKeyBytes)
 	if err != nil {
 		return ""
 	}
@@ -81,6 +87,32 @@ var routeSource = func(host, port string) string {
 	return addr.IP.String()
 }
 
+func validateDoor(door *Door, path string) error {
+	if door == nil {
+		return fmt.Errorf("nil gateway door")
+	}
+	for _, c := range []struct {
+		label, val, bad string
+		nonEmpty        bool
+	}{
+		{"user", door.User, " \t\r\n\x00@", true},
+		{"host", door.Host, " \t\r\n\x00@", true},
+		{"port", door.Port, " \t\r\n\x00", true},
+		{"alias", door.Alias, " \t\r\n\x00=", false},
+		{"ipqos", door.IPQoS, "\r\n\x00=", false},
+	} {
+		if (c.nonEmpty && c.val == "") || strings.HasPrefix(c.val, "-") || strings.ContainsAny(c.val, c.bad) {
+			return fmt.Errorf("invalid gateway %s %q", c.label, c.val)
+		}
+	}
+	for _, p := range []string{door.Identity, door.KnownHosts, path} {
+		if strings.ContainsAny(p, "\r\n\x00") {
+			return fmt.Errorf("invalid gateway path")
+		}
+	}
+	return nil
+}
+
 // sshArgv is client.py's ssh_argv verbatim: no user config and no agent —
 // the key and the pinned host key in the client root, nothing else. One
 // master per key: a channel on another key's master would be that key's
@@ -88,36 +120,26 @@ var routeSource = func(host, port string) string {
 func sshArgv(door *Door, path string) []string {
 	argv := []string{
 		"-F", "none", "-T", "-p", door.Port,
-		"-o", "BatchMode=yes",
-		"-o", "IdentitiesOnly=yes",
-		"-o", "IdentityAgent=none",
-		"-o", "IdentityFile=" + door.Identity,
-		"-o", "UserKnownHostsFile=" + door.KnownHosts,
-		"-o", "GlobalKnownHostsFile=/dev/null",
-		"-o", "StrictHostKeyChecking=yes",
-		"-o", "HostKeyAlias=" + door.Alias,
-		"-o", fmt.Sprintf("ConnectTimeout=%d", door.SSHConnectTimeoutS),
+		"-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+		"-o", "IdentityFile=" + door.Identity, "-o", "UserKnownHostsFile=" + door.KnownHosts,
+		"-o", "GlobalKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=yes",
+		"-o", "HostKeyAlias=" + door.Alias, "-o", fmt.Sprintf("ConnectTimeout=%d", max(door.SSHConnectTimeoutS, 0)),
 		"-o", "LogLevel=ERROR",
 		// OpenSSH 10 marks interactive traffic DSCP EF; a wifi hop that drops EF stalls the banner.
 		"-o", "IPQoS=" + firstNonEmpty(door.IPQoS, defaultIPQoS),
 	}
 	// A master whose peer stopped answering ends itself, and every channel on it, within interval x count seconds.
-	if alive := doorSetting(door, "server_alive_s"); alive != 0 {
-		argv = append(argv,
-			"-o", fmt.Sprintf("ServerAliveInterval=%d", alive),
-			"-o", fmt.Sprintf("ServerAliveCountMax=%d", doorSetting(door, "server_alive_count")))
+	if alive := doorSetting(door, "server_alive_s"); alive > 0 {
+		argv = append(argv, "-o", fmt.Sprintf("ServerAliveInterval=%d", alive),
+			"-o", fmt.Sprintf("ServerAliveCountMax=%d", max(doorSetting(door, "server_alive_count"), 0)))
 	}
 	if path != "" {
-		argv = append(argv,
-			"-o", "ControlMaster=auto",
-			"-o", "ControlPath="+path,
-			"-o", fmt.Sprintf("ControlPersist=%d", door.SSHPersistS))
+		argv = append(argv, "-o", "ControlMaster=auto", "-o", "ControlPath="+path,
+			"-o", fmt.Sprintf("ControlPersist=%d", max(door.SSHPersistS, 0)))
 	} else {
-		argv = append(argv,
-			"-o", "ControlMaster=no",
-			"-o", "ControlPath=none")
+		argv = append(argv, "-o", "ControlMaster=no", "-o", "ControlPath=none")
 	}
-	return append(argv, fmt.Sprintf("%s@%s", door.User, door.Host))
+	return append(argv, "--", fmt.Sprintf("%s@%s", door.User, door.Host))
 }
 
 // controlPath is transport.py's control_path: the shared master's socket for
@@ -127,7 +149,7 @@ func sshArgv(door *Door, path string) []string {
 // (wire to wifi) gets a master of its own, never the old route's. The name is
 // transport.py's byte for byte, so both clients share one master per route.
 func controlPath(door *Door) string {
-	if door.SSHPersistS == 0 || door.NoMux || ending.Load() {
+	if door == nil || door.SSHPersistS <= 0 || door.NoMux || ending.Load() {
 		return ""
 	}
 	control := controlDir()
@@ -144,14 +166,16 @@ func controlPath(door *Door) string {
 		where += "|" + own
 	}
 	sum := sha256.Sum256([]byte(where))
-	return fmt.Sprintf("%s/%s-%s", control, name, hex.EncodeToString(sum[:])[:16])
+	p := fmt.Sprintf("%s/%s-%s", control, name, hex.EncodeToString(sum[:])[:16])
+	if len(p) > 107 {
+		return ""
+	}
+	return p
 }
 
-// dropMasterWait bounds the ssh -O stop that retires a silent master: transport.py drop_master's timeout.
+// dropMasterWait bounds the ssh -O stop that retires a master: transport.py drop_master's timeout.
 const dropMasterWait = 5 * time.Second
 
-// dropMaster retires the master at path: ssh -O stop takes its socket away, so the next call makes a fresh one, and it
-// ends with its last channel. transport.py's drop_master sends exit, which cut every other caller's channel on it.
 func dropMaster(path string, was ...os.FileInfo) {
 	if path == "" || strings.ContainsAny(path, "\r\n\x00") {
 		return
@@ -163,14 +187,16 @@ func dropMaster(path string, was ...os.FileInfo) {
 			return
 		}
 	}
-	cmd := exec.Command(sshPath, "-F", "none", "-o", "ControlPath="+path, "-O", "stop", "fabd-master")
+	cmd := exec.Command(sshPath, "-F", "none", "-o", "ControlPath="+path, "-O", "stop", "--", "fabd-master")
 	cmd.Dir = "/"
 	if cmd.Start() == nil {
 		done := make(chan struct{})
 		go func() { cmd.Wait(); close(done) }()
+		timer := time.NewTimer(dropMasterWait)
 		select {
 		case <-done:
-		case <-time.After(dropMasterWait):
+			timer.Stop()
+		case <-timer.C:
 			cmd.Process.Kill()
 			<-done
 		}
@@ -201,10 +227,23 @@ type gateway struct {
 // both stdin and stdout (the same *os.File, exactly as Popen's
 // stdin=there/stdout=there), stderr to a temp file.
 func newGateway(door *Door, path string) (*gateway, error) {
-	errf, err := os.CreateTemp("", "fabc-ssh-")
-	if err != nil {
+	fail := func(err error) (*gateway, error) {
 		return nil, &Unreachable{Msg: fmt.Sprintf("ssh could not run: %v", err)}
 	}
+	if err := validateDoor(door, path); err != nil {
+		return fail(err)
+	}
+	errf, err := os.CreateTemp("", "fabc-ssh-")
+	if err != nil {
+		return fail(err)
+	}
+	os.Remove(errf.Name()) // read by its descriptor: a call that ends without close leaves no file behind
+	ok := false
+	defer func() {
+		if !ok {
+			errf.Close()
+		}
+	}()
 	// Socketpair has no portable CLOEXEC flag. Hold the fork lock until both
 	// descriptors are marked so concurrent commands cannot inherit the channel.
 	syscall.ForkLock.RLock()
@@ -215,42 +254,30 @@ func newGateway(door *Door, path string) (*gateway, error) {
 	}
 	syscall.ForkLock.RUnlock()
 	if err != nil {
-		errf.Close()
-		os.Remove(errf.Name())
-		return nil, &Unreachable{Msg: fmt.Sprintf("ssh could not run: %v", err)}
+		return fail(err)
 	}
 	here := os.NewFile(uintptr(fds[0]), "fabc-here")
+	defer here.Close() // net.FileConn dups the fd; the *os.File stays ours to close.
 	there := os.NewFile(uintptr(fds[1]), "fabc-there")
 
 	cmd, path, err := startSSH(door, path, there, errf)
-	if err != nil {
-		here.Close()
-		there.Close()
-		errf.Close()
-		os.Remove(errf.Name())
-		return nil, &Unreachable{Msg: fmt.Sprintf("ssh could not run: %v", err)}
-	}
 	there.Close() // the child holds its dup; the parent's copy is done
-
+	if err != nil {
+		return fail(err)
+	}
 	conn, err := net.FileConn(here)
 	if err != nil {
-		here.Close()
 		cmd.Process.Kill()
 		cmd.Wait()
-		errf.Close()
-		os.Remove(errf.Name())
-		return nil, &Unreachable{Msg: fmt.Sprintf("ssh could not run: %v", err)}
+		return fail(err)
 	}
-	// net.FileConn dups the fd; the *os.File stays ours to close.
-	here.Close()
-
+	ok = true
 	g := &gateway{conn: conn, cmd: cmd, errf: errf, done: make(chan struct{}),
 		where: fmt.Sprintf("%s@%s:%s", door.User, door.Host, door.Port), shared: path != "", started: time.Now()}
 	go func() {
 		err := cmd.Wait()
 		g.mu.Lock()
-		g.exitErr = err
-		g.exited = true
+		g.exitErr, g.exited = err, true
 		g.mu.Unlock()
 		close(g.done)
 	}()
@@ -261,10 +288,12 @@ func newGateway(door *Door, path string) (*gateway, error) {
 // raising TimeoutExpired. The Wait goroutine started at construction stores
 // the result, so this and close() can both ask without a second Wait.
 func (g *gateway) waitExit(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 	select {
 	case <-g.done:
 		return true
-	case <-time.After(d):
+	case <-timer.C:
 		return false
 	}
 }
@@ -291,8 +320,7 @@ func (g *gateway) why() (string, *Refused) {
 		return "", nil
 	}
 	// cmd.Wait() already reaped ssh, so its stderr file is complete.
-	data, _ := os.ReadFile(g.errf.Name())
-	said := strings.TrimSpace(string(data))
+	said := strings.TrimSpace(readSSHStderrBounded(g.errf))
 	if g.exitCode() == 255 {
 		for _, pair := range []struct{ word, code string }{
 			{"Permission denied", "UNAUTHENTICATED"},
@@ -328,34 +356,47 @@ func (g *gateway) doorClosed(msg string) bool {
 	return false
 }
 
-// closedDoor marks err, a hello's no-answer on gw, Closed when gw.doorClosed: the door's fabd is between processes.
-func closedDoor(gw *gateway, err error) error {
-	var un *Unreachable
-	if errors.As(err, &un) && gw.doorClosed(un.Msg) {
-		un.Closed = true
-	}
-	return err
-}
-
 func (g *gateway) silentEnd() string {
 	rc := g.exitCode()
 	after := fmt.Sprintf("%ds", int64(time.Since(g.started).Round(time.Second)/time.Second))
 	if rc == 255 {
-		over := "its own connection"
+		over, held := "its own connection", ""
 		if g.shared {
-			over = "a shared connection"
+			over, held = "a shared connection", ", the process holding it here was stopped"
 		}
 		return fmt.Sprintf("ssh to the fabd door %s ended (rc 255) %s into the call on %s and said nothing: the door dropped "+
-			"the connection (a restart of fabd there closes every channel) or the route stopped answering ssh's keepalive; "+
-			"run it again, and if it repeats read the door fabd's log", g.where, after, over)
+			"the connection (a restart of fabd there closes every channel)%s or the route stopped answering ssh's keepalive; "+
+			"run it again, and if it repeats read the door fabd's log", g.where, after, over, held)
 	}
 	return fmt.Sprintf("the fabd door %s ended the channel (ssh rc %d) %s into the call before fabd answered, and said nothing",
 		g.where, rc, after)
 }
 
+// readSSHStderrBounded reads by position: ssh writes at the offset it shares with f.
+func readSSHStderrBounded(f *os.File) string {
+	st, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	if st.Size() <= maxSSHStderrBytes {
+		data, _ := io.ReadAll(io.NewSectionReader(f, 0, maxSSHStderrBytes))
+		return string(data)
+	}
+	head := make([]byte, maxSSHStderrHead)
+	n, _ := f.ReadAt(head, 0)
+	tailLen := int64(maxSSHStderrBytes - maxSSHStderrHead)
+	tail, err := io.ReadAll(io.NewSectionReader(f, st.Size()-tailLen, tailLen))
+	if err != nil {
+		return string(head[:n])
+	}
+	return string(head[:n]) + "\n" + string(tail)
+}
+
 func tailRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) > n {
+	if n <= 0 {
+		return ""
+	}
+	if r := []rune(s); len(r) > n {
 		return string(r[len(r)-n:])
 	}
 	return s
@@ -370,5 +411,4 @@ func (g *gateway) close() {
 	}
 	<-g.done
 	g.errf.Close()
-	os.Remove(g.errf.Name())
 }

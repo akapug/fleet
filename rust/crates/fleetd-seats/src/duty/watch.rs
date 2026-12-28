@@ -2,11 +2,11 @@
 //! chosen seat is told in chat when it ERRORS, STALLS or FINISHES, and can read the whole output live from the log
 //! each row names.
 //!
-//! Two halves, as `fleet interview` (fleetd-actuators interview.rs) is built:
+//! Two halves, as `fleet seat guest` is built:
 //! - [`answer`] is duty 2's `cli.run` verb (SeatsDuty, ledger/duty2.jsonl `invocation:routes:fleet watch`): help, and
 //!   every refusal (no command, an unknown word, no seat to tell) answered with nothing run; otherwise an `exec` of
 //!   `<this fleetd> watch --global <dir> --events-fd 3 ARGS` and, beside it, the ONE seat to tell. The kept client
-//!   (go/kept-client/660-watch.patch, current_watch.go) starts that program as its child on the caller's terminal, with a
+//!   (go/client/cmd/fleet/current_watch.go) starts that program as its child on the caller's terminal, with a
 //!   pipe as descriptor 3, so the command runs with the caller's terminal and its exit code is the verb's. The resident
 //!   runs nothing.
 //! - [`cli`] is `fleetd watch`, that process. A command runs under util-linux `script` (which keeps the person's
@@ -16,8 +16,8 @@
 //!   ([`crate::host::detect_for`]: tmux's capture-pane, Orca's terminal read), never a second reader.
 //!
 //! This process tells nobody itself and runs no poster. Each event is one JSON line on the event channel,
-//! `{kind, summary, excerpt, log}` (kind ERROR, STALL, FINISHED or ENDED, the excerpt bounded by `watch.post_lines` and
-//! `watch.post_bytes_max`), and names no recipient: the kept client that started it, the process that already proves who
+//! `{kind, summary, excerpt, log}` (kind ERROR, STALL, FINISHED or ENDED, the excerpt bounded by `POST_LINES` and
+//! `POST_BYTES_MAX`), and names no recipient: the kept client that started it, the process that already proves who
 //! the caller is, fixed the seat at start, words the row as a watched command's automated output and signs it with its own
 //! key. No key reaches this process (the client drops the owner key it took from the environment it hands on) and the
 //! channel is close-on-exec here, so the watched command never sees it. `--dry-run` says each event on stderr instead.
@@ -42,9 +42,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const USAGE: &str = "usage: fleet watch [--to SEAT] [--stall S] [--dry-run] -- COMMAND [ARGS...]
        fleet watch --pane HANDLE [--host NAME] [--to SEAT] [--stall S] [--dry-run]
 Runs COMMAND in this terminal as you typed it (its exit code is this verb's) and tells SEAT in chat when it ERRORS
-(exits non-zero), STALLS (prints nothing for watch.stall_s seconds: once per quiet spell, at most watch.stall_posts_max
+(exits non-zero), STALLS (prints nothing for watch.stall_s seconds: once per quiet spell, at most 3
 a run) or FINISHES (exits 0). Each row names the log under watch.log_dir that holds the whole output, so SEAT can read
-it live (tail -f); a row quotes at most watch.post_lines lines and watch.post_bytes_max bytes of it.
+it live (tail -f); a row quotes at most 20 lines and 2000 bytes of it.
 --pane watches a pane you already have, read through the pane host (HANDLE: a tmux session name or an Orca terminal
 handle; --host, else FLEET_METAHARNESS, else seats.pane_host names the host): STALL when its screen has not moved for
 watch.stall_s seconds, ENDED when it goes away. A pane gives no exit code, so a pane share never says ERROR.
@@ -60,7 +60,16 @@ const EVENTS_FD: &str = "3";
 /// Fixed: a program that holds the caller's terminal is never a setting.
 const PTY_PROGRAM: &str = "script";
 
-/// What a row may carry beyond its excerpt (`watch.post_bytes_max`): the client's lead, the kind, the summary and the
+/// Maximum lines quoted in a watch event excerpt.
+const POST_LINES: usize = 20;
+/// Maximum bytes quoted in a watch event excerpt.
+const POST_BYTES_MAX: usize = 2000;
+/// Maximum STALL rows posted in one watch run.
+const STALL_POSTS_MAX: u32 = 3;
+/// Days watch logs are retained before pruning.
+const RETENTION_DAYS: f64 = 7.0;
+
+/// What a row may carry beyond its excerpt (`POST_BYTES_MAX`): the client's lead, the kind, the summary and the
 /// log path (each clipped at 400 bytes by the client) and the fence around them.
 const ROW_OVERHEAD: usize = 1024;
 
@@ -132,18 +141,17 @@ impl Knobs {
         let s = DutyHostSettings { global, state_root: global };
         let named = |key: &str, e: host::HostError| format!("fleet watch: setting {key} does not read: {e}");
         let number = |key: &str| s.number(key).map_err(|e| named(key, e));
-        let count = |key: &str| s.count(key).map_err(|e| named(key, e)).map(|n| n.max(0) as u64);
         let text = |key: &str| s.text(key).map_err(|e| named(key, e));
         Ok(Knobs {
             default_seat: text("watch.default_seat")?.trim().to_owned(),
             stall_s: number("watch.stall_s")?,
             poll_s: number("watch.poll_s")?,
-            post_lines: count("watch.post_lines")? as usize,
-            post_bytes_max: count("watch.post_bytes_max")? as usize,
-            stall_posts_max: count("watch.stall_posts_max")?.min(u64::from(u32::MAX)) as u32,
-            pty: s.flag("watch.pty").map_err(|e| named("watch.pty", e))?,
+            post_lines: POST_LINES,
+            post_bytes_max: POST_BYTES_MAX,
+            stall_posts_max: STALL_POSTS_MAX,
+            pty: true,
             log_dir: expand(&text("watch.log_dir")?, global),
-            retention_days: number("watch.retention_days")?,
+            retention_days: RETENTION_DAYS,
         })
     }
 }
@@ -274,7 +282,7 @@ struct Logs {
 }
 
 impl Logs {
-    /// Make the folder, drop this verb's files older than `watch.retention_days` (0 keeps every one), and create this watch's.
+    /// Make the folder, drop this verb's files older than `RETENTION_DAYS` (0 keeps every one), and create this watch's.
     fn open(knobs: &Knobs) -> io::Result<Logs> {
         fs::DirBuilder::new().mode(0o700).recursive(true).create(&knobs.log_dir)?;
         if knobs.retention_days > 0.0 {
@@ -402,7 +410,7 @@ fn readable(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The last `watch.post_lines` readable lines of `raw`, at most `watch.post_bytes_max` bytes of them.
+/// The last `POST_LINES` readable lines of `raw`, at most `POST_BYTES_MAX` bytes of them.
 fn tail_text(raw: &[u8], knobs: &Knobs) -> String {
     let mut lines = readable(raw);
     while lines.last().is_some_and(|l| l.trim().is_empty()) {

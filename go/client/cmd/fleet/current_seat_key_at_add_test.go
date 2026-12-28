@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/akapug/fleet/client/internal/proto"
+
+	"github.com/akapug/fleet/client/internal/ownkey"
 )
 
 func TestANewSeatsKeyIsMadeByTheReleasesOwnFleetd(t *testing.T) {
@@ -61,7 +63,7 @@ func TestANewSeatsKeyIsMadeByTheReleasesOwnFleetd(t *testing.T) {
 			}
 			t.Cleanup(func() { os.RemoveAll(home) })
 			global := filepath.Join(home, "_global")
-			if err := os.MkdirAll(filepath.Join(global, launchKeyDir), 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(global, ownkey.KeyDir), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			if tc.key {

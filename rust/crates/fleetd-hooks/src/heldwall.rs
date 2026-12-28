@@ -3,40 +3,26 @@
 //! a step past its wall is left behind within a bounded inflight cap (`STEP_INFLIGHT = 4`) and its late answer
 //! is carried in a bounded per-session map (`STEP_HELD = 64`) for the session's next prompt.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-
-type Settings = BTreeMap<String, Value>;
-
 const STEP_INFLIGHT: usize = 4;
 const STEP_HELD: usize = 64;
 
-pub(crate) const STORE_WALL_KEY: &str = "inject.store_wall_ms";
-pub(crate) const STATE_WALL_KEY: &str = "inject.state_wall_ms";
+pub(crate) const STORE_WALL_MS: u64 = 500;
+pub(crate) const STATE_WALL_MS: u64 = 250;
 
-/// Read the wall-time bound in milliseconds for `key`, returning `None` when the step should run inline
-/// (`wall_ms == 0` or no active hook deadline).
-pub(crate) fn step_wall(
-    settings: &Settings,
-    key: &str,
-    default_ms: u64,
-    deadline: Option<Instant>,
-) -> Option<Duration> {
+/// Compute the wall-time bound in milliseconds against `deadline`, returning `None` when the step
+/// should run inline (`default_ms == 0` or no active hook deadline).
+pub(crate) fn step_wall(default_ms: u64, deadline: Option<Instant>) -> Option<Duration> {
     let deadline = deadline?;
-    let raw_ms = settings
-        .get(key)
-        .or_else(|| crate::facts::catalog_default(key))
-        .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)))
-        .unwrap_or(default_ms);
-    if raw_ms == 0 {
+    if default_ms == 0 {
         return None;
     }
     let left = deadline.saturating_duration_since(Instant::now());
-    Some(Duration::from_millis(raw_ms).min(left))
+    Some(Duration::from_millis(default_ms).min(left))
 }
 
 struct CarryBox<T> {

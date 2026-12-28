@@ -33,6 +33,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
     ("reads", &[
         verb("list", "[--json]", Answer(|d, _, r| Ok(seat_list(d, r)))),
         verb("status", "[<seat>] [--json]", Answer(|d, _, r| Ok(seat_status(d, r)))),
+        verb("helpers", "[<seat>] [--json]", Answer(|d, c, r| Ok(seat_helpers(d, c, r)))),
         verb("where", "<seat> [--json]", Answer(|d, _, r| Ok(seat_where(d, r)))),
         verb("state", "<seat> [--json]", Answer(|d, _, r| Ok(seat_state(d, r)))),
         verb("who", "<seat> [--json]", Answer(|d, c, r| Ok(crate::who::seat_serve(d, c, r)))),
@@ -85,7 +86,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
     ("identity", &[
         verb("role", "<seat> <role> [--apply] [--json]", Answer(|d, c, r| Ok(seat_promote(d, c, r, "role")))),
         verb("grant", "<seat> <capability>[,...] [--dry-run] [--json]", Answer(|d, c, r| Ok(seat_promote(d, c, r, "grant")))),
-        verb("lead-handoff", "(<seat> --until WHEN|--end) [--dry-run]", Answer(|d, c, r| Ok(identity_admin::seat_lead_handoff(d, c, r)))),
+        verb("lead-handoff", "(<seat> --until WHEN|--end) (--project P|--house) [--dry-run]", Answer(|d, c, r| Ok(identity_admin::seat_lead_handoff(d, c, r)))),
         verb("agent-mint", "[--faces] <seat>... [--dry-run]", Answer(|d, c, r| Ok(seat_agent_mint(d, c, r)))),
         verb("guest", "join <seat> --project P --room R --key PUBKEYFILE|leave <seat>|list", Guest),
         verb("account-select", "<account-id>", Answer(|d, c, r| Ok(seat_account_select(d, c, r)))),
@@ -133,7 +134,9 @@ pub(super) fn usage() -> String {
     const WIDTH: usize = 120;
     let mut out = String::from("usage: fleet seat <verb> [args]");
     for (head, verbs) in &TABLE {
-        let mut line = format!("  {head:<10}");
+        // The head stands alone with a colon, so no first word of a line looks like a verb.
+        out.push_str(&format!("\n  {head}:"));
+        let mut line = " ".repeat(12);
         let mut begun = false;
         for verb in *verbs {
             let item = format!("{} {}", verb.word, verb.args);

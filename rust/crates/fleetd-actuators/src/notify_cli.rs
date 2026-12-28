@@ -1,6 +1,7 @@
 //! THE GRANT. `notify push` needs `events.append` (notifypush.py `GRANT`), checked after the grammar and before any
 //! read or effect.
 use crate::Duty14Context;
+use fleetd_infra::curlcfg::curl_quote;
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::pushproof::{self, Owed, Sent};
 use fleetd_infra::text::repr;
@@ -58,9 +59,8 @@ const PHONE_KINDS_DEFAULT: [&str; 7] =
     ["decision", "release", "login", "storm", "milestone", "seat-stall", "unnamed"];
 const VAULT_TIMEOUT_KEY: &str = "notify.vault_timeout_s";
 const VAULT_TIMEOUT_DEFAULT: f64 = 2.0;
-const BODY_MAX_KEY: &str = "notify.ntfy_body_max_bytes";
-const BODY_MAX_DEFAULT: u64 = 4095;
-const REVIEW_WINDOW_KEY: &str = "notify.review_window_h";
+const NTFY_BODY_MAX_BYTES: usize = 4095;
+const REVIEW_WINDOW_DEFAULT_H: f64 = 168.0;
 
 struct Settings {
     values: BTreeMap<String, Value>,
@@ -71,13 +71,9 @@ impl Settings {
         let keys = [
             PHONE_KINDS_KEY,
             VAULT_TIMEOUT_KEY,
-            BODY_MAX_KEY,
             "notify.opt_out_word",
             "alive.notifications",
             fleetd_infra::parts::PHONE,
-            REVIEW_WINDOW_KEY,
-            pushproof::SHOWN_DAYS_KEY,
-            pushproof::SHOWN_WAIT_KEY,
         ];
         let duty = fleetd_store::SettingsDuty::new(global);
         let mut values = BTreeMap::new();
@@ -111,12 +107,7 @@ impl Settings {
 
     /// The hours `fleet q pushes` looks back over.
     fn review_window_h(&self) -> f64 {
-        self.values.get(REVIEW_WINDOW_KEY).and_then(Value::as_f64).unwrap_or(168.0)
-    }
-
-    fn body_max(&self) -> usize {
-        let cap = self.values.get(BODY_MAX_KEY).and_then(Value::as_u64).unwrap_or(BODY_MAX_DEFAULT);
-        usize::try_from(cap).unwrap_or(usize::MAX)
+        REVIEW_WINDOW_DEFAULT_H
     }
 
     /// alive_toggles `enabled(setting, "notifications")`: on only when the switch reads true (the catalog default).
@@ -166,23 +157,6 @@ const TIMEOUT_S: u64 = 6;
 const CHILD_GRACE: Duration = Duration::from_secs(4);
 /// The most of an answer a request keeps.
 const ANSWER_CAP: usize = 1 << 20;
-
-/// A curl config string: `"..."` with curl's escapes.
-fn curl_quote(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(b'"');
-    for &b in bytes {
-        match b {
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            0x0b => out.extend_from_slice(b"\\v"),
-            _ => out.push(b),
-        }
-    }
-    out.push(b'"');
-}
 
 struct PostError(String);
 
@@ -499,9 +473,9 @@ impl Notifier<'_> {
         })
     }
 
-    /// `notify.ntfy_body_max_bytes`, cut on a character boundary with the trim mark.
+    /// Capped at [`NTFY_BODY_MAX_BYTES`], cut on a character boundary with the trim mark.
     fn body(&self, body: &str) -> Vec<u8> {
-        let cap = self.settings.body_max();
+        let cap = NTFY_BODY_MAX_BYTES;
         if body.len() <= cap {
             return body.as_bytes().to_vec();
         }
@@ -620,7 +594,7 @@ impl Notifier<'_> {
                 rule: row.rule.clone(),
             });
             let held = owed.is_some();
-            let noted = pushproof::note_sent(self.global, Sent { id: row.id.clone(), kind: row.kind.clone(), at: row.at, owed });
+            let noted = pushproof::note_sent(self.global, Sent { id: row.id.clone(), kind: row.kind.clone(), at: row.at, owed, devices: Vec::new() });
             alone = held && matches!(noted, Ok(true));
             if let Err(e) = noted {
                 eprintln!("owner-push: {} was not put on record, so no \"shown\" will count for it: {e}", row.id);
@@ -663,14 +637,13 @@ impl Notifier<'_> {
 
     /// `notify.phone` is "proven", a device showed this kind lately, and ntfy can still be paid later.
     fn web_alone(&self, kind: &str) -> bool {
-        let days = pushproof::days(self.settings.values.get(pushproof::SHOWN_DAYS_KEY));
         self.later
             && self.settings.phone() == Some(pushproof::PROVEN)
-            && pushproof::read(self.global).is_ok_and(|book| book.proven(kind, self.clock(), days))
+            && pushproof::read(self.global).is_ok_and(|book| book.proven(kind, self.clock(), pushproof::SHOWN_DAYS_DEFAULT))
     }
 
     fn wait_s(&self, kind: &str) -> f64 {
-        pushproof::wait_s(kind, self.settings.values.get(pushproof::SHOWN_WAIT_KEY))
+        pushproof::wait_s(kind)
     }
 
     fn scrub(&self, text: &str, url: &str) -> String {

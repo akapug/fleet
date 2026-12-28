@@ -1,8 +1,8 @@
 //! The gc loop's `his-asks` step: the file behind the console page of what the owner asked, written by a clock.
 //!
 //! THE FILE. `<global>/.state/his-asks.jsonl`, mode 600, one JSON row per ask, the last row of an id winning. A row is
-//! `{v, id, at, records, project, seat, gist, state, task, evidence, missing, by, ts}`. `state` is one of six words:
-//! `works`, `built`, `work`, `waits`, `dropped`, `nobody`.
+//! `{v, id, at, records, project, seat, gist, state, task, evidence, missing, by, ts}`. `state` is one of seven words:
+//! `works`, `built`, `work`, `waits`, `answered`, `dropped`, `nobody`.
 //!
 //! WHAT GOES IN IT, AND WHAT DOES NOT. His words stay in the record of his words and on the hub. The file carries the
 //! GIST — at most 15 plain words — and never a test, a commit, a job or a room; nothing of his words leaves the hub.
@@ -16,7 +16,8 @@
 //! one that is not already there: a word whose record id stands in a row joins that row, so no ask is counted twice.
 //! A row's state is then set from the task that names its record: an open task is `work`, one stood down on him is
 //! `waits`, a closed one is `built` (a seen proof on the live version reads `works`, which needs the proof the page's
-//! own reader holds), an abandoned one `dropped`, and no task at all is `nobody`.
+//! own reader holds). No task, or an abandoned one, is `nobody`, or `answered` while the session that heard each of its
+//! words marks it answered.
 //!
 //! NOTHING IS FILED WITHOUT A JUDGEMENT. A word is an ask only when a model of another family says so, and the gist is
 //! the model's, never his own first words: the file carries the gist only. The judgement goes through the routes of
@@ -48,8 +49,8 @@ pub const V: u32 = 1;
 /// A gist is at most this many plain words.
 pub const GIST_WORDS: usize = 15;
 
-/// The six words, in the order the page shows them.
-pub const STATES: [&str; 6] = ["works", "built", "work", "waits", "dropped", "nobody"];
+/// The seven words; the first six are the census's.
+pub const STATES: [&str; 7] = ["works", "built", "work", "waits", "dropped", "nobody", "answered"];
 
 /// The journal tsv's word for a row, to the contract's six.
 pub fn word(tsv_state: &str) -> &'static str {
@@ -78,6 +79,18 @@ pub const JOIN_PREFIX: usize = 8;
 /// Whether two names of a record mean the same one: a row holds the whole id or the census's first eight characters.
 fn joins(one: &str, other: &str) -> bool {
     one.get(..JOIN_PREFIX).is_some_and(|p| other.get(..JOIN_PREFIX) == Some(p))
+}
+
+/// Whether a gist says nothing: every word of it is a bare token of eight or more hex characters, as an id is.
+///
+/// THE WHOLE CLASS: the writer refuses to file one ( [`parse_verdict`] ), and the reader never shows one ( [`token_gist`]
+/// in fleetd-console): a gist filed before that refusal — by a live release that predates it — is not his ask to read,
+/// so the page hides it rather than print an id where the ask belongs. One predicate, read by both, so the writer never
+/// files what the reader hides.
+pub fn token_gist(gist: &str) -> bool {
+    let words: Vec<&str> = gist.split_whitespace().collect();
+    !words.is_empty()
+        && words.iter().all(|w| w.len() >= 8 && w.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// The stamp the clock begins at: the end of the UTC day the census covers, which is the newest date of its rows. What
@@ -110,6 +123,8 @@ pub struct Row {
     /// Who wrote the row: `gc:his-asks` for a seeded row, and what a new row was filed by.
     pub by: String,
     pub ts: f64,
+    #[serde(default)]
+    pub card: String,
 }
 
 impl Row {
@@ -247,6 +262,7 @@ pub fn seed(global: &Path, now: f64) -> Result<(usize, Vec<String>), String> {
             missing: r["missing"].as_str().unwrap_or("").to_string(),
             by: format!("gc:{STEP}"),
             ts: now,
+            card: String::new(),
         });
     }
     let n = out.len();
@@ -303,9 +319,14 @@ pub struct Judged {
 
 /// One word of his, as the record holds it.
 pub struct Word {
+    /// The record row's own id.
+    pub id: String,
     pub at: String,
     pub seat: String,
     pub text: String,
+    /// Where the word was said: `place` of the record's row, `{room, record}` for a word of his console, gone for any
+    /// other. It names the card he answered: the room is the asker's DM lane, and the record is the row's own id.
+    pub place: Option<(String, String)>,
 }
 
 /// The routes of `JUDGE_KEY` the fleet holds, empty when none is named: no route means no word is judged.
@@ -340,7 +361,8 @@ fn parse_verdict(route: &str, open_gists: &[(String, String)], out: &str) -> Res
         return Ok(Judged { id: String::new(), gist: None, by: route.to_string() });
     }
     let mut parts = said.splitn(2, ' ');
-    let head = parts.next().unwrap_or("").to_ascii_lowercase();
+    // "ask:" and "**Ask**" are the same word to a small model.
+    let head = parts.next().unwrap_or("").trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_lowercase();
     let tail = parts.next().unwrap_or("").trim();
     if head == "same" && !tail.is_empty() {
         let id = tail.trim_matches(|c: char| !c.is_ascii_hexdigit()).to_string();
@@ -351,32 +373,48 @@ fn parse_verdict(route: &str, open_gists: &[(String, String)], out: &str) -> Res
     }
     if head == "ask" && !tail.is_empty() {
         let gist = tail.split_whitespace().take(GIST_WORDS).collect::<Vec<_>>().join(" ");
+        if token_gist(&gist) {
+            // A bare token is an id, not an ask: the reader meant `same <ID>` and did not say so. No answer: the word
+            // waits and the next route is asked, rather than a token standing on the page as a gist.
+            return Err(format!("{route} answered a bare token as the ask"));
+        }
         return Ok(Judged { id: String::new(), gist: Some(gist), by: route.to_string() });
     }
-    // A reading that is neither of the two shapes is no answer: the word waits and the next pass asks again.
-    Err(format!("the reader answered {:?}, which is neither 'same ID' nor 'ask <gist>' nor 'remark'", said.chars().take(60).collect::<String>()))
+    // A reading of no known shape is no answer: the word waits. What the model wrote may repeat him, so it is not quoted.
+    Err("the reader's answer is neither 'same ID' nor 'ask <gist>' nor 'remark'".to_string())
 }
+
+/// Why a word got no judgement. `stop`: no route answered at all, so the next word would get none either. `kind` names
+/// the fault without a word of the model's or of his.
+#[derive(Debug)]
+struct Unread { stop: bool, kind: &'static str, why: String }
 
 fn judge_with(
     routes: &[String],
     open_gists: &[(String, String)],
     word: &str,
+    // The title of the card his word answers, when the word answers one: "do it" without the question is a remark,
+    // so the reader is told what he answered, in the same prompt and under the same local-reader rule as his words.
+    question: Option<&str>,
     mut allow_route: impl FnMut(&str) -> bool,
     mut ask: impl FnMut(&str, &str) -> Result<String, String>,
-) -> Result<Judged, String> {
+) -> Result<Judged, Unread> {
     if routes.is_empty() {
-        return Err(format!("{STEP}: no route names a model ({JUDGE_KEY} is unset)"));
+        return Err(Unread { stop: true, kind: "no route names a model", why: format!("{STEP}: no route names a model ({JUDGE_KEY} is unset)") });
     }
     let asked: Vec<String> = open_gists.iter().map(|(id, g)| format!("{id}: {g}")).collect();
+    // A yes that lets somebody do something is an ask: its gist says the thing, never "yes".
+    let answered = question.map(|title| format!("He answered this question: {title}. A yes that lets somebody do something is an ask; its gist says the thing, not \"yes\".\n\n")).unwrap_or_default();
     let prompt = format!(
         "One line of his words is below. Say whether it is an ask of the owner's work or only a remark. \
          If it is an ask already among the open ones, answer exactly: same <ID>. \
          Otherwise answer: ask <at most {GIST_WORDS} plain words saying the ask>. A remark answers: remark. \
-         Say only the ask or the gist, never the words themselves.\n\nOpen asks:\n{}\n\nHis words:\n{}",
+         Say only the ask or the gist, never the words themselves.\n\n{answered}Open asks:\n{}\n\nHis words:\n{}",
         asked.join("\n"),
         word
     );
     let mut reasons: Vec<String> = Vec::new();
+    let (mut silent, mut misshaped) = (false, false);
     for route in routes {
         if !allow_route(route) {
             reasons.push(format!("{route}: skipped, not shown to be a local model ({})", fleetd_infra::localread::KEY));
@@ -385,16 +423,21 @@ fn judge_with(
         let out = match ask(route, &prompt) {
             Ok(s) => s,
             Err(why) => {
+                silent = true;
                 reasons.push(format!("{route}: {why}"));
                 continue;
             }
         };
         match parse_verdict(route, open_gists, &out) {
             Ok(judged) => return Ok(judged),
-            Err(why) => reasons.push(format!("{route}: {why}")),
+            Err(why) => {
+                misshaped = true;
+                reasons.push(format!("{route}: {why}"));
+            }
         }
     }
-    Err(format!("{STEP}: no route answered ({})", reasons.join("; ")))
+    let kind = if misshaped { "the reader's answer had no known shape" } else if silent { "the route gave no answer" } else { "no route is shown local for the seat" };
+    Err(Unread { stop: silent && !misshaped, kind, why: format!("{STEP}: no route answered ({})", reasons.join("; ")) })
 }
 
 /// The front's reader (`superfan::ask_route`: global, state root, route, prompt), handed in by the program above:
@@ -413,12 +456,14 @@ fn judge(
     local_only: bool,
     open_gists: &[(String, String)],
     word: &str,
+    question: Option<&str>,
     ask: &AskRouteFn,
-) -> Result<Judged, String> {
+) -> Result<Judged, Unread> {
     judge_with(
         routes,
         open_gists,
         word,
+        question,
         |route| !local_only || route_is_local(route, served, state_root),
         |route, prompt| ask(global, state_root, route, prompt),
     )
@@ -432,13 +477,65 @@ fn word_of(record: &Path, id: &str) -> Option<Word> {
         if row.get("id").and_then(Value::as_str) != Some(id) {
             continue;
         }
+        let place = row.get("place").and_then(Value::as_object).map(|p| {
+            let word = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+            (word("room").to_string(), word("record").to_string())
+        }).filter(|(room, record)| !room.is_empty() && !record.is_empty());
         return Some(Word {
+            id: row.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
             at: row.get("at").and_then(Value::as_str).unwrap_or("").to_string(),
             seat: row.get("seat").and_then(Value::as_str).unwrap_or("").to_string(),
             text: row.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+            place,
         });
     }
     None
+}
+
+/// The two ledgers the cards and asks stand in, under the fleet global folder (fleetd-console `decisions.rs` and
+/// fleetd-chat `owner_cards.rs` name the same two files).
+const ASKS_LEDGER: &str = "owner-asks.jsonl";
+const DECISIONS_LEDGER: &str = "owner-decisions.jsonl";
+
+/// The card his word answers: its id and title, read from the two ledgers by the place of his word's row. A card's
+/// `words_record` is the id of the record row his press was kept at (the word's OWN id, not its `place.record`), and its
+/// `delivered_ref` is the chat row the delivery wrote to the asker (`place.record`). The id is what `follow_at` writes
+/// into the ask row (`card`) so the page joins by it alone; the title goes to the reader and nowhere else. None when
+/// neither ledger reads, no card names him, or his word carries no `words_record` and no `delivered_ref` to join on.
+fn card_hit(global: &Path, word_id: &str, place: Option<&(String, String)>) -> Option<(String, String)> {
+    let (room, record) = place?;
+    // The asker's DM lane: `dm-<seat>-<hash>`. The seat is the card's asker, so a card of another lane is not his.
+    let asker = room.strip_prefix("dm-")?.rsplit_once('-')?.0;
+    let hits = |path: PathBuf| -> Vec<(String, String)> {
+        let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else { return Vec::new() };
+        let mut found = Vec::new();
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let Ok(row) = serde_json::from_str::<Map<String, Value>>(line) else { continue };
+            let (wr, dr, id, title) = (
+                row.get("words_record").and_then(Value::as_str),
+                row.get("delivered_ref").and_then(Value::as_str),
+                row.get("id").and_then(Value::as_str),
+                row.get("title").and_then(Value::as_str),
+            );
+            let (Some(id), Some(title)) = (id, title) else { continue };
+            // A card of another asker never answers his word, whatever its ids say. Decision cards keep the seat in
+            // `asker`, not `source`; `asker_of` reads only `seat` or `source`, so read `asker` too.
+            let row_asker = fleetd_chat::owner_cards::asker_of(&row)
+                .or_else(|| row.get("asker").and_then(Value::as_str).map(str::to_lowercase));
+            if row_asker.as_deref() != Some(asker) { continue; }
+            // `words_record` is the record row's OWN id, so it joins the word's id; `delivered_ref` is the chat row the
+            // delivery wrote, so it joins `place.record`. An ask card he pressed carries `words_record` and no
+            // `delivered_ref`, so the two joins never stand in for one another.
+            if (!word_id.is_empty() && wr.is_some_and(|w| joins(w, word_id))) || dr.is_some_and(|d| d == record) {
+                found.push((id.to_string(), title.to_string()));
+            }
+        }
+        found
+    };
+    // The ledgers are append-only, so the last row of an id is the one that stands: the newest hit wins.
+    let mut all = hits(global.join(ASKS_LEDGER));
+    all.extend(hits(global.join(DECISIONS_LEDGER)));
+    all.pop()
 }
 
 /// What one pass did.
@@ -454,7 +551,11 @@ pub struct Got {
     pub joined: usize,
     /// Rows whose state a task changed.
     pub restated: usize,
+    /// Rows whose bare-token gist a reader replaced with the ask's own words.
+    pub registed: usize,
     pub errors: usize,
+    /// Set when words waited and none was read: how many, and the kind of the last fault.
+    pub unread: Option<String>,
 }
 
 /// Read the record of his words past the cursor and file each new word. A word whose record id already stands in a row
@@ -509,6 +610,15 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
         got.rows = read(global);
         return got;
     }
+    let gone = match fleetd_chat::owner_words_withdrawn(&record) {
+        Ok(gone) => gone,
+        Err(why) => {
+            got.errors += 1;
+            got.lines.push(format!("{STEP}: {why}"));
+            got.rows = read(global);
+            return got;
+        }
+    };
     let mut rows = read(global);
     // Without a census the clock begins now: every older word of his would be asked about, one by one.
     if cur.from.is_empty() {
@@ -527,6 +637,9 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
             continue;
         }
         let Some(rid) = row.get("id").and_then(Value::as_str) else { continue };
+        if gone(rid) {
+            continue;
+        }
         let at = row.get("at").and_then(Value::as_str).unwrap_or("").to_string();
         // What the census already covers is the census's: the clock files none of it.
         if !cur.from.is_empty() && at < cur.from {
@@ -557,41 +670,81 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
     let routes = routes(settings);
     let kept = settings.words(fleetd_infra::localread::KEY);
     let served = settings.words(fleetd_infra::localread::SERVED_KEY);
+    let repair: BTreeSet<String> = rows.iter().filter(|r| token_gist(&r.gist)).filter_map(|r| r.records.first().cloned()).collect();
+    let repair_ids = repair.clone();
     let mut pending = std::mem::take(&mut cur.pending);
-    let mut asked = 0;
+    for rid in repair {
+        if !pending.contains(&rid) { pending.push(rid); }
+    }
+    // `back` holds the words that got no judgement: they go behind the rest, and none is asked twice in one pass.
+    let (mut asked, mut read, mut back, mut fault) = (0, 0, Vec::new(), "");
     while asked < ASK_PER_PASS && !pending.is_empty() {
         let rid = pending.remove(0);
+        if gone(&rid) {
+            continue;
+        }
         asked += 1;
         let word = match word_of(&record, &rid) {
             Some(w) => w,
             // The row went away while this pass read: nothing is filed for it, and it is not asked again.
             None => continue,
         };
-        let open_gists: Vec<(String, String)> = rows.iter().filter(|r| !r.gist.is_empty()).map(|r| (r.id.clone(), r.gist.clone())).collect();
+        // A repaired row that somebody gave a task or evidence stays: its word is asked for its own gist only, since
+        // "same as another" would drop the row and the task, state and evidence with it. A token gist tells no reader
+        // anything, so it is not offered as an ask to be the same as.
+        let stays = repair_ids.contains(&rid)
+            && rows.iter().any(|r| !(r.task.is_empty() && r.evidence.is_empty()) && r.records.iter().any(|x| joins(x, &rid)));
+        let open_gists: Vec<(String, String)> = rows
+            .iter()
+            .filter(|r| !stays && !r.gist.is_empty() && !token_gist(&r.gist))
+            .map(|r| (r.id.clone(), r.gist.clone()))
+            .collect();
         let local_only = keeps_local(&kept, state_root, &word.seat);
-        let verdict = match judge(global, state_root, &routes, &served, local_only, &open_gists, &word.text, ask) {
+        let hit = card_hit(global, &word.id, word.place.as_ref());
+        let question = hit.as_ref().map(|(_, title)| title.as_str());
+        let verdict = match judge(global, state_root, &routes, &served, local_only, &open_gists, &word.text, question, ask) {
             Ok(v) => v,
-            Err(why) => {
-                // No route or no answer: the word is not answered, and the next pass asks again.
-                pending.push(rid.clone());
-                got.lines.push(format!("{STEP}: {rid} got no answer: {why}"));
-                break;
+            Err(unread) => {
+                got.lines.push(format!("{STEP}: {rid} got no answer: {}", unread.why));
+                back.push(rid);
+                fault = unread.kind;
+                if unread.stop { break } else { continue }
             }
         };
+        read += 1;
         if verdict.gist.is_none() {
+            // A repair word the reader says is the same as another ask MOVES to that row, and the token row goes:
+            // the word was filed there by mistake, so it is not filed a second time beside it, and the moved word
+            // is no new speech, so it does not take a waits row back to work.
+            let moved = repair_ids.contains(&rid) && !verdict.id.is_empty();
+            if moved {
+                if let Some(j) = rows.iter().position(|r| r.id != verdict.id && r.records.iter().any(|x| joins(x, &rid))) {
+                    rows[j].records.retain(|x| !joins(x, &rid));
+                    if rows[j].records.is_empty() { rows.remove(j); } else { rows[j].id = ask_id(&rows[j].records); }
+                }
+            }
             if let Some(i) = rows.iter().position(|r| !verdict.id.is_empty() && r.id == verdict.id) {
                 if !rows[i].records.iter().any(|r| joins(r, &rid)) {
                     rows[i].records.push(rid.clone());
                     rows[i].id = ask_id(&rows[i].records);
                     rows[i].ts = now;
-                    // He spoke on it again, so it no longer waits for him.
-                    if rows[i].state == "waits" { rows[i].state = "work".to_string(); }
+                    if rows[i].state == "waits" && !moved { rows[i].state = "work".to_string(); }
+                    if rows[i].card.is_empty() {
+                        if let Some((id, _)) = &hit { rows[i].card = id.clone(); }
+                    }
                     got.joined += 1;
                 }
             }
             continue; // a remark, or a word that is the same as an ask already there.
         }
         let gist = verdict.gist.clone().unwrap_or_default();
+        if let Some(i) = rows.iter().position(|r| r.records.iter().any(|x| joins(x, &rid))) {
+            rows[i].gist = gist;
+            rows[i].by = verdict.by;
+            rows[i].ts = now;
+            got.registed += 1;
+            continue;
+        }
         rows.push(Row {
             v: V,
             id: ask_id(std::slice::from_ref(&rid)),
@@ -607,8 +760,13 @@ pub fn follow_at(global: &Path, state_root: &Path, now: f64, apply: bool, settin
             missing: String::new(),
             by: verdict.by,
             ts: now,
+            card: hit.map(|(id, _)| id).unwrap_or_default(),
         });
         got.added += 1;
+    }
+    pending.append(&mut back);
+    if read == 0 && !fault.is_empty() {
+        got.unread = Some(format!("{} of his words waited and none was read: {fault}", pending.len()));
     }
     cur.pending = pending;
     save_cursor(global, &cur);
@@ -630,6 +788,47 @@ pub fn restate(global: &Path, rows: &mut [Row], now: f64) -> usize {
     stand(rows, &tasks, &wanted, now)
 }
 
+/// A session's words it marks answered (true) or not, by record id: handed in by the program above, which links the crate
+/// that keeps the mark.
+pub type AnsweredFn = dyn Fn(&Path, &str) -> BTreeMap<String, bool> + Send + Sync;
+
+/// A row no task holds stands as `answered` while every word of it was answered in the session that heard it, and as
+/// `nobody` while one was not. A row with a word nothing can say that of stays as it is.
+fn answer(global: &Path, rows: &mut [Row], said: &AnsweredFn, now: f64) -> usize {
+    let free = |r: &Row| r.task.is_empty() && matches!(r.state.as_str(), "nobody" | "answered");
+    if !rows.iter().any(free) {
+        return 0;
+    }
+    let Ok(bytes) = fleetd_infra::fs::read_regular(&record_path(global, None, None)) else { return 0 };
+    // By the first eight characters of a record id: the whole id, and the session that heard it.
+    let heard: BTreeMap<String, (String, String)> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|w| Some((w["id"].as_str()?.get(..JOIN_PREFIX)?.to_string(), (w["id"].as_str()?.to_string(), w["session"].as_str()?.to_string()))))
+        .collect();
+    let mut read: BTreeMap<&str, BTreeMap<String, bool>> = BTreeMap::new();
+    let mut changed = 0;
+    for row in rows.iter_mut().filter(|r| free(r)) {
+        let marks: Vec<Option<bool>> = row.records.iter().map(|r| {
+            let (id, session) = heard.get(r.get(..JOIN_PREFIX)?)?;
+            read.entry(session).or_insert_with(|| said(global, session)).get(id).copied()
+        }).collect();
+        let state = if marks.contains(&Some(false)) {
+            "nobody"
+        } else if !marks.is_empty() && marks.iter().all(|m| *m == Some(true)) {
+            "answered"
+        } else {
+            continue;
+        };
+        if row.state != state {
+            row.state = state.to_string();
+            row.ts = now;
+            changed += 1;
+        }
+    }
+    changed
+}
+
 /// The records of `wanted` a task row names, by their first eight characters. Each task is written out once.
 fn names(t: &Map<String, Value>, wanted: &BTreeSet<String>) -> BTreeSet<String> {
     let text = serde_json::to_string(t).unwrap_or_default();
@@ -641,28 +840,46 @@ fn abandoned(t: &Map<String, Value>) -> bool {
 }
 
 /// Whether somebody judged this row and gave it no task.
-fn judged(row: &Row) -> bool { row.task.is_empty() && !matches!(row.state.as_str(), "nobody" | "work") }
+fn judged(row: &Row) -> bool { row.task.is_empty() && !matches!(row.state.as_str(), "nobody" | "work" | "answered") }
 
 fn stand(rows: &mut [Row], tasks: &[Value], wanted: &BTreeSet<String>, now: f64) -> usize {
     let mut by_id: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut by_ev: BTreeMap<String, String> = BTreeMap::new();
     let mut by_record: BTreeMap<String, String> = BTreeMap::new();
+    let mut given_up: BTreeSet<String> = BTreeSet::new();
     for value in tasks {
         let Some(t) = value.as_object() else { continue };
         let id = record::s(t, "id").to_string();
+        if abandoned(t) {
+            given_up.insert(id);
+            continue;
+        }
         let open = !record::closed(t);
         let seen = t.get("comments").and_then(Value::as_array).into_iter().flatten()
             .any(|c| ["text", "body"].iter().any(|k| c[*k].as_str().is_some_and(|s| s.trim_start().starts_with("SEEN"))));
         let state = if open && fleetd_infra::owner_wait::marked_waits_on_owner(value) { "waits" } else if open { "work" }
-            else if abandoned(t) { "nobody" } else if seen { "works" } else { "built" };
+            else if seen { "works" } else { "built" };
+        // Where the task gives the row its state, the evidence is the task's own, so an old sentence cannot stand beside a new state.
+        let sha = t.get("closed_commit").and_then(Value::as_object).and_then(|o| o.get("sha")).and_then(Value::as_str).unwrap_or("");
+        let ev = if open { format!("{id}, open") } else if sha.is_empty() { format!("{id}, ended") } else { format!("{id}, ended {sha}") };
         for r in names(t, wanted) {
             if open || !by_record.contains_key(&r) {
                 by_record.insert(r, id.clone());
             }
         }
-        by_id.insert(id, state);
+        by_id.insert(id.clone(), state);
+        by_ev.insert(id, ev);
     }
     let mut changed = 0;
     for row in rows.iter_mut().filter(|row| !judged(row)) {
+        // A row whose task was given up is judged like one without a task.
+        if given_up.contains(&row.task) {
+            row.task.clear();
+            row.evidence.clear();
+            row.state = "nobody".to_string();
+            row.ts = now;
+            changed += 1;
+        }
         let task = if row.task.is_empty() {
             row.records.iter().find_map(|r| by_record.get(r.get(..JOIN_PREFIX)?)).cloned()
         } else {
@@ -671,9 +888,11 @@ fn stand(rows: &mut [Row], tasks: &[Value], wanted: &BTreeSet<String>, now: f64)
         let Some((task, state)) = task.and_then(|t| { let s = *by_id.get(&t)?; Some((t, s)) }) else { continue };
         // A closed task without a SEEN line does not take back what somebody saw working.
         let state = if state == "built" && row.state == "works" { "works" } else { state };
-        if row.task != task || row.state != state {
+        let ev = by_ev.get(&task).map(String::as_str).unwrap_or("");
+        if row.task != task || row.state != state || row.evidence != ev {
             row.task = task;
             row.state = state.to_string();
+            row.evidence = ev.to_string();
             row.ts = now;
             changed += 1;
         }
@@ -681,13 +900,23 @@ fn stand(rows: &mut [Row], tasks: &[Value], wanted: &BTreeSet<String>, now: f64)
     changed
 }
 
-/// One pass: seed the file when it holds nothing, then read the record past the cursor, then set each row's state from
-/// its task. `apply` is false for a dry look, which reads and tells and writes nothing.
-pub fn run(global: &Path, now: f64, apply: bool, settings: &crate::settings::Settings, ask: &AskRouteFn) -> Got {
-    run_at(global, &global.join("fleetd-front"), now, apply, settings, ask)
+fn backfill_cards(global: &Path, rows: &mut [Row]) {
+    let record = record_path(global, None, None);
+    for row in rows.iter_mut().filter(|r| r.card.is_empty()) {
+        for rid in &row.records {
+            let Some(word) = word_of(&record, rid) else { continue };
+            if let Some((id, _)) = card_hit(global, &word.id, word.place.as_ref()) {
+                row.card = id;
+                break;
+            }
+        }
+    }
 }
 
-pub fn run_at(global: &Path, state_root: &Path, now: f64, apply: bool, settings: &crate::settings::Settings, ask: &AskRouteFn) -> Got {
+/// One pass: seed the file when it holds nothing, then read the record past the cursor, then set each row's state from
+/// its task, or from whether its word was answered (`said`). `apply` is false for a dry look, which reads and tells and
+/// writes nothing.
+pub fn run_at(global: &Path, state_root: &Path, now: f64, apply: bool, settings: &crate::settings::Settings, ask: &AskRouteFn, said: Option<&AnsweredFn>) -> Got {
     let mut seed_lines = Vec::new();
     if apply && read(global).is_empty() {
         match seed(global, now) {
@@ -708,6 +937,12 @@ pub fn run_at(global: &Path, state_root: &Path, now: f64, apply: bool, settings:
     let changed = restate(global, &mut rows, now);
     got.restated = changed;
     if apply {
+        if let Some(said) = said {
+            got.restated += answer(global, &mut rows, said, now);
+        }
+        backfill_cards(global, &mut rows);
+    }
+    if apply {
         if let Some(Err(why)) = (!rows.is_empty()).then(|| write(global, &rows)) {
             got.errors += 1;
             got.lines.push(why);
@@ -716,11 +951,11 @@ pub fn run_at(global: &Path, state_root: &Path, now: f64, apply: bool, settings:
         got.lines.push(format!("{STEP}: report only; `fleet gc --step {STEP} --apply` writes the file"));
     }
     got.rows = rows;
-    got.lines.insert(0, format!("{STEP}: {} rows, {} new asks, {} joined, {} restated", got.rows.len(), got.added, got.joined, got.restated));
+    got.lines.insert(0, format!("{STEP}: {} rows, {} new asks, {} joined, {} restated, {} registed", got.rows.len(), got.added, got.joined, got.restated, got.registed));
     got
 }
 
-/// The count the page must match: the rows the file holds, by the six words.
+/// The count the page must match: the rows the file holds, by the seven words.
 pub fn census(rows: &[Row]) -> Vec<(String, usize)> {
     STATES.iter().map(|s| (s.to_string(), rows.iter().filter(|r| r.state == *s).count())).collect()
 }
@@ -735,7 +970,7 @@ mod tests {
     fn row(records: &[&str], state: &str, task: &str) -> Row {
         let records: Vec<String> = records.iter().map(|r| r.to_string()).collect();
         Row { v: V, id: ask_id(&records), at: "2026-12-23T10:00:00Z".into(), records, project: String::new(), seat: String::new(), gist: "mend the gate".into(),
-            state: state.into(), task: task.into(), evidence: String::new(), missing: String::new(), by: "a census".into(), ts: 1.0 }
+            state: state.into(), task: task.into(), evidence: String::new(), missing: String::new(), by: "a census".into(), ts: 1.0, card: String::new() }
     }
 
     // danger: secret: a file filled by hand has no cursor; every word he ever wrote would go to a model of another house.
@@ -750,9 +985,10 @@ mod tests {
         follow(&global, 2.0, true, &crate::settings::Settings::default(), &no_reader);
         let cur = load_cursor(&global);
         assert!(cur.pending.is_empty() && !cur.from.is_empty() && cur.offset > 0, "{cur:?}");
-        // The next word, written after the clock began, does wait for a reader; no route is set, so it is asked again.
         use std::io::Write as _;
+        std::fs::write(fleetd_infra::ownerwords::withdrawn_path(&record), format!("{}\n", json!({"act": "withdraw", "id": "dddddddd-1"}))).unwrap();
         let mut more = std::fs::OpenOptions::new().append(true).open(&record).unwrap();
+        writeln!(more, "{}", json!({"id": "dddddddd-1", "at": "2999-01-01T00:00:00Z", "text": "withdrawn"})).unwrap();
         writeln!(more, "{}", json!({"id": "cccccccc-1", "at": "2999-01-01T00:00:00Z", "text": "new"})).unwrap();
         follow(&global, 3.0, true, &crate::settings::Settings::default(), &no_reader);
         assert_eq!(load_cursor(&global).pending, ["cccccccc-1"]);
@@ -768,15 +1004,132 @@ mod tests {
         ];
         let tasks = vec![
             json!({"id": "task/1", "state": "open", "labels": ["waits:owner"], "next": "his word, record aaaaaaa1 and aaaaaaa4"}),
-            json!({"id": "task/2", "state": "done"}),
+            json!({"id": "task/2", "state": "done", "closed_commit": {"sha": "abcd1234abcd"}}),
             json!({"id": "task/3", "state": "done", "comments": [{"text": "SEEN: I ran it"}]}),
             json!({"id": "task/5", "state": "done"}),
+            json!({"id": "task/6", "state": "abandoned"}),
         ];
         let wanted = ["aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa5"].map(String::from).into();
-        assert_eq!(stand(&mut rows, &tasks, &wanted, 2.0), 3);
+        assert_eq!(stand(&mut rows, &tasks, &wanted, 2.0), 4);
         let states: Vec<&str> = rows.iter().map(|r| r.state.as_str()).collect();
         assert_eq!(states, ["waits", "built", "works", "works", "works"]);
         assert_eq!(rows[0].task, "task/1");
+        // Where the task gives the row its state, the evidence is the task's own, so an old sentence cannot stand beside a new state.
+        assert_eq!(rows[0].evidence, "task/1, open");
+        assert_eq!(rows[1].evidence, "task/2, ended abcd1234abcd");
+        // A row whose task was given up is judged like one without a task.
+        let mut given_up = vec![row(&["aaaaaaa6-0000"], "work", "task/6")];
+        stand(&mut given_up, &tasks, &wanted, 3.0);
+        assert_eq!((given_up[0].state.as_str(), given_up[0].task.as_str()), ("nobody", ""));
+    }
+
+    // danger: lost-data: a yes of his on a card must become an ask with a state.
+    #[test]
+    fn his_yes_on_a_card_is_asked_about_with_the_cards_title() {
+        let global = std::env::temp_dir().join(format!("his-asks-card-{}", std::process::id())).join("_global");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let record = record_path(&global, None, None);
+        std::fs::write(&record, format!("{}\n", json!({"id": "bbbbbbbb-1", "at": "2999-01-01T00:00:00Z",
+            "speaker_by": "device", "place": {"room": "dm-demo-lead-a5c83081", "record": "fa9ecfbb404f"}, "text": "do it"}))).unwrap();
+        // The card the word answers: an ask whose `delivered_ref` is the chat row of his word's place.
+        std::fs::write(global.join(ASKS_LEDGER), format!("{}\n", json!({"id": "1daa594c", "status": "open", "source": "demo-lead",
+            "title": "Call our machine and hear yourself, when parked", "delivered_ref": "fa9ecfbb404f"}))).unwrap();
+        // A route, or no word is judged; the reader answers "ask" only when the card's title is in the prompt.
+        std::fs::write(global.join("settings.json"), json!({ JUDGE_KEY: ["local:a"] }).to_string()).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let title = "Call our machine and hear yourself, when parked".to_string();
+        let reader = move |_: &Path, _: &Path, _: &str, prompt: &str| -> Result<String, String> {
+            if prompt.contains(&title) { Ok("ask call the machine and hear himself when parked".into()) } else { Ok("remark".into()) }
+        };
+        let got = follow(&global, 2.0, true, &settings, &reader);
+        assert_eq!(got.added, 1, "his yes became no ask: {}", got.lines.join("\n"));
+        let row = got.rows.iter().find(|r| r.records.iter().any(|rec| rec == "bbbbbbbb-1")).expect("the ask is filed");
+        assert_eq!(row.gist, "call the machine and hear himself when parked");
+        assert_eq!(row.card, "1daa594c", "the card id did not join the ask: {row:?}");
+        // His words stay in the file's gist alone: the record's row is never written into the file.
+        assert!(!row.to_value().to_string().contains("do it"), "his words left the file: {row:?}");
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    /// A decision card keeps his seat in `asker`, with no `seat` or `source`, and joins by `words_record` alone: the
+    /// record row's own id, with no `delivered_ref` to fall back on. Both halves of that are what this proves.
+    #[test]
+    fn a_decision_card_with_asker_and_words_record_only_joins_by_the_word_id() {
+        let global = std::env::temp_dir().join(format!("his-asks-decision-{}", std::process::id())).join("_global");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let record = record_path(&global, None, None);
+        std::fs::write(&record, format!("{}\n", json!({"id": "bbbbbbbb-1", "at": "2999-01-01T00:00:00Z",
+            "speaker_by": "device", "place": {"room": "dm-demo-lead-a5c83081", "record": "fa9ecfbb404f"}, "text": "do it"}))).unwrap();
+        // No `delivered_ref`: only `words_record`, which is the word's own id.
+        std::fs::write(global.join(DECISIONS_LEDGER), format!("{}\n", json!({"id": "ccee2211", "status": "open",
+            "asker": "demo-lead", "title": "Shall we spend the money, yes or no", "words_record": "bbbbbbbb-1"}))).unwrap();
+        std::fs::write(global.join("settings.json"), json!({ JUDGE_KEY: ["local:a"] }).to_string()).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let title = "Shall we spend the money, yes or no".to_string();
+        let reader = move |_: &Path, _: &Path, _: &str, prompt: &str| -> Result<String, String> {
+            if prompt.contains(&title) { Ok("ask spend the money".into()) } else { Ok("remark".into()) }
+        };
+        let got = follow(&global, 2.0, true, &settings, &reader);
+        let row = got.rows.iter().find(|r| r.records.iter().any(|rec| rec == "bbbbbbbb-1")).expect("the ask is filed");
+        assert_eq!(row.card, "ccee2211", "the decision card joined no ask: {row:?}");
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_answered_word_with_no_task_is_answered_until_one_stands_unanswered() {
+        let global = std::env::temp_dir().join(format!("his-asks-answered-{}", std::process::id())).join("_global");
+        std::fs::create_dir_all(record_path(&global, None, None).parent().unwrap()).unwrap();
+        let word = |id: &str| format!("{}\n", json!({"id": id, "session": "s1"}));
+        std::fs::write(record_path(&global, None, None), [word("aaaaaaa1-0000"), word("aaaaaaa2-0000")].concat()).unwrap();
+        let said = |_: &Path, session: &str| -> BTreeMap<String, bool> {
+            assert_eq!(session, "s1");
+            [("aaaaaaa1-0000".to_string(), true), ("aaaaaaa2-0000".to_string(), false)].into()
+        };
+        // Rows hold a whole id or the census's first eight characters.
+        let mut rows = vec![
+            row(&["aaaaaaa1"], "nobody", ""), row(&["aaaaaaa2-0000"], "answered", ""), row(&["aaaaaaa1-0000", "aaaaaaa2-0000"], "nobody", ""),
+            row(&["bbbbbbb1-0000"], "answered", ""), row(&["aaaaaaa1-0000"], "work", ""), row(&["aaaaaaa1-0000"], "nobody", "task/1"),
+        ];
+        assert_eq!(answer(&global, &mut rows, &said, 2.0), 2);
+        let states: Vec<&str> = rows.iter().map(|r| r.state.as_str()).collect();
+        assert_eq!(states, ["answered", "nobody", "nobody", "answered", "work", "nobody"]);
+        // A task that names the record still takes an answered row.
+        let tasks = [json!({"id": "task/1", "state": "open", "next": "record aaaaaaa1"})];
+        assert_eq!(stand(&mut rows[..1], &tasks, &["aaaaaaa1".to_string()].into(), 3.0), 1);
+        assert_eq!(rows[0].state, "work");
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    // danger: reached-people: one answer of no known shape stopped the whole queue, the step read "ok", and his new asks
+    // never reached his page with nobody told.
+    #[test]
+    fn a_wrong_shape_passes_on_a_dead_route_stops_and_a_pass_that_read_nothing_says_so() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let root = std::env::temp_dir().join(format!("his-asks-queue-{}", std::process::id()));
+        let run = |tag: &str, answer: fn(&str) -> Result<String, String>| {
+            let global = root.join(tag).join("_global");
+            std::fs::create_dir_all(global.join(".state")).unwrap();
+            let words = ["one", "two", "six"].map(|w| format!("{}\n", json!({"id": w, "at": "2999-01-01T00:00:00Z", "text": w}))).concat();
+            std::fs::write(record_path(&global, None, None), words).unwrap();
+            std::fs::write(global.join("settings.json"), json!({JUDGE_KEY: ["local:a"]}).to_string()).unwrap();
+            let mut home = crate::gc_loop::GcHome::under(&global, &global.join("front/chat"), &global.join("front"));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            home.ask_route = Some(Arc::new(move |_, _, _, prompt| { count.fetch_add(1, Ordering::SeqCst); answer(prompt) }));
+            let out = home.run_pass(&[STEP.to_string()], true, false, None, &Default::default()).remove(0);
+            (calls.load(Ordering::SeqCst), load_cursor(&global).pending, read(&global).len(), out.error.unwrap_or_default())
+        };
+        let (calls, waits, rows, why) = run("one-odd", |p| Ok(if p.ends_with("one") { "UNSHAPED" } else { "Ask: mend it" }.into()));
+        assert_eq!((calls, waits, rows, why.as_str()), (3, vec!["one".to_string()], 2, ""));
+        let (calls, waits, _, why) = run("dead", |_| Err("down".into()));
+        assert_eq!((calls, waits), (1, ["two", "six", "one"].map(String::from).to_vec()));
+        assert!(why.contains("none was read: the route gave no answer"), "{why}");
+        let (calls, waits, _, why) = run("all-odd", |_| Ok("UNSHAPED".into()));
+        assert_eq!((calls, waits.len()), (3, 3), "no word is asked twice in one pass");
+        assert!(why.contains("none was read") && !why.contains("UNSHAPED"), "{why}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -816,13 +1169,90 @@ mod tests {
         // Route fallback: a skipped or failing route falls through to the next route in order without invoking skipped ones.
         let mut called = Vec::new();
         let routes = vec!["hosted:a".into(), "local:b".into(), "local:c".into()];
-        let judged = judge_with(&routes, &[], "please fix", |r| r.starts_with("local:"), |r, _| {
+        let judged = judge_with(&routes, &[], "please fix", None, |r| r.starts_with("local:"), |r, _| {
             called.push(r.to_string());
             if r == "local:b" { Err("down".into()) } else { Ok("ask fix the gate".into()) }
         }).expect("fallback route answers");
         assert_eq!(called, ["local:b", "local:c"]);
         assert_eq!(judged.gist.as_deref(), Some("fix the gate"));
         assert_eq!(judged.by, "local:c");
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_bare_token_is_no_answer_and_a_token_gist_is_replaced_in_place() {
+        // The reader that answers `ask <token>` gets no answer: the word waits for the next route, never a token gist.
+        let judged = judge_with(&["local:a".into()], &[], "fix the ledger", None, |_| true, |_, _| Ok("ask 799fefd4cb83".into()));
+        assert!(judged.is_err(), "a bare token must not stand as a gist: {judged:?}");
+        let judged = judge_with(&["local:a".into()], &[], "fix the ledger", None, |_| true, |_, _| Ok("ask mend the ledger status".into()));
+        assert_eq!(judged.expect("a real gist answers").gist.as_deref(), Some("mend the ledger status"));
+
+        // A row already filed with a token gist goes back to the reader, and the gist is replaced in place: the ask
+        // is never filed a second time beside it (no ask twice).
+        let global = std::env::temp_dir().join(format!("his-asks-token-{}", std::process::id())).join("_global");
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::write(&record, format!("{}\n", json!({"id": "eeeeeeee-1", "at": "2026-01-01T10:00:00Z", "text": "and the ledger?"}))).unwrap();
+        std::fs::write(global.join("settings.json"), json!({JUDGE_KEY: ["local:x"]}).to_string()).unwrap();
+        let mut filed = row(&["eeeeeeee-1"], "nobody", "");
+        filed.gist = "799fefd4cb83".into();
+        write(&global, &[filed]).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let got = follow(&global, 2.0, true, &settings, &|_, _, _, _| Ok("ask and the ledger stands clean".into()));
+        assert_eq!(got.rows.len(), 1, "the ask must stand once, never twice: {:?}", got.rows);
+        assert_eq!(got.rows[0].gist, "and the ledger stands clean", "the token gist was not replaced: {:?}", got.rows[0]);
+        assert_eq!(load_cursor(&global).pending, Vec::<String>::new(), "the word must leave the queue once answered");
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+
+        // fleet-demowb-claude-32's reading: on a repair pass a "same OTHER" answer must MOVE the word to that row and drop
+        // the token row, filing no second row and taking the waits row's state back.
+        let global = std::env::temp_dir().join(format!("his-asks-token-move-{}", std::process::id())).join("_global");
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::write(&record, format!("{}\n", json!({"id": "eeeeeeee-1", "at": "2026-01-01T10:00:00Z", "text": "and the ledger?"}))).unwrap();
+        std::fs::write(global.join("settings.json"), json!({JUDGE_KEY: ["local:x"]}).to_string()).unwrap();
+        let mut token = row(&["eeeeeeee-1"], "nobody", "");
+        token.gist = "799fefd4cb83".into();
+        let mut other = row(&["ffffffff-1"], "waits", "");
+        other.gist = "the ledger stands clean".into();
+        let other_id = other.id.clone();
+        write(&global, &[token, other]).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        let oid = other_id.clone();
+        let got = follow(&global, 2.0, true, &settings, &move |_, _, _, _| Ok(format!("same {oid}")));
+        assert_eq!(got.rows.len(), 1, "the moved word must not stand in a second row: {:?}", got.rows);
+        // The moved word leaves the token row behind: one ask stands, carrying both records, still waits.
+        let row = got.rows.iter().find(|r| r.records.iter().any(|x| x == "eeeeeeee-1")).expect("the ask stands");
+        assert!(row.records.iter().any(|x| x == "ffffffff-1"), "the word did not move to the other ask: {row:?}");
+        assert_eq!(row.gist, "the ledger stands clean", "the moved word changed the other ask's gist: {row:?}");
+        assert_eq!(row.state, "waits", "a moved word is no new speech: {row:?}");
+        std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_token_row_with_a_task_keeps_its_row_whatever_the_reader_says() {
+        let global = std::env::temp_dir().join(format!("his-asks-token-task-{}", std::process::id())).join("_global");
+        let record = record_path(&global, None, None);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::write(&record, format!("{}\n", json!({"id": "eeeeeeee-1", "at": "2026-01-01T10:00:00Z", "text": "and the ledger?"}))).unwrap();
+        std::fs::write(global.join("settings.json"), json!({JUDGE_KEY: ["local:x"]}).to_string()).unwrap();
+        let mut token = row(&["eeeeeeee-1"], "built", "task/7");
+        token.gist = "799fefd4cb83".into();
+        let mut other = row(&["ffffffff-1"], "waits", "");
+        other.gist = "the ledger stands clean".into();
+        let oid = other.id.clone();
+        write(&global, &[token, other]).unwrap();
+        let settings = crate::settings::Settings::load(&global);
+        // The reader says "same" whenever another ask is offered to it, and the gist when none is.
+        let got = follow(&global, 2.0, true, &settings, &move |_, _, _, prompt| {
+            Ok(if prompt.contains(&oid) { format!("same {oid}") } else { "ask mend the ledger status".into() })
+        });
+        assert_eq!(got.rows.len(), 2, "a row with a task was dropped: {:?}", got.rows);
+        let row = got.rows.iter().find(|r| r.records.iter().any(|x| x == "eeeeeeee-1")).expect("the ask stands");
+        assert_eq!((row.gist.as_str(), row.state.as_str(), row.task.as_str()), ("mend the ledger status", "built", "task/7"), "{row:?}");
         std::fs::remove_dir_all(global.parent().unwrap()).unwrap();
     }
 }

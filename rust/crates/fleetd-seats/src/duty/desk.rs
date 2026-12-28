@@ -4,8 +4,7 @@
 
 use super::*;
 use crate::desk::{self, Ask, Said, State, When};
-use fleetd_infra::filecache::FileStamp;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Seconds one home's read for the daily telling may take, the same bound one git call takes elsewhere ([`crate::seattree`]).
@@ -18,7 +17,6 @@ const LOOK_AT_ONCE: usize = 2;
 /// How long a home with no changed file is left before the waker looks at it again, so one that falls behind between two
 /// releases is moved then too; a shorter [`WAIT_TELL_KEY`] wins.
 const CLEAN_RECHECK_S: f64 = 900.0;
-const LOOKS_CACHE_CAP: usize = 32;
 const GONE_CACHE_CAP: usize = 512;
 /// Cooldown before re-walking `/proc` for a seat already proven gone with an unchanged record (30 min vs 24 h daily tell).
 /// A record edit (`pid`/`session`/`worktree`) or live recorded `pid` invalidates immediately.
@@ -95,60 +93,9 @@ const LOOKS: &str = ".state/desk-looks.json";
 /// How long a home that a process holds is left before it is looked at again.
 pub(super) const HELD_S: f64 = 300.0;
 
-type LooksEntry = (PathBuf, FileStamp, Arc<Map<String, Value>>);
-
-static LOOKS_CACHE: OnceLock<Mutex<Vec<LooksEntry>>> = OnceLock::new();
-
-fn looks_cache() -> &'static Mutex<Vec<LooksEntry>> {
-    LOOKS_CACHE.get_or_init(|| {
-        fleetd_infra::heap::register(|| {
-            let held = LOOKS_CACHE.get()?.lock().ok()?;
-            let bytes: u64 = held
-                .iter()
-                .map(|(p, _, m)| (p.as_os_str().len() + m.len() * 64 + 128) as u64)
-                .sum();
-            Some(vec![fleetd_infra::heap::Reading::new(
-                "seats.desk.looks",
-                "fleetd-seats/src/duty/desk.rs:LOOKS_CACHE",
-                "stat-keyed .state/desk-looks.json cache",
-            )
-            .bound(LOOKS_CACHE_CAP)
-            .entries(held.len())
-            .bytes(bytes)])
-        });
-        Mutex::new(Vec::new())
-    })
-}
-
-fn evict_looks(path: &Path) {
-    if let Some(cache) = LOOKS_CACHE.get() {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
-    }
-}
-
-fn read_looks_uncached(path: &Path) -> Map<String, Value> {
+fn looks(global_dir: &Path) -> Map<String, Value> {
     // fail-open-allow: a list that does not read owes nothing: the next flip writes it whole, and every start looks itself
-    fleetd_infra::fs::read_regular(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-}
-
-fn looks(global_dir: &Path) -> Arc<Map<String, Value>> {
-    let path = global_dir.join(LOOKS);
-    let Some(stamp) = FileStamp::of_file(&path) else {
-        evict_looks(&path);
-        return Arc::new(Map::new());
-    };
-    let cache = looks_cache();
-    if stamp.settled() {
-        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
-            fleetd_infra::filecache::touch(&mut held, pos);
-            return Arc::clone(&held.last().expect("non-empty").2);
-        }
-    }
-    let doc = Arc::new(read_looks_uncached(&path));
-    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-    fleetd_infra::filecache::hold_newest(&mut held, LOOKS_CACHE_CAP, (path, stamp, Arc::clone(&doc)), |a, b| a.0 == b.0);
-    doc
+    fleetd_infra::fs::read_regular(&global_dir.join(LOOKS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 struct DeskGoneEntry {
@@ -201,10 +148,9 @@ fn change_looks<T>(global_dir: &Path, change: impl FnOnce(&mut Map<String, Value
     let path = global_dir.join(LOOKS);
     std::fs::create_dir_all(path.parent()?).ok()?;
     let _one = fleetd_infra::fs::LockGuard::exclusive_until(&path.with_extension("lock"), Instant::now() + Duration::from_secs(5), Duration::from_millis(20)).ok()?;
-    let mut doc = read_looks_uncached(&path);
+    let mut doc = looks(global_dir);
     let answer = change(&mut doc);
     fleetd_infra::fs::replace_atomic(&path, Value::Object(doc).to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).ok()?;
-    evict_looks(&path);
     Some(answer)
 }
 
@@ -324,7 +270,7 @@ fn turn_over(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, census: 
     let settings = FileSettings { map: &map, state_root: &duty.state_root };
     let number = |key: &str| crate::host::Settings::number(&settings, key);
     let session = census.rows.iter().find(|r| r.seat.as_deref() == Some(seat) && !r.child).and_then(|r| r.session.as_deref()).or_else(|| record.get("session").and_then(Value::as_str));
-    let bars = number(crate::gather::keys::TRANSCRIPT_TAIL_BYTES).map(|tail| crate::working::Bars { write_s: number(crate::working::WORKING_WRITE_S).unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S), tail_bytes: tail as u64 });
+    let bars = number(crate::gather::keys::TRANSCRIPT_TAIL_BYTES).map(|tail| crate::working::Bars { write_s: crate::working::WORKING_WRITE_DEFAULT_S, tail_bytes: tail as u64 });
     if let (Some(session), Ok(bars)) = (session, bars) {
         if crate::gather::own_turn_over(&duty.global_dir, session, epoch(), record, bars) { return true; }
     }

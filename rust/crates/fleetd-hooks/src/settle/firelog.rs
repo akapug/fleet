@@ -161,16 +161,18 @@ pub(crate) fn record(env: &Env<'_>, turn: Turn<'_>) {
     }
 }
 
-/// `firelog._arm`: hold a turn's checked notes for its session, newest last, at most `inject.fire_check_sessions`.
-pub fn arm(env: &Env<'_>, session: &str, pending: Pending) {
+/// Sessions whose open did-it-help checks fleetd holds in memory at once.
+const FIRE_CHECK_SESSIONS: usize = 256;
+
+/// `firelog._arm`: hold a turn's checked notes for its session, newest last, at most [`FIRE_CHECK_SESSIONS`].
+pub fn arm(_env: &Env<'_>, session: &str, pending: Pending) {
     if session.is_empty() || pending.notes.is_empty() {
         return;
     }
-    let keep = setting(env, "inject.fire_check_sessions", 256) as usize;
     let mut table = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     table.retain(|(s, _)| s != session);
     table.push((session.to_string(), pending));
-    let over = table.len().saturating_sub(keep);
+    let over = table.len().saturating_sub(FIRE_CHECK_SESSIONS);
     table.drain(..over);
 }
 
@@ -229,7 +231,9 @@ pub fn followed(env: &Env<'_>, payload: &Map<String, Value>) {
     }
     let text = action_text(payload);
     let tool = text.split(':').next().unwrap_or("").to_string();
-    let window = setting(env, "inject.fire_check_calls", 5);
+    /// Number of subsequent tool calls checked after an injected whisper fires.
+    const FIRE_CHECK_CALLS: u64 = 5;
+    let window = FIRE_CHECK_CALLS;
     let (lines, path) = {
         let mut table = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         let Some(at) = table.iter().position(|(s, _)| *s == session) else {
@@ -262,9 +266,10 @@ pub fn followed(env: &Env<'_>, payload: &Map<String, Value>) {
     }
 }
 
-/// `firelog._append`: past `inject.fire_log_max` the log rotates to `.1` first; one append, 0600, no symlink follow.
-fn append(env: &Env<'_>, path: &Path, lines: &str) {
-    let limit = setting(env, "inject.fire_log_max", 4 * 1024 * 1024);
+/// `firelog._append`: past 4 MiB the log rotates to `.1` first; one append, 0600, no symlink follow.
+fn append(_env: &Env<'_>, path: &Path, lines: &str) {
+    const FIRE_LOG_MAX: u64 = 4 * 1024 * 1024;
+    let limit = FIRE_LOG_MAX;
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && meta.len() > limit => {

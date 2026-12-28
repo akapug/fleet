@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const MEMORY_KEY: &str = "compaction.fold_child_memory_bytes";
 /// Measured bytes of a fold's working set per byte of its source.
 pub const RATIO_KEY: &str = "compaction.fold_working_set_ratio";
-pub const TIMEOUT_KEY: &str = "compaction.fold_child_timeout_s";
+const CHILD_TIMEOUT_S: u64 = 1800;
 /// `compaction.fold_source_tail_bytes`: the tail window an over-bound fold reads instead of its whole source (0 keeps
 /// an over-bound source refused).
 pub const TAIL_WINDOW_KEY: &str = "compaction.fold_source_tail_bytes";
@@ -54,13 +54,7 @@ impl Limits {
         if !ratio.is_finite() || ratio <= 0.0 {
             return Err(format!("{RATIO_KEY} must be positive (got {ratio})"));
         }
-        let timeout = num(TIMEOUT_KEY)?;
-        let timeout = if timeout.is_finite() && timeout > 0.0 {
-            Duration::try_from_secs_f64(timeout)
-                .map_err(|_| format!("{TIMEOUT_KEY} is out of range for a duration (got {timeout})"))?
-        } else {
-            return Err(format!("{TIMEOUT_KEY} must be positive (got {timeout})"));
-        };
+        let timeout = Duration::from_secs(CHILD_TIMEOUT_S);
         let wait = num(RECEIPT_KEY)?;
         let receipt_wait = if wait.is_finite() && wait >= 0.0 {
             Duration::try_from_secs_f64(wait)
@@ -147,7 +141,7 @@ pub fn run_child(exe: Option<&Path>, job: &Value, limits: &Limits) -> Value {
         Err(err) => return unfinished(format!("the fold's child did not start: {err}")),
     };
     let Some(status) = got.status else {
-        return unfinished(format!("the fold's child ran past {TIMEOUT_KEY} ({} s) and was ended", limits.timeout.as_secs()));
+        return unfinished(format!("the fold's child ran past its {} s timeout and was ended", limits.timeout.as_secs()));
     };
     let err = got.err_text();
     if !status.success() {
@@ -487,7 +481,6 @@ mod hardening_tests {
         let mut m = BTreeMap::new();
         m.insert(MEMORY_KEY.to_owned(), json!(1024 * 1024));
         m.insert(RATIO_KEY.to_owned(), json!(2.0));
-        m.insert(TIMEOUT_KEY.to_owned(), json!(60.0));
         m.insert(RECEIPT_KEY.to_owned(), json!(5.0));
         m.insert(TAIL_WINDOW_KEY.to_owned(), json!(0));
         MapSettings(m)
@@ -570,10 +563,6 @@ mod hardening_tests {
 
     #[test]
     fn limits_read_and_admit_reject_overflow_and_non_finite_values() {
-        let mut huge_timeout = base_settings();
-        huge_timeout.0.insert(TIMEOUT_KEY.to_owned(), json!(1e30));
-        assert!(Limits::read(&huge_timeout).is_err(), "1e30 timeout must return Err, not panic");
-
         let mut huge_wait = base_settings();
         huge_wait.0.insert(RECEIPT_KEY.to_owned(), json!(1e30));
         assert!(Limits::read(&huge_wait).is_err(), "1e30 receipt_wait must return Err, not panic");

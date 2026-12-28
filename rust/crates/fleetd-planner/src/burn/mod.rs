@@ -18,6 +18,7 @@ mod runway;
 
 use accounts::*;
 use flags::*;
+pub(crate) use lines::declared_lines;
 use lines::*;
 use read::*;
 use runway::*;
@@ -255,16 +256,19 @@ fn setting_strings(s: &Settings, name: &str) -> Option<Vec<String>> {
     }
 }
 
+const OVERDUE_GRACE_S: f64 = 300.0;
+const WALLED_UNTIL_MAX_S: f64 = 21_600.0;
+
 impl BurnCfg {
     /// The settings this verb reads, or the first key that does not read as its type.
     fn load(settings: &Settings) -> Result<Self, String> {
         let need = |v: Option<String>, k: &str| v.ok_or_else(|| format!("setting {k} does not read"));
         let num = |k: &str| setting_f64(settings, k).ok_or_else(|| format!("setting {k} does not read"));
         let flag = |k: &str| setting_bool(settings, k).ok_or_else(|| format!("setting {k} does not read"));
-        let pass_unit = need(setting_str(settings, "burn.pass_unit"), "burn.pass_unit")?;
+        let pass_unit = "fleet-proxywatch";
         let cadence = setting_strings(settings, "timerhealth.cadence").unwrap_or_default();
         let interval_s = num("proxywatch.interval_s")? as i64;
-        let margin_s = num("proxywatch.cache_fresh_margin_s")? as i64;
+        let margin_s = crate::publisher::CACHE_FRESH_MARGIN_S as i64;
         let mut period_s = interval_s;
         for word in &cadence {
             if let Some((raw_stem, raw_span)) = word.split_once('=') {
@@ -280,19 +284,16 @@ impl BurnCfg {
             }
         }
         let raw_bonus = num("codexpace.bonus_tokens_per_credit")?;
-        let republish_lag_s = match (setting_f64(settings, "evenpace.refresh_slack_s"), setting_f64(settings, "paceloop.poll_s")) {
-            (Some(a), Some(b)) => (a + b).max(0.0),
-            _ => 0.0,
-        };
+        let republish_lag_s = (crate::publisher::REFRESH_SLACK_S + crate::publisher::PACELOOP_POLL_S).max(0.0);
         let zone_name = setting_str(settings, "clock.zone").unwrap_or_else(|| "UTC".to_owned());
         let zone_dir = setting_str(settings, "clock.zoneinfo_dir").unwrap_or_default();
         let clock_zone = Zone::load(Path::new(&zone_dir), &zone_name).unwrap_or_else(|_| Zone::utc());
         Ok(Self {
             max_age_s: period_s.saturating_mul(2).saturating_add(margin_s),
-            snapshot_name: need(setting_str(settings, "evenpace.snapshot_name"), "evenpace.snapshot_name")?,
+            snapshot_name: crate::publisher::SNAPSHOT_NAME.to_owned(),
             freeze_record_dir: need(setting_str(settings, "proxy.freeze_record_dir"), "proxy.freeze_record_dir")?,
             cgroup_root: need(setting_str(settings, "seat_availability.cgroup_root"), "seat_availability.cgroup_root")?,
-            overdue_grace_s: num("seat_availability.overdue_grace_s")?,
+            overdue_grace_s: OVERDUE_GRACE_S,
             bonus_tokens_per_credit: if raw_bonus > 0.0 { raw_bonus } else { 0.0 },
             clock_zone,
             dry_window: need(setting_str(settings, "poolfold.dry_window"), "poolfold.dry_window")?,
@@ -301,11 +302,11 @@ impl BurnCfg {
                 .ok_or("setting capacity_pool.account_classes does not read")?,
             wall_min_hours: num("capacity_pool.wall_min_hours")?,
             republish_lag_s,
-            walled_until_max_s: num("burnflags.walled_until_max_s")?,
-            change_dwell_s: setting_f64(settings, "burnflags.change_dwell_s").unwrap_or(1200.0).clamp(0.0, 86_400.0),
-            elapsed_lead_pct: setting_f64(settings, "burnflags.elapsed_lead_pct").unwrap_or(25.0).clamp(0.0, 100.0),
+            walled_until_max_s: WALLED_UNTIL_MAX_S,
+            change_dwell_s: 1200.0,
+            elapsed_lead_pct: 25.0,
             freeze_on_wall: flag("proxy.freeze_on_wall")?,
-            codex_pacing_exemption_until: setting_str(settings, "seat.codex_pacing_exemption_until"),
+            codex_pacing_exemption_until: Some("2026-10-31".to_owned()),
             native_history: need(setting_str(settings, "capacity.native_history"), "capacity.native_history")?,
             claude_homes: need(setting_str(settings, "quota.claude_homes"), "quota.claude_homes")?,
         })
@@ -613,6 +614,7 @@ fn serve_read(call: &Verb, args: &[String], fold: &Mutex<NativeFold>) -> Read {
     }
 
     let resets = resets_doc(&state_dir, &cfg, now);
+    let declared = declared_lines(call.state_root, &settings, now);
     let head = burn_head(pace(), now);
     let rc = if snap.is_some() { 0 } else { 3 };
     if as_json {
@@ -621,6 +623,9 @@ fn serve_read(call: &Verb, args: &[String], fold: &Mutex<NativeFold>) -> Read {
             _ => Vec::new(),
         };
         pairs.push((key("even_pace"), Py::Array(head.into_iter().map(|l| s(&l)).collect())));
+        if !declared.is_empty() {
+            pairs.push((key("declared"), Py::Array(declared.iter().map(|l| s(l.trim_start())).collect())));
+        }
         if matches!(resets.get("families"), Some(Py::Object(f)) if !f.is_empty()) {
             pairs.push((key("resets"), resets));
         }
@@ -628,7 +633,8 @@ fn serve_read(call: &Verb, args: &[String], fold: &Mutex<NativeFold>) -> Read {
         return Read::Answer(Answer { lines: text.lines().map(String::from).collect(), notes, rc });
     }
 
-    let mut lines = head;
+    let mut lines = declared;
+    lines.extend(head);
     let (blocks, names) = {
         let mut held = fold.lock().unwrap_or_else(|p| p.into_inner());
         let path = expand_tilde(&cfg.native_history);

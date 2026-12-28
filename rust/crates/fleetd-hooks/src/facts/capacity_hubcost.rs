@@ -1,4 +1,4 @@
-//! Hub-cost, capacity, stack, team, plan-pace, proxy, subagent-cap, and
+//! Hub-cost, capacity, stack, team, proxy, subagent-cap, and
 //! family-lanes fact readers.
 
 use fleetd_infra::filecache::FileStamp;
@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 use super::git::{find_checkout, git_common_dir};
 use super::{realpath, LiveFactContext, LiveReader};
 
-/// The hub-cost, capacity, stack, team, plan-pace, proxy, subagent-cap and family-lanes readers, by fact name
+/// The hub-cost, capacity, stack, team, proxy, subagent-cap and family-lanes readers, by fact name
 /// ([`super::live_reader`]).
 pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("hubcost.env", read_hubcost_env), ("hubcost.live_trap", read_hubcost_live_trap),
@@ -29,7 +29,7 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("hubcost.tree", read_hubcost_tree), ("hubcost.pa_search", read_hubcost_pa_search), ("hubcost.book_entries", read_hubcost_book_entries),
     ("hubcost.trap_env", read_hubcost_trap_env), ("hubcost.commands", read_hubcost_commands),
     ("hubcost.conf", read_hubcost_conf),
-    ("hubcost.host", read_hubcost_host), ("hubcost.node_needs", |_, _| Ok(Value::Bool(false))),
+    ("hubcost.host", read_hubcost_host),
     ("hubcost.trap", read_hubcost_trap),
     ("hubcost.sidechain", |c, _| Ok(Value::Bool(c.sidechain_agent().is_some()))),
     ("hubcost.unit_main_pids", read_hubcost_unit_main_pids),
@@ -44,13 +44,6 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("stack.phrase", read_stack_phrase), ("stack.layer_index", read_stack_layer_index),
     ("stack.named_layers", read_stack_named_layers), ("team.roles", read_team_roles),
     ("proxy.qualified_width_bound", read_qualified_width_bound),
-    ("planpace.pace", |c, _| Ok(fresh_planpace(c).and_then(|d| d.get("pace").cloned()).unwrap_or(Value::Null))),
-    ("planpace.reading", |c, _| fresh_planpace(c).and_then(|d| d.get("reading").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
-    ("planpace.line", |c, _| fresh_planpace(c).and_then(|d| d.get("line").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
-    ("planpace.summary", |c, _| fresh_planpace(c).and_then(|d| d.get("summary").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
-    ("planpace.tokens", |c, _| fresh_planpace(c).and_then(|d| d.get("tokens").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
-    ("planpace.error_pressure", |c, _| fresh_planpace(c).and_then(|d| d.get("error_pressure").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
-    // Duty 10's census (fleetd-planner census.rs) says whether a message wakes a finished helper; unwired, none is known to.
     ("subagents.resumes", |_, _| Ok(Value::Bool(false))), ("subagents.live", |_, _| Ok(unwired_census())), ("subagents.full", |_, _| Ok(Value::Null)),
     ("subagent_cap.qualification", |c, a| Ok(cap_fact(c, a, "qualification"))),
     ("subagent_cap.limit", |c, a| Ok(cap_fact(c, a, "limit"))),
@@ -99,12 +92,15 @@ fn nodes_has_hub(ctx: &LiveFactContext) -> Result<bool, &'static str> {
 }
 
 fn read_hubcost_env(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    let on = match ctx.settings.get("hub_compute.scope").and_then(Value::as_str) {
-        Some("everywhere") => true,
-        Some("hub") => match nodes_has_hub(ctx) { Ok(v) => v, Err(code) => return Ok(json!({ "not_moved": code })) },
-        _ => false,
+    let mut env = match ctx.settings.get("hub_compute.scope").and_then(Value::as_str) {
+        Some("everywhere") => json!({ "on_the_hub": true }),
+        Some("hub") => match nodes_has_hub(ctx) { Ok(v) => json!({ "on_the_hub": v }), Err(code) => json!({ "not_moved": code }) },
+        _ => json!({ "on_the_hub": false }),
     };
-    Ok(json!({ "on_the_hub": on }))
+    if !ctx.may_change_input {
+        env["as_typed"] = json!(true);
+    }
+    Ok(env)
 }
 
 fn read_hubcost_live_trap(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
@@ -988,16 +984,12 @@ fn read_team_roles(ctx: &LiveFactContext, args: &Value) -> Result<Value, String>
     Ok(Value::Object(roles))
 }
 
-/// What a plan-pace fact no duty was wired to serve says.
-const UNWIRED_PACE: &str = "duty 10's plan-pace facts are not wired into this rule host";
-
 fn unwired_census() -> Value {
     json!({ "live": null, "why": { "reader": "census", "what": "the live subagent census", "how": "duty 10's census is not wired into this rule host" }, "parts": {} })
 }
 
 const SNAP_ENABLED_KEY: &str = "bones.snapshot_publish.enabled";
 const SNAP_CADENCE_KEY: &str = "bones.snapshot_publish_s";
-const PLANPACE_TTL_S: f64 = 120.0;
 const CAP_TTL_S: f64 = 60.0;
 const CAP_SNAPSHOT_VERSION: i64 = 1;
 const CAP_SNAPSHOT_SETTINGS_KEYS: &[&str] = &[
@@ -1113,26 +1105,6 @@ fn read_snapshot_file(path: &Path) -> Option<Value> {
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(_) => None,
     }
-}
-
-fn fresh_planpace(ctx: &LiveFactContext) -> Option<Value> {
-    let path = ctx.global_dir.join(".state/rulehost/plan-pace-snapshot.json");
-    let published = crate::published::doc(&path);
-    let file_doc;
-    let doc: &Value = match published.as_ref() {
-        Some(p) => p,
-        None => {
-            file_doc = read_snapshot_file(&path)?;
-            &file_doc
-        }
-    };
-    let pub_at = doc.get("published_at").and_then(Value::as_f64)?;
-    let ttl = doc.get("ttl_s").and_then(Value::as_f64).unwrap_or(PLANPACE_TTL_S).max(PLANPACE_TTL_S);
-    if ctx.now_epoch > pub_at + ttl { return None; }
-    let stale_s = ctx.settings.get("planpace.reader_stale_s").and_then(Value::as_f64).unwrap_or(PLANPACE_TTL_S);
-    let held_at = doc.get("reading").and_then(|r| r.get("at")).and_then(Value::as_f64)?;
-    if ctx.now_epoch > held_at + stale_s { return None; }
-    Some(doc.clone())
 }
 
 fn cap_snapshot_seat(ctx: &LiveFactContext, args: &Value) -> Result<Map<String, Value>, &'static str> {
@@ -1280,32 +1252,9 @@ fn publish_enabled(global_dir: &Path, settings: &BTreeMap<String, Value>) -> boo
     settings.get(SNAP_ENABLED_KEY).and_then(Value::as_bool).unwrap_or(true)
 }
 
-// writes: fleet's own
 fn publish_rulehost_snapshots(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) {
     let dir = global_dir.join(".state/rulehost");
     if fs::create_dir_all(&dir).is_err() { return; }
-    let pace_path = dir.join("plan-pace-snapshot.json");
-    let prev = crate::published::doc(&pace_path)
-        .map(|arc| (*arc).clone())
-        .or_else(|| read_snapshot_file(&pace_path));
-    let get = |k: &str, d: Value| prev.as_ref().and_then(|v| v.get(k).cloned()).unwrap_or(d);
-    if prev.as_ref().and_then(|d| d.get("published_at")).and_then(Value::as_f64).is_none_or(|t| now >= t)
-        && prev.as_ref().and_then(|d| d.get("reading")).and_then(|r| r.get("at")).and_then(Value::as_f64).is_none_or(|t| now >= t)
-    {
-        let mut reading = prev.as_ref().and_then(|d| d.get("reading")).and_then(Value::as_object).cloned().unwrap_or_default();
-        reading.insert("at".into(), json!(now));
-        let doc = json!({
-            "published_at": now, "ttl_s": PLANPACE_TTL_S, "reading": Value::Object(reading),
-            "pace": get("pace", Value::Null), "line": get("line", json!("")), "summary": get("summary", json!({})),
-            "tokens": get("tokens", json!({})), "error_pressure": get("error_pressure", Value::Bool(false)),
-        });
-        if let Ok(bytes) = serde_json::to_vec(&doc) {
-            let _write = crate::published::write_guard();
-            if crate::settle::atomic_write_no_sync(&pace_path, &bytes, 0o600).is_ok() {
-                crate::published::note(&pace_path, doc);
-            }
-        }
-    }
     let cap_path = dir.join("subagent-cap-snapshot.json");
     let cap_pub_at = crate::published::doc(&cap_path)
         .and_then(|d| d.get("published_at").and_then(Value::as_f64))
@@ -1647,13 +1596,13 @@ mod snapshot_clock_shutdown_tests {
         let settings = BTreeMap::new();
         let enabled = publish_enabled(&root, &settings);
         assert!(enabled);
-        let pace = root.join(".state/rulehost/plan-pace-snapshot.json");
-        fs::remove_file(&pace).unwrap();
+        let snapshot = root.join(".state/rulehost/subagent-cap-snapshot.json");
+        fs::remove_file(&snapshot).unwrap();
         let start = Instant::now();
         let deadline = clock.seal(start + Duration::from_millis(200));
         assert_eq!(clock.seal(deadline + Duration::from_secs(10)), deadline, "later seal must keep the earlier shared deadline");
         scheduler().publish_due(clock.id, &root, &settings, 1.0, enabled);
-        assert!(!pace.exists(), "a pre-stop settings read admitted a late writer");
+        assert!(!snapshot.exists(), "a pre-stop settings read admitted a late writer");
         assert_eq!(clock.drain(), "in_flight");
         let waited = start.elapsed();
         assert!(waited >= Duration::from_millis(200), "drain returned before the sealed deadline: {waited:?}");
@@ -1931,11 +1880,10 @@ mod cap_snapshot_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The same hand-off for the small snapshots the look clock rewrites every tick: `subagent-cap-snapshot.json`
-    /// (`cap_snapshot_seat`, once per `subagent_cap.*`/`familylanes.share` read) and `plan-pace-snapshot.json`
-    /// (`fresh_planpace`, once per `planpace.*` read — five facts per call).
+    /// The same hand-off for the small snapshot the look clock rewrites: `subagent-cap-snapshot.json`
+    /// (`cap_snapshot_seat`, once per `subagent_cap.*`/`familylanes.share` read).
     #[test]
-    fn cap_and_pace_snapshots_answer_from_the_publish_until_the_file_moves() {
+    fn the_cap_snapshot_answers_from_the_publish_until_the_file_moves() {
         let global = std::env::temp_dir().join(format!("snap-published-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&global);
         let settings: BTreeMap<String, Value> = [("subagent_cap.default".to_owned(), json!(4))].into();
@@ -1954,7 +1902,6 @@ mod cap_snapshot_tests {
         let b1 = rchar();
         assert_eq!(entry.get("computed_at").and_then(Value::as_f64), Some(now));
         assert!(b1.saturating_sub(b0) < 4096, "cap_snapshot_seat must not re-read the file, got {}B", b1.saturating_sub(b0));
-        assert!(fresh_planpace(&c).is_some(), "the noted pace snapshot answers");
 
         // An unnoted rewrite wins: the file now lists s2 and not s1, so s1 defers unlisted and s2 answers.
         let (snap, fp) = cap_settings_and_fp(&settings);

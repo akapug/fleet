@@ -4,6 +4,7 @@ package main
 // never a real task, to prove the route-selected budget and honest timeout text.
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"net"
 	"os"
 	"path/filepath"
@@ -241,7 +242,7 @@ func TestSlowReadIsAskedOnceMoreWithALongerDeadlineAndWriteIsNeverSentTwice(t *t
 }
 
 func TestShippedTaskTimeoutsAreLeaseClassButOrdinaryReadsStayShort(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "routes.json"))
+	raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), "routes.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

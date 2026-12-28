@@ -62,7 +62,12 @@ impl OwnerClock {
     /// The clock, with its date when that is not today, and no age.
     pub fn when(&self, ts: &str) -> Option<String> {
         let t = parse_ts_epoch(ts)?.floor() as i64;
-        Some(format!("{} {}", self.zone.day_clock(t, self.zone.date_at(self.now)), self.word(t)))
+        Some(self.when_epoch(t))
+    }
+
+    /// [`Self::when`] for a Unix second.
+    pub fn when_epoch(&self, t: i64) -> String {
+        format!("{} {}", self.zone.day_clock(t, self.zone.date_at(self.now)), self.word(t))
     }
 
     pub fn stamp(&self, ts: &str) -> Option<String> {

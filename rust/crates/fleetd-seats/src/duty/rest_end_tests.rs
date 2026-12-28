@@ -80,16 +80,7 @@ impl Estate {
         Estate { root, global, duty, pty, rows, post_fails }
     }
 
-    fn end(&self, words: &[&str]) -> (i64, String) {
-        let all = [&["seat", "rest", SEAT, "--end"][..], words].concat();
-        let req = json!({"op": WORDS_OP, "words": all});
-        let caller = json!({"name": "lead-a", "capabilities": ["seats.manage"]});
-        let call = Call { op: WORDS_OP, request: req.as_object().unwrap(), caller: Some(&caller), roster: &NoRoster, deadline: Instant::now() + Duration::from_secs(60) };
-        let ans = self.duty.call(&call).expect("SeatsDuty::call answered");
-        let text = ["lines", "notes"].iter().filter_map(|k| ans.get(*k).and_then(Value::as_array)).flatten()
-            .filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
-        (ans["rc"].as_i64().unwrap_or(-1), text)
-    }
+    fn end(&self, words: &[&str]) -> (i64, String) { self.seat_as("lead-a", true, &[&["rest", SEAT, "--end"][..], words].concat()) }
 
     /// A rest a person set, with the note it leaves the seat.
     fn rest_by_hand(&self) {
@@ -240,4 +231,136 @@ fn a_row_that_does_not_post_still_ends_the_rest_and_the_answer_says_the_seat_was
     assert!(!e.resting());
     assert!(text.contains("walled-seat was NOT told") && text.contains("the fixture chat store refused"), "{text}");
     assert!(!e.entry()["released"].is_null(), "{}", e.entry());
+}
+
+const HIM: &str = "owner-a";
+
+impl Estate {
+    /// `fleet seat WORDS` as `by`, who holds seats.manage only when `manages`; an empty name is a call that names nobody.
+    fn seat_as(&self, by: &str, manages: bool, words: &[&str]) -> (i64, String) {
+        let all = [&["seat"][..], words].concat();
+        let req = json!({"op": WORDS_OP, "words": all});
+        let caller = json!({"name": by, "capabilities": if manages { vec!["seats.manage"] } else { vec![] }});
+        let caller = (!by.is_empty()).then_some(&caller);
+        let call = Call { op: WORDS_OP, request: req.as_object().unwrap(), caller, roster: &NoRoster, deadline: Instant::now() + Duration::from_secs(60) };
+        let ans = self.duty.call(&call).expect("SeatsDuty::call answered");
+        let text = ["lines", "notes"].iter().filter_map(|k| ans.get(*k).and_then(Value::as_array)).flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        (ans["rc"].as_i64().unwrap_or(-1), text)
+    }
+
+    /// A home whose owner is [`HIM`], whose seat is of a project that `lead-p` leads, and the record of his words, one hour
+    /// after `since` unless the row says otherwise.
+    fn owned(since: f64) -> Self {
+        let e = Estate::new(Some(CLAUDE_BOX));
+        fs::write(e.global.join("settings.json"), r#"{"seats.orca_exe": "/nonexistent/orca", "chat.owner_names": ["Owner-A"]}"#).unwrap();
+        fs::write(e.global.join("registry.json"), r#"{"version": 1, "projects": {"alpha": {"name": "alpha", "path": "/x/alpha"}}}"#).unwrap();
+        let team = r#"{"version": 1, "projects": {"alpha": {"path": "/x/alpha", "team": {"v": 1, "members": [{"seat": "lead-p", "family": "claude", "role": "lead"}]}}}}"#;
+        fs::write(e.global.join("registry-authored.json"), team).unwrap();
+        let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+        rec.insert("project".into(), json!("alpha"));
+        record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+        let row = |id: &str, more: Value| {
+            let mut row = json!({"id": id, "at": rest::epoch_ts(since + 3600.0), "speaker": HIM, "speaker_by": "default", "seat": "lead-p", "session": "s", "text": "wake it now"});
+            for (key, value) in more.as_object().unwrap() { row[key] = value.clone(); }
+            format!("{row}\n")
+        };
+        fs::create_dir_all(e.global.join(".state")).unwrap();
+        fs::write(e.global.join(".state/owner-words.jsonl"), [
+            row("aaaaaaaa-0001", json!({})),
+            row("bbbbbbbb-0002", json!({"at": rest::epoch_ts(since - 3600.0)})),
+            row("cccccccc-0003", json!({"speaker": "visitor"})),
+            row("dddddddd-0004", json!({"speaker_by": "console", "device": "hub"})),
+            row("eeeeeeee-0005", json!({})),
+            row("ffffffff-0006", json!({"seat": SEAT})),
+            row("12121212-0012", json!({"seat": null, "session": "bound-own"})),
+            row("13131313-0013", json!({"seat": "lead-p", "session": "bound-own"})),
+        ].concat()).unwrap();
+        fs::write(e.global.join(".state/owner-words.withdrawn.jsonl"), "{\"id\": \"eeeeeeee-0005\", \"act\": \"withdraw\"}\n").unwrap();
+        let bind = json!({"act": "bind", "seat": SEAT, "session": "bound-own", "at": rest::epoch_ts(since + 1800.0)});
+        fs::write(e.global.join(".state/owner-words.directives.jsonl"), format!("{bind}\n")).unwrap();
+        e
+    }
+
+    fn rested_by(&self, by: &str, because: &str, at: f64) { rest::mark(&self.global, SEAT, because, by, "owner", None, at).unwrap(); }
+}
+
+#[test]
+fn the_owners_own_pause_ends_by_him_or_on_the_record_of_his_later_word() {
+    let since = (record::now_epoch() - 7200.0).floor();
+    let e = Estate::owned(since);
+    e.rested_by(HIM, "keep it paused while I audit the quota reports", since);
+    let before = e.record_bytes();
+    let refused = |by: &str, manages: bool, words: &[&str], says: &str| {
+        let (rc, text) = e.seat_as(by, manages, words);
+        assert!(rc != 0 && text.contains(says) && text.contains(&format!("fleet seat rest {SEAT} --end --because")), "{by} {words:?}: {rc} {text}");
+        assert!(e.record_bytes() == before, "{by} {words:?} changed his rest");
+    };
+    // A worker ends nothing of his, replaces nothing and shortens nothing, record or not, nor does a call that names nobody.
+    for by in ["worker-a", ""] {
+        refused(by, false, &["rest", SEAT, "--end"], "own hand");
+        refused(by, false, &["rest", SEAT, "--end", "--because", "he said so (record aaaaaaaa-0001)"], "lead-p, the lead of its project");
+        refused(by, false, &["rest", SEAT, "--because", "mine now"], "own hand");
+        refused(by, false, &["rest", SEAT, "--until", "1m"], "own hand");
+    }
+    // A holder of seats.manage and the project's lead name the record of a later word of his.
+    for (by, manages) in [("lead-a", true), ("lead-p", false)] {
+        refused(by, manages, &["rest", SEAT, "--end"], "names no record");
+        for (id, why) in [("bbbbbbbb-0002", "older"), ("cccccccc-0003", "not proven"), ("dddddddd-0004", "not proven"), ("eeeeeeee-0005", "withdrawn"), ("99999999-0009", "no record")] {
+            refused(by, manages, &["rest", SEAT, "--end", "--because", &format!("he said so (record {id})")], why);
+        }
+    }
+    // The seat itself: a word he said to it, not one he said elsewhere.
+    refused(SEAT, false, &["rest", SEAT, "--end", "--because", "record aaaaaaaa"], "another seat");
+    refused(SEAT, false, &["rest", SEAT, "--end", "--because", "record 13131313"], "another seat");
+    // Fleet's own passes have no word of his to name.
+    for by in ["autoswitch", walldoor::BY] {
+        assert!(rest::end(&e.global, SEAT, by, "derived", Some("room again"), record::now_epoch()).is_err(), "{by}");
+        assert!(rest::mark(&e.global, SEAT, "parked", by, "derived", Some(ahead()), record::now_epoch()).is_err(), "{by}");
+    }
+    let said = e.walled(ahead());
+    assert!(said.contains("rest alone") && e.record_bytes() == before, "{said}");
+    // What ends it is said in words by anybody, as before.
+    assert_eq!(e.seat_as("worker-a", false, &["rest", SEAT, "--ends", "when he is back"]).0, 0);
+    assert!(e.resting());
+
+    for (by, manages, words) in [("lead-p", false, "he said so (record aaaaaaaa)"), ("lead-a", true, "record aaaaaaaa-0001"), (SEAT, false, "record ffffffff"), (SEAT, false, "record 12121212"), (HIM, false, "enough")] {
+        e.rested_by(HIM, "it stays down for now", since);
+        let (rc, text) = e.seat_as(by, manages, &["rest", SEAT, "--end", "--because", words]);
+        assert!(rc == 0 && !e.resting(), "{by}: {rc} {text}");
+    }
+}
+
+#[test]
+fn a_closed_seat_with_the_owners_pause_under_it_is_not_started() {
+    let since = (record::now_epoch() - 7200.0).floor();
+    let e = Estate::owned(since);
+    e.rested_by(HIM, "it stays down for now", since);
+    let Reader::Read(his) = read::rest_record(&e.global, SEAT) else { panic!("the rest record reads") };
+    let extra = [(rest::BEFORE.to_owned(), json!(his)), (rest::CLOSED.to_owned(), json!({"session": "s"}))].into_iter().collect();
+    rest::mark_with(&e.global, SEAT, "over, tidy up", "lead-a", "owner", None, since + 60.0, extra).expect("a close keeps his rest under its own");
+    let before = e.record_bytes();
+    let (rc, text) = e.seat_as("lead-a", true, &["resume", SEAT]);
+    assert!(rc != 0 && text.contains("REFUSED") && text.contains("own hand"), "{rc} {text}");
+    assert!(e.record_bytes() == before, "his rest stands");
+}
+
+#[test]
+fn every_other_rest_is_as_free_as_it_was() {
+    let since = (record::now_epoch() - 7200.0).floor();
+    let e = Estate::owned(since);
+    // An agent's rest, the seat's own, a wall's whoever set it, and his once its date has passed.
+    for (by, because) in [("lead-a", "a pause"), (SEAT, "nothing to do"), (walldoor::BY, "walled until later")] {
+        e.rested_by(by, because, since);
+        let (rc, text) = e.seat_as("worker-a", false, &["rest", SEAT, "--end"]);
+        assert!(rc == 0 && !e.resting(), "{by} {because}: {rc} {text}");
+    }
+    // An explicit wall is not a free-text mention of quota.
+    e.rested_by(HIM, "walled: weekly limit", since);
+    let mut wall: Value = serde_json::from_slice(&e.record_bytes()).unwrap();
+    wall["kind"] = json!("wall");
+    fs::write(crate::lifecycle::rest_path(&e.global, SEAT), wall.to_string()).unwrap();
+    assert_eq!(e.seat_as("worker-a", false, &["rest", SEAT, "--end"]).0, 0);
+    assert!(!e.resting());
+    rest::mark(&e.global, SEAT, "a nap", HIM, "owner", Some(since + 60.0), since).unwrap();
+    assert_eq!(e.seat_as("worker-a", false, &["rest", SEAT, "--because", "nothing to do"]).0, 0);
 }

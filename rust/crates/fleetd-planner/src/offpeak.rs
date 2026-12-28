@@ -449,13 +449,6 @@ fn catalog_object(key: &str) -> Map<String, Value> {
     serde_json::from_str(catalog(key).as_str().unwrap_or("{}")).unwrap_or_default()
 }
 
-/// A scalar key's shipped catalog default, for a reader that holds no `Settings` of its own. The object siblings reach
-/// the catalog through `catalog_object`; this is its int twin, so an int setting declared in the shipped catalog is
-/// load-bearing (a change to its default moves the reader) rather than a compiled literal the catalog can never reach.
-fn catalog_int(key: &str) -> Option<i64> {
-    catalog(key).as_i64()
-}
-
 fn window_error(window: Option<&Value>) -> Option<String> {
     let Some(window) = window else {
         return Some("not an object".into());
@@ -707,13 +700,7 @@ impl Clock {
                 }
             }
         }
-        let timeout_s = settings
-            .get("offpeak.clock_timeout_s")
-            .as_i64()
-            .filter(|n| *n > 0)
-            .or_else(|| catalog_int("offpeak.clock_timeout_s").filter(|n| *n > 0))
-            .unwrap_or(CLOCK_TIMEOUT_S);
-        Clock { urls, timeout_s }
+        Clock { urls, timeout_s: CLOCK_TIMEOUT_S }
     }
 }
 
@@ -1082,22 +1069,10 @@ mod tests {
         }
     }
 
-    /// The declared `offpeak.clock_timeout_s` is load-bearing, not decorative.
     #[test]
     fn the_declared_clock_timeout_is_what_the_reader_uses() {
-        let declared = catalog_int("offpeak.clock_timeout_s")
-            .expect("the shipped catalog declares offpeak.clock_timeout_s");
-        assert_eq!(declared, 5, "the catalog default is the shipped clock timeout (5s)");
-
-        // No override: the reader's bound is exactly what the catalog declares (5 here; 7 under a temporary 7-catalog).
         let bare = Clock::from_settings(&crate::settings::Settings::empty());
-        assert_eq!(bare.timeout_s, declared, "an unconfigured pass runs under the catalog's declared bound");
-
-        // An override of the key moves the bound, so a deployment can widen or tighten it as a settings write.
-        let mut doc = Map::new();
-        doc.insert("offpeak.clock_timeout_s".into(), json!(7));
-        let overridden = Clock::from_settings(&crate::settings::Settings::from_doc(doc));
-        assert_eq!(overridden.timeout_s, 7, "a settings write of 7 moves the HEAD bound to 7");
+        assert_eq!(bare.timeout_s, 5, "the shipped clock timeout is 5s");
     }
 
     fn closed_port() -> u16 {

@@ -4,24 +4,25 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const CATALOG: &str = include_str!("settings.json");
-const MEETINGS: &str = include_str!("meetings.json");
+/// How often a wait on a lock file tries again.
+pub(crate) const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+/// The bytes one page of a room's rows holds where the caller names none, and the least it may name.
+pub(crate) const ROWS_PAGE_BYTES: usize = 262_144;
+pub(crate) const ROWS_PAGE_FLOOR_BYTES: usize = 4096;
+/// The rooms one rows read may name.
+pub(crate) const ROWS_ROOMS_MAX: usize = 512;
+/// The unrung rings the wait plane holds.
+pub(crate) const WAIT_RINGS_MAX: usize = 4096;
+/// The room files whose restore-marker offset one process keeps; past it every one is dropped and read again.
+pub(crate) const WAKE_MARKS_MAX: usize = 4096;
+/// The rooms whose ack map one process keeps, about 13 KB each. Keep it above the number of rooms: past it the least
+/// recently asked is read again whole.
+pub(crate) const ACK_TAILS_MAX: usize = 2048;
+/// The rooms whose summary one process keeps. Keep it above the number of rooms.
+pub(crate) const ROOM_SUMMARIES_HELD: usize = 8192;
 
-fn catalog() -> &'static Map<String, Value> {
-    static PARSED: OnceLock<Map<String, Value>> = OnceLock::new();
-    PARSED.get_or_init(|| {
-        let doc: Value = serde_json::from_str(CATALOG).expect("chat settings catalog is valid JSON");
-        let mut keys = doc.get("keys").and_then(Value::as_object).cloned().expect("the catalog holds keys");
-        let meetings: Value = serde_json::from_str(MEETINGS).expect("meetings settings catalog is valid JSON");
-        keys.extend(meetings.get("keys").and_then(Value::as_object).cloned().expect("the meetings catalog holds keys"));
-        keys
-    })
-}
-
-/// A number's shipped default, for a holder made before any state root is known.
-pub(crate) fn shipped_usize(key: &str) -> usize {
-    let row = catalog().get(key).unwrap_or_else(|| panic!("duty 9 reads {key}, which no catalog defines"));
-    row.get("default").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
+fn catalog_row(key: &str) -> Option<&'static Value> {
+    fleetd_infra::settings_read::fleet_row(key)
 }
 
 /// State roots whose parsed overrides one process keeps: one in a duty, one per scratch root in a test run. A bound on
@@ -109,7 +110,7 @@ impl Settings {
 
     /// The effective value of a catalogued key.
     pub fn value(&self, key: &str) -> Value {
-        let row = catalog().get(key).unwrap_or_else(|| panic!("duty 9 reads {key}, which no catalog defines"));
+        let row = catalog_row(key).unwrap_or_else(|| panic!("duty 9 reads {key}, which no catalog defines"));
         let default = row.get("default").cloned().unwrap_or(Value::Null);
         match self.overrides().get(key) {
             Some(v) if row.get("type").and_then(Value::as_str) == Some("words") => {
@@ -139,7 +140,7 @@ impl Settings {
     /// product's catalog owns (`foreign`), None when neither has it. For a reader shared with another duty that reads
     /// keys duty 9 does not catalog (fleetd-seats `beacon_arm` reads `seats_advice.beacon_mode`).
     pub fn lookup(&self, key: &str) -> Option<Value> {
-        if catalog().contains_key(key) { Some(self.value(key)) } else { self.foreign(key) }
+        if catalog_row(key).is_some() { Some(self.value(key)) } else { self.foreign(key) }
     }
 
     /// The override of a key another product's catalog owns (as `secret_guard.patterns`, fab's), unchecked here: the
@@ -192,7 +193,8 @@ fn admissible(row: &Value, v: &Value) -> bool {
         "int" => v.as_i64().is_some_and(|n| within(n as f64)),
         "number" => v.as_f64().is_some_and(|n| n.is_finite() && within(n)) && !v.is_boolean(),
         "bool" => v.is_boolean(),
-        "words" => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+        "words" | "paths" => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+        "object" | "map" => v.is_object(),
         "choice" => v.as_str().is_some_and(|s| {
             row.get("choices").and_then(Value::as_array).is_none_or(|c| c.iter().any(|x| x.as_str() == Some(s)))
         }),
@@ -213,7 +215,6 @@ mod tests {
         assert_eq!(s.int("chat.wait_hold_ms"), 25_000);
         assert_eq!(s.number("chat.shared_lock_wait_s"), 30.0);
         assert_eq!(s.words("chat.join_reserved_names"), ["owner", "all", "here", "everyone", "anyone"]);
-        assert_eq!(s.int("chat.rows_page_bytes"), 262_144);
         std::fs::write(dir.join("settings.json"), br#"{"chat.search_max_rows": 7, "chat.read_row_chars": 5}"#).unwrap();
         assert_eq!(s.int("chat.search_max_rows"), 7);
         assert_eq!(s.int("chat.read_row_chars"), 1200, "below the catalog's min: the default stands");
@@ -231,6 +232,23 @@ mod tests {
         let s = Settings::new(&state_root);
         assert_eq!(s.int("chat.search_max_rows"), 9);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delta_overrides_resolve_for_shipped_fleet_keys_across_chat_readers() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-delta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), serde_json::json!({
+            "chat.wait.wake_kinds": {"add": ["custom-kind"], "drop": ["dm"]},
+            "custody.any_project_seats": {"add": ["helper-seat"], "drop": []},
+        }).to_string()).unwrap();
+        let s = Settings::new(&dir);
+        let kinds_val = crate::ownerproof::setting(&s, "chat.wait.wake_kinds");
+        let kinds: Vec<&str> = kinds_val.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(kinds.contains(&"custom-kind") && !kinds.contains(&"dm") && kinds.contains(&"owner"));
+        assert_eq!(s.lookup("custody.any_project_seats"), Some(serde_json::json!(["helper-seat"])));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -5,15 +5,11 @@
 
 use crate::address;
 use crate::settings::Settings;
-use fleetd_seats::realms::{Claim, Keeper, Realms};
+use fleetd_seats::realms::{Claim, Keeper, Realms, WEAK_WORDS};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// The switch: off says nothing anywhere.
-const ON: &str = "chat.whose_area";
-/// Words too common to name a keeper: a match of these alone says nothing.
-const WEAK: &str = "chat.whose_area_weak_words";
 /// How far behind an `@seat` its tag may stand and still be asked of that seat.
 const BESIDE: usize = 40;
 /// A sentence shorter than this (`now.`) is a heading: the next one is read with it.
@@ -89,7 +85,7 @@ fn asks<'t>(text: &'t str, dm: Option<&'t str>) -> Vec<(&'t str, &'t str)> {
 
 impl Whose<'_> {
     fn on(&self) -> bool {
-        self.settings.flag(ON)
+        true
     }
 
     fn expert(&self, seat: &str) -> bool {
@@ -165,8 +161,7 @@ impl Whose<'_> {
                 let asked: BTreeSet<String> = format!("{said} {all}").to_lowercase().split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_'))).map(str::to_owned).collect();
                 if ours.iter().any(|c| c.seat == to && c.holds_word(&asked) > 0) { return None; }
                 // A match of common words alone names nobody.
-                let common = self.settings.words(WEAK);
-                if why.strip_prefix("its words: ").is_some_and(|hit| hit.split(", ").all(|h| common.iter().any(|w| w == h))) { return None; }
+                if why.strip_prefix("its words: ").is_some_and(|hit| hit.split(", ").all(|h| WEAK_WORDS.contains(&h))) { return None; }
                 (seat, why)
             }
         };

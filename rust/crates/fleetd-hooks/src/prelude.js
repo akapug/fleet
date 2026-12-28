@@ -183,6 +183,8 @@
     // A kept world is made ready for the next hook call: true when it is as the prelude left it, false when it cannot
     // be made so (the host drops it).
     reset() {
+      held = create(null);
+      count = 0;
       try {
         if (getProto(globalThis) !== globalProto) return false;
         const now = ownKeys(globalThis);

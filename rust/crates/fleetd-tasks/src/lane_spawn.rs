@@ -6,7 +6,7 @@ use fleetd_infra::json::truthy_opt;
 use fleetd_infra::regex::{python, Regex};
 use serde_json::{json, Map, Value};
 
-use crate::settings::{list, number, text};
+use crate::settings::{number, text};
 
 pub const HEAD: &str = "[fleet lanes] ";
 
@@ -30,6 +30,8 @@ pub struct Knobs {
     pub pattern: Option<Regex>,
 }
 
+const FIRST_COMMIT_MIN: i64 = 20;
+
 impl Knobs {
     /// From the flat settings document; a bad value refuses the publish (the file ages out, the reader skips).
     pub fn of(v: &Map<String, Value>) -> Result<Knobs, String> {
@@ -37,10 +39,10 @@ impl Knobs {
         let compiled = if pattern.is_empty() { None } else { Some(python(&pattern).map_err(|e| format!("lane_ledger.worktree_pattern did not compile ({e})"))?) };
         Ok(Knobs {
             note_max_names: number(v, "lane_ledger.note_max_names", 5.0, 1.0, 50.0)? as i64,
-            first_commit_min: number(v, "lane_ledger.first_commit_min", 20.0, 1.0, 1440.0)? as i64,
+            first_commit_min: FIRST_COMMIT_MIN,
             overlap_min_words: number(v, "lane_ledger.overlap_min_words", 2.0, 1.0, 20.0)? as i64,
-            overlap_min_share: number(v, "lane_ledger.overlap_min_share", 0.5, 0.0, 1.0)?,
-            stopwords: list(v, "lane_ledger.overlap_stopwords", STOPWORDS)?.into_iter().collect(),
+            overlap_min_share: 0.5,
+            stopwords: STOPWORDS.iter().map(|s| (*s).to_owned()).collect(),
             worktree_pattern: pattern,
             pattern: compiled,
         })
@@ -115,22 +117,6 @@ fn words(text: &str, k: &Knobs) -> BTreeSet<String> {
     out
 }
 
-fn class_of(text: &str) -> Option<String> {
-    for line in text.split('\n') {
-        let rest = line.trim_start_matches([' ', '\t']);
-        if rest.len() < 6 || !rest.is_char_boundary(6) || !rest[..6].eq_ignore_ascii_case("class:") {
-            continue;
-        }
-        let rest = rest[6..].trim_start_matches([' ', '\t']);
-        let rest = rest.strip_prefix('\u{60}').unwrap_or(rest);
-        let word: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-        if word.len() >= 3 && word.starts_with(|c: char| c.is_ascii_alphanumeric()) {
-            return Some(word.trim_end_matches('-').to_owned());
-        }
-    }
-    None
-}
-
 fn split_tail<'a>(k: &Knobs, name: &'a str) -> &'a str {
     let Some(re) = &k.pattern else { return name };
     match re.find_iter(name).last() {
@@ -163,7 +149,7 @@ fn lane_subject(row: &Value, k: &Knobs) -> Subject {
     Subject {
         words: words(&text, k),
         trees: trees.into_iter().filter(|t| !t.is_empty()).collect(),
-        class: text_of(row, "class").filter(|c| !c.is_empty()).or_else(|| class_of("")),
+        class: text_of(row, "class").filter(|c| !c.is_empty()),
     }
 }
 

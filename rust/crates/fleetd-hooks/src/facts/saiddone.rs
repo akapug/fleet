@@ -31,12 +31,23 @@ struct Acts {
     chars: usize,
 }
 
+/// Direct-edit tool names that count as starting a promise (formerly `saiddone.do_tools`).
+const SAIDDONE_DO_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
+/// Leading characters of an act's text kept for promise matching (formerly `saiddone.act_chars`).
+const SAIDDONE_ACT_CHARS: usize = 1200;
+
 impl Acts {
     fn of(settings: &BTreeMap<String, Value>) -> Self {
-        let tools = ["saiddone.delegate_tools", "saiddone.do_tools"].iter().filter_map(|key| settings.get(*key)?.as_array())
-            .flatten().filter_map(Value::as_str).map(str::to_string).collect();
-        let chars = settings.get("saiddone.act_chars").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
-        Self { tools, chars: chars.unwrap_or(usize::MAX) }
+        let mut tools: Vec<String> = settings
+            .get("saiddone.delegate_tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        tools.extend(SAIDDONE_DO_TOOLS.iter().map(|s| (*s).to_string()));
+        Self { tools, chars: SAIDDONE_ACT_CHARS }
     }
 }
 
@@ -177,12 +188,49 @@ fn zone_setting(ctx: &LiveFactContext, key: &str, fallback: &str) -> String {
 /// span ("in 3 days") read as no time, and the promise is reminded as today rather than at a guess. `noon` and
 /// `midnight` are the words themselves. The instant is read in the zone in force at the candidate, as Python's
 /// `datetime(..., tzinfo=ZoneInfo(zone)).timestamp()` reads it (`Zone::wall_to_utc`, fold=0).
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn has_word(hay: &str, needle: &str) -> bool {
+    let bytes = hay.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = hay[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+fn starts_marker(rest: &str, marker: &str) -> bool {
+    rest.strip_prefix(marker).is_some_and(|rem| rem.as_bytes().first().is_none_or(|&b| !is_word_byte(b)))
+}
+
+fn starts_meridian(rest: &str, letter: &str) -> bool {
+    let dotted = format!("{letter}.m.");
+    let half_dotted = format!("{letter}.m");
+    let plain = format!("{letter}m");
+    if rest.starts_with(&dotted) {
+        starts_marker(rest, &dotted)
+    } else if rest.starts_with(&half_dotted) {
+        starts_marker(rest, &half_dotted)
+    } else {
+        starts_marker(rest, &plain)
+    }
+}
+
 fn named_hour(text: &str) -> Option<(bool, i64, bool)> {
     let low = text.to_ascii_lowercase();
-    if low.contains("noon") {
+    if has_word(&low, "noon") {
         return Some((false, 12 * 3600, true));
     }
-    if low.contains("midnight") {
+    if has_word(&low, "midnight") {
         return Some((false, 0, true));
     }
     let bytes = low.as_bytes();
@@ -193,46 +241,74 @@ fn named_hour(text: &str) -> Option<(bool, i64, bool)> {
             continue;
         }
         let end = bytes[at..].iter().position(|b| !b.is_ascii_digit()).map_or(bytes.len(), |n| at + n);
-        let Ok(value) = low[at..end].parse::<i64>() else { at = end; continue };
-        // The marker after the digits: `:MM` for a 24-hour clock, an am/pm, an `o'clock`, or a `Z`/`UTC`.
-        let mut tail = end;
-        while tail < bytes.len() && (bytes[tail] == b' ' || bytes[tail] == b'.') {
-            tail += 1;
+        let iso_t = at >= 2 && bytes[at - 1] == b't' && bytes[at - 2].is_ascii_digit();
+        let prev_colon = at > 0 && bytes[at - 1] == b':';
+        let prev_word = at > 0 && is_word_byte(bytes[at - 1]);
+        if prev_colon || (prev_word && !iso_t) {
+            at = end;
+            continue;
         }
+        let Ok(value) = low[at..end].parse::<i64>() else { at = end; continue };
+        // A `:MM` run must immediately follow the hour digits with exactly two minute digits, then LOOK ON for the
+        // meridian or zone marker, because those belong to the whole time.
+        let mut tail = end;
         let mut minutes: Option<i64> = None;
-        let head = &low[tail..];
-        if let Some(parsed) = head.strip_prefix(':').and_then(|m| m.get(..2)).and_then(|m| m.parse::<i64>().ok()) {
-            if value < 24 && parsed < 60 {
-                minutes = Some(parsed);
-                tail += 3;
-                while tail < bytes.len() && (bytes[tail] == b' ' || bytes[tail] == b'.') {
-                    tail += 1;
+        if let Some(after_colon) = low[tail..].strip_prefix(':') {
+            if let Some(mm) = after_colon.get(..2).filter(|m| m.bytes().all(|b| b.is_ascii_digit())) {
+                let third_is_digit = after_colon.as_bytes().get(2).is_some_and(u8::is_ascii_digit);
+                if !third_is_digit {
+                    if let Ok(parsed) = mm.parse::<i64>() {
+                        if value < 24 && parsed < 60 {
+                            minutes = Some(parsed);
+                            tail += 3;
+                            if let Some(after_sec_colon) = low[tail..].strip_prefix(':') {
+                                let sec_ok = after_sec_colon
+                                    .get(..2)
+                                    .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                                    .and_then(|s| s.parse::<i64>().ok())
+                                    .is_some_and(|s| s < 60);
+                                let sec_third = after_sec_colon.as_bytes().get(2).is_some_and(u8::is_ascii_digit);
+                                if sec_ok && !sec_third {
+                                    tail += 3;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+        if iso_t && minutes.is_none() {
+            at = end;
+            continue;
+        }
+        while tail < bytes.len() && (bytes[tail] == b' ' || bytes[tail] == b'\t') {
+            tail += 1;
+        }
         let rest = &low[tail..];
-        let utc = rest.starts_with('z') || rest.starts_with("utc");
+        let utc = starts_marker(rest, "z") || starts_marker(rest, "utc");
+        let is_pm = starts_meridian(rest, "p");
+        let is_am = starts_meridian(rest, "a");
         // Under 12 with no leading zero, the digits alone do not say which half of the day. A `Z`/`UTC` marker says
         // it does: that spelling is a 24-hour clock, one moment a day, never "either half" rolled twelve hours on.
         let stated = utc || value >= 12 || low[at..end].starts_with('0');
         if let Some(minutes) = minutes {
-            let (hour, stated) = if rest.starts_with("pm") || rest.starts_with("p.m") {
+            let (hour, stated) = if is_pm && (1..=12).contains(&value) {
                 ((value % 12) + 12, true)
-            } else if rest.starts_with("am") || rest.starts_with("a.m") {
+            } else if is_am && (1..=12).contains(&value) {
                 (value % 12, true)
             } else {
                 (value, stated)
             };
             return Some((utc, hour * 3600 + minutes * 60, stated));
         }
-        if rest.starts_with("pm") || rest.starts_with("p.m") {
+        if is_pm && (1..=12).contains(&value) {
             return Some((false, ((value % 12) + 12) * 3600, true));
         }
-        if rest.starts_with("am") || rest.starts_with("a.m") {
+        if is_am && (1..=12).contains(&value) {
             return Some((false, (value % 12) * 3600, true));
         }
-        if rest.starts_with("o'clock") {
-            return Some((false, (value % 12) * 3600, value > 12));
+        if starts_marker(rest, "o'clock") && (1..=12).contains(&value) {
+            return Some((false, (value % 12) * 3600, false));
         }
         if value < 24 && utc {
             return Some((true, value * 3600, true));
@@ -917,9 +993,28 @@ mod tests {
             assert_eq!(read(text), Some((marked, secs, true)), "{text:?} read as {:?}", named_hour(text));
         }
         // A digit run carrying no clock marker is no time at all, so the promise is reminded as today.
-        for text in ["task/77", "at 11 files", "in 3 days", "version 1.2"] {
+        for text in [
+            "task/77",
+            "at 11 files",
+            "in 3 days",
+            "version 1.2",
+            "I'll check it this afternoon",
+            "I'll check 3 among the PRs tomorrow",
+            "I'll check 5 zero-copy paths tomorrow",
+            "I'll restart 4 pm2 workers tonight",
+            "I'll fix 100 among them today",
+            "I'll finish at 15 pm",
+            "I'll check 0 am",
+            "step 3. am I ready? tomorrow",
+            "commit sha2am and utf8z tomorrow",
+            "ratio 1:234 tomorrow",
+            "99:05Z",
+        ] {
             assert_eq!(named_hour(text), None, "{text:?} must read as no time");
         }
+        assert_eq!(read("I'll check it at 4 PM this afternoon"), Some((false, 16 * h, true)));
+        assert_eq!(read("I'll check 12:30 zero-cost paths"), Some((false, 12 * h + 30 * 60, true)));
+        assert_eq!(read("at 2026-12-27T19:30:45Z"), Some((true, 19 * h + 30 * 60, true)));
     }
 
     #[test]

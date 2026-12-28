@@ -705,27 +705,14 @@ pub(crate) struct TimerCensusLimits {
 }
 
 impl TimerCensusLimits {
-    pub(crate) fn from_settings(settings: &crate::settings::Settings) -> Self {
-        let max_units = settings
-            .value("health.timer_max_units")
-            .as_i64()
-            .unwrap_or(4096)
-            .clamp(1, 65_536) as usize;
-        let output_max_bytes = settings
-            .value("health.timer_output_max_bytes")
-            .as_i64()
-            .unwrap_or(1_048_576)
-            .clamp(1, 16_777_216) as usize;
-        let read_timeout_s = settings
-            .value("health.timer_read_timeout_s")
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .unwrap_or(10.0)
-            .clamp(0.1, 30.0);
+    pub(crate) fn from_settings(_settings: &crate::settings::Settings) -> Self {
+        const TIMER_MAX_UNITS: usize = 4_096;
+        const TIMER_OUTPUT_MAX_BYTES: usize = 1_048_576;
+        const TIMER_READ_TIMEOUT_S: f64 = 10.0;
         Self {
-            max_units,
-            output_max_bytes,
-            read_timeout: fleetd_infra::time::safe_duration_secs(read_timeout_s),
+            max_units: TIMER_MAX_UNITS,
+            output_max_bytes: TIMER_OUTPUT_MAX_BYTES,
+            read_timeout: fleetd_infra::time::safe_duration_secs(TIMER_READ_TIMEOUT_S),
         }
     }
 }
@@ -750,29 +737,10 @@ pub(crate) fn read_user_unit_file_states_bounded(
     if units.is_empty() {
         return Some(BTreeMap::new());
     }
-    let mut cmd = std::process::Command::new("systemctl");
-    cmd.args(["--user", "is-enabled"]);
-    for u in units {
-        cmd.arg(u);
-    }
-    let out = fleetd_infra::child::bounded(&mut cmd, None, timeout).ok()?;
-    if out.out.len() > output_max_bytes {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.out);
-    let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    // `systemctl is-enabled` exits 0 if any unit is enabled, 1 if disabled/masked/static, 4 if all not-found,
-    // printing exactly one status line per unit in argument order.
-    if lines.len() != units.len() {
-        return None;
-    }
-    let mut map = BTreeMap::new();
-    for (unit, state) in units.iter().zip(lines) {
-        if state != "not-found" {
-            map.insert(unit.clone(), state.to_string());
-        }
-    }
-    Some(map)
+    // The shared per-window census (goal/12): one `systemctl --user is-enabled` per (unit set, byte
+    // bound) per window serves every probe; every refusal still reads as the unread it always was
+    // (`None`), never a different answer.
+    fleetd_infra::unit_census::user_unit_is_enabled(units, output_max_bytes, timeout).ok()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1449,12 +1417,17 @@ pub(crate) struct RestartRule {
     pub down_s: f64,
 }
 
+/// Automatic restarts inside the window before a unit is flagged as a restart loop.
+const RESTART_LOOP_MAX: u64 = 5;
+const RESTART_WINDOW_S: f64 = 300.0;
+const RESTART_DOWN_S: f64 = 120.0;
+
 impl RestartRule {
-    pub(crate) fn from_settings(settings: &crate::settings::Settings) -> Self {
+    pub(crate) fn from_settings(_settings: &crate::settings::Settings) -> Self {
         Self {
-            max: settings.int("timerhealth.restart_loop_max").max(1) as u64,
-            window_s: settings.int("incidents.restart_window_s").max(1) as f64,
-            down_s: settings.int("incidents.restart_down_s").max(0) as f64,
+            max: RESTART_LOOP_MAX,
+            window_s: RESTART_WINDOW_S,
+            down_s: RESTART_DOWN_S,
         }
     }
 }
@@ -1555,8 +1528,7 @@ pub(crate) fn probe_service_restart_loop(
             ));
         }
     }
-    let mut cmd = std::process::Command::new("systemctl");
-    let target_services: Option<Vec<&str>> = live_units.map(|units| {
+    let target_services: Option<Vec<String>> = live_units.map(|units| {
         units
             .iter()
             .filter(|(name, (_, active, sub))| {
@@ -1566,7 +1538,7 @@ pub(crate) fn probe_service_restart_loop(
                         "active" | "activating" | "failed" | "reloading" | "deactivating"
                     ) || sub == "auto-restart")
             })
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| name.clone())
             .collect()
     });
     if let Some(ref svcs) = target_services {
@@ -1578,33 +1550,30 @@ pub(crate) fn probe_service_restart_loop(
                 ProbeReading::green(format!("{total} service(s) free of restart loops"))
             };
         }
-        cmd.args([
-            "--user",
-            "show",
-            "--property=Id,ActiveState,SubState,NRestarts,ActiveEnterTimestamp",
-            "--timestamp=unix",
-            "--no-pager",
-        ]);
-        for s in svcs {
-            cmd.arg(s);
-        }
-    } else {
-        cmd.args([
-            "--user",
-            "show",
-            "--all",
-            "--type=service",
-            "--property=Id,ActiveState,SubState,NRestarts,ActiveEnterTimestamp",
-            "--timestamp=unix",
-            "--no-pager",
-        ]);
     }
-    let out = match fleetd_infra::child::bounded(&mut cmd, None, limits.read_timeout) {
-        Ok(o) if o.status.is_some_and(|s| s.success()) => o.out,
-        Ok(_) => return ProbeReading::unknown("systemctl show did not finish cleanly"),
+    // The shared per-window census (goal/12): one `systemctl --user show` per probe per window — narrowed
+    // to the live-ish services when the unit census answered, else every service.
+    const SHOW_PROPS: &str = "Id,ActiveState,SubState,NRestarts,ActiveEnterTimestamp";
+    let answer = match target_services {
+        Some(svcs) => {
+            fleetd_infra::unit_census::user_unit_show_named(&svcs, SHOW_PROPS, limits.read_timeout)
+        }
+        None => fleetd_infra::unit_census::user_unit_show_all("service", SHOW_PROPS, limits.read_timeout),
+    };
+    let blocks = match answer {
+        Ok(blocks) => blocks,
         Err(e) => return ProbeReading::unknown(format!("systemctl show failed: {e}")),
     };
-    parse_service_restart_loop_output(&out, history, rule, now, limits)
+    // `Id=` and `Names=` alias keys share one block: feed the parser each unit's block once.
+    let mut seen = BTreeSet::new();
+    let mut text = String::new();
+    for block in blocks.values() {
+        if seen.insert(block.as_str()) {
+            text.push_str(block.trim_end());
+            text.push_str("\n\n");
+        }
+    }
+    parse_service_restart_loop_output(text.as_bytes(), history, rule, now, limits)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2440,7 +2409,6 @@ pub fn restart_residents_systemd(_timeout: Duration) -> Result<String, String> {
 mod timer_census_limit_tests {
     use super::*;
     use crate::incidents::Status;
-    use serde_json::json;
 
     /// The bug that paged: services that restarted in a burst while their server was down, and were up again.
     #[test]
@@ -2475,14 +2443,11 @@ mod timer_census_limit_tests {
         assert_eq!(defaults.output_max_bytes, 1_048_576);
         assert_eq!(defaults.read_timeout, Duration::from_secs(10));
 
-        let mut ov = serde_json::Map::new();
-        ov.insert("health.timer_max_units".into(), json!(2));
-        ov.insert("health.timer_output_max_bytes".into(), json!(90));
-        ov.insert("health.timer_read_timeout_s".into(), json!(2.5));
-        let custom = TimerCensusLimits::from_settings(&crate::settings::Settings::with(ov));
-        assert_eq!(custom.max_units, 2);
-        assert_eq!(custom.output_max_bytes, 90);
-        assert_eq!(custom.read_timeout, Duration::from_millis(2500));
+        let custom = TimerCensusLimits {
+            max_units: 2,
+            output_max_bytes: 90,
+            read_timeout: Duration::from_millis(2500),
+        };
 
         let two_units = b"Id=a.service\nSubState=running\nNRestarts=0\n\nId=b.service\nSubState=running\nNRestarts=0\n";
         let mut prev = BTreeMap::new();

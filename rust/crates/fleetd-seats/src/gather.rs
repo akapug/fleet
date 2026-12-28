@@ -44,11 +44,8 @@ pub mod keys {
     pub const IDLE_OWING_S: &str = "seats.idle_owing_s";
     pub const HOOK_RECENT_S: &str = "seats.hook_recent_s";
     pub const TRANSCRIPT_TAIL_BYTES: &str = "seats.transcript_tail_bytes";
-    /// silentdrop.py `scan` (201): how many lines after an empty completion the no-visible-output nudge may sit.
-    pub const DROP_LOOKAHEAD: &str = "seats.drop_lookahead";
     pub const REARM_LISTENING_S: &str = "seats.rearm_listening_s";
     pub const BEACONLESS_GRACE_S: &str = "seats.beaconless_grace_s";
-    pub const UPSTREAM_FRESH_S: &str = "seats.upstream_fresh_s";
     pub const PANE_TAIL_LINES: &str = "seats.pane_tail_lines";
     /// How old a screen the pane host holds may answer a look (crate::host::PaneHost::tail_held).
     pub const PANE_TAIL_TTL_S: &str = "seats.pane_tail_ttl_s";
@@ -60,9 +57,14 @@ pub mod keys {
     pub const STATED_TTL_H: &str = "usagestated.wall_ttl_h";
     /// How long a hookless pane may show no new bytes before its frame is not a turn (shipped default 600).
     pub const FRAME_STALE_S: &str = "seats.frame_stale_s";
-    pub const MOVE_WAITER_CARRY: &str = "seats.move_waiter_carry";
-    pub const MOVE_WAITER_CARRY_S: &str = "seats.move_waiter_carry_s";
 }
+
+/// Lines after an empty completion checked for the no-visible-output nudge before assistant text.
+const DROP_LOOKAHEAD_LINES: usize = 8;
+/// Grace window (seconds) during which a moved seat's carried wait rings on while its new client takes over.
+const MOVE_WAITER_CARRY_S: f64 = 10.0;
+/// Maximum age (seconds) of proxywatch's upstream record before its verdict is ignored as stale.
+const UPSTREAM_FRESH_S: f64 = 2400.0;
 
 // ---------------------------------------------------------------------------------------------
 // The instruments.
@@ -151,7 +153,7 @@ impl<'a> Gatherer<'a> {
             .as_ref()
             .map(|rows| rows.values().filter_map(|row| row.get("session").and_then(Value::as_str)).map(str::to_owned).collect())
             .unwrap_or_default();
-        let bound = crate::wake::live_set::carry_bound(inst.settings.get(crate::wake::live_set::CARRY_KEY).ok().as_ref());
+        let bound = crate::wake::live_set::CARRY_DEFAULT_S;
         let live = LiveSets::read(inst.global_dir, inst.boot.id.as_deref(), inst.now, bound);
         Self {
             inst,
@@ -392,7 +394,7 @@ impl<'a> Gatherer<'a> {
 
     fn pane(&self, seat: &str, rec: Option<&Rows>, record: &SeatRecord, census: &Result<&Census, String>, mine: &[&Row]) -> (Option<Pane>, Option<String>) {
         let name = rec.and_then(|r| r.get("pane_host")).and_then(Value::as_str);
-        bind_pane(seat, rec, record, || self.pane_list(name), census.is_ok(), mine, self.inst.settings)
+        bind_pane(self.inst.global_dir, seat, rec, record, || self.pane_list(name), census.is_ok(), mine, self.inst.settings)
     }
 
 
@@ -456,14 +458,10 @@ impl<'a> Gatherer<'a> {
         let path = newest_transcript(home, session)?;
         let limit = self.setting_f64(keys::TRANSCRIPT_TAIL_BYTES).ok()? as u64;
         let lines = tail_lines(&path, limit)?;
-        let lookahead = self.inst.settings.count(keys::DROP_LOOKAHEAD).ok()?;
-        if lookahead < 0 {
-            return None;
-        }
-        let ts = silent_drop_finding(&lines, lookahead as usize)?;
+        let lookahead = DROP_LOOKAHEAD_LINES;
+        let ts = silent_drop_finding(&lines, lookahead)?;
         Some(format!(
-            "an empty completion at {ts} was followed by the no-visible-output nudge within {lookahead} lines ({})",
-            keys::DROP_LOOKAHEAD
+            "an empty completion at {ts} was followed by the no-visible-output nudge within {lookahead} lines (seats.drop_lookahead)"
         ))
     }
 
@@ -559,15 +557,14 @@ impl<'a> Gatherer<'a> {
             }
         }
         if let Some(parked) = self.inst.chat.parked_waiter(seat) {
-            if self.inst.settings.flag(keys::MOVE_WAITER_CARRY).unwrap_or(true) {
-                let grace = self.inst.settings.number(keys::MOVE_WAITER_CARRY_S).unwrap_or(10.0);
-                return (
-                    Fact::word(state::LISTENER_ARMED),
-                    Some(format!(
-                        "a wait of this seat is parked on this fleetd (pid {parked}), carried in place for the grace seats.move_waiter_carry_s {grace} s"
-                    )),
-                );
-            }
+            // Moved seat waits carry over in place for MOVE_WAITER_CARRY_S while the new client takes over.
+            let grace = MOVE_WAITER_CARRY_S;
+            return (
+                Fact::word(state::LISTENER_ARMED),
+                Some(format!(
+                    "a wait of this seat is parked on this fleetd (pid {parked}), carried in place for the grace seats.move_waiter_carry_s {grace} s"
+                )),
+            );
         }
         let bound = match self.setting_f64(keys::REARM_LISTENING_S) {
             Ok(b) => b,
@@ -804,6 +801,7 @@ impl LiveReads<'_> {
             Some("IDLE") => (Fact::word(state::TURN_BETWEEN), Some(format!("hooks: {why}"))),
             // Its hooks dated the turn's end, but work of its session is still in flight (crate::working): a turn, for every closer.
             Some(w) if w == crate::working::WORKING => (Fact::word(state::TURN_MID), Some(why)),
+            Some(w) if w == state::TURN_JAMMED => (Fact::word(state::TURN_JAMMED), Some(why)),
             _ => (Fact::Unknown, Some(format!("no turn instrument answered (hooks: {why})"))),
         }
     }
@@ -903,7 +901,7 @@ impl LiveReads<'_> {
     /// A pane-read seat's other working signals (crate::working::pane_in_flight): its chat beat only for a stall.
     fn pane_working(&self, rec: Option<&Rows>, pane: Option<&Pane>, stalled: bool) -> Option<String> {
         let rec = rec?;
-        let window = self.settings.number(crate::working::WORKING_WRITE_S).unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S);
+        let window = crate::working::WORKING_WRITE_DEFAULT_S;
         let seat = rec.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty());
         let seen = if stalled { seat.zip(self.chat).and_then(|(s, chat)| chat.last_seen(s, &Rows::new()).ok().flatten()) } else { None };
         crate::working::pane_in_flight(self.global_dir, self.proc_root, rec, pane.and_then(|p| p.leader), seen, self.now, window)
@@ -922,7 +920,7 @@ impl LiveReads<'_> {
         }
         let lines = self.settings.count(keys::PANE_TAIL_LINES).ok()? as usize;
         let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines, false).ok()?;
-        crate::cliprompt::asking(&tail, &rows).map(crate::cliprompt::blocked)
+        crate::cliprompt::asking(&tail, &rows).map(|page| crate::cliprompt::blocked(&tail, page))
     }
 
     /// The words for a local pane whose bottom rows show its CLI's empty prompt (crate::cliprompt `seats.vendor_cli_idle_marker`).
@@ -981,14 +979,8 @@ impl LiveReads<'_> {
     /// `rec` is the seat's record: its config home, and its process and proxy for the work-in-flight signals.
     pub fn hook_turn(&self, session: Option<&str>, rec: Option<&Rows>) -> Result<(Option<&'static str>, String), String> {
         let empty = Rows::new();
-        let bar = |key: &str| {
-            if key == crate::working::WORKING_WRITE_S {
-                // A reader whose settings predate the key reads its shipped default; every other bar fails closed.
-                return Ok(self.settings.number(key).unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S));
-            }
-            self.setting_f64(key)
-        };
-        hook_word(self.global_dir, self.proc_root, session, self.now, rec.unwrap_or(&empty), &bar)
+        let bar = |key: &str| self.setting_f64(key);
+        hook_word(self.global_dir, self.proc_root, session, self.now, rec.unwrap_or(&empty), crate::working::WORKING_WRITE_DEFAULT_S, &bar)
     }
 
     /// state.py `hook_answered` (512).
@@ -1059,7 +1051,7 @@ impl LiveReads<'_> {
         if let Err(why) = fleetd_infra::regex::python(&pattern) {
             return (Fact::Unknown, Some(format!("{unwatched}the wall pattern does not compile here ({why})")));
         }
-        let window = self.settings.count(crate::health::WALL_TAIL_LINES_KEY).map_or(crate::health::WALL_TAIL_LINES_DEFAULT, |n| n as usize);
+        let window = crate::health::WALL_TAIL_LINES_DEFAULT;
         let zone = rec.and_then(|r| recipe::zone_of(r, &self.settings.words(recipe::ZONE_KEY).unwrap_or_default()));
         let (word, why) = crate::health::tail_wall_state(&tail, &pattern, rec.and_then(recipe::turn_end), zone.as_deref(), self.now, window);
         let fact = if word == state::UNKNOWN { Fact::Unknown } else { Fact::word(word) };
@@ -1125,10 +1117,7 @@ impl LiveReads<'_> {
         let Some(written) = doc.get("ts").filter(|v| !v.is_boolean()).and_then(facts::num) else {
             return (Some(Fact::Unknown), "proxywatch state carries no readable timestamp".to_owned());
         };
-        let bar = match self.setting_f64(keys::UPSTREAM_FRESH_S) {
-            Ok(b) => b,
-            Err(why) => return (Some(Fact::Unknown), why),
-        };
+        let bar = UPSTREAM_FRESH_S;
         let Some(routes) = w.seats.get(seat).filter(|r| !r.is_empty()) else {
             if now - written > bar {
                 return (Some(Fact::Unknown), format!("proxywatch state is {} old, bar {}s", age(now - written), bar as i64));
@@ -1371,7 +1360,9 @@ fn driver_read(rec: Option<&Rows>) -> (Option<Rows>, Option<String>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_pane(
+    global: &Path,
     seat: &str,
     rec: Option<&Rows>,
     record: &SeatRecord,
@@ -1432,7 +1423,7 @@ pub(crate) fn bind_pane(
     }
     let mut doc = rec.cloned().unwrap_or_default();
     doc.entry("seat".to_owned()).or_insert_with(|| Value::String(seat.to_owned()));
-    let named = crate::identity::pane_name(&Value::Object(doc), Some(&IdentityLookup(settings)));
+    let named = crate::identity::pane_name(Some(global), &Value::Object(doc), Some(&IdentityLookup(settings)));
     let carrying: Vec<&Pane> = rows.iter().filter(|p| p.alive && p.tab_title.as_deref() == Some(named.as_str())).collect();
     if carrying.len() == 1 {
         return (Some(carrying[0].clone()), None);
@@ -1666,14 +1657,29 @@ pub(crate) fn hook_record(global: &Path, session: Option<&str>) -> (Option<Rows>
         return (None, "the record names no session".to_owned());
     };
     let path = counters_path(global, session);
+    let own_result = counters_at(&path, session);
+
     if let Source::Read(Value::Object(runtime)) = facts::read_json(&path.with_file_name("runtime-session.json")) {
         if let Some(linked) = runtime.get("session_id").and_then(Value::as_str).filter(|l| !l.is_empty() && *l != session) {
             if let (Some(counters), why) = counters_at(&counters_path(global, linked), linked) {
+                let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+                let own_newest = own_result.0.as_ref().map(|c| newest_main_event(c, now));
+                let linked_newest = Some(newest_main_event(&counters, now));
+                // Own wins when its newest edge is not older than the linked one, and when only it dates an edge.
+                // Neither dates one: the session's own record stands, as before the link was read.
+                let own_wins = match (own_newest, linked_newest) {
+                    (Some(own_at), Some(linked_at)) => own_at >= linked_at,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if own_wins {
+                    return (own_result.0, own_result.1);
+                }
                 return (Some(counters), why);
             }
         }
     }
-    counters_at(&path, session)
+    own_result
 }
 
 /// state.py `_hook_edges` (456): the seat's own hook record's (call, opened, ended), each a time or None; `None` when the record names no session or does not read.
@@ -1731,6 +1737,13 @@ pub(crate) fn main_hook_at(global: &Path, session: Option<&str>, now: f64) -> Op
     [call, opened, ended, started].into_iter().flatten().reduce(f64::max)
 }
 
+/// The newest event of one hook record for the record-vs-record comparison in [`hook_record`].
+fn newest_main_event(counters: &Rows, now: f64) -> Option<f64> {
+    let (call, opened, ended) = edges(counters, now);
+    let started = edge(counters.get("session-started-at"), now);
+    [call, opened, ended, started].into_iter().flatten().reduce(f64::max)
+}
+
 /// Whether the seat's own turn is over by its hooks, normally or with an error, whatever its helpers and background shells
 /// still do. Only for a caller that looks at those itself (a seat's home, crate::desk); a closer asks [`hook_word`].
 pub(crate) fn own_turn_over(global: &Path, session: &str, now: f64, record: &Rows, bars: crate::working::Bars) -> bool {
@@ -1749,6 +1762,7 @@ pub(crate) fn hook_word(
     session: Option<&str>,
     now: f64,
     record: &Rows,
+    working_write_s: f64,
     bar: &dyn Fn(&str) -> Result<f64, String>,
 ) -> Result<(Option<&'static str>, String), String> {
     let config_home = record.get("config_home").and_then(Value::as_str);
@@ -1780,7 +1794,7 @@ pub(crate) fn hook_word(
                 });
             }
             if let Some(session) = session.filter(|s| !s.is_empty()) {
-                let bars = crate::working::Bars { write_s: bar(crate::working::WORKING_WRITE_S)?, tail_bytes: bar(keys::TRANSCRIPT_TAIL_BYTES)? as u64 };
+                let bars = crate::working::Bars { write_s: working_write_s, tail_bytes: bar(keys::TRANSCRIPT_TAIL_BYTES)? as u64 };
                 if let Some(signal) = crate::working::in_flight_with_counters(global, proc_root, record, session, e, now, bars, Some(&counters)) {
                     return Ok((Some(crate::working::WORKING), format!("{} {} ago, but {signal}", crate::working::LEAD, age((now - e).max(0.0)))));
                 }
@@ -1797,12 +1811,38 @@ pub(crate) fn hook_word(
         return Ok((None, format!("turn start was {} ago without a call in this turn", age(quiet))));
     }
     if !provisional && quiet > bar(keys::HOOK_RECENT_S)? {
+        if let Some(hung) = hung_request(config_home, session, bar(keys::TRANSCRIPT_TAIL_BYTES)? as u64, bar(keys::TURN_STALL_S)?, quiet, now, active) {
+            return Ok((Some(state::TURN_JAMMED), hung));
+        }
         if ended.is_none() {
             return Ok((None, format!("no turn end is recorded and its last call was {} ago", age(quiet))));
         }
         return Ok((None, format!("its turn opened after its last turn end and nothing has run in it for {} (seats.hook_recent_s)", age(quiet))));
     }
     Ok((Some("BUSY"), format!("its last call or turn start was {} ago, after its last turn end", age(quiet))))
+}
+
+/// A turn left hanging: its own hooks have been quiet for `quiet`, no tool call holds it, and its transcript ends on a record the model has not answered (a prompt, a tool result, a reply that stopped on no reason) that ITSELF has had no byte for `seats.turn_stall_s` — the case's own words.
+fn hung_request(config_home: Option<&str>, session: Option<&str>, tail_bytes: u64, stall: f64, quiet: f64, now: f64, active: Option<f64>) -> Option<String> {
+    if stall <= 0.0 || quiet < stall {
+        return None;
+    }
+    let (Some(home), Some(session)) = (config_home.filter(|h| !h.is_empty()), session.filter(|s| !s.is_empty())) else {
+        return None;
+    };
+    let path = newest_transcript(home, session)?;
+    match crate::working::ending(&path, tail_bytes)? {
+        crate::working::Ending::ToolCall(_, _) | crate::working::Ending::Ended => None,
+        // Only a byte dated after the turn it sits in: a fold or a resume writes a prompt or a tool result the seat
+        // never answers, and such a record is older than the turn (as `crate::working::goes_on` reads it).
+        crate::working::Ending::Mid(what, at) => at
+            .filter(|at| active.is_none_or(|a| *at >= a) && (now - at).max(0.0) >= stall)
+            .map(|_| format!(
+                "its turn opened {} ago and its transcript ends on {what}, with no tool call holding it and no byte since (seats.turn_stall_s {}): its request to the model hung",
+                age(quiet),
+                stall as i64
+            )),
+    }
 }
 
 /// state.py `_transcript_ending` (533): the newest main-chain record is an API error at or after `active`.
@@ -1845,6 +1885,7 @@ pub fn session_hook_turn(
     record: &Map<String, Value>,
     idle_owing_s: f64,
     hook_recent_s: f64,
+    turn_stall_s: f64,
     transcript_tail_bytes: u64,
     working_write_s: f64,
 ) -> (Option<&'static str>, String) {
@@ -1852,12 +1893,12 @@ pub fn session_hook_turn(
         Ok(match key {
             keys::IDLE_OWING_S => idle_owing_s,
             keys::HOOK_RECENT_S => hook_recent_s,
+            keys::TURN_STALL_S => turn_stall_s,
             keys::TRANSCRIPT_TAIL_BYTES => transcript_tail_bytes as f64,
-            crate::working::WORKING_WRITE_S => working_write_s,
             other => return Err(format!("no bound {other} is given to this read")),
         })
     };
-    hook_word(global, Path::new("/proc"), Some(session), now, record, &bar).unwrap_or_else(|why| (None, why))
+    hook_word(global, Path::new("/proc"), Some(session), now, record, working_write_s, &bar).unwrap_or_else(|why| (None, why))
 }
 
 /// state.py `counters_path` (371).
@@ -1944,6 +1985,7 @@ struct DirStamp {
     ctime_ns: i64,
 }
 
+/// own-stamp: a directory's identity: gather holds dirs, not files
 fn dir_stamp_at(path: &Path, now_ns: i64) -> Option<(DirStamp, bool)> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(path).ok()?;
@@ -2107,10 +2149,32 @@ fn is_fleet_command(text: &str) -> bool {
 /// transcripts.py `newest_transcript`: the newest regular `projects/*/<session>.jsonl`.
 use crate::facts::newest_transcript;
 
-/// transcripts.py `tail_lines`: the whole lines in the last `limit` bytes.
-pub(crate) fn tail_lines(path: &Path, limit: u64) -> Option<Vec<String>> {
-    let (raw, cut) = tail_window(path, limit)?; // fail-open-allow: transcripts.py's tail answers no lines for a file that will not read
-    let text = String::from_utf8_lossy(&raw);
+/// Fast byte substring check without UTF-8 conversion or heap allocation.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some(&first) = needle.first() else { return true };
+    let nlen = needle.len();
+    if haystack.len() < nlen {
+        return false;
+    }
+    let last_start = haystack.len() - nlen;
+    let mut pos = 0;
+    while pos <= last_start {
+        match haystack[pos..=last_start].iter().position(|&b| b == first) {
+            Some(off) => {
+                let at = pos + off;
+                if &haystack[at..at + nlen] == needle {
+                    return true;
+                }
+                pos = at + 1;
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+fn lines_from_tail(raw: &[u8], cut: bool) -> Vec<String> {
+    let text = String::from_utf8_lossy(raw);
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     if cut && !lines.is_empty() {
         lines.remove(0);
@@ -2118,7 +2182,31 @@ pub(crate) fn tail_lines(path: &Path, limit: u64) -> Option<Vec<String>> {
     if !raw.ends_with(b"\n") {
         lines.pop();
     }
-    Some(lines)
+    lines
+}
+
+#[cfg(test)]
+fn tail_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
+    let (arc, start, cut) = tail_window_arc(path, limit)?;
+    Some((arc[start..].to_vec(), cut))
+}
+
+/// transcripts.py `tail_lines`: the whole lines in the last `limit` bytes.
+pub(crate) fn tail_lines(path: &Path, limit: u64) -> Option<Vec<String>> {
+    let (raw, start, cut) = tail_window_arc(path, limit)?; // fail-open-allow: transcripts.py's tail answers no lines for a file that will not read
+    Some(lines_from_tail(&raw[start..], cut))
+}
+
+/// Like [`tail_lines`], but checks `needle` on the cached tail bytes before UTF-8 decoding or allocating any
+/// line `String`s. Returns `None` on I/O error (never caching failure as absence), `Some(None)` when `needle`
+/// does not appear in the tail window, and `Some(Some(lines))` when it does.
+pub(crate) fn tail_lines_if_contains(path: &Path, limit: u64, needle: &[u8]) -> Option<Option<Vec<String>>> {
+    let (raw, start, cut) = tail_window_arc(path, limit)?;
+    let slice = &raw[start..];
+    if !contains_bytes(slice, needle) {
+        return Some(None);
+    }
+    Some(Some(lines_from_tail(slice, cut)))
 }
 
 /// The tail window one transcript path holds between [`tail_lines`] calls, and the offset it ends at. A transcript
@@ -2210,16 +2298,17 @@ fn store_tail_entry(path: &Path, mut entry: TailEntry) {
 /// [`tail_window`] of a packed transcript: delegates directly to [`fleetd_infra::transcript::tail_and_length`],
 /// which maintains the shared bounded cost-aware `PACKED_TAIL_CACHE` across all crates without duplicating
 /// packed windows into `TAIL_CACHE` or evicting active plain transcripts.
-fn packed_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
+fn packed_window(path: &Path, limit: u64) -> Option<(Arc<[u8]>, usize, bool)> {
     // fail-open-allow: tail_lines answers None for a transcript that does not read, and each caller says it did not
     let (window, end) = fleetd_infra::transcript::tail_and_length(path, limit).ok()?;
-    Some((window, end > limit))
+    Some((Arc::from(window), 0, end > limit))
 }
 
+/// own-stamp: fold: the tail window holds the identity of the file it read
 /// The file's last `limit` bytes (the whole file when smaller) and whether it was cut, as
 /// [`fleetd_infra::fs::read_no_follow`]'s tail read answers them — served from [`TAIL_CACHE`] when the transcript
-/// only grew since the held read.
-fn tail_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
+/// only grew since the held read, returning an `Arc<[u8]>` + slice offset to avoid redundant 256 KiB copies.
+fn tail_window_arc(path: &Path, limit: u64) -> Option<(Arc<[u8]>, usize, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     use std::os::unix::fs::MetadataExt as _;
     if fleetd_infra::transcript::is_packed(path) {
@@ -2274,6 +2363,10 @@ fn tail_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
         if trusted {
             let wlen = entry.window.len() as u64;
             let win_start = entry.end - wlen;
+            if delta == 0 && needed_start >= win_start {
+                let skip = (wlen - want) as usize;
+                return Some((Arc::clone(&entry.window), skip, cut));
+            }
             let mut held = Vec::with_capacity(want.saturating_add(wlen).min(8 << 20) as usize);
             // The missing prefix, only when this call's `limit` reaches back before the held window; then the
             // appended suffix. Together they never exceed `limit` payload bytes.
@@ -2296,11 +2389,10 @@ fn tail_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
                 // never more: a 256 KiB poller does not let the window creep toward TAIL_WINDOW_CAP as the file grows.
                 let limit_cap = entry.limit_cap.max(limit).min(TAIL_WINDOW_CAP);
                 let keep = held.len().min(limit_cap as usize);
-                let window = Arc::from(&held[held.len() - keep..]);
-                let skip = held.len() - want as usize;
-                let raw = held[skip..].to_vec();
-                store_tail_entry(path, TailEntry { dev: meta.dev(), ino: meta.ino(), end: file_len, mtime_ns, ctime_ns, limit_cap, window, seq: 0 });
-                return Some((raw, cut));
+                let window: Arc<[u8]> = Arc::from(&held[held.len() - keep..]);
+                let skip = keep - want as usize;
+                store_tail_entry(path, TailEntry { dev: meta.dev(), ino: meta.ino(), end: file_len, mtime_ns, ctime_ns, limit_cap, window: Arc::clone(&window), seq: 0 });
+                return Some((window, skip, cut));
             }
         }
     }
@@ -2324,9 +2416,10 @@ fn tail_window(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
     let end = read_start.saturating_add(raw.len() as u64);
     let limit_cap = limit.min(TAIL_WINDOW_CAP);
     let keep = (raw.len() as u64).min(limit_cap) as usize;
-    let window = Arc::from(&raw[raw.len() - keep..]);
+    let window: Arc<[u8]> = Arc::from(&raw[raw.len() - keep..]);
+    let ret: Arc<[u8]> = if keep == raw.len() { Arc::clone(&window) } else { Arc::from(raw) };
     store_tail_entry(path, TailEntry { dev: meta.dev(), ino: meta.ino(), end, mtime_ns, ctime_ns, limit_cap, window, seq: 0 });
-    Some((raw, cut))
+    Some((ret, 0, cut))
 }
 
 /// silentdrop.py `is_drop` (19): an assistant `end_turn` row with no tool_use, text or thinking block — and output
@@ -4212,5 +4305,345 @@ mod hooks_answered_tests {
     fn a_call_with_no_turn_opening_dates_is_the_seats_own() {
         let (fact, why) = answered(serde_json::json!({"turn-ended-at": 4000.0, "call-at": 4060.0}));
         assert_eq!(fact, Fact::Bool(true), "{why:?}");
+    }
+}
+
+#[cfg(test)]
+mod hung_turn_tests {
+    use super::*;
+    use serde_json::{json, Map};
+    use std::io::Write;
+
+    const SESSION: &str = "15916-15916-15916-15916-1591615916159";
+    const NOW: f64 = 1_800_000_000.0;
+
+    struct Bounds;
+    impl crate::host::Settings for Bounds {
+        fn get(&self, key: &str) -> Result<Value, String> {
+            match key {
+                keys::HOOK_RECENT_S => Ok(serde_json::json!(300)),
+                keys::TURN_STALL_S => Ok(serde_json::json!(1200)),
+                keys::TRANSCRIPT_TAIL_BYTES => Ok(serde_json::json!(262_144)),
+                _ => Err(format!("{key} is not set")),
+            }
+        }
+    }
+
+    struct NoPanes;
+    impl Panes for NoPanes {
+        fn panes(&self, _host: Option<&str>) -> Result<Vec<Pane>, String> {
+            Ok(Vec::new())
+        }
+        fn tail(&self, _host: Option<&str>, _handle: &str, _lines: usize, _fresh: bool) -> Result<String, String> {
+            Err("no pane is read here".into())
+        }
+    }
+
+    /// A Claude seat of `quiet` seconds ago: its hook record, and a transcript whose last record is `ending`
+    /// (`"call"` one open tool call, `"parallel"` one of two answered and one still running, `"ended"` a turn Claude
+    /// Code dated as done, else mid-turn and unanswered). `byte_age` is how old that last record itself is, so a seat
+    /// still writing says so; it defaults to `quiet`.
+    fn seat(case: &str, quiet: f64, counters: Value, ending: &str, byte_age: f64) -> (std::path::PathBuf, Map<String, Value>) {
+        let root = std::env::temp_dir().join(format!("hung-turn-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (global, home, proc_root) = (root.join("global"), root.join("home"), root.join("proc"));
+        for dir in [&global.join(".state/reflex-state").join(SESSION), &home.join("projects/proj"), &proc_root] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let stamp = |ago: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts((NOW - ago) as i64, 0).unwrap().format_utc_seconds();
+        let result = |id: &str, ago: f64| json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}, "timestamp": stamp(ago)});
+        let ask = |id: &str, name: &str| json!({"type": "assistant", "message": {"id": "msg_1", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": id, "name": name, "input": {}}]}, "timestamp": stamp(quiet)});
+        let last = match ending {
+            "call" => json!({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}, "timestamp": stamp(byte_age)}),
+            "thinking" => json!({"type": "assistant", "message": {"stop_reason": null, "content": [{"type": "text", "text": "thinking"}]}, "timestamp": stamp(byte_age)}),
+            "ended" => json!({"type": "system", "subtype": "turn_duration", "timestamp": stamp(byte_age)}),
+            _ => result("toolu_1", byte_age),
+        };
+        let first = json!({"type": "user", "message": {"content": "carry on"}, "timestamp": stamp(quiet.max(byte_age))});
+        let mut file = std::fs::File::create(home.join("projects/proj").join(format!("{SESSION}.jsonl"))).unwrap();
+        match ending {
+            "parallel" => writeln!(file, "{}\n{}\n{}", ask("toolu_2", "Read"), result("toolu_1", byte_age), ask("toolu_1", "Bash")).unwrap(),
+            "parallel-first" => writeln!(file, "{}\n{}\n{}", ask("toolu_1", "Bash"), result("toolu_2", byte_age), ask("toolu_2", "Read")).unwrap(),
+            _ => writeln!(file, "{first}\n{last}").unwrap(),
+        };
+        let dir = counters_path(&global, SESSION).parent().unwrap().to_path_buf();
+        std::fs::write(dir.join("counters.json"), counters.to_string()).unwrap();
+        let record = json!({"seat": case, "harness": "claude", "session": SESSION, "config_home": home});
+        (root, record.as_object().cloned().unwrap())
+    }
+
+    /// The turn of a seat of `quiet` seconds ago, and the verdict its facts answer.
+    fn turn_of(case: &str, quiet: f64, counters: Value, ending: &str) -> (Pair, crate::state::Verdict) {
+        turn_of_byte_age(case, quiet, counters, ending, quiet)
+    }
+
+    fn turn_of_byte_age(case: &str, quiet: f64, counters: Value, ending: &str, byte_age: f64) -> (Pair, crate::state::Verdict) {
+        let (root, record) = seat(case, quiet, counters, ending, byte_age);
+        let cache = LiveCache::default();
+        let panes = NoPanes;
+        let reads = LiveReads { global_dir: &root.join("global"), proc_root: &root.join("proc"), settings: &Bounds, panes: &panes, now: NOW, cache: &cache, chat: None };
+        let turn = reads.turn(Some(&record), None, Some(SESSION), Some(true));
+        let mut facts = crate::state::Facts::default();
+        for slot in [&mut facts.retired, &mut facts.archived, &mut facts.park, &mut facts.paused, &mut facts.frozen, &mut facts.stopped, &mut facts.hookless,
+            &mut facts.coordinator, &mut facts.answered] {
+            *slot = Fact::Bool(false);
+        }
+        for slot in [&mut facts.expected, &mut facts.saved, &mut facts.settings] {
+            *slot = Fact::Bool(true);
+        }
+        facts.program = Fact::word("running");
+        facts.listener = Fact::word(crate::state::LISTENER_ARMED);
+        facts.line = Fact::word(crate::state::LINE_CLEAR);
+        let (word, why) = turn;
+        facts.turn = word.clone();
+        let verdict = facts.classify();
+        let _ = std::fs::remove_dir_all(&root);
+        ((word, why), verdict)
+    }
+
+    /// A turn that opened 21 minutes ago, nothing answered and no tool call holding it: Stuck, told to its lead.
+    #[test]
+    fn a_turn_with_no_byte_for_the_stall_time_and_no_call_open_reads_stuck() {
+        let (turn, verdict) = turn_of(
+            "hung",
+            1260.0,
+            serde_json::json!({"turn-opened-at": NOW - 1260.0, "call-at": NOW - 1260.0}),
+            "result",
+        );
+        assert_eq!(turn.0, Fact::word(state::TURN_JAMMED), "{turn:?}");
+        assert_eq!(verdict.state, crate::state::STUCK, "{verdict:?}");
+        assert!(turn.1.as_deref().is_some_and(|why| why.contains("seats.turn_stall_s")), "{turn:?}");
+    }
+
+    /// The control arm: the same 21 quiet minutes with ONE OPEN TOOL CALL is a long build, never Stuck. What the seat
+    /// reads is what it read before this change (its hooks silent past seats.hook_recent_s), not a stall.
+    #[test]
+    fn a_turn_held_by_one_open_tool_call_is_never_stuck() {
+        let (turn, verdict) = turn_of(
+            "open-call",
+            1260.0,
+            serde_json::json!({"turn-opened-at": NOW - 1260.0, "call-at": NOW - 1260.0}),
+            "call",
+        );
+        assert_ne!(verdict.state, crate::state::STUCK, "{verdict:?}");
+        assert_eq!(verdict.state, "Unknown", "{verdict:?}");
+        assert!(turn.1.as_deref().is_some_and(|why| why.contains("no turn end is recorded")), "{turn:?}");
+    }
+
+    /// A turn 10 quiet minutes old is under the stall time and is left alone, exactly as today.
+    #[test]
+    fn a_quiet_turn_under_the_stall_time_is_left_alone() {
+        let (_, verdict) = turn_of(
+            "recent",
+            600.0,
+            serde_json::json!({"turn-opened-at": NOW - 600.0, "call-at": NOW - 600.0}),
+            "result",
+        );
+        assert_eq!(verdict.state, "Unknown", "{verdict:?}");
+    }
+
+    /// A turn its hooks ended: IDLE, whatever its transcript ends on.
+    #[test]
+    fn an_ended_turn_is_not_stuck() {
+        let (_, verdict) = turn_of(
+            "ended",
+            1260.0,
+            serde_json::json!({"turn-opened-at": NOW - 1260.0, "call-at": NOW - 1260.0, "turn-ended-at": NOW - 60.0}),
+            "thinking",
+        );
+        assert_eq!(verdict.state, crate::state::LISTENING, "{verdict:?}");
+    }
+
+    /// A hung turn AFTER a turn that ended: `turn-ended-at` is never cleared, so a seat that has finished one turn
+    /// before hung on its next is the common case, not a first turn. It reads Stuck too.
+    #[test]
+    fn a_hung_turn_after_a_turn_that_ended_reads_stuck() {
+        let (turn, verdict) = turn_of(
+            "later-hung",
+            1260.0,
+            serde_json::json!({"turn-opened-at": NOW - 1260.0, "call-at": NOW - 1260.0, "turn-ended-at": NOW - 1400.0}),
+            "result",
+        );
+        assert_eq!(turn.0, Fact::word(state::TURN_JAMMED), "{turn:?}");
+        assert_eq!(verdict.state, crate::state::STUCK, "{verdict:?}");
+    }
+
+    /// The control arm the criterion names: a turn that is still WRITING. A parallel sibling's tool result landed 30 s
+    /// ago, so its transcript has a byte inside seats.turn_stall_s whatever its hooks' quiet age: left alone.
+    #[test]
+    fn a_turn_whose_transcript_still_writes_is_left_alone() {
+        let (turn, verdict) = turn_of_byte_age(
+            "still-writing",
+            1260.0,
+            serde_json::json!({"turn-opened-at": NOW - 1260.0, "call-at": NOW - 1260.0}),
+            "result",
+            30.0,
+        );
+        assert_ne!(verdict.state, crate::state::STUCK, "{turn:?}");
+        assert_eq!(verdict.state, "Unknown", "{turn:?}");
+        assert!(turn.1.as_deref().is_some_and(|why| why.contains("no turn end is recorded")), "{turn:?}");
+    }
+
+    #[test]
+    fn a_parallel_call_still_open_is_never_stuck() {
+        for (case, ending) in [("parallel-open", "parallel"), ("parallel-first", "parallel-first")] {
+            let (turn, verdict) = turn_of(case, 1260.0, serde_json::json!({"turn-opened-at": NOW - 1260.0, "call-at": NOW - 1260.0}), ending);
+            assert_ne!(verdict.state, crate::state::STUCK, "{case}: {turn:?}");
+            assert_eq!(verdict.state, "Unknown", "{case}: {turn:?}");
+            assert!(turn.1.as_deref().is_some_and(|why| why.contains("no turn end is recorded")), "{case}: {turn:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hook_record_link_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Write one session's hook record and, beside it, a runtime-session.json naming another session.
+    fn estate(tag: &str, session: &str, counters: Value, linked: Option<&str>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("g5-hook-link-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        std::fs::create_dir_all(&global).unwrap();
+        let path = counters_path(&global, session);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, counters.to_string()).unwrap();
+        if let Some(linked) = linked {
+            std::fs::write(
+                path.with_file_name("runtime-session.json"),
+                json!({"session_id": linked}).to_string(),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_link_to_an_older_session_does_not_hide_the_seats_own_newer_record() {
+        let now = 1_700_000_000.0;
+        let dir = estate(
+            "older",
+            "own-session",
+            json!({"call-at": now - 10.0, "turn-opened-at": now - 40.0, "turn-ended-at": now - 5.0}),
+            Some("old-session"),
+        );
+        let global = dir.join("_global");
+        let linked_path = counters_path(&global, "old-session");
+        std::fs::create_dir_all(linked_path.parent().unwrap()).unwrap();
+        // The linked record ended days ago: the file is older than the record it points at.
+        std::fs::write(
+            linked_path,
+            json!({"call-at": now - 600_000.0, "turn-opened-at": now - 600_030.0, "turn-ended-at": now - 600_005.0}).to_string(),
+        )
+        .unwrap();
+
+        let (counters, _) = hook_record(&global, Some("own-session"));
+        let counters = counters.unwrap_or_else(|| panic!("the seat's own hook record must read"));
+        assert_eq!(
+            counters.get("turn-ended-at").and_then(Value::as_f64),
+            Some(now - 5.0),
+            "the seat's own newer record must win over the link to one that ended earlier"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link to a NEWER session still wins, as before: this is the case the link exists for.
+    #[test]
+    fn a_link_to_a_newer_session_still_wins() {
+        let now = 1_700_000_000.0;
+        let dir = estate(
+            "newer",
+            "own-session",
+            json!({"call-at": now - 600_000.0, "turn-opened-at": now - 600_030.0, "turn-ended-at": now - 600_005.0}),
+            Some("new-session"),
+        );
+        let global = dir.join("_global");
+        let linked_path = counters_path(&global, "new-session");
+        std::fs::create_dir_all(linked_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            linked_path,
+            json!({"call-at": now - 10.0, "turn-opened-at": now - 40.0, "turn-ended-at": now - 5.0}).to_string(),
+        )
+        .unwrap();
+
+        let (counters, _) = hook_record(&global, Some("own-session"));
+        let counters = counters.unwrap_or_else(|| panic!("the linked hook record must read"));
+        assert_eq!(
+            counters.get("turn-ended-at").and_then(Value::as_f64),
+            Some(now - 5.0),
+            "a link to a newer session still wins"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One record alone is read as today: no link, the seat's own counters. A record that dates only a session
+    /// start still wins over a link whose record dates none of the main events, so the link cannot hide it.
+    #[test]
+    fn one_record_alone_is_read_as_today_and_a_session_start_alone_still_wins() {
+        let now = 1_700_000_000.0;
+        // No link at all: the seat's own record, read as before.
+        let dir = estate("alone", "own-session", json!({"call-at": now - 10.0, "turn-ended-at": now - 5.0}), None);
+        let global = dir.join("_global");
+        let (counters, _) = hook_record(&global, Some("own-session"));
+        let counters = counters.unwrap_or_else(|| panic!("the seat's own hook record must read"));
+        assert_eq!(counters.get("turn-ended-at").and_then(Value::as_f64), Some(now - 5.0), "one record alone is read as today");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A link whose record dates no main event, against an own record that dates only a session start:
+        // the seat's own record must not be hidden by the empty link.
+        let dir = estate("start-only", "own-session", json!({"session-started-at": now - 2.0}), Some("empty-session"));
+        let global = dir.join("_global");
+        let linked_path = counters_path(&global, "empty-session");
+        std::fs::create_dir_all(linked_path.parent().unwrap()).unwrap();
+        std::fs::write(linked_path, json!({"helper-call-at": now - 1.0}).to_string()).unwrap();
+
+        let (counters, _) = hook_record(&global, Some("own-session"));
+        let counters = counters.unwrap_or_else(|| panic!("the seat's own hook record must read"));
+        assert_eq!(
+            counters.get("session-started-at").and_then(Value::as_f64),
+            Some(now - 2.0),
+            "a session start alone still wins over a link that dates no main event"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The assertion is on the VALUE [`newest_main_event`] picks, not on which record wins: both records win under
+    /// either rule, so only the value tells them apart.
+    #[test]
+    fn a_linked_agy_call_after_the_turn_end_with_no_turn_opening_still_wins() {
+        let now = 1_700_000_000.0;
+        let dir = estate(
+            "agy",
+            "own-session",
+            json!({"call-at": now - 900_000.0, "turn-ended-at": now - 900_030.0}),
+            Some("agy-session"),
+        );
+        let global = dir.join("_global");
+        let linked_path = counters_path(&global, "agy-session");
+        std::fs::create_dir_all(linked_path.parent().unwrap()).unwrap();
+        // The linked record's turn ended earlier still, but its call is the newest event of either record.
+        std::fs::write(
+            linked_path,
+            json!({"call-at": now - 5.0, "turn-ended-at": now - 600_000.0}).to_string(),
+        )
+        .unwrap();
+
+        let linked = json!({"call-at": now - 5.0, "turn-ended-at": now - 600_000.0});
+        let linked_rows = linked.as_object().unwrap();
+        assert_eq!(
+            newest_main_event(linked_rows, now),
+            Some(now - 5.0),
+            "a linked agy call with no turn opening is the newest edge; dropping it read the older turn end"
+        );
+        // And the record the comparison picks is the linked one, as before.
+        let (counters, _) = hook_record(&global, Some("own-session"));
+        let counters = counters.unwrap_or_else(|| panic!("the linked hook record must read"));
+        assert_eq!(
+            counters.get("call-at").and_then(Value::as_f64),
+            Some(now - 5.0),
+            "the linked record still wins the comparison"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -79,15 +79,16 @@ fn account_home() -> String {
         .unwrap_or_else(|| "/".to_string())
 }
 
+/// Timeout for `repo-backup entries` in seconds.
+const BACKUP_TIMEOUT_S: f64 = 10.0;
+/// Maximum allowed age of the rules store's last backup in seconds.
+const BACKUP_MAX_AGE_S: f64 = 7200.0;
+
 /// `entries(home)`: run `<tool> entries` under the backup env, parse the six-field rows.
 fn entries(settings: &Product, now: f64) -> Result<Vec<[String; FIELD_COUNT]>, String> {
     let paths = paths(settings, now)?;
     let tool = paths[0].clone();
-    let timeout = settings
-        .resolve("store_backup.timeout_s", None, now)
-        .ok()
-        .and_then(|r| r.value.as_f64())
-        .unwrap_or(10.0);
+    let timeout = BACKUP_TIMEOUT_S;
     let mut cmd = Command::new(&tool);
     cmd.arg("entries")
         .env_clear()
@@ -181,11 +182,7 @@ fn status(
     now: f64,
 ) -> (Vec<String>, Vec<String>, u8) {
     let unknown = |msg: String| (vec![], vec![format!("fleet store backup: UNKNOWN: {msg}")], 1);
-    let limit = settings
-        .resolve("store_backup.max_age_s", None, now)
-        .ok()
-        .and_then(|r| r.value.as_f64())
-        .unwrap_or(7200.0);
+    let limit = BACKUP_MAX_AGE_S;
     let rows = match entries(settings, now) {
         Ok(r) => r,
         Err(e) => return unknown(e),

@@ -770,17 +770,6 @@ fn task_val_has_terminal_goal(row: &Map<String, Value>, terminal: &[String]) -> 
     }
 }
 
-fn live_words(ctx: &LiveFactContext, key: &str, default: &[&str]) -> Vec<String> {
-    match super::seat::live_setting(ctx, key) {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-            .collect(),
-        Some(Value::Null) | None => default.iter().map(|s| (*s).to_string()).collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn live_str_off_if_unread(ctx: &LiveFactContext, key: &str) -> String {
     fleetd_infra::settings_read::off_if_unread(
         super::seat::live_setting(ctx, key).and_then(|v| v.as_str().map(str::to_string)),
@@ -912,15 +901,17 @@ fn pick_goal_from_rows(
     Some((text, source))
 }
 
+const LEDGER_LIVE_STATUSES: [&str; 2] = ["open", "in_progress"];
+const LEDGER_HOT_PRIORITIES: [&str; 2] = ["P0", "P1"];
+const GOAL_TERMINAL_FIELDS: [&str; 2] = ["superseded", "report_ref"];
+
 pub(super) fn ledger_goal(ctx: &LiveFactContext, seat: &str) -> Option<(String, String)> {
     if seat.is_empty() || ctx.global_dir.as_os_str().is_empty() {
         return None;
     }
-    let live: BTreeSet<String> = live_words(ctx, "carry.ledger_live_statuses", &["open", "in_progress"])
-        .into_iter()
-        .collect();
-    let hot = live_words(ctx, "carry.ledger_hot_priorities", &["P0", "P1"]);
-    let terminal = live_words(ctx, "refocus.goal_terminal_fields", &["superseded", "report_ref"]);
+    let live: BTreeSet<&str> = LEDGER_LIVE_STATUSES.into_iter().collect();
+    let hot: Vec<String> = LEDGER_HOT_PRIORITIES.iter().map(|s| (*s).to_string()).collect();
+    let terminal: Vec<String> = GOAL_TERMINAL_FIELDS.iter().map(|s| (*s).to_string()).collect();
     let tasks = tasks_of(ctx).ok()?;
     let owned = tasks
         .open_rows_nonblocking(|r| task_val_str(r.get("owner")) == seat && status_word(r).is_some_and(|s| live.contains(s)))

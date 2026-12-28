@@ -18,15 +18,11 @@ pub enum SourceKind {
     LaneRegistry,
     SeatRecords,
     RosterRecords,
-    Pulse,
     Nodes,
     Vitals,
     SettingsFold,
-    BigAsks,
     Actuators,
     Plan,
-    Whispers,
-    Slice,
     Health,
     Quota,
     Capacity,
@@ -36,15 +32,16 @@ pub enum SourceKind {
     Features,
     Configs,
     AgentMap,
-    Sensors,
-    Loop,
-    Trace,
     Models,
     Landed,
     Signing,
     /// The Rainbow Compact (crate::rainbow_compact): the constitution's page one — five lines, their
     /// guards and weekly fire counts from the friction census.
     RainbowCompact,
+    /// The Climbs page (crate::climbs_page): every hill climb, from the record the `hillclimb` program writes.
+    Climbs,
+    /// The Guards page (crate::guards_page): each guard that refuses, its week and the owner's three presses.
+    Guards,
     /// The activity page (crate::activity_page::PAGE): the seat activity graph (agents and lanes, 48 h); not a PAGES row.
     Activity,
     DueTruth,
@@ -89,28 +86,24 @@ pub const PAGES: &[Page] = &[
     page!("work", "Work", "task todo ticket", "stable", "fab task list --all-projects", "work_read", SourceKind::TaskFold),
     page!("burndown", "Burndown", "graph trend open problems", "stable", "fab task list --all-projects --json; fleetd tick burndown show", "console_burndown.burndown_read", SourceKind::Burndown),
     page!("morning-trend", "Morning trend", "mood satisfaction", "experimental", "this page with ?format=json", "console_morning_trend.morning_trend_read", SourceKind::MorningLog),
+    page!("climbs", "Climbs", "goal number progress hill pulse", "stable", "hillclimb climbs", "climbs_read", SourceKind::Climbs),
     page!("projects", "Projects", "repo team", "stable", "fleet projects list; fleet team KEY; fleet ship mode --project P --json; fab task health --all-projects", "console_fabric.projects_read", SourceKind::ProjectRegistry),
     page!("lanes", "Branches", "branch worktree", "stable", "fab work list --json; fab work map --json (in the project)", "console_fabric.lanes_read", SourceKind::LaneRegistry),
-    page!("pulse", "Pulse", "mood feeling", "experimental", "fleet seat mood set <word> --rating 1-5; this page with ?format=json", "pulse_read", SourceKind::Pulse),
     page!("nodes", "Machines", "machine box computer cpu gpu", "stable", "fab capacity --json", "nodes_read", SourceKind::Nodes),
     page!("drives", "Drives", "disk storage space full", "stable", "fleet vitals collect --dry", "drives_read", SourceKind::Vitals),
     page!("settings", "Settings", "option password login key", "stable", "fleet settings get KEY", "settings_read", SourceKind::SettingsFold),
-    page!("big-asks", "Big asks", "plan request", "experimental", "fleet plan --json", "bigasks_read", SourceKind::BigAsks),
+    page!("choices", "Choices", "choose change option how when", "stable", "fleet settings; fleet settings --json", "fleetd_store::settings::choices::read", SourceKind::SettingsFold),
+    page!("guards", "Guards", "rule refused blocked stop off note", "stable", "fleet friction --days 7 --json", "console_guards.read", SourceKind::Guards),
     page!("actuators", "Switches", "automatic fix toggle", "stable", "fleet toggle [NAME [on|off|status]]; fleet actuators; fleet actuators sample", "actuators_read", SourceKind::Actuators),
-    page!("whispers", "Whispers", "note hint reminder", "experimental", "this page with ?format=json", "whispers_read", SourceKind::Whispers),
-    page!("slice", "Slice", "rule ruling", "experimental", "fleet seat learn slice", "slice_read", SourceKind::Slice),
     page!("health", "Health", "broken error down slow status", "stable", "fleet q board health; fleet pieces list; timer probe; socket ops chat.index, hook.stats, identity.stats; fronts' gauges from run/fleetd-rs.sock.handoff-stats.json, hooks-unanswered.jsonl and /proc", "health_read", SourceKind::Health),
-    page!("seats", "Agents", "agent seat who", "stable", "fleet seat list --json", "seats_read", SourceKind::SeatRecords),
+    page!("seats", "Agents", "agent seat who team lead", "stable", "fleet seat list --json; fleet team PROJECT", "seats_read", SourceKind::SeatRecords),
     page!("capacity", "Capacity", "money cost spend quota limit account", "stable", "fleet capacity board --json --all; fleet burn; fleet creds; fleet accounts", "capacity_read", SourceKind::Capacity),
     page!("sessions", "Sessions", "history transcript", "stable", "fleet sessions", "sessions_read", SourceKind::Sessions),
     page!("experts", "Experts", "advice ask", "stable", "fleet expert list; fleet expert who PATH|WORDS; fleet expert for-files PATH; fleet expert ask|open|rebuild TOPIC; fleet expert expire [--topic TOPIC] --apply", "console_experts.experts_read", SourceKind::Experts),
-    page!("fire", "Fire", "urgent emergency stop", "experimental", "fleet fire list; fleet fire stops; fleet fire stop ID", "console_fire.fire_read", SourceKind::Fire),
+    page!("fire", "Fire", "failing test fix cure", "experimental", "fleet settings set fire.cure_red false", "console_fire.fire_read", SourceKind::Fire),
     page!("features", "Features", "phone notification voice switch", "stable", "fleet pieces list; fleet tools", "features_read", SourceKind::Features),
     page!("configs", "Skills", "skill", "stable", "fleet skills; fleet skills dupes; fleet store counts; fleet pieces list", "console_configs.configs_read", SourceKind::Configs),
     page!("map", "Map", "search", "experimental", "fleet map --regions --json; fleet map WORDS --json; fleet map --trailhead PROJECT", "console_map.map_read", SourceKind::AgentMap),
-    page!("sensors", "Seat sensors", "seat live", "experimental", "fleet q NAME; fab score; fab release follow status; fab job list; the seat's transcript; this page with ?format=json", "console_sensors.read", SourceKind::Sensors, stream: true, parts: &[]),
-    page!("loop", "Loop", "cycle", "experimental", "fleet loop SEAT --json", "console_loop.loop_read", SourceKind::Loop),
-    page!("trace", "Trace", "log event", "experimental", "fleet q trace --since 1h [--until T] [--seat S] [--json]", "console_trace.trace_read", SourceKind::Trace),
     page!("models", "Models", "model ai", "stable", "fleet settings get models.roles; fleet settings get models.assign; lab eval status --campaign NAME", "console_models.models_read", SourceKind::Models),
     page!("landed", "Landed", "merge commit release shipped", "stable", "fab ci --json (in the repo); fleet q main; fab gate canary status --json", "console_fabric.landed_read", SourceKind::Landed),
     page!("signing", "Signing", "signature proof verify", "stable", "fleet notary SHA; fleet notary status|digest SEAT; fleet chat transport status; fleet chat verify; fleet premise-check ID; fab records list", "console_signing.signing_read", SourceKind::Signing, stream: false, parts: &["receipts"]),
@@ -118,7 +111,7 @@ pub const PAGES: &[Page] = &[
 ];
 
 /// Legacy redirect-only URL aliases not listed in [`PAGES`] or the nav menu:
-/// HTML GETs redirect (302): `/team` and `/roster` to `/seats`, `/quota` to `/capacity`, `/plan` to `/work?tab=take`
+/// HTML GETs redirect (302): `/team` to the Team tab of `/seats`, `/roster` to `/seats`, `/quota` to `/capacity`, `/plan` to `/work?tab=take`
 /// (crate::http `moved_to`), while `?format=json` still answers at the old address.
 pub const ALIAS_PAGES: &[Page] = &[
     page!("team", "Team", "", "stable", "fleet seat list --json; fleet capacity board", "console_team.team_read", SourceKind::SeatRecords),
@@ -225,6 +218,7 @@ pub const CHAT_ROUTES: &[&str] = &[
     "/api/owner/chat",
     "/api/owner/chat/open",
     "/api/owner/chat/read",
+    "/api/owner/chat/signs",
     "/api/owner/dm",
     "/api/owner/meld/open",
     "/api/owner/react",
@@ -275,6 +269,7 @@ pub const KNOWN_POST_ENDPOINTS: &[&str] = &[
     "/api/owner/chat",
     "/api/owner/chat/open",
     "/api/owner/chat/read",
+    "/api/owner/chat/signs",
     "/api/owner/codex-reset",
     "/api/owner/config",
     "/api/owner/config/restore",
@@ -284,9 +279,10 @@ pub const KNOWN_POST_ENDPOINTS: &[&str] = &[
     "/api/owner/force-move",
     "/api/owner/friction/dial",
     "/api/owner/furlough/recall",
+    "/api/owner/guard",
+    "/api/owner/outward",
     "/api/owner/handoff",
     "/api/owner/homes",
-    "/api/owner/inject/act",
     "/api/owner/kudos",
     "/api/owner/land/keep",
     "/api/owner/land/take-out",
@@ -348,7 +344,7 @@ mod tests {
     #[test]
     fn is_experimental_flags_group_or_state_and_rejects_stable_non_experimental() {
         let by_row = Page {
-            key: "pulse",
+            key: "map",
             path: "/g",
             title: "G",
             words: "",

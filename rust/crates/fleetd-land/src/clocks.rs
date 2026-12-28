@@ -5,7 +5,7 @@
 //! commit was published counts from then on. A pass moves on by itself to every later head where the test reads the same
 //! things (`Event::Listed`). A red and a green of one commit are unsteady: neither counts.
 
-use crate::kinds::{Answer, Check, Oid, Place, Proof, TestId};
+use crate::kinds::{Answer, Check, Digest, Oid, Place, Proof, TestId};
 use crate::log::{Entry, Event, LandedRef};
 use crate::seams::Red;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const EARLY_KEPT_MS: u64 = 24 * 3_600_000;
 
 /// One answer of one test: the log number of the commit it ran on, the commit, and when it ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Mark {
     pub head: u64,
     pub commit: Oid,
@@ -23,7 +23,7 @@ pub struct Mark {
 }
 
 /// The reds of one test on the newest head of main where it was red.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LastRed {
     pub head: u64,
     pub place: Place,
@@ -34,7 +34,7 @@ pub struct LastRed {
 }
 
 /// Internal standing-epoch watermark ignored by logical equality.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct StandingSince(u64);
 
 impl Default for StandingSince {
@@ -51,17 +51,17 @@ impl PartialEq for StandingSince {
 
 impl Eq for StandingSince {}
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Clock {
     pub last_green: Option<Mark>,
     /// The last actual `Answer::Passed` mark (before any `stands()` projection).
     actual_green: Option<Mark>,
     /// The actual green before the current `actual_green` (restored if `actual_green` later proves unsteady).
-    prev_green: Option<Box<(Mark, Option<String>)>>,
+    prev_green: Option<Box<(Mark, Option<Digest>)>>,
     /// Open reds newer than `actual_green`, each with the inputs digest recorded when it failed.
-    reds: BTreeMap<u64, (Mark, Option<String>)>,
+    reds: BTreeMap<u64, (Mark, Option<Digest>)>,
     /// What the last pass had read.
-    read: Option<String>,
+    read: Option<Digest>,
     /// The last commit that answered both ways.
     shaky: Option<u64>,
     /// Times the same commit answered both red and green.
@@ -104,17 +104,20 @@ impl Clock {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Clocks {
     read_to: u64,
     heads: HashMap<Oid, u64>,
     line: Vec<(u64, LandedRef)>,
+    #[serde(serialize_with = "crate::log::ser_pairs", deserialize_with = "crate::log::de_pairs")]
     tests: BTreeMap<TestId, Clock>,
     /// Test answers whose commit has not yet landed on main, keyed by commit for O(1) drain on `Event::Landed`.
     early: HashMap<Oid, Vec<Proof>>,
-    reads: HashMap<TestId, Option<String>>,
+    #[serde(serialize_with = "crate::log::ser_pairs_hash", deserialize_with = "crate::log::de_pairs_hash")]
+    reads: HashMap<TestId, Option<Digest>>,
     guards: HashSet<TestId>,
     /// Head sequence at which a test disappeared from listings.
+    #[serde(serialize_with = "crate::log::ser_pairs_hash", deserialize_with = "crate::log::de_pairs_hash")]
     gone: HashMap<TestId, u64>,
     /// Tests with at least one open red (`!clock.reds.is_empty()`), so `Event::Listed` checks them without scanning all tests.
     red_tests: HashSet<TestId>,
@@ -149,7 +152,7 @@ impl Clocks {
         self.heads.get(commit).copied()
     }
     /// What the test reads at the newest listed head: None where it is not listed, or its reads are not known.
-    pub fn reads(&self, test: &TestId) -> Option<&Option<String>> {
+    pub fn reads(&self, test: &TestId) -> Option<&Option<Digest>> {
         self.reads.get(test)
     }
     /// The tests of the newest listed head.
@@ -229,6 +232,23 @@ impl Clocks {
                         self.early.entry(b.place.commit.clone()).or_default().extend(b.proofs());
                     }
                 }
+                Event::Hunted { test, end: crate::log::Ending::Cured, why: Some(why), .. } => {
+                    let Some(commit) = why.strip_prefix(crate::engine::GONE_ON).and_then(|s| s.split(':').next()).and_then(|c| Oid::try_from(c.to_owned()).ok()) else {
+                        continue;
+                    };
+                    let Some(&head) = self.heads.get(&commit) else { continue };
+                    if self.tests.get(test).is_some_and(|c| c.reds.keys().next_back().is_some_and(|&h| h > head)) {
+                        continue;
+                    }
+                    if self.standing_dirty {
+                        self.flush_one(test);
+                    }
+                    self.reads.remove(test);
+                    self.guards.remove(test);
+                    self.tests.remove(test);
+                    self.red_tests.remove(test);
+                    self.gone.insert(test.clone(), head);
+                }
                 Event::Beat { did, .. } => {
                     let Some((test, until)) = crate::words::new_words(did) else { continue };
                     let Some(&head) = self.heads.get(&until) else { continue };
@@ -246,7 +266,7 @@ impl Clocks {
         }
     }
 
-    fn on_listed(&mut self, commit: Oid, reads: &[(TestId, Option<String>)], guards: &[(TestId, bool)], gone: &[TestId]) {
+    fn on_listed(&mut self, commit: Oid, reads: &[(TestId, Option<Digest>)], guards: &[(TestId, bool)], gone: &[TestId]) {
         let head_opt = self.heads.get(&commit).copied();
         let out_of_order = head_opt.is_some_and(|h| self.last_listed.as_ref().is_some_and(|(prev, _)| h < *prev));
         if out_of_order {
@@ -351,7 +371,7 @@ impl Clocks {
         };
     }
 
-    fn apply_passed(&mut self, test: &TestId, commit: &Oid, ended_ms: u64, inputs: &Option<String>, head: u64) {
+    fn apply_passed(&mut self, test: &TestId, commit: &Oid, ended_ms: u64, inputs: &Option<Digest>, head: u64) {
         if self.gone.get(test).is_some_and(|&at| head < at) {
             return;
         }
@@ -464,11 +484,11 @@ impl Clocks {
 }
 
 impl Clock {
-    fn is_standing(&self, reads: Option<&String>) -> bool {
+    fn is_standing(&self, reads: Option<&Digest>) -> bool {
         self.last_green.is_some() && self.reds.is_empty() && reads.is_some() && self.read.as_ref() == reads
     }
 
-    fn stands(&mut self, head: u64, commit: &Oid, reads: Option<&String>) {
+    fn stands(&mut self, head: u64, commit: &Oid, reads: Option<&Digest>) {
         let same = reads.is_some() && self.read.as_ref() == reads;
         // Reading again what it passed with, and not what it failed with: clear older reds that had a different known read.
         if same && !self.reds.is_empty() {
@@ -481,7 +501,7 @@ impl Clock {
         }
     }
 
-    fn green(&mut self, m: Mark, read: Option<String>) {
+    fn green(&mut self, m: Mark, read: Option<Digest>) {
         if self.reds.remove(&m.head).is_some() {
             self.unsteady += 1;
             self.shaky = Some(m.head);
@@ -504,7 +524,7 @@ impl Clock {
         }
     }
 
-    fn red(&mut self, m: Mark, read: Option<String>) {
+    fn red(&mut self, m: Mark, read: Option<Digest>) {
         if self.shaky == Some(m.head) {
             return;
         }

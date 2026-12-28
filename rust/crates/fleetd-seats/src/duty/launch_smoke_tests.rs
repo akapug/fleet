@@ -255,19 +255,18 @@ fn seed_keeps_the_import_when_the_old_guide_is_replaced() {
 fn seed_fills_an_existing_empty_lite_file_without_imports() {
     let e = Estate::new("arc");
     fs::write(e.global.join("settings.json"), json!({"fleet.culture":"arc", "seats.start_confirm_s":0, "ram.work_tmp":"",
-        "seat.rules_imports_skip_families":["codex"], "seat.rules_header":"header", "seat.rules_feedback":"feedback"}).to_string()).unwrap();
+        "seat.rules_imports_skip_families":["codex"]}).to_string()).unwrap();
     let path = e.global.join("seats/codex/claude/CLAUDE.md");
     fs::write(&path, "").unwrap();
     let (rc, text) = e.start("codex");
     assert_eq!(rc, 0, "{text}");
-    assert_eq!(fs::read_to_string(path).unwrap(), "header\nfeedback\n");
+    assert_eq!(fs::read_to_string(path).unwrap(), format!("{}\n{}\n", crate::guide::RULES_HEADER_DEFAULT, crate::guide::RULES_FEEDBACK_DEFAULT));
 }
 
 #[test]
 fn a_launch_seeds_the_seat_rules_file_once_and_keeps_the_seats_lines() {
     const IMPORT: &str = "@~/.claude/CLAUDE.md";
     let e = Estate::new("arc");
-    let shipped = |key: &str| super::settings::shipped_defaults().get(key).and_then(Value::as_str).map(str::to_owned);
     let add = |seat: &str, home: &Path, own: Option<&str>| {
         fs::create_dir_all(home).unwrap();
         if let Some(text) = own { fs::write(home.join("CLAUDE.md"), text).unwrap(); }
@@ -289,13 +288,13 @@ fn a_launch_seeds_the_seat_rules_file_once_and_keeps_the_seats_lines() {
     let md = |home: &Path| fs::read_to_string(home.join("CLAUDE.md")).unwrap_or_default();
     let fresh_md = md(&fresh);
     assert!(fresh_md.lines().any(|l| l == IMPORT), "a launch into an empty home seeds the owner's import:\n{fresh_md}");
-    let header = shipped("seat.rules_header").expect("seat.rules_header is a shipped setting");
-    let feedback = shipped("seat.rules_feedback").expect("seat.rules_feedback is a shipped setting");
+    let header = crate::guide::RULES_HEADER_DEFAULT;
+    let feedback = crate::guide::RULES_FEEDBACK_DEFAULT;
     assert_eq!(fresh_md, format!("{header}\n{feedback}\n{IMPORT}\n"), "the seed is the header, the feedback line, then each import");
     let kept_md = md(&kept);
     assert!(kept_md.starts_with("my own line\n\nanother of mine\n"), "the seat's own lines are kept in place:\n{kept_md}");
     assert!(kept_md.lines().any(|l| l == IMPORT) && kept_md.lines().any(|l| l == feedback), "a home lacking the import gains it:\n{kept_md}");
-    assert!(!kept_md.contains(&header), "a file that exists gets no header written into it:\n{kept_md}");
+    assert!(!kept_md.contains(header), "a file that exists gets no header written into it:\n{kept_md}");
     assert!(!owner.join("CLAUDE.md").exists(), "the owner's own rules file, the import's target, is never seeded");
 
     // A second launch rewrites nothing: same bytes, same inode change time.
@@ -357,6 +356,96 @@ stop at Claude Code's folder-trust page until someone answers it", e.wt.display(
     let e = Estate::new("arc");
     let (rc, text) = e.start("vendor-devin-a");
     assert!(rc == 0 && !text.contains("WARNING"), "a vendor CLI meets no Claude page: {text}");
+}
+
+// danger: refusal: a start refused in front of the page the owner's own table answers; or one let into a folder nobody vouched for.
+#[test]
+fn a_start_goes_on_only_where_the_table_answers_the_folder_trust_page() {
+    const SEAT: &str = "demo-expert";
+    const OLD: &str = "Do you trust the files in this folder? => option: Yes, proceed";
+    const QUICK: &str = "Quick safety check: Is this a project you created or one you trust? => option: Yes, I trust this folder";
+    const FOLDER: &str = "Trust this folder? => option: Yes, I trust this folder";
+    const REPOSITORY: &str = "Trust this repository? => option: Yes, I trust this repository";
+    let owners = || json!(["Trust this repository?", OLD, QUICK, FOLDER]);
+    let all = || json!([REPOSITORY, OLD, QUICK, FOLDER]);
+    // The folder the seat starts in, made under the registered checkout's side: "main" is that checkout itself.
+    for (case, rows, watch_s, registry, folder, goes_on) in [
+        ("the table answers, a registered checkout", owners(), 1, "authored", "main", true),
+        ("the table answers, a linked worktree its repository attests", all(), 1, "authored", "linked", true),
+        ("the linked worktree's own page is named only", owners(), 1, "authored", "linked", false),
+        ("a folder that only claims the repository", all(), 1, "authored", "claims", false),
+        ("a clone inside the registered checkout", all(), 1, "authored", "nested", false),
+        ("the table names the page only", json!(["Trust this repository?", "Do you trust the files in this folder?", "Quick safety check: Is this a project you created or one you trust?", "Trust this folder?"]), 1, "authored", "main", false),
+        ("one heading is not answered", json!([OLD, QUICK]), 1, "authored", "main", false),
+        ("a naming row stands before the answering one", json!(["Trust this folder?", OLD, QUICK, FOLDER]), 1, "authored", "main", false),
+        ("a row picks the option that leaves", json!([OLD, QUICK, "Trust this folder? => option: No, exit"]), 1, "authored", "main", false),
+        ("a row presses a bare Enter", json!([OLD, QUICK, "Trust this folder? => enter"]), 1, "authored", "main", false),
+        ("the table does not read", json!({"Trust this folder?": "yes"}), 1, "authored", "main", false),
+        ("the table is empty", json!([]), 1, "authored", "main", false),
+        ("no start is watched", owners(), 0, "authored", "main", false),
+        ("a folder no project registered", all(), 1, "none", "main", false),
+        ("a repository the disk scan alone met", all(), 1, "scan", "main", false),
+        ("a repository registered as external", all(), 1, "external", "main", false),
+        ("a registry that does not read", all(), 1, "broken", "main", false),
+        ("the home said no to the folder", all(), 1, "authored", "declined", false),
+        ("the home said no to the main checkout itself", all(), 1, "authored", "main-no", false),
+        ("the home said no to the linked worktree's repository", all(), 1, "authored", "linked-main-no", false),
+        ("the home said no to the linked worktree of a repository it has no word on", all(), 1, "authored", "linked-no", false),
+    ] {
+        for verb in ["start", "resume"] {
+            let e = Estate::new("arc");
+            let case = format!("{verb}, {case}");
+            let base = fs::canonicalize(&e.wt).unwrap();
+            fs::create_dir_all(base.join(".git/worktrees/room")).unwrap();
+            let cwd = match folder {
+                "main" | "main-no" => base.clone(),
+                "nested" => { fs::create_dir_all(base.join("vendor/got/.git")).unwrap(); base.join("vendor/got") }
+                _ => {
+                    let room = base.parent().unwrap().join("room");
+                    fs::create_dir_all(&room).unwrap();
+                    fs::write(room.join(".git"), format!("gitdir: {}/.git/worktrees/room\n", base.display())).unwrap();
+                    if folder != "claims" {
+                        fs::write(base.join(".git/worktrees/room/gitdir"), format!("{}/.git\n", room.display())).unwrap();
+                        fs::write(base.join(".git/worktrees/room/commondir"), "../..\n").unwrap();
+                    }
+                    room
+                }
+            };
+            let doc = match folder {
+                "declined" => json!({"projects": {base.to_str().unwrap(): {"hasTrustDialogAccepted": true}, cwd.to_str().unwrap(): {"hasTrustDialogAccepted": false}}}),
+                "main-no" | "linked-main-no" => json!({"projects": {base.to_str().unwrap(): {"hasTrustDialogAccepted": false}}}),
+                "linked-no" => json!({"projects": {cwd.to_str().unwrap(): {"hasTrustDialogAccepted": false}}}),
+                _ => json!({"projects": {}}),
+            };
+            fs::write(e.profile.join(".claude.json"), doc.to_string()).unwrap();
+            let settings_at = e.global.join("settings.json");
+            let mut settings: Value = serde_json::from_slice(&fs::read(&settings_at).unwrap()).unwrap();
+            settings["seats.blocking_prompts"] = rows.clone();
+            settings["seats.blocking_prompt_watch_s"] = json!(watch_s);
+            fs::write(&settings_at, settings.to_string()).unwrap();
+            let entry = json!({"projects": {"acme": {"path": base}}}).to_string();
+            fs::write(e.global.join("registry.json"), &entry).unwrap();
+            let authored = match registry {
+                "authored" => entry,
+                "external" => json!({"projects": {"acme": {"path": base, "external": true}}}).to_string(),
+                "broken" => "{".to_owned(),
+                _ => json!({"projects": {}}).to_string(),
+            };
+            fs::write(e.global.join("registry-authored.json"), authored).unwrap();
+            let register = e.duty.register();
+            let mut rec = register.get_map(SEAT).unwrap().unwrap();
+            rec.insert("session".into(), json!("11111111-2222-3333-4444-555555555555"));
+            rec.insert("worktree".into(), json!(cwd));
+            record::put_map(&register, SEAT, &mut rec).unwrap();
+
+            let (rc, text) = e.words(&["seat", verb, SEAT, "--no-first-turn"]);
+            assert_eq!((rc, e.host.starts.lock().unwrap().len()), if goes_on { (0, 1) } else { (1, 0) }, "{case}: {text}");
+            assert_eq!(text.contains("folder-trust page there is answered by seats.blocking_prompts, for 1 s"), goes_on, "{case}: {text}");
+            assert_eq!(text.contains("until someone answers it"), !goes_on, "{case}: {text}");
+            let kept: Value = serde_json::from_slice(&fs::read(e.profile.join(".claude.json")).unwrap()).unwrap();
+            assert_eq!(kept.get("projects"), doc.get("projects"), "{case}: no trust is seeded");
+        }
+    }
 }
 
 /// The words a start says for an untrusted folder, as the test above reads them: one wording from `StartTrust::warning`.
@@ -608,7 +697,7 @@ fn spawn_refuses_a_missing_folder_before_pane_or_home_effects() {
         words.extend(flag);
         let (rc, text) = e.words(&words);
         assert_eq!(rc, 1, "{text}");
-        for word in [gone.to_str().unwrap(), "is not there", &format!("fleet seat set {PREFLIGHT_SEAT} --cwd {} --move", gone.display()), "no session was started"] {
+        for word in [gone.to_str().unwrap(), "is not there", &format!("fleet seat set {PREFLIGHT_SEAT} --cwd DIR"), "no session was started"] {
             assert!(text.contains(word), "{words:?}: the refusal must say {word}: {text}");
         }
     }

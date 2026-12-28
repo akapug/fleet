@@ -59,6 +59,12 @@ fn bind_lock_path(socket: &Path) -> PathBuf {
 /// Serialized by a sibling `<socket>.bind.lock` (`LockGuard`) so two daemons racing at startup
 /// cannot unlink each other's newly bound live socket.
 pub fn bind(socket: &Path) -> Result<UnixListener, String> {
+    bind_with_mode(socket, 0o600)
+}
+
+/// Bind `socket` with explicit Unix permissions `mode` (e.g. `0o600` for single-user mode, or
+/// `0o660` when per-OS-user isolated seats are enrolled and gated by `SO_PEERCRED`).
+pub fn bind_with_mode(socket: &Path, mode: u32) -> Result<UnixListener, String> {
     let lock_path = bind_lock_path(socket);
     let _guard = crate::fs::LockGuard::exclusive_until(
         &lock_path,
@@ -82,7 +88,7 @@ pub fn bind(socket: &Path) -> Result<UnixListener, String> {
     }
     let listener = via_dir(socket, |p| UnixListener::bind(p))
         .map_err(|e| format!("bind {}: {e}", socket.display()))?;
-    if let Err(e) = fs::set_permissions(socket, fs::Permissions::from_mode(0o600)) {
+    if let Err(e) = fs::set_permissions(socket, fs::Permissions::from_mode(mode)) {
         let _ = shutdown_unix_listener(&listener);
         let _ = fs::remove_file(socket);
         return Err(format!("{}: {e}", socket.display()));
@@ -162,12 +168,30 @@ impl Peer {
         })
     }
 
-    /// The caller this peer may be: the proved one when it is the served uid, else no one, whatever
-    /// it proved (`proved` is never asked).
-    pub fn caller<T>(self, proved: impl FnOnce() -> Option<T>) -> Option<T> {
+    /// Whether this peer is admitted to the socket handler at all: always true for `Peer::Same`,
+    /// and for `Peer::Other(uid)` only when `admit_other(uid)` confirms `uid` is enrolled.
+    pub fn admitted(self, admit_other: impl FnOnce(u32) -> bool) -> bool {
+        match self {
+            Peer::Same => true,
+            Peer::Other(uid) => admit_other(uid),
+        }
+    }
+
+    pub fn caller_checked<T>(
+        self,
+        admit_other: impl FnOnce(u32) -> bool,
+        proved: impl FnOnce() -> Option<T>,
+        matches_uid: impl FnOnce(u32, &T) -> bool,
+    ) -> Option<T> {
         match self {
             Peer::Same => proved(),
-            Peer::Other(_) => None,
+            Peer::Other(uid) => {
+                if !admit_other(uid) {
+                    return None;
+                }
+                let caller = proved()?;
+                matches_uid(uid, &caller).then_some(caller)
+            }
         }
     }
 }
@@ -373,7 +397,12 @@ impl Drop for Close {
 impl Acceptor {
     /// Bind a fresh Unix socket at `socket` and return its acceptor.
     pub fn bind(socket: PathBuf, limits: AcceptLimits) -> Result<Arc<Self>, String> {
-        let listener = bind(&socket)?;
+        Self::bind_with_mode(socket, 0o600, limits)
+    }
+
+    /// Bind a fresh Unix socket at `socket` with permissions `mode` and return its acceptor.
+    pub fn bind_with_mode(socket: PathBuf, mode: u32, limits: AcceptLimits) -> Result<Arc<Self>, String> {
+        let listener = bind_with_mode(&socket, mode)?;
         let made = identity(&socket);
         Ok(Self::from_listener(socket, listener, made, limits))
     }
@@ -1285,5 +1314,40 @@ mod hardening_tests {
             let _ = shutdown_unix_listener(listener);
         }
         drop(winners);
+    }
+
+    #[test]
+    fn peer_caller_checked_admits_only_enrolled_matching_uid() {
+        assert_eq!(
+            Peer::Same.caller_checked(|_| false, || Some("seat-a"), |_, _| false),
+            Some("seat-a")
+        );
+        // Unenrolled Peer::Other never even invokes `proved`.
+        let mut proved_called = false;
+        let denied = Peer::Other(2001).caller_checked(
+            |_| false,
+            || {
+                proved_called = true;
+                Some("seat-a")
+            },
+            |_, _| true,
+        );
+        assert_eq!(denied, None);
+        assert!(!proved_called, "unenrolled Peer::Other must fail closed before auth");
+
+        // Enrolled UID matching seat -> admitted.
+        assert_eq!(
+            Peer::Other(2001).caller_checked(|u| u == 2001, || Some("seat-a"), |u, s| u == 2001 && *s == "seat-a"),
+            Some("seat-a")
+        );
+        // Enrolled UID authenticating as a DIFFERENT seat -> refused.
+        assert_eq!(
+            Peer::Other(2001).caller_checked(|u| u == 2001, || Some("seat-b"), |u, s| u == 2001 && *s == "seat-a"),
+            None
+        );
+        // Peer::admitted gates socket admission.
+        assert!(Peer::Same.admitted(|_| false));
+        assert!(Peer::Other(2001).admitted(|u| u == 2001));
+        assert!(!Peer::Other(2002).admitted(|u| u == 2001));
     }
 }

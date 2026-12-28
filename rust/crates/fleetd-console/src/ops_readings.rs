@@ -22,24 +22,29 @@ const CONSOLE_PASS_KEY: &str = "bones.goal.console_pass_file";
 const CONSOLE_PASS_DEFAULT: &str = "staging/console-pass.json";
 const CONSOLE_WALK_WIDTHS_KEY: &str = "bones.goal.console_walk_widths";
 const CONSOLE_WALK_WIDTHS_DEFAULT: &[&str] = &["1440", "1024", "390"];
-const CONSOLE_WALK_MAX_RELEASES_BEHIND_KEY: &str = "bones.goal.console_walk_max_releases_behind";
+/// Maximum releases behind live before a console walk counts as stale.
+const CONSOLE_WALK_MAX_RELEASES_BEHIND: u64 = 0;
 const REBOOT_ACCEPTANCE_REL_PATH: &str = ".state/reboot-acceptance/latest.json";
 const REBOOT_ACCEPTANCE_SCHEMA_V: u64 = 1;
 const REBOOT_ACCEPTANCE_MAX_AGE_S: f64 = 30.0 * 86400.0;
 const REBOOT_ACCEPTANCE_TELL_AGE_S: f64 = 7.0 * 86400.0;
 const REBOOT_ACCEPTANCE_FUTURE_SKEW_S: f64 = 300.0;
 
-/// Shipped bar defaults for live operational readings on `/health`, `/landed`, and `/health?tab=release`.
-pub(crate) const BAR_DEFAULTS: [(&str, f64); 12] = [
+/// Shipped bar constants (no longer settings; still carry their bar_key labels on `/health` and `/landed`).
+const BAR_CONSTS: [(&str, f64); 7] = [
     ("goal.bar.app_psi_max_pct", 5.0),
     ("goal.bar.due_jobs_no_run_max", 0.0),
     ("goal.bar.unmounted_watches_max", 0.0),
     ("goal.main.red_minutes_24h_max", 30.0),
     ("goal.bar.main_cover_min_pct", 90.0),
     ("goal.main.lands_per_day_min", 1.0),
+    ("goal.bar.vm_boot_max_age_h", 6.0),
+];
+
+/// Shipped bar settings still read from host overrides on `/health`, `/landed`, and `/health?tab=release`.
+pub(crate) const BAR_DEFAULTS: [(&str, f64); 5] = [
     ("goal.bar.release_ahead_max", 0.0),
     ("goal.main.release_proof_max_age_h", 26.0),
-    ("goal.bar.vm_boot_max_age_h", 6.0),
     ("stack.hub.resident_growth_mb_h", 200.0),
     ("stack.hub.births_per_s_bar", 150.0),
     ("stack.land.p50_max_min", 5.0),
@@ -105,14 +110,19 @@ fn read_uncached_text(path: &Path, cap: u64) -> Result<String, String> {
 fn load_settings(src: &Sources) -> Result<Map<String, Value>, String> {
     let path = src.global.join("settings.json");
     match read_cached_bounded_bytes(&path, FILE_CAP as usize) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("parse error: {}: {e}", path.display())),
+        Ok(bytes) => {
+            let mut map: Map<String, Value> = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("parse error: {}: {e}", path.display()))?;
+            fleetd_infra::settings_keyed::merge_shipped(&mut map, fleetd_infra::settings_read::shipped_fleet_json());
+            Ok(map)
+        }
         Err(ReadError::NotFound) => Ok(Map::new()),
         Err(e) => Err(format!("{} unread: {e}", path.display())),
     }
 }
 
 pub(crate) fn bars(settings: Option<&Map<String, Value>>, now: f64) -> Map<String, Value> {
-    BAR_DEFAULTS
+    let mut map: Map<String, Value> = BAR_DEFAULTS
         .iter()
         .map(|&(key, default)| {
             let v = settings
@@ -122,12 +132,20 @@ pub(crate) fn bars(settings: Option<&Map<String, Value>>, now: f64) -> Map<Strin
                 .unwrap_or(default);
             (key.to_owned(), json!(v))
         })
-        .collect()
+        .collect();
+    for &(key, default) in &BAR_CONSTS {
+        map.insert(key.to_owned(), json!(default));
+    }
+    map
 }
 
 pub(crate) fn bar(bars: Option<&Value>, key: &str) -> f64 {
     bars.and_then(|b| b.get(key)).and_then(Value::as_f64).unwrap_or_else(|| {
-        BAR_DEFAULTS.iter().find(|(k, _)| *k == key).map_or(0.0, |(_, d)| *d)
+        BAR_DEFAULTS
+            .iter()
+            .chain(BAR_CONSTS.iter())
+            .find(|(k, _)| *k == key)
+            .map_or(0.0, |(_, d)| *d)
     })
 }
 
@@ -619,7 +637,12 @@ fn own_main(op: Option<&LocalOp>, settings: Option<&Map<String, Value>>) -> Resu
     let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc().default_of(KEY).map(fleetd_store::settings::val::to_serde);
     let mut order = [shipped.as_ref(), settings.and_then(|m| m.get(KEY))].into_iter().flatten()
         .filter_map(Value::as_array).flatten().filter_map(|row| Some(row.as_str()?.split_once('=')?.0.trim()));
-    Ok(order.find_map(|own| all.iter().find(|m| s(m, "project") == own)).or_else(|| all.iter().min_by_key(|m| s(m, "project"))).cloned().unwrap_or_default())
+    let mut own = order.find_map(|own| all.iter().find(|m| s(m, "project") == own)).or_else(|| all.iter().min_by_key(|m| s(m, "project"))).cloned().unwrap_or_default();
+    // The top of Landed says green or red of whichever project is chosen there, from this same answer.
+    if let Some(row) = own.as_object_mut() {
+        row.insert("every".into(), all.iter().map(|m| json!({"project": m["project"], "state": m["state"]})).collect());
+    }
+    Ok(own)
 }
 
 /// Home's fact for [`main_sentence`].
@@ -782,11 +805,11 @@ pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64, 
         Some(v) => minutes(v).filter(|m| *m <= 10_080.0),
     };
     let rec_bars = limit("goal.main.recovery_p50_min_max", 30.0).zip(limit("goal.main.recovery_p90_min_max", 120.0));
-    let judged_min = limit("goal.main.recovery_judged_min", 10.0).map(|m| m as u64);
+    let judged_min: u64 = 10;
     let zero_red = rec["status"] == "ok"
         && rec["completed_episodes"] == json!(0)
         && rec["open_episodes"] == json!(0)
-        && rec["judged_lands"].as_u64().unwrap_or(0) >= judged_min.unwrap_or(u64::MAX)
+        && rec["judged_lands"].as_u64().unwrap_or(0) >= judged_min
         && main_green == json!(true);
     let why = |reason: &Value, fallback: &str| {
         Some(clip(lands.as_ref().err().map(String::as_str).or_else(|| reason.as_str()).unwrap_or(fallback), 240))
@@ -1140,10 +1163,7 @@ fn read_console_pass_reading(src: &Sources, repo: Option<&Path>, live_release: O
     let pages = walked.get("pages").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| "?".into());
     let findings_arr = detail.get("findings").and_then(Value::as_array);
     let findings = agent.get("findings").and_then(Value::as_u64).or_else(|| findings_arr.map(|a| a.len() as u64)).unwrap_or(0);
-    let max_behind = settings_map
-        .get(CONSOLE_WALK_MAX_RELEASES_BEHIND_KEY)
-        .and_then(|v| v.as_u64().or_else(|| v.as_i64().and_then(|x| u64::try_from(x).ok())))
-        .unwrap_or(0);
+    let max_behind = CONSOLE_WALK_MAX_RELEASES_BEHIND;
     let matches_live = match (release.as_deref(), live_release) {
         (Some(w), Some(live)) => {
             let (wl, ll) = (w.to_ascii_lowercase(), live.to_ascii_lowercase());
@@ -1457,16 +1477,13 @@ pub(crate) fn read_release_readings(src: &Sources, seats: Option<&PageData>, now
     out.push(read_console_pass_reading(src, repo.as_deref(), live_rel.as_deref(), settings.as_ref()));
 
     // 3. Whole-hub drain, hands-free boot, reboot-acceptance, VM boot, seat culture (from Gate 10)
-    let hub_drain = crate::console_board_g10::read_hub_drain(&src.global, &src.proc_root);
-    let node_drain = crate::console_board_g10::read_node_drain(&src.global);
-    let mut drain = crate::console_board_g10::gate10_drain_reading(&hub_drain, &node_drain);
+    let mut drain = crate::console_board_g10::drain_reading(&src.global, &src.proc_root);
     if !drain_ever_run(&src.global) {
         not_set_up_when_red(&mut drain, "no drain was ever run here");
     }
     out.push(drain);
 
-    let boot_ready = crate::console_board_g10::read_boot_ready(&src.global, &src.proc_root);
-    let mut boot = crate::console_board_g10::gate10_boot_ready_reading(&boot_ready);
+    let mut boot = crate::console_board_g10::boot_reading(&src.global, &src.proc_root);
     if !ever_hands_free(&src.global) {
         not_set_up_when_red(&mut boot, "no boot of this machine was ever hands-free");
     }
@@ -1483,11 +1500,9 @@ pub(crate) fn read_release_readings(src: &Sources, seats: Option<&PageData>, now
             (code, said) => Err(format!("merge-base exited {code:?}: {}", clip(said.trim(), 120))),
         })
     };
-    let vm_boot = crate::console_board_g10::read_vm_boot(&src.global, live_rel.as_deref(), vm_max_age_h, now, &under);
-    out.push(leg(crate::console_board_g10::vm_boot_reading(&vm_boot, vm_max_age_h)));
+    out.push(leg(crate::console_board_g10::read_vm_boot(&src.global, live_rel.as_deref(), vm_max_age_h, now, &under)));
 
-    let culture = crate::console_board_g10::read_seat_culture(seats);
-    out.push(crate::console_board_g10::gate10_culture_reading(&culture));
+    out.push(crate::console_board_g10::culture_reading(seats));
 
     out
 }
@@ -1871,6 +1886,22 @@ mod tests {
         assert!(!words(&rows).contains("Main is red") && words(&rows).contains("for 7 minutes"), "green says nothing: {}", words(&rows));
         let rows = read(whole(), json!([main(shipped, 0, true, 94)]));
         assert!(words(&rows).contains("</time>: the check behind main fails."), "{}", words(&rows));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ops_readings_load_settings_resolves_words_deltas() {
+        let root = std::env::temp_dir().join(format!("ops-readings-delta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            json!({"bones.goal.console_walk_widths": {"add": ["768"], "drop": ["390"]}}).to_string(),
+        ).unwrap();
+        let settings = load_settings(&Sources::live(&root)).expect("load_settings");
+        let widths = parse_required_widths(settings.get(CONSOLE_WALK_WIDTHS_KEY));
+        assert!(widths.iter().any(|w| w == "1440") && widths.iter().any(|w| w == "768"), "added + default widths kept: {widths:?}");
+        assert!(!widths.iter().any(|w| w == "390"), "dropped width omitted: {widths:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

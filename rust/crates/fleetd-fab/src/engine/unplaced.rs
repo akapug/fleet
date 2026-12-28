@@ -41,7 +41,7 @@ impl JobEngine {
     /// Whether the one node a job is hard-pinned to is kept from it on purpose until a known hour: held with an end, or booked
     /// whole for others (its own booking keeps it from nothing). By the node's state: the same pin on a free node is a wait to ring for.
     pub(crate) fn its_box_is_kept(&self, snap: &StoreSnapshot, job: &JobRecord, now: u64) -> bool {
-        let Some(host) = job.pin_host.as_deref().filter(|_| self.pin_hard(snap, job.strict, &job.extra)) else { return false };
+        let Some(host) = job.pin_host.as_deref().filter(|_| self.pin_hard(job.strict, &job.extra)) else { return false };
         crate::node_drain::plain(snap, host, now).is_some_and(|h| h.expires_ms.is_some_and(|e| e / 1000 < crate::node_drain::NO_END_S))
             || snap.bookings.holding(host, now).any(|b| b.is_whole() && !super::job_draws_booking(b, job))
     }
@@ -49,7 +49,7 @@ impl JobEngine {
     /// "; waits for its box: ..." for a job hard-pinned to a node that is off on purpose (`node_power::off_on_purpose`) and
     /// has an end set for it. With no end nobody may be coming to wake it, so that wait is still told of.
     pub(crate) fn its_box_is_off(&self, snap: &StoreSnapshot, job: &JobRecord, now: u64) -> Option<String> {
-        let node = job.pin_host.as_deref().filter(|_| self.pin_hard(snap, job.strict, &job.extra)).and_then(|h| snap.nodes.get(h))?;
+        let node = job.pin_host.as_deref().filter(|_| self.pin_hard(job.strict, &job.extra)).and_then(|h| snap.nodes.get(h))?;
         let (off, end) = crate::node_power::off_on_purpose(snap, node, now)?;
         end.map(|_| format!("; waits for its box: {} is {off}", node.host))
     }

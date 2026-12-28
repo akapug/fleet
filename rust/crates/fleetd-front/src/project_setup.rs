@@ -529,6 +529,27 @@ impl Setup {
         doc[key].as_str().filter(|v| !v.trim().is_empty()).map(str::to_owned)
     }
 
+    fn setting_words(&self, product: &str, key: &str) -> Vec<String> {
+        let global = self.fleet_home.join("_global");
+        let prod = if product == "fab" {
+            fleetd_store::settings::products::Product::fab(
+                &self.fab_home,
+                Some(&global),
+                fleetd_store::settings::catalog::Catalog::shipped_fab_arc(),
+            )
+        } else {
+            fleetd_store::settings::products::Product::fleet(
+                &global,
+                Some(&self.fab_home),
+                fleetd_store::settings::catalog::Catalog::shipped_fleet_arc(),
+            )
+        };
+        let proj = (product == "fab").then_some(self.name.as_str());
+        prod.lookup(key, proj)
+            .and_then(|(v, _)| fleetd_store::settings::val::as_list(&v).map(|l| l.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect()))
+            .unwrap_or_default()
+    }
+
     fn book(&self) -> Option<Value> {
         // fail-open-allow: without the book forget takes back what every add wrote, and says so
         serde_json::from_slice(&std::fs::read(self.land_file("added")).ok()?).ok()
@@ -707,39 +728,26 @@ impl Setup {
         let listed = self.call("fleet", &["projects", "add", &root, "--name", &self.name, "--reason", reason, "--remote", &main.remote, "--trunk", &reference, "--list-only", "--apply"]);
         let listed = listed.map_err(|why| format!("it is not on the list of projects: {why}"))?;
         listed.lines().filter(|l| l.contains("team: ")).for_each(|l| say(&format!("  {}", l.trim())));
-        let because = format!("fleet projects add: tried on main {}", &main.sha[..main.sha.len().min(9)]);
-        let set = |program: &str, key: &str, words: &[&str], book: &mut Value| -> Result<(), String> {
-            let mut args = vec!["settings", "set", key];
-            args.extend_from_slice(words);
-            args.extend(["--because", &because]);
-            if program == "fab" {
-                args.extend(["--project", &self.name]);
-                book["settings"][key] = json!(words.last());
-            } else {
-                book["outward"] = json!(words.last());
-            }
-            self.write_book(book)?;
-            self.call(program, &args).map(drop).map_err(|why| format!("{key} is not set: {why}\n{back}"))
-        };
-        for (key, tried) in settings {
-            let (want, stands) = (tried.as_ref().map(|t| if t.job.is_some() { self.on_fab(&t.command, "") } else { t.command.clone() }), self.setting(key));
-            match want {
-                _ if want == stands => {}
-                Some(command) => set("fab", key, &[&command], &mut book)?,
-                None => drop(self.call("fab", &["settings", "revert", key, "--because", &because, "--project", &self.name]).map_err(|why| format!("{key} still stands: {why}"))?),
+        if self.nodes() {
+            match self.call("fleet", &["projects", "onboard", &self.name, "--apply"]) {
+                Ok(line) if !line.trim().is_empty() => say(&format!("  {}", line.trim())),
+                Ok(_) => {}
+                Err(why) => say(&format!("  fab onboard: {why}")),
             }
         }
+        let because = format!("fleet projects add: tried on main {}", &main.sha[..main.sha.len().min(9)]);
+        let missing = self.write_settings_with(settings, risky, outward, &because, &mut book, |program, args| self.call(program, args))?;
         if settings.iter().any(|(_, t)| t.as_ref().is_some_and(|t| t.end != End::Passed)) {
             say("\nTaken though it is red on your main: until it is green there, every change is refused.");
         }
-        if !risky.is_empty() {
-            let words: Vec<&str> = risky.iter().flat_map(|w| ["--add", w.as_str()]).collect();
-            set("fab", RISKY, &words, &mut book)?;
+        if missing.is_empty() {
+            say("\nWritten.");
+        } else {
+            say("\nWritten what could be set; still missing:");
+            for (key, why) in &missing {
+                say(&format!("  {key}: {why}"));
+            }
         }
-        if let Some(slug) = outward {
-            set("fleet", OUTWARD, &["--add", slug], &mut book)?;
-        }
-        say("\nWritten.");
         let undo = format!("To undo all of this: fleet projects forget {} --apply", quote(&self.name));
         match self.call("fleet", &["land", "may", &root]) {
             Ok(_) => say("Ready. In a finished branch, type: fleet land enter"),
@@ -749,7 +757,89 @@ impl Setup {
             say(&line);
         }
         say(&undo);
+        if !missing.is_empty() {
+            let summary = missing.iter().map(|(k, w)| format!("{k} is not set: {w}")).collect::<Vec<_>>().join("\n");
+            return Err(format!("{summary}\n{back}"));
+        }
         Ok(())
+    }
+
+    /// Write each project setting whose desired value differs from what already stands, continuing
+    /// past per-key refusals so every permitted word is written and returning every missing word
+    /// with its refusal (which names who may set it). Updates `book` only after each write succeeds.
+    fn write_settings_with<F>(
+        &self,
+        settings: &[(&str, &Option<Tried>)],
+        risky: &[String],
+        outward: Option<&str>,
+        because: &str,
+        book: &mut Value,
+        mut call: F,
+    ) -> Result<Vec<(String, String)>, String>
+    where
+        F: FnMut(&str, &[&str]) -> Result<String, String>,
+    {
+        let mut missing: Vec<(String, String)> = Vec::new();
+        let set = |program: &str,
+                   key: &str,
+                   words: &[&str],
+                   book: &mut Value,
+                   call: &mut F,
+                   missing: &mut Vec<(String, String)>|
+         -> Result<(), String> {
+            let mut args = vec!["settings", "set", key];
+            args.extend_from_slice(words);
+            args.extend(["--because", because]);
+            if program == "fab" {
+                args.extend(["--project", &self.name]);
+            }
+            match call(program, &args) {
+                Ok(_) => {
+                    if program == "fab" {
+                        book["settings"][key] = json!(words.last());
+                    } else {
+                        book["outward"] = json!(words.last());
+                    }
+                    self.write_book(book)?;
+                    Ok(())
+                }
+                Err(why) => {
+                    missing.push((key.to_owned(), why));
+                    Ok(())
+                }
+            }
+        };
+        for (key, tried) in settings {
+            let (want, stands) = (tried.as_ref().map(|t| if t.job.is_some() { self.on_fab(&t.command, "") } else { t.command.clone() }), self.setting(key));
+            match want {
+                _ if want == stands => {}
+                Some(command) => set("fab", key, &[&command], book, &mut call, &mut missing)?,
+                None => {
+                    if let Err(why) = call("fab", &["settings", "revert", key, "--default", "--because", because, "--project", &self.name]) {
+                        missing.push(((*key).to_owned(), format!("still stands: {why}")));
+                    }
+                }
+            }
+        }
+        if !risky.is_empty() {
+            let held_risky = self.setting_words("fab", RISKY);
+            let add_risky: Vec<&str> = risky
+                .iter()
+                .filter(|w| !held_risky.iter().any(|h| h == *w))
+                .map(String::as_str)
+                .collect();
+            if !add_risky.is_empty() {
+                let words: Vec<&str> = add_risky.iter().flat_map(|w| ["--add", *w]).collect();
+                set("fab", RISKY, &words, book, &mut call, &mut missing)?;
+            }
+        }
+        if let Some(slug) = outward {
+            let held_outward = self.setting_words("fleet", OUTWARD);
+            if !held_outward.iter().any(|h| h == slug) {
+                set("fleet", OUTWARD, &["--add", slug], book, &mut call, &mut missing)?;
+            }
+        }
+        Ok(missing)
     }
 
     /// Everything of this project that add wrote, and what it leaves.
@@ -820,7 +910,7 @@ impl Setup {
         }
         let because = "fleet projects forget";
         for key in &settings {
-            self.call("fab", &["settings", "revert", key, "--because", because, "--project", &self.name]).map_err(|why| format!("setting {key} stays: {why}"))?;
+            self.call("fab", &["settings", "revert", key, "--default", "--because", because, "--project", &self.name]).map_err(|why| format!("setting {key} stays: {why}"))?;
         }
         if let Some(slug) = &outward {
             self.call("fleet", &["settings", "set", OUTWARD, "--drop", slug, "--because", because]).map_err(|why| format!("{OUTWARD} keeps {slug}: {why}"))?;
@@ -829,6 +919,7 @@ impl Setup {
             self.set_git(key, before.as_deref())?;
         }
         self.call("fleet", &["projects", "forget", &self.name, "--list-only", "--apply"]).map_err(|why| format!("it stays on the list of projects: {why}"))?;
+        say(&format!("  {}", fleetd_housekeeping::member_rights::member_rights_took_back(&self.fleet_home, &self.fab_home, &self.name, &std::env::var("FLEET_CHAT_NAME").unwrap_or_default())));
         for file in own.iter().chain(log.iter().filter(|_| log_goes)) {
             let gone = if file.symlink_metadata().is_ok_and(|m| m.is_dir()) { std::fs::remove_dir_all(file) } else { std::fs::remove_file(file) };
             gone.map_err(|e| format!("{}: {e}", file.display()))?;
@@ -899,5 +990,34 @@ mod tests {
         let (command, said) = ask(&[], "echo 3 passing").unwrap().unwrap();
         assert!(command == "echo 3 passing" && said.contains("passed") && said.contains("3 tests"), "{said}");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// danger: refusal: re-running `fleet projects add --apply` skips standing settings and continues past per-key refusals without polluting the undo book.
+    #[test]
+    fn write_settings_skips_standing_words_and_continues_past_refusal() {
+        let home = std::env::temp_dir().join(format!("project-setup-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (fleet_home, fab_home) = (home.join("fleet"), home.join("fab"));
+        for d in [fleet_home.join("_global"), fab_home.join("_global"), fab_home.join("shop")] { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::write(fab_home.join("shop/settings.json"), json!({"land.gate_cmd": "cargo test", "land.risky_paths": ["guard=deploy/**"]}).to_string()).unwrap();
+        std::fs::write(fleet_home.join("_global/settings.json"), json!({"judge.outward_allowed": ["acme/shop"]}).to_string()).unwrap();
+        let setup = Setup { fleet_home, fab_home, door_path: "/usr/bin:/bin".into(), root: home.join("shop"), name: "shop".into(), flags: vec!["--apply".into()] };
+        let gate_tried = Some(Tried { command: "cargo test".into(), end: End::Passed, seconds: 1.0, count: Some("3 tests".into()), said: String::new(), job: None });
+        let quick_tried = Some(Tried { command: "cargo check".into(), end: End::Passed, seconds: 0.5, count: None, said: String::new(), job: None });
+        let mut book = json!({"git": {}, "settings": {}, "outward": null});
+        let mut calls = Vec::new();
+        let missing = setup.write_settings_with(&[(GATE, &gate_tried), (QUICK, &quick_tried)], &["guard=deploy/**".into()], Some("acme/shop"), "rerun", &mut book, |_, a| {
+            calls.push(a[2].to_owned());
+            Ok(String::new())
+        }).unwrap();
+        assert!(missing.is_empty() && calls == vec![QUICK] && book["settings"][QUICK] == json!("cargo check") && book["settings"][GATE].is_null(), "{calls:?} {missing:?}");
+        let (mut calls2, mut book2) = (Vec::new(), json!({"git": {}, "settings": {}, "outward": null}));
+        let missing2 = setup.write_settings_with(&[(GATE, &gate_tried), (QUICK, &quick_tried)], &["guard=deploy/**".into(), "money=billing/**".into()], Some("acme/other"), "partial", &mut book2, |p, a| {
+            calls2.push(format!("{p}:{}", a[2]));
+            if a[2] == RISKY { Err("fab: capability_denied: land.risky_paths — ask @lead-seat".into()) } else { Ok(String::new()) }
+        }).unwrap();
+        assert_eq!(calls2, vec!["fab:land.quick_cmd", "fab:land.risky_paths", "fleet:judge.outward_allowed"]);
+        assert!(missing2.len() == 1 && missing2[0].0 == RISKY && missing2[0].1.contains("ask @lead-seat") && book2["settings"][RISKY].is_null() && book2["outward"] == json!("acme/other"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

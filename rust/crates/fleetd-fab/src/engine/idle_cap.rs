@@ -5,9 +5,8 @@ use crate::grant_release;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// `job.cap_idle_floor_pct`: the share of a node's open CPUs a followed cap leaves idle. 100 is the fixed cap.
-pub const CAP_IDLE_FLOOR_PCT: &str = "job.cap_idle_floor_pct";
-pub const DEFAULT_CAP_IDLE_FLOOR_PCT: f64 = 10.0;
+/// The share of a node's open CPUs a followed cap leaves idle, for what starts there next.
+const CAP_IDLE_FLOOR_PCT: f64 = 10.0;
 /// A cap in use to this share is one that binds.
 const BINDS: f64 = 0.8;
 
@@ -48,7 +47,6 @@ impl JobEngine {
         {
             let Ok(guard) = self.store.lock() else { return };
             let (snap, now) = (guard.snapshot(), super::now_ms());
-            let floor = self.live_setting(snap, CAP_IDLE_FLOOR_PCT).and_then(Value::as_f64).unwrap_or(DEFAULT_CAP_IDLE_FLOOR_PCT);
             let policy = self.grant_policy(snap);
             let (Ok(samples), Ok(mut caps)) = (self.cpu_samples.lock(), self.idle_caps.lock()) else { return };
             let live = self.live_job_ids(snap);
@@ -82,7 +80,7 @@ impl JobEngine {
                     continue;
                 }
                 if cap == base && used < BINDS * f64::from(cap) { continue; }
-                let room = spare.entry(host.to_owned()).or_insert((open_room(idle, node.total_cores, unopen, floor), 0u32));
+                let room = spare.entry(host.to_owned()).or_insert((open_room(idle, node.total_cores, unopen, CAP_IDLE_FLOOR_PCT), 0u32));
                 room.1 += 1;
                 work.push((job.job_id.clone(), att.to_owned(), host.to_owned(), job.allocated_cores, cap, base, cpus, used, false));
             }

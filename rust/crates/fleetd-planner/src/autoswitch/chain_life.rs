@@ -11,7 +11,7 @@ impl Pass<'_> {
     pub(super) fn chain_life(&mut self, accounts: &[HostAccount], lines: &mut Vec<String>) {
         let max = self.bytes("autoswitch.claude_json_max_bytes");
         let margin = self.num("autoswitch.token_margin_s");
-        let warn = self.num("autoswitch.chain_warn_s");
+        let warn = 259_200.0_f64;
         // Orca can list the same account twice. A healthy copy means the account does not need a login.
         let mut pool = BTreeMap::new();
         for a in accounts {

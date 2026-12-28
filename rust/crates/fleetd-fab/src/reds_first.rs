@@ -1,25 +1,26 @@
-//! What a cargo test job of a seat is told before it runs, read from its own words and from its lane's runs before
-//! it:
-//! - A whole test target or crate asked again after a red run starts with the tests that were red then. Still red,
-//!   the job ends there, FAILED; green, all that was asked follows.
-//! - A test name that stands nowhere in the tree's Rust sources ends the job before cargo builds for it.
+//! What a cargo test job of a seat is told before it runs, read from its own words and from its lane's runs before it: - A whole crate or program asked again runs a part: the tests red since the run that answered it, those of the files the lane changed since, and the test files that name what it changed.
 //!
-//! failure_debug.sh runs both and says so in the log. Only a seat's own ask gets them (own_ask): a landing, a gate, a push's
+//! failure_debug.sh runs them and says so in the log. Only a seat's own ask gets them (own_ask): a landing, a gate, a push's
 //! tests or any program's own pass runs what it asked, whole and at once.
 
 use crate::compiler_use::split_shell_commands;
+use crate::engine::log_says::{RedTest, MAX_RED_TESTS, RED_TESTS_KEY};
 use crate::store::{JobRecord, JobState};
 use crate::FabError;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
-/// On a finished job: the command that runs only its red tests again, as its log gave it.
-pub(crate) const ONLY_RED_KEY: &str = "only_red";
-const ONLY_RED_LINE: &str = "[fab.test.command] only the red again";
-/// `fab.test.reds_first_max_age_min`: how old the red run may be; 0 turns it off.
+/// On a finished job that ran a part of a whole ask: the job that answered the rest.
+pub(crate) const AGAIN_KEY: &str = "again_of";
+pub(crate) const AGAIN_LINE: &str = "[fab.test.again] a part of what was asked: ";
+/// The word before cargo that asks for all of it.
+pub(crate) const WHOLE: &str = "FAB_WHOLE=1";
+/// `fab.test.reds_first_max_age_min`: how old the run that answered the rest may be; 0: every ask runs whole.
 const DEFAULT_MAX_AGE_MIN: u64 = 240;
 /// `fab.test.unknown_name`: whether a name is looked for before the build.
 const DEFAULT_UNKNOWN_NAME: bool = true;
-/// Commands that neither build nor change the tree, so the red tests may run before them.
+/// Commands that neither build nor change the tree, so a part of the tests may run for all.
 const BESIDE: &str = "cd set echo printf exit true test [ date wait tail head grep egrep tee cat sort uniq cut wc tr";
 /// Those of them that may keep cargo's own count of its tests out of the log.
 const CUTS: &str = "tail head grep egrep cut uniq";
@@ -28,9 +29,10 @@ const PLAIN_REDIRECTS: [&str; 5] = ["2>&1", "2>/dev/null", "&>/dev/null", ">/dev
 /// What failure_debug.sh gets, each empty for nothing.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Before {
-    /// The red tests' own command, a script of cargo test runs joined by `&&`, and the job they were red in.
-    pub(crate) reds: String,
-    pub(crate) from: String,
+    /// The script that runs a part of what was asked, in its place.
+    pub(crate) again: String,
+    /// What the log says at its end: of a part always, of a whole run when it was red.
+    pub(crate) say: String,
     /// The test names of the one cargo test asked for.
     pub(crate) names: String,
     /// Whether the log will hold cargo's whole count for them.
@@ -109,13 +111,24 @@ impl CargoTest {
         self.manifest.strip_suffix("/Cargo.toml").and_then(|dir| dir.rsplit('/').next()).filter(|name| !matches!(*name, "." | "..")).into_iter().collect()
     }
 
-    /// Whether this run holds every test of `red`, and all else its targets have.
-    fn covers(&self, red: &Self) -> bool {
-        let target = |t: &String| self.targets.contains(t) || (self.targets.iter().any(|t| t == "--tests") && (t == "--lib" || t.starts_with("--test ")));
+    /// Every test of its targets.
+    fn whole(&self) -> bool { self.names.is_empty() && !self.skips && !self.ignored }
+
+    fn asks(&self, target: &str) -> bool {
+        self.targets.is_empty() || self.targets.iter().any(|t| t == target || (t == "--tests" && (target == "--lib" || target.starts_with("--test "))))
+    }
+
+    /// Whether this whole run held every test of the whole run `other`.
+    fn held(&self, other: &Self) -> bool {
         let packages = self.packages();
-        self.names.is_empty() && !self.skips && self.ignored == red.ignored && self.build == red.build
-            && !red.packages().is_empty() && red.packages().iter().all(|p| packages.contains(p))
-            && (self.targets.is_empty() || red.targets.iter().all(target))
+        self.whole() && self.build == other.build && other.packages().iter().all(|p| packages.contains(p))
+            && (self.targets.is_empty() || (!other.targets.is_empty() && other.targets.iter().all(|t| self.asks(t))))
+    }
+
+    /// Whether each of its words is one for the shell too.
+    fn plain(&self) -> bool {
+        self.names.iter().chain(&self.packages).all(|w| plain_word(w)) && [&self.manifest, &self.dir].iter().all(|w| w.is_empty() || plain_word(w))
+            && self.build.iter().chain(&self.targets).all(|w| w.split(' ').all(|w| plain_word(w.trim_start_matches("--"))))
     }
 
     /// The run as a shell line; every word of it is plain (plain_word). A `cd` before it in its job comes along, so the line
@@ -126,8 +139,8 @@ impl CargoTest {
         words.extend(self.build.iter().cloned());
         words.extend(self.packages.iter().map(|p| format!("-p {p}")));
         words.extend(self.targets.iter().cloned());
-        words.push("-- --exact".to_owned());
-        if self.ignored { words.push("--include-ignored".to_owned()); }
+        if !self.names.is_empty() { words.push("--".to_owned()); }
+        if self.exact { words.push("--exact".to_owned()); }
         words.extend(self.names.iter().cloned());
         let line = words.join(" ");
         if self.dir.is_empty() { line } else { format!("cd {} && {line}", self.dir) }
@@ -147,6 +160,8 @@ const REROUTE: &str = r#"cd "$1" && shift && exec "$@""#;
 /// The commands of a script as word lists. A `bash -c` script is split into them, a reroute through its operands; any other
 /// argv is one command.
 fn commands_of(argv: &[String]) -> Option<Vec<Vec<String>>> {
+    // `fab test` puts the caller's own word before a script too.
+    let argv = match argv { [env, whole, rest @ ..] if env == "env" && whole == WHOLE => rest, all => all };
     match argv {
         [shell, flags, script, _zero, rest @ ..]
             if matches!(shell.rsplit('/').next(), Some("sh" | "bash")) && flags.starts_with('-') && flags.ends_with('c') && script == REROUTE => {
@@ -167,6 +182,7 @@ fn walk(commands: &[Vec<String>]) -> Option<(Vec<CargoTest>, bool)> {
     let (mut runs, mut cut, mut dir) = (Vec::new(), false, String::new());
     for command in commands {
         let command = match command.as_slice() { [timeout, _, rest @ ..] if timeout == "timeout" => rest, all => all };
+        let command = match command { [env, whole, rest @ ..] if env == "env" && whole == WHOLE => rest, [whole, rest @ ..] if whole == WHOLE => rest, all => all };
         match command {
             [] => {}
             [cargo, test, rest @ ..] if cargo == "cargo" && test == "test" => {
@@ -262,26 +278,10 @@ fn plain_word(word: &str) -> bool {
     !word.is_empty() && !word.starts_with('-') && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:./,-".contains(&b))
 }
 
-/// The red tests' command in the end of a log, kept only when it is one that failure_debug.sh writes.
-pub(crate) fn only_red(tail: &[u8]) -> Option<String> {
+/// The job that answered the rest, from the end of the log of one that ran a part.
+pub(crate) fn again_of(tail: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(tail);
-    let line = text.lines().rfind(|l| l.starts_with(ONLY_RED_LINE))?;
-    let command = line.split_once("fab test --repo . -- ")?.1;
-    reds(command).map(|_| command.to_owned())
-}
-
-/// The runs in a command that failure_debug.sh wrote: each names whole tests of one target. A `cd` in it stands over the
-/// runs after it, and their lines carry it, so a rerun fits the form of the job it came from.
-fn reds(command: &str) -> Option<Vec<CargoTest>> {
-    let mut commands = Vec::new();
-    for part in split_shell_commands(command)? {
-        commands.extend(commands_of(&part)?);
-    }
-    let (runs, _) = walk(&commands)?;
-    let words = |r: &CargoTest| r.names.iter().chain(&r.packages).all(|w| plain_word(w)) && (r.manifest.is_empty() || plain_word(&r.manifest))
-        && (r.dir.is_empty() || plain_word(&r.dir))
-        && r.build.iter().chain(&r.targets).all(|w| w.split(' ').all(|w| plain_word(w.trim_start_matches("--"))));
-    runs.iter().all(|r| r.exact && !r.names.is_empty() && r.targets.len() == 1 && words(r)).then_some(runs)
+    text.lines().rev().find_map(|l| l.strip_prefix(AGAIN_LINE)?.split(' ').next().map(str::to_owned))
 }
 
 /// Whether a seat asked for this job for itself: a class of its own (a landing, a gate, a push's tests, a keeper's run) is
@@ -295,8 +295,8 @@ fn lane(job: &JobRecord) -> Option<&str> {
     job.extra.get("serves")?.get("lane")?.as_str().filter(|l| !l.is_empty())
 }
 
-/// What `job` is told before it runs. `jobs` holds the finished ones.
-pub(crate) fn before<'a>(rules: Rules, job: &JobRecord, jobs: impl Iterator<Item = &'a JobRecord>, now_ms: u64) -> Before {
+/// What `job` is told before it runs, beside a part (`Again::part`).
+pub(crate) fn before(rules: Rules, job: &JobRecord) -> Before {
     let mut out = Before::default();
     if !own_ask(job) { return out; }
     let Some((asked, cut)) = read(&job.command) else { return out };
@@ -306,142 +306,316 @@ pub(crate) fn before<'a>(rules: Rules, job: &JobRecord, jobs: impl Iterator<Item
             out.counted = !cut || one.targets.len() == 1;
         }
     }
-    if let Some((script, from)) = still_owed(&asked, rules.max_age_min.saturating_mul(60_000), job, jobs, now_ms) {
-        (out.reds, out.from) = (script, from);
+    if rules.max_age_min > 0 && lane(job).is_some() && asked.iter().all(CargoTest::whole) {
+        out.say = "[fab.test.again] the same command again runs only the red tests and those of what you change; the landing runs the rest behind main".to_owned();
     }
     out
 }
 
-/// The red tests of the lane's last run that `asked` would run among others, and that run's id. None after a green run of
-/// those crates. A repeat on the same tree as the last run keeps the red tests first too: the red is known, so the author
-/// asking the same command again wants those red tests first, and all of them only once they are green.
-fn still_owed<'a>(asked: &[CargoTest], max_age_ms: u64, job: &JobRecord, jobs: impl Iterator<Item = &'a JobRecord>, now_ms: u64) -> Option<(String, String)> {
-    let mine = lane(job)?;
-    let packages: Vec<&str> = asked.iter().filter(|r| r.names.is_empty()).flat_map(CargoTest::packages).collect();
-    if packages.is_empty() { return None; }
+/// A seat's whole ask runs to its end: cargo stops at the first red program, and each ask after it then found the
+/// next red.
+pub(crate) fn to_the_end(job: &JobRecord, argv: &mut Vec<String>) {
+    const TO_END: &str = "--no-fail-fast";
+    let whole = own_ask(job) && read(&job.command).is_some_and(|(runs, _)| runs.iter().any(CargoTest::whole));
+    if !whole || argv.iter().any(|w| w.contains(TO_END)) { return; }
+    if let Some(at) = argv.windows(2).position(|w| w[0] == "cargo" && w[1] == "test") {
+        argv.insert(at + 2, TO_END.to_owned());
+    } else if let Some(script) = argv.iter_mut().find(|w| w.contains("cargo test")) {
+        *script = script.replace("cargo test", &format!("cargo test {TO_END}"));
+    }
+}
+
+/// A whole ask that a run of its lane has answered, and what may have changed the answer since.
+pub(crate) struct Again {
+    bare: PathBuf,
+    asked: Vec<CargoTest>,
+    from: String,
+    minutes: u64,
+    /// How many tests that run ran, where its record says.
+    ran: Option<u64>,
+    /// The trees of that run and of this one, and main as this one's checkout knew it.
+    was: String,
+    is: String,
+    main: Option<String>,
+    /// The tests red in that run or since, a run for each program.
+    red: Vec<CargoTest>,
+}
+
+fn red_tests(job: &JobRecord) -> Vec<RedTest> {
+    job.extra.get(RED_TESTS_KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+}
+
+/// Whether `job` said of every test of `asked` whether it is red: a part did not, nor one that did not build, that a wall cut
+/// or whose own pipe kept names out of the log.
+fn answered(job: &JobRecord, asked: &[CargoTest]) -> bool {
+    let Some((runs, cut)) = read(&job.command) else { return false };
+    let red = red_tests(job).len();
+    let ended = match job.state {
+        JobState::Succeeded => !job.extra.contains_key("reason") && job.extra.get("tests_ran").and_then(Value::as_u64).is_some_and(|n| n > 0),
+        _ => (1..MAX_RED_TESTS).contains(&red) && runs.len() == 1 && !cut,
+    };
+    ended && !job.extra.contains_key(AGAIN_KEY) && asked.iter().all(|a| runs.iter().any(|r| r.held(a)))
+}
+
+/// None: `job` runs what it asked. `jobs` holds the finished ones.
+pub(crate) fn again<'a>(rules: Rules, job: &JobRecord, jobs: impl Iterator<Item = &'a JobRecord>, now_ms: u64, bare: &Path) -> Option<Again> {
+    let mine = lane(job).filter(|_| own_ask(job) && !job.command.iter().any(|w| w.contains(WHOLE)))?;
+    let (asked, _) = read(&job.command)?;
+    if !asked.iter().all(|a| a.whole() && a.plain() && !a.packages().is_empty()) { return None; }
+    let max_age_ms = rules.max_age_min.saturating_mul(60_000);
     let mut ended: Vec<&JobRecord> = jobs
         .filter(|j| j.job_id != job.job_id && j.project == job.project && j.repo == job.repo && lane(j) == Some(mine) && own_ask(j))
         .filter(|j| matches!(j.state, JobState::Succeeded | JobState::Failed) && j.finished_ms.is_some_and(|t| t.saturating_add(max_age_ms) > now_ms))
         .collect();
     ended.sort_by_key(|j| std::cmp::Reverse(j.finished_ms));
-    for j in ended {
-        let red = j.extra.get(ONLY_RED_KEY).and_then(Value::as_str).and_then(reds);
-        let ran = read(&j.command).map(|(runs, _)| runs).or_else(|| red.clone()).unwrap_or_default();
-        if !ran.iter().flat_map(CargoTest::packages).any(|p| packages.contains(&p)) { continue; }
-        let Some(red) = red else {
-            // A red without the line (nothing built, or only the red ones ran) leaves the longer list before it standing.
-            if j.state == JobState::Succeeded && !j.extra.contains_key("reason") { return None; }
-            continue;
-        };
-        let owed: Vec<String> = red.iter().filter(|r| asked.iter().any(|a| a.covers(r))).map(CargoTest::line).collect();
-        return (!owed.is_empty()).then(|| (owed.join(" && "), j.job_id.clone()));
+    let at = ended.iter().position(|j| answered(j, &asked))?;
+    let mut red: Vec<CargoTest> = Vec::new();
+    for test in ended[..=at].iter().flat_map(|j| red_tests(j)) {
+        let RedTest::Cargo { crate_name, target, test, .. } = test else { continue };
+        let (package, target) = crate_name.zip(target)?;
+        let Some(ask) = asked.iter().find(|a| a.packages().contains(&package.as_str()) && a.asks(&target)) else { continue };
+        let run = CargoTest { packages: vec![package], targets: vec![target], names: vec![test], exact: true, ..ask.clone() };
+        if !run.plain() || run.targets[0] == "--doc" { return None; }
+        match red.iter_mut().find(|r| r.packages == run.packages && r.targets == run.targets && r.build == run.build) {
+            Some(held) if held.names.contains(&run.names[0]) => {}
+            Some(held) => held.names.extend(run.names),
+            None => red.push(run),
+        }
     }
-    None
+    let text = |j: &JobRecord, key: &str| j.extra.get(key).and_then(Value::as_str).map(str::to_owned);
+    Some(Again {
+        bare: bare.to_owned(), asked, red, from: ended[at].job_id.clone(),
+        minutes: now_ms.saturating_sub(ended[at].finished_ms?) / 60_000,
+        ran: ended[at].extra.get("tests_ran").and_then(Value::as_u64),
+        was: text(ended[at], "tree")?, is: text(job, "tree")?,
+        main: job.extra.get(crate::engine::overtaken::LANE_HEAD_KEY).and_then(|h| h.get("trunk")).and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
+impl Again {
+    fn git(&self, args: &[&str]) -> Option<String> {
+        const CAP: usize = 4 << 20;
+        let got = fleetd_infra::child::capped(crate::requirements::source_git(&self.bare).args(args), None, std::time::Duration::from_secs(10), CAP).ok()?;
+        // grep ends 1 where nothing matches.
+        ((got.ok() || (args[0] == "grep" && got.code() == Some(1))) && got.out.len() < CAP).then(|| got.out_text())
+    }
+
+    fn differ(&self, tree: &str) -> Option<BTreeSet<String>> {
+        Some(self.git(&["diff-tree", "-r", "--name-only", "--no-renames", tree, &self.is])?.lines().map(str::to_owned).collect())
+    }
+
+    /// The part to run and what the log says of it; None where the sources do not say which tests a changed file has.
+    pub(crate) fn part(&self) -> Option<(String, String)> {
+        let mut own = self.differ(&self.was)?;
+        // What main brought in is main's own: its round ran it.
+        if let Some(theirs) = self.main.as_deref().and_then(|main| self.differ(main)) { own.retain(|f| theirs.contains(f)); }
+        let mut runs = self.red.clone();
+        let of = if own.is_empty() { BTreeMap::new() } else { self.tests_of(&own)? };
+        for ((package, target), names) in of {
+            let names: Vec<String> = if names.contains("") { Vec::new() } else { names.into_iter().collect() };
+            let asks = self.asked.iter().find(|a| a.packages().contains(&package.as_str()) && a.asks(&target));
+            runs.extend(asks.map(|a| CargoTest { packages: vec![package], targets: vec![target], names, ..a.clone() }));
+        }
+        if !runs.iter().all(CargoTest::plain) { return None; }
+        let mut script = "r=0".to_owned();
+        for run in &runs { script.push_str(&format!("\n({}) || r=$?", run.line())); }
+        script.push_str("\nexit $r");
+        let red: usize = self.red.iter().map(|r| r.names.len()).sum();
+        // No cargo runs, so no line of its own: a filter for `test result` was left with nothing.
+        let none = if runs.is_empty() {
+            let ran = self.ran.map_or_else(|| "all of it".to_owned(), |n| format!("{n} tests"));
+            let since = if own.is_empty() { "no file of yours changed since".to_owned() } else { format!("no test asked for is about the {} files changed since", own.len()) };
+            format!("test result: ok. 0 run now: {} ran {ran} {} min ago, none of these red, and {since}\n", self.from, self.minutes)
+        } else { String::new() };
+        Some((script, format!("{none}{AGAIN_LINE}{} answered all of it {} min ago. This ran the {red} tests red since, and those of and about the {} files changed since; the landing runs the rest behind main. All of it: {WHOLE} before cargo",
+            self.from, self.minutes, own.len())))
+    }
+
+    /// The tests of the changed files `own` and of the test files that name one: for a package and its target the filters, one
+    /// of them empty for the whole program.
+    fn tests_of(&self, own: &BTreeSet<String>) -> Option<BTreeMap<(String, String), BTreeSet<String>>> {
+        let packages: BTreeSet<&str> = self.asked.iter().flat_map(CargoTest::packages).collect();
+        let any = packages.iter().copied().collect::<Vec<_>>().join("|");
+        let grep = |flag: &str, pattern: &str, paths: &[String]| {
+            let mut args = vec!["grep", flag, pattern, self.is.as_str(), "--"];
+            args.extend(paths.iter().map(String::as_str));
+            let text = self.git(&args)?;
+            Some(text.lines().filter_map(|l| l.split_once(':')).map(|(_, l)| l.to_owned()).collect::<Vec<_>>())
+        };
+        // Each asked package's folder.
+        let mut folders: BTreeMap<String, String> = BTreeMap::new();
+        for line in grep("-E", &format!("^name *= *\"({any})\""), &[":(glob)**/Cargo.toml".to_owned()])? {
+            let (at, name) = line.split_once("Cargo.toml:")?;
+            if folders.insert(name.split('"').nth(1)?.to_owned(), at.to_owned()).is_some_and(|other| other != at) { return None; }
+        }
+        if folders.len() != packages.len() { return None; }
+        // Which test file declares which module: a file nobody declares is a target of its own.
+        let mut holders: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        let tests: Vec<String> = folders.values().map(|dir| format!("{dir}tests")).collect();
+        for line in grep("-E", "^ *(pub(\\([a-z]+\\))? )?mod [A-Za-z0-9_]+;", &tests)? {
+            let (path, module) = line.split_once(':')?;
+            let module = module.split_once("mod ")?.1.split(';').next()?;
+            for (package, dir) in &folders {
+                if path.starts_with(&format!("{dir}tests/")) { holders.entry((package.clone(), module.to_owned())).or_default().insert(module_of(path)?.to_owned()); }
+            }
+        }
+        let mut out: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        let (mut names, mut files) = (BTreeSet::new(), BTreeSet::new());
+        for path in own {
+            let file = path.rsplit('/').next()?;
+            if file == "Cargo.lock" { return None; }
+            let asked = folders.iter().find(|(_, dir)| path.starts_with(dir.as_str()));
+            if matches!(file, "Cargo.toml" | "build.rs" | "lib.rs" | "main.rs") {
+                if asked.is_some() { return None; }
+                continue;
+            }
+            if !plain_word(file) { continue; }
+            if !file.ends_with(".rs") { names.insert(file.replace('.', "\\.")); continue; }
+            let module = module_of(path)?;
+            names.insert(format!("\\<{module}\\>(::|\\.rs|[,}}])"));
+            names.insert(format!("::\\<{module}\\>"));
+            if let Some((package, _)) = asked.filter(|(_, dir)| path.starts_with(&format!("{dir}src/"))) {
+                out.entry((package.clone(), "--lib".to_owned())).or_default().insert(format!("{module}::"));
+            }
+            if path.contains("/tests/") { files.insert(path.clone()); }
+        }
+        if !names.is_empty() { files.extend(grep("-lE", &names.into_iter().collect::<Vec<_>>().join("|"), &[":(glob)**/tests/**/*.rs".to_owned()])?); }
+        for path in &files {
+            let module = module_of(path)?;
+            for (package, dir) in &folders {
+                let mut at: BTreeSet<String> = holders.get(&(package.clone(), module.to_owned())).cloned().unwrap_or_default();
+                if at.is_empty() {
+                    // A suite's own list says nothing of its tests.
+                    let suite = holders.iter().any(|((p, _), by)| p == package && by.contains(module));
+                    if !suite && *path == format!("{dir}tests/{module}.rs") { out.entry((package.clone(), format!("--test {module}"))).or_default().insert(String::new()); }
+                    continue;
+                }
+                for _ in 0..8 {
+                    at = at.iter().flat_map(|m| holders.get(&(package.clone(), m.clone())).cloned().unwrap_or_else(|| BTreeSet::from([m.clone()]))).collect();
+                }
+                for target in at { out.entry((package.clone(), format!("--test {target}"))).or_default().insert(format!("{module}::")); }
+            }
+        }
+        // A package without a library has no --lib to ask.
+        for (package, _) in out.keys().filter(|(_, target)| target == "--lib") {
+            if self.git(&["ls-tree", "--name-only", &self.is, &format!("{}src/lib.rs", folders[package])])?.is_empty() { return None; }
+        }
+        Some(out)
+    }
+}
+
+/// The module a source file holds; the folder's for the names every folder has. None for one at the top of a library.
+fn module_of(path: &str) -> Option<&str> {
+    let (dir, file) = path.rsplit_once('/')?;
+    match file.strip_suffix(".rs")? {
+        "mod" | "tests" => dir.rsplit('/').next().filter(|d| !matches!(*d, "src" | "tests")),
+        stem => Some(stem),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mirror::hang_timeout_cure_teeth::TempDir;
     use serde_json::json;
 
-    const RED: &str = "cargo test --manifest-path rust/Cargo.toml -p app --test suite -- --exact a::b c";
-
-    fn job(id: &str, command: &str, state: &str, tree: &str, more: Value) -> JobRecord {
-        let mut doc = serde_json::to_value(crate::incremental::tests::job(id, &["sh", "-c", command], state, false)).unwrap();
+    fn job(id: &str, command: &[&str], state: &str, tree: &str, more: Value) -> JobRecord {
+        let mut doc = serde_json::to_value(crate::incremental::tests::job(id, command, state, false)).unwrap();
         doc["finished_ms"] = json!(id.trim_start_matches('j').parse::<u64>().ok());
         (doc["kind"], doc["tree"], doc["serves"]) = (json!("TEST"), json!(tree), json!({ "seat": "s", "lane": "lane/x" }));
         for (k, v) in more.as_object().unwrap() { doc[k] = v.clone(); }
         serde_json::from_value(doc).expect("a job record")
     }
 
-    fn told(ask: &str, more: Value, jobs: &[JobRecord]) -> Before {
-        before(rules(None).unwrap(), &job("new", ask, "ACCEPTED", "t9", more), jobs.iter(), 60_000)
+    /// The bare store of a repo whose crate `app` has modules node and other, and the trees of its states in turn.
+    fn store(states: &[&[(&str, &str)]]) -> (TempDir, PathBuf, Vec<String>) {
+        let tmp = TempDir::new("again");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(tmp.path()).env("GIT_CONFIG_GLOBAL", "/dev/null").args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let trees = states.iter().map(|files| {
+            for (path, text) in *files {
+                let at = tmp.path().join(path);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(at, text).unwrap();
+            }
+            git(&["add", "-A"]);
+            git(&["write-tree"])
+        }).collect();
+        let bare = tmp.path().join(".git");
+        (tmp, bare, trees)
     }
 
-    /// A job whose argv is not a `sh -c` script but the reroute a subfolder ask is submitted through: `sh -c '<REROUTE>' _ <dir> <words>`.
-    fn told_argv(argv: &[&str], more: Value, jobs: &[JobRecord]) -> Before {
-        let mut doc = serde_json::to_value(crate::incremental::tests::job("new", argv, "ACCEPTED", false)).unwrap();
-        doc["finished_ms"] = json!(9);
-        (doc["kind"], doc["tree"], doc["serves"]) = (json!("TEST"), json!("t9"), json!({ "seat": "s", "lane": "lane/x" }));
-        for (k, v) in more.as_object().unwrap() { doc[k] = v.clone(); }
-        before(rules(None).unwrap(), &serde_json::from_value(doc).expect("a job record"), jobs.iter(), 60_000)
+    const APP: &[(&str, &str)] = &[("rust/crates/app/Cargo.toml", "[package]\nname = \"app\"\n"), ("rust/crates/app/src/lib.rs", "mod node;\nmod other;\n"),
+        ("rust/crates/app/src/node.rs", "// 1"), ("rust/crates/app/src/other.rs", "// 1"), ("rust/crates/app/tests/suite.rs", "mod slots;\nmod far;\nmod new;\n"),
+        ("rust/crates/app/tests/slots.rs", "use app::node::Run;"), ("rust/crates/app/tests/far.rs", "use app::other;"), ("rust/crates/app/tests/new.rs", "// a node"),
+        ("rust/crates/app/tests/alone.rs", "// 1")];
+
+    fn reds(tests: &[(&str, &str)]) -> Value {
+        json!(tests.iter().map(|(target, test)| json!({ "runner": "cargo", "crate": "app", "target": target, "test": test })).collect::<Vec<_>>())
     }
 
-    // danger: false-green: a landing's or a program's run that ends at the red ones answers for tests it never ran.
+    // danger: reached-people: a part that leaves out a test the change can turn red, or stands for a run that never answered.
     #[test]
-    fn a_whole_run_after_a_red_one_gets_the_red_tests_first_and_nothing_else_does() {
-        let whole = "cd rust && cargo test -p app 2>&1 | tail -20";
-        let red = |id: &str| job(id, whole, "FAILED", "t1", json!({ "only_red": RED }));
-        let got = told(whole, json!({}), &[red("j1")]);
-        assert_eq!((got.reds.as_str(), got.from.as_str(), got.names.as_str()), (RED, "j1", ""));
-        // A job that began with `cd rust` gets its rerun line in that form: the cd comes along, the manifest fits the folder.
-        let cd_red = "cd rust && cargo test --manifest-path Cargo.toml -p app --test suite -- --exact a::b c";
-        let cd_job = job("j3", "cd rust && cargo test -p app --test suite -- --exact a::b c", "FAILED", "t3", json!({ "only_red": cd_red }));
-        assert_eq!(told("cargo test -p app --test suite", json!({}), &[cd_job]).reds, cd_red);
-        // A narrow red and a build error after it say no more; a green run settles it.
-        let narrow = job("j2", RED, "FAILED", "t2", json!({}));
-        assert_eq!(told(whole, json!({}), &[red("j1"), narrow]).from, "j1");
-        assert_eq!(told(whole, json!({}), &[red("j1"), job("j2", RED, "SUCCEEDED", "t2", json!({}))]), Before::default());
-        // Asked again on the same tree: the red tests run first (the red is known, so the author wants them first).
-        let same_tree = told(whole, json!({ "tree": "t1" }), &[red("j1")]);
-        assert_eq!((same_tree.reds.as_str(), same_tree.from.as_str()), (RED, "j1"));
-        for more in [json!({ "serves": { "seat": "s", "lane": "lane/x", "pass": "keeper" } }), json!({ "serves": { "seat": "s", "lane": "lane/x", "blocks": "land" } }),
-            json!({ "serves": { "seat": "s", "lane": "lane/x", "sha": "aa" } }), json!({ "serves": { "seat": "s", "lane": "lane/x", "land": { "head": "aa" } } }),
-            json!({ "serves": null }), json!({ "land_priority": true }), json!({ "gate": { "class": "ordinary" } }), json!({ "kind": "LAND" }),
-            json!({ "serves": { "seat": "s", "lane": "lane/y" } }), json!({ "repo": "other" })] {
-            assert_eq!(told(whole, more.clone(), &[red("j1")]), Before::default(), "{more}");
-        }
-        // Asks that do not hold the red tests, or whose own work comes before cargo's.
-        for ask in ["cargo test -p other", "cargo test -p app --lib", "cargo test -p app --release", "cargo test -p app -- --skip c", "cargo test -p app a::b",
-            "DEPTH=2 cargo test -p app", "sed -i s/a/b/ src/lib.rs && cargo test -p app", "cargo test -p app > out.txt", "cargo test -p app --no-run"] {
-            assert_eq!(told(ask, json!({}), &[red("j1")]).reds, "", "{ask}");
-        }
-        for ask in ["cargo test -p app --test suite", "cargo test -p other -p app --tests --no-fail-fast", "cargo test --manifest-path rust/crates/app/Cargo.toml"] {
-            assert_eq!(told(ask, json!({}), &[red("j1")]).reds, RED, "{ask}");
-        }
-        // danger: the reroute a subfolder ask is submitted through is read through, or the red tests never run first for it.
-        // These argv are the ones live jobs carried: job_40b64d483d786ef0b4fda531 ran 411 tests three times on one lane,
-        // each ending with the line that names the red ones, and never once heard it.
-        fn rerouted(words: &[&'static str]) -> Vec<String> {
-            let mut argv: Vec<String> = vec!["sh", "-c", REROUTE, "_", "rust"].into_iter().map(str::to_owned).collect();
-            argv.extend(words.iter().map(|w| (*w).to_owned()));
-            argv
-        }
-        let ask = rerouted(&["cargo", "test", "-p", "app", "--test", "suite"]);
-        let words = ask.iter().map(String::as_str).collect::<Vec<_>>();
-        assert_eq!(told_argv(&words, json!({}), &[red("j1")]).reds, RED, "a rerouted whole run");
-        // The folder stands over the run: its rerun line carries the cd, and the manifest fits the folder.
-        let here = "cd rust && cargo test -p app --test suite -- --exact a::b c";
-        let cd_job = job("j4", "cd rust && cargo test -p app --test suite", "FAILED", "t4", json!({ "only_red": here }));
-        let again = rerouted(&["cargo", "test", "-p", "app", "--test", "suite"]);
-        let again_words = again.iter().map(String::as_str).collect::<Vec<_>>();
-        assert_eq!(told_argv(&again_words, json!({}), &[cd_job]).reds, here);
-        // danger: false-green: a rerouted run that does not hold the red tests, or that runs a word of its own, says nothing.
-        // The last is the other reroute a live job wore: a script of its own whose operands end in this one.
-        let bad: Vec<Vec<String>> = vec![rerouted(&["cargo", "test", "-p", "other"]), rerouted(&["cargo", "test", "-p", "app", "--", "a::b"]),
-            rerouted(&["rm", "-r", "x", "&&", "cargo", "test", "-p", "app"]),
-            vec!["sh".to_owned(), "-c".to_owned(), r#"exec "$@" $FAB_INPUT_DIR/names.json"#.to_owned(), "tests".to_owned(),
-                "sh".to_owned(), "-c".to_owned(), REROUTE.to_owned(), "_".to_owned(), "rust".to_owned(),
-                "cargo".to_owned(), "test".to_owned(), "-p".to_owned(), "app".to_owned(), "--test".to_owned(), "suite".to_owned()]];
-        for argv in &bad {
-            let words = argv.iter().map(String::as_str).collect::<Vec<_>>();
-            assert_eq!(told_argv(&words, json!({}), &[red("j1")]).reds, "", "{argv:?}");
-        }
-    }
+    fn a_whole_ask_again_runs_the_red_tests_and_those_of_what_changed_and_only_after_a_whole_answer() {
+        let (_tmp, bare, trees) = store(&[APP, &[("rust/crates/app/src/node.rs", "// 2"), ("rust/crates/app/tests/alone.rs", "// 2"), ("main.md", "main's")],
+            &[("rust/crates/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"2\"\n")]]);
+        let whole: &[&str] = &["sh", "-c", "cd rust && cargo test -p app"];
+        let part = |ask: &[&str], tree: usize, more: Value, jobs: &[JobRecord]| {
+            again(rules(None).unwrap(), &job("new", ask, "ACCEPTED", &trees[tree], more), jobs.iter(), 60_000, &bare).and_then(|a| a.part())
+        };
+        let red = |id: &str| job(id, whole, "FAILED", &trees[0], json!({ "red_tests": reds(&[("--test suite", "far::was_red"), ("--lib", "other::red")]) }));
+        let green = |id: &str| job(id, whole, "SUCCEEDED", &trees[0], json!({ "tests_ran": 9 }));
+        // The reds by name; the changed module's own tests and those of the file that names it, not of one that says its word;
+        // a changed file no suite holds is a program of its own.
+        let (script, say) = part(whole, 1, json!({}), &[red("j1")]).unwrap();
+        let line = |rest: &str| format!("(cd rust && cargo test -p app {rest}) || r=$?");
+        assert_eq!(script.lines().collect::<Vec<_>>(), ["r=0", &line("--test suite -- --exact far::was_red"), &line("--lib -- --exact other::red"),
+            &line("--lib -- node::"), &line("--test alone"), &line("--test suite -- slots::"), "exit $r"], "{script}");
+        // A red of a part since then is owed too, by the whole run's own answer.
+        let since = job("j2", whole, "FAILED", &trees[0], json!({ "again_of": "j1", "red_tests": reds(&[("--test suite", "slots::late")]) }));
+        assert!(part(whole, 1, json!({}), &[red("j1"), since]).unwrap().0.contains("--test suite -- --exact slots::late far::was_red"));
+        // What main brought in is main's: here all of it.
+        let theirs = json!({ "lane_head": { "lane": "lane/x", "head": "a", "trunk": trees[1] } });
+        let (script, none) = part(whole, 1, theirs, &[green("j1")]).unwrap();
+        assert_eq!(script, "r=0\nexit $r");
+        // Nothing to run still says a result, and says whose.
+        assert!(none.starts_with("test result: ok. 0 run now: j1 ran 9 tests ") && !say.contains("test result"), "{none}");
+        assert_eq!(again_of(none.as_bytes()).as_deref(), Some("j1"));
+        // The wrapper runs the part, is red when one of its runs is, and the end of the log names the run that answered the rest.
+        let out = std::process::Command::new("bash").args(["-c", include_str!("failure_debug.sh"), "x", "", "5", "9999999999", "r=0\n(exit 101) || r=$?\n(echo ran) || r=$?\nexit $r", &say, "", "", "echo", "the ask"]).output().unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.code() == Some(101) && log.starts_with("ran\n") && !log.contains("the ask"), "{log}");
+        assert_eq!(again_of(&out.stdout).as_deref(), Some("j1"));
 
-    // danger: refusal: words of a log run as a command.
-    #[test]
-    fn the_log_gives_only_a_command_of_red_tests() {
-        let said = |c: &str| only_red(format!("x\n{ONLY_RED_LINE}, the landing runs the rest behind main: fab test --repo . -- {c}\nfabd-node: end\n").as_bytes());
-        let two = format!("sh -c '{RED} && {RED}'");
-        assert_eq!((said(RED).as_deref(), said(&two).as_deref()), (Some(RED), Some(two.as_str())));
-        assert_eq!(reds(&two).unwrap().len(), 2);
-        // A cd in the line stands over the runs after it: their dir is the folder, and their line carries it.
-        let cd = format!("cd rust && {RED}");
-        assert_eq!(said(&cd).as_deref(), Some(cd.as_str()));
-        assert_eq!(reds(&cd).unwrap()[0].dir, "rust");
-        for bad in ["sh -c 'cargo test -p app --lib -- --exact a; rm -r x'", "cargo test -p app --lib", "cargo test -p app --lib -- --exact 'a;b'", "cargo test -p app --lib -- --exact '$(id)'"] {
-            assert_eq!(said(bad), None, "{bad}");
+        // The reroute a subfolder ask is submitted through is read through, or no repeat of it is ever a part.
+        let rerouted: &[&str] = &["sh", "-c", REROUTE, "_", "rust", "cargo", "test", "-p", "app", "--test", "suite"];
+        assert!(part(rerouted, 1, json!({}), &[red("j1")]).unwrap().0.contains("cd rust && cargo test -p app --test suite -- slots::"));
+        // No whole answer to stand on, or an ask for all of it.
+        for (why, jobs) in [("a part", vec![job("j1", whole, "SUCCEEDED", &trees[0], json!({ "tests_ran": 9, "again_of": "j0" }))]),
+            ("it did not build", vec![job("j1", whole, "FAILED", &trees[0], json!({}))]), ("no test ran", vec![job("j1", whole, "SUCCEEDED", &trees[0], json!({ "tests_ran": 0 }))]),
+            ("another lane's", vec![job("j1", whole, "SUCCEEDED", &trees[0], json!({ "tests_ran": 9, "serves": { "seat": "s", "lane": "lane/y" } }))]),
+            ("its lib alone", vec![job("j1", &["cargo", "test", "-p", "app", "--lib"], "SUCCEEDED", &trees[0], json!({ "tests_ran": 9 }))]),
+            ("its names were cut", vec![job("j1", &["sh", "-c", "cargo test -p app | tail -3"], "FAILED", &trees[0], json!({ "red_tests": reds(&[("--lib", "a")]) }))]),
+            ("a red of no crate", vec![job("j1", whole, "FAILED", &trees[0], json!({ "red_tests": [{ "runner": "cargo", "test": "a" }] }))])] {
+            assert!(part(whole, 1, json!({}), &jobs).is_none(), "{why}");
+        }
+        for ask in ["cd rust && FAB_WHOLE=1 cargo test -p app", "cargo test -p app --release", "cargo test -p app -- --skip c", "sed -i s/a/b/ src/lib.rs && cargo test -p app", "cargo test -p other"] {
+            assert!(part(&["sh", "-c", ask], 1, json!({}), &[green("j1")]).is_none(), "{ask}");
+        }
+        for serves in [json!({ "seat": "s", "lane": "lane/x", "pass": "keeper" }), json!({ "seat": "s", "lane": "lane/x", "blocks": "land" }), json!({ "seat": "s", "lane": "lane/x", "sha": "aa" }), json!(null)] {
+            assert!(part(whole, 1, json!({ "serves": serves }), &[green("j1")]).is_none(), "{serves}");
+        }
+        assert!(part(whole, 2, json!({}), &[green("j1")]).is_none(), "the crate's own manifest changed");
+        // The first whole run goes to its end, once.
+        for (ask, want) in [(whole, "cd rust && cargo test --no-fail-fast -p app"), (rerouted, "--no-fail-fast"), (&["sh", "-c", "cargo test -p app --no-fail-fast"][..], "cargo test -p app --no-fail-fast")] {
+            let ask = job("new", ask, "ACCEPTED", &trees[0], json!({}));
+            let mut argv = ask.command.clone();
+            to_the_end(&ask, &mut argv);
+            assert!(argv.iter().any(|w| w == want), "{argv:?}");
         }
     }
 }

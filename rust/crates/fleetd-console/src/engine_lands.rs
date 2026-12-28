@@ -23,6 +23,7 @@ const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
 pub(crate) struct Said {
     pub landed: Vec<Land>,
     pub back: Vec<Back>,
+    pub waits: Vec<(String, String, u64)>,
 }
 
 #[derive(Clone, Default)]
@@ -78,9 +79,9 @@ struct Followed {
 }
 
 /// Snapshot schema version: bumped whenever `Lands` gains fields or folds new event kinds
-/// (v3: `words::No` inside `Event::Beat`; v4: `Land::danger_where` from `Touched::danger_where`)
+/// (v3: `words::No` inside `Event::Beat`; v4: `Land::danger_where` from `Touched::danger_where`; v5: `Land::out_at_ms`; v6: `Land::cured`)
 /// that old snapshots would have skipped, so the next start reads the log cold once and backfills them.
-const SNAP_VERSION: u8 = 4;
+const SNAP_VERSION: u8 = 6;
 
 impl Followed {
     /// The state a snapshot left for this log, or a cold one: a missing, torn, older-version or foreign snapshot is no state and the next look reads the log whole, as before.
@@ -92,7 +93,7 @@ impl Followed {
         });
         let (work, said) = match snap {
             Some(s) => {
-                let said = Said { landed: s.lands.landed.clone(), back: s.lands.back.clone() };
+                let said = Said { landed: s.lands.landed.clone(), back: s.lands.back.clone(), waits: waits_of(&s.lands) };
                 (Work { tail: s.tail, lands: s.lands, saved: None }, said)
             }
             None => (Work::default(), Said::default()),
@@ -135,6 +136,11 @@ pub(crate) struct Project {
     pub name: String,
     pub said: Arc<Said>,
     pub turn: u64,
+}
+
+/// The branches the log says were handed in and have no answer, oldest first.
+fn waits_of(lands: &Lands) -> Vec<(String, String, u64)> {
+    lands.waits().map(|(branch, tip, at)| (branch.to_owned(), tip.to_string(), at)).collect()
 }
 
 fn followed() -> &'static Mutex<BTreeMap<PathBuf, Arc<Followed>>> {
@@ -201,7 +207,7 @@ fn follow(log: &Followed, path: &Path) {
     w.lands.back.drain(..w.lands.back.len().saturating_sub(KEEP));
     let mut seen = held(&log.seen);
     if changed {
-        seen.said = Arc::new(Said { landed: w.lands.landed.clone(), back: w.lands.back.clone() });
+        seen.said = Arc::new(Said { landed: w.lands.landed.clone(), back: w.lands.back.clone(), waits: waits_of(&w.lands) });
         seen.turn += 1;
     }
     (seen.len, seen.at) = (len, Some(Instant::now()));

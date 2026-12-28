@@ -536,23 +536,6 @@ pub fn update_width_continuity(
 
 pub const LANECAP_SKIP_MODES: [&str; 2] = ["WALLED", "UNKNOWN"];
 
-/// Families whose measured per-minute share reached `line` in any sample (`lanecap.at_width`).
-pub fn at_width(rows: &[Value], line: f64) -> BTreeMap<String, f64> {
-    let mut out = BTreeMap::new();
-    for r in rows {
-        let Some(pace) = r.get("pace").and_then(Value::as_object) else { continue };
-        for (fam, val) in pace {
-            if let Some(got) = val.as_f64().filter(|&x| x >= line) {
-                let entry = out.entry(fam.clone()).or_insert(0.0);
-                if got > *entry {
-                    *entry = got;
-                }
-            }
-        }
-    }
-    out
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct IdleFamily {
     pub pct: f64,
@@ -592,7 +575,6 @@ pub fn idle_families(
     window_s: f64,
     share: f64,
     now: f64,
-    pace_line: Option<f64>,
 ) -> BTreeMap<String, IdleFamily> {
     let rows: Vec<&Value> = recent
         .iter()
@@ -604,11 +586,6 @@ pub fn idle_families(
     if now - first_at < 0.9 * window_s {
         return BTreeMap::new();
     }
-    let full = pace_line.map(|line| {
-        let owned: Vec<Value> = rows.iter().map(|r| (*r).clone()).collect();
-        at_width(&owned, line)
-    }).unwrap_or_default();
-
     let mut per: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
     for r in &rows {
         let mut sums: BTreeMap<String, (i64, i64)> = BTreeMap::new();
@@ -628,7 +605,6 @@ pub fn idle_families(
     for (fam, samples) in per {
         if samples.len() < rows.len()
             || samples.iter().any(|&(r, e)| e <= 0 || (r as f64) >= share * (e as f64))
-            || full.contains_key(&fam)
         {
             continue;
         }
@@ -918,12 +894,14 @@ pub fn waits_on_own_clock(row: &Value, now: f64) -> bool {
     if because.is_empty() {
         return false;
     }
-    let due = row.get("due").and_then(Value::as_f64).or_else(|| {
-        let recheck = row.get("recheck_s").and_then(Value::as_f64)?;
-        let touched = row.get("touched").and_then(Value::as_f64)?;
-        Some(touched + recheck)
-    });
-    due.is_some_and(|d| d > now)
+    let due = row.get("due").and_then(Value::as_f64).filter(|d| d.is_finite());
+    let recheck = row
+        .get("recheck_s")
+        .and_then(Value::as_f64)
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .zip(row.get("touched").and_then(Value::as_f64).filter(|t| t.is_finite()))
+        .map(|(r, t)| t + r);
+    due.is_some_and(|d| d > now) || recheck.is_some_and(|d| d > now)
 }
 
 pub fn lanefill_stopped_line(
@@ -1094,7 +1072,7 @@ mod hardening_w2_tests {
             json!({"at": 100.0, "seats": [["s1", "p", "claude", 0, i64::MAX], ["s2", "p", "claude", 0, 1]]}),
             json!({"at": 200.0, "seats": [["s1", "p", "claude", 0, i64::MAX], ["s2", "p", "claude", 0, 1]]}),
         ];
-        let idle = idle_families(&rows, 100.0, 0.5, 200.0, None);
+        let idle = idle_families(&rows, 100.0, 0.5, 200.0);
         assert!(idle.contains_key("claude"));
         let offer = LaneCapOffer {
             seat: "s1",

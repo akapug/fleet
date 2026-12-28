@@ -30,7 +30,6 @@ owing_stop.ts
 owner_door.ts
 pane_typing.ts
 pkill_pattern.ts
-plan_pace.ts
 post_guard.ts
 public_push.ts
 quote_check.ts

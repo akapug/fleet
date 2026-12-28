@@ -786,6 +786,11 @@ impl Checker {
         (fps_b + heads_b + wrows_b + fed_b + std::mem::size_of::<Self>()) as u64
     }
 
+    /// Count of judged witness rows cached inside `Checker::wrows` (its heap bytes are already counted in [`Self::bytes`]).
+    pub(super) fn wrows_len(&self) -> usize {
+        self.wrows.len()
+    }
+
     /// A bounded status, against the supplied witness rows and keys.
     pub fn refresh(&mut self, witness_rows: Option<&[PyJson]>, box_pk: &[u8], witness_pk: Option<&[u8]>, chunk: usize) -> io::Result<Report> {
         self.check(witness_rows, box_pk, witness_pk, chunk, Some(self.budget))

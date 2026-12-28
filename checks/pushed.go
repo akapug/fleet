@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,8 +32,11 @@ import (
 type addedFile struct {
 	commit, path   string
 	created        bool
+	renamed        bool
 	added, removed []string
 }
+
+func (f addedFile) newName() bool { return f.created || f.renamed }
 
 // pushedChecks exits exitPass, exitFound, exitFoundNoted (nothing found but names in what commits and tags say of themselves,
 // or, in a project without settings of its own, what notedKinds holds), or exitError when leak could not judge. The hook
@@ -50,6 +54,8 @@ func pushedChecks(args []string, w io.Writer) int {
 	settings := flags.String("settings", "", "absolute path to trusted checker settings")
 	remoteRefs := flags.String("remote-refs", "", "optional live ls-remote snapshot written by shared-history in the same push")
 	guard := flags.String("guard", "", "the guard program, which says the live tips of an approved upstream")
+	// commit-guard private-name --change: a staged tree is judged as a commit, which nobody keeps and nobody is sent.
+	commit := flags.String("commit", "", "the tip is a commit made of what is staged: judge the names and needles in its files alone, by line; the value is what the first names of the list are, by comma")
 	var hide masker
 	unjudged := func(why any) int {
 		text := fmt.Sprint(why)
@@ -88,6 +94,13 @@ func pushedChecks(args []string, w io.Writer) int {
 	// No remote at all is the question a repository is asked before it is made public: the whole history, held to what the world
 	// may read, whatever its remotes hold and its audience says.
 	revs := []string{*tip}
+	var remotes [][2]string
+	if *commit != "" {
+		revs = []string{*tip + "^!"} // What no parent holds.
+		if remotes, err = localRemoteConfig(*root); err != nil {
+			return unjudged("the repository's own remotes cannot be read")
+		}
+	}
 	held := ""
 	if strings.Trim(*old, "0") != "" {
 		if _, err := git(*root, "cat-file", "-e", *old+"^{commit}"); err == nil {
@@ -121,7 +134,7 @@ func pushedChecks(args []string, w io.Writer) int {
 	if _, err := git(*root, "cat-file", "-e", *tip); err != nil {
 		return unjudged(err)
 	}
-	log := newGitCmd(*root, "-c", "core.quotepath=off", "log", "--root", "--cc", "-p", "-U0", "--text", "--no-renames", "--no-textconv",
+	log := newGitCmd(*root, "-c", "core.quotepath=off", "log", "--root", "--cc", "-p", "-U0", "--text", "--find-renames", "--no-textconv",
 		"--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--format=%x01%H", "--ignore-missing", "--stdin", "--")
 	log.Stdin = strings.NewReader(strings.Join(revs, "\n") + "\n")
 	var logSaid strings.Builder
@@ -139,27 +152,55 @@ func pushedChecks(args []string, w io.Writer) int {
 		fmt.Fprintf(w, "nothing new to scan: every commit under %.12s is already on the remote you named\n", *tip)
 		return exitPass
 	}
-	at := GitTree{Root: *root, Rev: *tip}
+	at := GitTree{Root: *root, Rev: *tip + "^{tree}"} // Not a bare id: two files are read of it, so the whole tree is not listed.
 	allow, err := readLeakAllow(at, s.Leak)
 	if err != nil {
 		return unjudged(err)
 	}
 	base := pushBase(*root, s, *tip, held)
+	if base == nil && *commit != "" { // A repository's first commit: nothing stood before it, so no row admits a name.
+		empty, err := git(*root, "hash-object", "-t", "tree", os.DevNull)
+		if err != nil {
+			return unjudged(err)
+		}
+		base = GitTree{Root: *root, Rev: strings.TrimSpace(empty)}
+	}
 	if base == nil {
 		return unjudged("no base: this store has no main ref, no old commit of the pushed ref and no HEAD, so fetch main into it and push again")
 	}
-	listed, namesWhy, broken := namesFile(s.Leak, editNamesPath(s.Leak))
+	namesFilePath := editNamesPath(s.Leak)
+	if file, two := namedNamesFile(s.Leak); file != "" {
+		if _, err := os.Stat(file); err != nil || !filepath.IsAbs(file) {
+			return unjudged("the private names file the environment names is not there, or not named by its whole path, so no name could be looked for")
+		}
+		namesFilePath = file
+		if two != "" {
+			extraNotes = append(extraNotes, two)
+		}
+	}
+	listed, namesWhy, broken := namesFile(s.Leak, namesFilePath)
 	if broken {
 		return unjudged("this host's private names file " + namesWhy + ", so no name could be looked for; mend that file")
 	}
-	policy, named := privateDeltaPolicy(base, s.Leak, editNamesPath(s.Leak))
+	from := GitTree{Root: *root, Rev: base.(GitTree).Rev + "^{tree}"} // As at.
+	policy, named := privateDeltaPolicy(from, s.Leak, namesFilePath)
+	// The host may have replaced the list while the remote answered. Mask both snapshots,
+	// with the judging list first so its entry numbers still match the refusal.
+	if named && !slices.Equal(policy.names, hide.names) {
+		hide.names = slices.Concat(policy.names, hide.names)
+		hide.parts = slices.Concat(policy.parts, hide.parts)
+	}
 	empty := listed && len(hide.names) == 0
-	if *remote == "" { // Before a repository is made public, what nobody looked for is not clean.
+	if *remote == "" { // Before a repository is made public, and at a commit, what nobody looked for is not clean.
+		asked := "no remote is named, and "
+		if *commit != "" {
+			asked = ""
+		}
 		if !named && !empty {
-			return unjudged("no remote is named, and this host's private names were not read: " + cmp.Or(namesWhy, "unavailable"))
+			return unjudged(asked + "this host's private names were not read: " + cmp.Or(namesWhy, "unavailable"))
 		}
 		if why != "" {
-			return unjudged("no remote is named, and this host's private needles were not read: " + why)
+			return unjudged(asked + "this host's private needles were not read: " + why)
 		}
 	}
 	if !named && !empty {
@@ -171,6 +212,9 @@ func pushedChecks(args []string, w io.Writer) int {
 		extraNotes = append(extraNotes, "UNKNOWN: private names unavailable, so no name was looked for; not a pass")
 	}
 	l := s.Leak
+	if *commit != "" {
+		l.Patterns = nil // The push looks for these; a commit is asked for the host's own lists.
+	}
 	var host []LeakAllow
 	by := ""
 	if named {
@@ -189,7 +233,7 @@ func pushedChecks(args []string, w io.Writer) int {
 	secrets := l // For words: a home folder or an address in a message is often another's own, a credential never is.
 	secrets.Patterns = slices.DeleteFunc(slices.Clone(l.Patterns), func(p Pattern) bool { return p.Class != "SECRET" })
 	secretPrefilters := leakPrefilters(secrets.Patterns)
-	hasOwn := ownSettings(*root, at, base)
+	hasOwn := ownSettings(*root, at, from)
 	var audience string
 	var audienceErr error
 	world := true // Held to what the world may read, on a private remote too, unless its own word is a lesser one or none.
@@ -199,16 +243,13 @@ func pushedChecks(args []string, w io.Writer) int {
 		audience = strings.ToUpper(strings.TrimSpace(audience))
 		switch {
 		case audienceErr != nil:
+		case *commit != "": // Nobody else reads it: its own word is LOCAL, or it has none and no remote.
+			localAllowed = audience == "LOCAL" || audience == "" && len(remotes) == 0
 		case audience == "LOCAL" && localFolder(*url):
 			localAllowed = true
 			world = false
-		case audience == "LOCAL":
+		case audience == "LOCAL", audience == "TEAM", audience == "":
 			world = false
-		case audience == "TEAM":
-			world = false
-		case audience == "":
-			world = false
-		case audience != "WORLD":
 		}
 		world = world || *remote == ""
 	}
@@ -236,9 +277,17 @@ func pushedChecks(args []string, w io.Writer) int {
 	published := map[string]bool{} // Those of them with a finding.
 	undone := takeOuts(*root, words)
 	unquote(*root, words, undone)
-	for _, f := range parseAdded(out) {
+	files := parseAdded(out)
+	readPictures(*root, files)
+	for _, f := range files {
 		if inAny(f.path, s.UnscannedDirs) {
 			continue
+		}
+		if *commit != "" {
+			f.commit = "this commit" // Its id names nothing that stays.
+		}
+		if f.path == l.AllowFile {
+			f.added, f.removed = withoutHeldPaths(at, f.added), withoutHeldPaths(at, f.removed)
 		}
 		if gone := undone[f.commit]; gone != "" {
 			// What it gets back stood on main before: said, by count and file, and not refused. The landing may have been
@@ -257,10 +306,9 @@ func pushedChecks(args []string, w io.Writer) int {
 			}
 			continue
 		}
-		body := strings.Join(f.added, "\n")
+		body, shown := strings.Join(f.added, "\n"), hide.shown(f.path)
 		// The allow file holds the tokens its rows admit, so only the names and needles are looked for in it.
 		if f.path != l.AllowFile {
-			shown := hide.shown(f.path)
 			for _, h := range scanLeakContent(f.path, shown, shown, []byte(body), l, prefilters, nil, nil) {
 				if admitted(allow, h) >= 0 {
 					continue
@@ -294,7 +342,9 @@ func pushedChecks(args []string, w io.Writer) int {
 			if !ownRead {
 				ownRead = true
 				switch {
-				case *remote == "":
+				case slices.ContainsFunc(remotes, func(r [2]string) bool { return listedPublic(r[1]) != "" }):
+					ownDisabledWhy = "repository has a public remote"
+				case *remote == "" && *commit == "":
 					ownDisabledWhy = "no remote given"
 				case listedPublic(*url) != "":
 					ownDisabledWhy = "repository has a public remote"
@@ -306,7 +356,9 @@ func pushedChecks(args []string, w io.Writer) int {
 			}
 			fileOwn, fileOwnWhys, other := classifyNeedleLines(f, needles, ownMap)
 			if other == 0 {
-				if !localFolder(*url) { // Nobody else reads that one.
+				if *commit != "" {
+					extraNotes = append(extraNotes, fmt.Sprintf("%.12s: %s: own name (%s), allowed in this private repository", f.commit, shown, strings.Join(fileOwnWhys, ", ")))
+				} else if !localFolder(*url) { // Nobody else reads that one.
 					ownLines += fileOwn
 					for _, why := range fileOwnWhys {
 						if !slices.Contains(ownWhys, why) {
@@ -316,25 +368,26 @@ func pushedChecks(args []string, w io.Writer) int {
 					if mayNoteFiles || localAllowed {
 						addCheck(&notedChecks, "export-private-names")
 					} else {
-						refusedLines = append(refusedLines, fmt.Sprintf("REFUSED by: export-private-names, %.12s: OWN_NAME: %d added line(s) hold this repository's own name (%s), replace it with a generic word", f.commit, fileOwn, strings.Join(fileOwnWhys, ", ")))
+						refusedLines = append(refusedLines, fmt.Sprintf("REFUSED by: export-private-names, %.12s: OWN_NAME: %d added line(s) of %s hold this repository's own name (%s), replace it with a generic word", f.commit, fileOwn, shown, strings.Join(fileOwnWhys, ", ")))
 						addCheck(&refusedChecks, "export-private-names")
 					}
 				} else {
-					extraNotes = append(extraNotes, fmt.Sprintf("%.12s: own name (%s), allowed to local folder", f.commit, strings.Join(fileOwnWhys, ", ")))
+					extraNotes = append(extraNotes, fmt.Sprintf("%.12s: %s: own name (%s), allowed to local folder", f.commit, shown, strings.Join(fileOwnWhys, ", ")))
 				}
 			} else {
 				notOwnWhy := ownDisabledWhy
 				if notOwnWhy == "" {
 					notOwnWhy = "not among this repository's own names"
 				}
-				// Neither the needle nor the path. No allow row admits one, as at the commit.
+				// Never the needle, in the path neither. No allow row admits one, as at the commit.
 				if localAllowed {
 					notedLocal++
-					notedDetails = append(notedDetails, fmt.Sprintf("%.12s: PRIVATE_NEEDLE: %d added line(s) hold a private needle — not own name (%s)", f.commit, other, notOwnWhy))
+					notedDetails = append(notedDetails, fmt.Sprintf("%.12s: PRIVATE_NEEDLE: %d added line(s) of %s hold a private needle — not own name (%s)", f.commit, other, shown, notOwnWhy))
 					addCheck(&notedChecks, "export-private-names")
 				} else {
-					refusedLines = append(refusedLines, fmt.Sprintf("REFUSED by: export-private-names, %.12s: PRIVATE_NEEDLE: %d added line(s) hold a private needle — not own name (%s), replace it with a generic word", f.commit, other, notOwnWhy))
+					refusedLines = append(refusedLines, fmt.Sprintf("REFUSED by: export-private-names, %.12s: PRIVATE_NEEDLE: %d added line(s) of %s hold a private needle — not own name (%s), replace it with a generic word", f.commit, other, shown, notOwnWhy))
 					addCheck(&refusedChecks, "export-private-names")
+					refusedLines = append(refusedLines, whereHeld(f, shown, func(line string) []string { return needleKinds(line, needles, ownMap) })...)
 				}
 				if fileOwn > 0 {
 					ownExtraLines += fileOwn
@@ -352,7 +405,7 @@ func pushedChecks(args []string, w io.Writer) int {
 		count := func(allow []LeakAllow) (n int, byName map[string]int) {
 			byName = map[string]int{}
 			added := []map[string]int{privateAdded(f.path, strings.Join(f.removed, "\n"), body, policy.names, policy.parts, allow)}
-			if f.created {
+			if f.newName() {
 				added = append(added, privateAdded(f.path, "", f.path, policy.names, policy.parts, allow))
 			}
 			for _, words := range added {
@@ -366,7 +419,7 @@ func pushedChecks(args []string, w io.Writer) int {
 		n, byName := count(host)
 		if by != "" {
 			if all, _ := count(policy.allow); all > n {
-				extraNotes = append(extraNotes, fmt.Sprintf("%.12s: admitted, not refused: %d private name(s) (by %s)", f.commit, all-n, by))
+				extraNotes = append(extraNotes, fmt.Sprintf("%.12s: admitted, not refused: %d private name(s) (by %s) in %s", f.commit, all-n, by, shown))
 			}
 		}
 		if n > 0 {
@@ -384,26 +437,33 @@ func pushedChecks(args []string, w io.Writer) int {
 					}
 				}
 			}
-			// Neither the name nor the path, which may be the name.
+			// Never the name, and the path as it may be shown.
 			if refusedN > 0 {
-				refusedLines = append(refusedLines, fmt.Sprintf("REFUSED by: export-private-names, %.12s: EXPORT_PRIVATE_NAMES: %d private name(s) added, replace with a generic word", f.commit, refusedN))
+				refusedLines = append(refusedLines, fmt.Sprintf("REFUSED by: export-private-names, %.12s: EXPORT_PRIVATE_NAMES: %d private name(s) added in %s, replace with a generic word", f.commit, refusedN, shown))
 				addCheck(&refusedChecks, "export-private-names")
+				first := strings.FieldsFunc(*commit, func(r rune) bool { return r == ',' }) // None at a push.
+				refusedLines = append(refusedLines, whereHeld(f, shown, func(line string) []string {
+					return nameKinds(line, policy, byName, first)
+				})...)
+				if nameInTrackedPath(at, byName) {
+					refusedLines = append(refusedLines, "it is in the name of a tracked file: git mv it to a generic name and change its mentions in the same commit")
+				}
 			}
 			if notedProjN > 0 {
 				notedProjectNames += notedProjN
-				notedDetails = append(notedDetails, fmt.Sprintf("%.12s: EXPORT_PRIVATE_NAMES: %d private name(s) added (marked as project)", f.commit, notedProjN))
+				notedDetails = append(notedDetails, fmt.Sprintf("%.12s: EXPORT_PRIVATE_NAMES: %d private name(s) added in %s (marked as project)", f.commit, notedProjN, shown))
 				addCheck(&notedChecks, "export-private-names")
 			}
 			if localN > 0 {
 				notedLocal += localN
-				notedDetails = append(notedDetails, fmt.Sprintf("%.12s: EXPORT_PRIVATE_NAMES: %d private name(s) added", f.commit, localN))
+				notedDetails = append(notedDetails, fmt.Sprintf("%.12s: EXPORT_PRIVATE_NAMES: %d private name(s) added in %s", f.commit, localN, shown))
 				addCheck(&notedChecks, "export-private-names")
 			}
 		}
 	}
 	// What a commit or tag says of itself is not taken back once the world has it, and a private remote never lacks
 	// it: 3 of 10 commits to one name a private word. So it is refused wherever the remote is not proven private.
-	if localFolder(*url) {
+	if localFolder(*url) || *commit != "" { // Nor has this commit words yet.
 		words = nil
 	}
 	for _, one := range words {
@@ -477,7 +537,11 @@ func pushedChecks(args []string, w io.Writer) int {
 			parts = append(parts, fmt.Sprintf("%d in commit/tag words", notedWords))
 		}
 		if notedLocal > 0 {
-			parts = append(parts, fmt.Sprintf("%d finding(s) allowed to local folder", notedLocal))
+			allowed := "allowed to local folder"
+			if *commit != "" {
+				allowed = "nobody else reads"
+			}
+			parts = append(parts, fmt.Sprintf("%d finding(s) %s", notedLocal, allowed))
 		}
 		if len(parts) == 1 {
 			fmt.Fprintf(w, "noted, not refused: %s\n", parts[0])
@@ -503,6 +567,10 @@ func pushedChecks(args []string, w io.Writer) int {
 			switch {
 			case audienceErr != nil:
 				fmt.Fprintf(w, "its %s cannot be read\n", audienceKey)
+			case *commit != "" && localAllowed:
+				fmt.Fprintf(w, "named, not refused: its %s is LOCAL, or it has none and no remote\n", audienceKey)
+				return exitPass
+			case *commit != "":
 			case localAllowed:
 				fmt.Fprintf(w, "named, not refused: its %s is LOCAL and the push goes to a folder on this machine\n", audienceKey)
 				return exitPass
@@ -710,8 +778,11 @@ func listedPublic(url string) string {
 		return ""
 	}
 	var live map[string]json.RawMessage
-	var slugs []string
-	if json.Unmarshal(raw, &live) != nil || json.Unmarshal(live[publicReposKey], &slugs) != nil {
+	if json.Unmarshal(raw, &live) != nil || live[publicReposKey] == nil {
+		return ""
+	}
+	slugs, ok := applyIdentitiesLayer(nil, live[publicReposKey])
+	if !ok {
 		return ""
 	}
 	at := strings.FieldsFunc(strings.TrimSuffix(strings.TrimRight(url, "/"), ".git"), func(r rune) bool { return r == '/' || r == ':' })
@@ -1262,7 +1333,7 @@ func hideInOwn(low, needle string, own map[string]string) string {
 // reasons in order) and non-own needle hits.
 func classifyNeedleLines(f addedFile, needles []string, own map[string]string) (ownHits int, ownWhys []string, foreignHits int) {
 	lines := f.added
-	if f.created {
+	if f.newName() {
 		lines = append(slices.Clone(lines), f.path)
 	}
 	for _, line := range lines {
@@ -1300,7 +1371,7 @@ func classifyNeedleLines(f addedFile, needles []string, own map[string]string) (
 // needleLines counts the added lines that hold a needle, in any ASCII case and inside a longer word too, and a new file's path.
 func needleLines(f addedFile, needles []string) int {
 	lines := f.added
-	if f.created {
+	if f.newName() {
 		lines = append(slices.Clone(lines), f.path)
 	}
 	n := 0
@@ -1311,6 +1382,105 @@ func needleLines(f addedFile, needles []string) int {
 		}
 	}
 	return n
+}
+
+var rowPath = regexp.MustCompile(`"path"[ \t]*:[ \t]*"([^"\\]+)"`)
+
+// withoutHeldPaths is the allow file's lines without the paths of files the tree holds: such a path says nothing
+// the tree does not, and a file's name is judged where the file is new.
+func withoutHeldPaths(tree Tree, lines []string) []string {
+	out := slices.Clone(lines)
+	for i, line := range out {
+		out[i] = rowPath.ReplaceAllStringFunc(line, func(field string) string {
+			if _, err := tree.Read(rowPath.FindStringSubmatch(field)[1]); err != nil {
+				return field
+			}
+			return `"path": ""`
+		})
+	}
+	return out
+}
+
+// whereHeld is each place in an added file that holds what was refused: the masked path, the line and the kind, never the word.
+func whereHeld(f addedFile, shown string, kinds func(line string) []string) (out []string) {
+	for i, line := range f.added {
+		for _, kind := range kinds(line) {
+			out = append(out, fmt.Sprintf("REFUSED: %s:%d carries a private %s", shown, i+1, kind))
+		}
+	}
+	if f.newName() {
+		for _, kind := range kinds(f.path) {
+			out = append(out, fmt.Sprintf("REFUSED: the name of %s carries a private %s", shown, kind))
+		}
+	}
+	return out
+}
+
+// nameKinds is what each refused name in a line is, by its place in the list, once a line.
+func nameKinds(line string, policy privatePolicy, refused map[string]int, first []string) (out []string) {
+	for _, span := range nameSpansWith(line, policy.names, policy.parts) {
+		if refused[policy.names[span.entry-1]] == 0 {
+			continue
+		}
+		if said := fmt.Sprintf("%s; entry %d of the list", entryKind(span.entry, first), span.entry); !slices.Contains(out, said) {
+			out = append(out, said)
+		}
+	}
+	return out
+}
+
+func entryKind(entry int, first []string) string {
+	kind := "project"
+	if entry <= len(first) {
+		switch strings.ToLower(strings.TrimSpace(first[entry-1])) {
+		case "tool":
+			kind = "tool"
+		case "host", "machine", "seat":
+			kind = "host"
+		}
+	}
+	switch kind {
+	case "tool":
+		return "tool"
+	case "host":
+		return "host's name"
+	default:
+		return "project's name"
+	}
+}
+
+func nameInTrackedPath(tree Tree, refused map[string]int) bool {
+	files, err := tree.Files("")
+	if err != nil {
+		return false
+	}
+	for _, path := range files {
+		low := strings.ToLower(path)
+		for name := range refused {
+			if strings.Contains(low, strings.ToLower(name)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// needleKinds is the shape of each needle in a line that is not the repository's own name.
+func needleKinds(line string, needles []string, own map[string]string) (out []string) {
+	for i, needle := range needles {
+		if _, _, foreign := classifyNeedleLines(addedFile{added: []string{line}}, []string{needle}, own); foreign == 0 {
+			continue
+		}
+		kind := "word"
+		switch {
+		case strings.Contains(needle, "@"):
+			kind = "address"
+		case strings.Contains(needle, "/") || strings.HasPrefix(needle, "~"):
+			kind = "path"
+		}
+		out = append(out, fmt.Sprintf("needle (%s, entry %d)", kind, i+1))
+	}
+	return out
 }
 
 // pushBase is the tree whose allow rows count for the names a push adds: where the tip left main. The ref's old commit comes
@@ -1346,7 +1516,7 @@ func ownSettings(root string, trees ...Tree) bool {
 		return true
 	}
 	for _, rev := range strings.Fields(trunks) {
-		trees = append(trees, GitTree{Root: root, Rev: rev})
+		trees = append(trees, GitTree{Root: root, Rev: rev + "^{tree}"})
 	}
 	return slices.ContainsFunc(trees, func(t Tree) bool {
 		_, holds, err := readOptional(t, defaultSettings)
@@ -1466,6 +1636,19 @@ func readHostAllow(root, file string) ([]any, string) {
 	return rows, ""
 }
 
+// unquoteDiffPath is a path as git writes it into a diff, quoted and escaped when it holds a special character.
+func unquoteDiffPath(rest string) string {
+	if strings.HasSuffix(rest, `"`) {
+		if i := strings.LastIndex(rest, ` "`); i >= 0 {
+			rest = rest[i+1:]
+		}
+		if plain, err := strconv.Unquote(rest); err == nil {
+			rest = plain
+		}
+	}
+	return rest
+}
+
 // parseAdded reads git log -p -U0 --cc under \x01<sha> commit lines. In a merge's combined hunk a line is the merge's
 // own when no parent holds it: every column is '+'.
 func parseAdded(log string) []addedFile {
@@ -1473,16 +1656,10 @@ func parseAdded(log string) []addedFile {
 	var cur *addedFile
 	commit, width, line := "", 0, 0
 	header := func(rest string, both bool) {
-		if strings.HasSuffix(rest, `"`) {
-			if i := strings.LastIndex(rest, ` "`); i >= 0 {
-				rest = rest[i+1:]
-			}
-			if plain, err := strconv.Unquote(rest); err == nil {
-				rest = plain
-			}
-			rest = strings.TrimPrefix(rest, "b/")
+		if rest = unquoteDiffPath(rest); strings.HasPrefix(rest, "b/") {
+			rest = rest[len("b/"):]
 		} else if both && len(rest) >= 5 {
-			// "a/P b/P": without renames both names are one.
+			// "a/P b/P": one name when the commit did not rename it, and "rename to" replaces it when it did.
 			rest = rest[len(rest)-(len(rest)-5)/2:]
 		}
 		files = append(files, addedFile{commit: commit, path: rest})
@@ -1508,6 +1685,11 @@ func parseAdded(log string) []addedFile {
 			}
 		case width == 0:
 			cur.created = cur.created || strings.HasPrefix(text, "new file mode ")
+			// With rename detection a pure move has no patch lines, so "rename to" is the only
+			// word that says the path is new while its lines came from the file it moved from.
+			if to, ok := strings.CutPrefix(text, "rename to "); ok {
+				cur.renamed, cur.path = true, unquoteDiffPath(to)
+			}
 		case len(text) >= width:
 			marks := text[:width]
 			if slices.Contains([]byte(marks), '-') {

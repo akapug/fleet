@@ -310,7 +310,6 @@ fn stop_reply_data_caches_settled_index_and_skips_census_when_empty() {
 fn settle_record_parses_shell_once_and_skips_eager_rtext_dumps() {
     let dir = scratch("settle-record-work");
     let mut settings = BTreeMap::new();
-    settings.insert("record.loop_rearm_verbs".into(), json!(["chat wait"]));
     settings.insert("record.dirty_probe_s".into(), json!(3600.0));
     let env = crate::settle::record::Env {
         global_dir: &dir,
@@ -1112,6 +1111,7 @@ fn chatdelivery_discharge_large_room_avoids_offset_zero_thrash() {
         payload: Some(&payload),
         tool_use_id: Some("tu-1"),
         helper_agent: None,
+        helper_to: None,
         tasks: None,
     };
 

@@ -116,8 +116,8 @@ def play(i, r):
                 break
             words = said["lines"][0] if said["lines"] else ""
             # The refusals are read by their own words, which kinds.rs and words.rs own. A phrase written down here goes
-            # stale the moment the engine renames it: "secret scan" said one leg of a check that has two, so a kept-client
-            # patch refusal read as "fault" here while the engine named both legs.
+            # stale the moment the engine renames it: "secret scan" said one leg of a check that has several, so another
+            # leg's refusal read as "fault" here while the engine named it.
             end["end"] = ("clash" if "it conflicts with" in words
                           else "types" if "the type check is red" in words
                           else "read first" if "silent or permanent" in words

@@ -42,13 +42,16 @@ impl Default for ProxyAddrSettings {
     fn default() -> Self { Self::from_settings(&Settings::default()) }
 }
 
+const UPSTREAM_IDLE_CONN_TIMEOUT: &str = "30s";
+const UPSTREAM_TLS_HANDSHAKE_TIMEOUT_S: i64 = 10;
+
 impl ProxyAddrSettings {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             units: s.words("proxyaddr.units"),
             processes: s.words("proxyaddr.processes"),
-            upstream_idle_conn_timeout: s.text("proxyaddr.upstream_idle_conn_timeout"),
-            upstream_tls_handshake_timeout_s: s.int("proxyaddr.upstream_tls_handshake_timeout_s"),
+            upstream_idle_conn_timeout: UPSTREAM_IDLE_CONN_TIMEOUT.to_owned(),
+            upstream_tls_handshake_timeout_s: UPSTREAM_TLS_HANDSHAKE_TIMEOUT_S,
         }
     }
 }

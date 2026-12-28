@@ -150,7 +150,7 @@ rebased onto the rewritten history.
 
 ## Human Gates
 
-The ask list is in `/best-practices`; this role adds an operator-present restart.
+The ask list is in `/best-practices`. A restart needs no person; do it with rollback ready.
 A public push under a standing policy needs no ask. Everything else is an
 engineering decision with evidence.
 

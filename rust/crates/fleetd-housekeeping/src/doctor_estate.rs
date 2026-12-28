@@ -39,6 +39,11 @@ pub struct EstateContext {
     pub relevance_tail_bytes: u64,
 }
 
+const UNANSWERED_WINDOW_S: f64 = 900.0;
+const UNANSWERED_TAIL_BYTES: u64 = 1_048_576;
+const RELEVANCE_STALE_S: f64 = 3600.0;
+const RELEVANCE_TAIL_BYTES: u64 = 262_144;
+
 impl EstateContext {
     pub fn new(fleet_global: &Path, state_root: &Path, chat_dir: &Path, settings: &crate::settings::Settings) -> Self {
         let bin_dir = std::env::var_os("HOME")
@@ -58,10 +63,10 @@ impl EstateContext {
             mounts_path: PathBuf::from("/proc/self/mounts"),
             sources_lines: None,
             units: user_units(),
-            unanswered_window_s: settings.number("seatdoctor.unanswered_window_s"),
-            unanswered_tail_bytes: settings.int("seatdoctor.unanswered_tail_bytes").max(0) as u64,
-            relevance_stale_s: settings.number("seatdoctor.relevance_stale_s"),
-            relevance_tail_bytes: settings.int("seatdoctor.relevance_tail_bytes").max(0) as u64,
+            unanswered_window_s: UNANSWERED_WINDOW_S,
+            unanswered_tail_bytes: UNANSWERED_TAIL_BYTES,
+            relevance_stale_s: RELEVANCE_STALE_S,
+            relevance_tail_bytes: RELEVANCE_TAIL_BYTES,
         }
     }
 
@@ -885,6 +890,9 @@ fn check_unanswered(
             continue;
         };
         let why_str = row.get("why").and_then(Value::as_str).unwrap_or("None");
+        if why_str == "client_refused" {
+            continue;
+        }
         if why_str == "route_no_answer" {
             cli += 1;
             continue;
@@ -1303,6 +1311,25 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).expect("create symlink");
         assert!(open_regular(&real).is_ok(), "regular file should open");
         assert!(open_regular(&link).is_err(), "symlink must be refused by O_NOFOLLOW");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_unanswered_ignores_client_refused_and_keeps_real_no_answers() {
+        let dir = std::env::temp_dir().join(format!("fleetd-hk-unans-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let now = 1_798_342_000.0;
+        let ts = (now - 10.0) * 1000.0;
+        let refused = serde_json::json!({"event": "fleet chat search", "ts": ts, "why": "client_refused", "detail": "no seat key", "waited_ms": 0}).to_string();
+        fs::write(dir.join("hooks-unanswered.jsonl"), format!("{refused}\n")).unwrap();
+        let got = check_unanswered(&dir, &dir, now, 900.0, 1 << 20);
+        assert_eq!(got.verdict, OK, "{got:?}");
+        assert!(got.detail.starts_with("none in the last 15m"), "{got:?}");
+
+        let real_hook = serde_json::json!({"event": "PreToolUse", "ts": ts, "why": "hook_unavailable", "seat": "alpha"}).to_string();
+        fs::write(dir.join("hooks-unanswered.jsonl"), format!("{refused}\n{real_hook}\n")).unwrap();
+        assert_eq!(check_unanswered(&dir, &dir, now, 900.0, 1 << 20).verdict, FAULT);
         let _ = fs::remove_dir_all(&dir);
     }
 }

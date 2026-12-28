@@ -11,7 +11,7 @@
 //!
 //! Rounds repeat: every scope is skipped when its store files, rules, adopted dir and the scopes
 //! generation are unchanged, and a bundle whose content did not move is never rewritten. The
-//! publisher is mounted on the resident look clock next to the plan-pace/cap snapshots
+//! publisher is mounted on the resident look clock next to the cap snapshot
 //! (`facts::capacity_hubcost`), never on a hook call's path; a one-shot hook process does not run it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,7 +124,6 @@ pub fn health(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) -
         .unwrap_or_else(|e| e.into_inner())
         .entry(global_dir.to_path_buf())
         .or_insert((now, None));
-    let secs = |key: &str, or: f64| settings.get(key).and_then(Value::as_f64).unwrap_or(or);
     let said = fs::metadata(last_line_path(global_dir))
         .and_then(|m| m.modified())
         .ok()
@@ -136,8 +135,8 @@ pub fn health(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) -
         files_unread: read.map_or(0, |r| r.1),
         folder_found: scope_dir(global_dir, settings, None).join("manifest.json").is_file(),
         line_age_s: said.map(|t| (now - t.as_secs_f64()).max(0.0)),
-        stale_s: secs("door.index_stale_s", 600.0),
-        silent_s: secs("door.silent_s", 86_400.0),
+        stale_s: 600.0,
+        silent_s: 86_400.0,
     }
 }
 

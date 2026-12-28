@@ -18,6 +18,11 @@ pub const LAUNCHES_DIR: &str = ".state/mcp-launches";
 
 pub const CONNECTOR_KEY: &str = "mcp.connector_seats";
 
+/// The action timeout handed to the isolated `project-pages` server, in milliseconds (Playwright MCP's
+/// `--timeout-action`, whose own default is 5000). Read from `seats.project_pages_action_ms`; the general `playwright`
+/// server of the inventory keeps whatever arguments its inventory defines.
+pub const PROJECT_PAGES_ACTION_MS: i64 = 20_000;
+
 /// What the projection decided: the start it hands back, and the derivation a surface may print.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Projected {
@@ -123,7 +128,7 @@ pub fn prepare(
     if harness != CLAUDE_NATIVE && harness != CLAUDE_PROXY {
         return Ok(Projected { start, said: Vec::new(), config: None });
     }
-    let limit = settings.setting("mcp.document_bytes").value().and_then(Value::as_i64).unwrap_or(1 << 20) as u64;
+    let limit: u64 = 1 << 20;
     let seat = record.get("seat").and_then(Value::as_str).unwrap_or_default();
     if !crate::fold::valid_name(seat) {
         return Err("MCP seat identity is invalid".to_owned());
@@ -147,7 +152,15 @@ pub fn prepare(
             return Err("MCP keep override names an unavailable server".to_owned());
         }
     }
-    if servers.is_empty() && !had_raw && (load || connector_line.is_none()) {
+    let project = record.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty());
+    let project_pages = fleetd_infra::startmode::project_pages_for(
+        &setting_words(settings, fleetd_infra::startmode::PROJECT_PAGES_KEY),
+        project,
+    )?;
+    if !project_pages.is_empty() && servers.contains_key(fleetd_infra::startmode::PROJECT_PAGES_SERVER) {
+        return Err(format!("MCP inventory already defines reserved server {:?}", fleetd_infra::startmode::PROJECT_PAGES_SERVER));
+    }
+    if servers.is_empty() && !had_raw && project_pages.is_empty() && (load || connector_line.is_none()) {
         return Ok(Projected { start, said: Vec::new(), config: None });
     }
     if !write {
@@ -158,10 +171,10 @@ pub fn prepare(
             return Err("MCP launch already supplies a config; refusing ambiguous composition".to_owned());
         }
     }
-    let days = settings.setting("mcp.use_window_days").value().and_then(Value::as_f64).unwrap_or(14.0);
+    let days = 14.0_f64;
     let evidence: Evidence = usage.evidence(seat, now, days);
     let inventory: Vec<String> = servers.keys().cloned().collect();
-    let included = projection_included(&inventory, &evidence, &keep)?;
+    let mut included = projection_included(&inventory, &evidence, &keep)?;
     let selected: Map<String, Value> =
         included.iter().filter_map(|name| servers.get(name).map(|def| (name.clone(), def.clone()))).collect();
     let mut said = vec![format!(
@@ -175,14 +188,41 @@ pub fn prepare(
         return Err("MCP seat header target is not a server name".to_owned());
     }
     let mut selected = selected;
+    if !project_pages.is_empty() {
+        let action_ms = settings
+            .setting("seats.project_pages_action_ms")
+            .value()
+            .and_then(Value::as_i64)
+            .unwrap_or(PROJECT_PAGES_ACTION_MS);
+        // The doc says 0 keeps Playwright MCP's own bound, so 0 leaves the flag out rather than handing it 0.
+        let mut args: Vec<Value> = vec![
+            "-y".into(),
+            "@playwright/mcp@latest".into(),
+            "--headless".into(),
+            "--isolated".into(),
+            "--allowed-origins".into(),
+            project_pages.join(";").into(),
+        ];
+        if action_ms > 0 {
+            args.extend(["--timeout-action".into(), action_ms.to_string().into()]);
+        }
+        selected.insert(
+            fleetd_infra::startmode::PROJECT_PAGES_SERVER.to_owned(),
+            serde_json::json!({"command": "npx", "args": args}),
+        );
+        included.push(fleetd_infra::startmode::PROJECT_PAGES_SERVER.to_owned());
+        included.sort();
+        said.push(format!("mcp project-pages: {}", project_pages.join(";")));
+    }
     let mut auth = "not-selected";
     if header.is_empty() || selected.contains_key(&header) {
         let leaf = setting_text(settings, "agentmint.key_file");
         if leaf.is_empty() || leaf.contains('/') || leaf == "." || leaf == ".." {
             return Err("MCP seat key name is not a filename".to_owned());
         }
-        let key_bytes = settings.setting("mcp.key_bytes").value().and_then(Value::as_i64).unwrap_or(8192) as u64;
-        match read_key(&global.join("seats").join(seat).join(&leaf), key_bytes)? {
+        /// Maximum size in bytes of a seat MCP key file.
+        const MCP_KEY_BYTES: u64 = 8192;
+        match read_key(&global.join("seats").join(seat).join(&leaf), MCP_KEY_BYTES)? {
             None => auth = "shared",
             Some(key) => {
                 // A key with no target would be silently dropped; a key on a target this launch does not send is

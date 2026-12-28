@@ -36,7 +36,7 @@ Read this when you need to know what the owner's notice does, why a turn counts 
 - Every passive turn ends with the CONFIGURED ending (`away.ending_mode`):
   journal (the shipped default) = ONE line `<N> // <what changed, <=10
   words> / ACL<n>` inside `away.ending_max_chars` (default 170); marker
-  (dots) = final text exactly `away.turn_marker` (`.`), no prose anywhere
+  (dots) = final text exactly `.`, no prose anywhere
   in the turn; headline = ONE line inside the cap, in the shape
   `away.ending_headline_format` names when set; count = the bare
   streak integer; time = the owner-local clock; custom = the configured

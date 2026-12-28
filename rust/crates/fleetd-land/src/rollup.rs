@@ -18,8 +18,6 @@ const MAX_PACKS: usize = gitstore::MAX_PACKS;
 /// Loose objects, by the `objects/17` estimate: about this many is a roll-up.
 const MAX_LOOSE: usize = 10_000;
 const ROLL_UP: Duration = Duration::from_secs(600);
-/// How often `over` is looked at between hourly passes, so a stop is not held for the hour.
-const NAP: Duration = Duration::from_secs(30);
 
 /// One sweep: this engine's own store, when it is owed a roll-up. A failure is one line and nothing more.
 pub fn pass(store: &Path, say: &(dyn Fn(&str) + Sync)) {
@@ -37,18 +35,22 @@ pub fn pass(store: &Path, say: &(dyn Fn(&str) + Sync)) {
 
 /// The hourly thread, on the scope of the engine that spawned it so it ends with it. `store` is the `.git` of the
 /// one project this engine stands for. Nice: it yields a contended core to the door (`isolation::background`, the
-/// level every background thread here takes), and the git it runs inherits that. `over` ends it within [NAP].
-pub fn forever<'scope, 'env>(s: &'scope Scope<'scope, 'env>, store: &'env Path, over: &'env (dyn Fn() -> bool + Sync), say: &'env (dyn Fn(&str) + Sync)) {
+/// level every background thread here takes), and the git it runs inherits that. `wait` wakes immediately on stop.
+pub fn forever<'scope, 'env>(
+    s: &'scope Scope<'scope, 'env>,
+    store: &'env Path,
+    over: &'env (dyn Fn() -> bool + Sync),
+    wait: &'env (dyn Fn(Duration) + Sync),
+    say: &'env (dyn Fn(&str) + Sync),
+) {
     let spawned = Builder::new().name("store-roll-up".into()).spawn_scoped(s, move || {
         fleetd_infra::isolation::background();
         while !over() {
             pass(store, say);
-            for _ in 0..(EVERY.as_secs() / NAP.as_secs()) {
-                if over() {
-                    return;
-                }
-                std::thread::sleep(NAP);
+            if over() {
+                return;
             }
+            wait(EVERY);
         }
     });
     if let Err(err) = spawned {

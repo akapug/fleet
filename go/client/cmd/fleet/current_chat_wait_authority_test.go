@@ -35,24 +35,6 @@ func TestCurrentChatWaitAuthorityUnconfirmedAsksAgainAndDelivers(t *testing.T) {
 	}
 }
 
-// A refusal that IS a verdict still ends the wait with its reason: re-arming is for an ended hold, never for a refusal.
-func TestCurrentChatWaitRefusalThatIsAVerdictStillEndsTheBeacon(t *testing.T) {
-	for code, rearms := range map[string]bool{
-		"authority_unconfirmed": true,
-		"authority_lost":        true,
-		"too_many_waits":        true,
-		"work_saturated":        true,
-		"handler_deadline":      true,
-		"capability_not_held":   false,
-		"invalid_request":       false,
-		"duplicate_beacon":      false,
-	} {
-		if got := chatWaitRearms(code); got != rearms {
-			t.Errorf("chatWaitRearms(%q) = %v, want %v", code, got, rearms)
-		}
-	}
-}
-
 // Every native identity refusal code has a client RefusalMeaning so it never prints "the service sent no reason with this code".
 func TestCurrentEveryNativeAuthRefusalHasRefusalMeaning(t *testing.T) {
 	for _, code := range []string{

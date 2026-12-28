@@ -175,6 +175,7 @@ pub fn look_owed_at(row: &Row) -> f64 {
 
 /// Drop one expired event-waiting `"ended, look owed"` row in the native task record, recording the one-line drop
 /// on the row (`closed.look.state = "dropped"`, `drop_line`, and one comment). Idempotent.
+/// native-only: the 30-day drop's write: only the native record stamps a row's rev, `closed.look.state = \"dropped\"`, and drop comment under the record's writer lock (`r.full`/`publish`), as `lookrun.rs::write_comment` and `notwhole.rs::reopen_stale` do; the pass's rows are `Tasks`' union view
 pub fn drop_expired_look_in_record(
     root: &std::path::Path,
     settings: &crate::settings::Settings,
@@ -373,15 +374,6 @@ pub(crate) fn record_reopen_of_provisional(
     closer
 }
 
-/// Whether `row` carries the owner-ask label the console's On You page and the owner-wait resident both read
-/// (`console.owner_ask_label`, default `owner-ask`): the rows this wake is for, and no others.
-fn is_owner_ask(row: &Row, label: &str) -> bool {
-    !label.is_empty()
-        && row.get("labels")
-            .and_then(Value::as_array)
-            .is_some_and(|ls| ls.iter().filter_map(Value::as_str).any(|l| l == label))
-}
-
 /// The label the owner-ask pages read, from this root's settings — the same read `resident::ownerwait::Knobs::of` makes
 /// (`resident::values_arc` over `<root>/settings.json`), so the page and this wake never disagree on what an ask is.
 fn owner_ask_label(root: &std::path::Path) -> String {
@@ -401,7 +393,7 @@ fn owner_ask_label(root: &std::path::Path) -> String {
 /// text is the caller's own answer line, so what the seat read and what the lead is told are the same words.
 pub(crate) fn wake_lead(t: &crate::Tasks, row: &Row, project: Option<&str>, id: &str, said: &str) -> Option<String> {
     let label = owner_ask_label(t.root());
-    if !is_owner_ask(row, &label) {
+    if !crate::resident::ownerwait::is_owner_ask(row, &label) {
         return None;
     }
     // The project `close::decide` resolved, else the row's own label; both read through the row's own fields.
@@ -412,7 +404,7 @@ pub(crate) fn wake_lead(t: &crate::Tasks, row: &Row, project: Option<&str>, id: 
     let Some(project) = project else {
         return Some(format!("  {id} carries the {label} label and names no project, so it names no lead: name one with fab task update {id} --project NAME --because TEXT"));
     };
-    let Ok(lead) = t.project_lead(&project) else {
+    let Ok(lead) = t.lead_now(&project) else {
         return Some(format!("  {project}'s lead did not read, so {id} is NOT told; tell it yourself"));
     };
     let lead = lead.trim().to_owned();
@@ -462,6 +454,26 @@ pub(crate) fn ended_by_criteria_tell(root: &std::path::Path, row: &Row, by: &str
     ))
 }
 
+pub(crate) fn proposal_stands(row: &Row, now: f64, root: Option<&std::path::Path>) -> bool {
+    let proj = tagged_project(row)
+        .or_else(|| row.get("close_proposal").and_then(|p| p.get("project")).and_then(Value::as_str));
+    fleetd_bones::seat_passes::lifecycle::close_proposal_stands(row, now, |by| {
+        root.is_some_and(|r| crate::actuator::is_project_lead(r, proj, by))
+    })
+}
+
+pub fn proposal_unanswered(
+    row: &Row,
+    root: Option<&std::path::Path>,
+    seat_aliases: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let proj = tagged_project(row)
+        .or_else(|| row.get("close_proposal").and_then(|p| p.get("project")).and_then(Value::as_str));
+    fleetd_bones::seat_passes::lifecycle::close_proposal_unanswered(row, seat_aliases, |by| {
+        root.is_some_and(|r| crate::actuator::is_project_lead_with_aliases(r, proj, by, seat_aliases))
+    })
+}
+
 pub(crate) fn is_look_first_proposal(row: &Row, owners: &[String]) -> bool {
     if row
         .get("close_proposal")
@@ -490,6 +502,50 @@ pub(crate) fn is_look_first_proposal(row: &Row, owners: &[String]) -> bool {
                     return true;
                 }
             }
+        }
+    }
+    false
+}
+
+/// Money, logins, secrets and deletions, as a row's words say them.
+pub(crate) const RESTRICTED_WORDS: [&str; 15] = [
+    "money", "login", "logins", "credential", "credentials", "secret", "secrets",
+    "delete", "deletes", "deletion", "password", "passwords", "billing", "payment", "payments",
+];
+
+pub fn is_restricted_look(row: &Row, owners: &[String]) -> bool {
+    is_restricted(row, owners, &["title", "next", "note", "criterion"])
+}
+
+/// [`is_restricted_look`] by what the row is, without its `note`: that is the text of its last event, so a comment that
+/// only mentions a deletion would make it another row.
+pub(crate) fn is_restricted_row(row: &Row, owners: &[String]) -> bool {
+    is_restricted(row, owners, &["title", "next", "criterion"])
+}
+
+fn is_restricted(row: &Row, owners: &[String], texts: &[&str]) -> bool {
+    if is_look_first_proposal(row, owners) || crate::resident::lookrun::is_owner_row(row, owners) {
+        return true;
+    }
+    let has_any = |text: &str| {
+        let low = text.to_ascii_lowercase();
+        RESTRICTED_WORDS.iter().any(|w| crate::verbs::close::has_word_bounded(&low, w))
+    };
+    for key in texts {
+        if row.get(*key).and_then(Value::as_str).is_some_and(has_any) {
+            return true;
+        }
+    }
+    for key in ["criteria", "labels", "dangers"] {
+        if row
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(has_any)
+        {
+            return true;
         }
     }
     false

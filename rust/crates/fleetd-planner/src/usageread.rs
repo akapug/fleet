@@ -833,8 +833,8 @@ impl Pass {
                         entry["wall_at"] = json!(until);
                         entry["wall_why"] = json!("pane host supplied a retry instant; it is a retry bound, not a claimed quota reset");
                     } else {
-                        let wait = s.number("usageread.cooldown_default_s").unwrap_or(900.0);
-                        entry["until"] = json!(now + s.number("usageread.cooldown_max_s").unwrap_or(3600.0).min(s.number("usageread.interval_s").unwrap_or(600.0).max(wait)));
+                        let wait = 900.0_f64;
+                        entry["until"] = json!(now + 3600.0_f64.min(s.number("usageread.interval_s").unwrap_or(600.0).max(wait)));
                         entry["wall_why"] = json!("the usage reader reported rate limiting with no readable Retry-After, so its reset instant is UNKNOWN");
                     }
                 }
@@ -866,7 +866,7 @@ impl Pass {
         let source = data.get("source").filter(|v| truthy(Some(v))).cloned().unwrap_or_else(|| json!("injected usage reading"));
         let mut row = json!({"provider": NATIVE, "account": email, "probed_at": epoch_ts(observed), "status": status, "primary": head,
                              "gauges": gs, "source_at": observed, "tier": found.tier, "email": email, "source": source});
-        let resets = banked(&data, &s.words("usageread.reset_field_words"), &s.words("usageread.reset_field_skip"));
+        let resets = banked(&data, &["reset".to_owned()], &["resets_at".to_owned(), "reset_at".to_owned()]);
         for (field, from) in [("limit_resets_available", "count"), ("fable_resets_available", "fable_count")] {
             if resets[from].is_i64() || resets[from].is_u64() {
                 row[field] = resets[from].clone();
@@ -892,7 +892,7 @@ impl Pass {
     /// {label: [window pace]} for each period meter of this reading, over the native history's earlier rows.
     fn pace(&mut self, s: &Settings, history: &Path, email: &str, gs: &[Value], now: f64) -> Value {
         let windows = windows_s(&s.words("usageread.pace_windows"));
-        let drop = s.number("evenpace.reset_drop_pct").unwrap_or(2.0);
+        let drop = crate::publisher::RESET_DROP_PCT;
         let period_gauges: Vec<&Value> = gs.iter().filter(|g| g["kind"] == json!("period")).collect();
         if !windows.is_empty() && !period_gauges.is_empty() {
             let max_window_s = windows.iter().map(|(_, secs)| *secs).fold(0.0_f64, f64::max);
@@ -925,7 +925,7 @@ impl Pass {
 
     #[allow(clippy::too_many_arguments)]
     fn keepalive(&mut self, s: &Settings, email: &str, entry: &mut Value, why: Option<&str>, expires_at: f64, homes: &[PathBuf], now: f64) {
-        let min_s = s.number("usageread.keepalive_min_s").unwrap_or(1800.0);
+        let min_s = 1800.0_f64;
         let client = s.text("usageread.keepalive_client").trim().to_owned();
         let org = why.is_some_and(|w| ORG_REFUSED.iter().any(|o| w.to_lowercase().contains(o)));
         if client.is_empty() || org || now < expires_at - min_s {
@@ -938,7 +938,7 @@ impl Pass {
             return;
         }
         self.keepalives.insert(email.to_owned(), now);
-        let timeout = s.number("usageread.keepalive_timeout_s").unwrap_or(90.0).floor();
+        let timeout = 90.0_f64;
         // The same instant at the millisecond the login file states, never bit-equal seconds: `expiresAt` ms / 1000 drifts
         // an ulp from a seconds value the host carried.
         let home = homes.iter().find(|d| {
@@ -1053,12 +1053,12 @@ impl Pass {
     /// so it is listed once, as a `notice` (a kind `notify.phone_kinds` holds for the digest, `fleet q pushes`), and
     /// never pages. `was` is {address: the last good reading the account was listed at}; one read since, or no longer
     /// held, is forgotten, so its next miss is listed again. A push not taken is tried on the next tick.
-    fn digest_unused(&self, s: &Settings, rec: &Value, in_use: Option<&BTreeSet<String>>, mut was: Map<String, Value>,
+    fn digest_unused(&self, _s: &Settings, rec: &Value, in_use: Option<&BTreeSet<String>>, mut was: Map<String, Value>,
                      now: f64) -> Map<String, Value> {
         let accounts = rec["accounts"].as_object();
         was.retain(|email, at| accounts.and_then(|a| a.get(email)).is_some_and(|e| e["ok_at"] == *at));
         let Some(push) = &self.push else { return was };
-        let bound = s.number("usageread.stale_alarm_s").unwrap_or(2700.0);
+        let bound = 2700.0_f64;
         for (email, row) in judged(Some(rec), now, bound, &self.actives, in_use, None) {
             let entry = &rec["accounts"][&email];
             if row["state"] != json!(UNUSED) || was.contains_key(&email) || keepalive_missed(entry).is_empty() {
@@ -1338,7 +1338,7 @@ pub fn pool_accounts(s: &Settings, rec: Option<&Value>) -> BTreeSet<String> {
 /// second rule.
 pub(crate) fn judged_in_use(s: &Settings, rec: Option<&Value>, actives: &BTreeMap<String, Option<bool>>,
                             seated: Option<&BTreeSet<String>>, now: f64) -> Vec<(String, Value)> {
-    let bound = s.number("usageread.stale_alarm_s").unwrap_or(2700.0);
+    let bound = 2700.0_f64;
     let retired_s = s.number("accounts.unused_retired_days").unwrap_or(14.0).max(0.0) * 86_400.0;
     let retire = if s.flag("usageread.alarm_unused_accounts") { None } else { seated.map(|seats| (seats, retired_s)) };
     let seats = in_use(s, rec, seated);
@@ -1348,7 +1348,7 @@ pub(crate) fn judged_in_use(s: &Settings, rec: Option<&Value>, actives: &BTreeMa
 
 pub fn reads_item(s: &Settings, rec: Option<&Value>, actives: &BTreeMap<String, Option<bool>>, seated: Option<&BTreeSet<String>>,
                   now: f64) -> Value {
-    let bound = s.number("usageread.stale_alarm_s").unwrap_or(2700.0);
+    let bound = 2700.0_f64;
     let rows: Vec<Value> = judged_in_use(s, rec, actives, seated, now).into_iter().map(|(_, row)| row).collect();
     let said: Vec<&str> = rows.iter().filter(|r| r["state"] != json!(FRESH)).filter_map(|r| r["says"].as_str()).collect();
     json!({"name": "claude account reads", "state": if rows.iter().any(|r| r["state"] == json!(STALE)) { "broken" } else { "ok" },
@@ -1369,7 +1369,7 @@ fn needs_seated(s: &Settings, rec: &Value, actives: &BTreeMap<String, Option<boo
     if s.flag("usageread.alarm_unused_accounts") {
         return false;
     }
-    let bound = s.number("usageread.stale_alarm_s").unwrap_or(2700.0);
+    let bound = 2700.0_f64;
     // A pool account past the retirement age needs the census too: with no seat proved on it, it reads unused.
     let retired_s = s.number("accounts.unused_retired_days").unwrap_or(14.0).max(0.0) * 86_400.0;
     let pool = pool_accounts(s, Some(rec));
@@ -1401,9 +1401,7 @@ impl Body for Pass {
         let now = ctx.now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let loaded = Settings::load(&self.root);
         let s = loaded.as_ref().ok();
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(
-            s.and_then(|s| s.number("usageread.poll_s")).unwrap_or(60.0).max(1.0),
-        ));
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(60.0));
         if s.is_some_and(|s| s.meter_off("usageread.enabled").is_some()) {
             return Outcome::Unchanged;
         }

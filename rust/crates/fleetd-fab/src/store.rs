@@ -57,6 +57,13 @@ pub struct Grant {
     #[serde(flatten, default)] pub extra: BTreeMap<String, Value>,
 }
 
+impl Grant {
+    /// Keep retired rights readable and revocable, but not as authority even for an any-grant read.
+    pub(crate) fn active(&self) -> bool {
+        !self.revoked && !matches!(self.capability.as_str(), "room.use" | "room.share" | "state.lease")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForgeKeyRecord {
     pub key_id: String, pub project: String, pub forge: String, pub fingerprint: String,
@@ -647,9 +654,9 @@ pub struct Receipt {
 /// it. Every other keyed write runs again after a restart: its effect went with the process (a live setting, a registered
 /// node, the admission switch, the land bridge's records), ends by itself (a booking, a hold, a lease), or is
 /// an act on a node (gc, power), and an old receipt would claim what no longer holds. A cancel's receipt is on its job
-/// (`cancel_request`, read by server.rs authorized_receipt), and a room write's is its operation (relay.rs replay_op).
+/// (`cancel_request`, read by server.rs authorized_receipt).
 const LASTING_OPS: &[&str] = &[
-    "job.submit", "job.resize", "job.priority", "job.reconcile", "project.onboard", "grant.share", "grant.unshare",
+    "job.submit", "job.resize", "job.priority", "job.reconcile", "project.onboard", "project.rename", "admin.project.rename",
     "admin.project.add", "admin.project.delete", "admin.project.onboard", "admin.repo.add", "admin.principal.add", "admin.principal.delete",
     "admin.key.add", "admin.token.add", "admin.credential.revoke", "admin.domain.admin.add", "admin.domain.admin.remove",
     "admin.grant.add", "admin.grant.revoke",
@@ -800,6 +807,28 @@ impl StoreSnapshot {
                     }
                 }
                 self.witness_history.retain(|_, heads| !heads.is_empty());
+            }
+        }
+    }
+
+    /// Revoke legacy shares with their principal or project, including on rollback to a relay-capable reader.
+    pub(crate) fn end_room_grants(&mut self, ends: impl Fn(&RoomGrant) -> bool) {
+        let now = now_ms();
+        let mut ids = BTreeSet::new();
+        for grant in self.room_grants.iter_mut().filter(|g| g.revoked_ms.is_none() && ends(g)) {
+            grant.revoked_ms = Some(now);
+            ids.insert(grant.grant_id.as_str());
+        }
+        if ids.is_empty() { return; }
+        for post in self.room_deliveries.matching_mut(|d| d.state == "PENDING" && ids.contains(d.grant_id.as_str())) {
+            post.settled_ms = Some(now);
+            post.reason = Some("unshared".into());
+            if post.pulled_ms.is_some() {
+                // It may already have reached the room. No further acknowledgement is possible.
+                post.state = "UNKNOWN".into();
+                post.final_ack_deadline_ms = Some(now);
+            } else {
+                post.state = "DROPPED".into();
             }
         }
     }
@@ -1007,12 +1036,12 @@ pub trait FabStore: Send {
     }
 
     fn principal_has_any_grant(&self, principal: &str) -> bool {
-        self.snapshot().grants.iter().any(|g| !g.revoked && g.principal == principal)
+        self.snapshot().grants.iter().any(|g| g.active() && g.principal == principal)
     }
 
     fn principal_has_grant(&self, principal: &str, capability: &str, project: Option<&str>, repo: Option<&str>) -> bool {
         self.snapshot().grants.iter().any(|g| {
-            !g.revoked && g.principal == principal && g.capability == capability
+            g.active() && g.principal == principal && g.capability == capability
                 && g.project.as_deref().is_none_or(|gp| project == Some(gp))
                 && g.repo.as_deref() == repo
         })

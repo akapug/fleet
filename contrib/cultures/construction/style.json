@@ -1,0 +1,32 @@
+{
+  "name": "construction",
+  "places": {
+    "person": "Owner",
+    "chief": "General Contractor",
+    "lead": "Foreman",
+    "expert": "Master Tradesman",
+    "reviewer": "Inspector",
+    "builder": "Journeyman",
+    "worker": "Apprentice",
+    "helper": "Laborer",
+    "front door": "Site Office"
+  },
+  "areas": {
+    "console": "Draughtsperson",
+    "change to main": "Commissioning Agent",
+    "landing": "Commissioning Agent",
+    "accounts": "Gatehouse Guard",
+    "rules": "Code Officer",
+    "boxes": "Electrician",
+    "local models": "Tool Crib",
+    "memory": "Records Clerk",
+    "cv search": "Records Clerk",
+    "orca": "Rigger",
+    "seat guides": "Safety Trainer",
+    "chat": "Radio Operator",
+    "voice": "Radio Operator",
+    "tasks": "Scheduler",
+    "planning": "Estimator",
+    "review": "Punch List Walker"
+  }
+}

@@ -462,6 +462,34 @@ pub fn valid_type(entry_type: &str) -> bool {
     TYPE_ORDER.contains(&entry_type)
 }
 
+fn report_slug(raw: &str, extend: bool) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let stripped = out.trim_matches('-');
+    if stripped.is_empty() {
+        return "default".into();
+    }
+    let mut end = stripped.len().min(60);
+    while extend && end < stripped.len() && stripped.as_bytes()[end - 1] == b'-' {
+        end += 1;
+    }
+    stripped[..end].to_string()
+}
+
+pub(crate) fn py_slug(raw: &str) -> String {
+    report_slug(raw, false)
+}
+
+pub(crate) fn typed_id(e: &StoreEntry) -> String {
+    format!("{}:{}", e.entry_type, report_slug(&e.id, true))
+}
+
 /// Normalize an identifier into a lowercase hyphenated slug.
 pub fn slug(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -1648,6 +1676,8 @@ fn merge_root_rows<T: Borrow<StoreEntry>>(per_root: Vec<Vec<T>>) -> Vec<T> {
 
 /// Read, parse, widest-first merge, and gate-link all rows for `(roots, files)`, with the read's
 /// own report: how many entry files were examined and which inputs existed but would not read.
+/// Later roots shadow earlier roots on `(entry_type, slug)`. Within a root `prior-*` shadows
+/// `prem-*` (`legacy == true`), and narrower `term_scope` wins for `lexicon`.
 pub fn rows_of_read(roots: &[StoreRoot], files: &[ScopedFile], now: f64) -> RowsRead {
     let mut per_root: Vec<Vec<StoreEntry>> = vec![Vec::new(); roots.len()];
     let mut unread: Vec<UnreadInput> = Vec::new();
@@ -1779,24 +1809,6 @@ pub struct RowsRead {
     pub rows: Vec<StoreEntry>,
     pub examined: usize,
     pub unread: Vec<UnreadInput>,
-}
-
-/// Read, parse, widest-first merge, and gate-link all rows for `(roots, files)`.
-/// Widest-first: later roots shadow earlier roots on `(entry_type, slug)`.
-/// Within a root: `prior-*` shadows `prem-*` (`legacy == true`), and narrower `term_scope` wins for `lexicon`.
-/// `strict` yields no rows at all when any file would not read; a caller that must tell a real zero
-/// from an unexamined one takes [`rows_of_read`].
-pub fn rows_of(
-    roots: &[StoreRoot],
-    files: &[ScopedFile],
-    strict: bool,
-    now: f64,
-) -> Vec<StoreEntry> {
-    let read = rows_of_read(roots, files, now);
-    if strict && !read.unread.is_empty() {
-        return Vec::new();
-    }
-    read.rows
 }
 
 /// Shared-entry loader for all merged rows of `(state_root, project)` at `now`, reusing settled

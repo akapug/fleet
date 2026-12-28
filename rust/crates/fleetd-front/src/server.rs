@@ -155,6 +155,7 @@ pub struct Front {
     heap: Arc<HeapCensus>,
     /// The fleet global dir whose host override the heap census reads again as it changes (crate::heap::Schedule).
     global: PathBuf,
+    refusal_notice: Arc<crate::refusal_notice::RefusalNotice>,
     /// Stop signal shared with `fleetd-warm` and `fleetd-heap-census` so stop wakes them immediately.
     bg_stop: Arc<(Mutex<bool>, Condvar)>,
     /// Join handles for `fleetd-warm` and `fleetd-heap-census`, joined on stop before `Front::stop()` returns.
@@ -176,11 +177,6 @@ struct WebServers {
     tls: Option<HttpServerHandle>,
     /// The line his phone calls in on; dropped, it ends a call that is up, and first of all while the console still answers it.
     calls: Mutex<Option<fleetd_console::http::CallLine>>,
-}
-
-fn slice_read(global: &Path) -> fleetd_console::SliceRead {
-    let global = global.to_path_buf();
-    Arc::new(move |newest| fleetd_actuators::slice::slice_view(&global, fleetd_actuators::slice::PLAIN_RULES, newest))
 }
 
 /// The fleet settings fold (the shipped catalog under `<global>/settings.json`) as the seat crate reads it: every
@@ -290,7 +286,7 @@ pub(crate) fn console_tasks_by_id(duty: Option<Arc<dyn Duty>>) -> fleetd_console
     })
 }
 
-/// Duty 8's goals + non-closed task rows, native and routed, for the console's `/big-asks`, `/plan`, and `/work` backing readers, shared
+/// Duty 8's non-closed task rows, native and routed, for the console's `/plan` backing reader, shared
 /// from the composition's ONE resident task fold so `fleetd-console` never re-streams the ~224 MiB `follow.jsonl` file.
 pub(crate) fn console_follow_rows(duty: Option<Arc<dyn Duty>>) -> fleetd_console::TaskRows {
     Arc::new(move || {
@@ -301,10 +297,7 @@ pub(crate) fn console_follow_rows(duty: Option<Arc<dyn Duty>>) -> fleetd_console
             .rows_where(|row| {
                 let field = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
                 // The pages word an abandoned row themselves, so it is handed on with the open ones.
-                field("kind") == "goal"
-                    || field("id").starts_with("goal/")
-                    || field("state") == "abandoned"
-                    || !fleetd_tasks::record::closed(row)
+                field("state") == "abandoned" || !fleetd_tasks::record::closed(row)
             })
     })
 }
@@ -388,6 +381,7 @@ fn read_agent_meta(path: &str) -> (String, String, String) {
 /// Live subagent child census for `/team` and `/roster` over duty 10's `fleetd_planner::census::Census`.
 struct LiveChildCensus {
     global_dir: PathBuf,
+    state_root: PathBuf,
     inner: std::sync::Mutex<fleetd_planner::census::Census>,
 }
 
@@ -459,6 +453,23 @@ impl fleetd_console::seat_walk::ChildCensus for LiveChildCensus {
         }
         out
     }
+
+    fn started(&self) -> Result<Vec<(String, Value)>, String> {
+        Ok(fleetd_seats::duty::headless_helpers(&self.global_dir, &self.state_root, None)?.into_iter()
+            .map(|h| (h.seat, json!({"id": h.row, "task": h.row, "kind": "started by fleet", "age_s": h.age_s.map(|s| s.max(0.0) as u64), "workflow": ""})))
+            .collect())
+    }
+
+    /// What `fleet seat helpers` lists, by name and age only: a helper's last act is words.
+    fn of_program(&self, record: &Map<String, Value>, pids: &[i32]) -> fleetd_console::seat_walk::SeatChildren {
+        match fleetd_planner::census::helpers_of(&self.global_dir, record, pids, Path::new("/proc")) {
+            Ok(rows) => fleetd_console::seat_walk::SeatChildren {
+                agents: rows.iter().map(|r| json!({"id": r["id"], "task": r["label"], "kind": "helper", "age_s": r["age_s"], "workflow": ""})).collect(),
+                why: None,
+            },
+            Err(why) => fleetd_console::seat_walk::SeatChildren { agents: Vec::new(), why: Some(format!("UNKNOWN: {why}")) },
+        }
+    }
 }
 
 fn owner_seat_timeout(global: &Path, state_root: &Path) -> Option<Duration> {
@@ -481,7 +492,7 @@ fn owner_seat_verb_with(
             return Some((2, "owner_web.seat_timeout_s does not read; nothing was run".to_owned()));
         };
         let request = Map::from_iter([("words".to_owned(), json!(words))]);
-        let caller = json!({"principal_id": owner, "name": owner, "capabilities": ["seats.manage"]});
+        let caller = fleetd_infra::duty::owner_press(&owner, &["seats.manage"]);
         let (seats, roster, deadline) = (Arc::clone(&seats), Arc::clone(&roster), Instant::now() + wait);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new().name("owner-seat-verb".into()).spawn(move || {
@@ -665,7 +676,7 @@ pub(crate) struct WebStackSlots {
     pub(crate) console_pages: Arc<OnceLock<fleetd_bones::stack_pass::hub::ConsolePagesRead>>,
     pub(crate) tailnet_rebind: Arc<OnceLock<TailnetRebinder>>,
     /// Duty 5's `stack_pass::look::Held` handle, so the served console reuses the fresh `stack-fab`
-    /// `fab capacity --json` reading in-process instead of spawning duplicate `fab` subprocesses on `/nodes` and `/pulse`.
+    /// `fab capacity --json` reading in-process instead of spawning duplicate `fab` subprocesses on `/nodes`.
     pub(crate) stack_hub: Arc<OnceLock<fleetd_bones::stack_pass::look::Held>>,
 }
 
@@ -827,6 +838,8 @@ fn start_web_listeners(
     if let Some(seats) = duty(2) {
         let verb = owner_seat_verb(seats, Arc::<Identities>::clone(identities), store.owner_name().to_owned(), global, state_root);
         store = store.with_seat_verb(verb);
+        let notice = crate::refusal_notice::RefusalNotice::new(global.to_path_buf(), state_root.to_path_buf(), chat_dir.to_path_buf());
+        store = store.with_keeper_tell(Arc::new(move |what: &str| notice.tell_keeper("console", what)));
     }
     if let Some(land) = duty(4) {
         let verb = owner_land_verb(land, Arc::<Identities>::clone(identities), store.owner_name().to_owned(), global, state_root);
@@ -941,7 +954,6 @@ fn start_web_listeners(
                     .with_decisions(decisions)
                     .with_push(push_hub)
                     .with_front_health(Arc::clone(meter) as Arc<dyn FrontHealth>)
-                    .with_slice(slice_read(global))
                     .with_live(live)
                     .with_seat_walk(Arc::new(fleetd_console::seat_walk::LiveWalk {
                         global_dir: global.to_path_buf(),
@@ -959,6 +971,7 @@ fn start_web_listeners(
                     .with_signing_entry(console_signing_entry(notary_duty))
                     .with_child_census(Arc::new(LiveChildCensus {
                         global_dir: global.to_path_buf(),
+                        state_root: state_root.to_path_buf(),
                         inner: std::sync::Mutex::new(fleetd_planner::census::Census::default()),
                     }))
                     .with_roster_sources(Arc::new(fleetd_console::seat_walk::RosterSources {
@@ -1002,7 +1015,8 @@ fn start_web_listeners(
                 console.with_owner_device_lookup(Arc::new(move |peer| {
                     let raw = read_settings_map(&global).ok()?;
                     let now = fleetd_infra::time::UtcTimestamp::now()?.as_unix_f64();
-                    let current = crate::settings::until_view(&raw, now);
+                    let mut current = crate::settings::until_view(&raw, now);
+                    fleetd_infra::settings_keyed::merge_shipped(&mut current, fleetd_infra::settings_read::shipped_fleet_json());
                     let hand_listed = current.get("console.owner_devices").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
                     let owner_logins = current.get("console.owner_logins").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
                     if !hand_listed && !owner_logins { return None; }
@@ -1093,6 +1107,7 @@ fn start_web_listeners(
                         bytes: r.bytes,
                         measured: r.measured,
                         unmeasured: r.unmeasured,
+                        threads: r.threads.clone(),
                     })
                 };
                 let mut rows: Vec<fleetd_bones::stack_pass::hub::ConsolePageSample> = times
@@ -1342,7 +1357,10 @@ pub(crate) fn start_with_opening(
     opening_slot: Option<Arc<OnceLock<fleetd_bones::stack_pass::StoreOpening>>>,
     web_slots: Option<WebStackSlots>,
 ) -> Result<Arc<Front>, String> {
-    listen::check_private(state_root)?;
+    let settings_path = global.join(crate::settings::SETTINGS_FILE);
+    let isolation_active = fleetd_infra::os_user::IsolationPolicy::load_from_settings_file(&settings_path)
+        .is_ok_and(|p| p.is_active());
+    listen::check_private_for_isolation(state_root, isolation_active)?;
     let (mut settings, said) = Settings::read(global)?;
     for line in said {
         say!("fleetd: settings: {line}");
@@ -1373,19 +1391,37 @@ pub(crate) fn start_with_opening(
     }
     let meter = Arc::new(Meter::default());
     let heap = Arc::new(HeapCensus::new());
-    let mut all: Vec<Arc<dyn Duty>> = vec![Arc::new(FrontDuty::new(
-        Arc::clone(&meter),
-        Arc::clone(&heap),
-        global,
-        state_root,
-        crate::phase::own_release_root(),
-        &state_root.join(&settings.chat_dir),
-    ))];
+    let refusal_notice = Arc::new(crate::refusal_notice::RefusalNotice::new(
+        global.to_path_buf(),
+        state_root.to_path_buf(),
+        state_root.join(&settings.chat_dir),
+    ));
+    let mut all: Vec<Arc<dyn Duty>> = vec![Arc::new(
+        FrontDuty::new(
+            Arc::clone(&meter),
+            Arc::clone(&heap),
+            global,
+            state_root,
+            crate::phase::own_release_root(),
+            &state_root.join(&settings.chat_dir),
+        )
+        .with_refusal_notice(Arc::clone(&refusal_notice)),
+    )];
     all.extend(duties);
     let registry = Arc::new(register(&routes, all)?);
     crate::startlog::stage("route registry");
     let stop = |e: String| { registry.stop(); e };
-    let socket = listen::prepare(state_root).map_err(stop)?;
+    let socket_dir = match fleetd_infra::os_user::socket_dir_for_settings_file(&settings_path) {
+        Ok(dir) => dir,
+        Err(why) => {
+            if why.contains(fleetd_infra::os_user::FRONT_SOCKET_DIR_KEY) {
+                return Err(stop(why));
+            }
+            eprintln!("fleetd: front.socket_dir ignored because settings did not read ({why}); using default socket dir");
+            None
+        }
+    };
+    let socket = listen::prepare_in(state_root, socket_dir.as_deref(), isolation_active).map_err(stop)?;
     // The seats root (`_global/seats/<seat>`) is where a seat's own folder lives (a vendor CLI's config, notes): a fresh
     // install has none, and a vendor CLI seat's start refuses when it cannot resolve it. Private like the rest.
     {
@@ -1396,13 +1432,19 @@ pub(crate) fn start_with_opening(
             }
         }
     }
+    let socket_mode = fleetd_infra::os_user::socket_mode_for_settings_file(&settings_path);
     let (listener, made) = match listen::inherited(&socket).map_err(stop)? {
-        Some(listener) => (listener, None),
+        Some(listener) => {
+            if gate.is_none() {
+                sync_socket_mode(&socket, socket_mode).map_err(stop)?;
+            }
+            (listener, None)
+        }
         None if gate.is_some() => return Err(stop(format!(
             "{} names a gate, but no socket was passed: a gate holds a front back from a socket another front serves, and with none passed there is no such socket",
             listen::ACCEPT_GATE_ENV
         ))),
-        None => (listen::bind(&socket).map_err(stop)?, listen::identity(&socket)),
+        None => (listen::bind_with_mode(&socket, socket_mode).map_err(stop)?, listen::identity(&socket)),
     };
     let abort = |e: String| { listen::unlink_own(&socket, made); registry.stop(); e };
     let limits = AcceptLimits {
@@ -1497,6 +1539,7 @@ pub(crate) fn start_with_opening(
             pager: &pager,
             meter: &meter,
             recorder: &recorder,
+            refusal_notice: &refusal_notice,
             routes_len: routes.len(),
             settings: &settings,
         },
@@ -1532,6 +1575,7 @@ pub(crate) fn start_with_opening(
         web: OnceLock::new(),
         heap,
         global: global.to_path_buf(),
+        refusal_notice,
         bg_stop: Arc::new((Mutex::new(false), Condvar::new())),
         bg_threads: Mutex::new([None, None]),
         watchdog,
@@ -1545,6 +1589,9 @@ pub(crate) fn start_with_opening(
         conn.expect(listen::GATE_GO).map_err(failed)?;
         accepted_at = took_socket(state_root).map_err(failed)?;
         front.domain.write(&domain_path).map_err(failed)?;
+    }
+    if gate.is_some() {
+        sync_socket_mode(&front.socket, socket_mode).inspect_err(|_| front.registry.stop())?;
     }
     match start_web_listeners(
         state_root,
@@ -1597,6 +1644,17 @@ pub(crate) fn start_with_opening(
     };
     front.bg_threads.lock().unwrap_or_else(|e| e.into_inner())[1] = Some(census_thread);
     Ok(front)
+}
+
+fn sync_socket_mode(socket: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(mode)).map_err(|e| {
+        format!(
+            "socket mode sync failed for {} (wanted {:04o}): {e}",
+            socket.display(),
+            mode
+        )
+    })
 }
 
 /// This start's gate said `go`: it alone holds the socket, and its dials queue until it serves. Say `starting` now,
@@ -2222,6 +2280,74 @@ impl Front {
         self.acceptor.active()
     }
 
+    fn peer_enrolled_seat_with(
+        &self,
+        uid: u32,
+        served_uid: u32,
+        lookup: &dyn Fn(&str) -> std::io::Result<Option<fleetd_infra::account::PasswdEntry>>,
+    ) -> Option<String> {
+        let policy = fleetd_infra::os_user::IsolationPolicy::load_from_settings_file(
+            &self.global.join(crate::settings::SETTINGS_FILE),
+        )
+        .ok()?;
+        policy.seat_for_peer_uid(uid, served_uid, lookup).ok().flatten()
+    }
+
+    fn authenticate_peer_with(
+        &self,
+        peer: Peer,
+        challenge: &str,
+        auth: Option<Value>,
+        served_uid: u32,
+        lookup: &dyn Fn(&str) -> std::io::Result<Option<fleetd_infra::account::PasswdEntry>>,
+    ) -> Option<Arc<Identity>> {
+        let enrolled_seat = match peer {
+            Peer::Same => None,
+            Peer::Other(uid) => self.peer_enrolled_seat_with(uid, served_uid, lookup),
+        };
+        peer.caller_checked(
+            |_uid| enrolled_seat.is_some(),
+            || {
+                auth.and_then(|auth| {
+                    fleetd_infra::dutyio::spent("conn:auth", || {
+                        self.identities
+                            .authenticate(&self.domain.domain_id, challenge, &auth)
+                    })
+                })
+            },
+            |_uid, id| {
+                enrolled_seat
+                    .as_deref()
+                    .is_some_and(|seat| id.name.as_deref() == Some(seat))
+            },
+        )
+    }
+
+    fn authenticate_peer(&self, peer: Peer, challenge: &str, auth: Option<Value>) -> Option<Arc<Identity>> {
+        self.authenticate_peer_with(
+            peer,
+            challenge,
+            auth,
+            fleetd_infra::peer::effective_uid(),
+            &fleetd_infra::os_user::lookup_system_user,
+        )
+    }
+
+    fn peer_still_matches(&self, peer: Peer, id: &Identity) -> bool {
+        match peer {
+            Peer::Same => true,
+            Peer::Other(uid) => id.name.as_deref().is_some_and(|seat| {
+                self.peer_enrolled_seat_with(
+                    uid,
+                    fleetd_infra::peer::effective_uid(),
+                    &fleetd_infra::os_user::lookup_system_user,
+                )
+                .as_deref()
+                    == Some(seat)
+            }),
+        }
+    }
+
     /// One connection: hello, ack, one request, one answer, close. A frame that does not read ends it unanswered.
     fn connection(self: &Arc<Self>, slot: &Arc<AdmissionSlot>, mut stream: UnixStream) {
         let s = &self.settings;
@@ -2261,14 +2387,7 @@ impl Front {
         let recording = self.recorder.get().filter(|r| r.on());
         let fields = recording.map(|_| request.clone());
         let from = recording.zip(credentials).map(|(recorder, c)| recorder.sight(c.pid()));
-        let caller = peer.caller(|| {
-            auth.and_then(|auth| {
-                fleetd_infra::dutyio::spent("conn:auth", || {
-                    self.identities
-                        .authenticate(&self.domain.domain_id, &challenge, &auth)
-                })
-            })
-        });
+        let caller = self.authenticate_peer(peer, &challenge, auth);
         let mut note = CallNote::default();
         let mut answer = self
             .dispatch(slot, caller.as_deref(), credentials, request, &mut note)
@@ -2285,7 +2404,19 @@ impl Front {
                     .zip(self.identities.state_root())
                     .map(|(sid, root)| fleetd_infra::session_gate::enter_read(root, sid));
                 match self.identities.check_parked(id) {
-                    crate::auth::ParkedAuth::Confirmed => {}
+                    crate::auth::ParkedAuth::Confirmed if self.peer_still_matches(peer, id) => {}
+                    crate::auth::ParkedAuth::Confirmed => {
+                        if let Some(token) = settle.take() {
+                            if let Some(served) = self.registry.ops.get("chat.wait") {
+                                served.duty.settled(&token, false);
+                            }
+                        }
+                        answer = Refused::from(Refusal::with(
+                            "unauthenticated",
+                            "peer uid enrollment changed while waiting",
+                        ))
+                        .answer();
+                    }
                     crate::auth::ParkedAuth::Unconfirmed => {
                         if let Some(token) = settle.take() {
                             if let Some(served) = self.registry.ops.get("chat.wait") {
@@ -2550,11 +2681,11 @@ impl Front {
             Some(Value::String(a)) if valid_attempt(&a) => Some(a),
             Some(_) => return refuse("invalid_request"),
         };
-        if request
-            .keys()
-            .any(|k| k != "op" && !route.fields.contains(k))
-        {
-            return refuse("unsupported_field");
+        if let Some(field) = request.keys().find(|k| *k != "op" && !route.fields.contains(k)) {
+            // Named, so the caller drops that one flag and goes on.
+            return Err(Refusal::with("unsupported_field", format!(
+                "this fleetd's {op} takes no field `{field}`. Nothing changed; run it again without that flag, or with the client of the service's own release"
+            )).into());
         }
         if op == "settings.cli_read"
             && caller.is_none()
@@ -2562,6 +2693,11 @@ impl Front {
             && credentials.as_ref().is_some_and(|c| caller::same_uid_alive(c.pid(), c.uid()))
         {
             request.insert("env".into(), Value::Object(Map::new()));
+        }
+        if op == "refusal.notice"
+            && !credentials.as_ref().is_some_and(|c| caller::same_uid_alive(c.pid(), c.uid()))
+        {
+            return refuse("AUTH_DENIED");
         }
         if route.authenticated && caller.is_none() {
             // Either way its journal line says the call carried no key, so nobody reads the row as a seat's.
@@ -2740,7 +2876,10 @@ impl Front {
             // Only this thread knows when the duty ended, even after a caller deadline or a panic.
             let cpu = fleetd_infra::time::thread_cpu();
             let before = recorder::body_io_start();
-            let ended = catch_unwind(AssertUnwindSafe(|| duty.call(&call))).ok();
+            let mut ended = catch_unwind(AssertUnwindSafe(|| duty.call(&call))).ok();
+            if let Some(ref mut outcome) = ended {
+                front.refusal_notice.handle(&op, &request, caller.as_ref(), outcome);
+            }
             let io = recorder::CallIo::delta(before, recorder::call_io_snapshot());
             let spent = fleetd_infra::time::thread_cpu().zip(cpu).map(|(now, began)| now.saturating_sub(began));
             front.meter.record_body(meter_op, io, spent);
@@ -3097,21 +3236,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An agent's resume is refused and leaves the rest standing; his press ends the rest and a pane opens on the
-    /// seat's session.
-    #[test]
-    fn the_owners_resume_starts_a_resting_seat_and_an_agents_still_refuses() {
-        use fleetd_seats::wake::{read::rest_record, rest, Reader};
+    /// A scratch estate for the owner's Resume press: `seat` with a session and `more` on its record, the front's own duty 2,
+    /// and a pane host that logs what it is asked. -> its root, global dir, state root, that duty and the log.
+    fn resume_estate(seat: &str, more: &Value) -> (PathBuf, PathBuf, PathBuf, Arc<dyn Duty>, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
-        struct Nobody;
-        impl fleetd_infra::duty::Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
-        let root = std::env::temp_dir().join(format!("g5-resume-resting-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("g5-resume-{seat}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state_root = global.join("fleetd-front");
         let (chat, proc_root, work) = (state_root.join("chat"), root.join("proc"), root.join("work"));
         for d in [state_root.join("seats"), global.join("seats"), chat.clone(), proc_root.clone(), work.join(".git")] { std::fs::create_dir_all(&d).unwrap(); }
-        let sid = "ses_napper0001";
+        let sid = format!("ses_{seat}0001");
         let (log, orca) = (root.join("orca-calls.log"), root.join("orca-fake"));
         let created = json!({"result": {"terminal": {"handle": "term-78"}}}).to_string();
         let listed = json!({"result": {"terminals": [{"handle": "term-78", "title": "x", "connected": true, "orphaned": false}], "visualLayouts": []}}).to_string();
@@ -3126,14 +3261,27 @@ mod tests {
             "seats.orca_pty_start_slack_s": 0.0, "seats.orca_daemon_log_read_bytes": 4096, "seats.start_confirm_s": 0.0,
             "fleetd.request_spawn": false,
         }).to_string()).unwrap();
-        std::fs::write(state_root.join("seats/napper.json"), json!({
-            "v": 2, "seat": "napper", "harness": "vendor-cli", "cli": "opencode", "family": "opencode", "pane_host": "orca",
+        let mut record = json!({
+            "v": 2, "seat": seat, "harness": "vendor-cli", "cli": "opencode", "family": "opencode", "pane_host": "orca",
             "agent_cmd": format!("cd {} && exec opencode --standalone --auto", work.display()), "model": "m1-free",
             "worktree": work.to_string_lossy(), "session": sid,
-        }).to_string()).unwrap();
+        });
+        record.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        std::fs::write(state_root.join("seats").join(format!("{seat}.json")), record.to_string()).unwrap();
+        let duty = crate::seats_duty(&global, &state_root, &chat).with_runtime(proc_root, Arc::new(|_| fleetd_seats::census::Census::default()), Arc::new(|| Ok(Vec::new())));
+        (root, global, state_root, Arc::new(duty), log)
+    }
+
+    /// An agent's resume is refused and leaves the rest standing; his press ends the rest and a pane opens on the
+    /// seat's session.
+    #[test]
+    fn the_owners_resume_starts_a_resting_seat_and_an_agents_still_refuses() {
+        use fleetd_seats::wake::{read::rest_record, rest, Reader};
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
+        let (root, global, state_root, duty, log) = resume_estate("napper", &json!({}));
+        let (chat, sid) = (state_root.join("chat"), "ses_napper0001");
         rest::mark(&global, "napper", "back at noon", "the-owner", "owner", None, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()).unwrap();
-        let duty: Arc<dyn Duty> = Arc::new(fleetd_seats::SeatsDuty::new(&global, &state_root, None).with_runtime(
-            proc_root.clone(), Arc::new(|_| fleetd_seats::census::Census::default()), Arc::new(|| Ok(Vec::new()))));
         let opened = || std::fs::read_to_string(&log).unwrap_or_default();
         let request = Map::from_iter([("words".to_owned(), json!(["seat", "resume", "napper"]))]);
         let agent = json!({"principal_id": "lead", "name": "lead", "capabilities": ["seats.manage"]});
@@ -3146,6 +3294,45 @@ mod tests {
         assert_eq!((st, body["ok"].as_bool()), (200, Some(true)), "{body} {}", opened());
         assert!(opened().contains("terminal create") && opened().contains(sid), "a pane opened on the seat's session: {}", opened());
         assert!(matches!(rest_record(&global, "napper"), Reader::Read(r) if r.ended.is_some()), "the rest ended: {body}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_owners_resume_opens_an_ended_expert_again_and_an_agents_still_refuses() {
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
+        // Renamed since it was opened, and dropped from the register of experts, so nothing but its own record names it.
+        let ended = json!({"topic": "pond", "sid": "ses_ducky0001", "until": 1000.0, "at": 900.0, "by": "lead", "goal": "count the ducks"});
+        let (root, global, state_root, duty, log) = resume_estate("ducky", &json!({"expert": ended}));
+        let record = || serde_json::from_slice::<Value>(&std::fs::read(state_root.join("seats/ducky.json")).unwrap()).unwrap();
+        let opened = || std::fs::read_to_string(&log).unwrap_or_default();
+        let request = Map::from_iter([("words".to_owned(), json!(["seat", "resume", "ducky"]))]);
+        for name in ["lead", "the-owner"] {
+            let agent = json!({"principal_id": name, "name": name, "capabilities": ["seats.manage", "settings.set"]});
+            let refused = duty.call(&Call { op: WORDS_OP, request: &request, caller: Some(&agent), roster: &Nobody, deadline: Instant::now() + Duration::from_secs(120) }).unwrap();
+            assert!(refused["rc"] == json!(1) && refused.to_string().contains("whose goal's time ended at"), "{name}: {refused}");
+        }
+        assert!(record()["expert"]["until"] == json!(1000.0) && !opened().contains("terminal create"), "an agent's call opens nothing");
+        let verb = owner_seat_verb(duty, Arc::new(Nobody), "the-owner".into(), &global, &state_root);
+        let store = DecisionStore::new(global.clone(), state_root.join("chat"), state_root.clone()).with_seat_verb(verb);
+        let press = || store.handle_post("/api/owner/seat", json!({"seat": "ducky", "action": "resume"}).as_object().unwrap()).unwrap();
+        // A press whose start fails leaves the old end standing, so an agent's call gains nothing by it.
+        std::fs::rename(root.join("work"), root.join("away")).unwrap();
+        let (st, body) = press();
+        assert!(st == 400 && body["error"].as_str().unwrap().contains("the folder it worked in is gone"), "{body}");
+        assert_eq!(record()["expert"]["until"], json!(1000.0), "{body}");
+        std::fs::rename(root.join("away"), root.join("work")).unwrap();
+        let (st, body) = press();
+        assert_eq!((st, body["ok"].as_bool()), (200, Some(true)), "{body} {}", opened());
+        let said = body["said"].as_str().unwrap();
+        assert!(said.contains("ducky is open again until ") && said.contains(['a', 'p']) && !said.contains('Z'), "the page names the new end in his clock: {said}");
+        assert!(opened().contains("terminal create") && opened().contains("ses_ducky0001"), "a pane opened on its conversation: {}", opened());
+        let (mark, now) = (record()["expert"].clone(), fleetd_infra::time::now_epoch());
+        assert!(mark["until"].as_f64().unwrap() > now && mark["at"].as_f64().unwrap() > now - 600.0, "{mark}");
+        assert_eq!([&mark["topic"], &mark["goal"], &mark["sid"], &mark["by"]], [&json!("pond"), &json!("count the ducks"), &json!("ses_ducky0001"), &json!("lead")]);
+        let read = |path: &Path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
+        assert!(read(&global.join("settings.json"))["subagent_cap.by_family"].to_string().contains("ducky=2:valid_until="), "its width is its own again");
+        assert_eq!(read(&global.join(fleetd_seats::experts::FILE))["ses_ducky0001"]["awake"], json!("ducky"), "so its new end stops it");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3972,5 +4159,117 @@ mod tests {
         );
         front.stop();
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn peer_other_uid_admitted_only_for_enrolled_matching_seat_and_rechecked_on_reconnect() {
+        use fleetd_infra::crypto::{ed25519_public_key, ed25519_sign, hex_encode};
+
+        let root = private_test_root("peer-other-uid");
+        let (seed_a, seed_b) = ([21u8; 32], [22u8; 32]);
+        let (key_a, key_b) = (
+            hex_encode(&ed25519_public_key(&seed_a)),
+            hex_encode(&ed25519_public_key(&seed_b)),
+        );
+        let ids_doc = json!({
+            "generation": 1,
+            "keys": [
+                {"public_key_hex": key_a, "principal_id": "pa", "name": "seat-a", "seat_id": "sa", "capabilities": ["chat.post"]},
+                {"public_key_hex": key_b, "principal_id": "pb", "name": "seat-b", "seat_id": "sb", "capabilities": ["chat.post"]}
+            ]
+        });
+        std::fs::write(root.join("identities.json"), ids_doc.to_string()).unwrap();
+        std::fs::write(
+            root.join(crate::settings::SETTINGS_FILE),
+            json!({
+                fleetd_infra::os_user::ISOLATED_SEATS_KEY: ["seat-a", "seat-b"],
+                fleetd_infra::os_user::OS_USER_MAP_KEY: ["seat-a=stage_a", "seat-b=stage_b"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let front = start(&root, &root, Vec::new()).unwrap();
+        let dom = &front.domain.domain_id;
+        let prove = |seed: [u8; 32], key: &str, ch: &str| {
+            let sig = hex_encode(&ed25519_sign(&seed, &crate::auth::proof_message(dom, ch, key)));
+            json!({"key": key, "sig": sig})
+        };
+        let lookup = |name: &str| -> std::io::Result<Option<fleetd_infra::account::PasswdEntry>> {
+            Ok(match name {
+                "stage_a" => Some(fleetd_infra::account::PasswdEntry {
+                    name: "stage_a".into(),
+                    uid: 2001,
+                    gid: 2001,
+                    home: PathBuf::from("/tmp/stage_a"),
+                }),
+                "stage_b" => Some(fleetd_infra::account::PasswdEntry {
+                    name: "stage_b".into(),
+                    uid: 2002,
+                    gid: 2002,
+                    home: PathBuf::from("/tmp/stage_b"),
+                }),
+                _ => None,
+            })
+        };
+
+        // Matching enrolled UID + seat-a signature -> admitted.
+        let id_a = front
+            .authenticate_peer_with(Peer::Other(2001), "ch1", Some(prove(seed_a, &key_a, "ch1")), 1000, &lookup)
+            .expect("enrolled uid 2001 matching seat-a must be admitted");
+        assert_eq!(id_a.name.as_deref(), Some("seat-a"));
+
+        // Mismatched seat: uid 2001 presenting valid seat-b signature -> refused.
+        assert!(
+            front
+                .authenticate_peer_with(Peer::Other(2001), "ch2", Some(prove(seed_b, &key_b, "ch2")), 1000, &lookup)
+                .is_none(),
+            "uid 2001 must not authenticate as seat-b"
+        );
+
+        // Unenrolled UID -> refused even with valid seat-a signature.
+        assert!(
+            front
+                .authenticate_peer_with(Peer::Other(2999), "ch3", Some(prove(seed_a, &key_a, "ch3")), 1000, &lookup)
+                .is_none(),
+            "unenrolled uid must be refused"
+        );
+
+        // Reconnect after un-enrolling seat-a -> refused immediately.
+        std::fs::write(
+            root.join(crate::settings::SETTINGS_FILE),
+            json!({
+                fleetd_infra::os_user::ISOLATED_SEATS_KEY: ["seat-b"],
+                fleetd_infra::os_user::OS_USER_MAP_KEY: ["seat-a=stage_a", "seat-b=stage_b"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            front
+                .authenticate_peer_with(Peer::Other(2001), "ch4", Some(prove(seed_a, &key_a, "ch4")), 1000, &lookup)
+                .is_none(),
+            "un-enrolled seat-a must be refused on reconnect"
+        );
+        // seat-b still admitted.
+        assert_eq!(
+            front
+                .authenticate_peer_with(Peer::Other(2002), "ch5", Some(prove(seed_b, &key_b, "ch5")), 1000, &lookup)
+                .and_then(|id| id.name.clone())
+                .as_deref(),
+            Some("seat-b")
+        );
+
+        // Corrupt settings.json -> fail closed.
+        std::fs::write(root.join(crate::settings::SETTINGS_FILE), b"{not json").unwrap();
+        assert!(
+            front
+                .authenticate_peer_with(Peer::Other(2002), "ch6", Some(prove(seed_b, &key_b, "ch6")), 1000, &lookup)
+                .is_none(),
+            "corrupt settings must fail closed for Peer::Other"
+        );
+
+        front.stop();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

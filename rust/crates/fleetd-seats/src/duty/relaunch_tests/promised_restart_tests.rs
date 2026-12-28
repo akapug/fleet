@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicI64;
 
 /// Its CLI's store, the conversation its process holds and the count of its helpers. No hook record and no quiet pane:
 /// every other reading takes it for a turn.
-fn devin(tag: &str) -> (Env, rusqlite::Connection, Arc<AtomicI64>) {
+pub(super) fn devin(tag: &str) -> (Env, rusqlite::Connection, Arc<AtomicI64>) {
     let mut env = Env::new(tag, "", true, false, json!({"seats.integrator_seat": "lead-a"}));
     let data = env.root.join("data");
     fs::create_dir_all(data.join("devin/cli/session_locks")).unwrap();

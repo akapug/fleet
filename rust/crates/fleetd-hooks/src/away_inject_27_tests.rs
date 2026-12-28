@@ -10,7 +10,7 @@ use serde_json::{json, Map};
 
 use crate::away_ending::{clock_refusal, ending_directive, ending_short, headline_ending, stop_ending};
 use crate::ghosttip::{self, normalize, settle_after, turn_line, what_next};
-use crate::heldwall::{step_wall, HeldStep, STATE_WALL_KEY, STORE_WALL_KEY};
+use crate::heldwall::{step_wall, HeldStep, STATE_WALL_MS, STORE_WALL_MS};
 use crate::inject_format::{
     entry_content_fp, is_cooled, lean_keeps, pointer_line, prompt_budget, prompt_pinned_budget,
     render_jit_entry, window_cap,
@@ -93,6 +93,7 @@ fn away_ending_headline_format_legend_and_tz_drive_directive_and_short() {
         || Ok(None),
         || false,
         1024,
+        false,
     );
     assert!(lane.block.as_deref().is_some_and(|b| b.contains("TZ=America/New_York")), "{lane:?}");
 
@@ -116,30 +117,18 @@ fn away_ending_journal_clock_and_patterns_and_custom_drive_validation() {
     let with_clock = ending_directive(&s, None);
     assert!(with_clock.contains("<h:mma>/") && with_clock.contains("TZ=UTC date"), "{with_clock}");
 
-    // away.ending_journal_pattern controls fullmatch in journal mode
-    s.insert("away.ending_journal_pattern".into(), json!(r"J-\d+ // .+"));
-    assert!(headline_ending(&s, "J-4 // fixed bug", None));
-    assert!(!headline_ending(&s, "4 // fixed bug / ACL90", None));
+    // journal mode uses the shipped default pattern
+    assert!(headline_ending(&s, "4 // fixed bug / ACL90", None));
+    assert!(!headline_ending(&s, "not a journal line", None));
 
-    // away.ending_custom controls fullmatch in custom mode
-    let mut custom = BTreeMap::from([
-        ("away.ending_mode".into(), json!("custom")),
-        ("away.ending_custom".into(), json!(r"OK:[a-z]+")),
-    ]);
+    // custom mode uses the shipped default ".+" pattern
+    let custom = BTreeMap::from([("away.ending_mode".into(), json!("custom"))]);
     assert!(headline_ending(&custom, "OK:done", None));
-    assert!(!headline_ending(&custom, "BAD:123", None));
-    custom.insert("away.ending_custom".into(), json!(r"BAD:\d+"));
-    assert!(headline_ending(&custom, "BAD:123", None));
 
-    // away.ending_time_pattern controls fullmatch in time mode
-    let mut time_s = BTreeMap::from([
-        ("away.ending_mode".into(), json!("time")),
-        ("away.ending_time_pattern".into(), json!(r"\d{2}:\d{2}")),
-    ]);
-    assert!(headline_ending(&time_s, "14:05", None));
-    assert!(!headline_ending(&time_s, "2:05pm", None));
-    time_s.insert("away.ending_time_pattern".into(), json!(r"\d{1,2}:\d{2}(am|pm)"));
+    // time mode uses the shipped default r"\d{1,2}:\d{2}(am|pm)" pattern
+    let time_s = BTreeMap::from([("away.ending_mode".into(), json!("time"))]);
     assert!(headline_ending(&time_s, "2:05pm", None));
+    assert!(!headline_ending(&time_s, "14:05", None));
 }
 
 #[test]
@@ -148,19 +137,13 @@ fn away_ending_clock_skew_minutes_and_tz_refuse_stale_clock() {
     let mut s = BTreeMap::from([
         ("away.ending_mode".into(), json!("time")),
         ("away.ending_tz".into(), json!("America/Los_Angeles")),
-        ("away.ending_clock_skew_minutes".into(), json!(3)),
     ]);
     assert!(clock_refusal(&s, "10:02am", now_s).is_none());
     let refused = clock_refusal(&s, "10:10am", now_s);
     assert!(refused.as_deref().is_some_and(|r| r.contains("10 minutes apart")), "{refused:?}");
 
-    // Raising away.ending_clock_skew_minutes admits 10:10am.
-    s.insert("away.ending_clock_skew_minutes".into(), json!(15));
-    assert!(clock_refusal(&s, "10:10am", now_s).is_none());
-
     // Changing away.ending_tz to UTC shifts expected clock to 6:00pm (18:00).
     s.insert("away.ending_tz".into(), json!("UTC"));
-    s.insert("away.ending_clock_skew_minutes".into(), json!(3));
     assert!(clock_refusal(&s, "6:00pm", now_s).is_none());
     assert!(clock_refusal(&s, "10:00am", now_s).is_some());
 }
@@ -226,11 +209,9 @@ fn away_ghost_tip_seats_log_max_chars_and_next_max_bytes() {
     let transcript = dir.join("sess-gt.jsonl");
     fs::write(&transcript, "").unwrap();
 
-    let mut settings = BTreeMap::from([
+    let settings = BTreeMap::from([
         ("away.ghost_tip_seats".into(), json!(["seat-a"])),
         ("away.ghost_tip_log".into(), json!(log_name)),
-        ("away.ghost_tip_max_chars".into(), json!(30)),
-        ("away.ghost_tip_next_max_bytes".into(), json!(4096)),
     ]);
 
     let mut payload = Map::new();
@@ -245,10 +226,11 @@ fn away_ghost_tip_seats_log_max_chars_and_next_max_bytes() {
     );
     assert!(none_line.is_none() && none_after.is_none());
 
-    // Listed seat receives normalized tip truncated to away.ghost_tip_max_chars (30) and writes to away.ghost_tip_log.
+    // Listed seat receives normalized tip and writes to away.ghost_tip_log.
     let raw_draft = "run the entire verification suite across all crates right now";
-    let norm = normalize(raw_draft, ghosttip::max_chars(&settings));
+    let norm = normalize(raw_draft, 30);
     assert!(norm.chars().count() <= 30 && norm.ends_with('…'), "{norm}");
+    assert_eq!(ghosttip::max_chars(&settings), 400);
     let (line, after) = turn_line(
         &dir, &dir, None, &settings, Some("seat-a"), Some("sess-gt"),
         &payload, true, true, 100.0,
@@ -262,17 +244,16 @@ fn away_ghost_tip_seats_log_max_chars_and_next_max_bytes() {
     let logged = fs::read_to_string(&log_file).expect("custom ghost log written");
     assert!(logged.contains("\"kind\":\"tip\""), "{logged}");
 
-    // Test away.ghost_tip_next_max_bytes bounding what_next transcript read.
+    // Test what_next_with_cap bounding transcript read.
     let pad = "x".repeat(5000);
     let first_msg = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "first-step"}, {"type": "tool_use", "name": "Bash"}]}});
     let late_msg = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": pad}, {"type": "tool_use", "name": "LateTool"}]}});
     fs::write(&transcript, format!("{first_msg}\n{late_msg}\n")).unwrap();
 
-    let (words_small, tools_small) = what_next(&transcript.to_string_lossy(), 0, &settings);
+    let (words_small, tools_small) = ghosttip::what_next_with_cap(&transcript.to_string_lossy(), 0, 4096, 400);
     assert_eq!(words_small.as_deref(), Some("first-step"));
     assert_eq!(tools_small, vec!["Bash"]);
 
-    settings.insert("away.ghost_tip_next_max_bytes".into(), json!(16384));
     let (_words_big, tools_big) = what_next(&transcript.to_string_lossy(), 0, &settings);
     assert_eq!(tools_big, vec!["Bash", "LateTool"]);
 
@@ -314,9 +295,8 @@ fn inject_prompt_budget_and_prompt_pinned_pct_reorder_and_cap_pinned() {
         extra: BTreeMap::from([("keywords".into(), json!("clippy, compiler"))]),
     };
 
-    let mut settings = BTreeMap::from([
+    let settings = BTreeMap::from([
         ("inject.prompt_budget".into(), json!(150)),
-        ("inject.prompt_pinned_pct".into(), json!(60)),
     ]);
     let pb = prompt_budget(&settings);
     assert_eq!(pb, 150);
@@ -339,11 +319,7 @@ fn inject_prompt_budget_and_prompt_pinned_pct_reorder_and_cap_pinned() {
     let alarm = pinned_alarm(&admitted, &cfg).unwrap();
     assert!(alarm.contains("inject.prompt_budget"), "{alarm}");
 
-    // Raising inject.prompt_pinned_pct to 100 lets BOTH rules fit under 150B: 73B (rule-beta) + 1 + 35B (its source
-    // line) + 76B (rule-alpha) = 185B, so the budget here is the room both need, source lines included.
-    settings.insert("inject.prompt_pinned_pct".into(), json!(100));
-    let share_100 = prompt_pinned_budget(&settings, pb, 1860);
-    assert_eq!(share_100, 150);
+    // Larger budget admits both rules plus source line.
     let cfg_all = PinnedConfig { pinned_budget: 190, ..PinnedConfig::default() };
     let admitted_all = pinned_admission(&lane, &[], &cfg_all).unwrap();
     assert_eq!(admitted_all.ids.len(), 2);
@@ -362,18 +338,19 @@ fn inject_index_projects_max_bounds_pinned_source_cache() {
     let old = std::time::SystemTime::now() - Duration::from_secs(30);
     let _ = fs::File::options().write(true).open(&rule_path).and_then(|f| f.set_modified(old));
 
-    let settings = Arc::new(BTreeMap::from([("inject.index_projects_max".into(), json!(2))]));
+    let settings = Arc::new(BTreeMap::new());
     let src = PinnedSource::new(
         vec![],
         Some(dir.clone()),
         None,
         settings,
         PinnedConfig::default(),
-    );
+    )
+    .with_lens_cap(2);
     assert!(src.build_pinned_lane(Some("proj-a")).is_some());
     assert!(src.build_pinned_lane(Some("proj-b")).is_some());
     assert!(src.build_pinned_lane(Some("proj-c")).is_some());
-    assert_eq!(src.cached_lens_count(), 2, "inject.index_projects_max=2 must cap held lenses to 2");
+    assert_eq!(src.cached_lens_count(), 2, "lens_cap=2 must cap held lenses to 2");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -387,25 +364,11 @@ fn inject_jit_entry_chars_cut_marker_and_cut_exception_words() {
     let long_stmt = "A finished lane lands through the gated land door rather than pushing straight to main. A plain git push to main is allowed only when the owner explicitly declares a break-glass override.";
     let entry = sample_entry("land-door", long_stmt, "");
 
-    // Default: cut_marker=true, exception word detected from trailing sentence.
-    let mut s = BTreeMap::from([
-        ("inject.jit_entry_chars".into(), json!(120)),
-        ("inject.cut_marker".into(), json!(true)),
-        ("inject.cut_exception_words".into(), json!(["override", "allowed"])),
-    ]);
+    // Default: cut marker enabled, exception word detected from trailing sentence.
+    let mut s = BTreeMap::from([("inject.jit_entry_chars".into(), json!(120))]);
     let rendered = render_jit_entry(&entry, &s, false);
     assert!(rendered.chars().count() <= 120, "must fit jit_entry_chars=120: {rendered}");
-    assert!(rendered.contains("[cut +2 sentences: exception 'override']"), "{rendered}");
-
-    // Customizing inject.cut_exception_words changes the named exception word.
-    s.insert("inject.cut_exception_words".into(), json!(["break-glass"]));
-    let custom_exc = render_jit_entry(&entry, &s, false);
-    assert!(custom_exc.contains("exception 'break-glass'"), "{custom_exc}");
-
-    // Disabling inject.cut_marker removes the marker.
-    s.insert("inject.cut_marker".into(), json!(false));
-    let no_mark = render_jit_entry(&entry, &s, false);
-    assert!(!no_mark.contains("[cut +"), "{no_mark}");
+    assert!(rendered.contains("[cut +2 sentences: exception 'only when']"), "{rendered}");
 
     // Tightening inject.jit_entry_chars to 60 shortens the output.
     s.insert("inject.jit_entry_chars".into(), json!(60));
@@ -440,19 +403,14 @@ fn inject_entry_render_and_pointer_gloss_chars() {
 fn inject_cooldown_escape_pct_controls_refire_threshold() {
     let entry = sample_entry("cool-rule", "Always verify.", "");
     let fp = entry_content_fp(&entry);
-    let mut s = BTreeMap::from([("inject.cooldown_escape_pct".into(), json!(200))]);
+    let s = BTreeMap::new();
 
-    // 1.5x score stays suppressed under 200%, 2.0x escapes.
+    // 1.5x score stays suppressed under shipped 200%, 2.0x escapes.
     assert!(is_cooled(&s, Some(0.4), Some(&fp), 0.6, &fp));
     assert!(!is_cooled(&s, Some(0.4), Some(&fp), 0.8, &fp));
     // Score 0 never escapes by score; rewritten content fingerprint always escapes.
     assert!(is_cooled(&s, Some(0.0), Some(&fp), 10.0, &fp));
     assert!(!is_cooled(&s, Some(0.4), Some("different-fp"), 0.1, &fp));
-
-    // Raising cooldown_escape_pct to 300 keeps 2.0x suppressed until 3.0x.
-    s.insert("inject.cooldown_escape_pct".into(), json!(300));
-    assert!(is_cooled(&s, Some(0.4), Some(&fp), 0.8, &fp));
-    assert!(!is_cooled(&s, Some(0.4), Some(&fp), 1.2, &fp));
 }
 
 // =========================================================================
@@ -489,17 +447,19 @@ fn inject_fill_share_gates_state_line_context_clause() {
     });
     fs::write(&transcript, format!("{usage_row}\n")).unwrap();
 
-    // 500k / 1M = 0.5 >= 0.4 -> emits fill clause into state line even without pulse.json.
-    let mut s = BTreeMap::from([("inject.fill_share".into(), json!(0.4))]);
+    // 500k / 1M = 0.5 >= shipped 0.4 -> emits fill clause into state line even without pulse.json.
+    let s = BTreeMap::new();
     let clause = fill_clause(&dir, &s, Some("seat-x"), Some(&transcript.to_string_lossy()));
     assert_eq!(clause.as_deref(), Some("context 500k of 1M, fold at 550k"));
-    let lane = state_lane_with_fill(&dir, 400, false, 0, clause.as_deref(), None, None);
+    let lane = state_lane_with_fill(&dir, 400, false, crate::facts::owed_by::OwedCounts::default(), clause.as_deref(), None, None);
     assert_eq!(lane.line.as_deref(), Some("[fleet state] context 500k of 1M, fold at 550k"));
 
-    // Raising inject.fill_share to 0.6 suppresses the 50% fill clause; 0 also disables it.
-    s.insert("inject.fill_share".into(), json!(0.6));
-    assert!(fill_clause(&dir, &s, Some("seat-x"), Some(&transcript.to_string_lossy())).is_none());
-    s.insert("inject.fill_share".into(), json!(0.0));
+    // 300k / 1M = 0.3 < shipped 0.4 -> suppresses the fill clause.
+    let low_usage = json!({
+        "type": "assistant",
+        "message": {"usage": {"input_tokens": 300_000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}
+    });
+    fs::write(&transcript, format!("{low_usage}\n")).unwrap();
     assert!(fill_clause(&dir, &s, Some("seat-x"), Some(&transcript.to_string_lossy())).is_none());
 
     let _ = fs::remove_dir_all(&dir);
@@ -524,21 +484,13 @@ fn inject_lean_keeps_filters_kinds_under_lean_profile() {
 fn inject_store_wall_ms_and_state_wall_ms_hold_wall_and_carry_late_result() {
     let future = Some(Instant::now() + Duration::from_secs(10));
     // 0 runs inline (None wall); >0 returns bounded Duration.
-    let s_inline = BTreeMap::from([
-        (STORE_WALL_KEY.into(), json!(0)),
-        (STATE_WALL_KEY.into(), json!(0)),
-    ]);
-    assert!(step_wall(&s_inline, STORE_WALL_KEY, 500, future).is_none());
-    assert!(step_wall(&s_inline, STATE_WALL_KEY, 250, future).is_none());
+    assert!(step_wall(0, future).is_none());
+    assert!(step_wall(STORE_WALL_MS, None).is_none());
 
-    let s_walled = BTreeMap::from([
-        (STORE_WALL_KEY.into(), json!(25)),
-        (STATE_WALL_KEY.into(), json!(25)),
-    ]);
-    let store_wall = step_wall(&s_walled, STORE_WALL_KEY, 500, future);
-    let state_wall = step_wall(&s_walled, STATE_WALL_KEY, 250, future);
-    assert!(store_wall.is_some_and(|d| d <= Duration::from_millis(25)));
-    assert!(state_wall.is_some_and(|d| d <= Duration::from_millis(25)));
+    let store_wall = step_wall(STORE_WALL_MS, future);
+    let state_wall = step_wall(STATE_WALL_MS, future);
+    assert!(store_wall.is_some_and(|d| d <= Duration::from_millis(STORE_WALL_MS)));
+    assert!(state_wall.is_some_and(|d| d <= Duration::from_millis(STATE_WALL_MS)));
 
     // Deterministic channel proof: worker blocks past wall, caller returns early (answered=false),
     // then releasing the worker carries the late value for the session's next prompt.

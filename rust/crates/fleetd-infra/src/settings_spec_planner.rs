@@ -685,7 +685,7 @@ pub const PLANPACE_RECORD_MAX_BYTES: SettingSpec = SettingSpec {
     product: Product::Fleet,
     kind: SpecKind::int(1_048_576, 1024, 67_108_864),
     cadence: ReadCadence::Live,
-    doc: "Maximum bytes read from plan-pace limit configs, provider cards, and target files.",
+    doc: "Maximum bytes read from the key budgets' limits record and from a provider card.",
     was: &[],
     scope: SpecScope::Host,
 };

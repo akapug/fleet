@@ -74,14 +74,23 @@ pub fn typed_count(episode: Option<&Value>) -> i64 {
     }
 }
 
-pub fn repair_due(att: &Value, now: f64, settings: &Settings) -> bool {
+/// Delivered re-arm attempts per DEAF spell before the owner page is owed once (prior default `beacons.rearm_typed_bound`).
+pub const REARM_TYPED_BOUND: f64 = 3.0;
+/// Consecutive unreachable census samples before paging the project lead (prior default `beacons.lead_after_samples`).
+pub const LEAD_AFTER_SAMPLES: f64 = 2.0;
+/// Interval in seconds between attended beacon census passes (prior default `beacons.pass_every_s`).
+pub const PASS_EVERY_S: f64 = 300.0;
+/// Whether the resident's attended beacon pass and keeper run (prior default `beacons.pass_enabled`).
+pub const PASS_ENABLED: bool = true;
+
+pub fn repair_due(att: &Value, now: f64, _settings: &Settings) -> bool {
     let Some(ep) = att.get("repair").filter(|e| e.is_object()) else { return true };
     if ep.get("since") != att.get("since") { return true; }
     if terminal(Some(ep)) { return false; }
     if field(ep, "outcome") != "typed" { return true; }
-    if typed_count(Some(ep)) as f64 >= settings.number("beacons.rearm_typed_bound") { return false; }
+    if typed_count(Some(ep)) as f64 >= REARM_TYPED_BOUND { return false; }
     let at = num(ep.get("closed_at")).filter(|v| *v != 0.0).or_else(|| num(ep.get("at"))).unwrap_or(0.0);
-    at + settings.number("beacons.rearm_verify_s") <= now
+    at + fleetd_seats::wake::waiters::REARM_VERIFY_S <= now
 }
 
 pub fn drain_proven(owed: Option<&Value>, crow: &Value) -> Option<bool> {
@@ -198,7 +207,7 @@ impl Attendance {
         // An UNPROVEN sample restarts `since`; a DEAF one binds the repair to its own spell.
         let spell = match field(att, "state") { "DEAF" => ep.get("since") == att.get("since"), "UNPROVEN" => true, _ => false };
         spell && truthy(att.get("alarm")) && !truthy(att.get("pane")) && field(ep, "kind") == "rearm" && field(ep, "outcome") == "typed"
-            && num(ep.get("closed_at")).is_some_and(|at| now - at < 2.0 * self.settings.number("beacons.pass_every_s"))
+            && num(ep.get("closed_at")).is_some_and(|at| now - at < 2.0 * PASS_EVERY_S)
     }
 
     pub fn edge_lock(&self) -> Result<crate::store::RoomLockGuard, String> {
@@ -234,7 +243,7 @@ impl Attendance {
             .into_iter()
             .flat_map(|(k, flag)| rep.get(k).and_then(Value::as_array).into_iter().flatten().map(move |r| (r.clone(), flag)))
             .collect();
-        let after = self.settings.number("beacons.lead_after_samples");
+        let after = LEAD_AFTER_SAMPLES;
         for (crow, is_rolled) in rolled {
             let Some(seat) = keys_of(field(&crow, "seat"), &rows) else { continue }; // never mint or choose an ambiguous identity
             let prior = att_of(&rows, &seat).cloned().unwrap_or_else(|| json!({}));

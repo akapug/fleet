@@ -31,20 +31,27 @@ fn str_of<'a>(row: &'a Value, key: &str) -> &'a str {
 /// Where a task can stand and the words for it, the order a page lists them in.
 pub(crate) const STAGES: &[(&str, &str)] = &[
     ("building", "Being worked on"), ("review", "In review"), ("landed", "Landed, waiting for its check"),
-    ("todo", "Not started"), ("unread", "State not read"), ("abandoned", "Abandoned"),
+    ("todo", "Not started"), ("held", "On hold"), ("unread", "State not read"), ("abandoned", "Abandoned"),
 ];
 
 pub(crate) fn task_stage(row: &Value) -> &'static str {
     let given = row.get("stage").and_then(|s| s.as_str().or_else(|| s.get(0).and_then(Value::as_str))).unwrap_or("");
     let word = [given, str_of(row, "status"), str_of(row, "state")].into_iter().find(|w| !w.is_empty()).unwrap_or("");
-    match word {
+    let on = match word {
+        "held" => "held",
         "building" | "in_progress" | "active" | "late" | "claimed" | "wip" => "building",
         "review" | "in_review" | "pr" | "proposed" => "review",
         "landed" | "merged" | "checking" | "met" => "landed",
         "todo" | "open" | "orphaned" => "todo",
         w if w.starts_with("abandoned") => "abandoned",
         _ => "unread",
-    }
+    };
+    if matches!(on, "building" | "todo") && hold_of(row).is_some() { "held" } else { on }
+}
+
+/// Why a task is on hold now, read as the work offers read it (`fab task standdown`). None: no hold, or it has ended.
+fn hold_of(row: &Value) -> Option<String> {
+    fleetd_tasks::actuator::standdown_hold(row, now_s(), fleetd_tasks::resident::idleassigned::STANDDOWN_LIFT_S).map(|(why, _)| why)
 }
 
 /// A stamp as epoch seconds: a number, a number or an ISO time in words, or a record of a touch ({"ts": ..}).
@@ -72,7 +79,13 @@ pub(crate) fn work_row(row: &Value) -> Value {
     let state = [str_of(row, "status"), str_of(row, "state")].into_iter().find(|s| !s.is_empty()).unwrap_or("");
     out.insert("state".into(), json!(state));
     out.insert("status".into(), json!(state));
-    out.insert("stage".into(), json!(task_stage(row)));
+    let stage = task_stage(row);
+    out.insert("stage".into(), json!(stage));
+    if let Some(why) = hold_of(row).filter(|_| stage == "held") {
+        let sd = row.get("standdown").unwrap_or(&Value::Null);
+        let words = |key: &str| sd.get(key).and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>();
+        out.insert("held".into(), json!({"why": why, "by": words("by"), "ends": words("ends"), "until": sd.get("until").and_then(Value::as_f64)}));
+    }
     // The newest of its stamps; a row with none says null, never an age.
     let moved = [stamp(row.get("touched")), stamp(row.get("last_updated"))].into_iter().flatten().reduce(f64::max).or_else(|| stamp(row.get("at")));
     out.insert("updated_at".into(), json!(moved));
@@ -299,14 +312,14 @@ fn unread_fact(why: &str, said: String) -> Value {
     if absent { json!({"state": "unknown", "why": said, "absent": true}) } else { unknown_fact(said) }
 }
 
-fn page_fact(store: &BackingStore, cache: Option<&Arc<crate::cache::PageCache>>, settings: &ConsoleSettings, key: &str, fold: impl FnOnce(Value) -> Value) -> Value {
+fn page_fact(store: &BackingStore, cache: &crate::cache::PageCache, settings: &ConsoleSettings, key: &str, fold: impl FnOnce(Value) -> Value) -> Value {
     let Some(page) = crate::registry::served_page(key) else { return unknown_fact(format!("unknown page {key}")); };
     // These three pages hold the read itself, with nothing added, so Home shares their hold both ways: its own refill every
     // `console.refresh_s` does not read their files again before their own TTL.
-    let hold = cache.filter(|_| matches!(key, "nodes" | "map" | "quota")).map(|c| (c, settings.page_ttl_s(key))).filter(|(_, ttl)| *ttl > 0.0);
+    let hold = matches!(key, "nodes" | "map" | "quota").then(|| (cache, settings.page_ttl_s(key))).filter(|(_, ttl)| *ttl > 0.0);
     let held = hold.and_then(|(c, ttl)| c.get(key, ttl)).map(|(held, _)| held);
     let mut data = held.unwrap_or_else(|| {
-        let fresh = crate::cache::Held::from(store.read_page(page, "", &Map::new()));
+        let fresh = crate::cache::Held::from(store.read_page(page, &Map::new()));
         if let Some((c, _)) = hold { c.put(key.to_owned(), fresh.clone()); }
         fresh
     }).into_inner();
@@ -342,7 +355,7 @@ fn reboot_fact(store: &BackingStore) -> Value {
     }
 }
 
-fn read_extra_tiles(store: &BackingStore, settings: &ConsoleSettings, live: &LiveSources, cache: Option<&Arc<crate::cache::PageCache>>, facts: &mut Map<String, Value>) {
+fn read_extra_tiles(store: &BackingStore, settings: &ConsoleSettings, live: &LiveSources, cache: &crate::cache::PageCache, facts: &mut Map<String, Value>) {
     facts.insert("projects".into(), page_fact(store, cache, settings, "projects", |d| crate::projects::home_counts(store, &d)));
     facts.insert("map".into(), page_fact(store, cache, settings, "map", |d| {
         let mut unread: Vec<String> = d.get("unanswered").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().or_else(|| v.get("source").and_then(Value::as_str)).map(str::to_owned)).collect();
@@ -365,7 +378,7 @@ fn read_extra_tiles(store: &BackingStore, settings: &ConsoleSettings, live: &Liv
 }
 
 /// Home's supply tile, over the pools as Capacity lists them: its week's rooms folded into one by the same board read.
-fn supply_tile(store: &BackingStore, settings: &ConsoleSettings, cache: Option<&Arc<crate::cache::PageCache>>, board: Result<Arc<Value>, String>, facts: &mut Map<String, Value>) {
+fn supply_tile(store: &BackingStore, settings: &ConsoleSettings, cache: &crate::cache::PageCache, board: Result<Arc<Value>, String>, facts: &mut Map<String, Value>) {
     let mut supply = page_fact(store, cache, settings, "quota", |mut d| {
         if let Some(pools) = d.get_mut("pools").and_then(Value::as_array_mut) { crate::live::fold_week(pools, board); }
         supply_counts(&d)
@@ -382,14 +395,14 @@ fn supply_tile(store: &BackingStore, settings: &ConsoleSettings, cache: Option<&
     facts.insert("supply".into(), supply);
 }
 
-/// The boxes counted from the /nodes page's own document: THE one count of them, on Home and on Pulse.
+/// The boxes counted from the /nodes page's own document: THE one count of them, on Home.
 pub(crate) fn node_counts(d: &Value) -> Value {
     if d["off"].is_string() { return json!({"state": "ok", "total": 0, "off": d["off"]}); }
     let rows = d.get("nodes").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     let up: Vec<&Value> = rows.iter().filter(|r| str_of(r, "state") == "UP").collect();
     let names = |wanted: &dyn Fn(&str) -> bool| -> Vec<&str> { rows.iter().filter(|r| wanted(str_of(r, "state"))).map(|r| str_of(r, "host")).collect() };
-    // MAINT is a machine somebody took out of the pool on purpose: held, never down.
-    let (held, down) = (names(&|s| s == "MAINT"), names(&|s| s != "MAINT" && s != "UP"));
+    // MAINT is a machine somebody took out of the pool on purpose: held, never down. Which state is down, Machines says.
+    let (held, down) = (names(&|s| s == "MAINT"), names(&crate::nodes_page::is_down));
     let cores_read = up.iter().filter(|r| r["free"]["cores"].is_number()).count();
     let free: f64 = up.iter().filter_map(|r| r.get("free").and_then(|f| f.get("cores")).and_then(Value::as_f64)).sum();
     // The queue is fab's count, never a guessed zero and never the readable row list's length (that list holds only
@@ -463,7 +476,7 @@ pub(crate) fn read_home(
     child_census: Option<&dyn crate::seat_walk::ChildCensus>,
     roster_sources: Option<&crate::seat_walk::RosterSources>,
     tasks: Option<&TaskRows>, task_health: Option<&TaskHealth>, live: &LiveSources,
-    cache: Option<&Arc<crate::cache::PageCache>>,
+    cache: &crate::cache::PageCache,
     refill: Option<&crate::http::SeatsRefill<'_>>,
     mut front: PageData,
 ) -> PageData {
@@ -492,7 +505,7 @@ pub(crate) fn read_home(
     facts.insert("down".into(), down);
     facts.insert("not_read".into(), not_read);
     // The task rows once for the tiles that read them: the ones the Work page holds, else one read of the record.
-    let held = cache.and_then(|c| c.get("work", settings.work_ttl_s)).map(|(held, _)| held);
+    let held = cache.get("work", settings.work_ttl_s).map(|(held, _)| held);
     let read = match held.as_deref().and_then(held_rows) {
         Some(rows) => Ok(std::borrow::Cow::Borrowed(rows)),
         None => work_rows(tasks, live).map(std::borrow::Cow::Owned),
@@ -562,7 +575,7 @@ fn lands_fact(store: &BackingStore) -> Value {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn refresh_held_home(
     held: PageData, store: &BackingStore, settings: &ConsoleSettings, chat: Option<&ChatPage>, decisions: Option<&DecisionStore>,
-    cache: Option<&Arc<crate::cache::PageCache>>, board: Result<Arc<Value>, String>, from_hold: bool,
+    cache: &crate::cache::PageCache, board: Result<Arc<Value>, String>, from_hold: bool,
 ) -> PageData {
     let mut facts = held.facts;
     if from_hold {
@@ -588,7 +601,7 @@ fn home_reports(facts: &Map<String, Value>) -> Vec<SourceReport> {
 fn tile(href: &str, label: &str, big: &str, sub: &str, warn: bool) -> String {
     // console_homegrid.js saves tile order and hidden tiles by these keys (fleet.home.tiles.v1): a new caption keeps its old key.
     let key = match label {
-        "Agents burning" => "Seats at work",
+        "Agents at work" => "Seats at work",
         "Landing speed" => "Lane speed",
         "Agents" => "Seats",
         "This console" => "This fleetd",
@@ -713,8 +726,8 @@ fn look_owed_note(w: &Value) -> String {
     let mut parts = Vec::new();
     if owed > 0 {
         parts.push(match w["ends_look_owed_oldest_age_s"].as_u64() {
-            Some(age) => format!("{owed} ended, look owed (oldest {})", ago_words(age)),
-            None => format!("{owed} ended, look owed"),
+            Some(age) => format!("{owed} done, waiting for a second look (oldest {})", ago_words(age)),
+            None => format!("{owed} done, waiting for a second look"),
         });
     }
     if waiting > 0 {
@@ -739,6 +752,7 @@ fn draw_going(f: &Map<String, Value>, settings: &ConsoleSettings, going: &[Going
     let mut facts_row: Vec<(&str, Vec<String>)> = vec![
         ("AI left", ai_left(fact("supply"), settings, now)),
         ("Landed", vec![landed_words(fact("lands"), fact("read_at"), now)]),
+        ("Climbs", vec![r#"<a href="/climbs">each goal, its number and the next step</a>"#.to_owned()]),
     ];
     let w = fact("work");
     if w["state"] == "ok" && (n(&w["ends_look_owed"]) > 0 || n(&w["ends_waiting_for_event"]) > 0) {
@@ -806,8 +820,8 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
     let (word, who) = if fact("seats")["state"] != "ok" { ("Not known.", "The agents were not read.".to_owned()) } else {
         // The Agents page's own sentence.
         let count = |key: &str| n(&fact("seats")[key]) as usize;
-        let said = format!("{} and {}.", crate::look_seats::counted(count("working"), "agent", "agents", "burning now"), crate::look_seats::counted(count("listening"), "", "", "idle"));
-        if count("working") == 0 { ("Quiet.", said.replacen('n', "N", 1)) } else { ("Burning.", said) }
+        let said = format!("{} and {}.", crate::look_seats::counted(count("working"), "agent", "agents", "at work now"), crate::look_seats::counted(count("listening"), "", "", "idle"));
+        if count("working") == 0 { ("Quiet.", said.replacen('n', "N", 1)) } else { ("At work.", said) }
     };
     let warn = !troubles.is_empty() || health["wrong"].as_u64() != Some(0);
     out.push_str(&crate::look_home::headline("fleet-state", word, &format!("{who} {verdict}{age}"), warn));
@@ -820,7 +834,7 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
 
     let held = read_age(fact("read_at"), now);
     let mut tiles = opt_tile("/seats", "Agents up", fact("seats"), |s| {
-        (format!("{} burning", n(&s["working"])), format!("of {}; {}{held}", n(&s["total"]), agents_words(s)), n(&s["down"]) > 0)
+        (format!("{} at work", n(&s["working"])), format!("of {}; {}{held}", n(&s["total"]), agents_words(s)), n(&s["down"]) > 0)
     });
     tiles.push_str(&later_tile("/landed", "Landed in 24 h", fact("lands"), "no change has landed here yet", |l| {
         // The newest land was this old when it was read; it has aged since.
@@ -907,10 +921,12 @@ pub(crate) fn free_cores_words(nodes: &Value) -> String {
     }
 }
 
-/// The asks tile: of the record, those nobody has; else of the labelled rows, those that are late.
+/// The asks tile: of the record, how many are open, or how many nobody has taken; else of the labelled rows, those that are
+/// late. How many wait for him is on the tab the tile links to: On You's cards are what he can act on.
 fn asked_words(a: &Value) -> (String, String, bool) {
     if a["record"] == true {
-        return (format!("{} nobody has", n(&a["nobody"])), format!("{} wait for you, of {} open", n(&a["waits"]), n(&a["open"])), n(&a["nobody"]) > 0);
+        let (nobody, open) = (n(&a["nobody"]), format!("{} open", n(&a["open"])));
+        return if nobody == 0 { (open, String::new(), false) } else { (format!("{nobody} nobody has taken"), format!("of {open}"), true) };
     }
     (format!("{} late", n(&a["late"])), format!("of {} open", n(&a["open"])), n(&a["late"]) > 0)
 }
@@ -1002,7 +1018,7 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
     tiles.push_str(&if seats["state"] == "ok" {
         let total = n(&seats["total"]);
         let words = format!("of {total} now; {}", agents_words(seats));
-        tile("/seats", "Agents burning", &format!("{} burning", n(&seats["working"])), &words, n(&seats["down"]) + n(&seats["resting"]) + n(&seats["not_read"]) > 0)
+        tile("/seats", "Agents at work", &format!("{} at work", n(&seats["working"])), &words, n(&seats["down"]) + n(&seats["resting"]) + n(&seats["not_read"]) > 0)
     } else { unread_tile("/seats", "Agents", seats) });
     tiles.push_str(&opt_tile("/health", "This console", &f["release"], |r| {
         let art = str_of(r, "artifact");
@@ -1118,11 +1134,11 @@ mod ledger_tests {
         let html = draw_now(&f, &ConsoleSettings::default(), now);
         assert!(html.contains("1 being worked on; read 15m ago"), "{html}");
         f["work"] = json!({"state": "ok", "open": 3, "doing": 1, "ends_look_owed": 4, "ends_look_owed_oldest_age_s": 7200, "ends_waiting_for_event": 9});
-        assert!(draw_now(&f, &ConsoleSettings::default(), now).contains("4 ended, look owed (oldest 2h); 9 wait for an event"));
-        assert!(draw_going(&f, &ConsoleSettings::default(), &[], now).contains("4 ended, look owed (oldest 2h); 9 wait for an event"));
+        assert!(draw_now(&f, &ConsoleSettings::default(), now).contains("4 done, waiting for a second look (oldest 2h); 9 wait for an event"));
+        assert!(draw_going(&f, &ConsoleSettings::default(), &[], now).contains("4 done, waiting for a second look (oldest 2h); 9 wait for an event"));
         f["work"] = json!({"state": "ok", "open": 3, "doing": 1, "ends_look_owed": 0, "ends_waiting_for_event": 9});
         let ev_only = draw_going(&f, &ConsoleSettings::default(), &[], now);
-        assert!(ev_only.contains("9 wait for an event") && !ev_only.contains("look owed"), "{ev_only}");
+        assert!(ev_only.contains("9 wait for an event") && !ev_only.contains("second look"), "{ev_only}");
         f["work"] = json!({"state": "ok", "open": 3, "doing": 1});
         assert!(html.contains("12 cores free to hand out; read 32m ago"), "the snapshot's own age: {html}");
         // Home counts landings from the held reading of the log, so an old one says its age.
@@ -1205,14 +1221,14 @@ mod ledger_tests {
 
         // 1. Cold read_home walks once and populates the "seats" cache key via held_seats.
         let front = || PageData::ready(Vec::new(), Map::new());
-        let cold = read_home(&store, &settings, None, None, Some(&walk), None, None, None, None, &live, Some(&cache), None, front());
+        let cold = read_home(&store, &settings, None, None, Some(&walk), None, None, None, None, &live, &cache, None, front());
         assert_eq!(cold.facts["seats"]["state"], "ok");
         assert_eq!(cold.facts["seats"]["up"], 1);
         assert_eq!(walk.0.load(Ordering::SeqCst), 1, "cold read_home should walk seats once");
         assert!(cache.get("seats", settings.seats_ttl_s).is_some(), "cold read_home should populate the held seats cache");
 
         // 2. Second read_home (e.g. stale-home refill inside console.seats_ttl_s) reuses held_seats with 0 walks.
-        let warm = read_home(&store, &settings, None, None, Some(&walk), None, None, None, None, &live, Some(&cache), None, front());
+        let warm = read_home(&store, &settings, None, None, Some(&walk), None, None, None, None, &live, &cache, None, front());
         assert_eq!(warm.facts["seats"]["state"], "ok");
         assert_eq!(warm.facts["seats"]["up"], 1);
         assert_eq!(walk.0.load(Ordering::SeqCst), 1, "warm read_home inside seats_ttl_s must reuse held_seats and not re-walk");
@@ -1220,12 +1236,12 @@ mod ledger_tests {
         // 3. Pre-warmed held_seats entry from another page is served by read_home with 0 walks.
         let prewarmed_cache = Arc::new(PageCache::from_settings(&settings));
         let prewarmed_walk = CountingWalk(AtomicUsize::new(0));
-        let seeded = crate::http::held_seats(Some(&prewarmed_cache), &settings, &store, Some(&prewarmed_walk), None, None, None);
+        let seeded = crate::http::held_seats(&prewarmed_cache, &settings, &store, Some(&prewarmed_walk), None, None, None);
         assert_eq!(seeded.state, "ok");
         assert_eq!(prewarmed_walk.0.load(Ordering::SeqCst), 1);
 
         let from_held = read_home(
-            &store, &settings, None, None, Some(&prewarmed_walk), None, None, None, None, &live, Some(&prewarmed_cache), None, front(),
+            &store, &settings, None, None, Some(&prewarmed_walk), None, None, None, None, &live, &prewarmed_cache, None, front(),
         );
         assert_eq!(from_held.facts["seats"]["up"], 1);
         assert_eq!(

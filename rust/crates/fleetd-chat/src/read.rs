@@ -1,8 +1,8 @@
-//! Reading operations: `read_room`, `list_rooms`, `search_rooms`, and `read_checked`.
+//! Room reads and listings. Bounded chat search lives in [`crate::search`].
 
 use crate::error::{ChatError, Result};
 use crate::store::{slug, ChatStore, DM_PREFIX};
-use crate::types::{ChatRow, InMemorySearchIndex, RoomSummary, SearchHit, SearchIndex};
+use crate::types::{ChatRow, RoomSummary};
 use std::fs;
 
 /// Result of strict `read_checked` over a room log.
@@ -186,27 +186,6 @@ pub fn list_rooms(store: &ChatStore, include_dm: bool) -> Result<Vec<RoomSummary
         });
     }
     Ok(out)
-}
-
-/// Search all rooms for a query string, returning the top `limit` hits.
-pub fn search_rooms(
-    store: &ChatStore,
-    query: &str,
-    room_filter: Option<&str>,
-    limit: usize,
-) -> Result<Vec<SearchHit>> {
-    let mut index = InMemorySearchIndex::new();
-    let rooms: Vec<String> = match room_filter {
-        Some(room) => vec![room.to_string()],
-        None => list_room_names(store, true)?,
-    };
-    for room in &rooms {
-        let rows = read_room_all(store, room)?;
-        for (idx, row) in rows.iter().enumerate() {
-            index.index_row(room, idx, row);
-        }
-    }
-    Ok(index.search(query, room_filter, limit))
 }
 
 pub fn room_name_is_slug(room: &str) -> bool {

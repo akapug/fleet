@@ -1,9 +1,10 @@
 //! Not ported here, each named so the next reader meets it (pending row pending:push-tests-unported in ledger/duty4.jsonl):
-//! the module selection's aggregate green verdicts and lane receipts' PASS (retry.rs retains only refused runs' clean units; the declared
-//! gate's own kept verdicts are ported, by inputs, in gate_shards.rs), the budget fit and parts
+//! the module selection's aggregate green verdicts and lane receipts' PASS (retry.rs retains only refused runs' clean units;
+//! the budget fit and parts
 //! (fit_budget, rung_parts), sharding, the stop at the first CAUSED red, the item rule (push.tests_itemise), the keeper's
 //! red list, the fix door, the trusted repository gate's own run in the rung (the lander runs it) and the queue stamps.
 
+mod declared;
 mod job;
 mod judge;
 pub mod piecefork;
@@ -14,7 +15,6 @@ mod select;
 use super::git;
 use super::repogate;
 use super::shared::{over, override_doc};
-use crate::gate_reuse;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,8 +23,8 @@ use std::time::Duration;
 
 pub use job::{warm_detached, SCRIPT};
 
-/// The one-push switch beside the push.warm_selection setting (RungSettings::warm_selection): FAB_PUSH_WARM=0 turns the
-/// warm off for a push.
+/// A lane push warms the build of the units it selects, as a detached fab job, before the land door judges it;
+/// FAB_PUSH_WARM=0 turns the warm off for one push.
 pub const WARM_ENV: &str = "FAB_PUSH_WARM";
 /// The least cores a warm job starts on: enough that the cargo build it does is not slower than the hook's own wait.
 const WARM_CORES_MIN: u32 = 8;
@@ -38,8 +38,8 @@ pub fn warm_push(root: &Path, base: &str, head: &str, s: &RungSettings) -> Resul
         (Some(fab_home), Some(fleet_home)) => checks_setting(root, fleet_home, fab_home).ok().flatten(),
         _ => None,
     };
-    let audit = audit_of(root, base, head, configured.as_deref(), Duration::from_secs(s.tests_git_timeout_s));
-    let units = select(root, base, head, audit.path(), Duration::from_secs(s.tests_git_timeout_s))?;
+    let audit = audit_of(root, base, head, configured.as_deref(), GIT_TIMEOUT);
+    let units = select(root, base, head, audit.path(), GIT_TIMEOUT)?;
     if units.is_empty() {
         return Err("the change reaches no unit".into());
     }
@@ -74,11 +74,24 @@ const BUDGET_ENDED: &str = "BUDGET ENDED, NO VERDICT ON THE CHANGE:";
 /// git's zero object id: a ref the push deletes, or one the destination does not hold yet.
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
+/// How long a finished module's seconds are remembered and how large that memory may grow: they only order a job's
+/// modules, so a day and 4 MiB are enough and a lost memo costs one badly ordered job.
+const MEMO_AGE_S: u64 = 86_400;
+const MEMO_BYTES: usize = 4_194_304;
+/// The answer job's wall: a red alone on the tip, then on main, ends within three minutes.
+const ANSWER_S: u64 = 180;
+/// One git read of the selection: past two minutes the repository does not answer and the rung calls it unreadable.
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// The `fab capacity --json` read: past 15 s the rung sizes its parts without it.
+const CAPACITY_TIMEOUT: Duration = Duration::from_secs(15);
+/// The wait for the reuse counter's latch: a count is not worth a longer hold of the push.
+const REUSE_LOCK_WAIT: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Debug)]
 pub struct RungSettings {
     /// push.tests_cores (16): the most cores a module job asks.
     pub cores: u32,
-    /// push.tests_cores_min (8): the least a module job may START on.
+    /// The least a module job may START on.
     pub cores_min: u32,
     pub cores_follow: bool,
     /// push.tests_reruns (1): how many times a red unit runs again alone on the tip.
@@ -91,27 +104,14 @@ pub struct RungSettings {
     /// push.tests_budget_s (150) and push.tests_audits_budget_s (360): a job's wall, and a land's when it runs the tree audit.
     pub budget_s: u64,
     pub audits_budget_s: u64,
-    /// push.tests_progress_s (60): seconds between module progress lines on stderr, 0 for none.
-    pub progress_s: u64,
-    /// push.red_answer_s (180): the answer job's wall.
-    pub answer_s: u64,
-    /// push.tests_seconds_memo_s (86400) and push.tests_seconds_memo_bytes (4194304): the seconds memo's age and size.
-    pub memo_age_s: u64,
-    pub memo_bytes: usize,
     /// push.zero_run_answer ("refuse"), push.plain_unchecked_answer ("allow"), push.not_the_tree_answer ("refuse").
     pub zero_run: String,
     pub plain_unchecked: String,
     pub not_the_tree: String,
-    /// push.tests_key_prefix ("push-proof-"): every job's fresh key, in fab's push-proof namespace.
-    pub key_prefix: String,
-    pub input: Option<String>,
     pub reuse: bool,
     pub reuse_age_s: u64,
     /// Opaque digest of the hook's remote and URL, never the URL itself. None for local in-process calls.
     pub destination: Option<String>,
-    /// push.gate_priority ("p0"): fabd priority class for a land's or lease holder's rung ("default" omits --priority).
-    pub gate_priority: String,
-    pub lease_gate_priority: bool,
     /// Fab home passed to `RungSettings::read`, if any (before falling back to `FAB_HOME`).
     pub fab_home: Option<PathBuf>,
     /// Fleet home the hook's request names, if any (the registry the declared gate's project is read from; else FLEET_HOME).
@@ -120,57 +120,33 @@ pub struct RungSettings {
     pub chat_name: Option<String>,
     /// Resolved per-push priority passed to `fab test --priority` (computed by `push_tests`).
     pub run_priority: Option<String>,
+    /// 0: slots alone; 1: never split.
     pub parts_max: usize,
     /// push.tests_exclude_hosts ([]): hosts excluded from every rung job (joined with caller & per-part avoid).
     pub exclude_hosts: Vec<String>,
-    /// push.tests_replace_x (2.0): expected-finish multiplier declared as FAB_REPLACE_X beside FAB_EXPECT_S.
+    /// Expected-finish multiplier declared as FAB_REPLACE_X beside FAB_EXPECT_S.
     pub replace_x: f64,
     pub quiet_speed_share: f64,
-    /// push.warm_selection (true): whether a lane push warms the build of the units it selects, as a detached fab job,
-    /// before the land door judges it. WARM_ENV (FAB_PUSH_WARM=0) turns it off for one push.
-    pub warm_selection: bool,
     /// push.plain_tests (default true): whether a plain git push to trunk runs push-tests (a land always runs).
     pub plain_tests: bool,
-    /// push.answer_max (0..=10000, default 20): max red units answered alone per job (0 answers all).
+    /// push.answer_max (20): max red units answered alone per job (0 answers all).
     pub answer_max: usize,
-    /// push.answer_caused_stop (0..=100, default 1): stop the answer job after N confirmed CAUSED units (0 never stops early).
+    /// Stop the answer job after N confirmed CAUSED units (0 never stops early).
     pub answer_caused_stop: usize,
-    /// push.tests_timeout_log_tail_chars (1..=1048576, default 16384): tail characters quoted from a timed-out job log.
+    /// Tail characters quoted from a timed-out job log.
     pub timeout_log_tail_chars: usize,
-    /// push.tests_plain_module_max_s (0..=86400, default 0): on a plain push, defer memoized units slower than this to keeper (0 off).
-    pub plain_module_max_s: u64,
-    /// push.tests_plain_audit_floor (default true): plain push reaching a tree audit keeps audit wall floor and never defers audits.
-    pub plain_audit_floor: bool,
     /// push.tests_audits_left ("refuse"|"keeper", default "refuse"): whether a land refuses when a tree audit is left past budget.
     pub audits_left: String,
     /// push.tests_itemise (default true): compare failing items on shared tip/base reds.
     pub tests_itemise: bool,
-    /// push.tests_item_chars (40..=4000, default 300): max characters kept per failing item.
+    /// push.tests_item_chars (300): max characters kept per failing item.
     pub tests_item_chars: usize,
-    /// push.tests_items_max (1..=20000, default 400): max failing items per red before falling back to not itemised.
+    /// push.tests_items_max (400): max failing items per red before falling back to not itemised.
     pub tests_items_max: usize,
-    /// push.tests_item_volatile (default 5 patterns): regexes stripped before comparing failing items.
+    /// push.tests_item_volatile (judge::DEFAULT_ITEM_VOLATILE): regexes stripped before comparing failing items.
     pub tests_item_volatile: Vec<String>,
-    /// push.tests_unplaced_s (0..=3600, default 60): seconds between unplaced `fab job get` probes before RUNNING (0 off).
+    /// Seconds between unplaced `fab job get` probes before RUNNING (0 off).
     pub tests_unplaced_s: u64,
-    /// push.tests_git_timeout_s (1..=3600, default 120): seconds one git subprocess in push-tests selection
-    /// (warm_push's audit_of/select and push_tests' tree read) may run before the rung calls it unreadable.
-    pub tests_git_timeout_s: u64,
-    /// push.tests_submit_timeout_s (1..=600, default 60): seconds the `fab test --detach` submit in warm_detached
-    /// may run before the warm reads as refused (a warm is best effort and never changes the push's verdict).
-    pub tests_submit_timeout_s: u64,
-    /// push.tests_capacity_timeout_s (1..=300, default 15): seconds the `fab capacity --json` probe in
-    /// fab_free_slots may run before the rung sizes its parts without it.
-    pub tests_capacity_timeout_s: u64,
-    /// push.tests_poll_ms (1..=1000, default 5): milliseconds between two polls of a watched rung job's exit and
-    /// output stream before its wall ends it.
-    pub tests_poll_ms: u64,
-    /// push.tests_partials_lock_s (1..=60, default 1): seconds a push-partials snapshot read or write may wait for
-    /// its `.lock` before the snapshot is skipped (retry.rs `lock`).
-    pub tests_partials_lock_s: u64,
-    /// push.tests_reuse_lock_s (1..=60, default 1): seconds record_rung may wait for the reuse counter's latch
-    /// before the rung's measurements go unrecorded.
-    pub tests_reuse_lock_s: u64,
 }
 
 impl Default for RungSettings {
@@ -185,20 +161,12 @@ impl Default for RungSettings {
             runner: Vec::new(),
             budget_s: 150,
             audits_budget_s: 360,
-            progress_s: 60,
-            answer_s: 180,
-            memo_age_s: 86_400,
-            memo_bytes: 4_194_304,
             zero_run: ZERO_RUN_REFUSE.into(),
             plain_unchecked: "allow".into(),
             not_the_tree: ZERO_RUN_REFUSE.into(),
-            key_prefix: "push-proof-".into(),
-            input: None,
             reuse: true,
             reuse_age_s: 3600,
             destination: None,
-            gate_priority: "p0".into(),
-            lease_gate_priority: true,
             fab_home: None,
             fleet_home: None,
             chat_name: None,
@@ -207,25 +175,16 @@ impl Default for RungSettings {
             exclude_hosts: Vec::new(),
             replace_x: 2.0,
             quiet_speed_share: 0.5,
-            warm_selection: true,
             plain_tests: true,
             answer_max: 20,
             answer_caused_stop: 1,
             timeout_log_tail_chars: 16_384,
-            plain_module_max_s: 0,
-            plain_audit_floor: true,
             audits_left: ZERO_RUN_REFUSE.into(),
             tests_itemise: true,
             tests_item_chars: 300,
             tests_items_max: 400,
             tests_item_volatile: judge::DEFAULT_ITEM_VOLATILE.iter().map(|s| (*s).to_owned()).collect(),
             tests_unplaced_s: 60,
-            tests_git_timeout_s: 120,
-            tests_submit_timeout_s: 60,
-            tests_capacity_timeout_s: 15,
-            tests_poll_ms: 5,
-            tests_partials_lock_s: 1,
-            tests_reuse_lock_s: 1,
         }
     }
 }
@@ -241,17 +200,8 @@ impl RungSettings {
         if let Some(n) = int("push.tests_cores", 1, 64) {
             s.cores = n as u32;
         }
-        if let Some(n) = int("push.tests_cores_min", 1, 64) {
-            s.cores_min = n as u32;
-        }
-        if let Some(on) = over(&doc, "push.tests_cores_follow_seconds", at).and_then(Value::as_bool) {
-            s.cores_follow = on;
-        }
         if let Some(n) = int("push.tests_reruns", 1, 5) {
             s.reruns = n as u32;
-        }
-        if let Some(n) = int("push.tests_rust_test_threads", 0, 256) {
-            s.rust_test_threads = n as u32;
         }
         if let Some(fab) = text("push.tests_fab").filter(|f| !f.trim().is_empty()) {
             s.fab = fab;
@@ -261,19 +211,10 @@ impl RungSettings {
                 s.runner = words.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             }
         }
-        for (key, slot, max) in [("push.tests_budget_s", &mut s.budget_s, 3600), ("push.tests_audits_budget_s", &mut s.audits_budget_s, 3600), ("push.red_answer_s", &mut s.answer_s, 3600)] {
+        for (key, slot, max) in [("push.tests_budget_s", &mut s.budget_s, 3600), ("push.tests_audits_budget_s", &mut s.audits_budget_s, 3600)] {
             if let Some(n) = int(key, 1, max) {
                 *slot = n as u64;
             }
-        }
-        if let Some(n) = int("push.tests_progress_s", 0, 3600) {
-            s.progress_s = n as u64;
-        }
-        if let Some(n) = int("push.tests_seconds_memo_s", 60, 604_800) {
-            s.memo_age_s = n as u64;
-        }
-        if let Some(n) = int("push.tests_seconds_memo_bytes", 65_536, 67_108_864) {
-            s.memo_bytes = n as usize;
         }
         if let Some(v) = choice(ZERO_RUN, &[ZERO_RUN_REFUSE, ZERO_RUN_KEEPER]) {
             s.zero_run = v;
@@ -284,64 +225,20 @@ impl RungSettings {
         if let Some(v) = choice(NOT_THE_TREE_KEY, &[ZERO_RUN_REFUSE, ZERO_RUN_KEEPER]) {
             s.not_the_tree = v;
         }
-        if let Some(p) = text("push.tests_key_prefix").filter(|p| (2..=96).contains(&p.len()) && p.ends_with('-')) {
-            s.key_prefix = p;
-        }
-        s.input = text("push.tests_input").map(|i| i.trim().to_owned()).filter(|i| !i.is_empty());
-        s.reuse = ["push.tests_reuse", "push.tests_module_cone_reuse"].iter()
-            .all(|key| over(&doc, key, at).is_none_or(|v| v.as_bool() == Some(true)));
+        s.reuse = over(&doc, "push.tests_reuse", at).is_none_or(|v| v.as_bool() == Some(true));
         if over(&doc, "push.tests_reuse_max_age_s", at).is_some() {
             s.reuse_age_s = int("push.tests_reuse_max_age_s", 1, 86400).unwrap_or(0) as u64;
-        }
-        if let Some(p) = choice(
-            super::pushhook::export::GATE_PRIORITY_KEY,
-            &["p0", "normal", "background", super::pushhook::export::PRIORITY_KEEP],
-        ) {
-            s.gate_priority = p;
-        }
-        if let Some(on) = over(&doc, "push.lease_gate_priority", at).and_then(Value::as_bool) {
-            s.lease_gate_priority = on;
-        }
-        if let Some(on) = over(&doc, "push.warm_selection", at).and_then(Value::as_bool) {
-            s.warm_selection = on;
-        }
-        if let Some(n) = int("push.tests_parts_max", 0, 64) {
-            s.parts_max = n as usize;
         }
         if let Some(hosts) = over(&doc, "push.tests_exclude_hosts", at).and_then(Value::as_array) {
             if hosts.iter().all(Value::is_string) {
                 s.exclude_hosts = hosts.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             }
         }
-        if let Some(rx) = over(&doc, "push.tests_replace_x", at)
-            .and_then(Value::as_f64)
-            .filter(|f| f.is_finite() && (0.0..=100.0).contains(f))
-        {
-            s.replace_x = rx;
-        }
-        if let Some(qs) = over(&doc, "push.tests_quiet_speed_share", at)
-            .and_then(Value::as_f64)
-            .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
-        {
-            s.quiet_speed_share = qs;
-        }
         if let Some(on) = over(&doc, "push.plain_tests", at).and_then(Value::as_bool) {
             s.plain_tests = on;
         }
         if let Some(n) = int("push.answer_max", 0, 10_000) {
             s.answer_max = n as usize;
-        }
-        if let Some(n) = int("push.answer_caused_stop", 0, 100) {
-            s.answer_caused_stop = n as usize;
-        }
-        if let Some(n) = int("push.tests_timeout_log_tail_chars", 1, 1_048_576) {
-            s.timeout_log_tail_chars = n as usize;
-        }
-        if let Some(n) = int("push.tests_plain_module_max_s", 0, 86_400) {
-            s.plain_module_max_s = n as u64;
-        }
-        if let Some(on) = over(&doc, "push.tests_plain_audit_floor", at).and_then(Value::as_bool) {
-            s.plain_audit_floor = on;
         }
         if let Some(v) = choice("push.tests_audits_left", &[ZERO_RUN_REFUSE, ZERO_RUN_KEEPER]) {
             s.audits_left = v;
@@ -359,27 +256,6 @@ impl RungSettings {
             if pats.iter().all(Value::is_string) {
                 s.tests_item_volatile = pats.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             }
-        }
-        if let Some(n) = int("push.tests_unplaced_s", 0, 3600) {
-            s.tests_unplaced_s = n as u64;
-        }
-        if let Some(n) = int("push.tests_git_timeout_s", 1, 3600) {
-            s.tests_git_timeout_s = n as u64;
-        }
-        if let Some(n) = int("push.tests_submit_timeout_s", 1, 600) {
-            s.tests_submit_timeout_s = n as u64;
-        }
-        if let Some(n) = int("push.tests_capacity_timeout_s", 1, 300) {
-            s.tests_capacity_timeout_s = n as u64;
-        }
-        if let Some(n) = int("push.tests_poll_ms", 1, 1000) {
-            s.tests_poll_ms = n as u64;
-        }
-        if let Some(n) = int("push.tests_partials_lock_s", 1, 60) {
-            s.tests_partials_lock_s = n as u64;
-        }
-        if let Some(n) = int("push.tests_reuse_lock_s", 1, 60) {
-            s.tests_reuse_lock_s = n as u64;
         }
         s
     }
@@ -433,11 +309,6 @@ pub fn audit(root: &Path, base: &str, head: &str, fleet_home: &Path, fab_home: &
     Ok(audit_of(root, base, head, configured.as_deref(), bound))
 }
 
-fn gate_priority(s: &RungSettings) -> Option<String> {
-    (s.gate_priority != super::pushhook::export::PRIORITY_KEEP && !s.gate_priority.is_empty())
-        .then(|| s.gate_priority.clone())
-}
-
 fn live_bnw_lease_holder(fleet_home: &Path, pusher: &str, now: f64) -> Option<String> {
     if pusher.is_empty() {
         return None;
@@ -465,16 +336,14 @@ fn live_bnw_lease_holder(fleet_home: &Path, pusher: &str, now: f64) -> Option<St
 }
 
 fn rung_priority(push: &Push<'_>, s: &RungSettings, now: f64) -> (Option<String>, Option<String>) {
+    let gate = Some(super::pushhook::export::GATE_PRIORITY.to_owned());
     if push.land {
-        return (gate_priority(s), None);
-    }
-    if !s.lease_gate_priority {
-        return (None, None);
+        return (gate, None);
     }
     let fleet_home = s.fleet_home.clone().unwrap_or_else(|| env_home("FLEET_HOME", ".fleet"));
     let pusher = s.chat_name.clone().unwrap_or_else(|| std::env::var("FLEET_CHAT_NAME").unwrap_or_default());
     match live_bnw_lease_holder(&fleet_home, pusher.trim(), now) {
-        Some(holder) => (gate_priority(s), Some(holder)),
+        Some(holder) => (gate, Some(holder)),
         None => (None, None),
     }
 }
@@ -521,8 +390,8 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     if !git::is_oid(&head) {
         return unchecked(said, push, s, &format!("the pushed trunk head is not a valid commit id: {head}"), None, &head);
     }
-    let bound = Duration::from_secs(s.tests_git_timeout_s);
-    let tree = git::run(push.root, &["rev-parse", &format!("{head}^{{tree}}")], bound, &gate_reuse::PINNED_GIT);
+    let bound = GIT_TIMEOUT;
+    let tree = git::run(push.root, &["rev-parse", &format!("{head}^{{tree}}")], bound, &git::PINNED_GIT);
     let tree_oid = git::py_strip(&tree.out).to_owned();
     if !tree.ok() || !git::is_oid(&tree_oid) {
         return unchecked(said, push, s, &format!("the pushed commit's tree could not be read: {}", tree.said(400)), None, &head);
@@ -572,49 +441,15 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     if let Some(previous) = &mut retry {
         let _ = previous.narrow(push.root, &fleet_home, &base, &head, s.reuse_age_s, &mut units, &mut said);
     }
-    let memo = memo_at.as_deref().map(|p| job::read_seconds(p, s.memo_bytes)).unwrap_or_default();
+    let memo = memo_at.as_deref().map(|p| job::read_seconds(p, MEMO_BYTES)).unwrap_or_default();
     let now = job::now();
     let rung_memo = job::parse_memo_rows(&memo);
-    let mut plain_deferred: Vec<String> = Vec::new();
-    if !push.land && s.plain_module_max_s > 0 {
-        let cap_s = s.plain_module_max_s as f64;
-        let max_age = s.memo_age_s as f64;
-        let mut kept_units = Vec::with_capacity(units.len());
-        for u in units {
-            let slow = !(u.audit && s.plain_audit_floor)
-                && rung_memo
-                    .get(&u.name)
-                    .filter(|r| max_age <= 0.0 || now - r.at <= max_age)
-                    .and_then(|r| r.s)
-                    .is_some_and(|sec| sec > cap_s);
-            if slow {
-                plain_deferred.push(u.name);
-            } else {
-                kept_units.push(u);
-            }
-        }
-        units = kept_units;
-        if !plain_deferred.is_empty() {
-            said.note(format!(
-                "LEFT TO THE KEEPER, slower than push.tests_plain_module_max_s ({} s): {}",
-                s.plain_module_max_s,
-                plain_deferred.join(" ")
-            ));
-        }
-        if units.is_empty() {
-            said.note(format!(
-                "NO NEW RED: 0 tests, 0 skipped, 0 red, {} modules left to the keeper, 0 tree audits run; tree {tree}",
-                plain_deferred.len()
-            ));
-            return said.end(0);
-        }
-    }
     let names: Vec<String> = job::launch_order(&units, &memo).into_iter().map(|u| u.name.clone()).collect();
     let order: Vec<&Unit> = names.iter().filter_map(|n| units.iter().find(|u| &u.name == n)).collect();
     let (priority, holder) = rung_priority(push, s, now);
     if let Some(ref h) = holder {
         said.note(format!(
-            "LEASE PUSH: {h} holds the BNW lease, so this rung's jobs queue in the land gate's class {} (push.lease_gate_priority)",
+            "LEASE PUSH: {h} holds the BNW lease, so this rung's jobs queue in the land gate's class {}",
             priority.as_deref().unwrap_or("default")
         ));
     }
@@ -630,11 +465,11 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         &names,
         &split_units,
         &rung_memo,
-        s.memo_age_s as f64,
+        MEMO_AGE_S as f64,
         now,
     );
     let audits = order.iter().any(|u| u.audit);
-    let wall = if (push.land || s.plain_audit_floor) && audits { s.budget_s.max(s.audits_budget_s) } else { s.budget_s };
+    let wall = if audits { s.budget_s.max(s.audits_budget_s) } else { s.budget_s };
     let quiet_cores = s.cores.min(super::rung::QUIET_CORES);
     let quiet_units: BTreeSet<String> = order.iter().filter(|u| u.quiet).map(|u| u.name.clone()).collect();
     let planned_parts = super::rung::plan_rung_parts(
@@ -642,7 +477,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         &quiet_units,
         &split_units,
         &rung_memo,
-        s.memo_age_s as f64,
+        MEMO_AGE_S as f64,
         s.cores,
         s.cores_min,
         s.cores_follow,
@@ -650,8 +485,8 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         s.parts_max,
         s.quiet_speed_share,
         now,
-        || job::fab_free_slots(&s.fab, push.root, job_cores, Duration::from_secs(s.tests_capacity_timeout_s)),
-        || job::fab_free_slots(&s.fab, push.root, quiet_cores, Duration::from_secs(s.tests_capacity_timeout_s)),
+        || job::fab_free_slots(&s.fab, push.root, job_cores, CAPACITY_TIMEOUT),
+        || job::fab_free_slots(&s.fab, push.root, quiet_cores, CAPACITY_TIMEOUT),
     );
     let quiet_count = planned_parts.iter().filter(|p| p.quiet).count();
     let packed_units: usize = planned_parts.iter().filter(|p| !p.quiet).map(|p| p.part.modules.len()).sum();
@@ -688,7 +523,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         &mut relay,
     );
     if let Some(cap) = memo_at.as_deref() {
-        job::keep_seconds(cap, &job::measured(&ran.parts), s.memo_age_s, s.memo_bytes, now);
+        job::keep_seconds(cap, &job::measured(&ran.parts), MEMO_AGE_S, MEMO_BYTES, now);
     }
     let kept = retry.as_ref().map_or(0, retry::Retry::kept_count);
     if kept > 0 && !retry::complete(&ran, &order) {
@@ -748,7 +583,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
             reruns: tries,
             ..s.clone()
         };
-        let ans_wall = Duration::from_secs(s.answer_s.max(wall));
+        let ans_wall = Duration::from_secs(ANSWER_S.max(wall));
         let answered = job::run(push.root, &head, &tree, &base, "answer", &asked, ans_cores, &ans_settings, ans_wall, &mut relay);
         answers = answered.answers();
     }
@@ -775,7 +610,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
         let counter = serde_json::json!({"at": now, "base": base, "head": head, "job": id,
             "outcome": if kept == 0 { "ran" } else { "partial" }, "selected": rerun + kept,
             "rerun": rerun, "rung_s": start.elapsed().as_secs_f64()});
-        if let Err(why) = super::meter::record_rung(common, &counter, Duration::from_secs(s.tests_reuse_lock_s)) {
+        if let Err(why) = super::meter::record_rung(common, &counter, REUSE_LOCK_WAIT) {
             said.note(format!("reuse counter unavailable: {why}"));
         }
     }
@@ -818,7 +653,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
             ));
             return said.end(1);
         }
-        said.note(format!("LEFT TO THE KEEPER, red with no answer from main inside the budget and push.red_answer_s: {}", names.join(" ")));
+        said.note(format!("LEFT TO THE KEEPER, red with no answer from main inside the budget and the {ANSWER_S} s of the answer job: {}", names.join(" ")));
     }
     let left: Vec<&str> = order.iter().filter(|u| !rows.contains_key(&u.name) && !verdict.unproven.contains_key(&u.name)).map(|u| u.name.as_str()).collect();
     if !left.is_empty() {
@@ -867,7 +702,7 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     }
     let audits_run = order.iter().filter(|u| u.audit && rows.contains_key(&u.name)).count();
     let reds: usize = rows.values().map(|r| r.reds().len()).sum();
-    let total_left = left.len() + plain_deferred.len();
+    let total_left = left.len();
     let verdict_label = if reds > 0 || total_left > 0 {
         said.note(format!(
             "NO NEW RED: {tests} tests, {skipped} skipped, {reds} red, {total_left} modules left to the keeper, {audits_run} tree audits run; tree {tree}"
@@ -934,7 +769,7 @@ fn check_tree_verdict_reuse(
     bound: Duration,
     said: &mut Said,
 ) -> Option<Said> {
-    if !push.land || !s.reuse || s.reuse_age_s == 0 || s.input.is_some() || order.is_empty() {
+    if !push.land || !s.reuse || s.reuse_age_s == 0 || order.is_empty() {
         return None;
     }
     let fab_home = s.fab_home.as_deref()?;
@@ -1041,7 +876,7 @@ fn record_green_verdict(
         push.root,
         &["rev-parse", "--verify", "-q", &format!("{base}^{{tree}}")],
         bound,
-        &gate_reuse::PINNED_GIT,
+        &git::PINNED_GIT,
     );
     let base_tree = git::py_strip(&base_tree_cmd.out).to_owned();
     if !base_tree_cmd.ok() || !git::is_oid(&base_tree) {
@@ -1111,10 +946,10 @@ fn record_green_verdict(
 
 fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str, s: &RungSettings, bound: Duration) -> Result<Said, Said> {
     // The one cheap question every push asks first: a tree with no gate.json reads no policy and no declaration here.
-    if matches!(gate_reuse::holds_declaration(push.root, tree, bound), Ok(false)) {
+    if matches!(declared::holds_declaration(push.root, tree, bound), Ok(false)) {
         return Ok(said);
     }
-    let base_tree = git::run(push.root, &["rev-parse", "--verify", "-q", &format!("{base}^{{tree}}")], bound, &gate_reuse::PINNED_GIT);
+    let base_tree = git::run(push.root, &["rev-parse", "--verify", "-q", &format!("{base}^{{tree}}")], bound, &git::PINNED_GIT);
     if base_tree.ok() && git::py_strip(&base_tree.out) == tree {
         return Ok(said); // the base's own tree: nothing to prove, and the selection says so
     }
@@ -1145,7 +980,7 @@ fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str,
     }
     // Only now, past the trusted gate's precedence, is the tree's own declaration read: a tip cannot name its proof, and a
     // repository whose proof is its land.gate_cmd is never refused for its gate.json.
-    let command = match gate_reuse::declared_gate(push.root, tree, bound) {
+    let command = match declared::declared_gate(push.root, tree, bound) {
         Ok(Some(command)) => command,
         Ok(None) => return Ok(said),
         Err(why) => {
@@ -1153,62 +988,8 @@ fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str,
             return Err(said.end(1));
         }
     };
-    if !push.land {
-        let why = format!("the project declares its own gate command ({}), which this rung does not run", command.join(" "));
-        return Err(unchecked(said, push, s, &why, None, head));
-    }
-    match gate_reuse::qualifying_receipt(&top, head, tree, &fleet_home, &fab_home, bound) {
-        Ok(gate_reuse::Qualified::Whole(row)) => {
-            let id = row.get("id").and_then(Value::as_str).unwrap_or("?");
-            let gate_ref = format!("gate:{id}");
-            said.note(format!("WHOLE_COMMAND_SUCCEEDED: declared gate receipt {gate_ref}; tree {tree}; test_execution: not-observed"));
-            record_green_verdict(
-                push,
-                s,
-                &fleet_home,
-                base,
-                head,
-                tree,
-                "WHOLE_COMMAND_SUCCEEDED",
-                Vec::new(),
-                vec![gate_ref.clone()],
-                vec![gate_ref],
-                &[],
-                "declared-gate",
-                job::now(),
-                bound,
-            );
-            Err(said.end(0))
-        }
-        Ok(gate_reuse::Qualified::Shards(stood)) => {
-            let each: Vec<String> = stood.iter().map(|(shard, id)| format!("{shard}=gate:{id}")).collect();
-            said.note(format!(
-                "WHOLE_COMMAND_SUCCEEDED: declared gate shard receipts {}; every declared shard green at tree {tree}'s inputs; test_execution: not-observed",
-                each.join(" ")
-            ));
-            record_green_verdict(
-                push,
-                s,
-                &fleet_home,
-                base,
-                head,
-                tree,
-                "WHOLE_COMMAND_SUCCEEDED",
-                Vec::new(),
-                each.clone(),
-                each,
-                &[],
-                "declared-gate",
-                job::now(),
-                bound,
-            );
-            Err(said.end(0))
-        }
-        Err(why) => {
-            said.note(format!("REFUSED: declared gate receipt: {why}; run `fab gate` before landing"));
-            Err(said.end(1))
-        }
-    }
+    let why = format!("the project declares its own gate command ({}), which this rung does not run", command.join(" "));
+    Err(unchecked(said, push, s, &why, None, head))
 }
 
 fn tail(text: &str, n: usize) -> String {
@@ -1368,40 +1149,15 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
             said.lines
         );
 
-        // Turning push.lease_gate_priority off keeps advisory default (no --priority).
-        std::fs::write(
-            fab.join("_global/settings.json"),
-            serde_json::to_string(&json!({"push.lease_gate_priority": false})).unwrap(),
-        )
-        .unwrap();
-        let s_off = settings_for(&root, &fleet, &fab, Some("fixer-1"), now);
-        let said_off = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false }, &refs, &s_off);
-        assert_eq!(said_off.rc, 0);
-        let line_off = last_fab_line(&root);
-        assert!(!line_off.contains("--priority"), "off setting must omit --priority: {line_off}");
-
-        // Another seat's plain push never takes gate priority even with setting on.
-        std::fs::write(
-            fab.join("_global/settings.json"),
-            serde_json::to_string(&json!({"push.lease_gate_priority": true})).unwrap(),
-        )
-        .unwrap();
+        // Another seat's plain push never takes gate priority.
         let s_other = settings_for(&root, &fleet, &fab, Some("other-seat"), now);
         let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false }, &refs, &s_other);
         let line_other = last_fab_line(&root);
         assert!(!line_other.contains("--priority"), "non-holder plain push must omit --priority: {line_other}");
 
-        // Land push takes push.gate_priority unless set to "default".
+        // A land takes the gate's class whoever pushes it.
         let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true }, &refs, &s_other);
         assert!(last_fab_line(&root).contains("--priority p0"), "land push must pass --priority p0");
-        std::fs::write(
-            fab.join("_global/settings.json"),
-            serde_json::to_string(&json!({"push.gate_priority": "default"})).unwrap(),
-        )
-        .unwrap();
-        let s_default = settings_for(&root, &fleet, &fab, Some("other-seat"), now);
-        let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true }, &refs, &s_default);
-        assert!(!last_fab_line(&root).contains("--priority"), "push.gate_priority=default must omit --priority");
 
         let _ = std::fs::remove_dir_all(&root);
     }

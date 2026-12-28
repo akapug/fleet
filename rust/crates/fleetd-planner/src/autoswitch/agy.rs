@@ -87,6 +87,187 @@ pub(crate) fn runs_ambient(cmd: &str) -> bool {
     leading(cmd).is_ok_and(|(env, _)| !env.iter().any(|(k, _)| k == "HOME"))
 }
 
+pub(super) fn seat_bucket(s: &crate::settings::Settings, rec: &Value) -> String {
+    let words = s.words("vendorread.antigravity_model_groups");
+    let group = rec
+        .as_object()
+        .and_then(|obj| fleetd_infra::seatfamily::antigravity_model_group(obj, &words));
+    match group.as_deref() {
+        Some("claude and gpt models") => crate::agymeter::THIRD_PARTY_WEEKLY_BUCKET.to_owned(),
+        _ => s.text("autoswitch.agy_weekly_bucket"),
+    }
+}
+
+/// Human-readable label for a seat's weekly meter in autoswitch log lines: `"Claude and GPT weekly"` for `3p-weekly`,
+/// `"weekly"` for the primary bucket.
+fn week_label(bucket: &str) -> &'static str {
+    if bucket == crate::agymeter::THIRD_PARTY_WEEKLY_BUCKET {
+        "Claude and GPT weekly"
+    } else {
+        "weekly"
+    }
+}
+
+/// Whether `rec` is an Antigravity (`agy`) seat record, reusing `reading::antigravity_binding`.
+fn is_agy_record(s: &crate::settings::Settings, rec: &Value) -> bool {
+    rec.is_object()
+        && rec.get("error").is_none()
+        && crate::reading::antigravity_binding(rec, None, s).0
+}
+
+/// Which configured home an agy seat record runs in: the account matching `agent_cmd`'s leading `HOME=`,
+/// or `default_home` when `agent_cmd` is absent/empty or sets no leading `HOME=`.
+fn record_home<'a>(homes: &'a [Account], default_home: &'a Account, rec: &Value) -> Option<&'a Account> {
+    let cmd = rec["agent_cmd"].as_str().unwrap_or_default().trim();
+    if cmd.is_empty() {
+        return Some(default_home);
+    }
+    account_of(homes, cmd)
+}
+
+fn is_desired_down(rec: &Value) -> bool {
+    rec.get("desired_down").is_some_and(|d| d.as_bool().unwrap_or(!d.is_null()))
+}
+
+/// Whether `seat` has a standing rest of the kind `fleet seat relaunch` refuses on (`wake::policy::standing_rest`:
+/// a standing non-`any_word` rest record, or an unreadable rest record). Returns `(hold_phrase, is_pace_rest)` where
+/// `hold_phrase` is `"rests until <until>, held"` (or `"rests until ended, held"` for an open-ended rest, or
+/// `"rests until ? (rest record unreadable: ...), held"` when unreadable).
+fn standing_rest_hold(p: &Pass, seat: &str) -> Option<(String, bool)> {
+    match fleetd_seats::lifecycle::read_rest(&p.root, seat) {
+        fleetd_seats::lifecycle::RestReading::Read(Some(rec))
+            if !fleetd_seats::wake::rest::over(&rec, p.now)
+                && !fleetd_seats::wake::rest::any_word(&rec) =>
+        {
+            let until = match rec.until {
+                Some(t) => rule::short(Some(t)),
+                None => "ended".to_owned(),
+            };
+            let is_pace = rec.because.starts_with(&super::pace::head("agy"))
+                && rec.until.is_some()
+                && rec.until == p.get(super::pace::REST_KEY)[seat]["until"].as_f64();
+            Some((format!("rests until {until}, held"), is_pace))
+        }
+        fleetd_seats::lifecycle::RestReading::Read(_) => None,
+        fleetd_seats::lifecycle::RestReading::Unreadable(why) => {
+            Some((format!("rests until ? (rest record unreadable: {why}), held"), false))
+        }
+    }
+}
+
+fn join_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [a] => (*a).to_owned(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
+}
+
+/// Result of checking other agy seats sharing a target home against a candidate login `to`, each by its own model's bucket.
+#[derive(Default)]
+struct SharedHomeCheck {
+    /// Working co-residents that would have no room on `to`: `(seat, status_label, resets_at)`.
+    blocked: Vec<(String, String, Option<f64>)>,
+    /// Resting co-residents that would wake onto an empty part on `to`: `(seat, status_label)`.
+    resting_empty: Vec<(String, String)>,
+}
+
+impl SharedHomeCheck {
+    fn is_blocked(&self) -> bool {
+        !self.blocked.is_empty()
+    }
+
+    fn blocked_reason(&self) -> Option<String> {
+        if self.blocked.is_empty() {
+            return None;
+        }
+        let first_status = self.blocked[0].1.as_str();
+        if self.blocked.iter().all(|(_, st, _)| st == first_status) {
+            let names: Vec<&str> = self.blocked.iter().map(|(s, _, _)| s.as_str()).collect();
+            Some(format!("{} would stand at {first_status}", join_names(&names)))
+        } else {
+            let parts: Vec<String> = self.blocked.iter().map(|(s, st, _)| format!("{s} ({st})")).collect();
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            Some(format!("{} would have no room", join_names(&refs)))
+        }
+    }
+
+    fn resting_note(&self) -> Option<String> {
+        if self.resting_empty.is_empty() {
+            return None;
+        }
+        let first_status = self.resting_empty[0].1.as_str();
+        if self.resting_empty.iter().all(|(_, st)| st == first_status) {
+            let names: Vec<&str> = self.resting_empty.iter().map(|(s, _)| s.as_str()).collect();
+            Some(format!("note: resting {} would wake onto an empty part ({first_status})", join_names(&names)))
+        } else {
+            let parts: Vec<String> = self.resting_empty.iter().map(|(s, st)| format!("{s} ({st})")).collect();
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            Some(format!("note: resting {} would wake onto an empty part", join_names(&refs)))
+        }
+    }
+
+    fn earliest_reset(&self) -> Option<f64> {
+        self.blocked.iter().filter_map(|(_, _, r)| *r).reduce(f64::min)
+    }
+}
+
+/// Inspect every other agy seat assigned to `target_home` (from seat records / `agent_cmd`, never `/proc/*/environ`)
+/// against candidate login `to` using each seat's own model bucket. Selecting `to` only changes `target_home`'s login
+/// when `to.id` differs from the currently selected login.
+fn shared_home_check(
+    p: &Pass,
+    o: &Orca,
+    records: &[(String, Value)],
+    seat: &str,
+    target_home: &Account,
+    to: &OrcaAccount,
+) -> SharedHomeCheck {
+    let mut out = SharedHomeCheck::default();
+    if *o.selected.borrow() == to.id {
+        return out;
+    }
+    let floor = p.num("autoswitch.agy_weekly_floor");
+    let mut others: Vec<(&str, &Value)> = records
+        .iter()
+        .filter(|(s, rec)| s != seat && is_agy_record(&p.s, rec) && record_home(&o.homes, &o.default_home, rec) == Some(target_home))
+        .map(|(s, rec)| (s.as_str(), rec))
+        .collect();
+    others.sort_by_key(|(s, _)| *s);
+    for (other_seat, other_rec) in others {
+        // Archived seats no longer live on the home.
+        let archived = fleetd_seats::record::archive_live(&p.root, other_seat);
+        if matches!(archived, Ok((Some(_), _)) | Ok((_, Some(_)))) {
+            continue;
+        }
+        let rest_reading = fleetd_seats::lifecycle::read_rest(&p.root, other_seat);
+        let is_resting = matches!(rest_reading, fleetd_seats::lifecycle::RestReading::Unreadable(_))
+            || rest_reading.standing(p.now).is_some()
+            || is_desired_down(other_rec)
+            || archived.is_err();
+        let other_bucket = seat_bucket(&p.s, other_rec);
+        let no_room: Option<(String, Option<f64>)> = match orca_reading(p, o, to, &other_bucket) {
+            Ok(r) if left(&r) <= floor => Some((pct(&r), r.resets_at)),
+            Ok(r) if five_hour_spent(&r) == Some(true) => Some(("5h 0%".to_owned(), r.session_resets_at.or(r.resets_at))),
+            Ok(_) => None,
+            Err(e) => match o.spent_until_reset(p, to, &other_bucket) {
+                Some(r) => Some((pct(&r), r.resets_at)),
+                None if o.refilled(p, to, &other_bucket).is_some() => None,
+                None => Some((format!("UNKNOWN ({e})"), None)),
+            },
+        };
+        if let Some((status, reset)) = no_room {
+            if is_resting {
+                out.resting_empty.push((other_seat.to_owned(), status));
+            } else {
+                out.blocked.push((other_seat.to_owned(), status, reset));
+            }
+        }
+    }
+    out
+}
+
 pub fn binary_of(cmd: &str) -> Option<String> {
     let (_, tail) = leading(cmd).ok()?;
     tail.first().filter(|b| base(b) == "agy").cloned()
@@ -236,16 +417,16 @@ impl Pass<'_> {
         self.data_dir(a).join("conversations").join(format!("{session}.db")).is_file()
     }
 
-    /// agy usage --json under the account's env: the vendor CLI reading its own login.
-    pub(super) fn agy_usage(&self, accts: &[Account], a: &Account, binary: &str) -> Result<Reading, String> {
+    /// agy usage --json under the account's env: the vendor CLI reading its own login for `bucket`.
+    pub(super) fn agy_usage(&self, accts: &[Account], a: &Account, binary: &str, bucket: &str) -> Result<Reading, String> {
         let exec = |argv: &[String], env: &[(String, String)], cwd: &Path, t: f64| self.seams.exec(argv, env, cwd, t);
         let doc = usage_doc(&exec, accts, a, binary, self.num("autoswitch.agy_usage_timeout_s"))?;
-        parse_usage(&doc, &self.s.text("autoswitch.agy_weekly_bucket"))
+        parse_usage(&doc, bucket)
     }
 
     /// The pass's own read of the account `seat` runs on; a failure is dated from its first pass, for `tell_unread`.
-    fn own_read(&mut self, seat: &str, accts: &[Account], a: &Account, binary: &str) -> Result<Reading, String> {
-        let got = self.agy_usage(accts, a, binary);
+    fn own_read(&mut self, seat: &str, accts: &[Account], a: &Account, binary: &str, bucket: &str) -> Result<Reading, String> {
+        let got = self.agy_usage(accts, a, binary, bucket);
         self.note_read(seat, &a.name, got.as_ref().err().map(String::as_str));
         got
     }
@@ -269,7 +450,7 @@ impl Pass<'_> {
 
     /// Whether two readings' identities are one Google login (crate::agymeter `same_login`, the settings' tolerances).
     fn one_login(&self, a: Option<Identity>, b: Option<Identity>) -> bool {
-        a.zip(b).is_some_and(|(a, b)| crate::agymeter::same_login(&a, &b, self.num("autoswitch.agy_same_account_reset_s"), self.num("autoswitch.agy_same_account_fraction")))
+        a.zip(b).is_some_and(|(a, b)| crate::agymeter::same_login(&a, &b, self.num("autoswitch.agy_same_account_reset_s"), crate::agymeter::AGY_SAME_ACCOUNT_FRACTION))
     }
 
     fn agy_wall(&self, seat: &str, rec: &Value) -> (bool, String) {
@@ -389,32 +570,90 @@ impl Pass<'_> {
     }
 }
 
-/// The agy pass over every seat in autoswitch.agy_seats, under the Claude pass's lock.
+/// All living `agy` seats in the register plus any seat explicitly listed in `autoswitch.agy_seats`, deduplicated in
+/// deterministic sorted order. Dead/stopped unlisted seats (where `agy_live` returns `Ok(None)` or does not prove a live
+/// process) are left untouched.
+fn discover_seats(p: &Pass, configured: Vec<String>) -> Vec<String> {
+    let mut all: std::collections::BTreeSet<String> = configured.into_iter().collect();
+    if let Ok(records) = p.pass_records() {
+        for (seat, rec) in &records {
+            if all.contains(seat) || rec.get("error").is_some() {
+                continue;
+            }
+            let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
+            if binary_of(cmd).is_some() && matches!(p.seams.agy_live(seat, rec), Ok(Some(_))) {
+                all.insert(seat.clone());
+            }
+        }
+    }
+    all.into_iter().collect()
+}
+
+/// The agy pass over every living agy seat (plus any listed in autoswitch.agy_seats; an explicitly empty list turns it
+/// off), under the Claude pass's lock.
 pub fn pass(p: &mut Pass) -> Vec<String> {
     if let Some(key) = p.s.meter_off("autoswitch.agy_enabled") {
         return vec![format!("agy switch: off ({key})")];
     }
     // A listed name a rename has moved on judges the seat it is called now: the list outlives the rename.
     let renamed = fleetd_seats::record::current_names(&p.root);
-    let seats: Vec<String> = p.s.words("autoswitch.agy_seats").into_iter().filter(|s| !s.trim().is_empty())
+    let configured: Vec<String> = p.s.words("autoswitch.agy_seats").into_iter().filter(|s| !s.trim().is_empty())
         .map(|s| renamed.get(&s.to_lowercase()).cloned().unwrap_or(s)).collect();
-    if seats.is_empty() {
+    if configured.is_empty() {
         return vec![];
     }
+    let seats = discover_seats(p, configured);
     if let Some((orca_cfg, force_orca)) = crate::agymeter::orca_config(&p.s, fleetd_bones::panehost::orca_used(&p.root)) {
         let orca_exe = p.s.text("seats.orca_exe");
         let timeout = p.num("autoswitch.agy_usage_timeout_s");
         let bucket = p.s.text("autoswitch.agy_weekly_bucket");
         let exec = |argv: &[String], _env: &[(String, String)], cwd: &Path, t: f64| orca_exec(p, force_orca, argv, cwd, t);
-        match crate::agymeter::orca_list(&exec, &orca_exe, timeout, &orca_cfg, &bucket) {
-            Ok(mut listing) if listing.accounts.len() >= 2 => {
+        let needed: std::collections::BTreeSet<String> = p
+            .pass_records()
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter(|(_, rec)| is_agy_record(&p.s, rec))
+            .map(|(_, rec)| seat_bucket(&p.s, &rec))
+            .filter(|b| b != &bucket)
+            .collect();
+        let fetched = if needed.is_empty() {
+            crate::agymeter::orca_list(&exec, &orca_exe, timeout, &orca_cfg, &bucket).map(|l| (None, l))
+        } else {
+            crate::agymeter::orca_list_with_doc(&exec, &orca_exe, timeout, &orca_cfg, &bucket).map(|(d, l)| (Some(d), l))
+        };
+        match fetched {
+            Ok((raw_doc, mut listing)) if listing.accounts.len() >= 2 => {
+                let mut extras = std::collections::BTreeMap::new();
+                if let Some(raw) = raw_doc.as_ref() {
+                    for extra in &needed {
+                        if let Ok(elisting) = crate::agymeter::parse_orca_list(raw, &orca_cfg, extra) {
+                            extras.insert(extra.clone(), elisting);
+                        }
+                    }
+                }
                 let exec = |argv: &[String], env: &[(String, String)], cwd: &Path, t: f64| p.seams.exec(argv, env, cwd, t);
                 let kept = crate::agymeter::load(&p.root, &p.s).ok().flatten();
-                let notes = crate::agymeter::reread_old(&exec, &p.s, kept.as_ref().map(|k| (k, 0.0)), &mut listing, p.now);
-                let held = Orca::new(&p.s, &listing, &notes, &orca_exe, force_orca);
+                let (notes, extra_notes) = if extras.is_empty() {
+                    (
+                        crate::agymeter::reread_old(&exec, &p.s, kept.as_ref().map(|k| (k, 0.0)), &mut listing, p.now),
+                        crate::agymeter::ExtraNotes::new(),
+                    )
+                } else {
+                    let (n, en, _) = crate::agymeter::reread_old_with_extras(
+                        &exec,
+                        &p.s,
+                        kept.as_ref().map(|k| (k, 0.0)),
+                        &mut listing,
+                        &mut extras,
+                        p.now,
+                    );
+                    (n, en)
+                };
+                let held = Orca::new(&p.s, &listing, &notes, &extras, &extra_notes, bucket, &orca_exe, force_orca);
                 return orca_pass(p, &seats, &held);
             }
-            Ok(listing) if force_orca => {
+            Ok((_, listing)) if force_orca => {
                 return vec![format!("agy switch: orca names {} antigravity account(s); a switch needs two", listing.accounts.len())];
             }
             Err(e) if force_orca => {
@@ -500,7 +739,7 @@ fn orca_pass(p: &mut Pass, seats: &[String], o: &Orca) -> Vec<String> {
             continue;
         }
         if let Some((_, rec)) = records.iter().find(|(s, _)| *s == *seat) {
-            let (out, snap) = orca_seat_pass_with_snap(p, o, seat, rec);
+            let (out, snap) = orca_seat_pass_with_snap(p, o, &records, seat, rec);
             if let Some(sn) = snap {
                 match &sn.reading {
                     Ok(_) => any_ok = true,
@@ -529,12 +768,15 @@ fn orca_pass(p: &mut Pass, seats: &[String], o: &Orca) -> Vec<String> {
 /// The notes `reread_old` left on each Orca account it could not re-read: why its reading is old.
 type Notes = std::collections::BTreeMap<String, crate::agymeter::RowNote>;
 
-pub(super) fn orca_reading(p: &Pass, o: &Orca, a: &OrcaAccount) -> Result<Reading, String> {
+pub(super) fn orca_reading(p: &Pass, o: &Orca, a: &OrcaAccount, bucket: &str) -> Result<Reading, String> {
     let bound = p.s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
-    match o.listing.readings.get(&a.id) {
+    let (Some(listing), notes) = o.listing_for(bucket) else {
+        return Err(format!("orca returned no listing for bucket {bucket}"));
+    };
+    match listing.readings.get(&a.id) {
         Some(Ok(r)) => match crate::agymeter::orca_old(a, r, p.now, bound) {
             None => Ok(r.to_reading()),
-            Some(old) => Err(o.notes.get(&a.id).and_then(|n| n.why.clone()).unwrap_or(old)),
+            Some(old) => Err(notes.and_then(|n| n.get(&a.id)).and_then(|n| n.why.clone()).unwrap_or(old)),
         },
         Some(Err(e)) => Err(e.clone()),
         None => Err("orca returned no per-account usage".into()),
@@ -555,13 +797,55 @@ fn note_selection(p: &mut Pass, id: &str) {
     p.set("agy_selected", Value::Array(kept));
 }
 
-/// The login a process of the default home started on when Orca has selected another since, and when that one was first
-/// seen: agy reads its login once, at start. None: it started on the one selected now, or no pass saw what was selected.
-fn started_on_earlier(p: &Pass, o: &Orca, rec: &Value, active: &str) -> Option<(OrcaAccount, f64)> {
+/// When `active` was first seen selected in `agy_selected` (the newest entry when it names `active`).
+fn active_first_seen(p: &Pass, active: &str) -> Option<f64> {
+    let kept = p.get("agy_selected").as_array()?;
+    let last = kept.last().filter(|e| e[0] == active)?;
+    last[1].as_f64()
+}
+
+/// Evidence that a default-home process started before Orca selected the currently active login.
+struct Earlier {
+    was: Option<OrcaAccount>,
+    since: f64,
+    /// True when `started_at` fell in the ambiguous polling gap right before `active` was first observed;
+    /// only live default-home processes follow along on it, leaving non-running reporting unchanged.
+    gap: bool,
+}
+
+/// A recorded Orca account switch requires at least two entries in `agy_selected`: the prior login and the active one.
+const MIN_SELECTIONS_FOR_SWITCH: usize = 2;
+
+/// Whether a process of the default home started before Orca selected `active`, the earlier login when known, and when
+/// `active` was first seen: agy reads its login once, at start. Handles processes started inside an earlier `agy_selected`
+/// window, before `kept[0][1]`, or in the polling gap between selections. None when it started on `active` or no switch
+/// has been observed in `agy_selected`.
+fn started_on_earlier(p: &Pass, o: &Orca, rec: &Value, active: &str) -> Option<Earlier> {
     let (at, kept) = (rec["started_at"].as_f64()?, p.get("agy_selected").as_array()?);
-    let seen = kept.iter().position(|e| e[1].as_f64().is_some_and(|t| t <= at) && e[2].as_f64().is_some_and(|t| at <= t))?;
-    let (id, next) = (kept[seen][0].as_str().filter(|id| *id != active)?, kept.get(seen + 1)?[1].as_f64()?);
-    Some((o.listing.accounts.iter().find(|a| a.id == id)?.clone(), next))
+    if let Some(seen) = kept.iter().position(|e| e[1].as_f64().is_some_and(|t| t <= at) && e[2].as_f64().is_some_and(|t| at <= t)) {
+        let id = kept[seen][0].as_str().filter(|id| *id != active)?;
+        let next = kept.get(seen + 1)?[1].as_f64()?;
+        let was = o.listing.accounts.iter().find(|a| a.id == id).cloned();
+        return Some(Earlier { was, since: next, gap: false });
+    }
+    if kept.len() < MIN_SELECTIONS_FOR_SWITCH {
+        return None;
+    }
+    let last = kept.last().filter(|e| e[0] == active)?;
+    let active_first = last[1].as_f64()?;
+    if at >= active_first {
+        return None;
+    }
+    let prev = &kept[kept.len() - 2];
+    let prev_last = prev[2].as_f64()?;
+    let was_id = kept[..kept.len() - 1]
+        .iter()
+        .rfind(|e| e[1].as_f64().is_some_and(|t| t <= at))
+        .or_else(|| kept.first())
+        .and_then(|e| e[0].as_str())
+        .filter(|id| *id != active);
+    let was = was_id.and_then(|id| o.listing.accounts.iter().find(|a| a.id == id).cloned());
+    Some(Earlier { was, since: active_first, gap: at > prev_last })
 }
 
 /// The Orca-held logins one pass works with: the listing it read, the registry's homes, and which login Orca has selected
@@ -569,6 +853,9 @@ fn started_on_earlier(p: &Pass, o: &Orca, rec: &Value, active: &str) -> Option<(
 pub(super) struct Orca<'a> {
     pub(super) listing: &'a OrcaListing,
     notes: &'a Notes,
+    extras: &'a std::collections::BTreeMap<String, OrcaListing>,
+    extra_notes: &'a crate::agymeter::ExtraNotes,
+    primary_bucket: String,
     exe: &'a str,
     force: bool,
     /// autoswitch.agy_accounts, with the default home (no HOME word) among them even where the setting names none.
@@ -578,13 +865,42 @@ pub(super) struct Orca<'a> {
 }
 
 impl<'a> Orca<'a> {
-    fn new(s: &crate::settings::Settings, listing: &'a OrcaListing, notes: &'a Notes, exe: &'a str, force: bool) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        s: &crate::settings::Settings,
+        listing: &'a OrcaListing,
+        notes: &'a Notes,
+        extras: &'a std::collections::BTreeMap<String, OrcaListing>,
+        extra_notes: &'a crate::agymeter::ExtraNotes,
+        primary_bucket: String,
+        exe: &'a str,
+        force: bool,
+    ) -> Self {
         let mut homes = accounts(&s.words("autoswitch.agy_accounts"));
         let default_home = homes.iter().find(|a| a.home().is_none()).cloned().unwrap_or_else(|| {
             homes.push(Account { name: "the default home".into(), env: vec![] });
             homes[homes.len() - 1].clone()
         });
-        Orca { listing, notes, exe, force, homes, default_home, selected: RefCell::new(listing.active_id.clone().unwrap_or_default()) }
+        Orca {
+            listing,
+            notes,
+            extras,
+            extra_notes,
+            primary_bucket,
+            exe,
+            force,
+            homes,
+            default_home,
+            selected: RefCell::new(listing.active_id.clone().unwrap_or_default()),
+        }
+    }
+
+    fn listing_for(&self, bucket: &str) -> (Option<&OrcaListing>, Option<&Notes>) {
+        if bucket == self.primary_bucket {
+            (Some(self.listing), Some(self.notes))
+        } else {
+            (self.extras.get(bucket), self.extra_notes.get(bucket))
+        }
     }
 
     /// Ask Orca to select `id`. A refused or unanswered select may still have taken, so `selected` is what was asked last.
@@ -620,10 +936,11 @@ impl<'a> Orca<'a> {
 
     /// The Orca login a private home's own reading is, by the weekly reset both name (where logins share one, by every
     /// fact of the reading). Orca's reading of an unselected login is old, but its reset stands until it passes.
-    fn login_of(&self, p: &Pass, r: &Reading) -> Result<OrcaAccount, String> {
+    fn login_of(&self, p: &Pass, r: &Reading, bucket: &str) -> Result<OrcaAccount, String> {
+        let listing = self.listing_for(bucket).0.unwrap_or(self.listing);
         let same = |id: &dyn Fn(&Reading) -> Option<Identity>| {
-            let hits: Vec<&OrcaAccount> = self.listing.accounts.iter().filter(|a| {
-                let theirs = self.listing.readings.get(&a.id).and_then(|g| g.as_ref().ok()).map(crate::agymeter::OrcaReading::to_reading);
+            let hits: Vec<&OrcaAccount> = listing.accounts.iter().filter(|a| {
+                let theirs = listing.readings.get(&a.id).and_then(|g| g.as_ref().ok()).map(crate::agymeter::OrcaReading::to_reading);
                 theirs.is_some_and(|t| t.resets_at.is_some_and(|at| at > p.now) && p.one_login(id(r), id(&t)))
             }).collect();
             hits.first().filter(|f| hits.iter().all(|h| h.id == f.id)).map(|f| (*f).clone())
@@ -634,8 +951,8 @@ impl<'a> Orca<'a> {
 
     /// When `a`'s recorded weekly reset passed, for a login Orca's last reading of it predates: it has refilled since, and
     /// only a selection can read it.
-    fn refilled(&self, p: &Pass, a: &OrcaAccount) -> Option<f64> {
-        self.listing.readings.get(&a.id)?.as_ref().ok()?.resets_at.filter(|at| *at <= p.now)
+    fn refilled(&self, p: &Pass, a: &OrcaAccount, bucket: &str) -> Option<f64> {
+        self.listing_for(bucket).0?.readings.get(&a.id)?.as_ref().ok()?.resets_at.filter(|at| *at <= p.now)
     }
 
     /// The wait a failed move to login `id` still owes, as words; None when none stands.
@@ -648,27 +965,41 @@ impl<'a> Orca<'a> {
 
     /// Orca's old reading of `a` where it still tells its level: at the floor with its weekly reset ahead, since a week's use
     /// only grows until then.
-    fn spent_until_reset(&self, p: &Pass, a: &OrcaAccount) -> Option<Reading> {
-        let r = self.listing.readings.get(&a.id)?.as_ref().ok()?.to_reading();
+    fn spent_until_reset(&self, p: &Pass, a: &OrcaAccount, bucket: &str) -> Option<Reading> {
+        let r = self.listing_for(bucket).0?.readings.get(&a.id)?.as_ref().ok()?.to_reading();
         (left(&r) <= p.num("autoswitch.agy_weekly_floor") && r.resets_at.is_some_and(|at| at > p.now)).then_some(r)
     }
 
     /// Why a seat could not be moved to the default home, asked before anything is selected for it.
-    fn refuses(&self, p: &Pass, home: &Account, rec: &Value, session: &str, was: &Reading) -> Option<String> {
+    #[allow(clippy::too_many_arguments)]
+    fn refuses(&self, p: &Pass, home: &Account, rec: &Value, session: &str, was: &Reading, bucket: &str, active_id: &str) -> Option<String> {
         let moves = home != &self.default_home;
+        let has_primary_reset = bucket != self.primary_bucket
+            && self.listing.readings.get(active_id).and_then(|g| g.as_ref().ok()).is_some_and(|r| r.resets_at.is_some_and(|t| t > 0.0));
         moves.then(|| with_account(rec["agent_cmd"].as_str().unwrap_or_default(), &self.homes, &self.default_home).err()).flatten()
             .or_else(|| (moves && !session.is_empty() && !p.holds(&self.default_home, session)).then(|| no_conversation(session)))
-            .or_else(|| was.resets_at.is_none().then(|| "the seat's own reading names no weekly reset, so a proof could not tell the two logins apart".into()))
+            .or_else(|| (was.resets_at.is_none_or(|t| t <= 0.0) && !has_primary_reset).then(|| "the seat's own reading names no weekly reset, so a proof could not tell the two logins apart".into()))
     }
 
     /// Select `to` and prove it by the default home (`prove`), saying so. A failed proof is kept (`wait_to_prove`), the
     /// selection put back, and its lines are the Err.
-    fn take(&self, p: &mut Pass, seat: &str, binary: &str, to: &OrcaAccount, known: &[Reading], listed: Option<&Reading>) -> Result<(Reading, String), Vec<String>> {
+    #[allow(clippy::too_many_arguments)]
+    fn take(
+        &self,
+        p: &mut Pass,
+        seat: &str,
+        binary: &str,
+        to: &OrcaAccount,
+        known: &[Reading],
+        listed: Option<&Reading>,
+        bucket: &str,
+        records: &[(String, Value)],
+    ) -> Result<(Reading, String), Vec<String>> {
         let before = self.selected.borrow().clone();
         let selected = if before == to.id { Ok(()) } else { self.select(p, &to.id).map_err(|e| format!("Orca did not select it ({e})")) };
-        match selected.and_then(|()| self.prove(p, binary, known, listed)) {
+        match selected.and_then(|()| self.prove(p, seat, binary, known, listed, bucket, &before, records)) {
             Ok(r) => {
-                let said = format!("agy {seat}: {} is proven: selected, the default home reads weekly {} left, resets {}", to.name, pct(&r), rule::short(r.resets_at));
+                let said = format!("agy {seat}: {} is proven: selected, the default home reads {} {} left, resets {}", to.name, week_label(bucket), pct(&r), rule::short(r.resets_at));
                 Ok((r, said))
             }
             Err(why) => {
@@ -680,27 +1011,85 @@ impl<'a> Orca<'a> {
     }
 
     /// The default home read fresh after a select: the reading, once it is none of the `known` logins (the seat's own
-    /// first) and has the weekly and 5-hour room a move needs; else why it proves nothing. `listed` is Orca's own fresh
-    /// reading of the target where it has one: it says the login has room, never that the home holds it, and where it
-    /// names no 5-hour bucket the proof need not.
-    fn prove(&self, p: &Pass, binary: &str, known: &[Reading], listed: Option<&Reading>) -> Result<Reading, String> {
-        let got = p.agy_usage(&self.homes, &self.default_home, binary).map_err(|e| format!("the default home did not read ({e})"))?;
-        if got.resets_at.is_none() {
-            return Err("the default home names no weekly reset, so whose login it holds is UNKNOWN".into());
-        }
-        if let Some(i) = known.iter().position(|k| p.one_login(weekly_identity(k), weekly_identity(&got))) {
+    /// first) and has the weekly and 5-hour room a move needs — and every other working agy seat on the default home
+    /// still has room for its own model's bucket in the same fresh answer; else why it proves nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn prove(
+        &self,
+        p: &Pass,
+        seat: &str,
+        binary: &str,
+        known: &[Reading],
+        listed: Option<&Reading>,
+        bucket: &str,
+        before_id: &str,
+        records: &[(String, Value)],
+    ) -> Result<Reading, String> {
+        let exec = |argv: &[String], env: &[(String, String)], cwd: &Path, t: f64| p.seams.exec(argv, env, cwd, t);
+        let doc = usage_doc(&exec, &self.homes, &self.default_home, binary, p.num("autoswitch.agy_usage_timeout_s"))
+            .map_err(|e| format!("the default home did not read ({e})"))?;
+        let got = parse_usage(&doc, bucket).map_err(|e| format!("the default home did not read ({e})"))?;
+        let own = known.first().cloned().unwrap_or_default();
+        if got.resets_at.is_none_or(|t| t <= 0.0) {
+            if bucket == self.primary_bucket {
+                return Err("the default home names no weekly reset, so whose login it holds is UNKNOWN".into());
+            }
+            // An untouched non-primary bucket (e.g. 3p-weekly at 100%) may carry no reset or epoch 0; prove identity via
+            // the primary bucket in the same response, or via own's dated reset differing from untouched 100%.
+            let primary_got = parse_usage(&doc, &self.primary_bucket).ok().filter(|r| r.resets_at.is_some_and(|t| t > 0.0));
+            if let Some(pg) = primary_got {
+                if let Some(before_primary) = self.listing.readings.get(before_id).and_then(|g| g.as_ref().ok()).map(crate::agymeter::OrcaReading::to_reading) {
+                    if p.one_login(weekly_identity(&before_primary), weekly_identity(&pg)) {
+                        return Err("the default home still reads the seat's own login".into());
+                    }
+                }
+            } else if own.resets_at.is_none_or(|t| t <= 0.0) {
+                return Err("the default home names no weekly reset, so whose login it holds is UNKNOWN".into());
+            }
+        } else if let Some(i) = known.iter().position(|k| p.one_login(weekly_identity(k), weekly_identity(&got))) {
             return Err(format!("the default home still reads {} login", if i == 0 { "the seat's own" } else { "another known" }));
         }
-        let own = known.first().cloned().unwrap_or_default();
-        if left(&got) <= p.num("autoswitch.agy_weekly_floor") || (five_hour_spent(&own) != Some(true) && left(&got) <= left(&own)) {
+        let floor = p.num("autoswitch.agy_weekly_floor");
+        if left(&got) <= floor || (five_hour_spent(&own) != Some(true) && left(&got) <= left(&own)) {
             return Err(format!("it has no weekly room to move to ({} left)", pct(&got)));
         }
         match five_hour_spent(&got) {
-            Some(false) => Ok(got),
-            Some(true) => Err("its 5-hour bucket is spent".into()),
-            None if listed.is_some_and(|l| five_hour_spent(l).is_none()) => Ok(got),
-            None => Err("its 5-hour bucket did not read".into()),
+            Some(false) => {}
+            Some(true) => return Err("its 5-hour bucket is spent".into()),
+            None if listed.is_some_and(|l| five_hour_spent(l).is_none()) => {}
+            None => return Err("its 5-hour bucket did not read".into()),
         }
+        // Verify every working co-resident on the default home has room for its own model in this fresh response.
+        let mut blocked = Vec::new();
+        for (other_seat, other_rec) in records {
+            if other_seat == seat
+                || !is_agy_record(&p.s, other_rec)
+                || record_home(&self.homes, &self.default_home, other_rec) != Some(&self.default_home)
+                || super::resting(&p.root, other_seat, p.now)
+                || is_desired_down(other_rec)
+            {
+                continue;
+            }
+            let ob = seat_bucket(&p.s, other_rec);
+            let r = parse_usage(&doc, &ob).map_err(|e| format!("working co-resident {other_seat}: {e}"))?;
+            if left(&r) <= floor {
+                blocked.push(format!("{other_seat} ({})", pct(&r)));
+            } else if five_hour_spent(&r) == Some(true) {
+                blocked.push(format!("{other_seat} (5h 0%)"));
+            } else if five_hour_spent(&r).is_none() {
+                // As for the moving seat, a five-hour meter can be absent from both readings, not disappear at proof.
+                let listed = self.listing_for(&ob).0.and_then(|l| l.readings.get(&*self.selected.borrow()))
+                    .and_then(|r| r.as_ref().ok()).map(crate::agymeter::OrcaReading::to_reading);
+                if !listed.is_some_and(|l| five_hour_spent(&l).is_none()) {
+                    return Err(format!("working co-resident {other_seat}: its 5-hour bucket did not read"));
+                }
+            }
+        }
+        if !blocked.is_empty() {
+            blocked.sort();
+            return Err(format!("working co-resident(s) on the default home would have no room: {}", blocked.join(", ")));
+        }
+        Ok(got)
     }
 }
 
@@ -720,7 +1109,7 @@ fn hold_after_proof(p: &Pass, seat: &str) -> Option<String> {
 /// `hold_after_proof` alone: refused, the helpers stop anyhow.
 fn hold_choice(p: &Pass, seat: &str) -> Option<String> {
     hold_after_proof(p, seat).or_else(|| {
-        let path = crate::pace::memo_path(&p.s.path(&p.root, "planner.slots_dir"), seat);
+        let path = crate::reading::memo_path(&p.s.path(&p.root, "planner.slots_dir"), seat);
         let memo = crate::reading::memo_at(&path, p.num("planner.slots_memo_max_bytes") as u64).ok().flatten();
         let fresh = memo.filter(|m| p.now - m.at < p.num("stopguard.slots_memo_s"));
         let why = match fresh.and_then(|m| Some(m.running? - m.helpers)) {
@@ -735,17 +1124,19 @@ fn hold_choice(p: &Pass, seat: &str) -> Option<String> {
 fn orca_seat_pass_with_snap(
     p: &mut Pass,
     o: &Orca,
+    records: &[(String, Value)],
     seat: &str,
     rec: &Value,
 ) -> (Vec<String>, Option<super::rehearse::OrcaRehearsalSeat>) {
     let mut snap = None;
-    let lines = orca_seat_pass(p, o, seat, rec, &mut snap);
+    let lines = orca_seat_pass(p, o, records, seat, rec, &mut snap);
     (lines, snap)
 }
 
 fn orca_seat_pass(
     p: &mut Pass,
     o: &Orca,
+    records: &[(String, Value)],
     seat: &str,
     rec: &Value,
     snap: &mut Option<super::rehearse::OrcaRehearsalSeat>,
@@ -798,49 +1189,59 @@ fn orca_seat_pass(
     }
     let Live { account: runs_on, session: live_session, root: live_root, .. } = live;
     let session = live_session.clone().or_else(|| rec["session"].as_str().map(str::to_owned)).unwrap_or_default();
+    let bucket = seat_bucket(&p.s, rec);
+    let wlabel = week_label(&bucket);
     // A login's name and key to the choice (`pick`): the default home holds the one Orca has selected, a private home the one
     // its weekly reset names, else it is told by the home.
     let name_of = |p: &Pass, a: &Account, r: &Reading| {
-        let login = if *a == o.default_home { Some(active.clone()) } else { o.login_of(p, r).ok() };
+        let login = if *a == o.default_home { Some(active.clone()) } else { o.login_of(p, r, &bucket).ok() };
         login.map_or_else(|| (a.name.clone(), a.name.clone()), |l| (l.name, l.id))
     };
     let choose = |p: &mut Pass, name: &str, key: &str, reading: &Reading| {
         let on = Side { home: &home, name, key };
-        pick::pick(p, &o.homes, &pick::Seat { name: seat, rec, binary: &binary, session: &session, runs: runs_on.as_ref() == Some(&home), on: &on, reading }, false, &name_of)
+        pick::pick(p, &o.homes, &pick::Seat { name: seat, rec, binary: &binary, bucket: &bucket, session: &session, runs: runs_on.as_ref() == Some(&home), on: &on, reading }, false, &name_of)
     };
     // The default home runs on the login Orca has selected; a private home on its own, whatever Orca selects.
-    let orcas = if in_default { orca_reading(p, o, &active).ok() } else { None };
+    let orcas = if in_default { orca_reading(p, o, &active, &bucket).ok() } else { None };
     let read = match orcas {
         Some(r) => {
             p.note_read(seat, &active.name, None);
             Ok(r)
         }
-        None => p.own_read(seat, &o.homes, &home, &binary),
+        None => p.own_read(seat, &o.homes, &home, &binary, &bucket),
     };
     let (reading, stood_in) = match read {
         Ok(r) => (r, String::new()),
-        Err(e) => match held_reading(p, Some(o), &home.name) {
+        Err(e) => match held_reading(p, Some(o), &home.name, &bucket) {
             Some((r, at)) => (r, held_note(p, &e, at)),
-            None => match refused_reading(p, seat, rec, &home.name) {
-                Some(r) => (r, format!("; it was refused at its limit and its read failed ({e}), so it counts as spent")),
-                None => {
-                    *snap = Some(super::rehearse::OrcaRehearsalSeat {
-                        seat: seat.to_owned(),
-                        from_name: if in_default { active.name.clone() } else { home.name.clone() },
-                        from_id: if in_default { active.id.clone() } else { home.name.clone() },
-                        home: home.clone(),
-                        reading: Err(e.clone()),
-                    });
-                    return vec![format!("agy {seat} on {}: weekly UNKNOWN ({e}): nothing switched or rested", if in_default { &active.name } else { &home.name })];
+            None => {
+                if let Some((rest_hold, _)) = standing_rest_hold(p, seat) {
+                    return vec![format!("agy {seat} on {}: {rest_hold}", if in_default { &active.name } else { &home.name })];
                 }
-            },
+                match refused_reading(p, seat, rec, &home.name, &bucket) {
+                    Some(r) => (r, format!("; it was refused at its limit and its read failed ({e}), so it counts as spent")),
+                    None => {
+                        *snap = Some(super::rehearse::OrcaRehearsalSeat {
+                            seat: seat.to_owned(),
+                            from_name: if in_default { active.name.clone() } else { home.name.clone() },
+                            from_id: if in_default { active.id.clone() } else { home.name.clone() },
+                            home: home.clone(),
+                            reading: Err(e.clone()),
+                        });
+                        return vec![format!("agy {seat} on {}: {wlabel} UNKNOWN ({e}): nothing switched or rested", if in_default { &active.name } else { &home.name })];
+                    }
+                }
+            }
         },
     };
     let active = if in_default { active.clone() } else {
-        match o.login_of(p, &reading) {
+        match o.login_of(p, &reading, &bucket) {
             Ok(login) => login,
             // The wall's move needs the Orca login; the choice goes by the homes' own readings, so it alone can leave here.
             Err(why) => {
+                if let Some((rest_hold, _)) = standing_rest_hold(p, seat) {
+                    return vec![format!("agy {seat} on {}: {wlabel} {} left -> {rest_hold}", home.name, pct(&reading))];
+                }
                 *snap = Some(super::rehearse::OrcaRehearsalSeat {
                     seat: seat.to_owned(),
                     from_name: home.name.clone(),
@@ -848,7 +1249,7 @@ fn orca_seat_pass(
                     home: home.clone(),
                     reading: Err(why.clone()),
                 });
-                let mut lines = vec![format!("agy {seat} on {}: weekly {} left, but {why}: its login is UNKNOWN, nothing rested and no wall judged", home.name, pct(&reading))];
+                let mut lines = vec![format!("agy {seat} on {}: {wlabel} {} left, but {why}: its login is UNKNOWN, nothing rested and no wall judged", home.name, pct(&reading))];
                 lines.extend(choose(p, &home.name, &home.name, &reading).lines);
                 return lines;
             }
@@ -862,8 +1263,15 @@ fn orca_seat_pass(
         reading: Ok(reading.clone()),
     });
     let floor = p.num("autoswitch.agy_weekly_floor");
-    let gauge = format!("agy {seat} on {}: weekly {} left, resets {} (5h {}){stood_in}", active.name, pct(&reading), rule::short(reading.resets_at),
+    let gauge = format!("agy {seat} on {}: {wlabel} {} left, resets {} (5h {}){stood_in}", active.name, pct(&reading), rule::short(reading.resets_at),
                         reading.session_percent.map_or("?".into(), |s| format!("{:.0}%", 100.0 - s)));
+    if let Some((rest_hold, is_pace)) = standing_rest_hold(p, seat) {
+        let mut lines = vec![format!("{gauge} -> {rest_hold}")];
+        if left(&reading) > floor && (is_pace || !p.agy_wall(seat, rec).0) {
+            lines.extend(pace_named(p, seat, &active.name, Some(&active.id), Some(&own_of(&active.name, &reading, floor))));
+        }
+        return lines;
+    }
     let (walled, hit_why) = p.agy_wall(seat, rec);
     let quiet_s = p.num("autoswitch.agy_wall_quiet_s");
     let wrote = walled.then(|| live_root.as_deref().zip(live_session.as_deref()).and_then(|(root, s)| store_written(root, s)))
@@ -881,11 +1289,17 @@ fn orca_seat_pass(
         None => hit_why,
     };
     // agy reads its token once, at start, and the default home is shared: a seat walled there, which fleet did not start on
-    // the login the home now holds, runs on an earlier one. With room in the home, a relaunch in place is its whole move.
-    let started_on_it = held["ok"] == true && held["to"].as_str() == Some(&active.id) && held["session"].as_str() == Some(&session);
-    if in_default && hit && !started_on_it && left(&reading) > floor && five_hour_spent(&reading) == Some(false) {
-        if let Ok(now_in) = p.agy_usage(&o.homes, &home, &binary) {
-            if left(&now_in) > floor && five_hour_spent(&now_in) == Some(false) {
+    // the login the home now holds (since that login was selected), runs on an earlier one. With room in the home, a
+    // relaunch in place (`no_drain: true`, zero keys pressed) is its whole move.
+    let active_first = active_first_seen(p, &active.id);
+    let started_on_it = held["ok"] == true
+        && held["to"].as_str() == Some(&active.id)
+        && !session.is_empty()
+        && held["session"].as_str() == Some(&session)
+        && active_first.is_none_or(|since| held["at"].as_f64().is_some_and(|at| at >= since));
+    if in_default && hit && !started_on_it && left(&reading) > floor && five_hour_spent(&reading) != Some(true) {
+        if let Ok(now_in) = p.agy_usage(&o.homes, &home, &binary, &bucket) {
+            if left(&now_in) > floor && five_hour_spent(&now_in) != Some(true) {
                 if let Some(hold) = hold_after_proof(p, seat) {
                     return vec![hold];
                 }
@@ -897,20 +1311,64 @@ fn orca_seat_pass(
             }
         }
     }
-    if let Some((was, since)) = started_on_earlier(p, o, rec, &active.id).filter(|_| in_default && !hit) {
-        let was_r = orca_reading(p, o, &was);
-        let level = was_r.as_ref().map_or_else(|e| format!("weekly UNKNOWN ({e})"), |r| format!("weekly {} left, resets {}", pct(r), rule::short(r.resets_at)));
+    let runs = runs_on.as_ref() == Some(&home);
+    if let Some(earlier) = started_on_earlier(p, o, rec, &active.id).filter(|e| in_default && !hit && (!e.gap || (runs && !session.is_empty()))) {
+        let was_r = earlier.was.as_ref().map(|w| orca_reading(p, o, w, &bucket));
+        let was_name = earlier.was.as_ref().map_or("an earlier login of the default home", |w| w.name.as_str());
+        let was_id = earlier.was.as_ref().map_or("", |w| w.id.as_str());
+        let level = match &was_r {
+            Some(Ok(r)) => format!("{wlabel} {} left, resets {}", pct(r), rule::short(r.resets_at)),
+            Some(Err(e)) => format!("{wlabel} UNKNOWN ({e})"),
+            None => format!("{wlabel} UNKNOWN (predates agy_selected)"),
+        };
         let mut lines = vec![
-            format!("agy {seat} on {}: {level} -> hold: its process started on that login, and agy reads its login once, at start", was.name),
-            format!("agy {seat} choice: to {} at its next start: Orca has it selected since {}, {}; no turn is cut for it", active.name, rule::short(Some(since)),
-                gauge.split_once(": ").map_or(gauge.as_str(), |(_, level)| level)),
+            format!("agy {seat} on {was_name}: {level} -> hold: its process started on that login, and agy reads its login once, at start"),
         ];
-        if let Some(r) = was_r.as_ref().ok().filter(|r| left(r) <= floor).cloned().or_else(|| o.spent_until_reset(p, &was)) {
-            lines.extend(at_the_floor(p, o, &Floored { seat, rec, home: &home, session: &session, runs: runs_on.as_ref() == Some(&home), on: &was, reading: &r }));
+        if let Some((was, r)) = earlier.was.as_ref().and_then(|w| {
+            let r = was_r.as_ref().and_then(|g| g.as_ref().ok()).filter(|r| left(r) <= floor).cloned()
+                .or_else(|| o.spent_until_reset(p, w, &bucket))?;
+            Some((w, r))
+        }) {
+            lines.push(format!("agy {seat} choice: to {} at its next start: Orca has it selected since {}, {}; no turn is cut for it", active.name, rule::short(Some(earlier.since)),
+                gauge.split_once(": ").map_or(gauge.as_str(), |(_, level)| level)));
+            lines.extend(at_the_floor(p, o, records, &Floored { seat, rec, home: &home, session: &session, runs, on: was, reading: &r, bucket: &bucket }));
             return lines;
         }
-        let own = was_r.as_ref().ok().map(|r| own_of(&was.name, r, floor));
-        lines.extend(pace_named(p, seat, &was.name, Some(&was.id), own.as_ref()));
+        let active_has_room = left(&reading) > floor && five_hour_spent(&reading) != Some(true);
+        let already_moved = held["ok"] == true
+            && held["to"].as_str() == Some(&active.id)
+            && !session.is_empty()
+            && held["session"].as_str() == Some(&session)
+            && held["at"].as_f64().is_some_and(|at| at >= earlier.since);
+        if active_has_room && runs && !session.is_empty() && !already_moved && !super::resting(&p.root, seat, p.now) {
+            let failed_recently = held["ok"] == false
+                && held["to"].as_str() == Some(&active.id)
+                && held["at"].as_f64().is_some_and(|t| p.now - t < p.num("autoswitch.agy_proof_retry_s"));
+            if failed_recently {
+                lines.push(format!("agy {seat} choice: to {} once quiet: previous move failed; waiting autoswitch.agy_proof_retry_s", active.name));
+            } else if p.dry {
+                lines.push(format!("agy {seat} choice: WOULD move to {} once quiet: Orca has it selected since {}", active.name, rule::short(Some(earlier.since))));
+            } else if let Some(hold) = hold_choice(p, seat) {
+                lines.push(format!("agy {seat} choice: to {} once quiet: Orca has it selected since {}, {}; no turn is cut for it", active.name, rule::short(Some(earlier.since)),
+                    gauge.split_once(": ").map_or(gauge.as_str(), |(_, level)| level)));
+                lines.push(hold);
+            } else {
+                let from = Side { home: &home, name: was_name, key: was_id };
+                let to = Side { home: &home, name: &active.name, key: &active.id };
+                let was_reading = was_r.as_ref().and_then(|g| g.as_ref().ok()).cloned().unwrap_or_default();
+                let cause = Cause::Choice { why: format!("Orca selected {} since {}", active.name, rule::short(Some(earlier.since))), finish: None };
+                lines.push(format!("agy {seat} choice: to {} (quiet): Orca has it selected since {}", active.name, rule::short(Some(earlier.since))));
+                lines.extend(switch(p, &o.homes, seat, rec, &from, &to, &session, &was_reading, &reading, &cause, &|_| None));
+                return lines;
+            }
+        } else {
+            lines.push(format!("agy {seat} choice: to {} at its next start: Orca has it selected since {}, {}; no turn is cut for it", active.name, rule::short(Some(earlier.since)),
+                gauge.split_once(": ").map_or(gauge.as_str(), |(_, level)| level)));
+        }
+        if let Some(was) = &earlier.was {
+            let own = was_r.as_ref().and_then(|g| g.as_ref().ok()).map(|r| own_of(&was.name, r, floor));
+            lines.extend(pace_named(p, seat, &was.name, Some(&was.id), own.as_ref()));
+        }
         return lines;
     }
     let mut lines = if left(&reading) > floor {
@@ -921,7 +1379,16 @@ fn orca_seat_pass(
             if !picked.acted {
                 // A login with no private home is reached by Orca's selection alone, which only a wall turns.
                 for a in o.listing.accounts.iter().filter(|a| in_default && a.id != active.id && o.homes.iter().find(|h| h.name == a.name).is_none_or(|h| *h == o.default_home)) {
-                    lines.push(pick::unhomed(p, seat, &active.name, &reading, &a.name, &orca_reading(p, o, a)));
+                    let shared = shared_home_check(p, o, records, seat, &o.default_home, a);
+                    if let Some(why) = shared.blocked_reason() {
+                        lines.push(format!("agy {seat} choice: {} not taken, because {why}", a.name));
+                    } else {
+                        let mut line = pick::unhomed(p, seat, &active.name, &reading, &a.name, &orca_reading(p, o, a, &bucket));
+                        if let Some(note) = shared.resting_note() {
+                            line.push_str(&format!("; {note}"));
+                        }
+                        lines.push(line);
+                    }
                 }
                 lines.extend(pace_named(p, seat, &active.name, Some(&active.id), Some(&own_of(&active.name, &reading, floor))));
             }
@@ -939,20 +1406,21 @@ reset: it moves as at the floor")],
         }
     } else if !hit {
         let mut lines = vec![format!("{gauge} -> at the floor (autoswitch.agy_weekly_floor {}), no wall yet ({hit_why}): it works on until agy refuses", rule::g(floor))];
-        lines.extend(at_the_floor(p, o, &Floored { seat, rec, home: &home, session: &session, runs: runs_on.as_ref() == Some(&home), on: &active, reading: &reading }));
+        lines.extend(at_the_floor(p, o, records, &Floored { seat, rec, home: &home, session: &session, runs: runs_on.as_ref() == Some(&home), on: &active, reading: &reading, bucket: &bucket }));
         return lines;
     } else {
         vec![format!("{gauge} -> WALLED at the floor (autoswitch.agy_weekly_floor {}; {hit_why})", rule::g(floor))]
     };
 
     let reset_s = p.s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
-    let frac = p.s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02);
+    let frac = crate::agymeter::AGY_SAME_ACCOUNT_FRACTION;
     let active_ident = crate::agymeter::identity_from_reading(&reading, Some(active.id.clone()));
     let from = Side { home: &home, name: &active.name, key: &active.id };
     let mut same_group = vec![active.name.clone()];
     let stranded = five_hour_spent(&reading) == Some(true);
     let roomier = |r: &Reading| stranded || left(r) > left(&reading);
-    let mut seen: Vec<(OrcaAccount, Result<Reading, String>)> = Vec::new();
+    let mut seen: Vec<(OrcaAccount, Result<Reading, String>, SharedHomeCheck)> = Vec::new();
+    let mut blocked_candidates: Vec<(OrcaAccount, Result<Reading, String>, SharedHomeCheck)> = Vec::new();
     let (mut target, mut waiting) = (None, Vec::new());
 
     for a in &o.listing.accounts {
@@ -963,7 +1431,7 @@ reset: it moves as at the floor")],
             same_group.push(a.name.clone());
             continue;
         }
-        let got = orca_reading(p, o, a);
+        let got = orca_reading(p, o, a, &bucket);
         let is_same = active_ident.as_ref().zip(
             got.as_ref().ok().and_then(|r| crate::agymeter::identity_from_reading(r, Some(a.id.clone())))
         ).is_some_and(|(l, r)| crate::agymeter::same_login(l, &r, reset_s, frac));
@@ -971,9 +1439,14 @@ reset: it moves as at the floor")],
             same_group.push(a.name.clone());
             continue;
         }
+        let shared = shared_home_check(p, o, records, seat, &o.default_home, a);
+        if shared.is_blocked() {
+            blocked_candidates.push((a.clone(), got, shared));
+            continue;
+        }
         let room = got.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r) == Some(false));
         let waits = o.waits(p, &a.id);
-        seen.push((a.clone(), got));
+        seen.push((a.clone(), got, shared));
         if room && waits.is_none() {
             target = Some(seen.len() - 1);
             break;
@@ -983,34 +1456,47 @@ reset: it moves as at the floor")],
     if let Some(note) = crate::agymeter::same_account_note_at(&same_group, reading.resets_at) {
         lines.push(format!("  {note}"));
     }
-    let unmeasured = seen.iter().position(|(_, g)| g.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r).is_none()));
-    for (a, got) in &seen {
-        lines.push(format!("  {}: {}", a.name, got.as_ref().map_or_else(|e| format!("UNKNOWN ({e})"), |r| format!("weekly {} left, resets {} (5h {})", pct(r),
+    let unmeasured = seen.iter().position(|(_, g, _)| g.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r).is_none()));
+    for (a, got, _) in &seen {
+        lines.push(format!("  {}: {}", a.name, got.as_ref().map_or_else(|e| format!("UNKNOWN ({e})"), |r| format!("{wlabel} {} left, resets {} (5h {})", pct(r),
             rule::short(r.resets_at), r.session_percent.map_or("UNKNOWN".into(), |s| format!("{:.0}%", 100.0 - s))))));
+    }
+    for (a, got, shared) in &blocked_candidates {
+        lines.push(format!("  {}: {}", a.name, got.as_ref().map_or_else(|e| format!("UNKNOWN ({e})"), |r| format!("{wlabel} {} left, resets {} (5h {})", pct(r),
+            rule::short(r.resets_at), r.session_percent.map_or("UNKNOWN".into(), |s| format!("{:.0}%", 100.0 - s))))));
+        if let Some(why) = shared.blocked_reason() {
+            lines.push(format!("agy {seat} choice: {} not taken, because {why}", a.name));
+        }
     }
     if let Some(i) = target {
         let (to, onto) = (seen[i].0.clone(), seen[i].1.clone().unwrap_or_default());
-        lines.extend(orca_switch(p, o, seat, rec, &from, &to, &session, std::slice::from_ref(&reading), Some(&onto)));
+        if let Some(note) = seen[i].2.resting_note() {
+            lines.push(format!("agy {seat}: {}: {note}", to.name));
+        }
+        lines.extend(orca_switch(p, o, records, seat, rec, &from, &to, &session, std::slice::from_ref(&reading), Some(&onto), &bucket));
         return lines;
     }
     // No fresh reading has room. A login Orca last read before a weekly reset that has passed has refilled unread: one is
     // proved a pass, never one whose last proof failed inside autoswitch.agy_proof_retry_s.
-    let known: Vec<Reading> = std::iter::once(&reading).chain(seen.iter().filter_map(|(_, g)| g.as_ref().ok())).cloned().collect();
-    for a in seen.iter().filter(|(_, g)| g.is_err()).map(|(a, _)| a) {
-        let Some(reset) = o.refilled(p, a) else { continue };
+    let known: Vec<Reading> = std::iter::once(&reading).chain(seen.iter().filter_map(|(_, g, _)| g.as_ref().ok())).cloned().collect();
+    for (a, _, shared) in seen.iter().filter(|(_, g, _)| g.is_err()) {
+        let Some(reset) = o.refilled(p, a, &bucket) else { continue };
         if let Some(why) = o.waits(p, &a.id) {
             lines.push(format!("  {}: its weekly reset passed at {}, but {why}", a.name, rule::short(Some(reset))));
             continue;
         }
         lines.push(format!("  {}: its weekly reset passed at {}, after Orca last read it: to prove by selecting it", a.name, rule::short(Some(reset))));
-        lines.extend(orca_switch(p, o, seat, rec, &from, a, &session, &known, None));
+        if let Some(note) = shared.resting_note() {
+            lines.push(format!("agy {seat}: {}: {note}", a.name));
+        }
+        lines.extend(orca_switch(p, o, records, seat, rec, &from, a, &session, &known, None, &bucket));
         return lines;
     }
     if !waiting.is_empty() {
         lines.append(&mut waiting);
         return lines;
     }
-    let unknown: Vec<&str> = seen.iter().filter(|(_, g)| g.is_err()).map(|(a, _)| a.name.as_str()).collect();
+    let unknown: Vec<&str> = seen.iter().filter(|(_, g, _)| g.is_err()).map(|(a, _, _)| a.name.as_str()).collect();
     if !unknown.is_empty() {
         lines.push(format!("agy {seat}: {} UNKNOWN, so nothing switched and nothing rested (never on a guess)", unknown.join(", ")));
         return lines;
@@ -1022,27 +1508,42 @@ reset: it moves as at the floor")],
     if let Some(i) = unmeasured {
         lines.push(format!("agy {seat}: no account measured 5-hour room; {} has weekly room and its 5-hour bucket UNKNOWN, so it is taken", seen[i].0.name));
         let (to, onto) = (seen[i].0.clone(), seen[i].1.clone().unwrap_or_default());
-        lines.extend(orca_switch(p, o, seat, rec, &from, &to, &session, std::slice::from_ref(&reading), Some(&onto)));
+        if let Some(note) = seen[i].2.resting_note() {
+            lines.push(format!("agy {seat}: {}: {note}", to.name));
+        }
+        lines.extend(orca_switch(p, o, records, seat, rec, &from, &to, &session, std::slice::from_ref(&reading), Some(&onto), &bucket));
         return lines;
     }
-    let five_walled: Vec<&str> = seen.iter().filter(|(_, g)| g.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r) == Some(true)))
-        .map(|(a, _)| a.name.as_str()).collect();
+    let five_walled: Vec<&str> = seen.iter().filter(|(_, g, _)| g.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r) == Some(true)))
+        .map(|(a, _, _)| a.name.as_str()).collect();
     if !five_walled.is_empty() {
         lines.push(format!("agy {seat}: {} {} weekly left but {} 5-hour wall: hold, nothing rested; the pass after it refills switches",
             five_walled.join(", "), if five_walled.len() == 1 { "has" } else { "have" }, if five_walled.len() == 1 { "is at its" } else { "are at their" }));
         return lines;
     }
-    let less: Vec<String> = seen.iter().filter_map(|(a, g)| g.as_ref().ok().filter(|r| left(r) > floor).map(|r| format!("{} ({})", a.name, pct(r)))).collect();
+    let less: Vec<String> = seen.iter().filter_map(|(a, g, _)| g.as_ref().ok().filter(|r| left(r) > floor).map(|r| format!("{} ({})", a.name, pct(r)))).collect();
     if !less.is_empty() {
         lines.push(format!("agy {seat}: {} {} no more weekly room than {}'s {}: hold, nothing moved and nothing rested (a move never lands on less room)",
             less.join(", "), if less.len() == 1 { "has" } else { "have" }, active.name, pct(&reading)));
         return lines;
     }
-    let Some(until) = std::iter::once(&reading).chain(seen.iter().filter_map(|(_, g)| g.as_ref().ok())).filter_map(|r| r.resets_at).reduce(f64::min) else {
+    let Some(until) = std::iter::once(&reading)
+        .chain(seen.iter().filter_map(|(_, g, _)| g.as_ref().ok()))
+        .filter_map(|r| r.resets_at)
+        .chain(blocked_candidates.iter().filter_map(|(_, _, sh)| sh.earliest_reset()))
+        .reduce(f64::min)
+    else {
         lines.push(format!("agy {seat}: every account is at the floor and none names a reset: nothing rested"));
         return lines;
     };
-    let why = if left(&reading) > floor {
+    let why = if !blocked_candidates.is_empty() {
+        let reasons: Vec<String> = blocked_candidates
+            .iter()
+            .filter_map(|(a, _, sh)| sh.blocked_reason().map(|r| format!("{} not taken, because {r}", a.name)))
+            .collect();
+        format!("{} is walled ({} left) and no other agy account can be taken ({}); the earliest reset is {}",
+            active.name, pct(&reading), reasons.join("; "), rule::short(Some(until)))
+    } else if left(&reading) > floor {
         format!("{} is walled with {} weekly left and every other agy account is at its weekly floor; the earliest reset is {}", active.name, pct(&reading), rule::short(Some(until)))
     } else {
         format!("every agy account is at its weekly floor; the earliest reset is {}", rule::short(Some(until)))
@@ -1068,12 +1569,24 @@ reset: it moves as at the floor")],
 /// nobody can read until it is selected, proved first. `known` is every login read this pass, the seat's own first. Whatever
 /// fails puts the selection back, but a relaunch whose process is UNKNOWN.
 #[allow(clippy::too_many_arguments)]
-fn orca_switch(p: &mut Pass, o: &Orca, seat: &str, rec: &Value, from: &Side, to: &OrcaAccount, session: &str, known: &[Reading], onto: Option<&Reading>) -> Vec<String> {
+fn orca_switch(
+    p: &mut Pass,
+    o: &Orca,
+    records: &[(String, Value)],
+    seat: &str,
+    rec: &Value,
+    from: &Side,
+    to: &OrcaAccount,
+    session: &str,
+    known: &[Reading],
+    onto: Option<&Reading>,
+    bucket: &str,
+) -> Vec<String> {
     let was = known.first().cloned().unwrap_or_default();
     let cmd = rec["agent_cmd"].as_str().unwrap_or_default();
     let target = Side { home: &o.default_home, name: &to.name, key: &to.id };
     // What would refuse the move after a selection is asked before one.
-    if let Some(why) = o.refuses(p, from.home, rec, session, &was) {
+    if let Some(why) = o.refuses(p, from.home, rec, session, &was, bucket, from.key) {
         return vec![format!("agy {seat}: switch to {} REFUSED: {why}; nothing selected", to.name)];
     }
     let before = o.selected.borrow().clone();
@@ -1089,7 +1602,7 @@ room, put the selection back on {before}; proven:", to.name)],
         return lines;
     }
     let mut lines = Vec::new();
-    let onto = match o.take(p, seat, &binary_of(cmd).unwrap_or_default(), to, known, onto) {
+    let onto = match o.take(p, seat, &binary_of(cmd).unwrap_or_default(), to, known, onto, bucket, records) {
         Ok((r, said)) => {
             lines.push(said);
             r
@@ -1124,19 +1637,31 @@ struct Floored<'a> {
     runs: bool,
     on: &'a OrcaAccount,
     reading: &'a Reading,
+    bucket: &'a str,
 }
 
-/// A login a seat at its floor would move to: its reading, or none where only its passed weekly reset speaks for it, and why.
-pub(super) type Roomy<'a> = (&'a OrcaAccount, Option<Reading>, String);
+/// A login a seat at its floor would move to: its reading, or none where only its passed weekly reset speaks for it,
+/// why, and an optional note if any resting co-resident would wake onto an empty part there.
+pub(super) type Roomy<'a> = (&'a OrcaAccount, Option<Reading>, String, Option<String>);
 
 /// The one choice of another login for a seat on login `on`, as the floor's move and its daily rehearsal both make it: the
-/// login, the ones that are UNKNOWN, and every reading known by login. It selects and starts nothing.
-pub(super) fn roomy_login<'a>(p: &Pass, o: &'a Orca, on: &'a str, reading: &Reading) -> (Option<Roomy<'a>>, Vec<String>, Vec<(&'a str, Reading)>) {
+/// login, the ones that are UNKNOWN, every reading known by login, and any skipped due to working shared-home co-residents.
+/// It selects and starts nothing.
+#[allow(clippy::type_complexity)]
+pub(super) fn roomy_login<'a>(
+    p: &Pass,
+    o: &'a Orca,
+    records: &[(String, Value)],
+    seat: &str,
+    on: &'a str,
+    reading: &Reading,
+    bucket: &str,
+) -> (Option<Roomy<'a>>, Vec<String>, Vec<(&'a str, Reading)>, Vec<(String, String)>) {
     let floor = p.num("autoswitch.agy_weekly_floor");
-    let (mut unread, mut known) = (Vec::new(), vec![(on, reading.clone())]);
+    let (mut unread, mut known, mut blocked) = (Vec::new(), vec![(on, reading.clone())], Vec::new());
     let mut ready: Option<Roomy> = None;
     for a in o.listing.accounts.iter().filter(|a| a.id != on) {
-        let got = orca_reading(p, o, a);
+        let got = orca_reading(p, o, a, bucket);
         if let Ok(r) = &got {
             if p.one_login(weekly_identity(reading), weekly_identity(r)) {
                 continue;
@@ -1149,39 +1674,50 @@ pub(super) fn roomy_login<'a>(p: &Pass, o: &'a Orca, on: &'a str, reading: &Read
                 unread.push(format!("{} has {} weekly left and its 5-hour bucket UNKNOWN", a.name, pct(r)));
                 continue;
             }
-            Ok(r) => format!("it reads weekly {} left", pct(r)),
-            Err(e) => match o.refilled(p, a) {
+            Ok(r) => format!("it reads {} {} left", week_label(bucket), pct(r)),
+            Err(e) => match o.refilled(p, a, bucket) {
                 Some(reset) => format!("its weekly reset passed at {}, after Orca last read it", rule::short(Some(reset))),
-                None if o.spent_until_reset(p, a).is_some() => continue,
+                None if o.spent_until_reset(p, a, bucket).is_some() => continue,
                 None => {
                     unread.push(format!("{} UNKNOWN ({e})", a.name));
                     continue;
                 }
             },
         };
+        let shared = shared_home_check(p, o, records, seat, &o.default_home, a);
+        if let Some(reason) = shared.blocked_reason() {
+            blocked.push((a.name.clone(), reason));
+            continue;
+        }
         if let Some(waits) = o.waits(p, &a.id) {
             unread.push(format!("{} UNKNOWN: {why}, but {waits}", a.name));
-        } else if ready.as_ref().is_none_or(|(_, had, _)| had.is_none() && got.is_ok()) {
-            ready = Some((a, got.ok(), why));
+        } else if ready.as_ref().is_none_or(|(_, had, _, _)| had.is_none() && got.is_ok()) {
+            ready = Some((a, got.ok(), why, shared.resting_note()));
         }
     }
-    (ready, unread, known)
+    (ready, unread, known, blocked)
 }
 
 /// At the floor and at no wall: another login with room, or one refilled since Orca last read it, is selected and read at
 /// once, stays selected when it proves room, and takes the seat at its next rest. Until then the seat works on and drains
 /// (super::drain). A login that did not read is not one at its floor: it is said, tried again as `agy_proof` allows, and with
 /// no move lined up the seat's lanes are not cut.
-fn at_the_floor(p: &mut Pass, o: &Orca, at: &Floored) -> Vec<String> {
+fn at_the_floor(p: &mut Pass, o: &Orca, records: &[(String, Value)], at: &Floored) -> Vec<String> {
     let (seat, floor) = (at.seat, p.num("autoswitch.agy_weekly_floor"));
-    let (ready, mut unread, mut known) = roomy_login(p, o, &at.on.id, at.reading);
+    let (ready, mut unread, mut known, blocked) = roomy_login(p, o, records, seat, &at.on.id, at.reading, at.bucket);
     let mut lines = Vec::new();
-    // The next cut: the wall's own move, or the one owed now; none while the only other logins are UNKNOWN.
-    let mut cut = (ready.is_some() || unread.is_empty()).then(|| at_floor_cut(&at.on.name, at.reading, floor, p.now));
-    if let Some((to, listed, why)) = ready {
+    for (name, reason) in &blocked {
+        lines.push(format!("agy {seat} choice: {name} not taken, because {reason}"));
+    }
+    // The next cut: the wall's own move, or the one owed now; none while the only other logins are UNKNOWN or blocked.
+    let mut cut = (ready.is_some() || (unread.is_empty() && blocked.is_empty())).then(|| at_floor_cut(&at.on.name, at.reading, floor, p.now));
+    if let Some((to, listed, why, resting_note)) = ready {
         known.retain(|(id, _)| *id != to.id);
         let known: Vec<Reading> = known.into_iter().map(|(_, r)| r).collect();
-        match floor_move(p, o, at, to, &known, listed.as_ref(), &why, &mut lines) {
+        if let Some(note) = resting_note {
+            lines.push(format!("agy {seat}: {}: {note}", to.name));
+        }
+        match floor_move(p, o, records, at, to, &known, listed.as_ref(), &why, &mut lines) {
             FloorMove::Asked => return lines,
             FloorMove::Held => {}
             FloorMove::Owed => cut = Some(super::drain::Cause {
@@ -1196,7 +1732,7 @@ that stops this process", at.on.name, pct(at.reading), to.name),
             }
         }
     }
-    if cut.is_none() {
+    if cut.is_none() && !unread.is_empty() {
         lines.push(format!("agy {seat}: {}. UNKNOWN is not full: no move is lined up, and its lanes are not cut for it", unread.join("; ")));
     }
     lines.extend(super::drain::judge(p, "agy", seat, cut));
@@ -1218,13 +1754,23 @@ enum FloorMove {
 /// Select and read `to` at once, whatever the seat does (a running agy keeps the login it started on), and move the seat
 /// there if it is at rest. A login selected already is read again only for the move itself.
 #[allow(clippy::too_many_arguments)]
-fn floor_move(p: &mut Pass, o: &Orca, at: &Floored, to: &OrcaAccount, known: &[Reading], listed: Option<&Reading>, why: &str, lines: &mut Vec<String>) -> FloorMove {
+fn floor_move(
+    p: &mut Pass,
+    o: &Orca,
+    records: &[(String, Value)],
+    at: &Floored,
+    to: &OrcaAccount,
+    known: &[Reading],
+    listed: Option<&Reading>,
+    why: &str,
+    lines: &mut Vec<String>,
+) -> FloorMove {
     let seat = at.seat;
     if super::resting(&p.root, seat, p.now) {
         lines.push(format!("agy {seat}: {}: {why}; the seat rests or is archived, so nothing is selected for it", to.name));
         return FloorMove::Held;
     }
-    if let Some(no) = o.refuses(p, at.home, at.rec, at.session, at.reading) {
+    if let Some(no) = o.refuses(p, at.home, at.rec, at.session, at.reading, at.bucket, &at.on.id) {
         lines.push(format!("agy {seat}: move to {} REFUSED: {no}; nothing selected", to.name));
         return FloorMove::Held;
     }
@@ -1250,7 +1796,7 @@ fn floor_move(p: &mut Pass, o: &Orca, at: &Floored, to: &OrcaAccount, known: &[R
         return FloorMove::Owed;
     }
     let binary = binary_of(at.rec["agent_cmd"].as_str().unwrap_or_default()).unwrap_or_default();
-    let onto = match o.take(p, seat, &binary, to, known, listed) {
+    let onto = match o.take(p, seat, &binary, to, known, listed, at.bucket, records) {
         Ok((r, said)) => {
             lines.push(said);
             r
@@ -1316,24 +1862,21 @@ fn still_pending(p: &mut Pass, seat: &str, held: Value, name: &str, home: &Accou
     format!("agy {seat}: RED: recovery onto {name} still pending after a queued stop; no recipe change or restart without switch custody")
 }
 
-/// Cached reading for `acct` from `.state/agy-usage.json` when the record and row are fresh
-/// (`0 <= now - at <= autoswitch.agy_usage_max_age_s`), carry no error `why`, match the configured
-/// weekly bucket, and hold a valid `remaining` fraction.
-pub(super) fn cached_reading(p: &Pass, acct: &str) -> Option<(Reading, f64)> {
+/// Cached reading for `acct` and `bucket` from `.state/agy-usage.json` when the record and row are fresh
+/// (`0 <= now - at <= autoswitch.agy_usage_max_age_s`), carry no error `why`, match `bucket` (via `agymeter::bucket_doc`),
+/// and hold a valid `remaining` fraction. For `"3p-weekly"`, enriches `five_hour` from sibling `"3p-5h"` when omitted.
+pub(super) fn cached_reading(p: &Pass, acct: &str, bucket: &str) -> Option<(Reading, f64)> {
     let max_age = p.num("autoswitch.agy_usage_max_age_s");
     if !max_age.is_finite() || max_age < 0.0 {
         return None;
     }
     let doc = crate::agymeter::load(&p.root, &p.s).ok().flatten()?;
-    let bucket = p.s.text("autoswitch.agy_weekly_bucket");
-    if doc["bucket"].as_str().is_some_and(|b| b != bucket) {
-        return None;
-    }
-    let at = doc["at"].as_f64().filter(|f| f.is_finite())?;
+    let sub = crate::agymeter::bucket_doc(&doc, bucket)?;
+    let at = sub["at"].as_f64().filter(|f| f.is_finite())?;
     if !(0.0..=max_age).contains(&(p.now - at)) {
         return None;
     }
-    let row = doc["accounts"]
+    let row = sub["accounts"]
         .as_array()?
         .iter()
         .find(|r| r["name"].as_str() == Some(acct))?;
@@ -1341,14 +1884,27 @@ pub(super) fn cached_reading(p: &Pass, acct: &str) -> Option<(Reading, f64)> {
     if row["why"].as_str().is_some_and(|w| !w.is_empty()) || row["source"].as_str().is_some_and(crate::agymeter::is_shared_home) {
         return None;
     }
-    let read_at = crate::agymeter::read_at(row, &doc)?;
+    let read_at = crate::agymeter::read_at(row, sub)?;
     if !(0.0..=max_age).contains(&(p.now - read_at)) {
         return None;
     }
     let rem = row["remaining"].as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f))?;
     let resets_at = row["resets_at"].as_f64().filter(|f| f.is_finite());
-    let five_hour = row["five_hour"].as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f));
-    let session_resets_at = row["five_resets_at"].as_f64().filter(|f| f.is_finite());
+    let mut five_hour = row["five_hour"].as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f));
+    let mut session_resets_at = row["five_resets_at"].as_f64().filter(|f| f.is_finite());
+    if five_hour.is_none() && bucket == crate::agymeter::THIRD_PARTY_WEEKLY_BUCKET {
+        if let Some(five_sub) = crate::agymeter::bucket_doc(&doc, crate::agymeter::THIRD_PARTY_FIVE_HOUR_BUCKET) {
+            if let Some(frow) = five_sub["accounts"].as_array().and_then(|a| a.iter().find(|r| r["name"].as_str() == Some(acct))) {
+                if frow["why"].as_str().is_none_or(str::is_empty)
+                    && !frow["source"].as_str().is_some_and(crate::agymeter::is_shared_home)
+                    && crate::agymeter::read_at(frow, five_sub).is_some_and(|t| (0.0..=max_age).contains(&(p.now - t)))
+                {
+                    five_hour = frow["remaining"].as_f64().filter(|f| f.is_finite() && (0.0..=1.0).contains(f));
+                    session_resets_at = session_resets_at.or_else(|| frow["resets_at"].as_f64().filter(|f| f.is_finite()));
+                }
+            }
+        }
+    }
     Some((Reading {
         percent: Some(100.0 * (1.0 - rem)),
         remaining: Some(rem),
@@ -1362,27 +1918,33 @@ pub(super) fn cached_reading(p: &Pass, acct: &str) -> Option<(Reading, f64)> {
 /// What stands in for a read of `home` that failed: the newest reading inside autoswitch.agy_usage_max_age_s that
 /// the usage meter's record or the pane host's listing holds of the account of its name. Never a proof of which
 /// login a home holds: that stays a read of it.
-fn held_reading(p: &Pass, host: Option<&Orca>, home: &str) -> Option<(Reading, f64)> {
+fn held_reading(p: &Pass, host: Option<&Orca>, home: &str, bucket: &str) -> Option<(Reading, f64)> {
     let record = crate::agymeter::load(&p.root, &p.s).ok().flatten();
-    let carried = record.as_ref().and_then(|d| d["accounts"].as_array()).into_iter().flatten()
+    let carried = record
+        .as_ref()
+        .and_then(|d| crate::agymeter::bucket_doc(d, bucket))
+        .and_then(|d| d["accounts"].as_array())
+        .into_iter()
+        .flatten()
         .any(|r| r["name"] == home && r["source"].as_str().is_some_and(crate::agymeter::is_shared_home));
     if carried {
         return None;
     }
     let hosted = host.and_then(|o| {
         let a = o.listing.accounts.iter().find(|a| a.name == home)?;
-        let at = o.listing.readings.get(&a.id)?.as_ref().ok()?.updated_at?;
-        orca_reading(p, o, a).ok().map(|r| (r, at))
+        let at = o.listing_for(bucket).0?.readings.get(&a.id)?.as_ref().ok()?.updated_at?;
+        orca_reading(p, o, a, bucket).ok().map(|r| (r, at))
     });
-    cached_reading(p, home).into_iter().chain(hosted).max_by(|a, b| a.1.total_cmp(&b.1))
+    cached_reading(p, home, bucket).into_iter().chain(hosted).max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-fn refused_reading(p: &Pass, seat: &str, rec: &Value, home: &str) -> Option<Reading> {
+fn refused_reading(p: &Pass, seat: &str, rec: &Value, home: &str, bucket: &str) -> Option<Reading> {
     if !p.agy_wall(seat, rec).0 || !matches!(p.seams.working(seat), Ok(None)) {
         return None;
     }
     let doc = crate::agymeter::load(&p.root, &p.s).ok().flatten()?;
-    let row = doc["accounts"].as_array()?.iter()
+    let sub = crate::agymeter::bucket_doc(&doc, bucket)?;
+    let row = sub["accounts"].as_array()?.iter()
         .find(|r| r["name"] == home && !r["source"].as_str().is_some_and(crate::agymeter::is_shared_home))?;
     let resets_at = row["resets_at"].as_f64().filter(|at| *at > p.now)?;
     Some(Reading { percent: Some(100.0), remaining: Some(0.0), resets_at: Some(resets_at), ..Reading::default() })
@@ -1397,7 +1959,7 @@ fn held_note(p: &Pass, why: &str, at: f64) -> String {
 /// bound and the one-line way of the unread Claude accounts. A held reading does not end the stretch: a move is proved by
 /// a read.
 fn tell_unread(p: &mut Pass) -> Vec<String> {
-    let bound = p.s.number("usageread.stale_alarm_s").unwrap_or(2700.0);
+    let bound = 2700.0_f64;
     let mut doc = p.get("agy_unread").as_object().cloned().unwrap_or_default();
     let mut lines = Vec::new();
     for (seat, e) in doc.iter_mut() {
@@ -1436,10 +1998,12 @@ fn seat_pass(p: &mut Pass, accts: &[Account], seat: &str, rec: &Value) -> Vec<St
     }
     let Live { account: running, session: live_session, why: live_why, root: live_root } = live;
     let session = live_session.clone().or_else(|| rec["session"].as_str().map(str::to_owned)).unwrap_or_default();
+    let bucket = seat_bucket(&p.s, rec);
+    let wlabel = week_label(&bucket);
     let on = Side::of(&active);
     // The seat stands at no wall: the choice between the homes, else the pace of the login it stays on.
     let stands = |p: &mut Pass, reading: &Reading| {
-        let at = pick::Seat { name: seat, rec, binary: &binary, session: &session, runs: running.as_ref() == Some(&active), on: &on, reading };
+        let at = pick::Seat { name: seat, rec, binary: &binary, bucket: &bucket, session: &session, runs: running.as_ref() == Some(&active), on: &on, reading };
         let mut picked = pick::pick(p, accts, &at, true, &|_, a, _| (a.name.clone(), a.name.clone()));
         if !picked.acted {
             picked.lines.extend(pace_named(p, seat, &active.name, None, Some(&own_of(&active.name, reading, p.num("autoswitch.agy_weekly_floor")))));
@@ -1486,32 +2050,51 @@ fleet 0.1 does not carry: relaunch it by hand; old pane left alone", active.name
         (walled, hit, hit_why)
     };
     let mut cached_wall = None;
-    if let Some(cached) = cached_reading(p, &active.name).map(|c| c.0).filter(|r| left(r) > floor) {
+    if let Some(cached) = cached_reading(p, &active.name, &bucket).map(|c| c.0).filter(|r| left(r) > floor) {
         p.note_read(seat, &active.name, None);
+        let gauge = format!(
+            "agy {seat} on {}: {wlabel} {} left, resets {} (5h {})",
+            active.name,
+            pct(&cached),
+            rule::short(cached.resets_at),
+            cached.session_percent.map_or("?".into(), |s| format!("{:.0}%", 100.0 - s))
+        );
+        if let Some((rest_hold, is_pace)) = standing_rest_hold(p, seat) {
+            let mut lines = vec![format!("{gauge} -> {rest_hold}")];
+            if is_pace || !p.agy_wall(seat, rec).0 {
+                lines.extend(pace_named(p, seat, &active.name, None, Some(&own_of(&active.name, &cached, floor))));
+            }
+            return lines;
+        }
         let (walled, hit, hit_why) = wall_check(p);
         if !hit {
-            let gauge = format!(
-                "agy {seat} on {}: weekly {} left, resets {} (5h {})",
-                active.name,
-                pct(&cached),
-                rule::short(cached.resets_at),
-                cached.session_percent.map_or("?".into(), |s| format!("{:.0}%", 100.0 - s))
-            );
             let mut lines = vec![format!("{gauge} -> hold{}", if walled { format!(" ({hit_why})") } else { String::new() })];
             lines.extend(stands(p, &cached));
             return lines;
         }
         cached_wall = Some((walled, hit, hit_why));
     }
-    let (reading, stood_in) = match p.own_read(seat, accts, &active, &binary) {
+    let (reading, stood_in) = match p.own_read(seat, accts, &active, &binary, &bucket) {
         Ok(r) => (r, String::new()),
-        Err(e) => match held_reading(p, None, &active.name) {
+        Err(e) => match held_reading(p, None, &active.name, &bucket) {
             Some((r, at)) => (r, held_note(p, &e, at)),
-            None => return vec![format!("agy {seat} on {}: weekly UNKNOWN ({e}): nothing switched or rested", active.name)],
+            None => {
+                if let Some((rest_hold, _)) = standing_rest_hold(p, seat) {
+                    return vec![format!("agy {seat} on {}: {rest_hold}", active.name)];
+                }
+                return vec![format!("agy {seat} on {}: {wlabel} UNKNOWN ({e}): nothing switched or rested", active.name)];
+            }
         },
     };
-    let gauge = format!("agy {seat} on {}: weekly {} left, resets {} (5h {}){stood_in}", active.name, pct(&reading), rule::short(reading.resets_at),
+    let gauge = format!("agy {seat} on {}: {wlabel} {} left, resets {} (5h {}){stood_in}", active.name, pct(&reading), rule::short(reading.resets_at),
                         reading.session_percent.map_or("?".into(), |s| format!("{:.0}%", 100.0 - s)));
+    if let Some((rest_hold, is_pace)) = standing_rest_hold(p, seat) {
+        let mut lines = vec![format!("{gauge} -> {rest_hold}")];
+        if left(&reading) > floor && (is_pace || !p.agy_wall(seat, rec).0) {
+            lines.extend(pace_named(p, seat, &active.name, None, Some(&own_of(&active.name, &reading, floor))));
+        }
+        return lines;
+    }
     let (walled, hit, hit_why) = cached_wall.unwrap_or_else(|| wall_check(p));
     let mut lines = if left(&reading) > floor {
         if !hit {
@@ -1538,7 +2121,7 @@ reset: it moves as at the floor")],
         vec![format!("{gauge} -> WALLED at the floor (autoswitch.agy_weekly_floor {}; {hit_why})", rule::g(floor))]
     };
     let reset_s = p.s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
-    let frac = p.s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02);
+    let frac = crate::agymeter::AGY_SAME_ACCOUNT_FRACTION;
     let active_ident = crate::agymeter::identity_from_reading(&reading, None);
     let mut same_group = vec![active.name.clone()];
     let stranded = five_hour_spent(&reading) == Some(true);
@@ -1546,7 +2129,7 @@ reset: it moves as at the floor")],
     let mut seen: Vec<(Account, Result<Reading, String>)> = Vec::new();
     let mut target = None;
     for a in accts.iter().filter(|a| a.name != active.name) {
-        let got = p.agy_usage(accts, a, &binary);
+        let got = p.agy_usage(accts, a, &binary, &bucket);
         let is_same = active_ident.as_ref().zip(
             got.as_ref().ok().and_then(|r| crate::agymeter::identity_from_reading(r, None))
         ).is_some_and(|(l, r)| crate::agymeter::same_login(l, &r, reset_s, frac));
@@ -1566,7 +2149,7 @@ reset: it moves as at the floor")],
     }
     let unmeasured = seen.iter().position(|(_, g)| g.as_ref().is_ok_and(|r| left(r) > floor && roomier(r) && five_hour_spent(r).is_none()));
     for (a, got) in &seen {
-        lines.push(format!("  {}: {}", a.name, got.as_ref().map_or_else(|e| format!("UNKNOWN ({e})"), |r| format!("weekly {} left, resets {} (5h {})", pct(r),
+        lines.push(format!("  {}: {}", a.name, got.as_ref().map_or_else(|e| format!("UNKNOWN ({e})"), |r| format!("{wlabel} {} left, resets {} (5h {})", pct(r),
             rule::short(r.resets_at), r.session_percent.map_or("UNKNOWN".into(), |s| format!("{:.0}%", 100.0 - s))))));
     }
     if let Some(i) = target {

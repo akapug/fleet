@@ -47,6 +47,7 @@ const FOLLOW_GRAMMAR: Grammar<'static> = Grammar {
         switch_flag("--now", Repeat::Reject),
         val_flag("--rollback", Repeat::Reject),
         val_flag("--channel", Repeat::Reject),
+        switch_flag("--json", Repeat::Reject),
     ],
     positionals: Positionals::Intermixed,
     unknown: UnknownOption::Reject,
@@ -304,8 +305,9 @@ fn parse_follow(args: &[String], channel: &str) -> Result<ParsedReleaseCommand, 
         ));
     }
 
+    let json = has_flag(&parsed, "--json");
     match pos.as_slice() {
-        [] | ["status"] => Ok(if follower { ParsedReleaseCommand::FollowerStatus } else { ParsedReleaseCommand::FollowStatus }),
+        [] | ["status"] => Ok(if json || follower { ParsedReleaseCommand::FollowerStatus } else { ParsedReleaseCommand::FollowStatus }),
         _ => Err(ReleaseError::Usage(USAGE.to_owned())),
     }
 }

@@ -1,8 +1,6 @@
 package fabd
 
 import (
-	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -13,20 +11,21 @@ func LandingProject(project string) bool {
 	if project == "" {
 		return false
 	}
-	dir, err := envhome.GlobalDir()
-	if err != nil {
-		return false
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	home, err := envhome.FleetHome()
 	if err != nil {
 		return false
 	}
 	var doc map[string]any
-	if json.Unmarshal(raw, &doc) != nil {
+	if readJSONFile(filepath.Join(home, routeGlobalDir, "settings.json"), &doc) != nil {
 		return false
 	}
 	names := func(key string, row bool) bool {
-		list, _ := doc[key].([]any)
+		list, ok := doc[key].([]any)
+		if !ok {
+			if merged, isDelta := resolveWordsDelta(nil, doc[key]); isDelta {
+				list = merged
+			}
+		}
 		for _, v := range list {
 			word, _ := v.(string)
 			if row {

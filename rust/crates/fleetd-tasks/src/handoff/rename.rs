@@ -36,6 +36,7 @@ fn claim(row: &Row) -> Result<Option<String>, String> {
 }
 
 /// The front proves the rename and validates both names. This is not a task verb.
+/// native-only: with the routed rows beside it
 pub fn plan_seat_rename(t: &Tasks, old: &str, new: &str) -> Result<SeatRenamePlan, String> {
     if old.eq_ignore_ascii_case(new) || [old, new].iter().any(|n| n.is_empty() || n.contains(char::is_whitespace) || *n == "-" || n.eq_ignore_ascii_case("unowned")) {
         return Err("seat rename requires two distinct seat names".into());

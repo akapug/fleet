@@ -69,6 +69,8 @@ fn removed(path: &Path) -> bool {
     })
 }
 
+const GC_SEAT: &str = "gcloop";
+
 /// Take off the registry each row whose folder is gone, through the registry's own door (`fleet projects forget`, which
 /// archives the row; `fleet projects restore NAME` brings it back). `before` are the rows the last pass skipped, as the
 /// status names them: a row goes on the second pass that finds it gone, so a folder being moved is never forgotten.
@@ -81,13 +83,23 @@ pub fn forget_gone(repos: &Repos, global: &Path, fab_global: &Path, before: &[St
         }
         let (projection, authored) = (global.join("registry.json"), fab_global.join("registry-authored.json"));
         let projection = fleetd_infra::fs::shared_target(&projection).unwrap_or(projection);
+        // The homes the rights ask reads: the fleet's own, and the folder beside it whose `_global` holds the settings
+        // fold the box's routing is read from (the same `fab_home` the front's forget passes).
+        let (_, fleet_home, _) = crate::estate_roots(global);
+        let fab_home = fab_global.parent().unwrap_or(fab_global);
         match registry_write::forget(&projection, &authored, name, true, std::time::Duration::from_secs(5)) {
             Ok(_) => {
                 out.acts.push(json!(["forget-project", name]));
                 out.lines.push(format!("worktree-gc: {name} left the project list: {path} is gone (`fleet projects restore {name} --apply` brings the row back)"));
+                out.lines.push(format!("worktree-gc: {}", crate::member_rights::member_rights_took_back(&fleet_home, fab_home, name, GC_SEAT)));
             }
-            // Forgotten already; the hourly publish has not rebuilt the list yet.
-            Err(registry_write::Refusal::Unchanged(_)) => {}
+            // Forgotten already; the hourly publish has not rebuilt the list yet. The rights its first test gave at
+            // fabd are asked again here: a pass whose forget archived the row but whose ask could not reach fabd
+            // (Ok(None) or Err) would otherwise leave them standing for good, and the ask is harmless twice — it
+            // answers 0 when there is nothing left to take back.
+            Err(registry_write::Refusal::Unchanged(_)) => {
+                out.lines.push(format!("worktree-gc: {}", crate::member_rights::member_rights_took_back(&fleet_home, fab_home, name, GC_SEAT)));
+            }
             Err(e) => {
                 out.errors += 1;
                 out.refusals.push(json!({"path": path, "reason": format!("{name} stays on the project list: {e}")}));
@@ -141,7 +153,7 @@ impl Repos {
     }
 }
 
-pub fn repos(settings: &Settings, global: &Path, fab_global: &Path) -> Result<Repos, String> {
+pub fn repos(_settings: &Settings, global: &Path, fab_global: &Path) -> Result<Repos, String> {
     let mut projects = projects(global, fab_global)?;
     // A row its author retired, whose folder is gone, is history the registry keeps: nothing walks it.
     let authored = authored_retired(fab_global);
@@ -156,17 +168,7 @@ pub fn repos(settings: &Settings, global: &Path, fab_global: &Path) -> Result<Re
             }
         }
     }
-    let selected: std::collections::BTreeSet<String> = settings.words("gcloop.repos").iter()
-        .map(|p| crate::gc_retain::expand_user(p).to_string_lossy().into_owned()).collect();
-    let chosen: Vec<PathBuf> = if selected.is_empty() {
-        roots.iter().map(PathBuf::from).collect()
-    } else {
-        let known: std::collections::BTreeSet<&String> = roots.iter().chain(unprov.iter().map(|r| &r.1)).collect();
-        if selected.iter().any(|s| !known.contains(s)) {
-            return Err("OSError: gcloop.repos names an unregistered repository".into());
-        }
-        selected.intersection(&roots).map(PathBuf::from).collect()
-    };
+    let chosen: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
     Ok(Repos { roots: chosen, unprovable: unprov })
 }
 

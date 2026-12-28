@@ -63,7 +63,10 @@ fn attempt(id: &str, job: &str, state: JobState) -> AttemptRecord {
     }
 }
 
-fn rig(tag: &str, jobs: Vec<JobRecord>) -> Rig {
+fn rig(tag: &str, jobs: Vec<JobRecord>) -> Rig { rig_holding(tag, jobs, round_share::LOCK_HOLD_MAX_MS) }
+
+/// A rig whose placement pass holds the store `hold_ms` at most before it lets go.
+fn rig_holding(tag: &str, jobs: Vec<JobRecord>, hold_ms: u64) -> Rig {
     let mut snap = StoreSnapshot::new("dom", 1, "inst".into());
     snap.audit_head_hash = ZERO_HASH.to_owned();
     let mut node = make_node("n", 16);
@@ -78,7 +81,7 @@ fn rig(tag: &str, jobs: Vec<JobRecord>) -> Rig {
     let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore::new(snap, Arc::clone(&fail_commit)))));
     let run = Arc::new(Gated::default());
     let mut cfg = test_config(tag);
-    cfg.job_silence_s = 1;
+    (cfg.job_silence_s, cfg.lock_hold_max_ms) = (1, hold_ms);
     cfg.client_keep_kinds = Vec::new();
     let mut engine = JobEngine::new(cfg, Arc::clone(&store), Arc::clone(&run) as Arc<dyn Executor>);
     engine.started_at_ms = 1_000;
@@ -302,13 +305,8 @@ fn a_pass_the_store_refused_between_two_jobs_leaves_no_claim() {
         j.extra.insert("memory_need_bytes".into(), json!(8u64 << 30));
         j
     });
-    let r = rig("pass-refused", waiting.into());
-    {
-        // The pass lets go of the store after each job, and writes what it placed first.
-        let mut guard = r.store.lock().unwrap();
-        guard.snapshot_mut().settings.insert(round_share::LOCK_HOLD_MAX.into(), json!(0));
-        guard.commit().unwrap();
-    }
+    // The pass lets go of the store after each job, and writes what it placed first.
+    let r = rig_holding("pass-refused", waiting.into(), 0);
     r.fail_commit.store(true, Ordering::SeqCst);
     r.engine.dispatch_queued().expect_err("the store refused the first job's placement");
     assert_eq!(["first", "second"].map(|id| r.job(id).unwrap().state), [JobState::Accepted; 2]);

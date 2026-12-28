@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/fabd"
 )
 
 func TestResourceMeterUsesServerProjectionAndCheckIsNotVacuous(t *testing.T) {
@@ -43,7 +45,7 @@ func TestResourceMeterUsesServerProjectionAndCheckIsNotVacuous(t *testing.T) {
 }
 
 func TestOldServerMeterIsUnknownNotGreen(t *testing.T) {
-	if meterExit(nil, true) != 3 || meterExit(nil, false) != 0 {
+	if fabd.MeterExit(nil, true) != 3 || fabd.MeterExit(nil, false) != 0 {
 		t.Fatal("missing measurements became green or broke old reads")
 	}
 	setupEnv(t, func(_ string, _ map[string]any) map[string]any {

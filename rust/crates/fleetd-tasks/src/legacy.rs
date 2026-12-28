@@ -1,4 +1,4 @@
-//! A row past `tasks.archive_trigger_pct` has its oldest comments archived before the append (crate::archive, applied in
+//! A row past `archive::TRIGGER_PCT` has its oldest comments archived before the append (crate::archive, applied in
 //! `Tasks::legacy_amend`), as on the native path.
 //!
 //! Auto-meld prepare and post-commit reconciliation (`crate::automeld`) run on legacy claim, handoff and update writes
@@ -189,8 +189,8 @@ pub(crate) struct Write {
     /// The rank the door mints into this write's `observed` record (the sig-v2 epistemic-rank port): `told` for
     /// the CLI door, `measured` for an in-process machine write. Set by the caller, never read from the request.
     pub(crate) observed_rank: &'static str,
-    /// The lead's close ends a pending proposal, which is the check a hold asks for (`close::Decision::confirms`).
-    pub(crate) confirms: bool,
+    /// Nothing is left for a hold to ask (`close::Decision::checked`).
+    pub(crate) checked: bool,
     pub(crate) helper: Option<String>,
     /// What a close on the project lead's word over a row that names no path is proved on: the one honest line, kept
     /// on the row as `closed_on_word` and said in the answer. Set inside the write, which is where the row's own
@@ -256,18 +256,18 @@ impl Write {
             until: None,
             was: None,
             observed_rank: "told",
-            confirms: false,
+            checked: false,
             helper: None,
             not_closed: false,
         })
     }
 
     /// The amended snapshot of `prev`, the row `ledger` holds now, or None when the write would change nothing.
-    pub(crate) fn change(&mut self, prev: &Row, ledger: &std::path::Path) -> Result<Option<Row>, String> {
+    pub(crate) fn change(&mut self, prev: &Row, ledger: &std::path::Path, root: &std::path::Path, st: &crate::settings::Settings) -> Result<Option<Row>, String> {
         let (id, by, now) = (self.id.clone(), self.by.clone(), self.now);
         let status = prev.get("status").map_or("None".into(), plain);
         if self.verb == "update" {
-            return Ok(self.updated(prev));
+            return self.updated(prev);
         }
         if self.verb == "claim" {
             if !open(prev) {
@@ -359,11 +359,12 @@ impl Write {
         // A routed row that names no path of its own closes on the project lead's word, and a machine proof of an unpathed
         // row does not exist: the row keeps the one honest line beside the close it just made. The routed ledger writes no
         // `closed_on_lead_word` of its own (only the native record does), so the caller tells this write that the close
-        // was on the lead's word; `confirms` is the same fact already carried here.
+        // was on the lead's word; `checked` carries that word here (a `met-by` close has no proof, so it cannot reach
+        // this).
         let on_word = self.closing
-            && self.confirms
+            && self.checked
             && self.proof.is_some()
-            && !crate::commitproof::has_close_scope(prev)
+            && !crate::commitproof::has_close_scope(root, st, prev, None, None)
             && self.verb == "close";
         if on_word {
             self.answered = Some(crate::commitproof::ON_YOUR_WORD.to_owned());
@@ -380,14 +381,14 @@ impl Write {
             return Err(format!("{} says only that the work is finished, and a close must say what was observed: name the path, the command, the count, the row or job id, or the quoted output that settles it (task/1117)", repr(&note)));
         }
         let mut labels: Vec<Value> = prev.get("labels").and_then(Value::as_array).cloned().unwrap_or_default();
-        let held = (self.verb == "close" && !self.qa.is_empty()).then(|| hold_why(prev, &note, self.fold.as_ref(), self.proof.is_some() || self.confirms)).flatten();
+        let held = (self.verb == "close" && !self.qa.is_empty()).then(|| hold_why(prev, &note, self.fold.as_ref(), self.proof.is_some() || self.checked)).flatten();
         if let Some(why) = held {
             self.not_closed = true;
             let asked = prev.get("qa_close").filter(|q| q.is_object());
             if labels.iter().any(|l| l.as_str() == Some(self.qa.as_str())) && asked.and_then(|a| a.get("reason")).and_then(Value::as_str) == Some(note.as_str()) {
                 return Ok(None);
             }
-            self.held = Some(format!("{id} is {}, NOT closed: {why}; record a check with fab task observed {id} --evidence TEXT --close{}", self.qa, super::verbs::owed_verdict_flags(prev)));
+            self.held = Some(format!("{id} is {}, not closed: {why}; record a check with fab task observed {id} --evidence {} --close{}", self.qa, fleetd_chat::meld::block::shlex_quote(&note), super::verbs::owed_verdict_flags(prev)));
             if !labels.iter().any(|l| l.as_str() == Some(self.qa.as_str())) {
                 labels.push(Value::from(self.qa.as_str()));
             }
@@ -437,10 +438,10 @@ impl Write {
         Ok(Some(row))
     }
 
-    fn updated(&mut self, prev: &Row) -> Option<Row> {
+    fn updated(&mut self, prev: &Row) -> Result<Option<Row>, String> {
         let (by, now, why) = (self.by.clone(), self.now, self.because.clone());
         if !self.ref_paths.is_empty() {
-            let (mut row, old) = crate::update::ref_fields(prev, &self.ref_paths)?;
+            let Some((mut row, old)) = crate::update::ref_fields(prev, &self.ref_paths)? else { return Ok(None) };
             let shown = |list: &[String]| if list.is_empty() { "none".to_owned() } else { list.join(", ") };
             row.insert(
                 "ref_correction".into(),
@@ -449,25 +450,25 @@ impl Write {
             row.insert("last_updated".into(), json!(now));
             row.insert("read_root".into(), Value::from(read_root(prev)));
             self.moved = Some(format!("ref {} -> {}", shown(&old), shown(&self.ref_paths)));
-            return Some(row);
+            return Ok(Some(row));
         }
         if let Some(target) = self.project.clone() {
-            let (mut row, _old) = crate::update::move_fields(prev, &target, &by, now, &why)?;
+            let Some((mut row, _old)) = crate::update::move_fields(prev, &target, &by, now, &why) else { return Ok(None) };
             row.insert("last_updated".into(), json!(now));
             row.insert("read_root".into(), Value::from(read_root(prev)));
             self.moved = Some(target);
-            return Some(row);
+            return Ok(Some(row));
         }
         if !self.add_labels.is_empty() || !self.remove_labels.is_empty() {
-            let (mut row, _note) = crate::update::label_fields(prev, &self.add_labels, &self.remove_labels, &by, now, &why)?;
+            let Some((mut row, _note)) = crate::update::label_fields(prev, &self.add_labels, &self.remove_labels, &by, now, &why) else { return Ok(None) };
             row.insert("last_updated".into(), json!(now));
             row.insert("read_root".into(), Value::from(read_root(prev)));
-            return Some(row);
+            return Ok(Some(row));
         }
         let rank = self.priority.clone().unwrap_or_default();
         let held = prev.get("priority_because").and_then(|h| h.get("because")).and_then(Value::as_str).unwrap_or("");
         if s(prev, "priority") == rank && (why.is_empty() || why == held) {
-            return None;
+            return Ok(None);
         }
         let mut row = derived(prev, now);
         row.insert("priority".into(), Value::from(rank));
@@ -476,7 +477,7 @@ impl Write {
         } else {
             row.insert("priority_because".into(), json!({"because": why, "by": by, "at": now}));
         }
-        Some(row)
+        Ok(Some(row))
     }
 
     /// What the write answers once its ledger took it, or did not need to (said as unchanged by the caller).

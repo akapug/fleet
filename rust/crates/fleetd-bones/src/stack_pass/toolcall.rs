@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Percent of the memory line a scope must hold for its stall to be that line's and not a slice's above it.
-const AT_LINE_PCT: u64 = 90;
+pub const AT_LINE_PCT: u64 = 90;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallSettings {
@@ -63,7 +63,8 @@ pub fn stalls(tools: &[ToolScopeReading], want: Option<u64>) -> BTreeMap<String,
         .collect()
 }
 
-fn full_pct(psi: &str) -> Option<f64> {
+/// The `full` stall percent of one `memory.pressure`: the higher of its `avg10=` and `avg60=`.
+pub fn full_pct(psi: &str) -> Option<f64> {
     let full = psi.lines().find_map(|l| l.strip_prefix("full "))?;
     let of = |key: &str| full.split_whitespace().find_map(|w| w.strip_prefix(key)?.parse::<f64>().ok());
     Some(of("avg10=")?.max(of("avg60=")?))

@@ -442,9 +442,7 @@ fn is_person_menu(body: &[(bool, &str)]) -> bool {
 pub fn unknown(screen: &str, max: usize, pages: &Pages, known: &[crate::cliprompt::Prompt]) -> Option<Unknown> {
     let plain: Vec<String> = screen.lines().map(crate::health::strip_ansi).collect();
     let clean = plain.join("\n");
-    let non_account: Vec<_> = known.iter().filter(|p| !pages.is_own_prompt(&p.text)).cloned().collect();
-    let look = crate::health::PaneSettings { prompts: non_account, ..Default::default() };
-    if crate::host::claude_box_live(&clean) || crate::health::pane_mark(&clean, &look).is_none_or(|(kind, _)| kind != "frozen") {
+    if crate::host::claude_box_live(&clean) {
         return None;
     }
     let lines: Vec<&str> = plain.iter().map(String::as_str).collect();
@@ -452,11 +450,16 @@ pub fn unknown(screen: &str, max: usize, pages: &Pages, known: &[crate::clipromp
     // The lowest edge with a cursor under it: a page may draw a rule over its footer too.
     let cursor = lines.iter().rposition(|l| row(l).0 && !row(l).1.is_empty())?;
     let edge = lines[..cursor].iter().rposition(|l| crate::host::page_edge(l))?;
-    let under = lines[edge + 1..].join("\n");
     let body: Vec<(bool, &str)> = lines[edge + 1..].iter().map(|l| row(l)).filter(|(cursor, text)| *cursor || !text.is_empty()).collect();
     if body.len() < 3 || body[0].0 || body.iter().filter(|(c, _)| *c).count() != 1 || is_person_menu(&body) {
         return None;
     }
+    let non_account: Vec<_> = known.iter().filter(|p| !pages.is_own_prompt(&p.text)).cloned().collect();
+    let look = crate::health::PaneSettings { prompts: non_account, ..Default::default() };
+    if crate::health::pane_mark(&clean, &look).is_none_or(|(kind, _)| kind != "frozen") {
+        return None;
+    }
+    let under = lines[edge + 1..].join("\n");
     // A known account page under the edge is `read()`'s to handle, not `unknown()`'s; a page quoted in scrollback above the
     // edge, or one whose options drifted so `read()` returns None, still reads here.
     if read(&under, body.len(), pages).is_some() || !body.iter().any(|(_, t)| account(t)) {

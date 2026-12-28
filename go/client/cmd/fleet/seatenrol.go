@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/ownkey"
 )
 
 // enrolDoorFile is the enrol door in a release.
@@ -28,7 +29,7 @@ var enrolRun = func(argv []string) error {
 // enrolArgv is the door's call for a seat with no key file of its own: nil for a seat that has one or a word that is no seat name,
 // and its words headed by a bare `fleetd` beside an error when the release has no door to run.
 func enrolArgv(release, global, seat string) ([]string, error) {
-	if !launchSeatName.MatchString(seat) || ownKey(global, seat) != "" {
+	if !ownkey.SeatName.MatchString(seat) || ownkey.Of(global, seat) != "" {
 		return nil, nil
 	}
 	words := []string{"tick", "seat_keys", "--seat", seat, "--enrol-only", "--apply"}

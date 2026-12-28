@@ -56,7 +56,6 @@ pub struct Sources {
     pub esteem: Option<Read<super::Read<super::EsteemReading>>>,
     pub lanes: Option<Read<Lanes>>,
     pub rooms: Option<Read<Rooms>>,
-    pub census: Option<Read<Census>>,
     pub settings_owed: Option<Read<SettingsOwed>>,
     pub default_off: Option<Read<DefaultOffCensus>>,
 }
@@ -88,6 +87,15 @@ pub struct LandPace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OverdueSwitch { pub product: String, pub key: String, pub why: String }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineOffSwitch {
+    pub project: String,
+    pub key: String,
+    pub since: i64,
+    pub why: Option<String>,
+    pub overdue: bool,
+}
+
 /// The default-off switch census over the shipped catalogs against live settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DefaultOffCensus {
@@ -97,6 +105,7 @@ pub struct DefaultOffCensus {
     /// The whole reading where they do not (a box that does not build fleet): a plain fact with no bar.
     pub plain: Option<String>,
     pub overdue: Vec<OverdueSwitch>,
+    pub engine: Vec<EngineOffSwitch>,
     pub source: String,
     /// Which tree the census read: the catalogs this binary shipped with.
     pub tree: String,
@@ -530,8 +539,28 @@ pub struct Rooms {
     pub unread: u64,
     pub oldest: Option<(String, f64)>,
     pub ok_at: Option<f64>,
+    /// The time the latest pass itself ran: the record's own clock, which stands even when the pass refused rooms.
+    pub ran_at: Option<f64>,
+    /// Rooms the latest pass collected, summed over the repositories it judged.
+    pub collected: u64,
+    /// The rooms the latest pass walked over the repositories it named.
+    pub walked: u64,
+    pub refused: Vec<(String, u64)>,
     pub failing: Option<String>,
     pub source: String,
+}
+
+impl Rooms {
+    /// When the latest pass worked, or None when none on record has. A pass that ran and collected rooms worked, and so
+    /// did one that had nothing to collect: the refusals it named are told beside it, not as a failed pass. A pass that
+    /// cannot run at all (no clock of its own, or one that collected nothing although rooms stood to take) did not work,
+    /// and its last fully-ok pass stands for it.
+    pub fn worked_at(&self) -> Option<f64> {
+        match self.ran_at {
+            Some(ran) if self.collected > 0 || self.walked == 0 => Some(ran),
+            _ => self.ok_at,
+        }
+    }
 }
 
 /// The work-gc step's record in `<global>/.state/gcloop.json`.
@@ -549,18 +578,30 @@ pub fn gc_rooms(global: PathBuf) -> Read<Rooms> {
             .filter_map(|r| Some((r.get("path")?.as_str()?.to_owned(), at - r.get("idle_s")?.as_f64()?)))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let ok = step.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let counts = step.get("counts").and_then(Value::as_object).map_or((0, 0), |rows| {
+            rows.values().fold((0, 0), |(collected, walked), row| {
+                let pick = |k: &str| row.get(k).and_then(Value::as_u64).unwrap_or(0);
+                (collected + pick("collected"), walked + pick("rooms"))
+            })
+        });
+        let mut refused: Vec<(String, u64)> = Vec::new();
+        for r in step.get("refusals").and_then(Value::as_array).into_iter().flatten() {
+            let reason = r.get("reason").and_then(Value::as_str).unwrap_or("no reason recorded").to_owned();
+            match refused.iter_mut().find(|(why, _)| *why == reason) {
+                Some((_, n)) => *n += 1,
+                None => refused.push((reason, 1)),
+            }
+        }
+        let ran_at = step.get("ran_at").or_else(|| step.get("last_pass")).and_then(Value::as_f64);
         Ok(Rooms {
             standing: n("rooms")?, bytes: n("bytes")?, unmeasured: n("unmeasured")?, unread: n("unread")?, oldest,
             ok_at: step.get("last_ok").and_then(Value::as_f64),
+            ran_at, collected: counts.0, walked: counts.1, refused,
             failing: (!ok).then(|| step.get("error").and_then(Value::as_str).unwrap_or("no reason recorded").chars().take(160).collect()),
             source: format!("{} steps.work-gc", path.display()),
         })
     })
 }
-
-/// The owed census cache: when it was taken, at which main, and its counts.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Census { pub finished: f64, pub stale_vs_main: bool, pub owed: Option<u64>, pub abandoned_lanes: Option<u64>, pub source: String }
 
 /// The layers' settings, read at each look and each page (settings.rs specs).
 #[derive(Clone, Debug, PartialEq)]
@@ -581,7 +622,6 @@ pub struct LayerSettings {
     /// pass that takes them last worked.
     pub landed_rooms_max: u64,
     pub gc_ok_max_h: f64,
-    pub census_max_age_h: f64,
     pub lane_refs: Vec<String>,
     /// `stack.fab.probe_cwd`: the registered checkout the `fab whoami` probe runs from; empty: the project
     /// `console.fabd_client_root` is bound to in the fleet registry.
@@ -594,6 +634,21 @@ pub struct LayerSettings {
     pub needs: super::NeedsSettings,
 }
 
+/// Seconds between fab/layers look passes (`stack.fab_look_s`).
+pub(crate) const FAB_LOOK_S: f64 = 60.0;
+/// Timeout in seconds for fab capacity queries (`stack.fab_timeout_s`).
+const FAB_TIMEOUT_S: f64 = 10.0;
+/// Maximum share of fab cores held by unbooked jobs (`stack.fab.held_cores_max_pct`).
+const FAB_HELD_CORES_MAX_PCT: f64 = 25.0;
+/// Hours without activity before a worktree counts as abandoned (`stack.work.abandoned_after_h`).
+const WORK_ABANDONED_AFTER_H: f64 = 24.0;
+/// Maximum allowed abandoned worktrees before flagging broken (`stack.work.abandoned_max`).
+const WORK_ABANDONED_MAX: u64 = 0;
+/// Maximum allowed landed worktrees still standing over a day (`stack.work.landed_rooms_max`).
+const WORK_LANDED_ROOMS_MAX: u64 = 0;
+/// Maximum hours since the last healthy worktree GC pass (`stack.work.gc_ok_max_h`).
+const WORK_GC_OK_MAX_H: f64 = 4.0;
+
 impl LayerSettings {
     pub fn read(values: &Map<String, Value>) -> Result<LayerSettings, String> {
         let num = |key: &str| value(values, key).map(|v| v.as_f64().unwrap_or_default());
@@ -601,24 +656,23 @@ impl LayerSettings {
             value(values, key).map(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default())
         };
         Ok(LayerSettings {
-            look_s: num("stack.fab_look_s")?,
-            fab_timeout_s: num("stack.fab_timeout_s")?,
+            look_s: FAB_LOOK_S,
+            fab_timeout_s: FAB_TIMEOUT_S,
             capacity_argv: words("stack.fab.capacity_argv")?,
             fab_off: fab_off(values),
-            held_cores_max_pct: num("stack.fab.held_cores_max_pct")?,
-            held_excludes_stated_bookings: value(values, "stack.fab.held_excludes_stated_bookings")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.fab.held_excludes_stated_bookings")),
-            idle_claimed_max_pct: num("stack.fab.idle_claimed_max_pct")?,
+            held_cores_max_pct: FAB_HELD_CORES_MAX_PCT,
+            held_excludes_stated_bookings: true,
+            idle_claimed_max_pct: 90.0,
             land_oldest_wait_max_min: num("stack.land.oldest_wait_max_min")?,
             land_p50_max_min: num("stack.land.p50_max_min")?,
-            abandoned_after_h: num("stack.work.abandoned_after_h")?,
-            abandoned_max: num("stack.work.abandoned_max")? as u64,
-            landed_rooms_max: num("stack.work.landed_rooms_max")? as u64,
-            gc_ok_max_h: num("stack.work.gc_ok_max_h")?,
-            census_max_age_h: num("stack.work.census_max_age_h")?,
-            lane_refs: words("stack.work.lane_refs")?,
+            abandoned_after_h: WORK_ABANDONED_AFTER_H,
+            abandoned_max: WORK_ABANDONED_MAX,
+            landed_rooms_max: WORK_LANDED_ROOMS_MAX,
+            gc_ok_max_h: WORK_GC_OK_MAX_H,
+            lane_refs: vec!["refs/remotes/origin/lane/".to_owned()],
             fab_probe_cwd: value(values, "stack.fab.probe_cwd")?.as_str().unwrap_or_default().trim().to_owned(),
-            fab_shell_probe: value(values, "stack.fab.shell_probe")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.fab.shell_probe")) && !fab_off(values),
-            fab_shell_seen_s: num("stack.fab.shell_seen_s")?,
+            fab_shell_probe: !fab_off(values),
+            fab_shell_seen_s: 600.0,
             needs: super::NeedsSettings::from_values(values),
         })
     }
@@ -670,7 +724,6 @@ pub struct LayerReads {
     pub esteem: Option<Taken<super::Read<super::EsteemReading>>>,
     pub lanes: Option<Taken<Lanes>>,
     pub rooms: Option<Taken<Rooms>>,
-    pub census: Option<Taken<Census>>,
     pub settings_owed: Option<Taken<SettingsOwed>>,
     pub default_off: Option<Taken<DefaultOffCensus>>,
     pub costs: Vec<SourceCost>,
@@ -695,7 +748,6 @@ pub struct Bound {
     pub esteem: bool,
     pub lanes: bool,
     pub rooms: bool,
-    pub census: bool,
     pub settings_owed: bool,
     pub default_off: bool,
 }
@@ -1077,7 +1129,7 @@ pub fn fab_layer(fab: &FabSettings, s: &LayerSettings, reads: &LayerReads, now: 
         return vec![StackItem::new("fab", LayerState::Ok, format!("not set up: {FAB_NEVER_SET_UP}"), "-")];
     }
     if !reads.bound.fab {
-        return fab_items(fab, None, None, Some("not read: no stack-fab source is bound on this front (fabd capacity.read every stack.fab_look_s)"), now);
+        return fab_items(fab, None, None, Some("not read: no stack-fab source is bound on this front (fabd capacity.read every 60s)"), now);
     }
     let Some(t) = &reads.fab else { return fab_items(fab, None, None, Some("no look yet"), now) };
     let Some((at, reply)) = &t.good else { return fab_items(fab, None, None, t.why.as_deref().or(Some("no reading yet")), now) };
@@ -1256,6 +1308,10 @@ impl LayerReads {
         self.debt_now(self.bound.default_off, &self.default_off, "default-off census", now)
     }
 
+    fn engine_overdue_now(&self) -> usize {
+        self.default_off.as_ref().and_then(|t| t.good.as_ref()).map_or(0, |c| c.1.engine.iter().filter(|o| o.overdue).count())
+    }
+
     /// The wake consumes exactly the same two readings as the work layer, never the unrelated lane census.
     pub(super) fn settings_counts(&self, now: f64) -> [Option<u64>; 2] {
         [self.owed_now(now).ok().map(|o| o.n), self.off_now(now).ok().map(|c| c.overdue.len() as u64)]
@@ -1322,7 +1378,7 @@ pub fn esteem_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<Stac
     }
 }
 
-/// The work layer: the work itself, abandoned lanes, the owed census and the two settings counts.
+/// The work layer: the work itself, abandoned lanes and the two settings counts.
 pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
     let lanes_bar = format!("<= {}", s.abandoned_max);
     let lanes = match fresh(reads.bound.lanes, &reads.lanes, "lane refs", s.max_age_s(), now) {
@@ -1345,32 +1401,27 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
     let rooms = match fresh(reads.bound.rooms, &reads.rooms, "landed rooms", s.max_age_s(), now) {
         Err(why) => unread("landed rooms", why, rooms_bar),
         Ok((_, r)) => {
-            let late = r.ok_at.is_none_or(|t| now - t > s.gc_ok_max_h * 3600.0);
+            let worked_at = r.worked_at();
+            let this_pass_worked = r.ran_at.is_some_and(|ran| worked_at == Some(ran));
+            let late = worked_at.is_none_or(|t| now - t > s.gc_ok_max_h * 3600.0);
             let gb = r.bytes as f64 / 1e9;
             let unmeasured = if r.unmeasured > 0 { format!(" + {} unmeasured", r.unmeasured) } else { String::new() };
             let unread = if r.unread > 0 { format!("; {} rooms did not answer", r.unread) } else { String::new() };
             let oldest = r.oldest.as_ref().map(|(p, t)| format!("; oldest {p} ({})", ago_words(now - t))).unwrap_or_default();
-            let worked = r.ok_at.map_or_else(|| "no pass on record has worked".to_owned(), |t| format!("last pass that worked {} ago", ago_words(now - t)));
-            let failing = r.failing.as_ref().map(|w| format!(", the latest failed: {w}")).unwrap_or_default();
+            let worked = worked_at.map_or_else(|| "no pass on record has worked".to_owned(), |t| format!("last pass that worked {} ago", ago_words(now - t)));
+            let did = if r.collected > 0 { format!(", {} collected", r.collected) } else { String::new() };
+            let refused = if r.refused.is_empty() { String::new() } else {
+                let named = r.refused.iter().map(|(why, n)| format!("{why} ({n})")).collect::<Vec<_>>().join(", ");
+                format!(", {} refused: {named}", r.refused.iter().map(|(_, n)| n).sum::<u64>())
+            };
+            // A pass that worked tells what it refused beside its worked line; only a pass that did not work at all is
+            // told as the latest failed.
+            let failing = r.failing.as_ref().filter(|_| !this_pass_worked).map(|w| format!(", the latest failed: {w}")).unwrap_or_default();
             StackItem::new(
                 "landed rooms", if r.standing > s.landed_rooms_max || late { LayerState::Broken } else { LayerState::Ok },
-                format!("{} landed rooms stand over a day, {gb:.1} GB{unmeasured}{oldest}{unread}; {worked}{failing}", r.standing),
+                format!("{} landed rooms stand over a day, {gb:.1} GB{unmeasured}{oldest}{unread}; {worked}{did}{refused}{failing}", r.standing),
                 rooms_bar,
             ).from_source(&r.source)
-        }
-    };
-    let census_bar = format!("taken within {}h", fmt_g(s.census_max_age_h));
-    let census = match fresh(reads.bound.census, &reads.census, "owed census", s.max_age_s(), now) {
-        Err(why) => unread("owed census", why, census_bar),
-        Ok((_, c)) => {
-            let count = |v: Option<u64>| v.map_or_else(|| "UNKNOWN".to_string(), |n| n.to_string());
-            let reading = format!("{} owed, {} abandoned lanes, taken {} ago{} (the census record)", count(c.owed), count(c.abandoned_lanes), ago_words(now - c.finished),
-                if c.stale_vs_main { " at an older main" } else { "" });
-            if now - c.finished > s.census_max_age_h * 3600.0 {
-                unread("owed census", format!("{reading}: older than its bar, so its counts are not this hour's"), census_bar).from_source(&c.source)
-            } else {
-                StackItem::new("owed census", LayerState::Ok, reading, census_bar).from_source(&c.source)
-            }
         }
     };
     let settings_owed = match reads.owed_now(now) {
@@ -1379,12 +1430,13 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
         Ok(o) => StackItem::new("settings owed", if o.n == 0 { LayerState::Ok } else { LayerState::Broken }, format!("{} owed ({})", o.n, tree_words(&o.tree)), "0 owed"),
     };
     const DEFAULT_OFF_NAMES_MAX: usize = 8;
+    let engine_overdue = reads.engine_overdue_now();
     let default_off = match reads.off_now(now) {
         Err(why) => unread("default-off switches", why, "0 overdue"),
         Ok(DefaultOffCensus { plain: Some(plain), source, tree, .. }) => {
             StackItem::new("default-off switches", LayerState::Ok, format!("{plain} ({source}; {})", tree_words(tree)), "-")
         }
-        Ok(c) if c.overdue.is_empty() => StackItem::new(
+        Ok(c) if c.overdue.is_empty() && engine_overdue == 0 => StackItem::new(
             "default-off switches",
             LayerState::Ok,
             format!("{} switches, none overdue; {} ({}; {})", c.switches, c.judged, c.source, tree_words(&c.tree)),
@@ -1400,10 +1452,32 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
             } else {
                 String::new()
             };
+            let engine_named = c.engine.iter().take(DEFAULT_OFF_NAMES_MAX)
+                .map(|o| format!(
+                    "{} {} (off since {}; {}{})",
+                    o.project,
+                    o.key,
+                    ago_words(now - o.since as f64),
+                    o.why.as_deref().unwrap_or("no reason"),
+                    if o.overdue { ", overdue" } else { "" },
+                ))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let engine_more = if c.engine.len() > DEFAULT_OFF_NAMES_MAX {
+                format!(" and {} more", c.engine.len() - DEFAULT_OFF_NAMES_MAX)
+            } else {
+                String::new()
+            };
+            let engine = if c.engine.is_empty() {
+                String::new()
+            } else {
+                format!("; engine: {engine_named}{engine_more}")
+            };
+            let overdue_n = c.overdue.len() + engine_overdue;
             StackItem::new(
                 "default-off switches",
                 LayerState::Broken,
-                format!("{} of {} overdue: {named}{more}; {} ({}, {})", c.overdue.len(), c.switches, c.judged, c.source, tree_words(&c.tree)),
+                format!("{} of {} overdue: {named}{more}{engine}; {} ({}, {})", overdue_n, c.switches, c.judged, c.source, tree_words(&c.tree)),
                 "0 overdue",
             )
         }
@@ -1412,7 +1486,6 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
         unread("the work", "not probed here: it rests on layers 1-9", "-"),
         lanes,
         rooms,
-        census,
         settings_owed,
         default_off,
         readiness::item(reads, now),
@@ -1430,7 +1503,7 @@ pub fn read_at(layer: &str, reads: &LayerReads) -> Option<f64> {
         "comms" => vec![at(&reads.comms)],
         "memory" => vec![at(&reads.memory), at(&reads.session_sizes)],
         "esteem" => vec![at(&reads.esteem)],
-        "work" => vec![at(&reads.lanes), at(&reads.rooms), at(&reads.census), at(&reads.settings_owed), at(&reads.default_off)],
+        "work" => vec![at(&reads.lanes), at(&reads.rooms), at(&reads.settings_owed), at(&reads.default_off)],
         _ => vec![],
     };
     ats.into_iter().flatten().reduce(f64::max)
@@ -1496,7 +1569,6 @@ impl Body for Look {
         let esteem = self.sources.esteem.as_ref().map(|f| timed(&mut costs, "esteem", || f(&s, at)));
         let lanes = self.sources.lanes.as_ref().map(|f| timed(&mut costs, "lanes", || f(&s, at)));
         let rooms = self.sources.rooms.as_ref().map(|f| timed(&mut costs, "rooms", || f(&s, at)));
-        let census = self.sources.census.as_ref().map(|f| timed(&mut costs, "census", || f(&s, at)));
         let settings_owed = self.sources.settings_owed.as_ref().map(|f| timed(&mut costs, "settings_owed", || f(&s, at)));
         let default_off = self.sources.default_off.as_ref().map(|f| timed(&mut costs, "default_off", || f(&s, at)));
         costs.sort_by(|a, b| b.cpu_ms.total_cmp(&a.cpu_ms));
@@ -1522,7 +1594,6 @@ impl Body for Look {
         if let Some(got) = esteem { l.esteem = Some(Taken::absorb(l.esteem.take(), at, got)); }
         if let Some(got) = lanes { l.lanes = Some(Taken::absorb(l.lanes.take(), at, got)); }
         if let Some(got) = rooms { l.rooms = Some(Taken::absorb(l.rooms.take(), at, got)); }
-        if let Some(got) = census { l.census = Some(Taken::absorb(l.census.take(), at, got)); }
         if let Some(got) = settings_owed { l.settings_owed = Some(Taken::absorb(l.settings_owed.take(), at, got)); }
         if let Some(got) = default_off { l.default_off = Some(Taken::absorb(l.default_off.take(), at, got)); }
         l.costs = costs;
@@ -1536,7 +1607,7 @@ impl Body for Look {
                 && v(&a.tokens) == v(&b.tokens) && v(&a.comms) == v(&b.comms)
                 && v(&a.memory) == v(&b.memory) && v(&a.session_sizes) == v(&b.session_sizes) && v(&a.seat_memory) == v(&b.seat_memory) && v(&a.esteem) == v(&b.esteem)
                 && v(&a.lanes) == v(&b.lanes) && v(&a.rooms) == v(&b.rooms)
-                && v(&a.census) == v(&b.census) && v(&a.settings_owed) == v(&b.settings_owed)
+                && v(&a.settings_owed) == v(&b.settings_owed)
                 && v(&a.default_off) == v(&b.default_off) && a.settings == b.settings
         };
         if same(&before, &hub.layers) { Outcome::Unchanged } else { Outcome::Changed }
@@ -1560,7 +1631,6 @@ pub fn mount(bones: &Bones, hub: &super::look::Held, sources: Sources) -> Result
         esteem: sources.esteem.is_some(),
         lanes: sources.lanes.is_some(),
         rooms: sources.rooms.is_some(),
-        census: sources.census.is_some(),
         settings_owed: sources.settings_owed.is_some(),
         default_off: sources.default_off.is_some(),
     };
@@ -1570,7 +1640,7 @@ pub fn mount(bones: &Bones, hub: &super::look::Held, sources: Sources) -> Result
         due_in: None,
         at_start: true,
         doc: "the stack's layers above the hub: fab capacity, how changes land, the live release against main, unanswered verbs, \
-              lanes and the owed census, each source the front binds"
+              and lanes, each source the front binds"
             .into(),
         body: Box::new(body),
     })

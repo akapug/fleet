@@ -383,6 +383,27 @@ case "$ACTION" in
     done | sort -t "$TAB" -k1,1n
     ;;
 
+  room)
+    vol_ok "$1" || { echo "$VOL_WHY" >&2; exit 1; }
+    df -Pk -- "$VR" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print "ROOM\t" $4}'
+    ;;
+
+  foreign)
+    SELF="$2"
+    vol_ok "$1" || { echo "$VOL_WHY" >&2; exit 1; }
+    for D in "$VR"/fab-out/*/*; do
+      ODIR=${D%/*}; OB=${ODIR##*/}; B=${D##*/}
+      [ "$OB" != "$SELF" ] && [ ! -L "$ODIR" ] && out_key_ok "$OB" && out_key_ok "$B" && cold_owned "$D" "$OB" "$B" || continue
+      [ ! -e "$D/.fab-keep" ] && [ ! -e "$D/.fab-gate-authority" ] || continue
+      MSHA=$(manifest_sha "$D") && MT=$(stat -c '%Y' -- "$D" 2>/dev/null) || continue
+      SZ=$(du -sb -- "$D" 2>/dev/null | awk '{print $1}')
+      DEV=$(stat -c '%d' -- "$D" 2>/dev/null) || continue
+      case "$SZ" in ''|*[!0-9]*) continue;; esac
+      JID=$(sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' "$D/.fabd-artifacts.json" 2>/dev/null | head -1)
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$MT" "$B" "$SZ" "$DEV" "$MSHA" "$JID" "$OB" "$ODIR"
+    done | sort -t "$TAB" -k1,1n
+    ;;
+
   copy_local)
     ATT="$1"; VOL="$2"; SRC_HOST="$3"; FLOOR_KIB="$4"; EXP_MSHA="$5"; NEED_KIB="$6"; CGRACE="${7:-3600}"
     OUT_WHY=
@@ -558,7 +579,7 @@ case "$ACTION" in
         echo "$DF_WHY" >&2; exit 1
       fi
     fi
-    printf 'OK\t%s\t%s\t%s\n' "$DEST_DEV" "$COLD_ROOT" "$EXP_MSHA"
+    printf 'OK\t%s\t%s\t%s\t%s\n' "$DEST_DEV" "$COLD_ROOT" "$EXP_MSHA" "$CREATED"
     ;;
 
   readback)

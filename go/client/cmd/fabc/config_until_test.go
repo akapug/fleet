@@ -71,4 +71,7 @@ func TestConfigSetRefusesWhatItDoesNotReadBeforeAnyCall(t *testing.T) {
 	if code, _, errout := captureLogCommand(t, "config", "--project", "proj_b"); code != 0 {
 		t.Errorf("a bare read with a project is a get: %d %q", code, errout)
 	}
+	if _, _, errout := captureLogCommand(t, "config", "get", "ci.target_slot_max_gb"); !strings.Contains(errout, "fleet settings get KEY") {
+		t.Errorf("the get refusal does not name the fleet settings call: %q", errout)
+	}
 }

@@ -32,7 +32,8 @@ pub const MODE_KEY: &str = "ship.mode_by_project";
 pub const CARVE_KEY: &str = "ship.carveouts_by_project";
 pub const DEFAULT_CARVE_KEY: &str = "ship.fast_carveouts";
 pub const HOURS_KEY: &str = "ship.fast_default_hours";
-pub const MAX_HOURS_KEY: &str = "ship.fast_hours_max";
+/// Maximum duration in hours allowed for `fleet ship mode set ... fast --hours N`.
+const FAST_HOURS_MAX: f64 = 8760.0;
 pub const FAIL_RC: i32 = 2;
 pub const LOCK: &str = "ship-mode.lock";
 const MODES: [&str; 2] = ["gated", "fast"];
@@ -298,10 +299,11 @@ pub fn set_mode(reader: &Reader<'_>, project: &str, mode: &str, because: Option<
     }
     let mut expires = None;
     if mode == "fast" {
-        let (hours, upper) = match (hours.map_or_else(|| reader.number(HOURS_KEY), Ok), reader.number(MAX_HOURS_KEY)) {
-            (Ok(h), Ok(u)) => (h, u),
-            (Err(why), _) | (_, Err(why)) => return refused(1, why),
+        let hours = match hours.map_or_else(|| reader.number(HOURS_KEY), Ok) {
+            Ok(h) => h,
+            Err(why) => return refused(1, why),
         };
+        let upper = FAST_HOURS_MAX;
         if !(hours.is_finite() && hours > 0.0 && hours <= upper) {
             return (2, vec![format!("{head}: --hours must be a positive number <= {}, not {}", upper as i64,
                                     val::repr_py(&Value::Float(hours)))]);

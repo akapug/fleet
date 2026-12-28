@@ -22,8 +22,8 @@ pub const VERSION: i64 = 1;
 pub const MAX_BYTES: u64 = 64 << 10;
 /// The setting bounding a take's life: the TTL a launch's reservation is pruned at.
 pub const TTL_KEY: &str = "subagent_cap.reservation_ttl_s";
-/// The setting that turns the reservation off (no take is made; the census alone decides, the old way).
-pub const ON_KEY: &str = "subagent_cap.reserve_lanes";
+/// Whether spawn lane reservations are active.
+pub const RESERVE_LANES_ENABLED: bool = true;
 /// The lock wait, the effects journal's own default.
 pub const LOCK_WAIT: Duration = Duration::from_millis(5_000);
 const LOCK_POLL: Duration = Duration::from_millis(5);

@@ -1,12 +1,6 @@
 package envhome
 
 
-import (
-	"fmt"
-	"os"
-	"strings"
-)
-
 // realpath runs on BOTH sides of the redirected comparison, so a
 // FLEET_HOME spelled as the default through a symlink is the same root,
 // not an isolation request.
@@ -73,45 +67,3 @@ func (r Resolver) ChatDir() (string, error) {
 
 // ChatDir is chat_dir() on the process environment.
 func ChatDir() (string, error) { return Process.ChatDir() }
-
-func (r Resolver) ChatDirReadonly() (string, error) {
-	p, _, err := r.SurfaceOrigin("CHAT_DIR", ChatSurfaceName, ChatDefaultDir, true)
-	return p, err
-}
-
-// ChatDirReadonly is chat_dir_readonly() on the process environment.
-func ChatDirReadonly() (string, error) { return Process.ChatDirReadonly() }
-
-func SurfaceRoot(path string, older ...string) (string, error) {
-	var present []string
-	for _, root := range append([]string{path}, older...) {
-		if _, err := os.Lstat(root); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return "", err
-		}
-		present = append(present, root)
-	}
-	seen := make(map[string]bool, len(present))
-	for _, p := range present {
-		rp, err := realpath(p)
-		if err != nil {
-			return "", err
-		}
-		seen[rp] = true
-	}
-	if len(seen) > 1 {
-		return "", fmt.Errorf("split fleet state roots: %s all exist; authority is UNKNOWN; refusing to merge",
-			strings.Join(present, " and "))
-	}
-	for _, p := range present {
-		if p == path {
-			return path, nil
-		}
-	}
-	if len(present) == 0 {
-		return path, nil
-	}
-	return present[0], nil
-}

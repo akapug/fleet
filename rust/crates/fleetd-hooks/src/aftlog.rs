@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::filecache::{hold_newest, touch, AppendLogCache, AppendProbe, FileStamp};
+use fleetd_infra::filecache::{hold_newest, touch, AppendLogCache, AppendProbe, FileStamp, StatCache};
 use fleetd_infra::fs::{
     fadvise_dontneed_range, open_no_follow, read_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions,
     COLD_FADVISE_BYTES,
@@ -30,8 +30,8 @@ use serde_json::{json, Map, Value};
 
 pub const EVERY_KEY: &str = "inject.aftlog_every_turns";
 pub const MODEL_KEY: &str = "inject.aftlog_model";
-pub const MAX_BYTES_KEY: &str = "inject.aftlog_max_bytes";
-pub const REPEAT_KEY: &str = "inject.aftlog_repeat_readings";
+const AFTLOG_MAX_BYTES: usize = 400;
+const AFTLOG_REPEAT_READINGS: usize = 3;
 /// Prompt prose on or off: the aftlog is injected guidance, so with it off nothing is read and nothing is said.
 pub const INJECT_KEY: &str = "inject.enabled";
 
@@ -40,7 +40,8 @@ pub fn active(settings: &BTreeMap<String, Value>) -> bool {
     let k = Knobs::from_settings(settings);
     settings.get(INJECT_KEY).and_then(Value::as_bool).unwrap_or(false) && k.every > 0 && !k.routes.is_empty()
 }
-pub const TAIL_KEY: &str = "inject.aftlog_tail_bytes";
+/// Tail bytes kept when reading an aftlog transcript.
+const AFTLOG_TAIL_BYTES: u64 = 48_000;
 /// The model the `router` route names when it names none: the one superfan's judge calls already name.
 const ROUTE_MODEL_KEY: &str = "superfan.model";
 
@@ -83,7 +84,7 @@ pub struct Knobs {
     pub router_model: String,
     pub max_bytes: usize,
     pub tail_bytes: u64,
-    /// Readings whose items are not said again (`inject.aftlog_repeat_readings`; 0 says every item).
+    /// Readings whose items are not said again (0 says every item).
     pub repeat: usize,
 }
 
@@ -102,9 +103,9 @@ impl Knobs {
             every: int(EVERY_KEY, 4),
             routes,
             router_model: text(ROUTE_MODEL_KEY),
-            max_bytes: int(MAX_BYTES_KEY, 400).clamp(64, 4096) as usize,
-            tail_bytes: int(TAIL_KEY, 48_000).clamp(4_096, 1 << 20),
-            repeat: int(REPEAT_KEY, 3).min(100) as usize,
+            max_bytes: AFTLOG_MAX_BYTES,
+            tail_bytes: AFTLOG_TAIL_BYTES,
+            repeat: AFTLOG_REPEAT_READINGS,
         }
     }
 }
@@ -588,11 +589,11 @@ const FOLLOW_CACHE_CAP: usize = 4;
 /// Bounded resident cache of per-ask meld-lane checks (bounded asks x bounded lanes per ask).
 const MELD_CACHE_MAX_ASKS: usize = 64;
 const MELD_CACHE_MAX_LANES_PER_ASK: usize = 1024;
-/// Bounded resident cache of shared per-lane normalized 1 MiB tails across asks so a new
-/// unanswered ask never re-reads all ~600 chat/DM lanes from disk (~40+ MiB/ask).
+/// Bounded resident cache of shared per-lane normalized 1 MiB tails across asks (10-min idle TTL).
 const MELD_LANE_CACHE_MAX_LANES: usize = 1024;
-const MELD_LANE_CACHE_MAX_BYTES: usize = 96 << 20;
+const MELD_LANE_CACHE_MAX_BYTES: usize = 48 << 20;
 const MELD_LANE_COMPACT_DEAD: usize = 64 << 10;
+const MELD_IDLE_TTL: Duration = fleetd_infra::filecache::DEFAULT_IDLE_TTL;
 
 /// What already answers an ask: a row of the ledger, a landing on main, or a meld, citing the ask's record id or its
 /// words. A reading says this beside the item that names the ask instead of calling it unstarted over it.
@@ -868,6 +869,7 @@ struct MeldLaneCheck {
 struct MeldAskEntry {
     key: (PathBuf, String),
     lanes: HashMap<PathBuf, MeldLaneCheck>,
+    last_access: Instant,
 }
 
 fn meld_ask_cache() -> &'static Mutex<Vec<MeldAskEntry>> {
@@ -875,10 +877,13 @@ fn meld_ask_cache() -> &'static Mutex<Vec<MeldAskEntry>> {
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+fn prune_meld_asks(held: &mut Vec<MeldAskEntry>, now: Instant) {
+    held.retain(|e| now.saturating_duration_since(e.last_access) < MELD_IDLE_TTL);
+}
+
 /// Shared per-lane normalized 1 MiB tail held across asks (bounded LRU by lane count and byte budget).
 #[derive(Clone)]
 struct MeldLaneTail {
-    tick: u64,
     probe: AppendProbe,
     norm: String,
     front_offset: usize,
@@ -982,68 +987,17 @@ impl MeldLaneTail {
     }
 }
 
-#[derive(Default)]
-struct MeldLaneCache {
-    tick: u64,
-    total_bytes: usize,
-    entries: HashMap<PathBuf, (usize, MeldLaneTail)>,
-}
-
-impl MeldLaneCache {
-    fn get_settled(&mut self, path: &Path, stamp: FileStamp) -> Option<MeldLaneTail> {
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        let (_, entry) = self.entries.get_mut(path)?;
-        if entry.probe.stamp != stamp {
-            return None;
-        }
-        entry.tick = tick;
-        Some(entry.clone())
-    }
-
-    fn get_clone(&mut self, path: &Path) -> Option<MeldLaneTail> {
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        let (_, entry) = self.entries.get_mut(path)?;
-        entry.tick = tick;
-        Some(entry.clone())
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some((bytes, _)) = self.entries.remove(path) {
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
-        }
-    }
-
-    fn put(&mut self, path: PathBuf, mut entry: MeldLaneTail) {
-        self.remove(&path);
-        let cost = entry.approx_bytes(&path);
-        if cost > MELD_LANE_CACHE_MAX_BYTES {
-            return;
-        }
-        while self.entries.len() >= MELD_LANE_CACHE_MAX_LANES
-            || self.total_bytes.saturating_add(cost) > MELD_LANE_CACHE_MAX_BYTES
-        {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, e))| e.tick)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.remove(&oldest);
-        }
-        self.tick = self.tick.wrapping_add(1);
-        entry.tick = self.tick;
-        self.total_bytes = self.total_bytes.saturating_add(cost);
-        self.entries.insert(path, (cost, entry));
-    }
-}
+type MeldLaneCache = StatCache<PathBuf, Arc<MeldLaneTail>>;
 
 fn meld_lane_cache() -> &'static Mutex<MeldLaneCache> {
     static CACHE: OnceLock<Mutex<MeldLaneCache>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+    CACHE.get_or_init(|| {
+        Mutex::new(
+            StatCache::new(MELD_LANE_CACHE_MAX_LANES)
+                .with_max_bytes(MELD_LANE_CACHE_MAX_BYTES)
+                .with_idle_ttl(Some(MELD_IDLE_TTL)),
+        )
+    })
 }
 
 fn build_meld_lane_tail(file: &mut fs::File, post_stamp: FileStamp) -> std::io::Result<MeldLaneTail> {
@@ -1056,7 +1010,6 @@ fn build_meld_lane_tail(file: &mut fs::File, post_stamp: FileStamp) -> std::io::
     }
     let probe = AppendProbe::capture(file, post_stamp, file_len)?;
     let mut tail = MeldLaneTail {
-        tick: 0,
         probe,
         norm: String::new(),
         front_offset: 0,
@@ -1083,31 +1036,33 @@ fn build_meld_lane_tail(file: &mut fs::File, post_stamp: FileStamp) -> std::io::
     Ok(tail)
 }
 
-fn refresh_meld_lane_tail(lane: &Path, file: &mut fs::File, post_stamp: FileStamp) -> Option<MeldLaneTail> {
+fn refresh_meld_lane_tail(lane: &Path, file: &mut fs::File, post_stamp: FileStamp) -> Option<Arc<MeldLaneTail>> {
     let file_len = post_stamp.len;
     let prev = meld_lane_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get_clone(lane);
-    if let Some(mut entry) = prev {
-        if file_len == 0 && entry.probe.read_to == 0 && entry.probe.stamp == post_stamp {
-            return Some(entry);
+        .get_if(lane, |_, _| true)
+        .cloned();
+    if let Some(mut held) = prev {
+        if file_len == 0 && held.probe.read_to == 0 && held.probe.stamp == post_stamp {
+            return Some(held);
         }
-        if entry.probe.prefix_matches(file, post_stamp) {
-            if file_len == entry.probe.read_to {
-                return Some(entry);
+        if held.probe.prefix_matches(file, post_stamp) {
+            if file_len == held.probe.read_to {
+                return Some(held);
             }
-            let delta = file_len.saturating_sub(entry.probe.read_to);
+            let delta = file_len.saturating_sub(held.probe.read_to);
             let can_append = if file_len <= MELD_SCAN_BYTES {
-                !entry.truncated
+                !held.truncated
             } else {
-                entry.truncated && delta < MELD_SCAN_BYTES && (entry.partial.len() as u64) <= MELD_SCAN_BYTES
+                held.truncated && delta < MELD_SCAN_BYTES && (held.partial.len() as u64) <= MELD_SCAN_BYTES
             };
             if can_append {
-                if let Ok(appended) = read_exact_slice(file, entry.probe.read_to, delta) {
+                if let Ok(appended) = read_exact_slice(file, held.probe.read_to, delta) {
                     if file_len >= COLD_FADVISE_BYTES && !appended.is_empty() {
-                        fadvise_dontneed_range(file, entry.probe.read_to, appended.len() as u64);
+                        fadvise_dontneed_range(file, held.probe.read_to, appended.len() as u64);
                     }
+                    let entry = Arc::make_mut(&mut held);
                     let start = entry.probe.read_to;
                     entry.ingest_chunk(&appended, start);
                     entry.evict_to_tail(file_len);
@@ -1115,24 +1070,26 @@ fn refresh_meld_lane_tail(lane: &Path, file: &mut fs::File, post_stamp: FileStam
                     if end_ok && (entry.partial.len() as u64) <= MELD_SCAN_BYTES {
                         if let Ok(probe) = AppendProbe::capture(file, post_stamp, file_len) {
                             entry.probe = probe;
+                            let cost = entry.approx_bytes(lane);
                             meld_lane_cache()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .put(lane.to_path_buf(), entry.clone());
+                                .put(lane.to_path_buf(), post_stamp, Arc::clone(&held), cost);
                         }
                     }
-                    return Some(entry);
+                    return Some(held);
                 }
             }
         }
     }
-    let fresh = build_meld_lane_tail(file, post_stamp).ok()?;
+    let fresh = Arc::new(build_meld_lane_tail(file, post_stamp).ok()?);
     let end_ok = file.metadata().ok().is_some_and(|m| FileStamp::from_meta(&m) == post_stamp);
     if end_ok && (fresh.partial.len() as u64) <= MELD_SCAN_BYTES {
+        let cost = fresh.approx_bytes(lane);
         meld_lane_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .put(lane.to_path_buf(), fresh.clone());
+            .put(lane.to_path_buf(), post_stamp, Arc::clone(&fresh), cost);
     } else {
         meld_lane_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(lane);
     }
@@ -1142,13 +1099,15 @@ fn refresh_meld_lane_tail(lane: &Path, file: &mut fs::File, post_stamp: FileStam
 /// Process-wide heap census for aftlog's bounded meld-lane check memo and shared lane-tail cache.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::{bytes_of, Reading};
+    let now = Instant::now();
     let checks = Reading::new(
         "hooks.aftlog.meld_checks",
         "aftlog.rs:MELD_ASK_CACHE",
-        "MELD_CACHE_MAX_ASKS (64) x MELD_CACHE_MAX_LANES_PER_ASK (1024)",
+        "MELD_CACHE_MAX_ASKS (64) x MELD_CACHE_MAX_LANES_PER_ASK (1024), 10m idle TTL",
     )
     .bound(MELD_CACHE_MAX_ASKS)
-    .read(meld_ask_cache(), |r, held| {
+    .read_mut(meld_ask_cache(), |r, held| {
+        prune_meld_asks(held, now);
         let mut total_lanes = 0usize;
         let mut bytes: u64 = 0;
         for entry in held.iter() {
@@ -1163,11 +1122,14 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     let tails = Reading::new(
         "hooks.aftlog.meld_lane_tails",
         "aftlog.rs:MELD_LANE_CACHE",
-        "MELD_LANE_CACHE_MAX_LANES (1024) / MELD_LANE_CACHE_MAX_BYTES (96 MiB)",
+        "MELD_LANE_CACHE_MAX_LANES (1024) / MELD_LANE_CACHE_MAX_BYTES (48 MiB), 10m idle TTL",
     )
     .bound(MELD_LANE_CACHE_MAX_LANES)
     .bound_bytes(MELD_LANE_CACHE_MAX_BYTES as u64)
-    .read(meld_lane_cache(), |r, held| r.entries(held.entries.len()).bytes(held.total_bytes as u64));
+    .read_mut(meld_lane_cache(), |r, held| {
+        held.prune_idle(now);
+        r.entries(held.len()).bytes(held.total_bytes() as u64)
+    });
     vec![checks, tails]
 }
 
@@ -1222,13 +1184,20 @@ fn answered_in_melds_batch(
         .iter()
         .map(|(_, ns)| (chat_dir.to_path_buf(), needles_key(ns)))
         .collect();
+    let now = Instant::now();
     let mut cached_maps: Vec<HashMap<PathBuf, MeldLaneCheck>> = {
         let mut held = meld_ask_cache().lock().unwrap_or_else(|e| e.into_inner());
+        prune_meld_asks(&mut held, now);
         keys.iter()
             .map(|k| {
                 if let Some(pos) = held.iter().position(|e| &e.key == k) {
                     touch(&mut held, pos);
-                    held.last().map(|e| e.lanes.clone()).unwrap_or_default()
+                    if let Some(last) = held.last_mut() {
+                        last.last_access = now;
+                        last.lanes.clone()
+                    } else {
+                        HashMap::new()
+                    }
                 } else {
                     HashMap::new()
                 }
@@ -1272,7 +1241,8 @@ fn answered_in_melds_batch(
                 meld_lane_cache()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get_settled(lane, stat)
+                    .get_matching(lane, &stat)
+                    .cloned()
             } else {
                 None
             };
@@ -1328,10 +1298,17 @@ fn answered_in_melds_batch(
     }
 
     if dirty.iter().any(|&d| d) {
+        let now = Instant::now();
         let mut held = meld_ask_cache().lock().unwrap_or_else(|e| e.into_inner());
+        prune_meld_asks(&mut held, now);
         for ((key, map), was_dirty) in keys.into_iter().zip(cached_maps).zip(dirty) {
             if was_dirty {
-                hold_newest(&mut held, MELD_CACHE_MAX_ASKS, MeldAskEntry { key, lanes: map }, |a, b| a.key == b.key);
+                hold_newest(
+                    &mut held,
+                    MELD_CACHE_MAX_ASKS,
+                    MeldAskEntry { key, lanes: map, last_access: now },
+                    |a, b| a.key == b.key,
+                );
             }
         }
     }
@@ -1377,6 +1354,7 @@ fn answered_on_main_batch(
 /// state), then main, then the melds. An ask nothing cites is `None`, and is the reader's to name.
 /// Reuses the resident's warm [`fleetd_tasks::Tasks`] fold when `tasks` is `Some` so `hook-after-slow` never
 /// opens a cold `Tasks::open()` per Stop.
+/// native-only: the native ledger's last lines as text, for a row that quotes the owner's ask; the ROUTED rows of the same asks are read beside it (`answered_in_routed_rows`, through `Tasks::union_rows`), and what neither holds is sought on main and in the melds
 pub fn answers_for(
     global_dir: &Path,
     cwd: Option<&Path>,
@@ -2239,5 +2217,13 @@ mod pending_tests {
             delta < 256 * 1024,
             "new ask over 36 MiB settled meld working set re-read {delta} B (LRU thrash above 32 MiB cap)"
         );
+        // 10-minute idle eviction drops stale meld ask entries without touching sibling tests' global cache.
+        let mut asks_local = vec![MeldAskEntry {
+            key: (PathBuf::from("/tmp/c"), "k".into()),
+            lanes: HashMap::new(),
+            last_access: Instant::now(),
+        }];
+        prune_meld_asks(&mut asks_local, Instant::now() + MELD_IDLE_TTL + Duration::from_secs(1));
+        assert!(asks_local.is_empty());
     }
 }

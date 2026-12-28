@@ -1,0 +1,32 @@
+{
+  "name": "dnd-party",
+  "places": {
+    "person": "Dungeon Master",
+    "chief": "High Paladin",
+    "lead": "Party Leader",
+    "expert": "Archmage",
+    "reviewer": "Cleric",
+    "builder": "Fighter",
+    "worker": "Ranger",
+    "helper": "Familiar",
+    "front door": "Innkeeper"
+  },
+  "areas": {
+    "console": "Seer",
+    "change to main": "Gatekeeper",
+    "landing": "Gatekeeper",
+    "accounts": "Treasurer",
+    "rules": "Rules Lawyer",
+    "boxes": "Dungeon Warden",
+    "local models": "Summoner",
+    "memory": "Loremaster",
+    "cv search": "Loremaster",
+    "orca": "Tinkerer",
+    "seat guides": "Scribe",
+    "chat": "Bard",
+    "voice": "Bard",
+    "tasks": "Quest Giver",
+    "planning": "Cartographer",
+    "review": "Diviner"
+  }
+}

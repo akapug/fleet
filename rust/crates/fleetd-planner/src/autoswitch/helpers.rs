@@ -20,8 +20,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const LINE_KEY: &str = "autoswitch.helpers_line";
-pub const WORDS_KEY: &str = "autoswitch.helper_refusal_words";
+const HELPERS_LINE: &str = "[fleet] These background helpers of yours ended on a usage limit that is over now, and are not running: {helpers}. SendMessage to each: go on from where you stopped, look at git status first. Never start one again: its context and files carry on.";
+pub(super) const HELPER_REFUSAL_WORDS: &[&str] = &["weekly limit", "session limit", "5-hour limit"];
+const RESUME_LOOKBACK_S: f64 = 21_600.0;
 const RECORD: &str = "helpers-told.json";
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// The most of a helper's filing (`agent-<id>.meta.json`) and of a transcript's first row that is read.
@@ -40,7 +41,8 @@ pub(super) struct Dead {
 /// `skip(id, at)` drops and those that run again or were started anew.
 pub(super) fn ended(s: &Settings, now: f64, paths: &[PathBuf], skip: &dyn Fn(&str, f64) -> bool) -> Vec<Dead> {
     let number = |key: &str| s.number(key).unwrap_or_default().max(0.0);
-    let (since, max, words) = (now - number("autoswitch.resume_lookback_s"), number("autoswitch.resume_tail_bytes") as u64, s.words(WORDS_KEY));
+    let words: Vec<String> = HELPER_REFUSAL_WORDS.iter().map(|w| (*w).to_owned()).collect();
+    let (since, max) = (now - RESUME_LOOKBACK_S, number("autoswitch.resume_tail_bytes") as u64);
     let mut latest: BTreeMap<String, (bool, Dead)> = BTreeMap::new();
     let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
     for path in paths {
@@ -198,13 +200,13 @@ fn told(root: &Path) -> Result<Map<String, Value>, String> {
 
 /// Record that `seat` was told of `ids` at `at`, or (None) that it was not after all. Entries past the look-back go.
 // writes: fleet's own
-pub(super) fn record(root: &Path, s: &Settings, seat: &str, ids: &[String], at: Option<f64>, now: f64) -> Result<(), String> {
+pub(super) fn record(root: &Path, _s: &Settings, seat: &str, ids: &[String], at: Option<f64>, now: f64) -> Result<(), String> {
     let path = record_path(root);
     fleetd_infra::fs::create_private_dirs(&super::state_dir(root)).map_err(|e| e.to_string())?;
     let lock = PathBuf::from(format!("{}.lock", path.display()));
     let _held = LockGuard::exclusive_until(&lock, Instant::now() + LOCK_WAIT, Duration::from_millis(20)).map_err(|e| format!("its lock was not taken: {e}"))?;
     let mut doc = told(root)?;
-    let since = now - s.number("autoswitch.resume_lookback_s").unwrap_or_default();
+    let since = now - RESUME_LOOKBACK_S;
     for row in doc.values_mut().filter_map(Value::as_object_mut) { row.retain(|_, at| at.as_f64().is_some_and(|at| at >= since)); }
     let mut row = doc.remove(seat).and_then(|v| v.as_object().cloned()).unwrap_or_default();
     for id in ids {
@@ -233,10 +235,10 @@ fn owed(p: &Pass, told: &Map<String, Value>, seat: &str, session: &str, home: &P
     dead
 }
 
-/// `autoswitch.helpers_line` with `{helpers}` as each helper's id and description, on one line; None when the setting is empty.
-fn sentence(s: &Settings, dead: &[Dead]) -> Option<String> {
+/// [`HELPERS_LINE`] with `{helpers}` as each helper's id and description, on one line.
+fn sentence(_s: &Settings, dead: &[Dead]) -> Option<String> {
     let named: Vec<String> = dead.iter().map(|d| d.name.as_ref().map_or_else(|| d.id.clone(), |n| format!("{} (\"{n}\")", d.id))).collect();
-    let line = s.text(LINE_KEY).replace("{helpers}", &named.join(", ")).split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = HELPERS_LINE.replace("{helpers}", &named.join(", ")).split_whitespace().collect::<Vec<_>>().join(" ");
     (!line.is_empty()).then_some(line)
 }
 
@@ -248,7 +250,7 @@ fn ids(dead: &[Dead]) -> Vec<String> {
 /// gets one keyed row. A seat that stands at a refusal itself, owes a limit dialog's line, is held, or is the wall door's to
 /// resume is left to that line, which names them; a later pass names what that line did not.
 pub(super) fn tell(p: &Pass, old: Option<&Path>) -> Vec<String> {
-    if p.s.text(LINE_KEY).trim().is_empty() { return vec![]; }
+    if HELPERS_LINE.trim().is_empty() { return vec![]; }
     let procs = match p.pass_census() {
         Ok(procs) => procs,
         Err(e) if e == NOT_BOUND => return vec![],
@@ -299,10 +301,10 @@ pub(super) fn tell(p: &Pass, old: Option<&Path>) -> Vec<String> {
 /// The helpers of `session`, whose account question is about to be answered with a copy: those that run
 /// ([`helperdoor::living`], by Claude Code's own files: the copy ends their process) and those a usage limit ended and nobody brought back ([`ended`]; Claude Code's own file calls such a one
 /// finished, so the first reader passes it over). Written down before the first key, as the copy takes few of them along
-/// ([`helperdoor::bring`]). None when the session never had one. A helper silent for `autoswitch.resume_lookback_s` is no running one.
+/// ([`helperdoor::bring`]). None when the session never had one. A helper silent for [`RESUME_LOOKBACK_S`] is no running one.
 pub(super) fn before_copy(p: &Pass, rec: &Value, session: &str, lines: &mut Vec<String>) -> Option<Value> {
     let rec = rec.as_object()?;
-    let since = rec.get("started_at").and_then(Value::as_f64).unwrap_or(0.0).max(p.now - p.num("autoswitch.resume_lookback_s"));
+    let since = rec.get("started_at").and_then(Value::as_f64).unwrap_or(0.0).max(p.now - RESUME_LOOKBACK_S);
     let dirs = helperdoor::folders(rec, session, since).filter(|dirs| dirs[0].is_dir())?;
     let ck = crate::census::Knobs::of(&p.s);
     let stop = helperdoor::StopSettings {
@@ -388,8 +390,9 @@ pub(super) fn follow_copy(p: &Pass, seat: &str, rec: &Value, now_on: &str, row: 
 
 /// The last message of the seat's own thread is a usage limit's refusal: its turn is owed a continue.
 fn stands_at_a_limit(p: &Pass, home: &Path, session: &str) -> bool {
+    let words: Vec<String> = HELPER_REFUSAL_WORDS.iter().map(|w| (*w).to_owned()).collect();
     p.last_word(&real(home).unwrap_or_else(|| home.to_path_buf()), session).is_some_and(|(last, _)| last["type"] == "assistant" && last["isApiErrorMessage"] == true
-        && rule::is_refusal(&p.s.words(WORDS_KEY), &error_text(&last), last["error"].as_str(), last["apiErrorStatus"].as_i64()))
+        && rule::is_refusal(&words, &error_text(&last), last["error"].as_str(), last["apiErrorStatus"].as_i64()))
 }
 
 /// The doors of a read of the pass's own files: it types to nobody, and says so to whoever asks.

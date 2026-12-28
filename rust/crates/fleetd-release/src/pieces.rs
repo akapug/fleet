@@ -664,7 +664,7 @@ fn write_set(
 fn write_revert(
     prod: &Product, key: &str, why: &str, who: &str, caps: &BTreeSet<String>, run: Option<&str>,
 ) -> Result<(), PiecesErr> {
-    let opts = RevertOpts { because: why, ..Default::default() };
+    let opts = RevertOpts { because: why, to_default: true, ..Default::default() };
     let keys = [key.to_owned()];
     check_write(prod.revert_keys(Some(&keys), false, who, &opts, &|k| admit_product_key(prod, k, caps)), key, run)
 }

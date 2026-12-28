@@ -60,7 +60,7 @@ impl Table {
 
     /// Effective client read deadline in ms for `op` from `client.op_deadline_ms`, floored at the
     /// op's handler deadline (`route.deadline_s` or `handler_default`) so a write is never cut
-    /// while its handler still runs (parity with kept Go client `go/kept-client/120-op_deadline.patch`).
+    /// while its handler still runs (parity with kept Go client `go/client/internal/sock/opdeadline.go`).
     pub(crate) fn client_op_deadline_ms(
         &self,
         op: &str,
@@ -91,7 +91,7 @@ impl Table {
 }
 
 /// Whether `op` is a long-poll wait route (`waits: true` in `ledger/routes-duty1.jsonl`:
-/// `chat.wait`, `chat.rapid_wait`, `replica.since`). Cached once from the compiled-in ledger.
+/// `chat.wait`, `replica.since`). Cached once from the compiled-in ledger.
 pub(crate) fn is_wait(op: &str) -> bool {
     static WAITS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let ops = WAITS.get_or_init(|| {
@@ -128,6 +128,24 @@ mod tests {
         }
         for r in table.iter().filter(|r| r.mutating) {
             assert!(r.authenticated, "{} writes, so it must need a key", r.op);
+        }
+    }
+
+    #[test]
+    fn an_op_takes_every_field_its_client_sends() {
+        let table = Table::ledger();
+        for (op, sent) in [
+            ("chat.pending", &["seat", "session", "outbound", "withdraw", "expire_older"][..]),
+            // `parseChatReadArgs` (go/client/cmd/fleet/main.go): `--json` was served by the duty and refused here.
+            ("chat.read", &["client", "session", "dm", "positional", "full", "short", "json", "room", "seat", "last", "limit", "since",
+                            "after", "recent", "id", "seq", "offset", "artifact", "reviewed-tip", "output"]),
+            // `runSettingsRevert`, the same file: `--default` likewise.
+            ("settings.revert", &["key", "keys", "all", "default", "because", "expected_version", "held_by", "accept_loss"]),
+        ] {
+            let fields = table.get(op).expect(op).fields.clone();
+            for f in sent {
+                assert!(fields.iter().any(|x| x == f), "{op} {f}: {fields:?}");
+            }
         }
     }
 

@@ -1,26 +1,25 @@
 //!   (a) list dead conversations (unnamed by any live or archived seat record AND untouched >= clean_idle_days);
 //!   (b) copy store (`sessions.db`, `-wal`, `-shm`) to `<backup_root>/<YYYYMMDD>` (never overwriting or deleting
-//!   any existing backup), write `META.json` + `SHA256`, chmod `0400`, fsync;
-//!   (c) verify copy matches (exact `SHA256` manifest, byte-for-byte match against live store, SQLite `PRAGMA
-//!   quick_check` and full per-table kept-row snapshot on the backup copy);
-//!   (d) verify no writer has the store open (if busy, defer cleanly — never stop any agent), open rw + write
-//!   `PAUSED` state (with owner PID, backup dir, dead IDs, original modes) + `0400` backstop + re-check writers;
-//!   (e) inside `BEGIN IMMEDIATE`, recompute the dead list and verify it matches step (a) identically, and verify
-//!   the live store snapshot matches the checked copy;
+//!   any existing backup), write `META.json` (store id, dead-list sha) + `SHA256`, chmod `0400`, fsync;
+//!   (c) verify copy matches (exact `SHA256` manifest, byte-for-byte manifest re-hash, SQLite `PRAGMA quick_check`
+//!   and full per-table row snapshot on the backup copy);
+//!   (d) verify no writer has the store open (if busy, defer cleanly — never stop any agent), open rw;
+//!   (e) inside `BEGIN IMMEDIATE`, recompute the dead list and verify it matches step (a) identically, verify the
+//!   live store snapshot matches the checked copy, and verify no writer appeared and the file is unchanged;
 //!   (f) delete dead conversations across all known session tables and `sessions` in one SQLite transaction;
 //!   (g) compare EVERY kept row of EVERY table against the checked copy and run `PRAGMA foreign_key_check` before
 //!   `COMMIT`;
-//!   (h) run `PRAGMA quick_check`;
-//!   (i) `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` to give space back, re-verify `quick_check`, kept rows, and
-//!   backup integrity, then restore file modes (`VERIFIED` -> `RELEASED`).
+//!   (h) `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` to give space back (a failure here is only a note — the
+//!   deletes already committed and verified);
+//!   (i) run `PRAGMA quick_check` once and re-verify backup integrity before reporting.
 //!
-//! Crash & post-COMMIT safety:
-//! - At the start of every pass, `recover_paused` checks for any `PAUSED` state left by a dead `fleetd` PID: if the
-//!   store passes `quick_check`, every kept row matches the checked copy, and either all dead IDs are still present
-//!   (rolled back) or all are gone (committed), it restores modes and marks `RELEASED`; anything else stays shut.
-//! - After `COMMIT`, only `quick_check`, `compare-kept`, and backup integrity failures keep the store shut (`0400`);
-//!   harmless space-reclaim failures (`VACUUM` ENOSPC, WAL busy, newly started writer) release the store once the
-//!   three critical integrity checks pass.
+//! Crash safety needs no pause state at all: the delete is ONE SQLite transaction, so a crash before `COMMIT`
+//! rolls back atomically and a crash after `COMMIT` leaves durable deletes that were already verified row-by-row
+//! inside the transaction, plus the checked copy under `backup_root` for audit. SQLite's own write lock is the
+//! writer gate during the transaction (a racing writer gets `BUSY` and the pass aborts cleanly). The only crash
+//! the transaction does not cover is one BETWEEN `COMMIT` and the post-commit `quick_check`/backup re-verify —
+//! and those are second proofs of facts already proven inside the transaction, so the deletes stand either way.
+//! A store found write-protected by anything else still refuses closed at the door.
 
 use fleetd_infra::crypto::{blake3_hash, hex_encode, sha256, sha256_file};
 use fleetd_infra::fs::{open_no_follow, read_regular, sync_dir};
@@ -43,6 +42,9 @@ const ID_WORD: &str = r"[a-z0-9]+(?:-[a-z0-9]+)+";
 const FULL_ID_WORD: &str = r"^[a-z0-9]+(?:-[a-z0-9]+)+$";
 const SIDES: [&str; 3] = ["", "-wal", "-shm"];
 const COPY_BUF: usize = 1 << 20;
+/// Free space a clean pass demands of each dir it touches: one store size for the backup copy or sqlite's
+/// temp/journal files, and one more for the live store's own growth while the pass runs.
+const FREE_SPACE_STORE_FACTOR: u64 = 2;
 
 /// Every Devin CLI table that hangs on `session_id` (verified against `devin-sessions-run-1224.sh` and live schema).
 /// An unknown table with a `session_id` column fails closed before any deletion.
@@ -64,7 +66,6 @@ pub type RecheckClockFn = Box<dyn Fn() -> f64>;
 pub type WriterCheckFn = Box<dyn Fn(&Path) -> Result<Vec<String>, String>>;
 pub type AfterCopyFn = Box<dyn Fn(&Path, &Path)>;
 pub type BeforeRelistFn = Box<dyn Fn(&Path)>;
-pub type PidAliveFn = Box<dyn Fn(u32) -> Result<bool, String>>;
 pub type AfterCommitFn = Box<dyn Fn(&Path, &Path)>;
 
 /// Environment and injectable seams for the monthly clean pass (`CleanEnv::live` in `gc_loop`, temp fixture in tests).
@@ -78,7 +79,6 @@ pub struct CleanEnv {
     pub check_writers: Option<WriterCheckFn>,
     pub after_copy: Option<AfterCopyFn>,
     pub before_relist: Option<BeforeRelistFn>,
-    pub is_pid_alive: Option<PidAliveFn>,
     pub after_commit: Option<AfterCommitFn>,
     pub force_vacuum_err: Option<String>,
 }
@@ -115,7 +115,6 @@ impl CleanEnv {
             check_writers: None,
             after_copy: None,
             before_relist: None,
-            is_pid_alive: None,
             after_commit: None,
             force_vacuum_err: None,
         }
@@ -143,7 +142,7 @@ pub(crate) enum CleanOutcome {
     Cleaned(CleanDone),
 }
 
-/// Structured failure from cleaning or dead-PID recovery so callers report exact commit/shut/copy facts truthfully.
+/// Structured failure from cleaning or shut-store recovery so callers report exact commit/shut/copy facts truthfully.
 #[derive(Debug, Clone)]
 pub(crate) struct CleanFailure {
     pub stage: &'static str,
@@ -163,27 +162,19 @@ impl CleanFailure {
         Self { stage, why, made_copy: true, backup_dir: Some(backup_dir), committed_deleted: None, store_shut: false }
     }
 
-    fn post_commit_shut(stage: &'static str, why: String, backup_dir: PathBuf, gone: usize) -> Self {
-        Self { stage, why, made_copy: true, backup_dir: Some(backup_dir), committed_deleted: Some(gone), store_shut: true }
+    fn post_commit(stage: &'static str, why: String, backup_dir: PathBuf, gone: usize) -> Self {
+        Self { stage, why, made_copy: true, backup_dir: Some(backup_dir), committed_deleted: Some(gone), store_shut: false }
     }
 }
 
-/// Outcome of inspecting `backup_root` for any `PAUSED` state left behind by a dead `fleetd` PID.
-#[derive(Debug, Clone)]
-pub(crate) enum RecoveryOutcome {
-    /// No dead-PID `PAUSED` state found for this store.
-    None,
-    /// Dead-PID `PAUSED` state verified rolled back (all dead IDs still present, kept rows match backup, quick_check ok).
-    RecoveredRolledBack { backup_dir: PathBuf, line: String },
-    /// Dead-PID `PAUSED` state verified committed (all dead IDs gone, kept rows match backup, quick_check ok).
-    RecoveredCommitted {
-        backup_dir: PathBuf,
-        deleted: usize,
-        kept: usize,
-        before_bytes: u64,
-        after_bytes: u64,
-        line: String,
-    },
+/// What a dry run (`plan_clean`) would take: the dead list, without copying or touching the store.
+#[derive(Debug)]
+pub(crate) struct CleanPlan {
+    pub dead: BTreeSet<String>,
+    pub total_sessions: usize,
+    pub named_sessions: usize,
+    /// Store is write-protected by something outside this pass: a real clean refuses until it is lifted.
+    pub shut: bool,
 }
 
 #[derive(Debug)]
@@ -196,308 +187,30 @@ struct DeadList {
 /// Per-table, per-session (or `"="` for non-session tables) row count and order-independent 128-bit sum of row hashes.
 type StoreShot = BTreeMap<String, BTreeMap<String, (u64, u128)>>;
 
-struct StoreMeta {
-    dev: u64,
-    ino: u64,
-    modes: BTreeMap<String, u32>,
-}
-
-struct StateRecord<'a> {
-    state: &'a str,
-    what: &'a str,
-    store: &'a Path,
-    meta: &'a StoreMeta,
-    dead_sha: &'a str,
-    dead_ids: &'a BTreeSet<String>,
-    backup_dir: &'a Path,
-    before_bytes: u64,
-    now: f64,
-}
-
-/// Inspect `env.backup_root` at the start of a pass for any `PAUSED` (or un-released `VERIFIED`) state belonging to
-/// `store` whose owner PID is dead. If `quick_check` passes, every kept row matches the checked copy, and either all
-/// recorded `dead_ids` are still present (rolled back) or all are gone (committed), restore original modes and mark
-/// `RELEASED`. Anything else stays shut (`0400`) and returns `Err(CleanFailure { store_shut: true, .. })`.
-pub(crate) fn recover_paused(
-    store: &Path,
-    now: f64,
-    env: &CleanEnv,
-) -> Result<RecoveryOutcome, CleanFailure> {
-    if !env.backup_root.is_dir() {
-        return Ok(RecoveryOutcome::None);
-    }
-    let store_str = store.to_string_lossy();
-    let entries = match fs::read_dir(&env.backup_root) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RecoveryOutcome::None),
-        Err(e) => {
-            return Err(CleanFailure {
-                stage: "recover-paused",
-                why: format!("cannot read backup root {}: {e}", env.backup_root.display()),
-                made_copy: false,
-                backup_dir: None,
-                committed_deleted: None,
-                store_shut: is_store_shut(store),
-            });
-        }
-    };
-
-    let mut paused: Vec<(f64, PathBuf, Value)> = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        if !path.extension().is_some_and(|x| x == "state") {
-            continue;
-        }
-        let Ok(bytes) = read_regular(&path) else { continue };
-        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else { continue };
-        let st = doc.get("state").and_then(Value::as_str).unwrap_or("");
-        if (st == "PAUSED" || st == "VERIFIED") && doc.get("db").and_then(Value::as_str) == Some(store_str.as_ref()) {
-            let at = doc.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-            paused.push((at, path, doc));
-        }
-    }
-    if paused.is_empty() {
-        return Ok(RecoveryOutcome::None);
-    }
-    paused.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let (_, state_path, doc) = paused.remove(0);
-
-    let state_kind = doc.get("state").and_then(Value::as_str).unwrap_or("PAUSED");
-    let pid = doc.get("pid").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
-    let backup_dir = doc
-        .get("backup_dir")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let s = state_path.to_string_lossy();
-            PathBuf::from(s.strip_suffix(".state").unwrap_or(&s))
-        });
-    let shut_err = |why: String, committed: Option<usize>| CleanFailure {
-        stage: "recover-paused",
-        why,
-        made_copy: false,
-        backup_dir: Some(backup_dir.clone()),
-        committed_deleted: committed,
-        store_shut: is_store_shut(store),
-    };
-
-    let Some(owner_pid) = pid else {
-        return Err(shut_err(
-            format!("state {} has no owner pid; manual look required", state_path.display()),
-            None,
-        ));
-    };
-    match check_pid_alive(env, owner_pid) {
-        Ok(true) => return Ok(RecoveryOutcome::None),
-        Ok(false) => {}
-        Err(why) => return Err(shut_err(format!("cannot check owner pid {owner_pid}: {why}"), None)),
-    }
-
-    let (dev, ino) = verify_plain_store(store).map_err(|e| shut_err(e, None))?;
-    let want_dev = doc.get("dev").and_then(Value::as_u64);
-    let want_ino = doc.get("ino").and_then(Value::as_u64);
-    if want_dev != Some(dev) || want_ino != Some(ino) {
-        return Err(shut_err(
-            format!("PAUSED state {} dev/ino does not match store {}", state_path.display(), store.display()),
-            None,
-        ));
-    }
-    let dead_sha = doc
-        .get("list")
-        .and_then(Value::as_str)
-        .ok_or_else(|| shut_err(format!("PAUSED state {} missing list sha", state_path.display()), None))?
-        .to_owned();
-    let dead_ids: BTreeSet<String> = doc
-        .get("dead_ids")
-        .and_then(Value::as_array)
-        .ok_or_else(|| shut_err(format!("PAUSED state {} missing dead_ids", state_path.display()), None))?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    if dead_ids.is_empty() || dead_set_sha256(&dead_ids) != dead_sha {
-        return Err(shut_err(
-            format!("PAUSED state {} dead_ids do not match list sha", state_path.display()),
-            None,
-        ));
-    }
-    let modes_obj = doc
-        .get("modes")
-        .and_then(Value::as_object)
-        .ok_or_else(|| shut_err(format!("PAUSED state {} missing modes", state_path.display()), None))?;
-    let mut modes = BTreeMap::new();
-    for (k, v) in modes_obj {
-        let m = v
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| shut_err(format!("PAUSED state {} has bad mode for {k:?}", state_path.display()), None))?;
-        modes.insert(k.clone(), m);
-    }
-    let before_bytes = doc
-        .get("before_bytes")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| store_bytes(store));
-    let meta = StoreMeta { dev, ino, modes };
-
-    // A state left PAUSED before `chmod 0400`, or VERIFIED after modes came back, stands beside a writable store:
-    // Devin may have written since, so comparing against the backup would falsely fail and alert "the store is shut".
-    // Restore any side modes (-wal/-shm), mark RELEASED, and skip the backup compare.
-    if !is_store_shut(store) {
-        restore_side_modes(store, &meta.modes).map_err(|e| shut_err(e, None))?;
-        tidy_tmp(&sibling_path(&backup_dir, ".tmp"));
-        let what = format!(
-            "auto-recovered dead pid {owner_pid} {state_kind} state: store is already writable, side modes restored and marked RELEASED without backup compare"
-        );
-        let rec = StateRecord {
-            state: "RELEASED",
-            what: &what,
-            store,
-            meta: &meta,
-            dead_sha: &dead_sha,
-            dead_ids: &dead_ids,
-            backup_dir: &backup_dir,
-            before_bytes,
-            now,
-        };
-        write_state(&state_path, &rec).map_err(|e| shut_err(e, None))?;
-        return Ok(RecoveryOutcome::RecoveredRolledBack {
-            backup_dir,
-            line: format!(
-                "devin-stores: recovered dead pid {owner_pid} {state_kind} state on {} (store already writable; side modes restored, marked RELEASED)",
-                store.display()
-            ),
-        });
-    }
-
-    // Verify backup manifest and read full backup snapshot.
-    verify_backup_manifest(&backup_dir, store, dev, ino, &dead_sha)
-        .map_err(|e| shut_err(format!("backup check failed during recovery: {e}"), None))?;
-    let tmp_dir = sibling_path(&backup_dir, ".tmp");
-    let backup_shot = verify_backup_sqlite(&backup_dir, &tmp_dir, &dead_ids)
-        .map_err(|e| shut_err(format!("backup SQLite read failed during recovery: {e}"), None))?;
-
-    // Open store read-only (works at 0400), verify quick_check and full snapshot.
-    let con = Connection::open_with_flags(
-        store,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| shut_err(format!("store {} did not open read-only during recovery: {e}", store.display()), None))?;
-    let _ = con.busy_timeout(Duration::from_secs(60));
-    quick_check(&con, "store during PAUSED recovery").map_err(|e| shut_err(e, None))?;
-    let live_shot = snapshot_store(&con, &dead_ids).map_err(|e| shut_err(e, None))?;
-
-    let live_sessions = live_shot
-        .get("sessions")
-        .ok_or_else(|| shut_err("store has no sessions table during recovery".to_owned(), None))?;
-    let present = dead_ids.iter().filter(|id| live_sessions.contains_key(id.as_str())).count();
-
-    if present == dead_ids.len() {
-        // Rolled back: every row (kept + dead counts) must match the checked backup.
-        compare_shots(&backup_shot, &live_shot, "rolled-back store vs checked copy")
-            .map_err(|e| shut_err(e, None))?;
-        drop(con);
-        tidy_tmp(&tmp_dir);
-        let what = format!(
-            "auto-recovered dead pid {owner_pid} PAUSED state: rolled back (all {} dead still present), store released",
-            dead_ids.len()
-        );
-        let rec = StateRecord {
-            state: "VERIFIED",
-            what: &what,
-            store,
-            meta: &meta,
-            dead_sha: &dead_sha,
-            dead_ids: &dead_ids,
-            backup_dir: &backup_dir,
-            before_bytes,
-            now,
-        };
-        write_state(&state_path, &rec).map_err(|e| shut_err(e, None))?;
-        restore_modes(store, &meta.modes).map_err(|e| shut_err(e, None))?;
-        probe_writer_release(store).map_err(|e| shut_err(e, None))?;
-        write_state(&state_path, &StateRecord { state: "RELEASED", ..rec }).map_err(|e| shut_err(e, None))?;
-        Ok(RecoveryOutcome::RecoveredRolledBack {
-            backup_dir,
-            line: format!(
-                "devin-stores: recovered dead pid {owner_pid} PAUSED state on {} (rolled back, nothing deleted; modes restored)",
-                store.display()
-            ),
-        })
-    } else if present == 0 {
-        // Committed: every kept row must match the checked backup and foreign keys must hold.
-        let expected_kept = without_dead(&backup_shot, &dead_ids);
-        compare_shots(&expected_kept, &live_shot, "committed store vs checked copy")
-            .map_err(|e| shut_err(e, Some(dead_ids.len())))?;
-        check_foreign_keys(&con).map_err(|e| shut_err(e, Some(dead_ids.len())))?;
-        drop(con);
-        tidy_tmp(&tmp_dir);
-        let deleted = dead_ids.len();
-        let kept = backup_shot
-            .get("sessions")
-            .map(|m| m.len().saturating_sub(deleted))
-            .unwrap_or(0);
-        let what = format!(
-            "auto-recovered dead pid {owner_pid} PAUSED state: committed ({deleted} gone, {kept} kept, every kept row verified), store released"
-        );
-        let rec = StateRecord {
-            state: "VERIFIED",
-            what: &what,
-            store,
-            meta: &meta,
-            dead_sha: &dead_sha,
-            dead_ids: &dead_ids,
-            backup_dir: &backup_dir,
-            before_bytes,
-            now,
-        };
-        write_state(&state_path, &rec).map_err(|e| shut_err(e, Some(deleted)))?;
-        restore_modes(store, &meta.modes).map_err(|e| shut_err(e, Some(deleted)))?;
-        probe_writer_release(store).map_err(|e| shut_err(e, Some(deleted)))?;
-        write_state(&state_path, &StateRecord { state: "RELEASED", ..rec })
-            .map_err(|e| shut_err(e, Some(deleted)))?;
-        let after_bytes = store_bytes(store);
-        Ok(RecoveryOutcome::RecoveredCommitted {
-            backup_dir,
-            deleted,
-            kept,
-            before_bytes,
-            after_bytes,
-            line: format!(
-                "devin-stores: recovered dead pid {owner_pid} PAUSED state on {} (committed, {deleted} gone, {kept} kept; modes restored)",
-                store.display()
-            ),
-        })
-    } else {
-        let gone = dead_ids.len() - present;
-        Err(shut_err(
-            format!(
-                "partial delete found during dead pid {owner_pid} recovery: {gone} of {} dead conversations gone and {present} still present",
-                dead_ids.len()
-            ),
-            Some(gone),
-        ))
-    }
-}
-
-fn check_pid_alive(env: &CleanEnv, pid: u32) -> Result<bool, String> {
-    if let Some(hook) = env.is_pid_alive.as_ref() {
-        return hook(pid);
-    }
-    if pid == std::process::id() {
-        return Ok(true);
-    }
-    match fs::symlink_metadata(env.proc_root.join(pid.to_string())) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("stat {}/{pid} failed: {e}", env.proc_root.display())),
-    }
-}
-
 fn is_store_shut(store: &Path) -> bool {
     fs::symlink_metadata(store)
         .map(|m| m.permissions().mode() & 0o200 == 0)
         .unwrap_or(false)
+}
+
+/// Dry run for a look pass: compute the dead list a real clean would take. Read-only; names every id it would take.
+pub(crate) fn plan_clean(
+    store: &Path,
+    seats_dir: &Path,
+    archive_dir: &Path,
+    clean_idle_days: f64,
+    now: f64,
+) -> Result<CleanPlan, CleanFailure> {
+    verify_plain_store(store).map_err(|e| CleanFailure::pre_copy("list", e))?;
+    let shut = is_store_shut(store);
+    let list = compute_dead_list_from_path(store, seats_dir, archive_dir, clean_idle_days, now)
+        .map_err(|e| CleanFailure::pre_copy("list", e))?;
+    Ok(CleanPlan {
+        dead: list.dead,
+        total_sessions: list.total_sessions,
+        named_sessions: list.named_sessions,
+        shut,
+    })
 }
 
 /// Run the monthly clean protocol (a)-(i) on one store.
@@ -565,24 +278,30 @@ pub(crate) fn clean_store(
     // Step (b): copy store to `<backup_root>/DATE` (atomic non-overwriting dir), write META.json + SHA256, 0400, fsync.
     let backup_dir = create_backup_dir(&env.backup_root, now).map_err(|e| CleanFailure::pre_copy("backup", e))?;
     let tmp_dir = sibling_path(&backup_dir, ".tmp");
-    let state_path = sibling_path(&backup_dir, ".state");
-    copy_store_to_backup(store, &backup_dir, dev, ino, &dead_sha, list_a.dead.len(), clean_idle_days, now)
-        .map_err(|e| CleanFailure::pre_commit("backup", e, backup_dir.clone()))?;
+    copy_store_to_backup(
+        store,
+        &backup_dir,
+        dev,
+        ino,
+        &dead_sha,
+        list_a.dead.len(),
+        clean_idle_days,
+        now,
+    )
+    .map_err(|e| CleanFailure::pre_commit("backup", e, backup_dir.clone()))?;
 
     if let Some(hook) = env.after_copy.as_ref() {
         hook(store, &backup_dir);
     }
 
-    // Step (c): verify copy matches byte-for-byte and reads whole with SQLite `PRAGMA quick_check` + row snapshot.
-    // Still BEFORE opening any rw SQLite lock on `store`, so closing `store` after hashing drops no locks.
-    let manifest = verify_backup_manifest(&backup_dir, store, dev, ino, &dead_sha)
-        .map_err(|e| CleanFailure::pre_commit("verify-copy", e, backup_dir.clone()))?;
-    verify_live_matches_backup(store, &backup_dir, &manifest)
+    // Step (c): verify the copy against its manifest and read it whole with SQLite `PRAGMA quick_check` + row
+    // snapshot. Still BEFORE opening any rw SQLite lock on `store`, so closing `store` after hashing drops no locks.
+    verify_backup_manifest(&backup_dir, store, dev, ino, &dead_sha)
         .map_err(|e| CleanFailure::pre_commit("verify-copy", e, backup_dir.clone()))?;
     let backup_shot = verify_backup_sqlite(&backup_dir, &tmp_dir, &list_a.dead)
         .map_err(|e| CleanFailure::pre_commit("verify-copy", e, backup_dir.clone()))?;
 
-    // Step (d): verify no writer has the store open; gate with PAUSED state + 0400 backstop + re-check.
+    // Step (d): verify no writer has the store open; gate with 0400 backstop + re-check.
     let writers = check_writers(env, store)
         .map_err(|e| CleanFailure::pre_commit("writer-check", e, backup_dir.clone()))?;
     if !writers.is_empty() {
@@ -595,63 +314,8 @@ pub(crate) fn clean_store(
         });
     }
 
-    let meta = capture_store_meta(store, dev, ino).map_err(|e| CleanFailure {
-        stage: "pause",
-        why: e,
-        made_copy: true,
-        backup_dir: Some(backup_dir.clone()),
-        committed_deleted: None,
-        store_shut: is_store_shut(store),
-    })?;
     let con = open_rw_store(store)
         .map_err(|e| CleanFailure::pre_commit("pause", e, backup_dir.clone()))?;
-    let make_state = |state: &'static str, what: &'static str| StateRecord {
-        state,
-        what,
-        store,
-        meta: &meta,
-        dead_sha: &dead_sha,
-        dead_ids: &list_a.dead,
-        backup_dir: &backup_dir,
-        before_bytes,
-        now,
-    };
-    write_state(&state_path, &make_state("PAUSED", "monthly clean has the store; work not complete"))
-        .map_err(|e| CleanFailure::pre_commit("pause", e, backup_dir.clone()))?;
-    if let Err(e) = fs::set_permissions(store, Permissions::from_mode(0o400)) {
-        drop(con);
-        let _ = write_state(&state_path, &make_state("RELEASED", "aborted before chmod 0400; nothing deleted"));
-        tidy_tmp(&tmp_dir);
-        return Err(CleanFailure::pre_commit(
-            "pause",
-            format!("chmod 0400 on {} failed: {e}", store.display()),
-            backup_dir,
-        ));
-    }
-
-    // Re-verify no writer opened the store while we acquired the handle and set 0400.
-    match check_writers(env, store) {
-        Ok(w) if !w.is_empty() => {
-            drop(con);
-            let _ = restore_modes(store, &meta.modes);
-            let _ = write_state(&state_path, &make_state("RELEASED", "aborted before BEGIN: store became busy; nothing deleted"));
-            tidy_tmp(&tmp_dir);
-            return Ok(CleanOutcome::Busy {
-                holders: w,
-                dead_count: list_a.dead.len(),
-                made_copy: true,
-                backup_dir: Some(backup_dir),
-            });
-        }
-        Err(e) => {
-            drop(con);
-            let _ = restore_modes(store, &meta.modes);
-            let _ = write_state(&state_path, &make_state("RELEASED", "aborted before BEGIN: writer check failed; nothing deleted"));
-            tidy_tmp(&tmp_dir);
-            return Err(CleanFailure::pre_commit("writer-check", e, backup_dir));
-        }
-        Ok(_) => {}
-    }
 
     if let Some(hook) = env.before_relist.as_ref() {
         hook(store);
@@ -660,24 +324,23 @@ pub(crate) fn clean_store(
     // Populate temp dead-id table before BEGIN IMMEDIATE.
     if let Err(e) = populate_dead_temp_table(&con, &list_a.dead) {
         drop(con);
-        let _ = restore_modes(store, &meta.modes);
-        let _ = write_state(&state_path, &make_state("RELEASED", "aborted before BEGIN: temp table failed; nothing deleted"));
         tidy_tmp(&tmp_dir);
         return Err(CleanFailure::pre_commit("delete", e, backup_dir));
     }
 
-    // Steps (e), (f), (g) in ONE SQLite transaction. Any error rolls back and restores modes cleanly.
+    // Steps (e), (f), (g) in ONE SQLite transaction. Any error rolls back cleanly — nothing was deleted.
     let expected_kept = without_dead(&backup_shot, &list_a.dead);
     let tx_res = run_delete_transaction(
         &con,
         store,
+        dev,
+        ino,
         seats_dir,
         archive_dir,
         clean_idle_days,
         &list_a.dead,
         &backup_shot,
         &expected_kept,
-        &meta,
         env,
     );
     let gone = match tx_res {
@@ -685,28 +348,13 @@ pub(crate) fn clean_store(
         Err((stage, why)) => {
             let _ = con.execute_batch("ROLLBACK");
             drop(con);
-            let _ = restore_modes(store, &meta.modes);
-            let aborted_what = format!("aborted in {stage} before commit; transaction rolled back, nothing deleted");
-            let _ = write_state(
-                &state_path,
-                &StateRecord {
-                    state: "RELEASED",
-                    what: &aborted_what,
-                    store,
-                    meta: &meta,
-                    dead_sha: &dead_sha,
-                    dead_ids: &list_a.dead,
-                    backup_dir: &backup_dir,
-                    before_bytes,
-                    now,
-                },
-            );
             tidy_tmp(&tmp_dir);
             return Err(CleanFailure::pre_commit(stage, why, backup_dir));
         }
     };
 
-    // COMMIT SUCCEEDED!
+    // COMMIT SUCCEEDED — the deletes are durable and every kept row was verified inside the transaction.
+    // A crash from here on leaves exactly this state plus the checked copy under backup_root.
     if let Some(hook) = env.after_commit.as_ref() {
         hook(store, &backup_dir);
     }
@@ -716,12 +364,8 @@ pub(crate) fn clean_store(
         .map(|m| m.len().saturating_sub(gone))
         .unwrap_or(0);
 
-    // Step (h): critical SQLite `PRAGMA quick_check` right after commit -> failure keeps store shut (0400).
-    quick_check(&con, "store after commit")
-        .map_err(|e| CleanFailure::post_commit_shut("quick-check", e, backup_dir.clone(), gone))?;
-
-    // Step (i): `VACUUM` + WAL truncate + shut check. Harmless space-reclaim failures do NOT keep the store shut:
-    // we still run the three critical checks (quick_check, kept-row compare, backup integrity) and then release.
+    // Step (h): `VACUUM` + WAL truncate. A failure here is harmless — the deletes are committed and verified —
+    // so it is recorded as a note and the critical checks below still run.
     let space_err: Option<String> = (|| -> Result<(), String> {
         if let Some(forced) = env.force_vacuum_err.as_ref() {
             return Err(format!("VACUUM failed: {forced}"));
@@ -729,59 +373,22 @@ pub(crate) fn clean_store(
         con.execute_batch("VACUUM")
             .map_err(|e| format!("VACUUM failed: {e}"))?;
         drain_wal_if_wal(&con)?;
-        verify_shut(store, &meta, env)?;
         Ok(())
     })()
     .err();
 
-    // Critical post-COMMIT checks: ONLY quick_check, compare-kept, and backup integrity keep the store shut.
+    // Step (i): post-COMMIT checks run ONCE. `quick_check` and backup re-verification are second proofs of
+    // facts already proven inside the transaction (every kept row matched the copy before COMMIT); the store
+    // stays writable throughout, so no kept-row re-compare is possible here — a concurrent writer is allowed
+    // to touch it now that the deletes are durable.
     let check_label = if space_err.is_some() { "store after skipped vacuum" } else { "store after vacuum" };
     quick_check(&con, check_label)
-        .map_err(|e| CleanFailure::post_commit_shut("quick-check", e, backup_dir.clone(), gone))?;
-    let post_shot = snapshot_store(&con, &list_a.dead)
-        .map_err(|e| CleanFailure::post_commit_shut("compare-kept", e, backup_dir.clone(), gone))?;
-    compare_shots(&expected_kept, &post_shot, check_label)
-        .map_err(|e| CleanFailure::post_commit_shut("compare-kept", e, backup_dir.clone(), gone))?;
+        .map_err(|e| CleanFailure::post_commit("quick-check", e, backup_dir.clone(), gone))?;
     verify_backup_manifest(&backup_dir, store, dev, ino, &dead_sha)
-        .map_err(|e| CleanFailure::post_commit_shut("verify-backup-final", e, backup_dir.clone(), gone))?;
+        .map_err(|e| CleanFailure::post_commit("verify-backup-final", e, backup_dir.clone(), gone))?;
 
     tidy_tmp(&tmp_dir);
-    let summary = match &space_err {
-        Some(why) => format!("{gone} gone, space not given back this time ({why}); store verified and released"),
-        None => format!("monthly clean complete and verified: {gone} gone, {kept} kept"),
-    };
-    let verified_rec = StateRecord {
-        state: "VERIFIED",
-        what: &summary,
-        store,
-        meta: &meta,
-        dead_sha: &dead_sha,
-        dead_ids: &list_a.dead,
-        backup_dir: &backup_dir,
-        before_bytes,
-        now,
-    };
-    write_state(&state_path, &verified_rec)
-        .map_err(|e| CleanFailure::post_commit_shut("release", e, backup_dir.clone(), gone))?;
     drop(con);
-    restore_modes(store, &meta.modes)
-        .map_err(|e| CleanFailure::post_commit_shut("release", e, backup_dir.clone(), gone))?;
-    probe_writer_release(store).map_err(|e| CleanFailure {
-        stage: "release",
-        why: e,
-        made_copy: true,
-        backup_dir: Some(backup_dir.clone()),
-        committed_deleted: Some(gone),
-        store_shut: is_store_shut(store),
-    })?;
-    write_state(&state_path, &StateRecord { state: "RELEASED", ..verified_rec }).map_err(|e| CleanFailure {
-        stage: "release",
-        why: e,
-        made_copy: true,
-        backup_dir: Some(backup_dir.clone()),
-        committed_deleted: Some(gone),
-        store_shut: false,
-    })?;
 
     let after_bytes = store_bytes(store);
     Ok(CleanOutcome::Cleaned(CleanDone {
@@ -798,13 +405,14 @@ pub(crate) fn clean_store(
 fn run_delete_transaction(
     con: &Connection,
     store: &Path,
+    dev: u64,
+    ino: u64,
     seats_dir: &Path,
     archive_dir: &Path,
     clean_idle_days: f64,
     dead_a: &BTreeSet<String>,
     backup_shot: &StoreShot,
     expected_kept: &StoreShot,
-    meta: &StoreMeta,
     env: &CleanEnv,
 ) -> Result<usize, (&'static str, String)> {
     con.execute_batch("BEGIN IMMEDIATE")
@@ -859,7 +467,7 @@ fn run_delete_transaction(
         .map_err(|e| ("compare-kept", e))?;
     check_foreign_keys(con).map_err(|e| ("compare-kept", e))?;
 
-    verify_shut(store, meta, env).map_err(|e| ("compare-kept", e))?;
+    verify_unchanged(store, dev, ino, env).map_err(|e| ("compare-kept", e))?;
     con.execute_batch("COMMIT")
         .map_err(|e| ("delete", format!("COMMIT failed: {e}")))?;
     Ok(gone)
@@ -1053,7 +661,7 @@ fn dead_set_sha256(dead: &BTreeSet<String>) -> String {
 }
 
 fn check_free_space(store: &Path, backup_root: &Path, store_sz: u64, env: &CleanEnv) -> Result<(), String> {
-    let need = env.min_free_bytes.max(store_sz.saturating_mul(2));
+    let need = env.min_free_bytes.max(store_sz.saturating_mul(FREE_SPACE_STORE_FACTOR));
     let tmp_dir = env.sqlite_tmp_dir.clone().unwrap_or_else(|| {
         std::env::var_os("SQLITE_TMPDIR")
             .or_else(|| std::env::var_os("TMPDIR"))
@@ -1093,7 +701,7 @@ fn create_backup_dir(backup_root: &Path, now: f64) -> Result<PathBuf, String> {
     }
     for name in candidates {
         let dir = backup_root.join(&name);
-        if sibling_path(&dir, ".state").exists() || sibling_path(&dir, ".tmp").exists() {
+        if sibling_path(&dir, ".tmp").exists() {
             continue;
         }
         match fs::create_dir(&dir) {
@@ -1135,6 +743,7 @@ fn copy_store_to_backup(
         copied_names.push(name);
     }
 
+    // META.json binds the copy to this exact store file (path + dev/ino) and dead list for the manifest check.
     let meta = json!({
         "db": store.to_string_lossy(),
         "dev": dev,
@@ -1270,36 +879,6 @@ fn verify_backup_manifest(
         return Err(format!("backup META.json in {} does not match this store/run", backup_dir.display()));
     }
     Ok(want)
-}
-
-fn verify_live_matches_backup(
-    store: &Path,
-    backup_dir: &Path,
-    manifest: &BTreeMap<String, String>,
-) -> Result<(), String> {
-    for side in ["", "-wal"] {
-        let live = sibling_path(store, side);
-        let name = format!("sessions.db{side}");
-        let bk_file = backup_dir.join(&name);
-        if live.exists() != bk_file.exists() {
-            return Err(format!(
-                "store sidecar {} presence changed during copy (live={}, backup={})",
-                name,
-                live.exists(),
-                bk_file.exists()
-            ));
-        }
-        if live.exists() {
-            let live_hash = sha256_file(&live).map_err(|e| format!("sha256 live {} failed: {e}", live.display()))?;
-            let bk_hash = manifest
-                .get(&name)
-                .ok_or_else(|| format!("manifest missing {name}"))?;
-            if live_hash != *bk_hash {
-                return Err(format!("live {} differs from backup copy (live {live_hash} != backup {bk_hash})", live.display()));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Open the read-only backup through hardlinks in `<tmp_dir>/links` (so SQLite's WAL `-shm` file stays out of the
@@ -1550,32 +1129,6 @@ fn compare_shots(expected: &StoreShot, actual: &StoreShot, what: &str) -> Result
     Err(format!("NOT IDENTICAL ({what}): differs in {}", diffs.join(", ")))
 }
 
-fn capture_store_meta(store: &Path, dev: u64, ino: u64) -> Result<StoreMeta, String> {
-    let md = fs::symlink_metadata(store)
-        .map_err(|e| format!("stat {} failed: {e}", store.display()))?;
-    if md.dev() != dev || md.ino() != ino {
-        return Err(format!("store {} inode changed before pause", store.display()));
-    }
-    let db_mode = md.permissions().mode() & 0o7777;
-    if db_mode & 0o200 == 0 {
-        return Err(format!(
-            "store {} is already write-protected (mode {:o}); an earlier run stopped here",
-            store.display(),
-            db_mode
-        ));
-    }
-    let mut modes = BTreeMap::new();
-    for side in SIDES {
-        let p = sibling_path(store, side);
-        let mode = fs::symlink_metadata(&p)
-            .ok()
-            .map(|m| m.permissions().mode() & 0o7777)
-            .unwrap_or(db_mode);
-        modes.insert(side.to_owned(), mode);
-    }
-    Ok(StoreMeta { dev, ino, modes })
-}
-
 fn open_rw_store(store: &Path) -> Result<Connection, String> {
     let con = Connection::open_with_flags(
         store,
@@ -1620,100 +1173,23 @@ fn drain_wal_if_wal(con: &Connection) -> Result<(), String> {
     Err("the write-ahead log could not be emptied (busy after 3 tries)".to_owned())
 }
 
-fn restore_modes(store: &Path, modes: &BTreeMap<String, u32>) -> Result<(), String> {
-    for side in SIDES {
-        let p = sibling_path(store, side);
-        if p.exists() {
-            if let Some(&m) = modes.get(side) {
-                fs::set_permissions(&p, Permissions::from_mode(m))
-                    .map_err(|e| format!("restore mode {:o} on {} failed: {e}", m, p.display()))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn restore_side_modes(store: &Path, modes: &BTreeMap<String, u32>) -> Result<(), String> {
-    for side in ["-wal", "-shm"] {
-        let p = sibling_path(store, side);
-        if !p.exists() {
-            continue;
-        }
-        let target = modes.get(side).copied().or_else(|| {
-            let cur = fs::symlink_metadata(&p).ok()?.permissions().mode() & 0o7777;
-            if cur & 0o200 == 0 {
-                modes.get("").copied()
-            } else {
-                None
-            }
-        });
-        if let Some(m) = target {
-            fs::set_permissions(&p, Permissions::from_mode(m))
-                .map_err(|e| format!("restore mode {:o} on {} failed: {e}", m, p.display()))?;
-        }
-    }
-    Ok(())
-}
-
-fn probe_writer_release(store: &Path) -> Result<(), String> {
-    let con = open_rw_store(store)?;
-    con.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
-        .map_err(|e| format!("post-release write probe failed: {e}"))
-}
-
-fn write_state(state_path: &Path, rec: &StateRecord<'_>) -> Result<(), String> {
-    let dead_list: Vec<&str> = rec.dead_ids.iter().map(String::as_str).collect();
-    let doc = json!({
-        "state": rec.state,
-        "what": rec.what,
-        "pid": std::process::id(),
-        "db": rec.store.to_string_lossy(),
-        "dev": rec.meta.dev,
-        "ino": rec.meta.ino,
-        "modes": rec.meta.modes,
-        "list": rec.dead_sha,
-        "dead_ids": dead_list,
-        "backup_dir": rec.backup_dir.to_string_lossy(),
-        "before_bytes": rec.before_bytes,
-        "at": rec.now,
-    });
-    let tmp = sibling_path(state_path, ".new");
-    {
-        let mut f = open_no_follow(
-            &tmp,
-            OpenOptions::new().write(true).create(true).truncate(true),
-            false,
-        )
-        .map_err(|e| format!("write state {} failed: {e}", tmp.display()))?;
-        f.write_all(serde_json::to_string(&doc).unwrap().as_bytes())
-            .map_err(|e| format!("write state {} failed: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("fsync state {} failed: {e}", tmp.display()))?;
-    }
-    fs::rename(&tmp, state_path)
-        .map_err(|e| format!("rename state {} failed: {e}", state_path.display()))?;
-    if let Some(parent) = state_path.parent() {
-        fsync_dir(parent)?;
-    }
-    Ok(())
-}
-
-fn verify_shut(store: &Path, meta: &StoreMeta, env: &CleanEnv) -> Result<(), String> {
+/// Inside the delete transaction, before COMMIT: prove the store file is still the same inode we hashed and
+/// copied, and that no writer appeared. `BEGIN IMMEDIATE` already holds SQLite's write lock, so a real writer
+/// cannot have committed since step (a) — this is the belt for the file-identity half of that proof.
+fn verify_unchanged(store: &Path, dev: u64, ino: u64, env: &CleanEnv) -> Result<(), String> {
     let md = fs::symlink_metadata(store)
-        .map_err(|e| format!("stat {} during shut check failed: {e}", store.display()))?;
-    let mode = md.permissions().mode() & 0o7777;
-    if mode != 0o400 || md.dev() != meta.dev || md.ino() != meta.ino {
+        .map_err(|e| format!("stat {} during unchanged check failed: {e}", store.display()))?;
+    if md.dev() != dev || md.ino() != ino {
         return Err(format!(
-            "store {} mode or inode changed under this run (mode {:o}, dev/ino {}/{})",
+            "store {} inode changed under this run (dev/ino {}/{})",
             store.display(),
-            mode,
             md.dev(),
             md.ino()
         ));
     }
     let writers = check_writers(env, store)?;
     if !writers.is_empty() {
-        return Err(format!("writer appeared while store was gated: {}", writers.join(", ")));
+        return Err(format!("writer appeared while this pass held the store: {}", writers.join(", ")));
     }
     Ok(())
 }

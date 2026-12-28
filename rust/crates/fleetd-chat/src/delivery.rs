@@ -18,9 +18,9 @@ use crate::store::{canonical_json_bytes, seat_key, ChatStore};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{Read, Seek};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 /// The delegate mark's sentence (`MARKED`).
 pub const MARKED: &str = "a delegate of this session (a subagent or a Workflow agent) ran a chat read, ack or search within the last %d minutes, and nothing proves this call is its seat's own run and not the delegate's";
@@ -138,8 +138,10 @@ pub fn ever_delegated(store: &ChatStore, session: &str) -> bool {
 
 /// May this call be a delegate's: did a delegate of `session` run a call within the mark, and is this call not proved the
 /// seat's own run ([`OWN_CALL`])? A mark that cannot be read answers yes: the discharge then does nothing (never a false
+const DELEGATE_MARK_S: i64 = 900;
+
 /// delivery).
-pub fn delegate_marked(settings: &Settings, store: &ChatStore, session: Option<&str>) -> bool {
+pub fn delegate_marked(_settings: &Settings, store: &ChatStore, session: Option<&str>) -> bool {
     let Some(session) = session.filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -153,7 +155,7 @@ pub fn delegate_marked(settings: &Settings, store: &ChatStore, session: Option<&
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
         Err(_) => return true,
     };
-    let window = settings.int("chat.delegate_mark_s") as f64;
+    let window = DELEGATE_MARK_S as f64;
     let mtime = st
         .modified()
         .ok()
@@ -355,7 +357,7 @@ pub fn remember(
 
 // Only undischarged, whole, directly addressed rows. Keep these beside the reader's
 // last numbered read: a later read replaces that numbering, not an earlier showing.
-type WholeRows = Vec<(String, String, bool)>; // id, folded sender, private
+type WholeRows = Vec<(String, String, bool)>; // id, folded sender (empty once answered), private
 
 fn whole_path(store: &ChatStore, seat: &str) -> PathBuf {
     store.state_path(LASTREAD_FAMILY, &format!("{}.whole.json", seat_key(seat)))
@@ -369,7 +371,7 @@ fn whole_rows(store: &ChatStore, seat: &str) -> std::result::Result<WholeRows, S
     }
 }
 
-/// The ids of the rows `seat` was shown whole and no answer of its has yet settled; None when the record does not read.
+/// The ids of the rows `seat` was shown whole, answered or not; None when the record does not read.
 pub(crate) fn whole_ids(store: &ChatStore, seat: &str) -> Option<BTreeSet<String>> {
     Some(whole_rows(store, seat).ok()?.into_iter().map(|r| r.0).collect())
 }
@@ -379,7 +381,8 @@ fn update_whole(store: &ChatStore, seat: &str, edit: impl FnOnce(&mut WholeRows)
     let mut rows = whole_rows(store, seat)?;
     edit(&mut rows);
     // Reuse the existing retained-row-ID budget. Eviction leaves an ask owed, never answered.
-    let bound = store.settings().usize("chat.row_home_keep_bytes");
+    const ROW_HOME_KEEP_BYTES: usize = 1_048_576;
+    let bound = ROW_HOME_KEEP_BYTES;
     let mut kept = rows.as_slice();
     loop {
         let bytes = serde_json::to_vec(kept).map_err(|e| e.to_string())?;
@@ -399,7 +402,7 @@ pub fn record_whole(store: &ChatStore, room: &str, seat: &str, ids: &[String]) -
     let names = [seat.to_string()];
     crate::span_index::visit_receipt(&store.room_path(room), ids, |id, row| {
         let Some(sender) = row.get("from").and_then(Value::as_str) else { return };
-        if crate::names::recipient_matches(sender, seat) { return; }
+        if crate::names::recipient_matches(sender, seat) && !crate::deliverable::is_helper_dm(row) { return; }
         let private = room.starts_with(crate::store::DM_PREFIX) || truthy(row.get("dm"));
         if crate::pending::recipients(row, &keys, false).iter().any(|(to, _)| crate::names::recipient_matches(to, seat))
             || crate::pending::is_ask(row, &names) || crate::inbox::is_invite(row, &names) {
@@ -411,6 +414,25 @@ pub fn record_whole(store: &ChatStore, room: &str, seat: &str, ids: &[String]) -
         let mut seen: BTreeSet<String> = rows.iter().map(|r| r.0.clone()).collect();
         rows.extend(add.into_iter().filter(|r| seen.insert(r.0.clone())));
     })
+}
+
+fn handed_path(store: &ChatStore, seat: &str) -> PathBuf {
+    store.global_dir.join(".state").join("wait-handed").join(format!("{}.json", crate::store::seat_key(seat)))
+}
+
+pub(crate) fn handed_ids(store: &ChatStore, seat: &str) -> BTreeSet<String> {
+    let kept = read_last_bytes(&handed_path(store, seat), 1 << 16);
+    kept.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub(crate) fn record_handed(store: &ChatStore, seat: &str, rows: &[(String, String)]) -> std::io::Result<()> {
+    let path = handed_path(store, seat);
+    let kept = read_last_bytes(&path, 1 << 16);
+    let mut ids: Vec<String> = kept.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    ids.extend(rows.iter().map(|(_, id)| id.clone()));
+    let ids = &ids[ids.len().saturating_sub(200)..];
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+    crate::store::atomic_write(&path, &serde_json::to_vec(ids)?).map_err(std::io::Error::other)
 }
 
 /// Snapshot before append.
@@ -461,12 +483,18 @@ pub(crate) fn answers_ask_of(store: &ChatStore, room: &str, row: &Map<String, Va
     found
 }
 
-/// Discard only after successful append. A failed cleanup can repeat an exact ID,
-/// never settle a different ask or change a previously posted answer.
+/// Settle only after successful append. A failed cleanup can repeat an exact ID, never settle a different ask or
+/// change a previously posted answer. A settled row keeps its id: dropped, the inbox called a row this seat had
+/// read and answered UNREAD.
 pub(crate) fn retire_whole(store: &ChatStore, seat: &str, shown: Option<&Value>) {
     let Some(ids) = shown.and_then(Value::as_array).filter(|a| !a.is_empty()) else { return };
     let ids: BTreeSet<_> = ids.iter().filter_map(Value::as_str).collect();
-    let _ = update_whole(store, seat, |rows| rows.retain(|r| !ids.contains(r.0.as_str())));
+    let _ = update_whole(store, seat, |rows| {
+        for r in rows.iter_mut().filter(|r| ids.contains(r.0.as_str())) {
+            // No later answer names an empty sender, and a private row answers no task.
+            (r.1, r.2) = (String::new(), true);
+        }
+    });
 }
 
 /// `saw_whole`: `read --id` printed `rid` whole, so an [n] its last read recorded as cut now names it.
@@ -552,851 +580,130 @@ fn int_field(cur: &Value, key: &str) -> Option<u64> {
     cur.get(key).and_then(Value::as_u64)
 }
 
+/// `[off, end)` of a regular room log, as `bounds` places it in the open file's size, and `off`. None where there is no such
+/// file, it is not the file `ident` names, or `bounds` names no span. The log is held in memory already (tmpfs, else the
+/// page cache): a reader copies the span it asks for out of it, and none keeps a second one.
+pub(crate) fn read_slice(
+    path: &std::path::Path,
+    ident: Option<(u64, u64)>,
+    bounds: impl FnOnce(u64) -> Option<(u64, u64)>,
+) -> std::io::Result<Option<(u64, Vec<u8>)>> {
+    let Some((fh, meta)) = fleetd_infra::fs::open_regular(path)? else { return Ok(None) };
+    if ident.is_some_and(|id| id != (meta.dev(), meta.ino())) {
+        return Ok(None);
+    }
+    let Some((off, end)) = bounds(meta.len()) else { return Ok(None) };
+    let mut data = vec![0u8; end.saturating_sub(off) as usize];
+    fh.read_exact_at(&mut data, off)?;
+    Ok(Some((off, data)))
+}
+
+pub(crate) fn read_tail_span(path: &std::path::Path, dev: u64, ino: u64, width: u64) -> std::io::Result<Option<(u64, Vec<u8>)>> {
+    read_slice(path, Some((dev, ino)), |size| Some((size.saturating_sub(width), size)))
+}
+
+/// Read the last `max_bytes` of a regular room log (used by `postop::rows_from`).
+pub(crate) fn read_last_bytes(path: &std::path::Path, max_bytes: u64) -> Option<Vec<u8>> {
+    // fail-open-allow: callers (`rows_from`) treat unreadable/missing files as empty tail
+    read_slice(path, None, |size| Some((size.saturating_sub(max_bytes), size))).ok().flatten().map(|(_, data)| data)
+}
+
+/// Read `[from..eof)` of a regular room log pinned to `(dev, ino)` when `eof - from <= max_bytes` (used by
+/// `doorbell::ack_ids_since` and cold `ackop` legacy-ack checks).
+pub(crate) fn read_range_from(path: &std::path::Path, dev: u64, ino: u64, from: u64, max_bytes: u64) -> Option<Vec<u8>> {
+    // fail-open-allow: callers fall back to `span_index` when the room moved or exceeded `max_bytes`
+    read_slice(path, Some((dev, ino)), |size| (from <= size && size - from <= max_bytes).then_some((from, size)))
+        .ok()
+        .flatten()
+        .map(|(_, data)| data)
+}
+
+/// `(row or None, start, end)` of each complete line of `data`, a room log's bytes from `off`.
+pub(crate) fn lines_of(data: &[u8], off: u64) -> Vec<(Option<Row>, u64, u64)> {
+    let mut entries = Vec::new();
+    let mut pos = off;
+    for line in data.split_inclusive(|b| *b == b'\n') {
+        let end = pos + line.len() as u64;
+        match line.strip_suffix(b"\n") {
+            None => break,
+            Some(b"") => {}
+            Some(chunk) => entries.push((line_row(chunk), pos, end)),
+        }
+        pos = end;
+    }
+    entries
+}
+
 /// `window(room, cur, cap)`: complete rows past the cursor, from ONE fstat'd fd, at most `cap` bytes. `None` when there is
 /// nothing to read. The offset is trusted only on the file it names: a rotated or replaced file restarts at zero and parks
 /// every row through the row the cursor names. A complete pass reaching EOF without the row resets once to zero: duplicate
 /// replay is accepted, loss is forbidden.
-const TAIL_CACHE_MAX_ENTRIES: usize = 1024;
-const TAIL_CACHE_MAX_BYTES: usize = 48 << 20;
-const TAIL_CACHE_MAX_ENTRY_BYTES: usize = 1 << 20;
-const TAIL_CACHE_WINDOWS_PER_ROOM: usize = 4;
-const TAIL_PROBE_BYTES: usize = 64;
-
-#[derive(Clone)]
-struct RoomTail {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: i64,
-    ctime_ns: i64,
-    /// Settled stamp verified when `bytes` was last checked against disk (enables zero-open fast hits).
-    settled_stamp: Option<crate::statkey::Stamp>,
-    /// Starting byte offset of `bytes` in the room file.
-    base: u64,
-    /// Cached raw bytes covering `[base .. base + bytes.len())`.
-    bytes: Arc<Vec<u8>>,
-    /// First up to `TAIL_PROBE_BYTES` bytes at offset 0 of the room file (detects same-inode head rewrites).
-    file_head: Arc<[u8]>,
-    /// Monotonic LRU touch sequence across all cached windows.
-    seq: u64,
-}
-
-impl RoomTail {
-    fn end(&self) -> u64 {
-        self.base + self.bytes.len() as u64
-    }
-
-    fn heap_bytes(&self) -> usize {
-        self.bytes.capacity() + self.file_head.len() + std::mem::size_of::<RoomTail>()
-    }
-}
-
-#[derive(Default)]
-struct RoomTailCache {
-    rooms: HashMap<PathBuf, Vec<RoomTail>>,
-    total_entries: usize,
-    total_bytes: usize,
-    seq: u64,
-}
-
-impl RoomTailCache {
-    fn next_seq(&mut self) -> u64 {
-        self.seq = self.seq.wrapping_add(1);
-        self.seq
-    }
-
-    fn len(&self) -> usize {
-        self.total_entries
-    }
-
-    fn slice_if_settled(
-        &mut self,
-        path: &std::path::Path,
-        file_stamp: crate::statkey::Stamp,
-        off: u64,
-        want_end: u64,
-    ) -> Option<Vec<u8>> {
-        let hit_idx = {
-            let windows = self.rooms.get(path)?;
-            windows.iter().position(|entry| {
-                entry.settled_stamp == Some(file_stamp) && entry.base <= off && want_end <= entry.end()
-            })?
-        };
-        let seq = self.next_seq();
-        let entry = &mut self.rooms.get_mut(path)?[hit_idx];
-        entry.seq = seq;
-        Some(entry.bytes[(off - entry.base) as usize..(want_end - entry.base) as usize].to_vec())
-    }
-
-    /// Return the best cached window overlapping or touching `[off..want_end)` for `path`.
-    /// When a strictly adjacent historical chunk (`off == w.end()`, `want_end < fsize`) would exceed
-    /// `TAIL_CACHE_MAX_ENTRY_BYTES` if merged, skips `w` so the new chunk lands in a sibling window
-    /// instead of sliding `w` forward and evicting earlier chunks.
-    fn snapshot_for(
-        &mut self,
-        path: &std::path::Path,
-        off: u64,
-        want_end: u64,
-        fsize: u64,
-    ) -> Option<RoomTail> {
-        let best_idx = {
-            let windows = self.rooms.get(path)?;
-            windows
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| {
-                    if off > w.end() || want_end < w.base {
-                        return false;
-                    }
-                    if off == w.end()
-                        && want_end < fsize
-                        && w.bytes.len().saturating_add((want_end - off) as usize) > TAIL_CACHE_MAX_ENTRY_BYTES
-                    {
-                        return false;
-                    }
-                    true
-                })
-                .max_by_key(|(_, w)| {
-                    let overlap = want_end.min(w.end()).saturating_sub(off.max(w.base));
-                    (overlap, w.end())
-                })
-                .map(|(i, _)| i)?
-        };
-        let seq = self.next_seq();
-        let entry = &mut self.rooms.get_mut(path)?[best_idx];
-        entry.seq = seq;
-        Some(entry.clone())
-    }
-
-    fn evict_one_global(&mut self) -> bool {
-        let victim = self
-            .rooms
-            .iter()
-            .flat_map(|(path, windows)| {
-                windows.iter().enumerate().map(move |(idx, w)| (w.seq, path, idx))
-            })
-            .min_by_key(|(seq, _, _)| *seq)
-            .map(|(_, path, idx)| (path.clone(), idx));
-        let Some((path, idx)) = victim else { return false };
-        let empty = if let Some(windows) = self.rooms.get_mut(&path) {
-            let gone = windows.swap_remove(idx);
-            self.total_entries = self.total_entries.saturating_sub(1);
-            self.total_bytes = self.total_bytes.saturating_sub(gone.bytes.len());
-            windows.is_empty()
-        } else {
-            false
-        };
-        if empty {
-            self.rooms.remove(&path);
-        }
-        true
-    }
-
-    fn insert(&mut self, path: PathBuf, mut entry: RoomTail) {
-        if entry.bytes.is_empty() || entry.bytes.len() > TAIL_CACHE_MAX_ENTRY_BYTES {
-            return;
-        }
-        let new_end = entry.end();
-        if let Some(windows) = self.rooms.get_mut(&path) {
-            let mut i = 0;
-            while i < windows.len() {
-                let w = &windows[i];
-                let stale_inode = (w.dev, w.ino) != (entry.dev, entry.ino);
-                let stale_shrink = w.end() > entry.size || w.size > entry.size;
-                let overlaps = w.base < new_end && entry.base < w.end();
-                if stale_inode || stale_shrink || overlaps {
-                    let gone = windows.swap_remove(i);
-                    self.total_entries = self.total_entries.saturating_sub(1);
-                    self.total_bytes = self.total_bytes.saturating_sub(gone.bytes.len());
-                } else {
-                    i += 1;
-                }
-            }
-            while windows.len() >= TAIL_CACHE_WINDOWS_PER_ROOM {
-                // Prefer evicting the oldest non-EOF historical window so live EOF tails stay pinned.
-                let victim_idx = windows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, w)| w.end() < entry.size)
-                    .min_by_key(|(_, w)| w.seq)
-                    .map(|(idx, _)| idx)
-                    .or_else(|| windows.iter().enumerate().min_by_key(|(_, w)| w.seq).map(|(idx, _)| idx));
-                let Some(idx) = victim_idx else { break };
-                let gone = windows.swap_remove(idx);
-                self.total_entries = self.total_entries.saturating_sub(1);
-                self.total_bytes = self.total_bytes.saturating_sub(gone.bytes.len());
-            }
-            if windows.is_empty() {
-                self.rooms.remove(&path);
-            }
-        }
-        let add = entry.bytes.len();
-        while self.total_entries >= TAIL_CACHE_MAX_ENTRIES
-            || self.total_bytes.saturating_add(add) > TAIL_CACHE_MAX_BYTES
-        {
-            if !self.evict_one_global() {
-                break;
-            }
-        }
-        entry.seq = self.next_seq();
-        self.total_entries = self.total_entries.saturating_add(1);
-        self.total_bytes = self.total_bytes.saturating_add(add);
-        self.rooms.entry(path).or_default().push(entry);
-    }
-
-    fn remove(&mut self, path: &std::path::Path) {
-        if let Some(removed) = self.rooms.remove(path) {
-            self.total_entries = self.total_entries.saturating_sub(removed.len());
-            let bytes: usize = removed.iter().map(|w| w.bytes.len()).sum();
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
-        }
-    }
-
-    fn heap_bytes(&self) -> usize {
-        self.rooms
-            .iter()
-            .map(|(path, windows)| {
-                path.as_os_str().len()
-                    + std::mem::size_of::<(PathBuf, Vec<RoomTail>)>()
-                    + windows.capacity().saturating_sub(windows.len()) * std::mem::size_of::<RoomTail>()
-                    + windows.iter().map(RoomTail::heap_bytes).sum::<usize>()
-            })
-            .sum()
-    }
-}
-
-type RoomTails = Mutex<RoomTailCache>;
-
-fn room_tails() -> &'static RoomTails {
-    static TAILS: OnceLock<RoomTails> = OnceLock::new();
-    TAILS.get_or_init(Default::default)
-}
-
-pub(crate) fn evict_room_tail(path: &std::path::Path) {
-    if let Ok(mut held) = room_tails().lock() {
-        held.remove(path);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn clear_room_tails_for_paths(paths: &[PathBuf]) {
-    if let Ok(mut held) = room_tails().lock() {
-        for p in paths {
-            held.remove(p);
-        }
-    }
-}
-
-fn read_exact_at_vec(fh: &fs::File, at: u64, len: usize) -> std::io::Result<Vec<u8>> {
-    use std::os::unix::fs::FileExt;
-    let mut buf = vec![0u8; len];
-    if len > 0 {
-        fh.read_exact_at(&mut buf, at)?;
-    }
-    Ok(buf)
-}
-
-fn probe_tail_matches(fh: &fs::File, snap: &RoomTail) -> bool {
-    use std::os::unix::fs::FileExt;
-    let mut scratch = [0u8; TAIL_PROBE_BYTES];
-    if !snap.file_head.is_empty() {
-        let n = snap.file_head.len();
-        if fh.read_exact_at(&mut scratch[..n], 0).is_err() || &scratch[..n] != snap.file_head.as_ref() {
-            return false;
-        }
-    }
-    if snap.base > 0 {
-        let n = snap.bytes.len().min(TAIL_PROBE_BYTES);
-        if fh.read_exact_at(&mut scratch[..n], snap.base).is_err() || scratch[..n] != snap.bytes[..n] {
-            return false;
-        }
-    }
-    let tail_n = snap.bytes.len().min(TAIL_PROBE_BYTES);
-    let tail_at = snap.end() - tail_n as u64;
-    if snap.base == 0 && tail_at == 0 {
-        return true;
-    }
-    fh.read_exact_at(&mut scratch[..tail_n], tail_at).is_ok()
-        && scratch[..tail_n] == snap.bytes[snap.bytes.len() - tail_n..]
-}
-
-fn merge_tail_window(
-    snap: &RoomTail,
-    range: (u64, u64),
-    head_delta: &[u8],
-    tail_delta: &[u8],
-    assembled: &[u8],
-    open_stamp: crate::statkey::Stamp,
-) -> Option<RoomTail> {
-    let (off, want_end) = range;
-    let (dev, ino) = (snap.dev, snap.ino);
-    let fsize = open_stamp.2;
-    let settled_stamp = crate::statkey::is_settled(open_stamp).then_some(open_stamp);
-    if head_delta.is_empty() && tail_delta.is_empty() {
-        return Some(RoomTail {
-            dev,
-            ino,
-            size: fsize,
-            mtime_ns: open_stamp.3,
-            ctime_ns: open_stamp.4,
-            settled_stamp,
-            base: snap.base,
-            bytes: Arc::clone(&snap.bytes),
-            file_head: Arc::clone(&snap.file_head),
-            seq: 0,
-        });
-    }
-    let total_len = head_delta.len() + snap.bytes.len() + tail_delta.len();
-    let comb_base = off.min(snap.base);
-    if total_len <= TAIL_CACHE_MAX_ENTRY_BYTES {
-        let mut merged = Vec::with_capacity(total_len);
-        merged.extend_from_slice(head_delta);
-        merged.extend_from_slice(&snap.bytes);
-        merged.extend_from_slice(tail_delta);
-        return Some(RoomTail {
-            dev,
-            ino,
-            size: fsize,
-            mtime_ns: open_stamp.3,
-            ctime_ns: open_stamp.4,
-            settled_stamp,
-            base: comb_base,
-            bytes: Arc::new(merged),
-            file_head: Arc::clone(&snap.file_head),
-            seq: 0,
-        });
-    }
-    // Slide the tail window forward on append-at-tail rather than collapsing the cache down to a
-    // tiny newly-appended slice (which would force lagging seats to re-read their full lag).
-    if want_end >= snap.end() {
-        let drop_n = total_len - TAIL_CACHE_MAX_ENTRY_BYTES;
-        let mut kept = Vec::with_capacity(TAIL_CACHE_MAX_ENTRY_BYTES);
-        let mut skip = drop_n;
-        for part in [head_delta, snap.bytes.as_slice(), tail_delta] {
-            if skip >= part.len() {
-                skip -= part.len();
-            } else {
-                kept.extend_from_slice(&part[skip..]);
-                skip = 0;
-            }
-        }
-        return Some(RoomTail {
-            dev,
-            ino,
-            size: fsize,
-            mtime_ns: open_stamp.3,
-            ctime_ns: open_stamp.4,
-            settled_stamp,
-            base: comb_base + drop_n as u64,
-            bytes: Arc::new(kept),
-            file_head: Arc::clone(&snap.file_head),
-            seq: 0,
-        });
-    }
-    if assembled.len() <= TAIL_CACHE_MAX_ENTRY_BYTES {
-        return Some(RoomTail {
-            dev,
-            ino,
-            size: fsize,
-            mtime_ns: open_stamp.3,
-            ctime_ns: open_stamp.4,
-            settled_stamp,
-            base: off,
-            bytes: Arc::new(assembled.to_vec()),
-            file_head: Arc::clone(&snap.file_head),
-            seq: 0,
-        });
-    }
-    None
-}
-
-/// Shared probe-verified incremental reader over `room_tails()` for a regular file slice `[off..want_end)`.
-/// Returns `Ok(Some((off, want_end, bytes)))` when `bounds_for_size(file_size)` yields
-/// `Some((off, want_end))` and `expected_ident` (when given) matches `(dev, ino)`, `Ok(None)` when
-/// absent/empty/out-of-bounds; the returned offsets are the bounds the bytes were read under.
-fn read_cached_slice_spanned(
-    path: &std::path::Path,
-    expected_ident: Option<(u64, u64)>,
-    bounds_for_size: impl Fn(u64) -> Option<(u64, u64)>,
-) -> std::io::Result<Option<(u64, u64, Vec<u8>)>> {
-    use std::os::unix::fs::MetadataExt;
-    let st = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => m,
-        Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "room log is not a regular file")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            evict_room_tail(path);
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    };
-    if expected_ident.is_some_and(|id| id != (st.dev(), st.ino())) {
-        return Ok(None);
-    }
-    let Some((off, want_end)) = bounds_for_size(st.size()) else {
-        return Ok(None);
-    };
-    if want_end <= off {
-        return Ok(Some((off, want_end, Vec::new())));
-    }
-    let file_stamp = crate::statkey::stamp_of(&st);
-    if crate::statkey::is_settled(file_stamp) {
-        if let Some(hit) = room_tails()
-            .lock()
-            .ok()
-            .and_then(|mut held| held.slice_if_settled(path, file_stamp, off, want_end))
-        {
-            return Ok(Some((off, want_end, hit)));
-        }
-    }
-    let mut fh = match fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            evict_room_tail(path);
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    };
-    let meta = fh.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "room log is not a regular file"));
-    }
-    let (dev, ino, fsize) = (meta.dev(), meta.ino(), meta.size());
-    if expected_ident.is_some_and(|id| id != (dev, ino)) {
-        return Ok(None);
-    }
-    let Some((off, want_end)) = bounds_for_size(fsize) else {
-        return Ok(None);
-    };
-    if want_end <= off {
-        return Ok(Some((off, want_end, Vec::new())));
-    }
-    let open_stamp = crate::statkey::stamp_of(&meta);
-    let prior = room_tails()
-        .lock()
-        .ok()
-        .and_then(|mut held| held.snapshot_for(path, off, want_end, fsize));
-    if let Some(snap) = prior.filter(|s| {
-        (s.dev, s.ino) == (dev, ino)
-            && !s.bytes.is_empty()
-            && s.end() <= fsize
-            && s.size <= fsize
-            && (s.size < fsize || (s.mtime_ns, s.ctime_ns) == (open_stamp.3, open_stamp.4))
-            && off <= s.end()
-            && want_end >= s.base
-    }) {
-        if probe_tail_matches(&fh, &snap) {
-            let head_len = snap.base.saturating_sub(off) as usize;
-            let tail_len = want_end.saturating_sub(snap.end()) as usize;
-            // fail-open-allow: cache delta read failure falls through to the direct read below
-            if let (Ok(head_delta), Ok(tail_delta)) = (
-                read_exact_at_vec(&fh, off, head_len),
-                read_exact_at_vec(&fh, snap.end(), tail_len),
-            ) {
-                let after_meta = fh.metadata().ok();
-                let after_stamp = after_meta.as_ref().map(crate::statkey::stamp_of);
-                let shrunk = after_meta.as_ref().is_some_and(|am| am.size() < snap.end());
-                if !shrunk {
-                    let mid_start = (off.max(snap.base) - snap.base) as usize;
-                    let mid_end = (want_end.min(snap.end()) - snap.base) as usize;
-                    let mut assembled =
-                        Vec::with_capacity(head_delta.len() + (mid_end - mid_start) + tail_delta.len());
-                    assembled.extend_from_slice(&head_delta);
-                    assembled.extend_from_slice(&snap.bytes[mid_start..mid_end]);
-                    assembled.extend_from_slice(&tail_delta);
-                    if after_stamp == Some(open_stamp) {
-                        if let Some(entry) = merge_tail_window(
-                            &snap,
-                            (off, want_end),
-                            &head_delta,
-                            &tail_delta,
-                            &assembled,
-                            open_stamp,
-                        ) {
-                            if let Ok(mut held) = room_tails().lock() {
-                                held.insert(path.to_path_buf(), entry);
-                            }
-                        }
-                    }
-                    return Ok(Some((off, want_end, assembled)));
-                }
-            }
-        }
-    }
-    let want = (want_end - off) as usize;
-    fh.seek(std::io::SeekFrom::Start(off))?;
-    let mut buf = Vec::with_capacity(want);
-    fh.by_ref().take(want as u64).read_to_end(&mut buf)?;
-    let same_stamp = fh.metadata().ok().map(|after| crate::statkey::stamp_of(&after)) == Some(open_stamp);
-    if !buf.is_empty() && buf.len() <= TAIL_CACHE_MAX_ENTRY_BYTES && same_stamp {
-        let head_len = fsize.min(TAIL_PROBE_BYTES as u64) as usize;
-        // fail-open-allow: cache head probe failure only skips populating the cache; the read succeeded
-        let file_head = if off == 0 && buf.len() >= head_len {
-            Some(buf[..head_len].to_vec())
-        } else {
-            read_exact_at_vec(&fh, 0, head_len).ok()
-        };
-        if let Some(file_head) = file_head {
-            let entry = RoomTail {
-                dev,
-                ino,
-                size: fsize,
-                mtime_ns: open_stamp.3,
-                ctime_ns: open_stamp.4,
-                settled_stamp: crate::statkey::is_settled(open_stamp).then_some(open_stamp),
-                base: off,
-                bytes: Arc::new(buf.clone()),
-                file_head: Arc::from(file_head),
-                seq: 0,
-            };
-            if let Ok(mut held) = room_tails().lock() {
-                held.insert(path.to_path_buf(), entry);
-            }
-        }
-    } else if buf.is_empty() || !same_stamp {
-        if let Ok(mut held) = room_tails().lock() {
-            held.remove(path);
-        }
-    }
-    Ok(Some((off, want_end, buf)))
-}
-
-/// [`read_cached_slice_spanned`] keeping only the bytes.
-fn read_cached_slice(
-    path: &std::path::Path,
-    expected_ident: Option<(u64, u64)>,
-    bounds_for_size: impl Fn(u64) -> Option<(u64, u64)>,
-) -> std::io::Result<Option<Vec<u8>>> {
-    read_cached_slice_spanned(path, expected_ident, bounds_for_size)
-        .map(|got| got.map(|(_, _, bytes)| bytes))
-}
-
-pub(crate) fn read_tail_span_cached(
-    path: &std::path::Path,
-    dev: u64,
-    ino: u64,
-    width: u64,
-) -> std::io::Result<Option<(u64, Vec<u8>)>> {
-    read_cached_slice_spanned(path, Some((dev, ino)), |size| {
-        Some((size.saturating_sub(width), size))
-    })
-    .map(|got| got.map(|(off, _, bytes)| (off, bytes)))
-}
-
-/// Read the last `max_bytes` of a regular room log through `RoomTailCache` (used by `postop::rows_from`).
-pub(crate) fn read_last_bytes_cached(path: &std::path::Path, max_bytes: u64) -> Option<Vec<u8>> {
-    if max_bytes == 0 {
-        return Some(Vec::new());
-    }
-    // fail-open-allow: callers (`rows_from`) treat unreadable/missing files as empty tail
-    read_cached_slice(path, None, |size| {
-        if size == 0 {
-            None
-        } else {
-            Some((size.saturating_sub(max_bytes), size))
-        }
-    })
-    .ok()
-    .flatten()
-}
-
-/// Read `[from..eof)` of a regular room log pinned to `(dev, ino)` when `eof - from <= max_bytes`,
-/// through `RoomTailCache` (used by `doorbell::ack_ids_since` and cold `ackop` legacy-ack checks).
-pub(crate) fn read_range_from_cached(
-    path: &std::path::Path,
-    dev: u64,
-    ino: u64,
-    from: u64,
-    max_bytes: u64,
-) -> Option<Vec<u8>> {
-    // fail-open-allow: callers fall back to `span_index` when the room moved or exceeded `max_bytes`
-    read_cached_slice(path, Some((dev, ino)), |size| {
-        (from <= size && size.saturating_sub(from) <= max_bytes).then_some((from, size))
-    })
-    .ok()
-    .flatten()
-}
-
 pub fn window(
     store: &ChatStore,
     room: &str,
     cur: &Value,
     cap: Option<usize>,
 ) -> Result<Option<Window>> {
-    window_holding(store, room, cur, cap, true)
-}
-
-/// [`window`]; `hold` false leaves the bytes it read out of the shared tails: for a reader that keeps the parsed rows itself
-/// and asks again only for what came after them.
-pub(crate) fn window_holding(
-    store: &ChatStore,
-    room: &str,
-    cur: &Value,
-    cap: Option<usize>,
-    hold: bool,
-) -> Result<Option<Window>> {
     let cap = cap.unwrap_or_else(|| store.settings().usize("chat.scan_cap_bytes"));
-    let path = store.room_path(room);
-    let mut st = match fs::symlink_metadata(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    if !st.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "room log is not a regular file",
-        )
-        .into());
-    }
-    use std::os::unix::fs::MetadataExt;
-    let compute = |s: &fs::Metadata| {
-        let stamp = Some(s.ctime() * 1_000_000_000 + s.ctime_nsec());
-        let mut off = int_field(cur, "off").unwrap_or(0);
-        let mut suppress: Option<String> = cur.get("skip").and_then(|v| v.as_str()).map(str::to_string);
-        if suppress.as_deref() == Some("") {
-            suppress = None;
-        }
-        let fresh = cursor::replaced_in_place(s, cur);
-        let (anchored, mut anchor) = cursor::cursor_row(cur);
-        let mut at_eof = false;
-        if (Some(s.dev()), Some(s.ino())) != (int_field(cur, "dev"), int_field(cur, "ino"))
-            || s.size() < off
-            || fresh
-        {
-            off = 0;
-            suppress = if anchored {
-                anchor.clone()
-            } else {
-                cur.get("rid").and_then(|v| v.as_str()).map(str::to_string)
-            };
-            anchor = None;
-        } else if s.size() == off {
-            at_eof = true;
-        }
-        (stamp, off, suppress, fresh, anchor, at_eof)
-    };
-    let (mut stamp, mut off, mut suppress, mut fresh, mut anchor, at_eof) = compute(&st);
-    if at_eof {
+    let Some((fh, st)) = fleetd_infra::fs::open_regular(&store.room_path(room))? else { return Ok(None) };
+    let ct = Some(st.ctime() * 1_000_000_000 + st.ctime_nsec());
+    let mut off = int_field(cur, "off").unwrap_or(0);
+    let mut suppress = cur.get("skip").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let replaced = cursor::replaced_in_place(&st, cur);
+    let (anchored, mut anchor) = cursor::cursor_row(cur);
+    let mut ground = cur.get("rid").and_then(Value::as_str).map(str::to_string);
+    if (Some(st.dev()), Some(st.ino())) != (int_field(cur, "dev"), int_field(cur, "ino")) || st.size() < off || replaced {
+        off = 0;
+        suppress = if anchored { anchor.take() } else { ground.clone() };
+        anchor = None;
+    } else if st.size() == off {
         return Ok(suppress.map(|_| Window {
             dev: Some(st.dev()),
             ino: Some(st.ino()),
-            ct: stamp,
-            replaced: fresh,
+            ct,
+            replaced,
             file_size: Some(st.size()),
             ..Window::default()
         }));
     }
-    let file_stamp = crate::statkey::stamp_of(&st);
-    let mut want_end = st.size().min(off.saturating_add(cap as u64));
-    let cached = crate::statkey::is_settled(file_stamp)
-        .then(|| {
-            room_tails()
-                .lock()
-                .ok()
-                .and_then(|mut held| held.slice_if_settled(&path, file_stamp, off, want_end))
-        })
-        .flatten();
-    let data = if let Some(hit) = cached {
-        hit
-    } else {
-        let mut fh = match fleetd_infra::fs::open_no_follow(&path, fs::OpenOptions::new().read(true), true) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                evict_room_tail(&path);
-                return Ok(None);
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let m = fh.metadata()?;
-        if !m.file_type().is_file() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "room log is not a regular file").into());
-        }
-        let open_stamp = crate::statkey::stamp_of(&m);
-        if open_stamp != file_stamp {
-            st = m;
-            let (s2, o2, sup2, f2, a2, open_eof) = compute(&st);
-            stamp = s2;
-            off = o2;
-            suppress = sup2;
-            fresh = f2;
-            anchor = a2;
-            if open_eof {
-                return Ok(suppress.map(|_| Window {
-                    dev: Some(st.dev()),
-                    ino: Some(st.ino()),
-                    ct: stamp,
-                    replaced: fresh,
-                    file_size: Some(st.size()),
-                    ..Window::default()
-                }));
-            }
-            want_end = st.size().min(off.saturating_add(cap as u64));
-        }
-        let (dev, ino, fsize) = (st.dev(), st.ino(), st.size());
-        let prior = room_tails()
-            .lock()
-            .ok()
-            .and_then(|mut held| held.snapshot_for(&path, off, want_end, fsize));
-        let mut reused: Option<Vec<u8>> = None;
-        if let Some(snap) = prior.filter(|s| {
-            (s.dev, s.ino) == (dev, ino)
-                && !s.bytes.is_empty()
-                && s.end() <= fsize
-                && s.size <= fsize
-                && (s.size < fsize || (s.mtime_ns, s.ctime_ns) == (open_stamp.3, open_stamp.4))
-                && off <= s.end()
-                && want_end >= s.base
-        }) {
-            if probe_tail_matches(&fh, &snap) {
-                let head_len = snap.base.saturating_sub(off) as usize;
-                let tail_len = want_end.saturating_sub(snap.end()) as usize;
-                // fail-open-allow: cache delta read failure falls through to the full fail-closed read below
-                if let (Ok(head_delta), Ok(tail_delta)) = (
-                    read_exact_at_vec(&fh, off, head_len),
-                    read_exact_at_vec(&fh, snap.end(), tail_len),
-                ) {
-                    let after_meta = fh.metadata().ok();
-                    let after_stamp = after_meta.as_ref().map(crate::statkey::stamp_of);
-                    let shrunk = after_meta.as_ref().is_some_and(|am| am.size() < snap.end());
-                    if !shrunk {
-                        let mid_start = (off.max(snap.base) - snap.base) as usize;
-                        let mid_end = (want_end.min(snap.end()) - snap.base) as usize;
-                        let mut assembled =
-                            Vec::with_capacity(head_delta.len() + (mid_end - mid_start) + tail_delta.len());
-                        assembled.extend_from_slice(&head_delta);
-                        assembled.extend_from_slice(&snap.bytes[mid_start..mid_end]);
-                        assembled.extend_from_slice(&tail_delta);
-                        if hold && after_stamp == Some(open_stamp) {
-                            if let Some(entry) = merge_tail_window(
-                                &snap,
-                                (off, want_end),
-                                &head_delta,
-                                &tail_delta,
-                                &assembled,
-                                open_stamp,
-                            ) {
-                                if let Ok(mut held) = room_tails().lock() {
-                                    held.insert(path.clone(), entry);
-                                }
-                            }
-                        }
-                        reused = Some(assembled);
-                    }
-                }
-            }
-        }
-        if let Some(hit) = reused {
-            hit
-        } else {
-            if fh.seek(std::io::SeekFrom::Start(off)).is_err() {
-                return Ok(None);
-            }
-            let mut buf = Vec::with_capacity(cap.min(fsize.saturating_sub(off) as usize));
-            fh.by_ref().take(cap as u64).read_to_end(&mut buf)?;
-            let same_stamp = fh.metadata().ok().map(|after| crate::statkey::stamp_of(&after)) == Some(open_stamp);
-            if hold && !buf.is_empty() && buf.len() <= TAIL_CACHE_MAX_ENTRY_BYTES && same_stamp {
-                let head_len = fsize.min(TAIL_PROBE_BYTES as u64) as usize;
-                // fail-open-allow: cache head probe failure only skips populating the cache; the read itself already succeeded
-                let file_head = if off == 0 && buf.len() >= head_len {
-                    Some(buf[..head_len].to_vec())
-                } else {
-                    read_exact_at_vec(&fh, 0, head_len).ok()
-                };
-                if let Some(file_head) = file_head {
-                    let entry = RoomTail {
-                        dev,
-                        ino,
-                        size: fsize,
-                        mtime_ns: open_stamp.3,
-                        ctime_ns: open_stamp.4,
-                        settled_stamp: crate::statkey::is_settled(open_stamp).then_some(open_stamp),
-                        base: off,
-                        bytes: Arc::new(buf.clone()),
-                        file_head: Arc::from(file_head),
-                        seq: 0,
-                    };
-                    if let Ok(mut held) = room_tails().lock() {
-                        held.insert(path, entry);
-                    }
-                }
-            } else if buf.is_empty() || !same_stamp {
-                if let Ok(mut held) = room_tails().lock() {
-                    held.remove(&path);
-                }
-            }
-            buf
-        }
-    };
-    let ct = if off + data.len() as u64 > st.size() {
-        None
-    } else {
-        stamp
-    };
-    let truncated = (off + data.len() as u64) < st.size();
-    let mut entries: Vec<(Option<Row>, u64, u64)> = Vec::new();
-    let mut pos = off;
-    for chunk in data.split(|b| *b == b'\n') {
-        let end = pos + chunk.len() as u64 + 1;
-        if end > off + data.len() as u64 {
-            break;
-        }
-        if !chunk.is_empty() {
-            entries.push((line_row(chunk), pos, end));
-        }
-        pos = end;
-    }
-    let base = off;
-    let ground: Option<String> = cur.get("rid").and_then(|v| v.as_str()).map(str::to_string);
+    let end = st.size().min(off.saturating_add(cap as u64));
+    let mut data = vec![0u8; (end - off) as usize];
+    fh.read_exact_at(&mut data, off)?;
+    let mut entries = lines_of(&data, off);
     let mut out = Window {
         dev: Some(st.dev()),
         ino: Some(st.ino()),
-        base,
-        entries: entries.clone(),
-        ground: ground.clone(),
-        skip: None,
+        base: off,
         ct,
-        anchor: None,
-        anchor_unknown: false,
-        truncated,
-        replaced: fresh,
+        truncated: end < st.size(),
+        replaced,
         file_size: Some(st.size()),
-        reset: false,
+        ..Window::default()
     };
-    let start_anchor = if off > 0 { anchor.clone() } else { None };
-    if let Some(suppress) = suppress {
-        for (i, (row, _start, end)) in entries.iter().enumerate() {
-            if let Some(row) = row {
-                if row_key(row) == suppress {
-                    out.base = *end;
-                    out.entries = entries[i + 1..].to_vec();
-                    if !suppress.starts_with('@') {
-                        out.ground = Some(suppress.clone());
-                    }
-                    out.skip = None;
-                    out.anchor = Some(suppress);
-                    return Ok(Some(out));
-                }
-            }
+    let Some(suppress) = suppress else {
+        out.entries = entries;
+        out.ground = ground;
+        out.anchor = anchor.filter(|_| off > 0);
+        return Ok(Some(out));
+    };
+    if let Some(i) = entries.iter().position(|(row, _, _)| row.as_ref().is_some_and(|row| row_key(row) == suppress)) {
+        out.base = entries[i].2;
+        out.entries = entries.split_off(i + 1);
+        if !suppress.starts_with('@') {
+            ground = Some(suppress.clone());
         }
-        if off + data.len() as u64 == st.size() && (data.is_empty() || data.ends_with(b"\n")) {
-            out.base = 0;
-            out.entries = if off == 0 { entries } else { Vec::new() };
-            out.ground = None;
-            out.skip = None;
-            out.anchor = None;
-            out.anchor_unknown = false;
-            out.reset = off > 0;
-            return Ok(Some(out));
-        }
-        out.base = entries.last().map(|e| e.2).unwrap_or(off);
-        out.entries = Vec::new();
+        out.ground = ground;
+        out.anchor = Some(suppress);
+    } else if end == st.size() && (data.is_empty() || data.ends_with(b"\n")) {
+        out.base = 0;
+        out.entries = if off == 0 { entries } else { Vec::new() };
+        out.reset = off > 0;
+    } else {
+        out.base = entries.last().map_or(off, |e| e.2);
         out.ground = ground;
         out.skip = Some(suppress);
-        out.anchor = None;
         out.anchor_unknown = true;
-        return Ok(Some(out));
     }
-    out.anchor = start_anchor;
     Ok(Some(out))
 }
 
@@ -1452,8 +759,8 @@ type AckViews = Mutex<
     >,
 >;
 
-/// `chat.ack_view_max` as the last [`ack_view`] that kept an answer read it, for the census (0 until then).
-static ACK_VIEW_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Maximum `(seat, session)` ack answers kept in memory before clearing and re-reading on demand.
+const ACK_VIEW_MAX: usize = 4096;
 
 fn ack_views() -> &'static AckViews {
     static VIEWS: OnceLock<AckViews> = OnceLock::new();
@@ -1475,12 +782,12 @@ pub fn ack_view(
     seat: Option<&str>,
     session: &SessionKey,
 ) -> (BTreeSet<String>, HashMap<String, BTreeSet<String>>) {
-    ack_view_in(ack_views(), &ACK_VIEW_MAX, store, room, seat, session)
+    ack_view_in(ack_views(), ACK_VIEW_MAX, store, room, seat, session)
 }
 
 fn ack_view_in(
     views: &AckViews,
-    max_slot: &std::sync::atomic::AtomicUsize,
+    cap: usize,
     store: &ChatStore,
     room: &str,
     seat: Option<&str>,
@@ -1504,8 +811,7 @@ fn ack_view_in(
     if fault.is_none() {
         if let Some(stamp) = stamp {
             if let Ok(mut held) = views.lock() {
-                let cap = store.settings().int("chat.ack_view_max").max(1) as usize;
-                max_slot.store(cap, std::sync::atomic::Ordering::Relaxed);
+                let cap = cap.max(1);
                 if held.values().map(|v| v.2.len()).sum::<usize>() >= cap {
                     held.clear();
                 }
@@ -2158,8 +1464,45 @@ pub fn exact_receipt(had: bool) -> Map<String, Value> {
     out
 }
 
-fn delivery_passes(settings: &Settings) -> usize {
-    settings.int("chat.delivery_passes").max(0) as usize
+pub const DELIVERY_PASSES: usize = 64;
+
+fn delivery_passes(_settings: &Settings) -> usize {
+    DELIVERY_PASSES
+}
+
+/// The seats the printed rows are addressed to when NONE of them is the reading seat's, as one label: what the ack door names when it refuses such a row (ackop.rs "is addressed to {}, not you").
+fn foreign_addressee(store: &ChatStore, room: &str, seat: &str, rows: &[Printed]) -> Option<String> {
+    let ids: BTreeSet<String> = rows.iter().filter_map(|r| r.id.clone()).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let mine = crate::ackop::mine_names(store, seat);
+    let (roster, _) = crate::roster::roster_checked_shared(store);
+    let mut keys: BTreeMap<String, String> = BTreeMap::new();
+    for k in roster.keys() {
+        if let Some(c) = crate::names::canonical(k) {
+            keys.entry(c).or_insert_with(|| k.clone());
+        }
+    }
+    let read = crate::rows::read_checked(store, room);
+    let mut label: Option<String> = None;
+    for row in read.rows.iter() {
+        let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
+        if !ids.contains(id) {
+            continue;
+        }
+        let recips = crate::pending::recipients(row, &keys, false);
+        if !crate::pending::foreign(&recips, &mine) {
+            return None;
+        }
+        let shown = recips.iter().map(|(_, s)| crate::names::seat_label(s)).collect::<Vec<_>>().join("/");
+        match &mut label {
+            Some(have) if have.as_str() != shown => return None,
+            Some(_) => {}
+            None => label = Some(shown),
+        }
+    }
+    label
 }
 
 /// `discharge`: deliver, to `seat`, the rows its read showed whole. -> the stderr lines. A commit that does not land raises
@@ -2209,7 +1552,7 @@ pub fn discharge(
     let never = got.get("never").is_some_and(|v| truthy(Some(v)));
     let marked = delegate_marked(&settings, store, session);
     if cut.is_some() || marked || rows.is_empty() {
-        let mark_s = settings.int("chat.delegate_mark_s");
+        let mark_s = DELEGATE_MARK_S;
         let mut why: Vec<String> = Vec::new();
         if let Some(cut) = cut {
             why.push(cut.to_string());
@@ -2221,6 +1564,12 @@ pub fn discharge(
             why.push("no printed row was shown whole".to_string());
         }
         let why = why.join("; ");
+        if let Some(label) = foreign_addressee(store, room, seat, &rows) {
+            notes.push(std::format!(
+                "[fleet chat] this read delivers nothing: {why}; addressed to {label}, not to you, so nothing of it is owed by you, and `fleet chat ack <id>` refuses another seat's row"
+            ));
+            return Ok(notes);
+        }
         if never {
             notes.push(std::format!(
                 "[fleet chat] this read delivers nothing: {why}; no read shows a row over {kb} KiB or {lines} lines whole, so it stays owed to {seat}'s tool-boundary hook until `fleet chat ack <id>` clears it once you have handled it",
@@ -2401,32 +1750,15 @@ pub fn delivered(
 }
 
 /// The ack views: per room ack file, who acked each row and who withdrew, re-read when the file changes. Its entries are
-/// the (seat, session) answers `chat.ack_view_max` counts: past it every view is dropped and read again ([`ack_view`]).
+/// the (seat, session) answers [`ACK_VIEW_MAX`] counts: past it every view is dropped and read again ([`ack_view`]).
 /// Each answer's sets are its room's ack records, which the room's own rotation bounds.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = census_in(ack_views(), &ACK_VIEW_MAX);
-    out.push(
-        fleetd_infra::heap::Reading::new(
-            "chat.delivery.room_tails",
-            "delivery.rs:TAILS",
-            "TAIL_CACHE_MAX_BYTES",
-        )
-        .bound(TAIL_CACHE_MAX_ENTRIES)
-        .bound_bytes(TAIL_CACHE_MAX_BYTES as u64)
-        .read(room_tails(), |r, held| {
-            r.entries(held.len()).bytes(held.heap_bytes() as u64)
-        }),
-    );
-    out
+    census_in(ack_views(), ACK_VIEW_MAX)
 }
 
-fn census_in(views: &AckViews, max_slot: &std::sync::atomic::AtomicUsize) -> Vec<fleetd_infra::heap::Reading> {
+fn census_in(views: &AckViews, cap: usize) -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::HeapSize;
-    let reading = fleetd_infra::heap::Reading::new("chat.delivery.ack_views", "delivery.rs:VIEWS", "chat.ack_view_max");
-    let reading = match max_slot.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => reading,
-        max => reading.bound(max),
-    };
+    let reading = fleetd_infra::heap::Reading::new("chat.delivery.ack_views", "delivery.rs:VIEWS", "ACK_VIEW_MAX").bound(cap);
     vec![reading.read(views, |r, held| {
         // Each view's own sets are walked as samples past fleetd_infra::heap::SAMPLE; the views themselves are few (one a room).
         let bytes: usize = held
@@ -2458,6 +1790,36 @@ mod tests {
         let store = ChatStore::new(root.join("chat"), root.join("global"));
         store.ensure_dirs().unwrap();
         (root, store)
+    }
+
+    /// danger: refusal: a piped read of a row another seat owns used to say the rows "stay owed to" the READER and point it at an ack the door then refused.
+    #[test]
+    fn the_owed_sentence_names_the_addressee_the_rows_carry() {
+        let (root, store) = scratch("owed-addressee");
+        crate::testkit::write_roster(&store, json!({"alice": {}, "bob": {}, "olive": {}}));
+        let room = "work";
+        let ts = fleetd_infra::time::epoch_ts_f64(crate::look::epoch_now() - 60.0);
+        let row = |id: &str, text: &str| json!({"id": id, "from": "alice", "text": text, "ts": ts});
+        let path = store.room_path(room);
+        fs::write(&path, format!("{}\n{}\n", row("aaaaaaaaaaaa", "@olive [ACT] answer this"),
+            row("bbbbbbbbbbbb", "@bob [ACT] answer this"))).unwrap();
+        let st = fs::metadata(&path).unwrap();
+        let at = cursor::state(st.dev(), st.ino(), 0, None, None, true, 0, Anchor::Start);
+        let _held = cursor::moving(&store, room, "bob", Some("s1")).unwrap();
+        cursor::commit(&store, room, "bob", Some("s1"), Some(at.clone()), Some(at)).unwrap();
+        let read = |id: &str| {
+            let printed = vec![Printed { index: 0, id: Some(id.to_string()), text: Some("the row".to_string()), partial: false }];
+            let got = receipt(&printed);
+            assert_eq!(got.get("never").and_then(Value::as_bool), Some(false), "control: the row is shown whole");
+            discharge(&store, room, "bob", Some("s1"), &got, Some("piped to another program")).unwrap().join("\n")
+        };
+        let theirs = read("aaaaaaaaaaaa");
+        assert!(theirs.contains("addressed to olive, not to you, so nothing of it is owed by you"), "{theirs}");
+        assert!(!theirs.contains("stay owed to bob"), "the reader is told it owes a row it does not own: {theirs}");
+        let mine = read("bbbbbbbbbbbb");
+        assert!(mine.contains("stay owed to bob"), "{mine}");
+        assert!(!mine.contains("not to you"), "{mine}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2503,18 +1865,22 @@ mod tests {
         let room = crate::store::dm_room("bob");
         let ts = fleetd_infra::time::epoch_ts_f64(crate::look::epoch_now() - 30.0);
         let ask = |id: &str, text: &str| json!({"from":"alice","dm":"bob","id":id,"text":text,"ts":ts});
-        let a = ask("aaaaaaaaaaaa", "one");
-        let b = ask("bbbbbbbbbbbb", "two");
-        fs::write(store.room_path(&room), format!("{a}\n{b}\n")).unwrap();
+        let rows: String = (0..20usize)
+            .map(|i| format!("{}\n", ask(&format!("aaaa0000{:04x}", i), &format!("msg-{i}"))))
+            .collect();
+        fs::write(store.room_path(&room), rows).unwrap();
+        let owner_row = json!({"from":"boss","origin":"tui","id":"bbbb00000001","text":"@bob [ACT] check","ts":ts});
+        fs::write(store.room_path("ops"), format!("{owner_row}\n")).unwrap();
+        crate::testkit::write_roster(&store, json!({"alice": {}, "bob": {}}));
         fs::create_dir_all(&store.global_dir).unwrap();
-        fs::write(store.global_dir.join("settings.json"), br#"{"chat.inbox_rows":1}"#).unwrap();
+        fs::write(store.global_dir.join("settings.json"), br#"{"chat.owner_names":["boss"]}"#).unwrap();
         let settings = store.settings();
         let reader = crate::readop::Reader { store: &store, settings: &settings, seat: "bob", root: &store.global_dir };
         let result = crate::readop::read_op(&reader, json!({"dm":true}).as_object().unwrap(), false).unwrap();
         let r = &result["receipts"][0];
         let ids: Vec<String> = serde_json::from_value(r["whole_ids"].clone()).unwrap();
-        assert_eq!(ids.len(), 1, "{result:?}");
-        assert_eq!(r["receipt"]["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(ids.len(), 19, "{result:?}");
+        assert_eq!(r["receipt"]["rows"].as_array().unwrap().len(), 20);
         let shown = |row: Value| shown_answers(&store, &room, row.as_object().unwrap()).unwrap();
         let dm = json!({"from":"bob", "dm":"alice", "text":"noted"});
         let receipt = r["receipt"].as_object().unwrap();
@@ -2559,26 +1925,23 @@ mod tests {
     }
 
     /// Its unit is the (seat, session) answer: past it every view is dropped first, so a room's view holds one answer
-    /// at a bound of 1, and the census names the key and counts answers.
+    /// at a bound of 1, and the census names the bound and counts answers.
     #[test]
-    fn ack_view_answers_are_held_to_chat_ack_view_max() {
+    fn ack_view_answers_are_held_to_ack_view_max() {
         let views = AckViews::default();
-        let max_slot = std::sync::atomic::AtomicUsize::new(0);
         let (root, store) = scratch("ack-view-max");
-        fs::create_dir_all(root.join("global")).unwrap();
-        fs::write(root.join("global").join("settings.json"), br#"{"chat.ack_view_max": 1}"#).unwrap();
         let room = "ackmax";
         let path = store.ack_path(room);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"{\"row\":\"r1\",\"seat\":\"alice\",\"state\":\"done\"}\n{\"row\":\"r2\",\"seat\":\"bob\",\"state\":\"done\"}\n").unwrap();
         // A file changed inside the racy window is never kept (statkey::settled).
         let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
-        assert_eq!(ack_view_in(&views, &max_slot, &store, room, Some("alice"), &SessionKey::Every).0, BTreeSet::from(["r1".to_string()]));
-        assert_eq!(ack_view_in(&views, &max_slot, &store, room, Some("bob"), &SessionKey::Every).0, BTreeSet::from(["r2".to_string()]));
+        assert_eq!(ack_view_in(&views, 1, &store, room, Some("alice"), &SessionKey::Every).0, BTreeSet::from(["r1".to_string()]));
+        assert_eq!(ack_view_in(&views, 1, &store, room, Some("bob"), &SessionKey::Every).0, BTreeSet::from(["r2".to_string()]));
         let answers = views.lock().unwrap().get(&path).map(|v| v.2.len());
-        assert_eq!(answers, Some(1), "past chat.ack_view_max the kept answers are dropped before the next is kept");
-        let reading = census_in(&views, &max_slot).into_iter().next().unwrap();
-        assert_eq!(reading.bound_kind, "chat.ack_view_max");
+        assert_eq!(answers, Some(1), "past ACK_VIEW_MAX the kept answers are dropped before the next is kept");
+        let reading = census_in(&views, 1).into_iter().next().unwrap();
+        assert_eq!(reading.bound_kind, "ACK_VIEW_MAX");
         assert_eq!(reading.bound, Some(1), "{reading:?}");
         let _ = fs::remove_dir_all(&root);
     }

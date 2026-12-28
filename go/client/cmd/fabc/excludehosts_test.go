@@ -3,6 +3,8 @@ package main
 import (
 	"reflect"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/fabd"
 )
 
 func TestExcludeHostsReadsLikeThePythonClient(t *testing.T) {
@@ -12,7 +14,7 @@ func TestExcludeHostsReadsLikeThePythonClient(t *testing.T) {
 		"bravo":                       {"bravo"},
 		"bravo,charlie  bravo\talpha": {"alpha", "bravo", "charlie"},
 	} {
-		if got := excludeHosts(raw); !reflect.DeepEqual(got, want) {
+		if got := fabd.ExcludeHosts(raw); !reflect.DeepEqual(got, want) {
 			t.Fatalf("excludeHosts(%q)=%v want %v", raw, got, want)
 		}
 	}

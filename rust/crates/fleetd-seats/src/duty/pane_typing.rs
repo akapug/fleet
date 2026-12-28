@@ -13,13 +13,20 @@ pub(super) fn seat_type_line(duty: &SeatsDuty, seat: &str, line: &str) -> TypeAs
 }
 
 impl SeatsDuty {
-    /// Tell `seat` once to carry on when Esc cut its turn and nobody wrote to it since ([`crate::handstop::line`]): the
-    /// seat-health tick's look, through the door every line of fleet's own goes in. None: nothing to tell.
+    /// Tell `seat` once to carry on when Esc cut its turn and nobody wrote to it since ([`crate::handstop::line`]).
+    #[cfg(test)]
     pub(crate) fn carry_on_after_esc(&self, seat: &str, record: &Map<String, Value>, now: f64) -> Option<TypeAs> {
-        use crate::host::Settings as _;
-        let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
-        let wait_min = hs.number(crate::handstop::WAIT_KEY).unwrap_or_else(|_| super::settings::shipped_num(crate::handstop::WAIT_KEY));
-        let line = crate::handstop::line(&self.global_dir, record, now, wait_min * 60.0)?;
+        let line = crate::handstop::line(&self.global_dir, record, now, crate::handstop::WAIT_MIN * 60.0)?;
+        Some(seat_type_as(self, seat, "seat-health", &line))
+    }
+
+    /// Tell `seat` once to carry on when Esc cut its turn and nobody wrote to it since ([`crate::handstop::line_from_cut`]):
+    /// the seat-health tick's look, given a stat-cached cut `(at, path)` from `HealthReadCache::handstop_cut_cached`.
+    pub(crate) fn carry_on_after_esc_from_cut(&self, seat: &str, record: &Map<String, Value>, at: f64, path: &Path, now: f64) -> Option<TypeAs> {
+        if now - at < crate::handstop::WAIT_MIN * 60.0 {
+            return None;
+        }
+        let line = crate::handstop::line_from_cut(&self.global_dir, record, at, path)?;
         Some(seat_type_as(self, seat, "seat-health", &line))
     }
 }
@@ -31,19 +38,29 @@ pub(super) fn seat_gate<'a>(hs: &DutyHostSettings<'_>, host: &'a dyn crate::host
         .with_harness(record.get("harness").and_then(Value::as_str))
 }
 
+/// Which harness the sensor's keys may go to, by name: Claude Code's No to Claude Code, a row's keys to a vendor CLI.
+pub fn may_answer(harness: &str, no: bool) -> Result<(), String> {
+    use crate::recipe::{CLAUDE_NATIVE, CLAUDE_PROXY, VENDOR_CLI};
+    let may = if no { [CLAUDE_NATIVE, CLAUDE_PROXY] } else { [VENDOR_CLI, "agy"] };
+    if may.contains(&harness) { return Ok(()); }
+    Err(format!("its harness `{harness}` is not {}", if no { "Claude Code" } else { "a vendor CLI" }))
+}
+
 /// The seat-health pane sensor's answer to a `seats.blocking_prompts` row that carries KEYS: a RUNNING vendor-cli/agy seat whose pane shows the question gets the bytes through the same gated facade `fleet seat type`/`fleet seat key` use — hold, presence and the empty composer all gate it.
 pub fn seat_prompt_answer(duty: &SeatsDuty, seat: &str, prompt: &crate::cliprompt::Prompt) -> Result<String, String> {
     if prompt.answer.is_none() { return Err("the row carries no answer".to_owned()); }
     let record = duty.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?
         .ok_or_else(|| format!("unknown seat '{seat}'"))?;
     let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
-    if !matches!(harness, "vendor-cli" | "agy") {
-        return Err(format!("its harness `{harness}` is not a vendor CLI"));
-    }
-    match duty.programs_now(&[seat.to_owned()]).remove(seat) {
-        Some(Ok(word)) if word == crate::state::RUNNING => {}
-        Some(Ok(word)) => return Err(format!("its program reads {word}, not running")),
-        _ => return Err("its program did not read running".to_owned()),
+    // Claude Code's No (crate::cliprompt `dismiss_row`) is the one answer a Claude seat gets; a row's keys are a vendor CLI's.
+    let no = *prompt == crate::cliprompt::dismiss_row();
+    may_answer(harness, no)?;
+    if !no {
+        match duty.programs_now(&[seat.to_owned()]).remove(seat) {
+            Some(Ok(word)) if word == crate::state::RUNNING => {}
+            Some(Ok(word)) => return Err(format!("its program reads {word}, not running")),
+            _ => return Err("its program did not read running".to_owned()),
+        }
     }
     let Some(handle) = record.get("handle").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
         return Err(format!("{seat} has no live pane to answer in"));

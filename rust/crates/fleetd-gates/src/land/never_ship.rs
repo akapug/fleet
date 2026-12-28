@@ -245,6 +245,7 @@ pub fn row_in_with(global: &Path, id: &str, tasks: Option<&dyn super::ports::Tas
 /// The reading of the row a change is bound to, from the fleet's native task record under `global` (`<fleet home>/_global`),
 /// the record `fab task add --intent` writes, not the fab home's. A record that is not there is as unread as one that does
 /// not decode, and an `Err` is one the caller refuses the change on.
+/// native-only: a row's intent, which only a native row states; an absent or torn record must refuse, not read as no rows
 pub fn row_in(global: &Path, id: &str) -> Result<RowReading, String> {
     let outcome = (|| -> Result<(std::path::PathBuf, Option<Option<String>>), String> {
         let settings = fleetd_tasks::settings::Settings::load(global)?;

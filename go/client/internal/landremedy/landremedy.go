@@ -33,12 +33,3 @@ func Next(code, tip, targetRef string) string {
 	}
 	return strings.NewReplacer("%(tip)s", tip, "%(target_ref)s", targetRef, "%%", "%").Replace(text)
 }
-
-// Attach is a refusal's words followed by its one next step, as the door prints them.
-func Attach(code, words, tip, targetRef string) string {
-	step := Next(code, tip, targetRef)
-	if step == "" || strings.Contains(words, Join) {
-		return words
-	}
-	return words + Join + step
-}

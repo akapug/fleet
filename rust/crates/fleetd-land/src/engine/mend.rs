@@ -134,12 +134,14 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// Whether the newest head can go unasked until the next look: changes at the door need the places, nothing speaks against
-    /// it, and there is time for two checks one after the other, that of the first box and that of the second.
+    /// Whether the newest head can go unasked until the next look: changes at the door need the places, and nothing speaks
+    /// against it. It stands for the whole of its belief ([BELIEVED_MS]), and not two checks less: taking that off left it
+    /// barely waiting under load, while the changes at the door stood behind it. A time is known for such a check, or the
+    /// head goes first at once, as it does when anybody has said red since.
     fn may_stand(&self, builds: &Builds, parts: &BTreeSet<String>) -> bool {
         let Some(since) = builds.unproven_since() else { return false };
-        let Some(usual) = self.types.usual_ms(&Check::Types(parts.clone())) else { return false };
-        let until = since.saturating_add(BELIEVED_MS.saturating_sub(usual.saturating_mul(2)));
+        if self.types.usual_ms(&Check::Types(parts.clone())).is_none() { return false }
+        let until = since.saturating_add(BELIEVED_MS);
         self.time.now_ms().saturating_add(self.conf.look_ms) < until && (self.types.full() || self.enter.waiting() > 0)
     }
 

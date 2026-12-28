@@ -430,3 +430,33 @@ fn a_choice_for_a_question_that_changed_or_from_no_one_who_may_is_not_made() {
     assert_eq!(world.choose(&id, "Friday", manage()), Err("Its window did not read. Nothing was chosen.".to_owned()));
     assert_eq!(world.pressed(), Vec::<String>::new());
 }
+
+// danger: money: agy's quota limit page opens with the cursor on "> Add AI credits", so typing or pressing ANY key on it can buy credits.
+#[test]
+fn agy_limit_page_refuses_typing_and_every_key_with_zero_keys_pressed() {
+    let agy_page: fn(usize) -> String = |_| crate::cliprompt::tests::AGY_LIMIT_PAGE.to_owned();
+    for empty_table in [false, true] {
+        let world = World::new(Screen { page: Some(agy_page), ..Screen::default() });
+        if empty_table {
+            std::fs::write(
+                world.root.join("_global/settings.json"),
+                json!({"seats.submit_settle_s": 0.8, "seats.blocking_prompts": []}).to_string(),
+            ).unwrap();
+        }
+        // Typing into the pane via the guarded host (Typing::send) is refused with zero keys sent.
+        let host = (world.duty.host_fn.as_ref().unwrap())(Some("orca")).unwrap();
+        let typed = host.send(PANE, "continue", true);
+        assert!(typed.as_ref().is_err_and(|e| e.code() == Some(crate::cliprompt::ASKING)), "empty_table={empty_table}: send must refuse with ASKING: {typed:?}");
+        assert!(world.pressed().is_empty(), "empty_table={empty_table}: send pressed keys: {:?}", world.pressed());
+        // Direct host.answer is also refused with zero keys sent.
+        let answered = host.answer(PANE, "\r");
+        assert!(answered.is_err(), "empty_table={empty_table}: host.answer must refuse on agy limit page");
+        assert!(world.pressed().is_empty(), "empty_table={empty_table}: answer pressed keys: {:?}", world.pressed());
+        // `fleet seat key` refuses every key (enter, esc, down, up) with zero keys sent.
+        for key in ["enter", "esc", "down", "up"] {
+            let (rc, said) = world.key(key);
+            assert_eq!(rc, 1, "empty_table={empty_table} key={key}: must be refused: {said}");
+            assert!(world.pressed().is_empty(), "empty_table={empty_table} key={key}: pressed {:?}", world.pressed());
+        }
+    }
+}

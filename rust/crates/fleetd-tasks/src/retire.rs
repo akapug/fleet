@@ -231,26 +231,16 @@ pub struct Lifecycle {
     pub name: &'static str,
     /// The directory the lifecycle's rooms sit in (its real path when it resolves).
     pub area: PathBuf,
-    /// When set, a room sits one level deeper, in a child of `area` whose name starts with this (break glass's
-    /// per-call temp parent), not in `area` itself.
-    pub nested: Option<&'static str>,
 }
 
 impl Lifecycle {
-    fn new(name: &'static str, area: PathBuf, nested: Option<&'static str>) -> Lifecycle {
-        Lifecycle { name, area: std::fs::canonicalize(&area).unwrap_or(area), nested }
+    fn new(name: &'static str, area: PathBuf) -> Lifecycle {
+        Lifecycle { name, area: std::fs::canonicalize(&area).unwrap_or(area) }
     }
 
     /// Whether `room` is one of this lifecycle's rooms.
     pub fn holds(&self, room: &Path) -> bool {
-        let Some(parent) = room.parent() else { return false };
-        match self.nested {
-            None => parent == self.area,
-            Some(prefix) => {
-                parent.parent() == Some(self.area.as_path())
-                    && parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix))
-            }
-        }
+        room.parent().is_some_and(|p| p == self.area)
     }
 }
 
@@ -281,14 +271,12 @@ pub fn lifecycles(root: &Path, global: &Path, env: &dyn Fn(&str) -> Option<Strin
     let rooms = PathBuf::from(format!("{}-wt", root.display()));
     let mut out = vec![
         // As in work::room, a parked seat owns its checkout even on a lane branch or detached HEAD.
-        Lifecycle::new("seat", rooms.join("seats"), None),
-        Lifecycle::new("landfast", rooms.join("landfast"), None),
+        Lifecycle::new("seat", rooms.join("seats")),
+        Lifecycle::new("landfast", rooms.join("landfast")),
     ];
     if let Some(scratch) = release_scratch(global, &tilde) {
-        out.push(Lifecycle::new("release-follow", scratch, None));
+        out.push(Lifecycle::new("release-follow", scratch));
     }
-    let tmp = set("TMPDIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    out.push(Lifecycle::new("break-glass", tmp, Some(fleetd_chat::ackbreakglass::TREE_PARENT_PREFIX)));
     out
 }
 
@@ -958,7 +946,8 @@ struct CachedParsedIndex {
     approx_bytes: usize,
 }
 
-type ParsedIndexCacheEntry = (PathBuf, FileStamp, bool, u64, Arc<CachedParsedIndex>);
+/// The last field is when it was last asked for.
+type ParsedIndexCacheEntry = (PathBuf, FileStamp, bool, u64, Arc<CachedParsedIndex>, std::time::Instant);
 
 static PARSED_INDEX_CACHE: OnceLock<Mutex<Vec<ParsedIndexCacheEntry>>> = OnceLock::new();
 
@@ -975,8 +964,11 @@ fn parsed_index_cache() -> &'static Mutex<Vec<ParsedIndexCacheEntry>> {
             let Some(held) = PARSED_INDEX_CACHE.get() else {
                 return Some(vec![r.entries(0).bytes(0)]);
             };
+            if let Ok(mut held) = held.try_lock() {
+                held.retain(|e| e.5.elapsed() < fleetd_infra::filecache::IDLE);
+            }
             Some(vec![r.read(held, |r, c| {
-                let bytes: u64 = c.iter().map(|(p, _, _, _, entry)| (p.as_os_str().len() + entry.approx_bytes + 96) as u64).sum();
+                let bytes: u64 = c.iter().map(|(p, _, _, _, entry, _)| (p.as_os_str().len() + entry.approx_bytes + 96) as u64).sum();
                 r.entries(c.len()).bytes(bytes)
             })])
         });
@@ -994,9 +986,10 @@ fn load_parsed_index_cached(
     let pre = fleetd_infra::filecache::settled_file(index_path);
     if let Some((stamp, true)) = pre {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, s, sp, cap, _)| {
+        if let Some(pos) = held.iter().position(|(p, s, sp, cap, _, _)| {
             p == index_path && *s == stamp && *sp == sparse && *cap == entry_cap
         }) {
+            held[pos].5 = std::time::Instant::now();
             let hit = Arc::clone(&held[pos].4);
             fleetd_infra::filecache::touch(&mut held, pos);
             return Ok(Some(hit));
@@ -1020,7 +1013,7 @@ fn load_parsed_index_cached(
             fleetd_infra::filecache::hold_newest(
                 &mut held,
                 PARSED_INDEX_CACHE_CAP,
-                (index_path.to_path_buf(), stamp, sparse, entry_cap, Arc::clone(&built)),
+                (index_path.to_path_buf(), stamp, sparse, entry_cap, Arc::clone(&built), std::time::Instant::now()),
                 |a, b| a.0 == b.0 && a.2 == b.2 && a.3 == b.3,
             );
         }
@@ -1692,6 +1685,7 @@ pub fn remove_room(cx: &Cx, root: &Path, snap: &Snap, reason: Option<&str>, land
         if let Some(aside) = aside {
             aside.keep();
         }
+        crate::gone::leave(root, &snap.path, cx.st.retire.gone_room_h);
         return Ok(());
     }
     let mut why = if ran.err.is_empty() { "native removal refused".to_owned() } else { ran.err };

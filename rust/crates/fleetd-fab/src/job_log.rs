@@ -30,6 +30,27 @@ pub(crate) fn source(cfg: &FabConfig, job: &JobRecord) -> (Option<String>, Optio
     })
 }
 
+/// The log of the attempt `asked` of `job`: one that a restart or a lost node ended is kept beside the newest one's for as long
+/// as the job's result is. Another name is refused with the attempts that have a log here.
+pub(crate) fn of_attempt(cfg: &FabConfig, job: &JobRecord, asked: &str) -> Result<PathBuf, FabError> {
+    let path = crate::path_segment(asked).ok().map(|a| cfg.data_dir.join("results").join(&job.job_id).join(format!("{a}.log")));
+    path.filter(|p| p.is_file()).ok_or_else(|| {
+        let mut have = earlier(cfg, job, None);
+        have.extend(source(cfg, job).0.filter(|a| !have.contains(a)));
+        FabError::not_found(format!("no log of attempt {asked:?} of job {} is kept here; it has one of: {}", job.job_id, if have.is_empty() { "none".to_owned() } else { have.join(", ") }))
+    })
+}
+
+/// The ended attempts of `job` before the one that is `shown`, or with None all, whose logs are here: the oldest first.
+pub(crate) fn earlier(cfg: &FabConfig, job: &JobRecord, shown: Option<&str>) -> Vec<String> {
+    let dir = cfg.data_dir.join("results").join(&job.job_id);
+    job.extra.get(crate::engine::ATTEMPT_HISTORY_KEY).and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|row| row.get("attempt").and_then(Value::as_str))
+        .take_while(|a| Some(*a) != shown)
+        .filter(|a| dir.join(format!("{a}.log")).is_file())
+        .map(str::to_owned).collect()
+}
+
 /// The bytes of the log at `path` from `from` on, at most `most`, and its size; None where there is no file.
 fn page(path: &Path, from: u64, most: usize) -> std::io::Result<Option<(Vec<u8>, u64)>> {
     let Some((mut file, meta)) = fleetd_infra::fs::open_regular(path)? else { return Ok(None) };
@@ -97,7 +118,10 @@ impl LogWait {
             "state": job.state, "ended": whole,
         });
         if let Some(why) = unread { said["unread"] = json!(why); }
-        if whole { said["job"] = crate::server::job_doc(job); }
+        if whole {
+            said["earlier_attempts"] = json!(earlier(cfg, job, said["attempt"].as_str()));
+            said["job"] = crate::server::job_doc(job);
+        }
         Some(Ok(said))
     }
 }

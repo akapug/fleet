@@ -3,7 +3,7 @@
 use super::super::git;
 use super::super::repogate;
 use super::retry;
-use crate::gate_reuse::PINNED_GIT;
+use super::git::PINNED_GIT;
 use fleetd_infra::fs::{
     open_no_follow, read_no_follow, replace_atomic, LockGuard, ReplaceOptions,
 };

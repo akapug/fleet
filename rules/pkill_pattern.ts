@@ -27,14 +27,14 @@
 //
 // NOT EXPRESSED: nothing. It launches no process (the count is the fact's); its writes are the friction row's and the
 // intent line's effects.
-import type { Effect, Facts, Host, RungDescriptor, ShellCommand, ShellReadWord, Verdict } from "../host.d.ts";
+import type { Effect, Facts, Host, RungDescriptor, ShellCommand, ShellRead, ShellReadWord, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
   id: "pkill-pattern",
   events: ["PreToolUse:Bash", "PreToolUse:Monitor"],
   phase: "judge",
   cost: "cheap",
-  facts: ["shell.parse", "shell.read", "pkill.matches_empty", "pkill.euid", "pkill.reach", "friction.bypass_prefix", "payload:session_id",
+  facts: ["shell.parse", "shell.read", "pkill.matches_empty", "pkill.euid", "pkill.reach", "env", "friction.bypass_prefix", "payload:session_id",
     "payload:agent_id", "setting:judge.unit_stop_units", "setting:judge.unit_stop_reason_env", "caller.lineage"],
   effects: ["friction_record", "intent_append"],
 };
@@ -756,8 +756,279 @@ function reachRefusal(host: Host, program: string, origin: string, args: readonl
   };
 }
 
+/** The plain kill. */
+const PLAIN = "kill";
+/** A target that is -1 to the kernel. The program kill reads 4294967295 into 32 bits: -1 again. */
+const TARGET_ALL = /^\s*(?:-0*1|4294967295)\s*$/u;
+/** kill's words that take the next one as their value; the first three name the signal. */
+const PLAIN_SIGNAL: readonly string[] = ["-s", "-n", "--signal"];
+const PLAIN_VALUE: readonly string[] = ["-q", "--queue"];
+/** kill's words that only list or explain. */
+const PLAIN_LIST: readonly string[] = ["-l", "-L", "-t", "--list", "--table", "--help", "-h", "-V", "--version"];
+/** Programs that run a command standing among their words. */
+const RUNNERS: readonly string[] = ["busybox", "toybox", "systemd-run", "strace", "parallel", "find", "watch", "unshare", "nsenter", "setpriv", "runuser", "chroot"];
+/** Interpreters by any name (`python3.11`, `bun`), and the option before the code they run. */
+const INTERPRETER = /^(?:python[0-9.]*|node|nodejs|bun|deno|perl|ruby|uv)$/u;
+const CODE_OPTION = /^(?:-[A-Za-z]*[cepE]|--eval|--print)$/u;
+const FEEDERS: readonly string[] = ["echo", "printf"];
+const SHELL_PROGRAMS: readonly string[] = ["sh", "bash", "dash", "zsh", "ksh"];
+/** A text worth a second reading: it holds a kill and a -1 past it. Two steps, so a long text is walked once. */
+function mentionsAll(text: string): boolean {
+  const at = text.search(/(?<![A-Za-z0-9_-])kill(?![A-Za-z0-9_-])/u);
+  return at >= 0 && /-0*1(?![0-9A-Za-z_])/u.test(text.slice(at));
+}
+/** Programs whose own -c takes a line for the shell, and the tmux commands that run or type one. */
+const LINE_OPTION: readonly string[] = ["su", "runuser", "script"];
+const TMUX_LINE = /^(?:new(?:-session|-window)?|neww|split(?:-window|w)|respawn(?:-pane|-window|p|w)|send(?:-keys)?|run(?:-shell)?|if(?:-shell)?)$/u;
+/** The texts `c` hands on to a shell: behind the -c of a shell among its words or of its own, and the lines watch and tmux run. */
+function handedTexts(c: ShellCommand): readonly string[] {
+  if (c.program === "watch" || c.program === "parallel" || (c.program === "tmux" && c.args.some((w) => TMUX_LINE.test(w.text)))) return c.args.map((w) => w.text);
+  if (!LINE_OPTION.includes(c.program) && c.program !== "screen" && !RUNNERS.includes(c.program)) return [];
+  const shell = LINE_OPTION.includes(c.program) ? 0 : c.args.findIndex((w) => SHELL_PROGRAMS.includes(w.text.split("/").pop() ?? ""));
+  return shell < 0 ? [] : c.args.filter((_, i) => i > shell && /^(?:-[A-Za-z]*c|--command)$/u.test(c.args[i - 1].text)).map((w) => w.text);
+}
+/** How deep a text inside a text is read (a trap's text, a script's spawn). */
+const DEPTH = 3;
+
+/** The words a plain kill takes as targets. The first word like `-TERM` or `-1` is the signal, unless -s or -n named it
+ *  (bash, kill_builtin); past the signal, past `--` and past the first target every word is a target. */
+function plainTargets(words: readonly ShellReadWord[]): readonly ShellReadWord[] {
+  let signal = false;
+  for (let i = 0; i < words.length; i++) {
+    const text = words[i].text;
+    if (text === "--") return words.slice(i + 1);
+    if (PLAIN_LIST.includes(text)) return [];
+    if (PLAIN_SIGNAL.includes(text) || PLAIN_VALUE.includes(text)) {
+      signal = signal || PLAIN_SIGNAL.includes(text);
+      i += 1;
+    } else if (text.startsWith("--")) {
+      signal = signal || text.startsWith("--signal=");
+    } else if (!signal && text.startsWith("-") && text.length > 1) {
+      signal = true;
+    } else {
+      return words.slice(i);
+    }
+  }
+  return [];
+}
+
+/** Whether this call says that `word` is -1: as it stands, by a name it bound (`PG=1; ... -$PG`), by the default it names
+ *  (`-${PG:-1}`), or by an item of the loop it stands in. */
+function saysAll(read: ShellRead, at: number, word: ShellReadWord): boolean {
+  if (!word.dynamic) return TARGET_ALL.test(word.text);
+  const named = /^([^$]*)\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-=]([^{}$]*))?\})$/u.exec(word.text);
+  if (named === null) return false;
+  const values: string[] = [];
+  const bound = read.bound[named[2] ?? named[3]];
+  if (bound !== undefined) values.push(bound);
+  if (named[4] !== undefined) values.push(named[4]);
+  if (named[1] === "") {
+    for (const loop of read.loop_bodies) {
+      if (loop.first <= at && at < loop.end) values.push(...(loop.items ?? []).filter((w) => !w.dynamic).map((w) => w.text));
+    }
+  }
+  return values.some((value) => TARGET_ALL.test(named[1] + value));
+}
+
+/** The words `echo` or `printf` hands to command `c` through a pipe, as far as they are literal. */
+function fedWords(read: ShellRead, c: ShellCommand): readonly string[] {
+  const from = c.piped_from === null ? undefined : read.commands[c.piped_from];
+  if (from === undefined || !FEEDERS.includes(from.program)) return [];
+  return from.args.filter((w) => !w.dynamic).map((w) => w.text.replace(/\\n/gu, "\n"));
+}
+
+/** Whether `user` names the account this runs as: its number, USER/LOGNAME, or its home folder name. */
+function ownAccount(host: Host, user: ShellReadWord): boolean {
+  if (isIdentityWord(user) || (!user.dynamic && (user.text === "" || user.text === host.fact("pkill.euid")))) return true;
+  if (user.dynamic) return false;
+  return [host.fact("env", "USER"), host.fact("env", "LOGNAME"), (host.fact("env", "HOME") ?? "").replace(/\/+$/u, "").split("/").pop()].some((v) => Boolean(v) && user.text === v);
+}
+
+/** Whether a pgrep selection names this account and nothing narrower: `-u USER` alone, or with a pattern like `.`. */
+function wholeAccount(host: Host, argv: readonly string[]): boolean {
+  for (let i = 0; i < argv.length; i++) {
+    const text = argv[i];
+    const attached = /^(?:-[uU]|--e?uid=)(.+)$/u.exec(text);
+    if (OWNER_SELECTORS.includes(text) || attached !== null) {
+      if (attached === null) i += 1;
+      if (!ownAccount(host, literalWord(attached !== null ? attached[1] : argv[i] ?? ""))) return false;
+    } else if (!/^(?:-[faxi]+|--full|--|[.*^$]+)$/u.test(text)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function refuseAll(act: string): Verdict {
+  return {
+    kind: "refuse",
+    reason: act + " reaches every program of this user on that machine at once: all agents, fleet, Orca, the desktop. On 12-27 one " +
+      "such line, typed to try it out, stopped the hub for an hour. End one process by its number, read in the same minute: " +
+      "`kill PID` (`pgrep -a NAME` shows it); end one group with `kill -TERM -- -GROUP`, GROUP above 1. To see what a signal does, use " +
+      "a fab job, which has its own processes on another machine: " +
+      "`fab test --repo <checkout> -- sh -c 'sleep 60 & kill -TERM $!; wait $!; echo rc=$?'`.",
+  };
+}
+
+/** Whether `words`, a plain kill's, hold the target -1. */
+function killsAll(read: ShellRead, at: number, words: readonly ShellReadWord[]): boolean {
+  return plainTargets(words).some((word) => saysAll(read, at, word));
+}
+
+function everybody(host: Host, read: ShellRead, depth: number): Verdict | null {
+  const texts: string[] = [];
+  const scripts: (readonly [string, string])[] = [...read.scripts];
+  for (let at = 0; at < read.commands.length; at++) {
+    const c = read.commands[at];
+    texts.push(...handedTexts(c));
+    if (c.program === PLAIN) {
+      const fed = c.wrapped.includes("xargs") ? fedWords(read, c).join(" ").split(/\s+/u).filter((w) => w !== "") : [];
+      const holds = c.args.some((w) => w.text.includes("{}"));
+      const calls = !holds ? [[...c.args, ...fed.map(literalWord)]]
+        : fed.map((item) => c.args.map((w) => literalWord(w.text.replace("{}", () => item))));
+      if (calls.some((words) => killsAll(read, at, words)) || killsAll(read, at, c.args)) return refuseAll("this `" + PLAIN + "` has the target -1, and that");
+    } else if (c.program === "trap") {
+      const act = c.args.find((w) => !w.text.startsWith("-"));
+      if (act !== undefined) texts.push(act.text);
+    } else if (RUNNERS.includes(c.program)) {
+      const i = c.args.findIndex((w, j) => !w.dynamic && w.text.split("/").pop() === PLAIN && (c.program !== "find" || (j > 0 && /^-(?:exec|ok)(?:dir)?$/u.test(c.args[j - 1].text))));
+      const end = c.program === "find" && i >= 0 ? c.args.findIndex((w, j) => j > i && (w.text === ";" || w.text === "+")) : -1;
+      if (i >= 0 && killsAll(read, at, c.args.slice(i + 1, end < 0 ? c.args.length : end))) return refuseAll("this `" + PLAIN + "` has the target -1, and that");
+    } else if (SHELL_PROGRAMS.includes(c.program)) {
+      texts.push(fedWords(read, c).join(" "));
+    } else if (c.program === "k" + "illall5") {
+      return refuseAll("`" + c.program + "`");
+    } else if (INTERPRETER.test(c.program)) {
+      const language = /^(?:python|uv)/u.test(c.program) ? "python" : /^(?:perl|ruby)$/u.test(c.program) ? c.program : "node";
+      const code = c.args.findIndex((w) => CODE_OPTION.test(w.text));
+      if (code >= 0 && code + 1 < c.args.length) scripts.push([language, c.args[code + 1].text]);
+    } else if (SIGNALLERS.includes(c.program) && c.origin === "remote") {
+      const words = settleIdentityWords(host, c.program, c.args);
+      if (words.length === 0 || words.some((w) => w.dynamic)) continue;
+      // No selector names an owner: "" stands for the account the call runs as.
+      const argvs = c.program === PROC ? [pkillArgv(words, () => "")] : killallArgvs(words, () => "");
+      if (Array.isArray(argvs) && argvs.some((one) => "argv" in one && wholeAccount(host, one.argv))) {
+        return refuseAll("this `" + c.program + "` names the account and no program, and that");
+      }
+    } else if (c.program === "loginctl") {
+      const verb = c.args.findIndex((w) => w.text === "terminate-user" || w.text === "kill-user");
+      const users = verb < 0 ? [] : c.args.slice(verb + 1).filter((w) => !w.text.startsWith("-"));
+      if (users.some((user) => ownAccount(host, user))) return refuseAll("this end of a user by `loginctl`");
+    } else if (c.program === "systemctl" && endsUserManager(host, c.args)) {
+      return refuseAll("this `systemctl` ends the user manager, and that");
+    }
+  }
+  for (const [language, body] of scripts) {
+    const src = body ?? "";
+    if (!src.includes(PLAIN)) continue;
+    const listed = language === "perl" || language === "ruby";
+    const code = codeOnly(language, src);
+    if ((listed ? LIST_KILL_ALL : CALL_KILL_ALL).test(code)) return refuseAll("this " + language + " code signals the target -1, and that");
+    if (!mentionsAll(src)) continue;
+    texts.push(...spawnedTexts(src, code));
+    if (listed) texts.push(...[...code.matchAll(/`[^`]*`/gu)].map((m) => src.slice(m.index + 1, m.index + m[0].length - 1)));
+  }
+  if (depth >= DEPTH) return null;
+  for (const text of texts) {
+    if (!mentionsAll(text)) continue;
+    const refused = everybody(host, host.fact("shell.read", { text, cwd: null }), depth + 1);
+    if (refused !== null) return refused;
+  }
+  return null;
+}
+
+/** `systemctl --user exit`, its exit.target, and a stop, restart or kill of the account's own user@ID or user-ID.slice. */
+function endsUserManager(host: Host, args: readonly ShellReadWord[]): boolean {
+  const at = verbAt(args);
+  if (at >= args.length || args[at].dynamic) return false;
+  if (args[at].text === "exit") return true;
+  const units = args.slice(at + 1);
+  if (args[at].text === "start" || args[at].text === "isolate") return units.some((w) => w.text === "exit.target" || w.text === "shutdown.target");
+  if (!units.some((w) => /^user[@-]/u.test(w.text))) return false;
+  const euid = host.fact("pkill.euid");
+  const words = args.map((w) => {
+    const own = w.dynamic ? IDENTITY_WORDS.find((id) => w.text.includes(id)) : undefined;
+    return own === undefined ? w : literalWord(w.text.replace(own, () => euid));
+  });
+  return unitHits("systemctl", words, ["user@" + euid, "user-" + euid + ".slice"]).hits.length > 0;
+}
+
+/** `os.kill(-1, ...)`, `process.kill(-1)`, `libc.kill(-1, 9)`; killpg of group 1 is the same call. */
+const CALL_KILL_ALL = new RegExp("(?<![" + W + "])(?:kill\\s*\\(\\s*(?:pid\\s*=\\s*)?-\\s*1\\s*[,)]|killpg\\s*\\(\\s*1\\s*,)", "u");
+/** perl's and ruby's `kill SIGNAL, ..., -1`. */
+const LIST_KILL_ALL = new RegExp("(?<![" + W + "])kill(?![" + W + "])[^;\\n]*?(?:,|=>)\\s*-\\s*1\\s*(?=[,;)}\\]\\n]|$|\\s(?:if|unless|or|and)\\s)", "u");
+const SPAWN_ANY = new RegExp("(?<![" + W + "])(?:run|call|check_call|check_output|Popen|system|popen|getoutput|getstatusoutput|" +
+  "exec[" + W + "]*|spawn[" + W + "]*)\\s*\\(\\s*(?:args\\s*=\\s*)?", "gu");
+
+/** `src` with the inside of its strings and comments blanked, each place kept: a script that only mentions a kill in a text it
+ *  prints or writes is not one that sends it. */
+function codeOnly(language: string, src: string): string {
+  const js = language === "node";
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    let end = -1;
+    let open = 0;
+    if (js ? src.startsWith("//", i) : ch === "#" && src[i - 1] !== "$") {
+      end = src.indexOf("\n", i);
+      end = end < 0 ? src.length : end;
+    } else if (js && src.startsWith("/*", i)) {
+      end = src.indexOf("*/", i + 2);
+      end = end < 0 ? src.length : end;
+    } else if (ch === "'" || ch === '"' || (ch === "`" && js)) {
+      const quote = language.startsWith("python") && src.startsWith(ch + ch + ch, i) ? ch + ch + ch : ch;
+      open = quote.length;
+      end = i + open;
+      while (end < src.length && !src.startsWith(quote, end)) {
+        if (open === 1 && src[end] === "\n" && ch !== "`" && (js || language.startsWith("python"))) break;
+        end += src[end] === "\\" ? 2 : 1;
+      }
+      end = Math.min(end + (src.startsWith(quote, end) ? open : 0), src.length);
+    }
+    if (end < 0) {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    // No u flag: one blank for each code unit keeps every place.
+    out += src.slice(i, Math.min(i + open, end)) + src.slice(i + open, Math.max(end - open, i + open)).replace(/[^\n]/g, " ") +
+      src.slice(Math.max(end - open, i + open), end);
+    i = end;
+  }
+  return out;
+}
+
+/** The shell texts a script body hands to a spawn, an argv written as one. */
+function spawnedTexts(src: string, code: string): string[] {
+  const texts: string[] = [];
+  const quoted = (items: readonly string[]): string => items.map((item) => "'" + item.replace(/'/gu, "'\\''") + "'").join(" ");
+  SPAWN_ANY.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SPAWN_ANY.exec(code)) !== null) {
+    const at = match.index + match[0].length;
+    if (src[at] === "`") {
+      texts.push(src.slice(at + 1).split("`")[0]);
+      continue;
+    }
+    const first = readPySpawnArg(src, at);
+    if (first === null) continue;
+    if (first.kind === "argv") {
+      texts.push(quoted(first.items));
+      continue;
+    }
+    // node's spawn('PROGRAM', ['ARG', ...]).
+    const past = readPyString(src, at);
+    const rest = past !== null && src[past[1]] === "," ? readPySpawnArg(src, past[1] + 1) : null;
+    texts.push(rest !== null && rest.kind === "argv" ? quoted([first.text, ...rest.items]) : first.text);
+  }
+  return texts;
+}
+
 export function judge(_facts: Facts, host: Host): Verdict {
   const read = host.fact("shell.parse");
+  const all = everybody(host, read, 0);
+  if (all !== null) return all;
   const unsettled: [string, string][] = [];
   const topRefused = judgeCommands(host, read.commands, unsettled);
   if (topRefused) return topRefused;
@@ -871,20 +1142,22 @@ interface UnitHits {
   readonly verb: string | null;
 }
 
-/** `_unit_hits`: the listed units a systemctl stop, restart or kill names, why that can't be said, and the verb. */
-function unitHits(command: ShellCommand, units: readonly string[]): UnitHits {
-  if (command.program !== "systemctl") return { hits: [], why: null, verb: null };
-  const words = command.args;
+/** Where a systemctl call's verb stands: the first word past its options. */
+function verbAt(words: readonly ShellReadWord[]): number {
   let i = 0;
   while (i < words.length) {
     const text = words[i].text;
-    if (text === "--") {
-      i += 1;
-      break;
-    }
+    if (text === "--") return i + 1;
     if (words[i].dynamic || !text.startsWith("-")) break;
     i += SYSTEMCTL_VALUE.includes(text) ? 2 : 1;
   }
+  return i;
+}
+
+/** `_unit_hits`: the listed units a systemctl stop, restart or kill names, why that can't be said, and the verb. */
+function unitHits(program: string, words: readonly ShellReadWord[], units: readonly string[]): UnitHits {
+  if (program !== "systemctl") return { hits: [], why: null, verb: null };
+  const i = verbAt(words);
   if (i >= words.length) return { hits: [], why: null, verb: null };
   const verbWord = words[i];
   if (!verbWord.dynamic && !UNIT_STOP_VERBS.includes(verbWord.text)) return { hits: [], why: null, verb: null };
@@ -956,7 +1229,7 @@ function unitStops(host: Host, commands: readonly ShellCommand[], unsettled: [st
   const envName = rawEnv ? String(rawEnv) : "";
   const allowed: [ShellCommand, readonly string[], string][] = [];
   for (const c of commands) {
-    const { hits, why, verb } = unitHits(c, units);
+    const { hits, why, verb } = unitHits(c.program, c.args, units);
     if (why !== null) {
       unsettled.push(["unit-computed", "`systemctl` " + why]);
       continue;

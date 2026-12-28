@@ -15,12 +15,11 @@ const help = `land is fab land: the same verb, options and exit codes. fab land 
 the guide, a sealed review's next step and fab --help use, so this help and every remedy print that.
 
 usage: fab land (--tip SHA | --ref REF) [options]
-       fab land --branches [--repo DIR]
        fab land log [--since EPOCH] [--limit N] [--json]
 
 Submit a landing job or read its ledger through the existing native fabd client:
-  --repo DIR --lane-ref REF --env NAME --modules M,M --key K
-  --host H --role R --detach --json --quiet
+  --repo DIR --key K
+  --host H --role R --json
   --dry-run  Preview the configured forge, branch and range, and whether the agreement the land
              checks is present or missing; never upload or queue. Needs history fabd already holds.
   --client-root DIR --project P --fabd-repo R

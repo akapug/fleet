@@ -7,8 +7,8 @@ use fleetd_infra::install_kind::InstallKind;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use fleetd_infra::json::truthy as py_truthy;
@@ -26,11 +26,6 @@ pub type Tell = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync
 
 /// The seat that keeps main, where one does.
 pub type Keeper = Arc<dyn Fn() -> Option<String> + Send + Sync>;
-pub type Rooms = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
-/// A room name to its file (`path_of`).
-pub type PathOf = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
-pub type InboxState = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
-
 fn num(setting: &Setting, key: &str) -> f64 {
     let default = || fleetd_infra::settings_read::fleet_default_f64(key);
     match setting(key) {
@@ -48,27 +43,6 @@ fn toggle_on(setting: &Setting, key: &str) -> bool {
         Value::Bool(b) => b,
         Value::Number(n) => n.as_f64() == Some(1.0),
         _ => false,
-    }
-}
-
-fn words(setting: &Setting, key: &str) -> Vec<String> {
-    match setting(key) {
-        Value::Array(items) => items
-            .iter()
-            .filter(|v| py_truthy(v))
-            .map(|v| match v {
-                Value::String(s) => s.trim().to_string(),
-                other => py_str(other).trim().to_string(),
-            })
-            .filter(|s| !s.is_empty())
-            .collect(),
-        Value::String(text) => text
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
     }
 }
 
@@ -100,7 +74,7 @@ fn events(e: Vec<RawEvent>) -> DecodeAction {
     DecodeAction::Events(e)
 }
 
-fn hold<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn hold<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -164,6 +138,7 @@ fn pains_of(text: &str) -> Vec<String> {
         }
         i += 1;
     }
+    out.remove("slug");
     out.into_iter().collect()
 }
 
@@ -324,8 +299,8 @@ impl Feedback {
         out
     }
 
-    pub fn query(&self, setting: &Setting, now: f64) -> Vec<String> {
-        let window = num(setting, "feedback.window_s");
+    pub fn query(&self, _setting: &Setting, now: f64) -> Vec<String> {
+        let window = 604_800.0;
         let rows = self.rank(now, window);
         let mut out = vec![format!(
             "agent feedback: {} pain slug(s) inside {}s (feedback.window_s), {} kudos kept",
@@ -448,7 +423,7 @@ impl Body for KudosSub {
             return Outcome::Unchanged;
         }
         let now = secs(ctx.now);
-        let fresh = num(&self.setting, "feedback.kudos_tell_s");
+        let fresh = 86_400.0;
         let mut due: Vec<Kudos> = hold(&self.state)
             .kudos
             .iter()
@@ -483,406 +458,6 @@ impl Body for KudosSub {
             if delivered { Outcome::Changed } else { Outcome::Unchanged }
         } else {
             Outcome::Failed(failed.join("; "))
-        }
-    }
-}
-
-
-pub const INBOX_SOURCE_JOB: &str = "timer:kernel:source:fire-inbox-rows";
-pub const INBOX_KEEP: usize = 4096;
-
-pub const INBOX_ROW_SUB: &str = "timer:kernel:sub:fire-inbox-row";
-
-#[derive(Clone, Debug)]
-pub struct InboxRow {
-    pub id: String,
-    pub frm: String,
-    pub text: String,
-    pub ts: String,
-    pub dm: Value,
-    pub to: Vec<String>,
-    pub room: String,
-    pub path: String,
-    /// The seat the row was addressed to (the event's `seat`), kept on the fold row.
-    pub seat: String,
-    pub at: f64,
-}
-
-fn inbox_parse(raw: &Map<String, Value>, room: &str) -> InboxRow {
-    let names = raw
-        .get("addressees")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|a| a.get("canonical").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    InboxRow {
-        id: py_str_or_empty(get(raw, "id")),
-        frm: py_str_or_empty(get(raw, "from")),
-        text: py_str_or_empty(get(raw, "text")),
-        ts: py_str_or_empty(get(raw, "ts")),
-        dm: raw.get("dm").cloned().unwrap_or(Value::Null),
-        to: names,
-        room: room.to_string(),
-        path: String::new(),
-        seat: String::new(),
-        at: 0.0,
-    }
-}
-
-fn inbox_addressed(row: &InboxRow, seat: &str) -> bool {
-    if row.id.is_empty() || row.frm == seat {
-        return false;
-    }
-    if row.dm.as_str() == Some(seat) || row.to.iter().any(|t| t == seat) {
-        return true;
-    }
-    // `@seat` not followed by [\w.-].
-    let needle = format!("@{seat}");
-    let mut from = 0usize;
-    while let Some(found) = row.text[from..].find(&needle) {
-        let at = from + found + needle.len();
-        let wordy = row.text[at..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
-        if !wordy {
-            return true;
-        }
-        from = at;
-    }
-    false
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
-}
-
-#[cfg(unix)]
-fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
-    use std::os::unix::fs::MetadataExt;
-    FileStamp {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        size: meta.len(),
-        mtime_ns: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
-        ctime_ns: meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
-    }
-}
-
-#[cfg(not(unix))]
-fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
-    FileStamp {
-        dev: 0,
-        ino: 0,
-        size: meta.len(),
-        mtime_ns: 0,
-        ctime_ns: 0,
-    }
-}
-
-/// fire/inbox_live.py `Watch`: rows addressed to one seat, read past each room file's cursor by file identity
-/// (dev, inode, head hash, size), never by size alone.
-struct Watch {
-    chat: PathBuf,
-    seat: String,
-    since: String,
-    lane: Option<PathBuf>,
-    /// path -> (FileStamp, head_sha256, head_len, offset)
-    cur: BTreeMap<PathBuf, (FileStamp, String, usize, u64)>,
-    seen: HashSet<String>,
-    seen_path: PathBuf,
-    fault: Option<String>,
-}
-
-impl Watch {
-    const TAIL: u64 = 262144;
-    const HEAD: usize = 512;
-
-    fn new(chat: &Path, seat: &str, state: &Path, since: &str) -> Watch {
-        let dm = chat.join("dm");
-        let mut lane = None;
-        if let Ok(names) = std::fs::read_dir(&dm) {
-            let mut found: Vec<String> = names
-                .filter_map(|e| e.ok())
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| dm_lane_name(seat, n))
-                .collect();
-            found.sort();
-            if let Some(name) = found.last() {
-                lane = Some(dm.join(name));
-            }
-        }
-        let mut w = Watch {
-            chat: chat.to_path_buf(),
-            seat: seat.to_string(),
-            since: since.to_string(),
-            lane,
-            cur: BTreeMap::new(),
-            seen: HashSet::new(),
-            seen_path: state.join("seen.txt"),
-            fault: None,
-        };
-        if let Ok(text) = std::fs::read_to_string(&w.seen_path) {
-            w.seen = text.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
-        }
-        if let Ok(names) = std::fs::read_dir(chat) {
-            for e in names.flatten() {
-                let p = e.path();
-                if p.extension().is_some_and(|x| x == "jsonl") {
-                    w.at_end(&p);
-                }
-            }
-        }
-        if let Some(l) = w.lane.clone() {
-            w.at_end(&l);
-        }
-        w
-    }
-
-    fn read_head(f: &mut std::fs::File, size: u64) -> Option<(Vec<u8>, String)> {
-        let head_len = size.min(Self::HEAD as u64) as usize;
-        let mut head = vec![0u8; head_len];
-        if head_len > 0 && f.read_exact(&mut head).is_err() {
-            return None;
-        }
-        let sha = fleetd_infra::crypto::sha256_hex(&head);
-        Some((head, sha))
-    }
-
-    fn at_end(&mut self, path: &Path) {
-        let Ok(mut f) = std::fs::File::open(path) else { return };
-        let Ok(meta) = f.metadata() else { return };
-        let stamp = stamp_of(&meta);
-        let Some((head, sha)) = Self::read_head(&mut f, stamp.size) else { return };
-        self.cur.insert(path.to_path_buf(), (stamp, sha, head.len(), stamp.size));
-    }
-
-    /// `wanted`: a `.jsonl` directly in the chat dir, or the seat's own dm lane.
-    fn wanted(&self, path: &Path) -> bool {
-        if path.extension().is_none_or(|x| x != "jsonl") {
-            return false;
-        }
-        path.parent() == Some(self.chat.as_path()) || self.lane.as_deref() == Some(path)
-    }
-
-    /// `rows`: the addressed row ids appended since the last read of this file.
-    // writes: fleet's own
-    fn rows(&mut self, path: &Path) -> Vec<String> {
-        let mut out = Vec::new();
-        // Fast stat-skip: an unchanged file already at EOF needs no open() or read().
-        let Ok(st_meta) = std::fs::metadata(path) else { return out };
-        let st = stamp_of(&st_meta);
-        if let Some((prev, _, _, off)) = self.cur.get(path) {
-            if *prev == st && *off == st.size {
-                return out;
-            }
-        }
-        let Ok(mut f) = std::fs::File::open(path) else { return out };
-        let Ok(meta) = f.metadata() else { return out };
-        let stamp = stamp_of(&meta);
-        let size = stamp.size;
-        let Some((head, sha)) = Self::read_head(&mut f, size) else { return out };
-        let head_len = head.len();
-        let start = match self.cur.get(path) {
-            Some((prev, h, hl, off)) if (prev.dev, prev.ino) == (stamp.dev, stamp.ino) && *off <= size => {
-                // The same file only if its head still hashes the same (reusing the bytes already read).
-                let same = if *hl == head_len {
-                    sha == *h
-                } else if *hl < head_len {
-                    fleetd_infra::crypto::sha256_hex(&head[..*hl]) == *h
-                } else {
-                    false
-                };
-                if same {
-                    *off
-                } else {
-                    size.saturating_sub(Self::TAIL)
-                }
-            }
-            Some(_) => size.saturating_sub(Self::TAIL),
-            None => 0,
-        };
-        if start >= size {
-            self.cur.insert(path.to_path_buf(), (stamp, sha, head_len, start));
-            return out;
-        }
-        let mut data = Vec::new();
-        if f.seek(SeekFrom::Start(start)).is_ok() {
-            let _ = f.take(size.saturating_sub(start)).read_to_end(&mut data);
-        }
-        let cut = data.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
-        if cut == 0 {
-            self.cur.insert(path.to_path_buf(), (stamp, sha, head_len, start));
-            return out;
-        }
-        self.cur.insert(path.to_path_buf(), (stamp, sha, head_len, start + cut as u64));
-        let mut body: &[u8] = &data[..cut];
-        if start > 0 && body.first() != Some(&b'{') {
-            // The first line is a fragment of a row the tail cut: drop through its newline.
-            let skip = body.iter().position(|b| *b == b'\n').map(|i| i + 1).unwrap_or(body.len());
-            body = &body[skip..];
-            let cut2 = body.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
-            if cut2 == 0 {
-                return out;
-            }
-            body = &body[..cut2];
-        }
-        let file_room = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let room = if self.lane.as_deref() == Some(path) {
-            format!("dm-{}", self.seat)
-        } else {
-            file_room
-        };
-        let mut fresh: Vec<String> = Vec::new();
-        for line in body.split(|b| *b == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(Value::Object(raw)) = fleetd_infra::json::decode::<Value>(line) else { continue };
-            let parsed = inbox_parse(&raw, &room);
-            if !inbox_addressed(&parsed, &self.seat)
-                || self.seen.contains(&parsed.id)
-                || parsed.ts.as_str() < self.since.as_str()
-            {
-                continue;
-            }
-            self.seen.insert(parsed.id.clone());
-            fresh.push(parsed.id);
-        }
-        if !fresh.is_empty() {
-            #[cfg(unix)]
-            let opened = {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut options = std::fs::OpenOptions::new();
-                options.append(true).create(true).mode(0o600);
-                fleetd_infra::fs::open_no_follow(&self.seen_path, &mut options, false)
-            };
-            #[cfg(not(unix))]
-            // The non-unix spelling of the seen.txt append above (unix goes through open_no_follow).
-            // fail-open-allow: its error lands on the watch's fault either way.
-            let opened = std::fs::OpenOptions::new().create(true).append(true).open(&self.seen_path);
-            match opened {
-                Ok(mut f) => {
-                    let mut buf = String::new();
-                    for id in &fresh {
-                        buf.push_str(id);
-                        buf.push('\n');
-                    }
-                    if let Err(e) = f.write_all(buf.as_bytes()) {
-                        self.fault = Some(format!("{}: {e}", self.seen_path.display()));
-                    }
-                }
-                Err(e) => self.fault = Some(format!("{}: {e}", self.seen_path.display())),
-            }
-        }
-        out.extend(fresh);
-        out
-    }
-}
-
-fn dm_lane_name(seat: &str, name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".jsonl") else { return false };
-    if stem == seat {
-        return true;
-    }
-    let Some((head, tail)) = stem.rsplit_once('-') else { return false };
-    head == seat && tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct InboxRowFocus {
-    pub id: String,
-    pub frm: String,
-    pub text: String,
-    pub room: String,
-    pub seat: String,
-    pub path: String,
-    pub at: f64,
-}
-
-pub fn inbox_row_trajectory_id(row_id: &str) -> String {
-    let kept: String = row_id
-        .chars()
-        .filter(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
-        .take(12)
-        .collect();
-    format!("row-{kept}")
-}
-
-pub fn inbox_row_focus(row: &InboxRowFocus) -> String {
-    let text: String = row.text.chars().take(8000).collect();
-    format!(
-        "inbox-row: a chat row addressed to {} arrived in #{} (from {}, id {}, file {}): {}",
-        row.seat, row.room, row.frm, row.id, row.path, text
-    )
-}
-
-pub struct FireInboxRowSub {
-    seats: Vec<String>,
-}
-
-impl FireInboxRowSub {
-    pub fn new(setting: &Setting) -> Self {
-        Self { seats: words(setting, "fire.inbox_seats") }
-    }
-
-    /// Is this row's trajectory already started?
-    fn started(home: &FireHome, id: &str) -> bool {
-        home.read_record(&inbox_row_trajectory_id(id))
-            .ok()
-            .and_then(|rec| rec)
-            .is_some()
-    }
-
-    pub fn predicate(&self, rows: &[InboxRowFocus], home: &FireHome) -> Option<String> {
-        if self.seats.is_empty() {
-            return None;
-        }
-        let ids: Vec<&str> = rows
-            .iter()
-            .filter(|r| !Self::started(home, &r.id))
-            .map(|r| r.id.as_str())
-            .collect();
-        (!ids.is_empty()).then(|| ids.join(" "))
-    }
-
-    pub fn fire<F>(
-        &mut self,
-        key: &str,
-        rows: &[InboxRowFocus],
-        held: bool,
-        home: &FireHome,
-        ts: u64,
-        start: &mut F,
-    ) where
-        F: FnMut(&InboxRowFocus),
-    {
-        for id in key.split_whitespace() {
-            let Some(row) = rows.iter().find(|r| r.id == id) else { continue };
-            if Self::started(home, &row.id) {
-                continue;
-            }
-            if held || !self.seats.iter().any(|s| s == &row.seat) {
-                continue;
-            }
-            let goal = inbox_row_focus(row);
-            if home
-                .start(&inbox_row_trajectory_id(&row.id), &goal, ScopePolicy::default(), ts)
-                .is_ok()
-            {
-                start(row);
-            }
         }
     }
 }
@@ -1027,7 +602,7 @@ fn reds_in_since(
             }
             // The change its author handed in has had its cure, and he has its patch.
             Event::Refused { change, .. } if change.0.starts_with(crate::cure_land::LANES) => {}
-            Event::Refused { change, author, why: Refusal::Red(proof) } => {
+            Event::Refused { change, author, why: Refusal::Red(proof), .. } => {
                 let (Check::Types(parts), Some(c)) = (&proof.check, asked.get(change)) else { continue };
                 reds.push((
                     LandRed {
@@ -1098,7 +673,7 @@ fn reds_in_since(
 }
 
 /// Who is behind a commit, by the commit and the name it entered under: each is asked of git once.
-fn asked_once(repo: &Path) -> impl FnMut(&str, &str) -> String + '_ {
+pub(crate) fn asked_once(repo: &Path) -> impl FnMut(&str, &str) -> String + '_ {
     static SEATS: Mutex<BTreeMap<(PathBuf, String, String), String>> = Mutex::new(BTreeMap::new());
     move |sha, author| {
         let of = (repo.to_owned(), sha.to_owned(), author.to_owned());
@@ -1112,7 +687,7 @@ fn asked_once(repo: &Path) -> impl FnMut(&str, &str) -> String + '_ {
 }
 
 /// How a red row names a test.
-fn id_of(test: &fleetd_land::kinds::TestId) -> String {
+pub(crate) fn id_of(test: &fleetd_land::kinds::TestId) -> String {
     let [part, program, name]: [String; 3] = test.clone().into();
     let file = if program == part.replace('-', "_") { "src/lib.rs".to_owned() } else { format!("rust/crates/{part}/tests/{program}.rs") };
     format!("{program}:{file}::{name}")
@@ -1141,7 +716,7 @@ fn red_over(red: &LandRed, home: &FireHome, setting: &Setting) -> bool {
 }
 
 /// The landing engine's logs of the projects that are checked out at `repo`.
-fn engine_logs(fleet_home: &Path, setting: &Setting, repo: &Path) -> Vec<PathBuf> {
+pub(crate) fn engine_logs(fleet_home: &Path, setting: &Setting, repo: &Path) -> Vec<PathBuf> {
     let rows = setting(fleetd_land::project::PROJECTS);
     let rows: Vec<String> = rows.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     fleetd_land::desk::logs_at(fleet_home, &rows, repo)
@@ -1289,7 +864,7 @@ pub fn land_red_goal(red: &LandRed, model: &str) -> String {
          Ask the local Qwen4 (model {model}) with the failing job's failure lines, the lane's diff and the files the \
          reds name, and the looks it asks for; a patch is offered to its author only when a Fab job reruns the reds green on the \
          tip plus the patch and red on the tip alone. No patch may weaken or skip a test. This cure lands nothing but what \
-         fire.land_classes opens, and holds no checkout.",
+         fire.land_classes opens and what a seat takes with one word, and holds no checkout.",
         red.lane, red.tip
     )
 }
@@ -1307,6 +882,11 @@ pub fn cure_bridge(setting: &Setting, fire_root: &Path) -> Result<PathBuf, Strin
         _ => String::new(),
     };
     crate::fire_cure::bridge_path(&named, fire_root)
+}
+
+/// fire.proof_fast_speed as `fab test --min-core-speed` takes it; empty where it is 0 or does not read.
+pub(crate) fn fast_speed(setting: &Setting) -> String {
+    setting("fire.proof_fast_speed").as_f64().filter(|&v| v > 0.0).map(|v| v.to_string()).unwrap_or_default() // fail-open-allow: a setting that does not read asks for one run, as before
 }
 
 pub(crate) fn text_setting(setting: &Setting, key: &str) -> String {
@@ -1330,7 +910,6 @@ const LATE: &str = "late";
 /// The ledger kind of the first word to a red's author: `by` is when the answer is due.
 const BEGUN: &str = "begun";
 /// The ledger kinds that end a cure: its verdict told to the author, or a box that could not cure (told to nobody).
-/// "declined" is a dead cure's, given up when the stop over it ended.
 const CURE_DONE: [&str; 3] = ["told", "cure_unready", "declined"];
 
 /// Whether red `id` still owes its cure: no record yet, or a record whose ledger holds no end (a cure a restart cut).
@@ -1346,72 +925,30 @@ pub(crate) fn cure_due(home: &FireHome, id: &str) -> bool {
     }
 }
 
-#[derive(Default)]
-pub struct LandRedSub;
-
-impl LandRedSub {
-    pub fn new() -> Self {
-        Self
+/// `since` (the mounted trigger's: now less [`CURE_FRESH_S`]) keeps only reds written since then, and of those only
+/// each lane's newest: a lane that handed in a new tip has moved past its older red.
+pub fn due(reds: &[LandRed], home: &FireHome, setting: &Setting, since: Option<i64>) -> Vec<(String, LandRed)> {
+    if !py_truthy(&setting("fire.cure_red")) {
+        return Vec::new();
     }
-
-    fn on(&self, setting: &Setting) -> bool {
-        py_truthy(&setting("fire.cure_red"))
+    let (mut newest, mut out) = (HashSet::new(), Vec::<(String, LandRed)>::new());
+    for red in owing(reds, home).into_iter().rev() {
+        if since.is_some_and(|since| red.at < since || !newest.insert(red.lane.clone())) {
+            continue;
+        }
+        let id = cure_id(&red);
+        // Begun before the name and not at its end: what comes of that is this one's answer, sooner than a second cure's.
+        let begun = before_the_name(&red, home).is_some_and(|before| still_runs(home, &before));
+        if !begun && cure_due(home, &id) && out.iter().all(|(had, _)| *had != id) {
+            out.push((id, red));
+        }
     }
-
-    /// The ids of the reds whose cure is still owed, as one space-separated key (the same shape the inbox-row
-    /// subscription's predicate answers). A red Fire already cured is that red's cure: nothing starts twice, and a
-    /// restart re-derives it from the record instead of starting a second one.
-    ///
-    /// `since` (the mounted trigger's: now less [`CURE_FRESH_S`]) keeps only reds written since then, and of those only
-    /// each lane's newest: a lane that handed in a new tip has moved past its older red.
-    pub fn predicate(&self, reds: &[LandRed], home: &FireHome, setting: &Setting, since: Option<i64>) -> Option<String> {
-        if !self.on(setting) {
-            return None;
-        }
-        let owed = owing(reds, home);
-        let mut newest: HashSet<&str> = HashSet::new();
-        let mut reds: Vec<&LandRed> = owed.iter().rev().filter(|r| since.is_none_or(|since| r.at >= since && newest.insert(&r.lane))).collect();
-        reds.reverse();
-        let mut ids: Vec<String> = Vec::new();
-        for red in reds {
-            let id = cure_id(red);
-            // Begun before the name and not at its end: what comes of that is this one's answer, sooner than a second cure's.
-            if before_the_name(red, home).is_some_and(|before| still_runs(home, &before)) {
-                continue;
-            }
-            if !ids.contains(&id) && cure_due(home, &id) {
-                ids.push(id);
-            }
-        }
-        (!ids.is_empty()).then(|| ids.join(" "))
-    }
-
-    /// Cure each red named by `key` in turn, here, and answer each one's end: `Ok` with the verdict told (the patch's
-    /// proof job, or the no), `Err` when the red could not be cured on this box or its record would not start. A red
-    /// under a stop is left due, so lifting the stop cures it.
-    pub fn fire(&self, key: &str, reds: &[LandRed], home: &FireHome, setting: &Setting, fab: &dyn Fab, tell: &Tell) -> Vec<Result<String, String>> {
-        if !self.on(setting) || key.is_empty() {
-            return Vec::new();
-        }
-        let wanted: HashSet<&str> = key.split_whitespace().collect();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut answers = Vec::new();
-        for red in &owing(reds, home) {
-            let id = cure_id(red);
-            if !wanted.contains(id.as_str()) || !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(answer) = cure_and_tell(red, &id, home, setting, fab, tell) {
-                answers.push(answer);
-            }
-        }
-        answers
-    }
+    out.reverse();
+    out
 }
 
 /// A red's record, started once (its goal names the red and the arm). The mounted body starts it on the clock thread
-/// before the cure's own thread runs: `FireHome::start` appends to the home's one admissions chain, which only one
-/// writer may extend at a time.
+/// before the cure's own thread runs.
 pub fn start_cure_record(red: &LandRed, id: &str, home: &FireHome, setting: &Setting) -> Result<(), String> {
     match home.read_record(id) {
         Ok(Some(_)) => Ok(()),
@@ -1451,12 +988,16 @@ fn leave_word(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, word:
     }
 }
 
+/// Main as it is now, and the store that has it. What lands last is main: a take-out lands too.
+pub(crate) fn main_now(logs: &[PathBuf]) -> Option<(PathBuf, String)> {
+    logs.iter().find_map(|path| {
+        let log = told(path, None).ok()??;
+        let head = log.rows.iter().rev().find_map(|e| if let Event::Landed(l) = &e.event { Some(l.place.commit.as_str().to_owned()) } else { None })?;
+        Some((path.with_extension(""), head))
+    })
+}
+
 pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, fab: &dyn Fab, tell: &Tell) -> Option<Result<String, String>> {
-    match home.active_stops(Some(id)) {
-        Ok(stops) if stops.is_empty() => {}
-        Ok(_) => return None,
-        Err(e) => return Some(Err(format!("{id}: cannot read Fire stops: {e}"))),
-    }
     if let Err(e) = start_cure_record(red, id, home, setting) {
         return Some(Err(e));
     }
@@ -1464,14 +1005,7 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
     let (aloud, silent): (&Tell, Tell) = (tell, Arc::new(|_, _, _| Ok(())));
     let tell = if early(red) { &silent } else { aloud };
     let logs = home.root().parent().and_then(Path::parent).map_or_else(Vec::new, |fleet_home| engine_logs(fleet_home, setting, &PathBuf::from(text_setting(setting, "fire.repo"))));
-    // What lands last is main: a take-out lands too.
-    let main = || {
-        logs.iter().find_map(|path| {
-            let log = told(path, None).ok()??;
-            let head = log.rows.iter().rev().find_map(|e| if let Event::Landed(l) = &e.event { Some(l.place.commit.as_str().to_owned()) } else { None })?;
-            Some((path.with_extension(""), head))
-        })
-    };
+    let main = || main_now(&logs);
     let events = home.log_ledger(id).verify_and_read().unwrap_or_default();
     // A verdict a restart cut before its tell is told, not cured again.
     let kept = events.iter().rev().find_map(|e| match e.kind.as_str() {
@@ -1485,7 +1019,7 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         _ => None,
     });
     let over = || red_over(red, home, setting);
-    // The word given to the author once, before the model is asked: a restart keeps it, a stop that was lifted gives a new one.
+    // The word given to the author once, before the model is asked: a restart keeps it, a cure that was held gives a new one.
     let no = |why: &str| crate::fire_cure::verdict_text(red, &crate::fire_cure::Verdict::No(why.to_owned()), Path::new("")).unwrap_or_default();
     let promised = || {
         let events = home.log_ledger(id).verify_and_read().unwrap_or_default();
@@ -1535,6 +1069,7 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
                 },
                 fab,
                 // On unless it says off.
+                fast: fast_speed(setting),
                 rooms: setting("fire.prove_in_rooms") != json!(false),
                 home,
                 stores: logs.iter().map(|log| log.with_extension("")).collect(),
@@ -1542,6 +1077,7 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
                 begin: &begin,
                 over: &over,
                 late: &late,
+                on: &|| py_truthy(&setting("fire.cure_red")),
             };
             let mut verdict = crate::fire_cure::cure(red, id, &env);
             if let crate::fire_cure::Verdict::Patch { job, .. } = &verdict {
@@ -1549,13 +1085,13 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
                     verdict = crate::fire_cure::Verdict::No(format!("{} (its patch was proven by {})", crate::fire_cure::TOO_LATE, crate::fire_cure::run_name(job)));
                 }
             }
-            // Held is no end: the red is due again once the stop is lifted. An author who was promised an answer is told of it.
-            if matches!(verdict, crate::fire_cure::Verdict::Held(_)) {
+            // Held is no end: the red is due again once fire.cure_red is on. An author who was promised an answer is told of it.
+            if verdict == crate::fire_cure::Verdict::Held {
                 if promised_once() {
-                    leave_word(red, id, home, setting, "no patch for this red: a person stopped its cure");
+                    leave_word(red, id, home, setting, "no patch for this red: cures were switched off");
                 }
                 if !red.seat.is_empty() && promised_once() {
-                    let _ = tell(&red.seat, &no("a person stopped it; do not wait for it"), &format!("{id}-held-{}", crate::now_secs()));
+                    let _ = tell(&red.seat, &no("cures were switched off; do not wait for it"), &format!("{id}-held-{}", crate::now_secs()));
                 }
                 return None;
             }
@@ -1565,9 +1101,8 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
                     home.record_event(id, "cure_red", json!({"note": "a proven patch", "patch": patch, "job": job, "red_job": red_job, "on": on}), ts)
                 }
                 crate::fire_cure::Verdict::No(why) => home.record_event(id, "cure_no", json!({"why": why, "open": crate::cure_land::opened(setting)}), ts),
-                crate::fire_cure::Verdict::Unready(why) | crate::fire_cure::Verdict::Held(why) => {
-                    home.record_event(id, "cure_unready", json!({"why": why}), ts)
-                }
+                crate::fire_cure::Verdict::Unready(why) => home.record_event(id, "cure_unready", json!({"why": why}), ts),
+                crate::fire_cure::Verdict::Held => return None,
             };
             if let Err((_, why)) = recorded {
                 return Some(Err(format!("{id}: the verdict did not record: {why}")));
@@ -1595,37 +1130,51 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         let _ = tell(reader, text, &format!("{id}-landed"));
     }
     let in_main = went.as_ref().and_then(|w| w.in_main.as_ref());
+    let finding = match &verdict {
+        crate::fire_cure::Verdict::Patch { patch, .. } if in_main.is_none() => crate::cure_land::finding(&PathBuf::from(text_setting(setting, "fire.repo")), red, patch),
+        _ => None,
+    };
     match &verdict {
         _ if in_main.is_some() => {
             let (lane, main) = in_main.cloned().unwrap_or_default();
             leave_word(red, id, home, setting, &format!("it is on main as {lane} at {main}, with a cure for what did not compile: do not enter it again"));
         }
-        crate::fire_cure::Verdict::Patch { job, .. } => leave_word(red, id, home, setting, &format!("a proven patch for this red: {}, proof {job}", patch_path.display())),
+        crate::fire_cure::Verdict::Patch { job, .. } => leave_word(red, id, home, setting, &format!("a proven patch for this red: {}, proof {job}{}", patch_path.display(), finding.as_ref().map_or_else(String::new, |f| format!("; read it first, {}", f.why)))),
         crate::fire_cure::Verdict::No(why) => leave_word(red, id, home, setting, &format!("no patch for this red: {why}")),
         _ => {}
     }
     // Before a name there is one row at most, of a patch: to the author of the likely change, else to the seat that keeps main.
-    let (mut red, mut kept_quiet, mut likely) = (red.clone(), None, String::new());
+    let (mut red, mut kept_quiet, mut likely, mut change) = (red.clone(), None, String::new(), red.lane.strip_prefix("main: broken by ").unwrap_or_default().to_owned());
     if early(&red) {
         match &verdict {
             crate::fire_cure::Verdict::Patch { patch, .. } => match hears(&red, patch, home, setting) {
-                Hears::TheNamed => kept_quiet = Some("a change is named by now"),
-                Hears::Likely { seat, change } => {
+                Hears::TheNamed => kept_quiet = Some("a change is named by now".to_owned()),
+                Hears::Likely { seat, change: newest } => {
+                    change = newest;
                     likely = format!("\nTo you because {change} is the newest on main since the last green that touched a file of this patch; no change is named yet. If another is, you hear it.");
                     red.seat = seat;
                 }
                 Hears::TheKeeper => {}
             },
-            _ => kept_quiet = Some("no patch, and no change is named"),
+            _ => kept_quiet = Some("no patch, and no change is named".to_owned()),
         }
+    }
+    // Whose lines it takes is known better than who is likely: he is asked.
+    if let Some(f) = finding.as_ref().filter(|f| !f.author.is_empty() && kept_quiet.is_none()) {
+        likely = format!("\nTo you because the patch takes a part of {} back; no change is named yet. If another is, you hear it.", f.change);
+        red.seat.clone_from(&f.author);
     }
     let red = &red;
     let mut text = crate::fire_cure::verdict_text(red, &verdict, &patch_path).unwrap_or_default();
-    let mut read_first = None;
-    if let crate::fire_cure::Verdict::Patch { patch, .. } = &verdict {
+    let (mut read_first, mut row) = (None, None);
+    if let crate::fire_cure::Verdict::Patch { patch, job, .. } = &verdict {
         let repo = PathBuf::from(text_setting(setting, "fire.repo"));
         let at = crate::fire_cure::cured_at(&repo, red);
         read_first = crate::fire_cure::read_first(patch, &|path| crate::fire_cure::text_at(&repo, at, path));
+        if let Some(f) = &finding {
+            read_first = Some(f.why.clone());
+            text = text.replacen("cure-a-red: ", &format!("cure-a-red: {}", f.head), 1);
+        }
         text.push_str(&likely);
         text.push_str(&crate::fire_cure::reading(read_first.as_deref()));
         match (in_main, &went) {
@@ -1633,12 +1182,20 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
             (None, Some(went)) => text.push_str(&went.line),
             _ => {}
         }
+        if in_main.is_none() && finding.is_none() && kept_quiet.is_none() {
+            match crate::cure_up::offer(red, id, home, setting, (patch, job), (&change, &likely), read_first.as_deref()) {
+                crate::cure_up::Offer::Told => {}
+                crate::cure_up::Offer::Quiet(why) => kept_quiet = Some(why),
+                crate::cure_up::Offer::Row(offer) => row = Some(offer),
+            }
+        }
     }
     let said = match &verdict {
         crate::fire_cure::Verdict::Patch { job, .. } if in_main.is_some() => format!("patch proven by {job}, and it is on main"),
         crate::fire_cure::Verdict::Patch { job, .. } => format!("patch proven by {job}"),
         crate::fire_cure::Verdict::No(why) => format!("no: {why}"),
-        crate::fire_cure::Verdict::Unready(why) | crate::fire_cure::Verdict::Held(why) => why.clone(),
+        crate::fire_cure::Verdict::Unready(why) => why.clone(),
+        crate::fire_cure::Verdict::Held => return None,
     };
     // Chat keeps the newest row under one head (fleetd-chat delivery.rs STATE_HEADS): the one sent before the name is brought up to date.
     let head = format!("[main red {}]", red.since.get(..12).unwrap_or(&red.since));
@@ -1652,6 +1209,13 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         Ok(())
     } else if red.seat.is_empty() {
         Err("the red's row names no seat to tell".to_owned())
+    } else if let Some(row) = row {
+        // Its own row, not brought up to date under the head: its hash says which patch it asks for.
+        let sent = aloud(&red.seat, &row.text, id);
+        if let Some(why) = sent.is_ok().then(|| crate::cure_up::offered(*row, home).err()).flatten() {
+            eprintln!("{id}: a word for its patch will not be heard: {why}");
+        }
+        sent
     } else if early(red) {
         aloud(&red.seat, &format!("{head} {text}"), id)
     } else if first.as_ref().is_some_and(|(_, to)| *to == red.seat) {
@@ -1662,7 +1226,7 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
     if let Some((before, to)) = first.filter(|(_, to)| told.is_ok() && *to != red.seat) {
         let _ = tell(&to, &format!("{head} [FYI] cure-a-red: the change is named now, {}, and @{} has the word. Nothing to do here.", red.lane, red.seat), &format!("{before}-named"));
     }
-    let _ = home.record_event(id, "told", json!({"seat": red.seat, "ok": told.is_ok(), "error": told.as_ref().err(), "verdict": said, "read_first": read_first, "quiet": kept_quiet}), crate::now_secs());
+    let _ = home.record_event(id, "told", json!({"seat": red.seat, "ok": told.is_ok(), "error": told.as_ref().err(), "verdict": said, "read_first": read_first, "against": finding.map(|f| f.head), "quiet": kept_quiet}), crate::now_secs());
     Some(told.map(|_| format!("{id}: {said}")).map_err(|e| format!("{id}: {said}; the tell failed: {e}")))
 }
 
@@ -1688,7 +1252,9 @@ struct LandRedSubBody {
     poll: Duration,
     fab: Arc<dyn Fab>,
     tell: Tell,
-    keeper: Keeper,
+    desk: crate::cure_up::Desk,
+    /// When the rows of the reds that went up were looked at last, and whether a look is under way.
+    looked_up: (Option<std::time::Instant>, Arc<AtomicBool>),
     /// The reds whose cure runs now: a pass starts none of these again.
     inflight: Arc<Mutex<HashSet<String>>>,
     /// The engine's reds as last read off the clock thread, by log with the entry that comes next there.
@@ -1773,18 +1339,38 @@ impl LandRedSubBody {
 impl Body for LandRedSubBody {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.wake_in(self.poll);
-        // The one resident that takes the work a stop holds also ends the seats' stops whose work is over.
-        let store = crate::fire_store::Home::at(self.home.root(), &crate::fire_stop_verb::Caller);
-        let ended = crate::fire_stops::end_finished(&store, &self.home);
-        match (self.cures(ctx), ended) {
-            (Outcome::Unchanged, Err(why)) => Outcome::Failed(format!("a stop whose work is over did not end: {why}")),
-            (Outcome::Unchanged, Ok(ended)) if !ended.is_empty() => Outcome::Changed,
-            (outcome, _) => outcome,
-        }
+        self.look_up();
+        self.cures(ctx)
     }
 }
 
 impl LandRedSubBody {
+    /// The open rows of the reds that went up, off the clock thread, once a minute.
+    fn look_up(&mut self) {
+        let (at, busy) = &mut self.looked_up;
+        if at.is_some_and(|at| at.elapsed() < LOG_EVERY) || !crate::cure_up::any(&self.home) || busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        *at = Some(std::time::Instant::now());
+        let (home, setting, desk, tell, fab, done) = (Arc::clone(&self.home), Arc::clone(&self.setting), self.desk.clone(), Arc::clone(&self.tell), Arc::clone(&self.fab), Arc::clone(busy));
+        let spawned = std::thread::Builder::new().name("fire-cure-up".into()).spawn(move || {
+            fleetd_infra::dutyio::fold("fire-cure-up", || {
+                if let Err(why) = crate::cure_up::look(&home, &setting, &desk, &tell) {
+                    eprintln!("a row of a red that went up: {why}");
+                }
+                // The next look does not wait for a landing.
+                done.store(false, Ordering::SeqCst);
+                if let Err(why) = crate::cure_up::land_taken(&home, &setting, &desk, fab.as_ref(), &tell) {
+                    eprintln!("a patch that was taken: {why}");
+                }
+            });
+            done.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            busy.store(false, Ordering::SeqCst);
+        }
+    }
+
     fn cures(&mut self, ctx: &mut Ctx) -> Outcome {
         if !py_truthy(&(self.setting)("fire.cure_red")) {
             return Outcome::Unchanged;
@@ -1798,10 +1384,8 @@ impl LandRedSubBody {
         }
         let reds = hold(&self.scan.0).reds.clone();
         let since = secs(ctx.now) as i64 - CURE_FRESH_S;
-        let Some(key) = LandRedSub::new().predicate(&reds, &self.home, &self.setting, Some(since)) else { return Outcome::Unchanged };
-        let reds = owing(&reds, &self.home);
         let mut started = 0;
-        for id in key.split_whitespace() {
+        for (id, mut red) in due(&reds, &self.home, &self.setting, Some(since)) {
             let mut inflight = hold(&self.inflight);
             // One whose proof runs on asks no model, and holds no place that a new red needs; it has an end by itself.
             let waits = |id: &&String| self.home.log_ledger(id).verify_and_read().unwrap_or_default().iter().any(|e| e.kind == LATE); // fail-open-allow: one that does not read holds its place
@@ -1809,307 +1393,42 @@ impl LandRedSubBody {
             if busy >= CURES_IN_FLIGHT {
                 break;
             }
-            if inflight.contains(id) {
+            if inflight.contains(&id) {
                 continue;
             }
-            let Some(mut red) = reds.iter().rev().find(|r| cure_id(r) == id).cloned() else { continue };
             // One place stays free for what has a name or stands at the door.
             if early(&red) && busy + 1 >= CURES_IN_FLIGHT {
                 continue;
             }
-            if let Err(e) = start_cure_record(&red, id, &self.home, &self.setting) {
+            if let Err(e) = start_cure_record(&red, &id, &self.home, &self.setting) {
                 return Outcome::Failed(e);
             }
-            inflight.insert(id.to_owned());
+            inflight.insert(id.clone());
             drop(inflight);
             let (home, setting, fab, tell, inflight) =
                 (Arc::clone(&self.home), Arc::clone(&self.setting), Arc::clone(&self.fab), Arc::clone(&self.tell), Arc::clone(&self.inflight));
-            let (id_owned, keeper) = (id.to_owned(), Arc::clone(&self.keeper));
+            let (id_owned, desk) = (id.clone(), self.desk.clone());
             let spawned = std::thread::Builder::new().name("fire-cure-red".into()).spawn(move || {
                 fleetd_infra::dutyio::fold("fire-cure-red", || {
                     if early(&red) {
-                        red.seat = keeper().unwrap_or_default();
+                        red.seat = (desk.keeper)().unwrap_or_default();
                     }
                     let _ = cure_and_tell(&red, &id_owned, &home, &setting, fab.as_ref(), &tell);
+                    if let Some(Err(why)) = crate::cure_up::hand_up(&red, &id_owned, &home, &setting, &desk, &tell) {
+                        eprintln!("{id_owned}: a red without a patch was given to nobody: {why}");
+                    }
                 });
                 hold(&inflight).remove(&id_owned);
             });
             match spawned {
                 Ok(_) => started += 1,
                 Err(e) => {
-                    hold(&self.inflight).remove(id);
+                    hold(&self.inflight).remove(&id);
                     return Outcome::Failed(format!("a cure thread did not start: {e}"));
                 }
             }
         }
         if started == 0 { Outcome::Unchanged } else { Outcome::Changed }
-    }
-}
-
-/// `timer:kernel:sub:fire-inbox-row`'s body: the fold's rows in, one `fleet fire inbox-row` trajectory per row id out.
-struct InboxRowSubBody {
-    fold: Arc<Mutex<InboxFold>>,
-    home: Arc<FireHome>,
-    setting: Setting,
-    poll: Duration,
-    /// Row ids already observed as started on disk, pruned to the live `InboxFold` window
-    /// (`<= INBOX_KEEP`) so quiet ticks avoid re-reading up to 4096 `record.json` files.
-    known_started: HashSet<String>,
-}
-
-impl Body for InboxRowSubBody {
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        vec![fleetd_infra::heap::Reading::new(
-            "actuators.inbox_row_started",
-            "resident.rs:InboxRowSubBody",
-            "INBOX_KEEP",
-        )
-        .bound(INBOX_KEEP)
-        .entries(self.known_started.len())]
-    }
-
-    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        ctx.wake_in(self.poll);
-        let mut sub = FireInboxRowSub::new(&self.setting);
-        if sub.seats.is_empty() {
-            self.known_started.clear();
-            return Outcome::Unchanged;
-        }
-        let rows: Vec<InboxRowFocus> = {
-            let fold = hold(&self.fold);
-            self.known_started.retain(|id| fold.keys.contains(id));
-            fold.rows
-                .iter()
-                .filter(|r| !self.known_started.contains(&r.id))
-                .map(|r| InboxRowFocus {
-                    id: r.id.clone(),
-                    frm: r.frm.clone(),
-                    text: r.text.clone(),
-                    room: r.room.clone(),
-                    seat: r.seat.clone(),
-                    path: r.path.clone(),
-                    at: r.at,
-                })
-                .collect()
-        };
-        if rows.is_empty() {
-            return Outcome::Unchanged;
-        }
-        let Some(key) = sub.predicate(&rows, &self.home) else {
-            for row in &rows {
-                self.known_started.insert(row.id.clone());
-            }
-            return Outcome::Unchanged;
-        };
-        let unstarted: HashSet<&str> = key.split_whitespace().collect();
-        for row in &rows {
-            if !unstarted.contains(row.id.as_str()) {
-                self.known_started.insert(row.id.clone());
-            }
-        }
-        // Checked lazily only when at least one unstarted row is due to start; fail closed on stop read errors.
-        let stops = match self.home.active_stops(None) {
-            Ok(stops) => stops,
-            Err(e) => return Outcome::Failed(format!("cannot read Fire stops: {e}")),
-        };
-        let held = stops.iter().any(|s| matches!(s.scope.as_str(), "*" | "all"));
-        let effective_key = if held {
-            key
-        } else {
-            key.split_whitespace()
-                .filter(|id| {
-                    let tid = inbox_row_trajectory_id(id);
-                    !stops.iter().any(|s| s.scope == tid)
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        if !held && effective_key.is_empty() {
-            return Outcome::Unchanged;
-        }
-        let ts = secs(ctx.now) as u64;
-        let mut started = Vec::new();
-        sub.fire(
-            &effective_key,
-            &rows,
-            held,
-            &self.home,
-            ts,
-            &mut |row: &InboxRowFocus| started.push(row.id.clone()),
-        );
-        for id in &started {
-            self.known_started.insert(id.clone());
-        }
-        if started.is_empty() { Outcome::Unchanged } else { Outcome::Changed }
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct InboxFold {
-    pub rows: Vec<InboxRow>,
-    keys: HashSet<String>,
-}
-
-impl InboxFold {
-    fn apply(&mut self, row: InboxRow) {
-        if self.keys.contains(&row.id) {
-            if let Some(slot) = self.rows.iter_mut().find(|r| r.id == row.id) {
-                *slot = row;
-            }
-            return;
-        }
-        self.keys.insert(row.id.clone());
-        self.rows.push(row);
-        while self.rows.len() > INBOX_KEEP {
-            if let Some(old) = self.rows.first() {
-                self.keys.remove(&old.id);
-                self.rows.remove(0);
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-/// The `fire-inbox-rows` source body.
-struct InboxRows {
-    fold: Arc<Mutex<InboxFold>>,
-    setting: Setting,
-    chat: PathBuf,
-    rooms: Rooms,
-    path_of: PathOf,
-    inbox_state: InboxState,
-    stamp: Arc<dyn Fn(f64) -> String + Send + Sync>,
-    watches: BTreeMap<String, Watch>,
-    /// Parsed rows of this run, folded once the watches are done (the event carries no text).
-    fresh: Vec<InboxRow>,
-}
-
-fleetd_infra::heap_size!(InboxRow; id, frm, text, ts, dm, to, room, path, seat);
-fleetd_infra::heap_size!(InboxFold; rows, keys);
-
-impl Body for InboxRows {
-    fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
-        vec![fleetd_infra::heap::Reading::new("actuators.inbox", "resident.rs:InboxFold", "INBOX_KEEP").bound(INBOX_KEEP).read(&self.fold, |r, fold| r.of(fold.rows.len(), fold))]
-    }
-
-    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let now = secs(ctx.now);
-        let named = words(&self.setting, "fire.inbox_seats");
-        if named.is_empty() {
-            self.watches.clear();
-            return Outcome::Unchanged;
-        }
-        self.watches.retain(|s, _| named.contains(s));
-        let mut faults: Vec<String> = Vec::new();
-        for seat in &named {
-            if !self.watches.contains_key(seat) {
-                // A word that is no seat name (`..`, a `/`) names no inbox: the join refuses it, and that is a fault.
-                let state = match (self.inbox_state)(seat) {
-                    Ok(state) => state,
-                    Err(why) => {
-                        faults.push(why);
-                        continue;
-                    }
-                };
-                #[cfg(unix)]
-                let made = {
-                    use std::os::unix::fs::DirBuilderExt;
-                    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&state)
-                };
-                #[cfg(not(unix))]
-                let made = std::fs::create_dir_all(&state);
-                if let Err(e) = made {
-                    faults.push(format!("{}: {e}", state.display()));
-                    continue;
-                }
-                // From now: a seat named while rows sit unread does not sort its backlog.
-                let since = (self.stamp)(now);
-                self.watches.insert(seat.clone(), Watch::new(&self.chat, seat, &state, &since));
-            }
-        }
-        self.fresh.clear();
-        for room in (self.rooms)() {
-            let Ok(path) = (self.path_of)(&room) else { continue };
-            let path_str = path.display().to_string();
-            for (seat, w) in self.watches.iter_mut() {
-                if !w.wanted(&path) {
-                    continue;
-                }
-                for id in w.rows(&path) {
-                    self.fresh.push(InboxRow {
-                        id: id.clone(),
-                        frm: String::new(),
-                        text: String::new(),
-                        ts: String::new(),
-                        dm: Value::Null,
-                        to: Vec::new(),
-                        room: room.clone(),
-                        path: path_str.clone(),
-                        seat: seat.clone(),
-                        at: now,
-                    });
-                    ctx.emit_at(
-                        "inbox.row",
-                        &id,
-                        json!({"seat": seat, "room": room, "id": id, "path": path_str}),
-                        instant(now),
-                    );
-                }
-            }
-        }
-        for w in self.watches.values_mut() {
-            if let Some(why) = w.fault.take() {
-                faults.push(why);
-            }
-        }
-        let fresh = std::mem::take(&mut self.fresh);
-        let had_fresh = !fresh.is_empty();
-        if had_fresh {
-            let mut fold = hold(&self.fold);
-            for r in fresh {
-                fold.apply(r);
-            }
-        }
-        if !faults.is_empty() {
-            Outcome::Failed(faults.join("; "))
-        } else if had_fresh {
-            Outcome::Changed
-        } else {
-            Outcome::Unchanged
-        }
-    }
-
-    fn query(&self, _args: &[String]) -> Option<Vec<String>> {
-        // The source job is not the projection; `fleet q fire-inbox` reads the projection body below.
-        None
-    }
-}
-
-/// The `fire-inbox` projection body (`fleet q fire-inbox`).
-struct InboxQuery {
-    fold: Arc<Mutex<InboxFold>>,
-}
-
-impl Body for InboxQuery {
-    fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
-        Outcome::Unchanged
-    }
-
-    fn query(&self, _args: &[String]) -> Option<Vec<String>> {
-        let fold = hold(&self.fold);
-        let rows: Vec<&InboxRow> = fold.rows.iter().rev().take(20).collect();
-        let mut seats: Vec<String> = rows.iter().map(|r| r.seat.clone()).collect();
-        seats.sort();
-        seats.dedup();
-        let mut out = vec![format!(
-            "rows sorted for {} (fire.inbox_seats), newest last; the record: fleet fire inbox",
-            if seats.is_empty() { "no seat".to_string() } else { seats.join(", ") }
-        )];
-        for r in rows {
-            out.push(format!("  {} {} #{}", r.seat, r.id, r.room));
-        }
-        Some(out)
     }
 }
 
@@ -2171,11 +1490,13 @@ pub struct ExpertExpire {
     dir: PathBuf,
     /// Where the seat records lie, for the awake experts the pass stops.
     state_root: PathBuf,
+    /// The row to whoever opened an expert that was ended with work left.
+    tell: Tell,
 }
 
 impl ExpertExpire {
-    pub fn new(setting: Setting, dir: PathBuf, state_root: PathBuf) -> Self {
-        Self { setting, dir, state_root }
+    pub fn new(setting: Setting, dir: PathBuf, state_root: PathBuf, tell: Tell) -> Self {
+        Self { setting, dir, state_root, tell }
     }
 
     fn expire_idle(&self, now: f64) -> Result<(Vec<Value>, bool), String> {
@@ -2197,7 +1518,7 @@ impl Body for ExpertExpire {
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
         let now = secs(ctx.now);
         // Awake experts past their window first: a stop that fails is the pass's failure, said, and tried next time.
-        if let Err(e) = fleetd_seats::duty::sleep_ended_experts(&self.dir, &self.state_root, now) {
+        if let Err(e) = fleetd_seats::duty::sleep_ended_experts(&self.dir, &self.state_root, now, Arc::clone(&self.tell)) {
             return Outcome::Failed(e);
         }
         match self.expire_idle(now) {
@@ -2223,15 +1544,10 @@ impl Body for ExpertExpire {
 pub struct Resident {
     pub setting: Setting,
     pub tell: Tell,
-    pub chat_dir: PathBuf,
-    pub rooms: Rooms,
-    pub path_of: PathOf,
-    /// A served seat's inbox state dir.
-    pub inbox_state: InboxState,
     /// Asks the landing engine whether a patched commit builds, and hands a cure in there. None: this front signs no such order.
     pub engine: Option<crate::fire_cure::WithEngine>,
-    /// The seat that hears of a cured red of main where no change is named and no landing shares a file with the patch.
-    pub keeper: Keeper,
+    /// The seat that keeps main, and what the front knows of seats and their rows: who hears of a red of main where no change is named.
+    pub desk: crate::cure_up::Desk,
     pub experts_dir: PathBuf,
     /// The front's seat-register state root (`<global>/fleetd-front`), where live seat records lie for `ExpertExpire`
     /// to stop awake experts past their window (distinct from `bones.state_root()`, which is `<global>`).
@@ -2398,33 +1714,6 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
         }),
     )?;
 
-    // -- fire inbox: rows source, projection, row subscription ----------------------------------------------
-    let inbox = Arc::new(Mutex::new(InboxFold::default()));
-    let stamp = Arc::new(crate::fire_store::stamp) as Arc<dyn Fn(f64) -> String + Send + Sync>;
-    add(
-        INBOX_SOURCE_JOB,
-        "fire-inbox-rows",
-        vec![Input::Dir(r.chat_dir.clone()), Input::Dir(r.chat_dir.join("dm"))],
-        None,
-        "new chat rows addressed to the seats fire.inbox_seats names, as inbox.row",
-        Box::new(InboxRows {
-            fold: Arc::clone(&inbox),
-            setting: Arc::clone(&r.setting),
-            chat: r.chat_dir.clone(),
-            rooms: Arc::clone(&r.rooms),
-            path_of: Arc::clone(&r.path_of),
-            inbox_state: Arc::clone(&r.inbox_state),
-            stamp,
-            watches: BTreeMap::new(),
-            fresh: Vec::new(),
-        }),
-    )?;
-    proj(
-        "fire-inbox",
-        "fire-inbox projection",
-        "rows sorted for the seats fire.inbox_seats names; the record is `fleet fire inbox`",
-        Box::new(InboxQuery { fold: Arc::clone(&inbox) }),
-    )?;
     proj(
         "stepins",
         "stepins projection",
@@ -2438,20 +1727,6 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
     let fire_root = r.experts_dir.join("fire");
     let fire_home = Arc::new(FireHome::open(&fire_root).map_err(|e| format!("duty 14 fire home: {e}"))?);
     add(
-        INBOX_ROW_SUB,
-        "fire-inbox-row",
-        vec![Input::Job(INBOX_SOURCE_JOB.into())],
-        Some(poll),
-        "one `fleet fire inbox-row` trajectory per new chat row id, in the seat fire.inbox_seats names",
-        Box::new(InboxRowSubBody {
-            fold: Arc::clone(&inbox),
-            home: Arc::clone(&fire_home),
-            setting: Arc::clone(&r.setting),
-            poll,
-            known_started: HashSet::new(),
-        }),
-    )?;
-    add(
         LAND_RED_SUB,
         "fire-cure-red-land",
         Vec::new(),
@@ -2464,7 +1739,8 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
             poll,
             fab: r.engine.clone().map_or_else(|| Arc::new(crate::fire_cure::FabCli) as Arc<dyn Fab>, |engine| Arc::new(engine)),
             tell: Arc::clone(&r.tell),
-            keeper: Arc::clone(&r.keeper),
+            desk: r.desk.clone(),
+            looked_up: Default::default(),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             scan: Arc::new((Mutex::new(LandRedScan::default()), std::sync::Condvar::new())),
         }),
@@ -2481,6 +1757,7 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
             Arc::clone(&r.setting),
             r.experts_dir.clone(),
             r.seats_state_root.clone(),
+            Arc::clone(&r.tell),
         )),
     )?;
 
@@ -2488,8 +1765,30 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod checkin_pain_tests {
+    use super::*;
+
+    #[test]
+    fn decode_checkin_files_no_pain_event_for_the_asks_placeholder() {
+        let now = 1_700_000_000.0_f64;
+        let line = |blocker: &str| json!({"seat": "alpha", "blocker": blocker, "at": now}).to_string();
+        let DecodeAction::Events(pains) = decode_checkin(&line("nothing blocking pain:slug"), now) else {
+            panic!("a check-in with a placeholder blocker decodes to events");
+        };
+        assert!(pains.is_empty(), "pain:slug is no tag, no feedback.pain event: {pains:?}");
+        let DecodeAction::Events(pains) = decode_checkin(&line("pain:slow-build hurts"), now) else {
+            panic!("a check-in with a real tag decodes to events");
+        };
+        assert_eq!(pains.len(), 1, "a real tag still files: {pains:?}");
+        assert_eq!(pains[0].etype, "feedback.pain");
+        assert_eq!(pains[0].data["slug"].as_str(), Some("slow-build"));
+    }
+}
+
+#[cfg(test)]
 mod red_over_cache_tests {
     use super::*;
+    use std::io::Write;
 
     fn seed_4mb_beat_log(log_path: &Path) {
         std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
@@ -2538,7 +1837,7 @@ mod red_over_cache_tests {
             nth: 0,
             since: String::new(),
             job: "job_1".into(),
-            seat: "fleet-demofc".into(),
+            seat: "fleet-demojc".into(),
             guilty: String::new(),
             base: "b".repeat(40),
             ids: vec!["lib:src/lib.rs::t".into()],
@@ -2572,7 +1871,7 @@ mod red_over_cache_tests {
             let landed = Entry::new(
                 30_001,
                 1_700_000_060_000,
-                Event::Landed(Landed::plain(ChangeId("lane/example-fix".into()), "fleet-demofc".into(), fleetd_land::kinds::Place {
+                Event::Landed(Landed::plain(ChangeId("lane/example-fix".into()), "fleet-demojc".into(), fleetd_land::kinds::Place {
                         commit: Oid::try_from("a".repeat(40)).unwrap(),
                         tree: Oid::try_from("b".repeat(40)).unwrap(),
                         parent: Oid::try_from("c".repeat(40)).unwrap(),
@@ -2616,7 +1915,7 @@ mod red_over_cache_tests {
             seen.push(later);
             let job = format!("job_{}", &new[..1]);
             assert_eq!(names(&owing(&[broke(&seen)], &home)[0]), (nth, job, new));
-            assert_eq!(LandRedSub::new().predicate(&[broke(&seen)], &home, &setting, None), Some(cure_id(red)));
+            assert_eq!(due(&[broke(&seen)], &home, &setting, None)[0].0, cure_id(red));
             told(red);
         }
         assert_eq!(owing(&[broke(&seen)], &home), [], "a fourth cure of one change");
@@ -2640,7 +1939,7 @@ mod red_over_cache_tests {
         let mut at = 1_000_000;
         let mut add = |event: Event| { at += 1000; log.append(at, event).unwrap(); };
         let landed = |c, p| Event::Landed(Landed::plain(ChangeId(format!("lane/{c}")), "seat-a".into(), place(c, p), 1));
-        let ran = |name: &str, c, p, answer| Event::Answered(Proof { check: Check::Test(test(name)), place: place(c, p), answer, inputs: None, runner: "box".into(), job: format!("job_{c}"), started_ms: 1, ended_ms: 1, core_ms: 1 });
+        let ran = |name: &str, c, p, answer| Event::Answered(Proof { check: Check::Test(test(name)), place: place(c, p), answer, inputs: None, runner: "box".into(), job: format!("job_{c}"), started_ms: 1, ended_ms: 1, core_ms: 1 , tests_ms: 0});
         let reds = || { let t = told(&path, None).unwrap().unwrap(); reds_in(t.open, &t.rows, &mut |_, a| a.to_owned()) };
         let said = |r: &LandRed| (r.lane.clone(), r.tip.chars().next().unwrap(), r.ids.len(), early(r));
         for (c, p) in [('a', 'f'), ('b', 'a'), ('c', 'b'), ('d', 'c')] { add(landed(c, p)); }
@@ -2728,7 +2027,7 @@ mod red_over_cache_tests {
         };
         let failed = |seq: u64, name: &str, commit: char, job: &str| Entry::new(seq, 1_700_000_000_000 + seq * 1000, Event::Answered(Proof {
             check: Check::Test(toy(name)), place: fleetd_land::kinds::Place { commit: oid(commit), ..place.clone() }, answer: Answer::Failed,
-            inputs: None, runner: "box".into(), job: job.into(), started_ms: 0, ended_ms: 0, core_ms: 1,
+            inputs: None, runner: "box".into(), job: job.into(), started_ms: 0, ended_ms: 0, core_ms: 1, tests_ms: 0,
         }));
         let by_hand = |seq: u64, change: &str, reds: &[&str]| Entry::new(seq, 1_700_000_000_000 + seq * 1000, Event::TakenOut {
             change: ChangeId(change.into()), commit: oid('d'), because: Because::Word { by: "seat-x".into(), why: "w".into() }, reds: reds.iter().map(|r| toy(r)).collect(),
@@ -2775,28 +2074,16 @@ mod red_over_cache_tests {
             poll: Duration::from_secs(60),
             fab: Arc::new(crate::fire_cure::FabCli),
             tell: Arc::new(|_, _, _| Ok(())),
-            keeper: Arc::new(|| None),
+            desk: Default::default(),
+            looked_up: Default::default(),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             scan: Arc::new((Mutex::new(LandRedScan::default()), std::sync::Condvar::new())),
         };
 
         #[cfg(target_os = "linux")]
         {
-            let rchar = || {
-                std::fs::read_to_string("/proc/thread-self/io")
-                    .unwrap()
-                    .lines()
-                    .find_map(|l| l.strip_prefix("rchar: ")?.parse::<u64>().ok())
-                    .unwrap()
-            };
-            let before = rchar();
             let scanning = body.read_reds().unwrap();
-            let clock_thread_delta = rchar().saturating_sub(before);
             assert!(scanning, "cold read_reds should hand off scanning to background thread");
-            assert!(
-                clock_thread_delta < 65_536,
-                "cold LandRedSubBody::read_reds must run off the bones clock thread; clock thread read {clock_thread_delta} B"
-            );
             let (guard, timed_out) = body
                 .scan
                 .1

@@ -7,7 +7,7 @@
 //! node's speed: [`Speeds`] reads from the last week's gates how many times its CPU each other node takes for each
 //! suite.
 //!
-//! The lower number holds by itself. A suite past the room for noise (`scoreboard.cost.suite_room`) is said once, and
+//! The lower number holds by itself. A suite past the room for noise ([`ROOM`]) is said once, and
 //! nothing is stopped. A commit that raises a suite on purpose carries one line,
 //! `Test-Cost: SUITE: WORD: what is lost without it`, WORD one of [`DANGERS`], and the raised number is the one that holds.
 //! Seconds are what is held, never how many tests there are: many small tests cost next to nothing, a few big ones most.
@@ -29,6 +29,8 @@ const LAST_RUNS: usize = 20;
 const RUNS_MIN: usize = 10;
 /// The fewest runs of a suite on a node that its speed is read from.
 const NODE_RUNS_MIN: usize = 3;
+/// How many times its least CPU a suite may use before it counts as dearer: two runs of the same work differ by a tenth.
+const ROOM: f64 = 1.15;
 /// The readings in a row over the room before it is said.
 const HOLD_READINGS: u64 = 2;
 
@@ -119,7 +121,7 @@ impl Speeds {
 }
 
 /// Every suite after this reading, and the warnings owed. `old` is what this returned last; `runs` are the last day's.
-pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], room: f64, now: f64) -> (Value, Vec<Value>) {
+pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], now: f64) -> (Value, Vec<Value>) {
     let mut by: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
     for r in runs.iter().filter(|r| r.cpu_s >= RUN_MIN_S) {
         if let Some(even) = speeds.even(&r.suite, &r.node, r.cpu_s) {
@@ -141,7 +143,7 @@ pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], room
             }
         }
         let mut spent: Vec<Value> = was["spent"].as_array().cloned().unwrap_or_default();
-        let dearer = |lowest: Option<f64>| is.zip(lowest).map(|(is, low)| is / low).filter(|times| *times > room);
+        let dearer = |lowest: Option<f64>| is.zip(lowest).map(|(is, low)| is / low).filter(|times| *times > ROOM);
         if let (Some(times), Some(reason)) = (dearer(lowest), reasons.iter().find(|r| r.suite == suite && !spent.contains(&json!(r.sha)))) {
             spent.push(json!(reason.sha));
             raised = json!({"sha": reason.sha, "why": reason.why, "times": times, "at": now});
@@ -152,7 +154,7 @@ pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], room
         let readings = if over.is_some() { was["readings"].as_u64().unwrap_or(0) + 1 } else { 0 };
         if let Some(times) = over.filter(|_| readings >= HOLD_READINGS) {
             warnings.push(json!({"key": format!("suite:{suite}"), "seat": Value::Null, "text": format!(
-                "the suite {suite} now uses {times:.2} times the least CPU it has used (compiling included, every node at one speed; {room} is the room for noise). \
+                "the suite {suite} now uses {times:.2} times the least CPU it has used (compiling included, every node at one speed; {ROOM} is the room for noise). \
                  A change that landed since made it dearer. If a danger needs it, its commit says so in one line, Test-Cost: {suite}: WORD: WHAT IS LOST WITHOUT IT, and the new number holds; else make its dearest tests cheap again (many small ones cost next to nothing). WORD is one of {}. \
                  Nothing is stopped by this. See it: fab score", DANGERS.join(", "))}));
         }

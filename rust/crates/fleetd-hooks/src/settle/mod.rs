@@ -91,6 +91,31 @@ pub const GUARDED: &[&str] = &[
     "Workflow", "Skill", "SendMessage", "TaskStop", "Grep", "Glob",
 ];
 
+/// Project-local watch marker word recognized as a beacon-arming Monitor call (prior default `beacons.project_watch_words`).
+const PROJECT_WATCH_WORDS: &str = "gt-wake-beacon";
+
+/// A `Monitor` call that arms the seat's watch: its shell line holds a beacon-arm word, one of [`fleetd_seats::wake::waiters::ARM_RECIPES`]' `wait_cmd`s (`fleet chat wait`) or [`PROJECT_WATCH_WORDS`].
+pub fn watch_armer(cmd: &str, _settings: &BTreeMap<String, Value>) -> bool {
+    let entries = fleetd_seats::wake::waiters::shipped_arm_recipes();
+    let wait_cmd = |cmd: &str| {
+        cmd.split(" --seat ")
+            .next()
+            .unwrap_or(cmd)
+            .split_whitespace()
+            .take_while(|w| !w.starts_with('-'))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let words: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(_, recipe)| wait_cmd(recipe))
+        .filter(|w| !w.is_empty())
+        .chain(PROJECT_WATCH_WORDS.split_whitespace().map(str::to_owned))
+        .collect();
+    !cmd.is_empty() && words.iter().any(|w| cmd.contains(w.as_str()))
+}
+
 const INFLIGHT_FILE: &str = "in-flight-tools.json";
 const CLOSED_FILE: &str = "closed-tools.json";
 /// `pretool.CLOSED_KEEP`: the guarded calls remembered as left before their open.
@@ -229,6 +254,18 @@ fn committed_inner(env: &record::Env<'_>, s: &Settlement, check_closed: bool) {
     match s.event {
         Event::PreToolUse if s.exit == 0 && !s.denied && !blocks(&s.action, s.exit) && GUARDED.contains(&tool) => {
             tool_open(global_dir, session, tool, text("tool_use_id"), s.at, check_closed);
+            if tool == "Monitor" && watch_armer(s.payload.get("tool_input").and_then(|ti| ti.get("command")).and_then(Value::as_str).unwrap_or(""), env.settings) {
+                let sd = session_dir(global_dir, session);
+                if locked(&sd).is_some() {
+                    let path = sd.join("counters.json");
+                    let mut doc = match read_counters(&path) {
+                        Some(doc @ PyJson::Object(_)) => doc,
+                        _ => PyJson::Object(Vec::new()),
+                    };
+                    doc.set("watch-at", PyJson::Float(s.at));
+                    write_counters(&path, &doc);
+                }
+            }
         }
         Event::PostToolUse | Event::PostToolUseFailure => tool_close(global_dir, session, tool, text("tool_use_id")),
         Event::StopFailure if !s.payload.get("agent_id").is_some_and(truthy) => {
@@ -247,6 +284,12 @@ pub fn after(env: &record::Env<'_>, s: &Settlement) {
     let subagent = s.payload.get("agent_id").is_some_and(truthy);
     if let (false, Some(canonical), Some(runtime)) = (subagent, s.canonical.as_deref(), s.payload.get("session_id").and_then(Value::as_str)) {
         runtime_session::note(global_dir, canonical, runtime);
+    }
+    // A turn ended between two tool calls gets no Stop of its own, so this is its end.
+    if s.event == Event::PostToolUse && blocks(&s.action, s.exit) && !stop_blocks(&s.action, s.exit) {
+        let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
+        turn_close(global_dir, session, None, s.at);
+        clear_tools(global_dir, session, s.at);
     }
     let ends = s.event == Event::Stop && !stop_blocks(&s.action, s.exit);
     if ends {
@@ -360,6 +403,9 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
             crate::powercompact::fallback::after_stop(env.state_root, env.global_dir, env.settings, &s.payload, s.chat_name.as_deref());
         }
         return Ok(());
+    }
+    if s.event == Event::SubagentStop {
+        crate::editcheck::settle_stop(env.global_dir, s);
     }
     if s.event == Event::UserPromptSubmit {
         let _ = rung_writes_prompt_observed(env, env.settings, s, None);
@@ -508,18 +554,12 @@ pub(super) fn read(path: &Path) -> Option<PyJson> {
 
 const COUNTERS_CACHE_CAP: usize = 512;
 
-struct CountersCacheEntry {
-    stamp: fleetd_infra::filecache::FileStamp,
-    self_written: bool,
-    doc: PyJson,
-    approx_bytes: usize,
-}
+static COUNTERS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<fleetd_infra::filecache::StatCache<PathBuf, (bool, PyJson)>>,
+> = std::sync::OnceLock::new();
 
-static COUNTERS_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(PathBuf, CountersCacheEntry)>>> =
-    std::sync::OnceLock::new();
-
-fn counters_cache() -> &'static std::sync::Mutex<Vec<(PathBuf, CountersCacheEntry)>> {
-    COUNTERS_CACHE.get_or_init(Default::default)
+fn counters_cache() -> &'static std::sync::Mutex<fleetd_infra::filecache::StatCache<PathBuf, (bool, PyJson)>> {
+    COUNTERS_CACHE.get_or_init(|| std::sync::Mutex::new(fleetd_infra::filecache::StatCache::new(COUNTERS_CACHE_CAP)))
 }
 
 fn counters_cache_put(
@@ -534,13 +574,10 @@ fn counters_cache_put(
         .len()
         .saturating_add(serialized_len.saturating_mul(2))
         .saturating_add(128);
-    let mut held = counters_cache().lock().unwrap_or_else(|e| e.into_inner());
-    fleetd_infra::filecache::hold_newest(
-        &mut held,
-        COUNTERS_CACHE_CAP,
-        (path, CountersCacheEntry { stamp, self_written, doc, approx_bytes }),
-        |a, b| a.0 == b.0,
-    );
+    counters_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(path, stamp, (self_written, doc), approx_bytes);
 }
 
 fn cache_written_counters(path: &Path, doc: &PyJson, serialized_len: usize) {
@@ -553,7 +590,7 @@ fn cache_written_counters(path: &Path, doc: &PyJson, serialized_len: usize) {
 /// Drop `path` from the bounded session-state JSON cache (used after external/alternate atomic writes).
 pub(crate) fn invalidate_counters_cache(path: &Path) {
     if let Some(cache) = COUNTERS_CACHE.get() {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
     }
 }
 
@@ -568,10 +605,7 @@ pub(crate) fn counters_census() -> Vec<fleetd_infra::heap::Reading> {
     .bound(COUNTERS_CACHE_CAP);
     match COUNTERS_CACHE.get() {
         Some(m) => vec![base.read(m, |r, held| {
-            let bytes: usize = held
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(PathBuf, CountersCacheEntry)>())
-                .saturating_add(held.iter().map(|(_, e)| e.approx_bytes).sum::<usize>());
+            let bytes = held.shallow_bytes().saturating_add(held.total_bytes());
             r.entries(held.len()).bytes(bytes as u64)
         })],
         None => vec![base.entries(0).bytes(0)],
@@ -579,10 +613,6 @@ pub(crate) fn counters_census() -> Vec<fleetd_infra::heap::Reading> {
 }
 
 /// Read `<session>/{counters,in-flight-tools,closed-tools,tool-signals}.json` through the bounded stat-keyed cache.
-/// Serves with zero file reads when `symlink_metadata` proves a regular file with matching
-/// `(dev, ino, size, mtime_ns, ctime_ns)` that was either written atomically by this process
-/// (fresh inode via `replace_unsynced`) or settled past the 2 s racy-clean window; symlinks,
-/// non-regular files, and errors evict the entry and fail closed (`None`).
 pub(crate) fn read_counters(path: &Path) -> Option<PyJson> {
     let Some(stamp) = fleetd_infra::filecache::FileStamp::of_file(path) else {
         invalidate_counters_cache(path);
@@ -590,14 +620,10 @@ pub(crate) fn read_counters(path: &Path) -> Option<PyJson> {
     };
     {
         let mut held = counters_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, _)| p == path) {
-            if held[pos].1.stamp == stamp && (held[pos].1.self_written || stamp.settled()) {
-                let doc = held[pos].1.doc.clone();
-                fleetd_infra::filecache::touch(&mut held, pos);
-                return Some(doc);
-            }
-            held.remove(pos);
+        if let Some((_, doc)) = held.get_if(path, |s, (sw, _)| *s == stamp && (*sw || stamp.settled())) {
+            return Some(doc.clone());
         }
+        held.remove(path);
     }
     let bytes = match read_regular(path) {
         Ok(b) => b,
@@ -680,7 +706,7 @@ fn stamp(entry: &PyJson) -> f64 {
 pub(super) use crate::facts::truthy;
 
 /// Python `str(v)` for a payload scalar (a container as its JSON).
-pub(super) fn py_str(v: &Value) -> String {
+pub(crate) fn py_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),

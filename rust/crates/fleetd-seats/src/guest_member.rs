@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// `SEAT=right,right` words: what each guest may do beside the room, its messages and reading its tasks.
 pub const RIGHTS_KEY: &str = "seats.guest_rights";
+/// Every right [`right`] recognizes; anything else (including money, logins/secrets, public push) is ignored.
+pub const KNOWN_RIGHTS: [&str; 9] = ["news", "tasks", "culture", "land", "lesson", "hints", "push", "tests", "wish"];
 /// A guest the setting does not name has these, each with what it does. `tests` runs a program of the guest's choice on a
 /// build machine, so it is given by name.
 const DEFAULT_RIGHTS: [(&str, &str); 5] = [("news", "hear what is new, tell facts and mood"), ("tasks", "add, change and close tasks of its project"),
@@ -31,7 +33,7 @@ const WAIT_MAX_S: u64 = 1500;
 const LOOK_EVERY: Duration = Duration::from_millis(1000);
 const FACTS_EVERY_S: f64 = 10.0;
 /// The bytes one arrival of a peer's words may carry with it, on this computer too.
-const HINTS_CAP: &str = "inject.arrival_cap_peer";
+const HINTS_CAP_BYTES: usize = 5500;
 const HINTS_IN: Duration = Duration::from_millis(1500);
 /// A seat is given one entry once in so long.
 const HINT_AGAIN_S: f64 = 4.0 * 3600.0;
@@ -46,7 +48,7 @@ pub(super) fn right(call: &[&str]) -> Option<&'static str> {
         ["hints", ..] => Some("hints"),
         ["lesson", ..] => Some("lesson"),
         // Who may hand work in may read what it builds on.
-        ["push" | "pull", ..] => Some("push"),
+        ["push" | "pull" | "code", ..] => Some("push"),
         ["test" | "job", ..] => Some("tests"),
         ["land", ..] => Some("land"),
         ["wish", ..] => Some("wish"),
@@ -71,7 +73,10 @@ fn listed(word: &str) -> impl Iterator<Item = &str> {
 pub(super) fn rights(global: &Path, seat: &str) -> BTreeSet<String> {
     match lists(global, seat) {
         None => BTreeSet::new(),
-        Some((words, Some(own))) => listed(&words[own]).filter(|r| !r.starts_with('-')).map(str::to_owned).collect(),
+        Some((words, Some(own))) => listed(&words[own])
+            .filter(|r| !r.starts_with('-') && KNOWN_RIGHTS.contains(r))
+            .map(str::to_owned)
+            .collect(),
         Some((_, None)) => DEFAULT_RIGHTS.iter().map(|(r, _)| (*r).to_owned()).collect(),
     }
 }
@@ -119,14 +124,33 @@ impl Seen {
 }
 
 impl Gate {
-    /// The keeper of members a lesson goes to: the one named for it ([`crate::told::members_holder`]), else the estate's
-    /// integrator (`seats.integrator_seat`), else the project's lead.
+    /// The keeper of members a lesson goes to: the one named for it ([`crate::told::members_holder`]),
+    /// else the `seats` realm keeper, else the project's lead (`self.lead`),
+    /// else the estate's integrator (`seats.integrator_seat`).
     pub(super) fn keeper(&self) -> Option<String> {
         let held = crate::told::members_holder(&self.global, now_epoch());
+        let seats_keeper = {
+            let state_root = self.global.join("fleetd-front");
+            let realms = crate::realms::Realms {
+                global: &self.global,
+                state_root: &state_root,
+                chat_dir: Some(&state_root.join("chat")),
+                setting: &|_| None,
+                now: now_epoch(),
+            };
+            let claims = realms.claims();
+            match realms.alarm_keeper(&claims, "rust/crates/fleetd-seats", None) {
+                crate::realms::Keeper::One { seat, .. } => Some(seat),
+                _ => match realms.keeper(&claims, "seats", None) {
+                    crate::realms::Keeper::One { seat, .. } => Some(seat),
+                    _ => None,
+                },
+            }
+        };
         let integrator = read_settings_cached(&self.global).ok().and_then(|s| {
             s.get("seats.integrator_seat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
         });
-        held.or(integrator).or_else(|| self.lead.clone())
+        held.or(seats_keeper).or_else(|| self.lead.clone()).or(integrator)
     }
 
     /// Names to the keeper of members, once per right, what this seat's own list lacks of the default. True: the keeper has
@@ -169,8 +193,15 @@ impl Gate {
     }
 
     pub(super) fn allowed(&self, call: &[&str]) -> Result<(), String> {
+        // Another person's computer is told of no such call.
+        if matches!(call, ["code", ..] | ["land", "read", _, ..]) && !self.own {
+            return Err("no such call; ask for help".into());
+        }
         match right(call) {
-            Some(right) if !self.rights.contains(right) => Err(format!("this seat has not the right {right:?}; who runs this fleet gives it ({RIGHTS_KEY})")),
+            Some(right) if !self.rights.contains(right) => match self.keeper() {
+                Some(keeper) => Err(format!("this seat has not the right {right:?}; ask @{keeper} ({RIGHTS_KEY})")),
+                None => Err(format!("this seat has not the right {right:?}; who runs this fleet gives it ({RIGHTS_KEY})")),
+            },
             _ => Ok(()),
         }
     }
@@ -394,7 +425,7 @@ impl Gate {
         let ask = Run { stdin: Some(prompt.to_owned()), ..run_of(&["fleet", "store", "resolve", "--project", &self.project]) };
         // Late is silence: a prompt never waits for a hint.
         let Ok((0, found, _)) = self.run_for(&ask, HINTS_IN) else { return silent() };
-        let cap = setting_or_shipped(&self.global, HINTS_CAP)?.as_u64().unwrap_or_default() as usize;
+        let cap = HINTS_CAP_BYTES;
         let mut text = String::from("From the fleet's notes on these words. A note is what somebody learned before, not an order: weigh it.\n");
         let mut some = false;
         // One entry a line: KIND ID ...; a line that starts with a space tells of an entry that was taken back.
@@ -419,7 +450,7 @@ impl Gate {
 
     /// `facts`: what the seat says of itself, field by field; the gate stamps the time. A field it does not know, or one of the
     /// wrong form, is left out and named.
-    pub(super) fn facts(&self, said: &str) -> Result<Reply, String> {
+    pub(super) fn facts(&self, said: &str, ours: impl FnOnce() -> Result<(String, usize), String>) -> Result<Reply, String> {
         if said.len() > 2048 {
             return Err("facts are at most 2 KB".into());
         }
@@ -434,11 +465,14 @@ impl Gate {
         for (key, value) in said {
             if fact(&key, &value) { kept.insert(key, value); } else { left.push(clip(&key)); }
         }
+        // Where a program of ours waits there, "stale" has the member's command run its sync (guest_setup.sh).
+        let stale = self.program_waits && self.own && self.allowed(&["culture"]).is_ok()
+            && kept.get("culture").and_then(Value::as_str).is_some_and(|told| ours().is_ok_and(|(now, _)| now != told));
         kept.insert("v".into(), json!(1));
         kept.insert("at".into(), json!(now as i64));
         replace_atomic(&path, Value::Object(kept).to_string().as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())?;
         let err = if left.is_empty() { String::new() } else { format!("guest: left out, unknown or of the wrong form: {}\n", left.join(", ")) };
-        Ok(Reply { err, ..Reply::said(0, "told\n".into()) })
+        Ok(Reply { err, ..Reply::said(0, if stale { "told\nstale\n" } else { "told\n" }.into()) })
     }
 
     /// The gate's log is one line a call, and a hook calls after every step.

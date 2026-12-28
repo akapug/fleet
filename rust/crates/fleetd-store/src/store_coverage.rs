@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use crate::settings::products::Product;
 use crate::store_cmd_argv::ParsedArgs;
 use crate::store_jit;
-use crate::store_model::{self, Generic, StoreEntry};
+use crate::store_model::{self, py_slug, typed_id, Generic, StoreEntry};
 use crate::store_obs;
 use crate::store_resolve::{self, Census, Lane};
 use crate::store_scope::RegistryLens;
@@ -35,6 +35,15 @@ const UNREACHABLE: [&str; 8] = [
     "UNREACHABLE-NO-SEAT",
 ];
 const RESOLVE_CAP: usize = 4;
+const COVERAGE_CLIP_CHARS: usize = 60;
+const COVERAGE_HIT_SCORE: f64 = 1.0;
+const COVERAGE_VERBATIM_MARKS: &[&str] = &[
+    r"(?i)\brev \d+\b",
+    r"(?i)\bowner\b[^\n]{0,24}?\b20\d\d-\d\d-\d\d",
+    r"(?i)\(source: operator turns",
+    r#"20\d\d-\d\d-\d\d[^\n"]{0,40}?:\s*["\u201c]"#,
+    r#"(?i)\bowner\b[^\n"]{0,40}?["\u201c]"#,
+];
 
 struct Re {
     heading: Regex,
@@ -76,10 +85,10 @@ fn setting_strings(settings: &Product, key: &str, now: f64) -> Vec<String> {
 
 /// `store.coverage_files`, those that are there and those that are not. `{repo}` is the checkout the caller stands in, or
 /// its directory outside one.
-fn default_paths(settings: &Product, cwd: &str, now: f64) -> (Vec<String>, Vec<String>) {
+fn default_paths(_settings: &Product, cwd: &str, _now: f64) -> (Vec<String>, Vec<String>) {
     let home = store_obs::home_dir().unwrap_or_default();
     let checkout = Path::new(cwd).ancestors().find(|d| d.join(".git").exists()).unwrap_or(Path::new(cwd));
-    setting_strings(settings, "store.coverage_files", now)
+    ["{repo}/AGENTS.md"]
         .into_iter()
         .map(|p| p.replace("{home}", &home).replace("{repo}", &checkout.to_string_lossy()))
         .partition(|p| std::fs::symlink_metadata(p).is_ok())
@@ -154,12 +163,12 @@ fn read_text(path: &str) -> Result<(String, String), Refusal> {
     Ok((disp.to_string(), text))
 }
 
-fn compile_marks(settings: &Product, now: f64) -> Result<Vec<Regex>, Refusal> {
-    setting_strings(settings, "store.coverage_verbatim_marks", now)
-        .into_iter()
+fn compile_marks() -> Result<Vec<Regex>, Refusal> {
+    COVERAGE_VERBATIM_MARKS
+        .iter()
         .map(|p| {
-            fleetd_infra::regex::python(&p)
-                .map_err(|e| Refusal::new(format!("store.coverage_verbatim_marks: {p:?} does not compile ({e})")))
+            fleetd_infra::regex::python(p)
+                .map_err(|e| Refusal::new(format!("coverage verbatim mark {p:?} does not compile ({e})")))
         })
         .collect()
 }
@@ -291,41 +300,6 @@ fn clip(text: &str, width: usize) -> String {
     format!("{cut}…")
 }
 
-fn slug_raw(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for c in raw.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-            out.push(c.to_ascii_lowercase());
-            prev_dash = c == '-';
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
-fn py_slug(raw: &str) -> String {
-    // pk.slug(s) cap 60 — same as store_noise's; duplicated here to keep modules independent.
-    let cut: String = slug_raw(raw).chars().take(60).collect();
-    if cut.is_empty() { "default".into() } else { cut }
-}
-
-fn typed_id(e: &StoreEntry) -> String {
-    let mut key = py_slug(&e.id);
-    if key.ends_with('-') {
-        // pk.slug(raw, cap=len(raw)) then run to next non-dash
-        let fb: Vec<char> = slug_raw(&e.id).chars().collect();
-        let mut n = key.chars().count() + 1;
-        while n < fb.len() && fb[n - 1] == '-' {
-            n += 1;
-        }
-        key = fb[..n].iter().collect();
-    }
-    format!("{}:{}", e.entry_type, key)
-}
-
 // ---------------------------------------------------------------------------
 // clause direction
 // ---------------------------------------------------------------------------
@@ -437,18 +411,6 @@ impl LaneView {
     }
 }
 
-fn get_f64(settings: &Product, key: &str, now: f64) -> f64 {
-    setting_val(settings, key, now)
-        .and_then(|v| v.as_f64())
-        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64(key))
-}
-
-fn get_usize(settings: &Product, key: &str, now: f64) -> usize {
-    setting_val(settings, key, now)
-        .and_then(|v| v.as_u64())
-        .map_or_else(|| fleetd_infra::settings_read::fleet_default_usize(key), |n| n as usize)
-}
-
 struct FileReport {
     path: String,
     project: Option<String>,
@@ -478,9 +440,9 @@ fn coverage(
     } else {
         (paths.iter().map(|p| Path::new(cwd).join(p).to_string_lossy().into_owned()).collect(), Vec::new())
     };
-    let width = get_usize(settings, "store.coverage_clip_chars", now);
-    let hit = get_f64(settings, "store.coverage_hit_score", now);
-    let pats = compile_marks(settings, now)?;
+    let width = COVERAGE_CLIP_CHARS;
+    let hit = COVERAGE_HIT_SCORE;
+    let pats = compile_marks()?;
     let files: Vec<(String, String)> = paths.iter().map(|p| read_text(p)).collect::<Result<_, _>>()?;
     let mut report_files = Vec::new();
     let mut totals: BTreeMap<String, i64> = [HIT, WEAK, MISS, "clauses", "verbatim",
@@ -541,7 +503,7 @@ fn vbool(v: &Value, k: &str) -> bool {
 
 fn render(report: &ClauseReport) -> String {
     let mut out = vec![format!(
-        "fleet store coverage: HIT = best firing entry scores >= {} (store.coverage_hit_score), WEAK = fires below it, MISS = nothing fires. A PROXY: an entry that fires shares vocabulary with the clause; it is not proof it states the same rule; confirm each id with `fleet store get <id>`.",
+        "fleet store coverage: HIT = best firing entry scores >= {}, WEAK = fires below it, MISS = nothing fires. A PROXY: an entry that fires shares vocabulary with the clause; it is not proof it states the same rule; confirm each id with `fleet store get <id>`.",
         store_obs::py_g(report.hit_score)
     )];
     for path in &report.absent {

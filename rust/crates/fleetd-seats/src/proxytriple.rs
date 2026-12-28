@@ -145,13 +145,12 @@ pub(crate) fn route_port(url: &str) -> Option<u16> {
     digits.parse::<u32>().ok().filter(|p| (1..65_536).contains(p)).map(|p| p as u16)
 }
 
-fn wallhold_url(route: &str, port: i64, setting: crate::proxy::Setting<'_>, probe: Probe<'_>) -> Result<String, String> {
+fn wallhold_url(route: &str, port: i64, _setting: crate::proxy::Setting<'_>, probe: Probe<'_>) -> Result<String, String> {
     let url = route_url(Path::new(route))?;
     let front = route_port(&url).ok_or_else(|| format!("its route names {url:?}, not http://127.0.0.1:<port>"))?;
-    let path = match setting("proxy.freeze_front_health_path") { Some(Value::String(p)) => p, _ => "/_fleet/wallhold".to_owned() };
-    if !path.starts_with('/') || path.chars().any(|c| c.is_control() || c == ' ') { return Err(format!("proxy.freeze_front_health_path {path:?} is no path")); }
-    let wait = setting("proxy.freeze_front_probe_s").and_then(|v| v.as_f64()).filter(|f| f.is_finite()).unwrap_or(2.0);
-    let doc = probe(front, &path, wait).map_err(|e| format!("{url}{path} did not answer ({e})"))?;
+    let path = "/_fleet/wallhold";
+    const FREEZE_FRONT_PROBE_S: f64 = 2.0;
+    let doc = probe(front, path, FREEZE_FRONT_PROBE_S).map_err(|e| format!("{url}{path} did not answer ({e})"))?;
     if doc.get("front").and_then(Value::as_str) == Some("wallhold") && doc.get("upstream_port").and_then(Value::as_i64) == Some(port) { return Ok(url); }
     Err(format!("{url} answered as {}, not the wallhold front of port {port}", doc.get("front").map_or("nothing".into(), Value::to_string)))
 }

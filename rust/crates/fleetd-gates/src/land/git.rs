@@ -7,6 +7,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+/// The environment of a read that must answer about the objects the repository holds: no replace refs, no lazy fetch.
+pub(crate) const PINNED_GIT: [(&str, &str); 2] = [("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_NO_LAZY_FETCH", "1")];
+
 type EnvList = Arc<[(String, String)]>;
 
 thread_local! {

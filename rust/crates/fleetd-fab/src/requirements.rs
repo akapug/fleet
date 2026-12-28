@@ -11,8 +11,12 @@ pub(crate) const RUST_TOOLCHAIN_TARGET: &str = "rust_toolchain_target";
 pub(crate) const RUST_TOOLCHAIN: &str = "rust_toolchain";
 pub(crate) const BROWSER: &str = "browser";
 pub(crate) const INSTALLED_TARGETS_LIMIT: usize = 16 * 1024;
+/// Gone: it kept the node's own processes in a job's sight, so one signal to all from it ended the login's programs.
 pub(crate) const USER_MANAGER_ASK: &str = "user_manager=bus";
-/// What `fab test --docker` needs of its node (`"docker": true`), beside the grant it needs of its sender.
+pub(crate) const USER_MANAGER_GONE: &str = "user_manager is gone: no job gets the node login's user manager or its processes. Way on: give the test a stand-in for systemctl, or run what needs a system of its own under --require probe=own-kernel";
+/// What an unsandboxed job needs of its node: it sees every process of the account it runs as, so that account must be the jobs' own.
+pub(crate) const OWN_ACCOUNT_ASK: &str = "host_fact=fab_account";
+/// What a job given docker needs of its node, whether it asked (`fab test --docker`) or the grant alone put it on.
 pub(crate) const DOCKER_ASK: &str = "docker=socket";
 pub(crate) const USERNS_ASK: &str = "userns=1";
 /// The ask whose job keeps fabd's sandbox and may start a sandbox of its own inside it, as a browser does. Needs the
@@ -109,10 +113,6 @@ pub(crate) fn unsandboxed_ask(requires: &[String]) -> Option<&'static str> {
         .find(|&ask| requires.iter().any(|r| r.as_str() == ask))
 }
 
-pub(crate) fn has_user_manager_ask(requires: &[String]) -> bool {
-    requires.iter().any(|r| r.as_str() == USER_MANAGER_ASK)
-}
-
 /// An ask that widens what the job may do: only the sender's own ask, under its grant, ever counts.
 fn widens(ask: &str) -> bool {
     UNSANDBOXED_ASKS.contains(&ask) || ask == USER_MANAGER_ASK || ask == USERNS_SANDBOXED_ASK
@@ -135,7 +135,8 @@ pub(crate) fn effective_own_kernel(extra: &BTreeMap<String, Value>) -> bool { ha
 /// The command as such a job runs it. One that calls the program itself (`own-kernel -r -- CMD`: root of the machine) stays as it is.
 pub(crate) fn in_own_kernel(command: &mut Vec<String>) {
     if command.first().is_some_and(|c| fleetd_infra::shell::basename(c) != OWN_KERNEL) {
-        command.splice(..0, [OWN_KERNEL.to_owned(), "--".to_owned()]);
+        // The machine's own shell starts at umask 022; a plain job's is 077, and a test of a private folder read the two apart.
+        command.splice(..0, [OWN_KERNEL, "--", "sh", "-c", r#"umask 077; exec "$@""#, "sh"].map(str::to_owned));
     }
 }
 
@@ -155,23 +156,45 @@ pub(crate) fn effective_unsandboxed(extra: &BTreeMap<String, Value>) -> bool {
         || has_raw_requirement(extra, UNSANDBOXED_ASKS)
 }
 
-/// Effective `user_manager` flag: explicit boolean OR `--require user_manager=bus`.
-pub(crate) fn effective_user_manager(extra: &BTreeMap<String, Value>) -> bool {
-    extra.get("user_manager").and_then(Value::as_bool).unwrap_or(false)
-        || has_raw_requirement(extra, &[USER_MANAGER_ASK])
+fn add_target(out: &mut BTreeSet<String>, target: &str, added: impl FnOnce(String)) {
+    if literal(target) && target.contains('-') {
+        let ask = format!("{RUST_TARGET}={target}");
+        if out.insert(ask.clone()) { added(ask); }
+    }
 }
 
-fn add_target(out: &mut BTreeSet<String>, target: &str) {
-    if literal(target) && target.contains('-') { out.insert(format!("{RUST_TARGET}={target}")); }
+/// What put a requirement in a submit's ask.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Added { Caller, RepoToolchain, TestNeeds, CommandTarget, SourceScript, EnvTarget }
+
+impl Added {
+    /// The words a job's refusal gives for what put the requirement there, or "" for the caller's own.
+    pub(crate) fn said(self) -> &'static str {
+        match self {
+            Added::Caller => "",
+            Added::RepoToolchain => "this repo's source pins the toolchain",
+            Added::TestNeeds => "this repo's source declares it for the tests it may run",
+            Added::CommandTarget | Added::EnvTarget => "the command builds that target",
+            Added::SourceScript => "a script this repo runs reads it from its source",
+        }
+    }
 }
+
+/// What a submit's requirements are, and what put each of them there (engine.rs names both in a refusal that leaves one out).
+pub(crate) type AddedAsks = Vec<(String, Added)>;
 
 /// `repo_toolchain` (engine.rs REQUIRE_REPO_TOOLCHAIN, on for a Rust job): the toolchains its source pins join the requirements.
 /// `test_needs` (engine.rs REQUIRE_TEST_NEEDS): so do the needs its source declares for the packages whose tests it may run.
-pub(crate) fn requested(req: &SubmitRequest, cfg: &compiler_use::CompilerUseCatalog, timeout: Duration, repo_toolchain: bool, test_needs: bool) -> Result<Vec<String>, FabError> {
+pub(crate) fn requested(req: &SubmitRequest, cfg: &compiler_use::CompilerUseCatalog, timeout: Duration, repo_toolchain: bool, test_needs: bool) -> Result<(Vec<String>, AddedAsks), FabError> {
     reject_unreserved_pair(req)?;
     let mut out = declared(req)?;
+    let mut added: Vec<(String, Added)> = out.iter().cloned().map(|r| (r, Added::Caller)).collect();
+    let extend = |out: &mut BTreeSet<String>, added: &mut Vec<(String, Added)>, by: Added, rs: Vec<String>| {
+        for r in rs { if out.insert(r.clone()) { added.push((r, by)); } }
+    };
+    let target = |out: &mut BTreeSet<String>, added: &mut Vec<(String, Added)>, by: Added, t: &str| add_target(out, t, |r| added.push((r, by)));
     if repo_toolchain {
-        out.extend(repo_toolchains(req, timeout));
+        extend(&mut out, &mut added, Added::RepoToolchain, repo_toolchains(req, timeout));
     }
     if test_needs {
         let needs = selected_test_needs(req, cfg, timeout);
@@ -179,32 +202,42 @@ pub(crate) fn requested(req: &SubmitRequest, cfg: &compiler_use::CompilerUseCata
         if let Some(ask) = needs.iter().find(|n| widens(n)) {
             return Err(FabError::bad_request(format!("the source's Cargo.toml asks for {ask} in [workspace.metadata.fab.test_needs]: a source says what a node must have, never what its job may do. Take it out there; the sender asks for it with --require {ask}, under its own grant")));
         }
-        out.extend(needs);
+        extend(&mut out, &mut added, Added::TestNeeds, needs.into_iter().collect());
     }
-    if let Some(target) = req.env.get("CARGO_BUILD_TARGET") { add_target(&mut out, target); }
+    if let Some(t) = req.env.get("CARGO_BUILD_TARGET") { target(&mut out, &mut added, Added::EnvTarget, t); }
     let argv: Vec<_> = req.command.iter().map(String::as_str).collect();
-    compiler_use::visit_rust_targets(&argv, cfg, req.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("BUILD")), |t| add_target(&mut out, t));
+    compiler_use::visit_rust_targets(&argv, cfg, req.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("BUILD")), |t| target(&mut out, &mut added, Added::CommandTarget, t));
     if let Some(script) = compiler_use::literal_inline_script(&argv, cfg).filter(|s| s.len() <= SCRIPT_LIMIT) {
-        compiler_use::visit_script_rust_targets(script, cfg, |t| add_target(&mut out, t));
+        compiler_use::visit_script_rust_targets(script, cfg, |t| target(&mut out, &mut added, Added::SourceScript, t));
     } else if let (None, Some(bare), Some(tree), Some(path)) = (&req.workdir, &req.source_bare_dir,
         req.verified_tree.as_deref(), compiler_use::literal_script_path(&argv, cfg)) {
         if let Some(script) = source_blob(bare, tree, path, timeout)? {
-            compiler_use::visit_script_rust_targets(&script, cfg, |t| add_target(&mut out, t));
+            compiler_use::visit_script_rust_targets(&script, cfg, |t| target(&mut out, &mut added, Added::SourceScript, t));
         }
     }
     if out.len() > MAX_REQUIREMENTS { return Err(FabError::bad_request("more than 64 effective requirements")); }
     let prefix = "rust_target=";
     if out.iter().any(|r| r.starts_with(prefix)) {
         if let Some(channel) = toolchain_for_targets(req, timeout)? {
-            return out.into_iter().map(|req| {
+            let moved = out.into_iter().map(|req| {
                 let Some(target) = req.strip_prefix(prefix) else { return Ok(req); };
                 let pair = format!("{channel}+{target}");
                 if !literal(&pair) { return Err(FabError::bad_request("Rust toolchain and target name is too long")); }
                 Ok(format!("{RUST_TOOLCHAIN_TARGET}={pair}"))
-            }).collect();
+            }).collect::<Result<Vec<_>, _>>()?;
+            // Carry each requirement's origin across the rename: a pair the caller asked stays the caller's. Read the origins
+            // BEFORE the retain drops the very keys it looks them up by: a pair the pin made of a target the command builds is
+            // the command's, not the caller's.
+            let origin = added.iter().map(|(r, b)| (r.clone(), *b)).collect::<BTreeMap<_, _>>();
+            added.retain(|(r, _)| !r.starts_with(prefix));
+            added.extend(moved.iter().map(|ask| {
+                let target = ask.split_once('+').map(|(_, t)| t).unwrap_or_default();
+                (ask.clone(), origin.get(&format!("{prefix}{target}")).copied().unwrap_or(Added::Caller))
+            }));
+            return Ok((moved, added));
         }
     }
-    Ok(out.into_iter().collect())
+    Ok((out.into_iter().collect(), added))
 }
 
 /// A checkout's source-root Rustup pin overrides the node default. An explicit submit-env
@@ -401,7 +434,7 @@ fn source_blob(bare: &Path, tree: &str, path: &str, timeout: Duration) -> Result
 #[cfg(test)]
 thread_local! { static GIT_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-fn source_git(bare: &Path) -> Command {
+pub(crate) fn source_git(bare: &Path) -> Command {
     #[cfg(test)]
     GIT_STARTS.with(|n| n.set(n.get() + 1));
     let mut cmd = Command::new("git");
@@ -604,6 +637,7 @@ pub(crate) const CAPABILITY_PROBES_SETTING: &str = "node.capability_probes";
 /// `host_fact=FACT`: a fact of the node's host that a test reading the real host needs, measured by the probe's
 /// `host_fact FACT...` line (`-` for none), printed beside the `probe` line whatever the setting names, so it is the only
 /// evidence and a node with no reading is unknown. The facts (HOST_FACTS_SH):
+/// - `fab_account`: the job login is `fab`, an account that is the jobs' own; a person's account never holds it.
 /// - `user_slice_cpu`: user.slice delegates cpu and at least one user-*.slice has a readable numeric cpu.weight
 ///   (fleetd-fab's node_probe_sensor real-host test reads it).
 /// - `unix_sock_diag`: unix_diag is loaded, built in or installed for possible autoload. Presence does not guarantee
@@ -636,6 +670,7 @@ const HOST_FACTS_SH: &str = r#"  P="${FAB_PROBE_ROOT:-}"; F=
       "$D/bwrap" --unshare-user --unshare-pid --dev-bind / / --proc /proc -- true; then F="$F userns_helper"; fi >/dev/null 2>&1
     rm -rf -- "$D"
   fi
+  if [[ $(id -un 2>/dev/null) == fab ]]; then F="$F fab_account"; fi
   printf 'host_fact%s\n' "${F:- -}"
 "#;
 /// `lean_toolchain=VERSION` (such as v4.30.0): the login's Elan holds leanprover/lean4:VERSION, whose lean and lake a job
@@ -657,7 +692,7 @@ const LEAN_TOOLCHAINS_SH: &str = r#"  T=; N=0
   fi
   printf 'lean_toolchain%s\n' "${T:- -}"
 "#;
-pub(crate) const JOB_ASK_KINDS: [&str; 6] = ["sandbox", "root", "userns", "user_manager", "os", "docker"];
+pub(crate) const JOB_ASK_KINDS: [&str; 5] = ["sandbox", "root", "userns", "os", "docker"];
 /// The most bytes those lines hold.
 pub(crate) const JOB_ASK_LINES_LIMIT: usize = 112;
 /// $H, $P: capability_probes_sh and HOST_FACTS_SH, which come before it in one shell.
@@ -668,8 +703,6 @@ const JOB_ASKS_SH: &str = r#"  A=-; O="$HOME/.cache/fleet/fab-ask-overlay"
   printf 'root %s\n' "$A"
   A=-; if [[ -x $P/usr/local/libexec/fab-userns ]] && "$P/usr/local/libexec/fab-userns" -Urn true </dev/null >/dev/null 2>&1; then A=1; fi
   printf 'userns %s\n' "$A"
-  A=-; if [[ -S $P/run/user/$UID/bus && -S $P/run/user/$UID/systemd/private ]]; then A=bus; fi
-  printf 'user_manager %s\n' "$A"
   A=$(uname -s 2>/dev/null) || A=; A=${A,,}
   printf 'os %s\n' "${A:--}"
   A=-; if [[ -S $P/var/run/docker.sock && -w $P/var/run/docker.sock ]] && command -v docker >/dev/null 2>&1; then A=socket; fi
@@ -973,10 +1006,4 @@ mod hardening_tests {
         assert!(manifest_test_needs("not toml [").is_empty());
     }
 
-    #[test]
-    fn effective_user_manager_not_masked_by_invalid_sibling_requirement() {
-        let mut extra = BTreeMap::new();
-        extra.insert("requires".to_owned(), serde_json::json!(["user_manager=bus", "bad requirement!"]));
-        assert!(effective_user_manager(&extra));
-    }
 }

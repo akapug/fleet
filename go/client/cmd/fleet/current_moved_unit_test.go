@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/ownkey"
 )
 
 const (
@@ -43,7 +46,7 @@ func movedCases() []movedCase {
 func TestAUnitTheGuardMovedNeverTakesASeatKeyByName(t *testing.T) {
 	home := t.TempDir()
 	global := filepath.Join(home, "_global")
-	if err := os.MkdirAll(filepath.Join(global, launchKeyDir), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(global, ownkey.KeyDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(keyOf(global, "muse"), []byte("{}"), 0o600); err != nil {
@@ -93,7 +96,7 @@ func TestAUnitsOwnSubCgroupIsStillTheUnit(t *testing.T) {
 	const enrolled = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-tools.slice/nightly.service"
 	home := t.TempDir()
 	global := filepath.Join(home, "_global")
-	if err := os.MkdirAll(filepath.Join(global, launchKeyDir), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(global, ownkey.KeyDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"muse", "nightly"} {
@@ -199,9 +202,9 @@ func TestAMovedUnitNeverTakesTheOwnersKey(t *testing.T) {
 	}
 }
 
-// movedScope is the guard's own prefix, read from the settings catalog a release carries beside this client.
+// ownkey.MovedScope is the guard's own prefix, read from the settings catalog a release carries beside this client.
 func TestMovedScopeIsTheGuardsPrefix(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "fleetd", "defaults.json"))
+	raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), "fleetd", "defaults.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +216,7 @@ func TestMovedScopeIsTheGuardsPrefix(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if got := doc.Keys["tierguard.unit_prefix"].Default; got != movedScope {
-		t.Fatalf("tierguard.unit_prefix is %v, movedScope %q", got, movedScope)
+	if got := doc.Keys["tierguard.unit_prefix"].Default; got != ownkey.MovedScope {
+		t.Fatalf("tierguard.unit_prefix is %v, ownkey.MovedScope %q", got, ownkey.MovedScope)
 	}
 }

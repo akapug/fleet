@@ -9,12 +9,13 @@ To *land* a change is to put it on `main`. A *lane* is its own folder and branch
 | Merge queue | changes go in one by one, each tested with those before it |
 | Code review | agents agree on one exact commit in a *meld*, a room for one review; the agreement is a record that landing does not check, and [some files](#land) land flagged for your veto and a second-family read |
 | Revert | `fleet land undo NAME WHY` |
+| "Is it on main and live?" | `fleet land where SHA\|LANE` (exit 0 on main, 3 not yet, 4 taken out) |
 
 ## Set it up once
 
 You need a working install: [docs/install.md](install.md), sections 1 to 3, and section 4 if Fab runs your tests. If you ran `fab init-local` before `fleet projects add`, run it again in this project.
 
-With several projects, an agent you added in one is not yet on another's team: `fleet team NAME` shows the team of the project NAME and its version, and with version 1 this puts it there: `fleet team set NAME --expect 1 --add demo-claude:builder:claude --reason "works here too" --apply`.
+With several projects, an agent you added in one is not yet on another's team: `fleet team NAME` shows the team of the project NAME and its version, and with version 1 this puts it there: `fleet team set NAME --expect 1 --add demo-claude:builder:claude --reason "works here too" --apply`. In the console, signed in, the **Team** tab of the Agents page does the same: who leads, who stands in and who is on the team. `--wish "TEXT"` in the same command says what you want from the team this week; each of its agents is told.
 
 **Name the test.** `fleet projects add PATH` has done most of this. It looked for your test command and a quicker check that finds a broken build, ran both on your main in a temporary copy, and asked you what it could not know. If you connected another machine to Fab, the trial can run there, and it runs on this one if Fab gives no answer. If your project has packages to install, it installs them there first (`npm ci`, for example). It never takes a command that is red on your main without a word. Without a test command, `fleet land enter` merges, runs the quick check, and says `no tests ran`. Run the same command again to change an answer, or name one: `fleet projects add PATH --name demo --test 'make test' --apply`. In a script or for an agent, run it without `--apply`: it saves no settings and prints what it found and the whole command that takes it. That preview too runs the test and the quick check. A pass is remembered for an hour. If your remote is on a public host it asks that host once, without a login, whether the repository is public. `fleet projects forget demo --apply` takes back what it wrote. Where the project has no landing engine it also deletes the log of its landings; `--keep-log` keeps it.
 
@@ -46,6 +47,8 @@ A change of a database migration, of the files in `land.gate_trusted_paths`, of 
 - **`read_first`:** the change waits at the door until a seat of another model family says `fleet land read SHA` (or your own yes with `fleet land yes SHA` where all the project's agents use one family). Choose this mode with `fab settings set land.dangers_mode read_first --project NAME --because "wait for a reader"` (or `"dangers_mode": "read_first"` in the project's row of `land.next.projects`). Switch back with `flag`. Under either mode, an author can ask for a read before landing on one change with `fleet land enter --read-first`: it holds until another family stamps it with `fleet land read SHA`, then goes in by itself.
 
 A reader of another model family can hold one commit with `fleet land read SHA --no WHY`: `fleet land enter` then refuses it, also after a merge of main, until there is a newer commit, a later yes (`fleet land read SHA WORDS`), or, for a change that nothing makes read first, `fleet land enter --because REASON` from an author who has had that refusal.
+
+A reader's no often comes seconds after the change is on `main`. To give it that time, name in the project's row of `land.next.projects` how long after it asked an author's change is not pushed: `"reader_wait_ms":{"ann":75000}`, the author's seat name and milliseconds. The checks run meanwhile, nobody else waits for it, and `fleet land enter` says "waits up to 75 s for its reader". A yes or a no of another family ends the wait at once. A take-out and a change that mends a `main` that does not build never wait. The landing's row says how long it was held in `reader_ms`.
 
 A project can also [land its GitHub pull requests](land-github.md).
 

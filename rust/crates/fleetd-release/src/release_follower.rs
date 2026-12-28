@@ -116,10 +116,17 @@ pub struct ReleaseFollowerSettings {
     /// The land lead every page goes to: land.red_cap.lead, else release.lag_page_seat.
     #[serde(default)]
     pub page_seat: String,
+    /// The project's chat room (resolved from land_lead / land.red_cap.room / project name) for timer first-run failure notices.
+    #[serde(default)]
+    pub project_room: String,
     /// Measure a release's cost beside the one before it on fab once its watch read it dearer or could not judge its cost
     /// (`release.follow.cost_cleanroom`, crate::release_follow_cost): advice in the follow line; off when absent.
     #[serde(default)]
     pub cost_cleanroom: bool,
+    /// While a row holds every version of main back, its newest sound commit is rehearsed on fab at most once in so many seconds
+    /// (`release.follow.hold_rehearsal_s`, [`rehearse_held`]); 0 is off, as when absent.
+    #[serde(default)]
+    pub hold_rehearsal_s: u64,
     /// The fetched build folders in `scratch` a settled tick leaves (`release.follow.keep_outputs`, crate::release_follow_outputs).
     #[serde(default = "OutputsSettings::off")]
     pub outputs: OutputsSettings,
@@ -135,8 +142,6 @@ pub struct ReleaseFollowerSettings {
 pub struct LagPage {
     pub seat: String,
     pub page_after_s: u64,
-    pub page_x: f64,
-    pub escalate_x: f64,
     /// The settings ledger that says who turned the follower off, and why.
     #[serde(default)]
     pub ledger: PathBuf,
@@ -147,8 +152,6 @@ pub struct LagPage {
 
 impl LagPage {
     pub const DEFAULT_PAGE_AFTER_S: u64 = 5400;
-    pub const DEFAULT_PAGE_X: f64 = 2.0;
-    pub const DEFAULT_ESCALATE_X: f64 = 2.0;
 
     /// A page's body, with why it came to this seat.
     fn said(&self, body: &str) -> String {
@@ -164,7 +167,7 @@ impl LagPage {
 
 impl Default for LagPage {
     fn default() -> Self {
-        Self { seat: String::new(), page_after_s: Self::DEFAULT_PAGE_AFTER_S, page_x: Self::DEFAULT_PAGE_X, escalate_x: Self::DEFAULT_ESCALATE_X, ledger: PathBuf::new(), why: String::new() }
+        Self { seat: String::new(), page_after_s: Self::DEFAULT_PAGE_AFTER_S, ledger: PathBuf::new(), why: String::new() }
     }
 }
 
@@ -178,12 +181,9 @@ fn fab_setting(fab_home: Option<&Path>, global: &Path, key: &str) -> Option<serd
 /// The release-lag page's settings from the fab catalog; with no fab home, or a value of the wrong type, the defaults.
 pub fn lag_page(fab_home: Option<&Path>, global: &Path) -> LagPage {
     let d = LagPage::default();
-    let times = |k: &str, d: f64| fab_setting(fab_home, global, k).and_then(|v| v.as_f64()).filter(|x| x.is_finite()).unwrap_or(d);
     LagPage {
         seat: fab_setting(fab_home, global, "release.lag_page_seat").and_then(|v| v.as_str().map(|t| t.trim().to_owned())).unwrap_or_default(),
         page_after_s: fab_setting(fab_home, global, "release.lag_page_after_s").and_then(|v| v.as_u64()).unwrap_or(d.page_after_s),
-        page_x: times("release.lag_page_x", d.page_x),
-        escalate_x: times("release.lag_escalate_x", d.escalate_x),
         ledger: global.join("settings-changes.jsonl"),
         why: String::new(),
     }
@@ -247,8 +247,6 @@ pub fn build_min_core_speed(fab_home: Option<&Path>, global: &Path) -> f64 {
         .filter(|x| x.is_finite() && *x >= 0.0)
         .unwrap_or(BUILD_MIN_CORE_SPEED_DEFAULT)
 }
-
-const RENDER_TIMEOUT_KEY: &str = "deploy.render_timeout_s";
 
 /// One fleet setting folded over the shipped catalog in `global`.
 pub(crate) fn fleet_setting(global: &Path, key: &str) -> Option<serde_json::Value> {
@@ -452,7 +450,7 @@ pub fn certify_release(host: &mut dyn Host, rel: &Path, names: &[String], sock: 
 /// Where a --client release keeps its command links (`entry-points/<name> -> ../bin/fleetc`, scripts/stage-fleetd).
 pub const ENTRY_POINTS_DIR: &str = "entry-points";
 
-// writes: ~/.local/bin, links into fleet's older release only; shipped release.follow.hub_bin_dir
+// writes: ~/.local/bin, links into fleet's older release only; shipped release.follow.enabled
 pub fn adopt_hub_bin(bin_dir: &Path, names: &[String], estate: &Path) -> Result<usize, String> {
     let Ok(real_root) = std::fs::canonicalize(estate) else { return Ok(0) };
     // Inside the estate, with no ".." walking back out of it.
@@ -614,6 +612,10 @@ pub trait Host {
     /// Deliver a keyed machine DM to a known recipient. Neither release timer runs as a seat.
     fn page_lag(&mut self, _recipient: &str, _text: &str, _key: &str) -> Result<(), String> {
         Err("this host cannot deliver release-lag pages".to_owned())
+    }
+    /// Post a keyed machine notice into a chat room (e.g. a timer's failed first run to its author in the project's room).
+    fn post_room(&mut self, _room: &str, _text: &str, _key: &str) -> Result<(), String> {
+        Err("this host cannot post room notices".to_owned())
     }
     /// The serving front's `ops.stats` data over its socket (release_follow_watch::dial_stats); a host that dials no front answers none.
     fn front_stats(&mut self, _sock: &Path) -> Result<serde_json::Value, String> { Err("this host dials no front".to_owned()) }
@@ -777,8 +779,14 @@ impl Host for RealHost<'_> {
 impl RealHost<'_> {
     fn run_command(&self, argv: &[String], cwd: &Path, lock: Option<&InheritedLock>, limit_s: u64) -> (i32, String) {
         use std::io::Read;
-        let Some((first, rest)) = argv.split_first() else { return (-1, "empty argv".to_owned()) };
+        // `env NAME=VALUE ... PROG` unwraps to one exec of PROG with the assignments set: env(1) would
+        // exec the same image after a second execve (fleetd_infra::child::env_exec).
+        let (at, env_pairs) = fleetd_infra::child::env_exec(argv).unwrap_or((0, Vec::new()));
+        let Some((first, rest)) = argv.get(at..).and_then(|a| a.split_first()) else { return (-1, "empty argv".to_owned()) };
         let mut command = std::process::Command::new(first);
+        for (k, v) in &env_pairs {
+            command.env(k, v);
+        }
         // A group of its own, so the bound ends what the command started with it.
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command.args(rest).current_dir(cwd).stdin(std::process::Stdio::null())
@@ -853,6 +861,10 @@ pub struct OwedPage {
 /// Owed pages kept; past it the oldest goes, so an estate with no lead does not grow its record with every release.
 const OWED_PAGES_KEPT: usize = 16;
 
+/// The one run of console_presses of a version the follower built: its job, and what it said once it ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Press { pub job: Option<String>, pub at: u64, pub said: Option<String> }
+
 /// What the channel remembers between ticks (`<estate>/follow-state.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FollowState {
@@ -925,6 +937,8 @@ pub struct FollowState {
     /// (`release.follow.prebuild_during_watch`): the next ordinary follow takes it, however far main has moved ([`ordinary_pick`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prebuild: Option<Prebuild>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rehearsal: Option<Rehearsal>,
     /// The releases taken back in a row, and when the last one was: the wait an ordinary follow owes ([`choose`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setback: Option<Setback>,
@@ -940,6 +954,9 @@ pub struct FollowState {
     /// The staging proof of the live release (release_follow_proof.rs).
     #[serde(default)]
     pub release_proof: ReleaseProof,
+    /// The console's buttons pressed on each version built, by its commit ([`read_presses`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presses: BTreeMap<String, Press>,
     /// Unix timestamp of the currently scheduled one-shot wake timer, so repeated holds never double-arm it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_at: Option<u64>,
@@ -981,6 +998,16 @@ pub struct Prebuild {
     pub watched: String,
 }
 
+/// The commit that is built and played while a row holds every version back ([`rehearse_held`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rehearsal {
+    pub sha: String,
+    /// The release that was live as it was picked.
+    pub beside: String,
+    pub at: u64,
+    pub staged: bool,
+}
+
 /// Recorded before the manager or a link can change. `Committing` is durable before
 /// the first post-canary effect; it is never rolled back because an adoption failed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -998,6 +1025,9 @@ struct Activation {
     /// The green candidate's watch, committed before finalization so recovery can arm it too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     watch: Option<Watch>,
+    /// The row that ended its trial with nothing else against it: the version is not barred ([`resolve_pending`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    row: Option<String>,
     #[serde(flatten)]
     phase: ActivationPhase,
 }
@@ -1318,19 +1348,19 @@ fn unwanted_since(s: &ReleaseFollowerSettings, host: &mut dyn Host, live: &str, 
     Ok(gone.map(|why| format!("yield: {why}")))
 }
 
-/// Why a switch waits for a voice call, which a new front would cut into: one is open, and it has been waited for less than
-/// release.follow.wait_for_call_s. None: no call, a call state that does not read, or it has waited long enough.
+/// Why a switch waits for a voice call, which a new front would cut into: one is open, or ended less than two minutes ago (a
+/// dropped call is dialled again), and it has been waited for less than release.follow.wait_for_call_s. None: no call, a call state that does not read, or it has waited long enough.
 fn call_holds(s: &ReleaseFollowerSettings, state: &mut FollowState, now: u64) -> Option<String> {
     let global = s.hook_homes.as_deref()?;
     // Ten minutes is console.voice_quiet_end_min's default, taken too where it is 0: an old sheet never holds a release.
     let quiet = fleet_setting(global, "console.voice_quiet_end_min").and_then(|v| v.as_u64()).filter(|m| *m > 0).unwrap_or(10);
-    if !fleetd_infra::oncall::call_is_open(&s.front_state_root, now, quiet * 60) {
+    if !fleetd_infra::oncall::call_is_open(&s.front_state_root, now, quiet * 60, 120) {
         state.call_since = None;
         return None;
     }
     let limit = fleet_setting(global, "release.follow.wait_for_call_s").and_then(|v| v.as_u64()).unwrap_or(3600);
     let held = now.saturating_sub(*state.call_since.get_or_insert(now));
-    (held < limit).then(|| format!("a voice call is open and the switch waits for it, {held} s of at most release.follow.wait_for_call_s {limit}"))
+    (held < limit).then(|| format!("a voice call is open and the switch waits for it and two minutes more, {held} s of at most release.follow.wait_for_call_s {limit}"))
 }
 
 /// Why a commit is not switched to for a row it does not fit or for what main took back since, and what to ask for in its place; None: nothing.
@@ -1393,22 +1423,23 @@ fn drop_in_release(drop_in: &str) -> Option<&Path> {
 /// `live` already names, or a green flip whose settings name no fleet global. A flip with one hands the render to the
 /// release it selected instead ([`flip_units`]); the line keeps the route writer's per-fragment observations.
 fn publish_units(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, rel: &Path, cwd: &Path, now: u64) -> Result<String, String> {
-    let summary = unit_pass(s, host, rel, now)?;
+    let (summary, installed) = unit_pass(s, host, rel, now)?;
     fenced(host, lock, &["systemctl", "--user", "daemon-reload"], cwd).map_err(|e| format!("follower-unit reload still pending: {e}{summary}"))?;
-    Ok(summary)
+    let first_runs = crate::route_unit_install::first_run_new_timers(s, host, rel, &installed, cwd);
+    Ok(format!("{summary}{first_runs}"))
 }
 
 /// The render half of [`publish_units`] and [`flip_units`]: the follower's own units, the route timer fragments and the
 /// resident units from `rel`, with the route writer's per-fragment observations. No command runs here, so the release
 /// flipped to and the follower that spawned it render the same files. The lead is told once of the timers that release
 /// ships and nobody installed.
-fn unit_pass(s: &ReleaseFollowerSettings, host: &mut dyn Host, rel: &Path, now: u64) -> Result<String, String> {
+fn unit_pass(s: &ReleaseFollowerSettings, host: &mut dyn Host, rel: &Path, now: u64) -> Result<(String, Vec<String>), String> {
     write_units(s, rel)?;
-    let route_units = match &s.route_unit_global {
-        None => format!("; route timer fragments: {ROUTE_UNITS_KEY} is off"),
+    let (route_units, installed) = match &s.route_unit_global {
+        None => (format!("; route timer fragments: {ROUTE_UNITS_KEY} is off"), Vec::new()),
         Some(global) => match crate::route_unit_install::refresh(s, rel, global, now, true) {
-            Ok((line, missing)) => line + &tell_missing(s, host, &missing),
-            Err(e) => format!("; route timer fragments not refreshed: {e}"),
+            Ok((line, missing, installed)) => (line + &tell_missing(s, host, &missing), installed),
+            Err(e) => (format!("; route timer fragments not refreshed: {e}"), Vec::new()),
         },
     };
     let resident_units = crate::route_unit_install::refresh_resident_units(s, rel, true)
@@ -1418,15 +1449,16 @@ fn unit_pass(s: &ReleaseFollowerSettings, host: &mut dyn Host, rel: &Path, now: 
         .and_then(|n| n.to_str())
         .map(|live| crate::route_unit_install::stale_daemons_note(Path::new("/proc"), &s.estate_root, live))
         .unwrap_or_default();
-    Ok(format!("{route_units}{resident_units}{stale_note}"))
+    Ok((format!("{route_units}{resident_units}{stale_note}"), installed))
 }
 
 pub fn flip_units(s: &ReleaseFollowerSettings, host: &mut dyn Host, rel: &Path, cwd: &Path, now: u64) -> Result<String, String> {
-    let summary = unit_pass(s, host, rel, now)?;
+    let (summary, installed) = unit_pass(s, host, rel, now)?;
     let words = ["systemctl", "--user", "daemon-reload"];
     command_result(&words, host.run(&argv(&words), cwd))
         .map_err(|e| format!("follower-unit reload still pending: {e}{summary}"))?;
-    Ok(summary)
+    let first_runs = crate::route_unit_install::first_run_new_timers(s, host, rel, &installed, cwd);
+    Ok(format!("{summary}{first_runs}"))
 }
 
 pub fn rerender_units(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64, dry_run: bool) -> Result<String, String> {
@@ -1450,7 +1482,7 @@ pub fn rerender_units(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64
     if dry_run {
         let route = match &s.route_unit_global {
             None => format!("; route timer fragments: {ROUTE_UNITS_KEY} is off"),
-            Some(global) => crate::route_unit_install::refresh(s, &rel, global, now, false).map(|(line, _)| line)
+            Some(global) => crate::route_unit_install::refresh(s, &rel, global, now, false).map(|(line, _, _)| line)
                 .unwrap_or_else(|e| format!("; route timer fragments not planned: {e}")),
         };
         let resident = crate::route_unit_install::refresh_resident_units(s, &rel, false)
@@ -1825,18 +1857,20 @@ fn finish_revert(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inheri
     Ok((serving, sat + asked))
 }
 
-/// How often a trial looks for a commit asked for by name.
+/// How often a trial looks for a commit asked for by name, and for a row against its own version.
 const ASK_LOOK_S: u64 = 15;
 
-/// Sit out the trial of `live`. A commit asked for by name meanwhile starts its build at once, under the key its own follow
-/// replays: the trial holds the lock and the unit, so nobody else could, and the ask waited the trial out before its build
-/// began. The build waits for nothing here and the trial for no build. -> a note for the tick's line.
-fn trial(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, live: &str, clock: &TickClock) -> String {
+/// Sit out the trial of `live`. A commit asked for by name meanwhile starts its build at once, under the key its
+/// own follow replays: the trial holds the lock and the unit, so nobody else could, and the ask waited the trial
+/// out before its build began. The build waits for nothing here and the trial for no build. -> a note for the
+/// tick's line; the error is a row against `live` said since the switch from `from`.
+fn trial(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, live: &str, from: Option<&str>, clock: &TickClock) -> Result<String, String> {
     let (mut left, mut begun, mut said) = (s.canary_s, BTreeSet::new(), String::new());
     while left > 0 {
         let step = left.min(ASK_LOOK_S);
         host.sleep(step);
         left -= step;
+        if let Some(row) = from.and_then(|from| release_follow_rows::ends_trial(s, host, live, from)) { return Err(row); }
         if !matches!(open_intents(s, clock.now()), Ok(open) if !open.is_empty()) { continue; }
         let Ok((sha, Some(_), ..)) = urgency(host, s, state, live, live, "origin/main", clock.now()) else { continue };
         if !begun.insert(sha.clone()) || release_bin(s, &sha).exists() { continue; }
@@ -1846,7 +1880,15 @@ fn trial(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, 
             Err(e) => format!("; the build of {}, asked for by name during the trial, did not submit ({e}): its own follow submits it", short(&sha)),
         });
     }
-    said
+    Ok(said)
+}
+
+/// Whom the version `sha` newly refuses, by the recorder's table. With `release.follow.watch_revert` off it is only said: the way
+/// on when a refusal is right and the service is what must change.
+fn refused_since(s: &ReleaseFollowerSettings, sha: &str, from: u64) -> crate::release_follow_callers::Look {
+    let mut look = s.watch.callers.as_deref().map(|table| crate::release_follow_callers::look(table, sha, from)).unwrap_or_default();
+    if !s.watch.revert { look.note = look.breach.take().or(look.note); }
+    look
 }
 
 /// A commit asked for by name while this tick held the lock is deployed next, not at the timer's next tick: a start of the
@@ -1885,7 +1927,8 @@ fn resolve_pending(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inhe
     let line = match &a.phase {
         ActivationPhase::Prepared => {
             let prior = rollback_prepared(s, host, lock, a).map_err(|e| format!("activation {} still needs rollback: {e}", short(&a.to)))?;
-            state.tried.insert(if a.reverts_breached_release { a.from.clone() } else { a.to.clone() });
+            // A row bars its version itself, and only while it stands.
+            if a.row.is_none() { state.tried.insert(if a.reverts_breached_release { a.from.clone() } else { a.to.clone() }); }
             // A relief release that did not hold leaves the breached one serving: the way forward is not made to wait.
             let (to, from) = (short(&a.to), short(&a.from));
             let serves = if prior.is_nobody() { "does not serve either" } else { "serves" };
@@ -1894,7 +1937,8 @@ fn resolve_pending(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inhe
                 owe_page(state, revert_failed_key(&a.from), format!("the flip back to {to} did not hold; {from}, which breached its watch, {serves}"), now);
             } else {
                 note_setback(state, clock.now());
-                owe_page(state, format!("release-setback/{to}-rolled-back"), format!("release {to} did not pass its flip and was rolled back; {from} serves again"), now);
+                let why = a.row.as_ref().map_or("did not pass its flip and was rolled back".to_owned(), |row| format!("was taken back only for {row}; it may go live once that row is gone"));
+                owe_page(state, format!("release-setback/{to}-rolled-back"), format!("release {to} {why}; {from} serves again"), now);
             }
             let note = journal_flip(s, a, FlipStep::PutBack(&prior), clock.now());
             format!("recovered: rolled back {} to {}{note}", short(&a.to), short(&a.from))
@@ -1912,7 +1956,8 @@ fn resolve_pending(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inhe
             }
             require_drained(host, &a.before)?;
             if &serving != ready {
-                trial(s, host, state, &a.to, clock);
+                // Its first trial was green: what is said against it now is said of a live version.
+                trial(s, host, state, &a.to, None, clock)?;
                 if sample_front(host, s, &exe, &s.repo)? != serving {
                     return Err("the green candidate restarted during its recovery canary; the activation is still pending".to_owned());
                 }
@@ -2026,11 +2071,15 @@ pub fn run_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> R
     record_acceptance(s, host, &mut state);
     let mut note = format!("{ran_out}{}", release_lag(s, host, &mut state, fact, tick_clock.now(), now));
     if let (Ok(None), Ok(live)) = (pending_activation(s), front_live_sha(s)) {
+        let (rehearsing, rehearsed) = rehearse_held(s, host, &mut state, &live, tick_clock.now());
+        note.push_str(&rehearsing);
         note.push_str(&crate::release_follow_cost::said(s, tick_clock.now()));
-        // And the live release's staging proof: one background run per promoted release, started, never waited on.
+        // And the live release's staging proof: one background run per promoted release, started, never waited on. While a row
+        // holds the switch, it proves the commit that is rehearsed instead.
         let mut proof = std::mem::take(&mut state.release_proof);
         let state_dir = state_path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let (said, red) = release_follow_proof::converge(s, host, &mut proof, &state_dir, &live, tick_clock.now(), &mut |r| {
+        let of = rehearsed.as_deref().map_or(release_follow_proof::Of::Live(&live), release_follow_proof::Of::Held);
+        let (said, red) = release_follow_proof::converge(s, host, &mut proof, &state_dir, of, tick_clock.now(), &mut |r| {
             state.release_proof = r.clone();
             save_state(&state_path, &state)
         });
@@ -2038,7 +2087,42 @@ pub fn run_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> R
         state.release_proof = proof;
         if let Some((sha, body)) = red { owe_page(&mut state, format!("release-proof:{sha}"), body, now); }
     }
+    read_presses(s, host, &mut state, tick_clock.now());
     end_tick(s, host, &mut state, &state_path, line, note, Some(held))
+}
+
+const PRESSES_KEPT: usize = 32;
+const PRESSES_WAIT_S: u64 = 7200;
+const CONSOLE_KEEPER: &str = "fleet-demotb-claude";
+
+/// Each version the follower builds gets one job of console_presses, submitted right behind its build. It holds nothing.
+fn keep_press(state: &mut FollowState, sha: &str, submitted: Result<String, String>, now: u64) {
+    let (job, said) = match submitted {
+        Ok(job) => (Some(job), None),
+        Err(why) => (None, Some(format!("not run: {why}"))),
+    };
+    state.presses.insert(sha.to_owned(), Press { job, at: now, said });
+    while state.presses.len() > PRESSES_KEPT {
+        let Some(oldest) = state.presses.iter().min_by_key(|(_, p)| p.at).map(|(k, _)| k.clone()) else { break };
+        state.presses.remove(&oldest);
+    }
+}
+
+/// Read each open run. A red one is one line to the console's keeper, once: its answer is kept before the next tick.
+fn read_presses(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, now: u64) {
+    let open: Vec<_> = state.presses.iter().filter(|(_, p)| p.said.is_none()).filter_map(|(sha, p)| Some((sha.clone(), p.job.clone()?, p.at))).collect();
+    for (sha, job, at) in open {
+        let said = match crate::release_follower_build::pressed(|w, d| host.run(w, d), &s.scratch, &job) {
+            Some(said) => said,
+            None if now.saturating_sub(at) >= PRESSES_WAIT_S => "not run: no answer from fab in 2 h".to_owned(),
+            None => continue,
+        };
+        if let Some(line) = said.strip_prefix("red: ") {
+            let body = format!("version {} did not pass the press of every console button ({job}): {line}. Nothing was held.", short(&sha));
+            tell_asker(host, state, format!("console-presses/{}", short(&sha)), CONSOLE_KEEPER, &body, now);
+        }
+        if let Some(p) = state.presses.get_mut(&sha) { p.said = Some(said); }
+    }
 }
 
 /// The builds `state` names: its build and its prebuild.
@@ -2450,7 +2534,7 @@ pub(crate) fn newest_fit(s: &ReleaseFollowerSettings, host: &mut dyn Host, live:
 }
 
 /// The row the land engine puts under every commit it makes on main.
-const LAND_RECORD: &str = "Land-Record: ";
+pub(crate) const LAND_RECORD: &str = "Land-Record: ";
 
 /// The commit a take-out of the land engine took from main: its record names the change that went out in `undoes`, and in
 /// `change` itself as "undo <the commit that landed it> of <that change>". A landing's record names none.
@@ -2609,13 +2693,79 @@ fn prebuild(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follow
     let job = if s.estate_root.join("releases").join(tip).join("bin/fleetd").exists() { None } else {
         let generation = state.build_generation.get(tip).copied().unwrap_or_default();
         match crate::release_follower_build::prebuild(|w, d| host.run(w, d), &s.repo, &s.scratch, tip, s.build_ask(), generation) {
-            Ok(job) => Some(job),
+            Ok(job) => {
+                if !state.presses.get(tip).is_some_and(|p| p.job.is_some()) {
+                    let submitted = crate::release_follower_build::presses(|w, d| host.run(w, d), &s.repo, &s.scratch, tip);
+                    keep_press(state, tip, submitted, now);
+                }
+                Some(job)
+            }
             Err(e) => return format!("; the pre-build of {} did not submit ({e}): the next tick submits it again", short(tip)),
         }
     };
     let said = format!("; pre-building {} meanwhile ({}, release.follow.prebuild_during_watch){taken}", short(tip), job.as_deref().unwrap_or("already staged"));
     state.prebuild = Some(Prebuild { sha: tip.to_owned(), job, at: now, watched: live.to_owned() });
     said
+}
+
+/// While a row holds every commit of main back, the newest commit that no red test keeps back is built and staged
+/// as its own release will be, and played beside the live one: its calls here (crate::release_follow_cost), its
+/// scenarios by the caller (release_follow_proof). The row is no judgement of a commit, so the pick does not ask
+/// it. Nothing live is switched or ended, and no tick waits for the build. -> the words for the follow line, and
+/// the commit once it is staged.
+fn rehearse_held(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, live: &str, now: u64) -> (String, Option<String>) {
+    let none = (String::new(), None);
+    let rows = release_follow_rows::standing(s).is_ok_and(|rows| !rows.is_empty());
+    if !s.enabled || s.hold_rehearsal_s == 0 || !rows || state.rehearsal.as_ref().is_some_and(|r| r.beside != live) {
+        state.rehearsal = None;
+        return none;
+    }
+    if state.rehearsal.as_ref().is_none_or(|r| now >= r.at.saturating_add(s.hold_rehearsal_s)) {
+        if let Some(sha) = held_pick(s, host, state, live) {
+            let staged = state.rehearsal.as_ref().is_some_and(|r| r.sha == sha && r.staged);
+            state.rehearsal = Some(Rehearsal { sha, beside: live.to_owned(), at: now, staged });
+        }
+    }
+    let Some(mut r) = state.rehearsal.clone() else { return none };
+    let mut said = String::new();
+    if !r.staged {
+        if let Err(e) = stage_aside(s, host, state, &r.sha, now) { return (format!("; rehearsal of {}: {e}", short(&r.sha)), None); }
+        said = crate::release_follow_cost::start(s, host, live, &r.sha, now);
+        r.staged = true;
+        state.rehearsal = Some(r.clone());
+    }
+    (said, Some(r.sha))
+}
+
+/// The newest commit of main that no red test keeps back, where a row lets none go live; None where one may.
+fn held_pick(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, live: &str) -> Option<String> {
+    let tip = git(host, &s.repo, &["rev-parse", "origin/main"]).ok()?;
+    if tip == live || !matches!(newest_fit(s, host, live, &tip), Ok(None)) { return None; }
+    let range = git(host, &s.repo, &["log", "--first-parent", "--reverse", "--format=%H", &format!("{live}..{tip}")]).ok()?;
+    let range: Vec<&str> = range.lines().collect();
+    let reds = reds_of(s, host, live, &tip);
+    let red = |c: &str, n: usize| reds.as_ref().is_some_and(|(_, reds)| held_words(s, c, reds, n).is_some());
+    range.iter().enumerate().rev().take(usize::try_from(s.stop_reds_heads.max(1)).unwrap_or(usize::MAX)).find(|(n, c)|
+        !red(c, n + 1) && !state.tried.contains(**c) && matches!(reverted_since(host, &s.repo, live, c, &tip), Ok(None)) && matches!(carries_live(host, &s.repo, live, c), Ok(true)))
+        .map(|(_, c)| (*c).to_owned())
+}
+
+/// The release of `sha` in the estate beside the others, built under the key its own switch replays and linked by nothing.
+/// Err: what it still waits for, or why it is not there.
+fn stage_aside(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, sha: &str, now: u64) -> Result<(), String> {
+    let rel = s.estate_root.join("releases").join(sha);
+    if !rel.join("bin/fleetd").exists() {
+        let generation = state.build_generation.get(sha).copied().unwrap_or_default();
+        let bin = crate::release_follower_build::build(|w: &[String], d: &Path| host.run(w, d), |_| Err("it is being built".to_owned()), &s.repo, &s.scratch, sha, s.build_ask(), 1, generation)
+            .map_err(|e| e.to_string())?;
+        let wt = checkout(s, sha);
+        if !wt.exists() { git(host, &s.repo, &["worktree", "add", "--detach", &wt.display().to_string(), sha])?; }
+        let staged = stage_release(host, &wt, &bin, &rel);
+        let gone = git(host, &s.repo, &["worktree", "remove", "--force", &wt.display().to_string()]);
+        staged?;
+        gone?;
+    }
+    reconcile_manifest(&rel, sha, Some(s.repo.as_path()), now)
 }
 
 /// Compute the one-shot wake `(delay_s, wake_at)` for a hold tick so the follower fires right when
@@ -2916,7 +3066,10 @@ fn page_lock(s: &ReleaseFollowerSettings, state: &FollowState) -> Result<fleetd_
 const BUILD_HISTORY: usize = 10;
 const LAG_RECORDS_MIN: usize = 3;
 
-/// The time bar and its words: release.lag_page_x times what a release usually takes from its build to the end of its watch
+/// A release that takes twice its usual time is late: once is a slow build, twice a stopped one.
+const LAG_PAGE_X: f64 = 2.0;
+
+/// The time bar and its words: LAG_PAGE_X times what a release usually takes from its build to the end of its watch
 /// (the median build wait on record, the trial, the median watch that passed), or the fixed release.lag_page_after_s while
 /// fewer than three of either are on record.
 fn lag_bar(s: &ReleaseFollowerSettings, state: &FollowState) -> (u64, String) {
@@ -2933,8 +3086,8 @@ fn lag_bar(s: &ReleaseFollowerSettings, state: &FollowState) -> (u64, String) {
         return (s.lag.page_after_s, format!("release.lag_page_after_s, with under {LAG_RECORDS_MIN} builds or watches on record"));
     };
     let whole = build.saturating_add(s.canary_s).saturating_add(watch).max(s.min_interval_s);
-    let bar = (whole as f64 * s.lag.page_x.max(1.0)) as u64;
-    (bar, format!("release.lag_page_x {} times the usual {} min: build {}, trial {}, watch {}", s.lag.page_x, whole / 60, build / 60, s.canary_s / 60, watch / 60))
+    let bar = (whole as f64 * LAG_PAGE_X) as u64;
+    (bar, format!("{LAG_PAGE_X} times the usual {} min: build {}, trial {}, watch {}", whole / 60, build / 60, s.canary_s / 60, watch / 60))
 }
 
 /// Since when main has waited for a release that stands. A watch that passed ends the wait, and the next begins there, or at
@@ -2951,6 +3104,16 @@ fn waiting_since(s: &ReleaseFollowerSettings, state: &mut FollowState, live: &st
     });
     state.lag_waiting = Some(LagWaiting { since: waiting.since.min(now), ..waiting });
     state.lag_waiting.clone()
+}
+
+/// A row that covers a wait for a release ends within this time; a longer one is paged as any other wait.
+const ROW_COVERS_S: u64 = 86_400;
+
+/// Whether rows keep every commit of main after `live` back, and the last of them ends within [`ROW_COVERS_S`].
+fn rows_hold(s: &ReleaseFollowerSettings, host: &mut dyn Host, live: &str, tip: &str, now: u64) -> bool {
+    let Ok(rows) = release_follow_rows::standing(s) else { return false };
+    let ends = rows.into_iter().filter_map(|row| { let until = row.until; release_follow_rows::refuses(&Ok(vec![row]), host, &s.repo, tip).map(|_| until) }).max();
+    ends.is_some_and(|at| at <= now.saturating_add(ROW_COVERS_S)) && matches!(newest_fit(s, host, live, tip), Ok(None))
 }
 
 const HELD_KEY: &str = "release-held/";
@@ -3052,7 +3215,12 @@ fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Fol
     };
     tell_held(s, state, &live, behind, now);
     let (bar, words) = lag_bar(s, state);
-    let waiting = waiting_since(s, state, &live, arrival, now);
+    let mut waiting = waiting_since(s, state, &live, arrival, now);
+    // A wait that somebody asked for is no lag: its clock starts as the hold ends.
+    if let Some(w) = waiting.as_mut().filter(|_| rows_hold(s, host, &live, &tip, now)) {
+        w.since = now;
+        state.lag_waiting = Some(w.clone());
+    }
     let input = LagInput {
         live: live.clone(), arrival_at: arrival, newest_at: newest, now: now_i, facts,
         behind: Some(behind),
@@ -3069,7 +3237,7 @@ fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Fol
     record["pending_lands"] = pending_lands.values().map(|ms| serde_json::Value::from(*ms as f64 / 1000.0)).collect();
     state.pending_land_ms = pending_lands;
     record["pending_unknown"] = serde_json::json!(pending_unknown);
-    let step = plan_page(&lag, read_page_memory(&memory).as_ref(), now_i, &s.lag.seat, crate::releaselag::escalate_after(bar, s.lag.escalate_x));
+    let step = plan_page(&lag, read_page_memory(&memory).as_ref(), now_i, &s.lag.seat, crate::releaselag::escalate_after(bar));
     let note = match step {
         PageStep::Quiet => { record["delivery"] = "none".into(); String::new() }
         PageStep::NoRecipient => { record["delivery"] = "undelivered".into(); record["why"] = "release.lag_page_seat names no recipient".into(); String::new() }
@@ -3078,7 +3246,7 @@ fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Fol
             // A page not delivered to the seat that held this then is written again for the seat that holds it now.
             let text = retry_text.filter(|t| t.contains(&format!("of=\"{}\"", s.lag.seat.trim()))).unwrap_or_else(|| {
                 let build = state.build_job.as_deref().map(|job| crate::release_follower_build::job_line(|w, d| host.run(w, d), &s.scratch, job)).unwrap_or_default();
-                crate::releaselag::render_page(&key, &s.lag.seat, &s.lag.said(&page_body(s, &lag, &tip, &input.facts, &build, escalated)))
+                crate::releaselag::render_page(&key, &s.lag.seat, &s.lag.said(&page_body(&lag, &tip, &input.facts, &build, escalated)))
             });
             let posted = host.page_lag(s.lag.seat.trim(), &text, &key);
             let delivered = posted.is_ok();
@@ -3100,13 +3268,13 @@ fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Fol
 }
 
 /// The page carries the classified cause or hold, never the tick's raw command output (also persisted for retries).
-fn page_body(s: &ReleaseFollowerSettings, lag: &crate::releaselag::LagRecord, tip: &str, facts: &FollowFact, build: &str, escalated: bool) -> String {
+fn page_body(lag: &crate::releaselag::LagRecord, tip: &str, facts: &FollowFact, build: &str, escalated: bool) -> String {
     let kind = if lag.state == crate::releaselag::LagState::Stuck { "stuck" } else { "lag" };
     let said = match facts {
         FollowFact::Wait { why: Some(why), .. } => format!("The follower is waiting: {why:.200}. "),
         _ => String::new(), // The cause is already in lag.reason.
     };
-    let escalate = crate::releaselag::escalate_after(lag.page_after_s, s.lag.escalate_x) / 60;
+    let escalate = crate::releaselag::escalate_after(lag.page_after_s) / 60;
     format!("P0 fleet release {kind}{}: {}. Main has waited {} min for a release that stands, {} min is the bar. Live release {} is {} commits behind main {} (first-parent count); the oldest unreleased arrival on main is {}s old, the newest {}s. {said}{build}{} Cure the cause and restore a qualified release.",
         if escalated { " (escalated)" } else { "" }, lag.reason.as_deref().unwrap_or(""), lag.waiting_s / 60, lag.page_after_s / 60, short(&lag.release), lag.behind.unwrap_or(0), short(tip),
         lag.age_s, lag.newest_age_s,
@@ -3120,7 +3288,7 @@ pub fn on_trial(estate_root: &Path) -> Option<(String, String, u64)> {
     a.filter(|a| !a.reverts_breached_release).map(|a| (a.from, a.to, a.at))
 }
 
-pub fn status(s: &ReleaseFollowerSettings) -> Result<serde_json::Value, String> {
+pub fn status(s: &ReleaseFollowerSettings, now: u64) -> Result<serde_json::Value, String> {
     let state = load_state(&s.estate_root.join("follow-state.json"))?;
     let live = front_live_sha(s).ok();
     let (pinned_units, stale_daemons) = match live.as_deref() {
@@ -3139,21 +3307,44 @@ pub fn status(s: &ReleaseFollowerSettings) -> Result<serde_json::Value, String> 
     let trial = on_trial(&s.estate_root);
     let zone = fleetd_infra::time::Zone::local();
     let clock = |at: u64| { let at = i64::try_from(at).unwrap_or(i64::MAX); format!("{} {}", zone.clock_12h(at), zone.abbr_at(at)) };
-    let says = match &trial {
+    let rows = release_follow_rows::standing(s);
+    let held = rows.as_ref().is_ok_and(|rows| !rows.is_empty());
+    let mut says = match &trial {
         Some((from, to, at)) => format!("live {}, on trial {} since {}", short(from), short(to), clock(*at)),
         None => live.as_deref().map_or("the live release does not read".to_owned(), |l| format!("live {}, none on trial", short(l))),
     };
+    if let Some(words) = rehearsal_says(s, &state, held, now, &clock) { says.push_str(&format!("; {words}")); }
     Ok(serde_json::json!({
         "says": says, "on_trial": trial.as_ref().map(|(_, to, at)| serde_json::json!({"sha": to, "since": at})),
         "channel": s.channel, "estate": s.estate_root, "live": trial.map(|(from, ..)| from).or(live),
         "last_follow_decision": state.last_follow_decision,
-        "not_without": release_follow_rows::standing(s).map_or_else(|e| serde_json::json!(e), |rows| serde_json::json!(rows)),
-        "last": state.last, "last_flip_at": state.last_flip_at, "build_job": state.build_job, "prebuild": state.prebuild, "wake_at": state.wake_at, "release_lag": state.lag, "release_proof": state.release_proof, "watch_ends": state.watch_ends, "owed_pages": state.owed_pages, "page_seat": s.page_seat,
+        "not_without": rows.map_or_else(|e| serde_json::json!(e), |rows| serde_json::json!(rows)),
+        "last": state.last, "last_flip_at": state.last_flip_at, "build_job": state.build_job, "prebuild": state.prebuild, "rehearsal": state.rehearsal, "wake_at": state.wake_at, "release_lag": state.lag, "release_proof": state.release_proof, "presses": state.presses, "watch_ends": state.watch_ends, "owed_pages": state.owed_pages, "page_seat": s.page_seat,
         "lag_page": crate::releaselag::read_page_memory(&s.estate_root.join(crate::releaselag::LAG_PAGE_NAME)),
         "lag_settings": s.lag,
         "pinned_release_units": pinned_units,
         "stale_resident_daemons": stale_daemons,
     }))
+}
+
+/// The rehearsal a standing row made of main's newest sound commit, in the status line's words: the commit, the release
+/// it was rehearsed beside, whether its release is staged, when it started and what its staging proof answered. `None`
+/// when no row holds the switch, when nothing was rehearsed, or when its start is older than
+/// `release.follow.hold_rehearsal_s`: a stale rehearsal names nothing here, because a line that says the switch is being
+/// watched when it is not is worse than one that says nothing.
+fn rehearsal_says(s: &ReleaseFollowerSettings, state: &FollowState, held: bool, now: u64, clock: &dyn Fn(u64) -> String) -> Option<String> {
+    let r = state.rehearsal.as_ref()?;
+    if !held || !s.enabled || s.hold_rehearsal_s == 0 || now.saturating_sub(r.at) > s.hold_rehearsal_s { return None; }
+    // The record, not the state's own `settled`: it is set for a proof that passed, one that went red and one that left
+    // no result alike, and this is the word the owner reads before he moves the switch.
+    let proof = if state.release_proof.release != r.sha { "proof not started".to_owned() } else {
+        // Since the start of the run the state names, not 0: during the one retry of a "none" proof the first run's
+        // row is still in the record, and reading it names the dead run while the retry is live.
+        let end = release_follow_proof::outcome(&s.estate_root, &r.sha, state.release_proof.started);
+        match end { Some(end) => format!("proof {end}"), None if state.release_proof.settled => "proof left no result".to_owned(), None => "proof running".to_owned() }
+    };
+    Some(format!("rehearsing {} beside {}, {}, started {} ({} ago), {proof}", short(&r.sha), short(&r.beside),
+        if r.staged { "staged" } else { "not staged yet" }, clock(r.at), fleetd_infra::time::ago_words(now.saturating_sub(r.at))))
 }
 
 enum Flip<'a> {
@@ -3165,9 +3356,19 @@ enum Flip<'a> {
     Revert { silent: bool },
 }
 
+/// Where a commit is checked out to be staged.
+fn checkout(s: &ReleaseFollowerSettings, sha: &str) -> PathBuf { s.scratch.join(format!("current-rel-{}", sha.get(..8).unwrap_or(sha))) }
+
+/// The release folder of a built commit, made by its own tree's script with its own client.
+fn stage_release(host: &mut dyn Host, wt: &Path, bin: &Path, rel: &Path) -> Result<(), String> {
+    let client = pinned_client(wt)?;
+    ok(host, &["sh", "scripts/stage-fleetd", "--client", &client.display().to_string(), &bin.display().to_string(), &rel.display().to_string()], wt)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn follow(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedLock, state: &mut FollowState, live: &str, sha: &str, behind: u64, now: u64, clock: &TickClock, flip: Flip<'_>) -> Result<String, String> {
-    let wt = s.scratch.join(format!("current-rel-{}", sha.get(..8).unwrap_or(sha)));
+    let wt = checkout(s, sha);
     let said = follow_in(s, host, lock, state, live, sha, behind, now, clock, &wt, flip);
     // The candidate's checkout goes on every path, so a red or refused tick leaves no worktree behind.
     if wt.exists() {
@@ -3333,7 +3534,8 @@ fn watch_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inherited
         Ok(r) => { let load = host.load_ratio(); release_follow_watch::judge_health(&mut w, r, load, now, &s.watch) }
         Err(_) => (None, None),
     };
-    let (answer_breach, answer_note) = (answer_breach.or(health_breach), [answer_note, health_note].into_iter().flatten().reduce(|a, b| format!("{a}; {b}")));
+    let callers = refused_since(s, &w.sha, w.armed_at.saturating_sub(s.canary_s));
+    let (answer_breach, answer_note) = (answer_breach.or(health_breach).or(callers.breach), [answer_note, health_note, callers.note].into_iter().flatten().reduce(|a, b| format!("{a}; {b}")));
     let verdict = release_follow_watch::keep_open(release_follow_watch::judge(&mut w, read, now, &s.watch), &w, units, now, &s.watch);
     // The per-unit cores bar and the front-answer judge revert at any hub load and across any environment change; a
     // front crash or a dark front is judged first, then the fronts' own answers and health, then the release units.
@@ -3581,10 +3783,12 @@ fn sample_front(host: &mut dyn Host, s: &ReleaseFollowerSettings, exe: &Path, cw
     Ok(FrontIdentity { pid, start_ticks, boot_id, restarts })
 }
 
+/// The client the candidate builds its fleetc from: the candidate tree's own go/client. Missing is an error,
+/// never a stage without the client.
 fn pinned_client(wt: &Path) -> Result<PathBuf, String> {
     let client = wt.join("go/client");
     if !client.join("go.mod").is_file() {
-        return Err(format!("{} holds no go/client/go.mod (the kept client vendored at its pin, 12-11): the follower never stages a release without the kept client", wt.display()));
+        return Err(format!("{} holds no go/client/go.mod (fleet's client): the follower never stages a release without it", wt.display()));
     }
     Ok(client)
 }
@@ -3706,11 +3910,12 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         git(host, &s.repo, &["worktree", "add", "--detach", &wt.display().to_string(), sha])?;
     }
     if !rel.join("bin/fleetd").exists() {
-        let client = pinned_client(wt)?;
+        pinned_client(wt)?;
         use crate::release_follower_build::{build, BuildFailure};
         let generation = state.build_generation.get(sha).copied().unwrap_or_default();
         let state_path = s.estate_root.join("follow-state.json");
         let started = std::time::Instant::now();
+        let mut press = !state.presses.get(sha).is_some_and(|p| p.job.is_some());
         // A wait inside an open watch is the next tick's.
         let watching = state.watch.is_some() && matches!(flip, Flip::Follow { judge_first: true, .. });
         let (waited, left_building) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
@@ -3727,7 +3932,15 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         };
         let ask = !matches!(flip, Flip::Revert { .. });
         let mut unwanted = None;
+        let mut submitted = None;
         let run = |words: &[String], dir: &Path| {
+            // The presses go right behind the build's own submit, before anything is waited on.
+            if press && words.iter().any(|w| w == "test") {
+                press = false;
+                let answer = host.run(words, dir);
+                submitted = Some(crate::release_follower_build::presses(|w, d| host.run(w, d), &s.repo, &s.scratch, sha));
+                return answer;
+            }
             if !(ask && words.starts_with(&argv(&["fab", "job", "wait"]))) { return host.run(words, dir); }
             let look = [words, &argv(&["--timeout", &BUILD_LOOK_S.to_string()])].concat();
             for _ in 0..BUILD_LOOKS {
@@ -3739,7 +3952,9 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
             }
             (-2, "the build's wait ended".to_owned())
         };
-        let bin = match build(run, before_wait, &s.repo, &s.scratch, sha, s.build_ask(), 1, generation) {
+        let built = build(run, before_wait, &s.repo, &s.scratch, sha, s.build_ask(), 1, generation);
+        if let Some(submitted) = submitted { keep_press(state, sha, submitted, now); }
+        let bin = match built {
             Ok(bin) => {
                 // A watch prebuild can replay instantly, which is not a sample of a cold wait.
                 let seconds = started.elapsed().as_secs();
@@ -3795,7 +4010,7 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
                 return Err(e.to_string());
             }
         };
-        ok(host, &["sh", "scripts/stage-fleetd", "--client", &client.display().to_string(), &bin.display().to_string(), &rel.display().to_string()], wt)?;
+        stage_release(host, wt, &bin, &rel)?;
     } else if !rel.join("bin/fleetc").exists() {
         return Err(format!("{} already exists without bin/fleetc (staged without --client)", rel.display()));
     }
@@ -3863,7 +4078,7 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
     // The lock and journal cover the child even if the tick dies; recovery always precedes reconciliation.
     let mut activation = Activation {
         from: live.to_owned(), to: sha.to_owned(), at: flip_at, prior_drop_in, prior_drop_in_mode, prior_image, before,
-        reverts_breached_release: matches!(flip, Flip::Revert { .. }), watch: None, phase: ActivationPhase::Prepared,
+        reverts_breached_release: matches!(flip, Flip::Revert { .. }), watch: None, row: None, phase: ActivationPhase::Prepared,
     };
     save_json(&activation_path(s), &activation)?;
     let opened_note = journal_flip(s, &activation, FlipStep::Opened, flip_at);
@@ -3895,8 +4110,11 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         state.acceptance = Some((live.to_owned(), sha.to_owned(), flip_at, accepted));
         require_drained(host, &activation.before)?;
         if first.restarts != activation.before.restarts { return Err("the manager restarted the front during the swap".to_owned()); }
-        judged_note.push_str(&trial(s, host, state, sha, clock));
+        judged_note.push_str(&trial(s, host, state, sha, Some(live), clock).inspect_err(|row| activation.row = Some(row.clone()))?);
         if let Some(why) = front_sample(host, s, wt).ok().and_then(|r| release_follow_watch::board_never_written(&r, clock.now(), &s.watch)) { return Err(why); }
+        let callers = refused_since(s, sha, flip_at);
+        if let Some(why) = callers.breach { return Err(why); }
+        judged_note.push_str(&callers.note.map(|n| format!("; {n}")).unwrap_or_default());
         certify_release(host, &rel, &s.hub_bin_names, &s.hook_sock).map_err(|e| format!("release not certified: {e}"))?;
         if sample_front(host, s, &exe, wt)? != first || front_live_sha(s).ok().as_deref() != Some(sha) {
             return Err("the ready process or configured release changed during the canary".to_owned());
@@ -3906,6 +4124,8 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
     let (ready, waited) = match verdict {
         Ok(proven) => proven,
         Err(why) => {
+            // On record before the way back, for the pass that finds it unfinished.
+            if let Err(e) = activation.row.as_ref().map_or(Ok(()), |_| save_json(&activation_path(s), &activation)) { eprintln!("fleet release follow: that a row took {} back was not written: {e}", short(sha)); }
             let rollback = match resolve_pending(s, host, lock, state, &activation, now, clock) {
                 Ok(rolled_back) => rolled_back,
                 Err(e) => e,
@@ -3943,9 +4163,9 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
     Ok(format!("followed: {} -> {} ({behind} behind -> 0), canary green after {waited} s, pid {}{swap_note}{opened_note}{effects}{judged_note}", short(live), short(sha), ready.pid))
 }
 
-/// How long a pass the selected release runs over the seats may take ([`RENDER_TIMEOUT_KEY`]).
-pub fn render_timeout_s(global: &Path) -> u64 {
-    fleet_setting(global, RENDER_TIMEOUT_KEY).and_then(|v| v.as_u64()).unwrap_or(crate::door::DoorSettings::DEFAULT_RENDER_TIMEOUT_SECS)
+/// How long a pass the selected release runs over the seats may take.
+pub fn render_timeout_s(_global: &Path) -> u64 {
+    crate::door::DoorSettings::DEFAULT_RENDER_TIMEOUT_SECS
 }
 
 fn converge_homes(host: &mut dyn Host, lock: &InheritedLock, rel: &Path, global: &Path, channel: &str) -> String {
@@ -3964,7 +4184,7 @@ fn converge_homes(host: &mut dyn Host, lock: &InheritedLock, rel: &Path, global:
 /// The unit render a green flip owes, run by the binary of the release `rel` just selected (`fleetd tick release
 /// follow flip-units`; the seat-config door's reason: this process is the release flipped away from, and the units it
 /// would write are its own code's). The child shares follow.lock through the inherited descriptor and is killed past
-/// [`RENDER_TIMEOUT_KEY`]. Ok is the child's own notes for the flip's line; Err names the child and why it did not
+/// [`render_timeout_s`]. Ok is the child's own notes for the flip's line; Err names the child and why it did not
 /// render, and the caller falls back to this process's render — a rollback's put-back release can predate the verb
 /// (every release before this one answers a usage error), and the units are what runs the next pass, so they cannot
 /// wait for the next flip.
@@ -4010,7 +4230,8 @@ pub fn converge_hooks(host: &mut dyn Host, lock: &InheritedLock, rel: &Path, glo
     let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let (mut moved, mut healed, mut kept, mut why) = (0, 0, Vec::new(), String::new());
     let mut stale = [("leak", Vec::new()), ("rail", Vec::new())];
-    for repo in repos {
+    // A deleted clone's frozen hooks folder is left behind, and no release can write into it.
+    for repo in repos.into_iter().filter(|repo| !guardhooks::no_repository(repo)) {
         let guards = match guardhooks::armed(&repo) {
             Ok(guards) if guards.is_empty() => continue,
             Ok(guards) => guards,
@@ -4277,10 +4498,10 @@ mod tests {
     /// every landed commit. A release the limit passes over is said once.
     #[test]
     fn a_release_is_proven_once_and_only_so_many_start_a_day() {
-        use crate::release_follow_proof::{converge, ReleaseProof, RECORD};
+        use crate::release_follow_proof::{converge, Of, ReleaseProof, RECORD};
         let (root, s, [a, b, c]) = proof_estate("limit");
         let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
-        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, live, now, &mut |_| Ok(()));
+        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, Of::Live(live), now, &mut |_| Ok(()));
         assert!(step(&a, 1_000).0.contains("started"));
         proof_row(&root, &a, 1_500, "pass");
         assert_eq!(step(&a, 2_000), (String::new(), None), "one run a release");
@@ -4298,10 +4519,10 @@ mod tests {
     /// A red that comes after the next switch is still its release's red.
     #[test]
     fn a_release_proof_red_after_the_next_switch_is_paged() {
-        use crate::release_follow_proof::{converge, ReleaseProof, RECORD};
+        use crate::release_follow_proof::{converge, Of, ReleaseProof, RECORD};
         let (root, s, [a, b, _]) = proof_estate("late");
         let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
-        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, live, now, &mut |_| Ok(()));
+        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, Of::Live(live), now, &mut |_| Ok(()));
         step(&a, 1_000);
         proof_row(&root, &a, 1_500, "red");
         std::fs::write(root.join(RECORD).with_extension("log"), "FAIL reach\nWHOSE a.rs: ada, 0123abc a change\n").unwrap();
@@ -4315,10 +4536,10 @@ mod tests {
     /// A unit that died (12 h limit, reboot, stop) leaves no row: one retry, then one page that blames no release.
     #[test]
     fn a_release_proof_with_no_row_is_retried_once_then_paged() {
-        use crate::release_follow_proof::{converge, ReleaseProof};
+        use crate::release_follow_proof::{converge, Of, ReleaseProof};
         let (root, s, [a, ..]) = proof_estate("lost");
         let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
-        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, live, now, &mut |_| Ok(()));
+        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, Of::Live(live), now, &mut |_| Ok(()));
         step(&a, 1_000);
         assert!(step(&a, 2_000).0.contains("once more"));
         let page = step(&a, 3_000).1.expect("no result, after the retry");
@@ -4354,10 +4575,10 @@ mod tests {
     /// A lost run with the day's starts spent is paged at once, never left to block the next release in silence.
     #[test]
     fn a_release_proof_lost_with_the_day_spent_is_paged_at_once() {
-        use crate::release_follow_proof::{converge, ReleaseProof};
+        use crate::release_follow_proof::{converge, Of, ReleaseProof};
         let (root, s, [a, b, c]) = proof_estate("spent");
         let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
-        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, live, now, &mut |_| Ok(()));
+        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, Of::Live(live), now, &mut |_| Ok(()));
         step(&a, 1_000);
         proof_row(&root, &a, 1_500, "pass");
         assert!(step(&b, 2_000).0.contains("started"));
@@ -4368,82 +4589,18 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The proof's checks leg judges the release's tree against the release proved before it: the newest pass-or-red
-    /// row of the record for another release rides into the unit as STAGING_LIVE_CHECKS_BASE. A none, passed_over or
-    /// paged row, the live release's own rows and an empty record name no base (the leg is skipped then).
-    #[test]
-    fn a_release_proof_checks_base_is_the_release_proved_before() {
-        use crate::release_follow_proof::{converge, ReleaseProof};
-        let (root, s, [a, b, c]) = proof_estate("checksbase");
-        proof_row(&root, &a, 1_000, "pass");
-        proof_row(&root, &b, 2_000, "none");
-        proof_row(&root, &c, 3_000, "red");
-        proof_row(&root, &c, 3_100, "paged");
-        let d = "d".repeat(40);
-        let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
-        let (said, page) = converge(&s, &mut host, &mut state, &root, &d, 4_000, &mut |_| Ok(()));
-        assert!(said.contains("started"), "{said}");
-        assert!(page.is_none(), "{page:?}");
-        assert_eq!(host.0.len(), 1);
-        let base = host.0[0].iter().find_map(|w| w.strip_prefix("STAGING_LIVE_CHECKS_BASE=")).unwrap_or_default();
-        assert_eq!(base, c, "the newest judged release; a red proof still proved its tree");
-        // The first proof of all names none: an empty record gives the unit an empty base.
-        let (root2, s2, [e, ..]) = proof_estate("checksbase-first");
-        let (mut host2, mut state2) = (ProofUnits(Vec::new()), ReleaseProof::default());
-        converge(&s2, &mut host2, &mut state2, &root2, &e, 1_000, &mut |_| Ok(()));
-        let base2 = host2.0[0].iter().find_map(|w| w.strip_prefix("STAGING_LIVE_CHECKS_BASE=")).unwrap_or("");
-        assert_eq!(base2, "");
-        std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(root2).unwrap();
-    }
-
-    /// A release whose checks leg went red must never become the next proof's STAGING_LIVE_CHECKS_BASE: every
-    /// ratcheted check subtracts findings present in --base, so advancing past a checks-red release bleaches its
-    /// violation and turns the next unrelated release green. A release whose staging arm went red while checks
-    /// passed still proved its tree clean and advances the base.
-    #[test]
-    fn a_checks_red_release_does_not_become_the_next_proofs_checks_base() {
-        use crate::release_follow_proof::{converge, start_argv, ReleaseProof, RECORD};
-        let (root, s, [a, b, c]) = proof_estate("checks-no-bleach");
-        let (d, e) = ("d".repeat(40), "e".repeat(40));
-        let record = root.join(RECORD);
-        let run_unit = |rel: &str, body: &str| {
-            let argv = start_argv(&s, rel, &record, "");
-            let sh = &argv[argv.iter().position(|w| w == "--").unwrap() + 1..];
-            write_file(&s.repo.join("go/staging/launch.sh"), body);
-            std::process::Command::new(&sh[0]).args(&sh[1..]).current_dir(&s.repo).output().unwrap();
-        };
-        let next_base = |rel: &str, now: u64| {
-            let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
-            converge(&s, &mut host, &mut state, &root, rel, now, &mut |_| Ok(()));
-            host.0[0].iter().find_map(|w| w.strip_prefix("STAGING_LIVE_CHECKS_BASE=")).unwrap_or_default().to_owned()
-        };
-        // a passes both staging and checks; b fails checks alone -> c must still compare against a, not b.
-        run_unit(&a, "echo 'proof: checks passed'; echo 'proof: release passed'");
-        run_unit(&b, "echo 'fab: job job_0123456789abcdef01234567 ACCEPTED'; echo 'proof: checks red'; exit 1");
-        assert_eq!(next_base(&c, 4_000), a, "checks-red release b must not bleach its violation as c's base");
-        // c fails both staging and checks -> d must still compare against a, not c.
-        run_unit(&c, "echo 'fab: job job_0123456789abcdef01234567 ACCEPTED'; echo 'proof: checks red'; echo 'proof: release red'; exit 1");
-        assert_eq!(next_base(&d, 5_000), a, "release c failing both staging and checks must not advance the base");
-        // d fails staging while checks pass -> e advances its base to d.
-        run_unit(&d, "echo 'fab: job job_0123456789abcdef01234567 ACCEPTED'; echo 'proof: checks passed'; echo 'proof: release red'; exit 1");
-        assert_eq!(next_base(&e, 6_000), d, "staging-red release whose checks passed advances the checks base");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn a_release_proof_row_blames_the_release_only_on_its_own_verdict() {
         use crate::release_follow_proof::{start_argv, RECORD};
         let (root, s, [a, ..]) = proof_estate("row");
         let record = root.join(RECORD);
-        let argv = start_argv(&s, &a, &record, "");
+        let argv = start_argv(&s, &a, &record);
         let sh = &argv[argv.iter().position(|w| w == "--").unwrap() + 1..];
         for (body, end) in [
             ("echo 'fab: job job_0123456789abcdef01234567 ACCEPTED'; echo 'proof: release red'; exit 1", "red"),
             ("echo 'proof: release passed'", "pass"),
             ("echo 'proof: release passed'; exit 1", "none"),
             ("echo 'launch: refused'; exit 2", "none"),
-            ("echo 'fab: job job_0123456789abcdef01234567 ACCEPTED'; echo 'proof: checks red'; exit 1", "red"),
         ] {
             write_file(&s.repo.join("go/staging/launch.sh"), body);
             std::process::Command::new(&sh[0]).args(&sh[1..]).current_dir(&s.repo).output().unwrap();
@@ -4508,7 +4665,9 @@ mod tests {
             lag: LagPage::default(),
             hook_homes: None,
             page_seat: String::new(),
+            project_room: String::new(),
             cost_cleanroom: false,
+            hold_rehearsal_s: 0,
             outputs: OutputsSettings::off(),
             release_proof_per_day: 0,
             fab_home: None,
@@ -4537,9 +4696,7 @@ mod tests {
         let mut host = Bounded { real: RealHost { timeout_s: 600, lag_page: &|_, _, _| Ok(()) }, asked: Vec::new() };
         let said = converge_homes(&mut host, &lock, &rel, &global, CHANNEL_DEFAULT);
         assert!(said.starts_with("; seat config NOT converged: ") && said.contains("killed past its 1 s bound; said: half"), "{said}");
-        write_file(&global.join("settings.json"), r#"{"deploy.render_timeout_s": 77}"#);
-        let _ = converge_homes(&mut host, &lock, &rel, &global, CHANNEL_DEFAULT);
-        assert_eq!(host.asked, vec![450, 77], "the shipped default, then the host's word");
+        assert_eq!(host.asked, vec![450], "the shipped render timeout");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4565,9 +4722,7 @@ mod tests {
         let mut host = Bounded { real: RealHost { timeout_s: 600, lag_page: &|_, _, _| Ok(()) }, asked: Vec::new() };
         let why = converge_units(&mut host, &lock, &rel, &global, CHANNEL_DEFAULT).expect_err("a killed child is a failure the flip line names");
         assert!(why.contains("killed past its 1 s bound; said: half"), "{why}");
-        write_file(&global.join("settings.json"), r#"{"deploy.render_timeout_s": 77}"#);
-        let _ = converge_units(&mut host, &lock, &rel, &global, CHANNEL_DEFAULT);
-        assert_eq!(host.asked, vec![450, 77], "the shipped default, then the host's word");
+        assert_eq!(host.asked, vec![450], "the shipped render timeout");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4603,7 +4758,7 @@ mod tests {
             from: LIVE.to_owned(), to: OLD.to_owned(), at: 1,
             prior_drop_in: Vec::new(), prior_drop_in_mode: 0o644, prior_image: String::new(),
             before: FrontIdentity { pid: 0, start_ticks: 0, boot_id: String::new(), restarts: 0 },
-            reverts_breached_release: true, watch: None, phase: ActivationPhase::Prepared,
+            reverts_breached_release: true, watch: None, row: None, phase: ActivationPhase::Prepared,
         };
         let said = complete_green(&s, &mut host, &lock, &mut state, &activation, &rel, &s.estate_root, 1, &TickClock::new(1)).expect("the flip stands");
         assert!(said.contains("units child render failed") && said.contains("exit 2"), "{said}");
@@ -5122,7 +5277,8 @@ mod tests {
         fn new(settled: &'static str) -> Self { Self { tip: settled, settled, job: JOB, undone: None, restarts: 0, refuse_worktree: false, calls: Vec::new() } }
         fn submits(&self) -> Vec<String> {
             self.calls.iter().filter(|a| a.first().is_some_and(|w| w == "fab") && a.get(1).is_some_and(|w| w == "test"))
-                .map(|a| a.windows(2).find(|w| w[0] == "--key").map(|w| w[1].clone()).unwrap_or_default()).collect()
+                .map(|a| a.windows(2).find(|w| w[0] == "--key").map(|w| w[1].clone()).unwrap_or_default())
+                .filter(|key| !key.starts_with("presses-")).collect()
         }
         fn added(&self) -> Vec<String> {
             self.calls.iter().filter(|a| a.iter().any(|w| w == "worktree") && a.iter().any(|w| w == "add")).filter_map(|a| a.last().cloned()).collect()
@@ -5195,6 +5351,49 @@ mod tests {
         s
     }
 
+    /// A version's console_presses runs beside its build; a red one is one line to fleet-demotb-claude, once, and nothing waits.
+    #[test]
+    fn a_dead_button_is_told_once_and_holds_nothing() {
+        struct Presses { inner: PrebuildHost, ended: bool, submits: usize, lines: Vec<(String, String)> }
+        impl Host for Presses {
+            fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) {
+                if argv.iter().any(|a| a.starts_with("presses-")) {
+                    self.submits += 1;
+                    let key = format!("presses-{SETTLED}");
+                    return (0, serde_json::json!({"job": JOB2, "project": "release", "key": key,
+                        "receipt": {"outcome": "ACCEPTED", "receipt_id": "r", "commit_seq": 1, "job_id": JOB2}}).to_string());
+                }
+                if argv.iter().any(|a| a == JOB2) && argv[2] == "log" {
+                    return (0, "PRESS idle | Relaunch | done: ok | process | as said: yes\nPRESS resting | Resume | done: Resumed | nothing changed | as said: NO\n".to_owned());
+                }
+                if argv.iter().any(|a| a == JOB2) {
+                    let state = if self.ended { "FAILED" } else { "RUNNING" };
+                    return (0, serde_json::json!({"job_id": JOB2, "project_id": "release", "terminal": self.ended, "state": state}).to_string());
+                }
+                self.inner.run(argv, cwd)
+            }
+            fn page_lag(&mut self, seat: &str, text: &str, _: &str) -> Result<(), String> { self.lines.push((seat.to_owned(), text.to_owned())); Ok(()) }
+            fn sleep(&mut self, _: u64) {}
+            front_process!(none);
+        }
+        let root = test_dir();
+        let s = watched(&root);
+        let mut host = Presses { inner: PrebuildHost::new(SETTLED), ended: false, submits: 0, lines: Vec::new() };
+        let said = run_tick(&s, &mut host, NOW).expect("a hold");
+        assert!(said.contains("pre-building"), "{said}");
+        assert_eq!((host.submits, host.lines.len(), host.inner.submits().len()), (1, 0, 1), "started beside the build, nothing waited on");
+        assert!(!host.inner.swapped_or_waited());
+        host.ended = true;
+        for at in [NOW + 300, NOW + 600] { run_tick(&s, &mut host, at).expect("a hold"); }
+        let told: Vec<_> = host.lines.iter().filter(|(_, text)| text.contains("console button")).collect();
+        assert_eq!((host.submits, told.len()), (1, 1), "{:?}", host.lines);
+        let (seat, text) = told[0];
+        println!("LINE to {seat}: {text}");
+        assert!(seat == "fleet-demotb-claude" && text.contains("PRESS resting | Resume |") && text.contains(short(SETTLED)), "{text}");
+        assert!(status(&s, NOW).unwrap()["presses"][SETTLED]["said"].as_str().is_some_and(|w| w.starts_with("red: PRESS resting")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// What took a release back is on disk before live moves: the units that breached, and none when only the front did.
     /// fabd-node reads it to leave fabd on a release taken back for another fault than fabd's.
     #[test]
@@ -5251,7 +5450,7 @@ mod tests {
         let mut host = PrebuildHost::new(SETTLED);
         let said = run_tick(&s, &mut host, NOW + 1200);
         assert_eq!(host.added(), vec![SETTLED.to_owned()], "{said:?}");
-        let pick = &status(&s).unwrap()["last_follow_decision"];
+        let pick = &status(&s, NOW).unwrap()["last_follow_decision"];
         assert_eq!(pick["trigger"]["kind"], "ordinary");
         assert_eq!(pick["prebuild_selected"], true);
         assert_eq!(pick["candidate"], SETTLED);
@@ -5279,7 +5478,7 @@ mod tests {
             let mut late = PrebuildHost { tip: TIP, undone: Some(SETTLED), ..PrebuildHost::new(settled) };
             run_tick(&s, &mut late, NOW + 1200).expect_err("fixture publishes no artifacts");
             assert_eq!(late.added(), [TIP]);
-            let pick = &status(&s).unwrap()["last_follow_decision"];
+            let pick = &status(&s, NOW).unwrap()["last_follow_decision"];
             assert_eq!(pick["prebuild_selected"], false);
             assert_eq!(pick["prebuild"]["sha"], SETTLED);
             assert_eq!(pick["candidate"], TIP);
@@ -5298,7 +5497,7 @@ mod tests {
             assert!(host.added().is_empty());
             run_tick(&s, &mut host, NOW + 1200).expect_err("fixture publishes no artifacts");
             assert_eq!(host.added(), [TIP]);
-            let pick = &status(&s).unwrap()["last_follow_decision"];
+            let pick = &status(&s, NOW).unwrap()["last_follow_decision"];
             assert_eq!(pick["prebuild_selected"], true);
             assert_eq!(pick["prebuild"]["sha"], TIP);
             assert_eq!(pick["candidate"], TIP);
@@ -5409,6 +5608,18 @@ mod tests {
         ask(Some(&bad), Some(&cure)).expect("recorded");
         let rows = standing(&s);
         assert!(refuses(&rows, &mut host, &repo, &last).is_none() && refuses(&rows, &mut host, &repo, &gone).is_some());
+        // A cure that is named later goes into the row that waits for one, also by a commit that the bad landing brought.
+        let named = |bad: &str| release_follow_rows::name_cure(&s, &mut RealGit, bad, &cure, "a-reader", NOW).unwrap();
+        assert_eq!(named(&bad), None, "no row waits");
+        git_(&["reset", "-q", "--hard", &good]);
+        git_(&["checkout", "-q", "-b", "lane"]);
+        let part = commit("a part of a lane");
+        git_(&["checkout", "-q", "-"]);
+        git_(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "-q", "--no-ff", "-m", "land lane/x\n\nLand-Record: {}", "lane"]);
+        let brought = git_(&["rev-parse", "HEAD"]);
+        ask(Some(&brought), None).expect("recorded");
+        assert!(named(&later).is_none() && named(&part).is_some_and(|row| row.contains(&format!("{} without {}", short(&brought), short(&cure)))));
+        drop_row(&s, &brought[..12], "a-seat", "done", NOW).unwrap();
         // At its end the row lapses and says so, once.
         // A row whose end let go in the pass that said so gave its asker no time: he hears of it a quarter of its life ahead.
         let mut look = |now: u64| {
@@ -5587,7 +5798,7 @@ mod tests {
             "finished pre-build must never call fab job wait: {:?}",
             host.inner.calls
         );
-        let pick = &status(&s).unwrap()["last_follow_decision"];
+        let pick = &status(&s, NOW).unwrap()["last_follow_decision"];
         assert_eq!(pick["prebuild_selected"], true);
         assert_eq!(pick["candidate"], TIP);
         let _ = std::fs::remove_dir_all(&root);
@@ -6014,7 +6225,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
             assert!(cancel_idx < submit_idx, "cancel ({cancel_idx}) must run before break-glass build submit ({submit_idx}): {:?}", tick2.inner.calls);
             assert_eq!(tick2.inner.added(), vec![TIP.to_owned()], "{said2}");
             assert!(load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.is_none(), "stale prebuild must be cleared");
-            let pick = &status(&s).unwrap()["last_follow_decision"];
+            let pick = &status(&s, NOW).unwrap()["last_follow_decision"];
             assert_eq!(pick["prebuild_selected"], false);
             assert_eq!(pick["prebuild"]["sha"], SETTLED);
             assert_eq!(pick["trigger"]["kind"], "break_glass");
@@ -6056,7 +6267,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
         );
         assert!(said2.contains("pre-built during the watch on"), "{said2}");
         assert!(load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.is_none());
-        let pick = &status(&s).unwrap()["last_follow_decision"];
+        let pick = &status(&s, NOW).unwrap()["last_follow_decision"];
         assert_eq!(pick["prebuild_selected"], true);
         assert_eq!(pick["candidate"], SETTLED);
         let _ = std::fs::remove_dir_all(&root);
@@ -6237,6 +6448,110 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
             assert_eq!(said.contains("no red; 1 test without an answer at this head"), takes == LISTED, "{said}");
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// danger: release: a held main is built, staged and played once in the time, and nothing live moves for it.
+    #[test]
+    fn a_held_main_is_rehearsed_once_in_the_time() {
+        const NEXT: &str = "8f1c5d5fb1d7dbf0ceec1008f901187da4bde7ab";
+        struct HeldHost { inner: PrebuildHost, main: &'static str, units: Vec<Vec<String>>, staged: Vec<String> }
+        impl Host for HeldHost {
+            fn run(&mut self, argv: &[String], cwd: &Path) -> (i32, String) {
+                let first = argv.first().map_or("", String::as_str);
+                if first == "systemd-run" {
+                    self.units.push(argv.to_vec());
+                    return (0, String::new());
+                }
+                // The staging run of the first commit goes on; the measurement ends at once.
+                if argv.iter().any(|a| a == "is-active") {
+                    let on = argv.iter().any(|a| a.contains(release_follow_proof::UNIT)) && self.units.iter().flatten().any(|a| a.ends_with(release_follow_proof::UNIT));
+                    return if on { (0, "active\n".to_owned()) } else { (3, "inactive\n".to_owned()) };
+                }
+                if first == "env" && argv.iter().any(|a| a.starts_with("FAB_ARTIFACT_DIR")) {
+                    for name in ["fleetd", "fabd", "fab-gate-mint", "fleet-land"] {
+                        let path = cwd.join(".fab-artifacts").join(JOB).join("out").join(name);
+                        write_file(&path, "x");
+                        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+                    }
+                    return (0, format!("fab: artifacts in .fab-artifacts/{JOB}\n"));
+                }
+                if argv.get(1).is_some_and(|w| w == "scripts/stage-fleetd") {
+                    let rel = PathBuf::from(argv.last().expect("a release"));
+                    write_file(&rel.join("bin/fleetd"), "x");
+                    write_file(&rel.join("lander/release-cost-live"), "x");
+                    self.staged.push(rel.file_name().unwrap().to_string_lossy().into_owned());
+                    return (0, String::new());
+                }
+                if argv.iter().any(|a| a == "origin/main") && !argv.iter().any(|a| a == "fetch") { return (0, format!("{}\n", self.main)); }
+                if argv.iter().any(|a| a == "--first-parent") && !argv.iter().any(|a| a == "--count") { return (0, format!("{}\n", self.main)); }
+                self.inner.run(argv, cwd)
+            }
+            fn sleep(&mut self, _: u64) {}
+            front_process!(inner);
+        }
+        let root = test_dir();
+        let s = ReleaseFollowerSettings { hold_rehearsal_s: 7200, cost_cleanroom: true, ..watched(&root) };
+        write_file(&s.estate_root.join("not-without/row.json"), &serde_json::json!({"bad": OLD, "cure": null, "actor": "a", "reason": "stay", "at": NOW, "until": NOW + 86_400}).to_string());
+        let mut host = HeldHost { inner: PrebuildHost::new(TIP), main: TIP, units: Vec::new(), staged: Vec::new() };
+        for (after, main, staged) in [(0, TIP, vec![TIP]), (TICK_S, NEXT, vec![TIP]), (7199, NEXT, vec![TIP]), (7200, NEXT, vec![TIP, NEXT])] {
+            host.main = main;
+            let said = run_tick(&s, &mut host, NOW + after).unwrap_or_else(|e| e);
+            assert_eq!(host.staged, staged, "{after} s: {said}");
+            assert_eq!(front_live_sha(&s).as_deref(), Ok(LIVE), "{said}");
+        }
+        let started = |unit: &str| host.units.iter().filter(|a| a.contains(&format!("--unit={unit}"))).count();
+        assert_eq!((started(crate::release_follow_cost::UNIT), started(release_follow_proof::UNIT)), (2, 1), "the run of the first is still awaited: {:?}", host.units);
+        assert!(!host.inner.calls.iter().any(|a| a.iter().any(|w| w == "scripts/front-swap") || a.get(2).is_some_and(|w| w == "wait" || w == "cancel")), "{:?}", host.inner.calls);
+        assert!(load_state(&s.estate_root.join("follow-state.json")).unwrap().release_proof.starts.is_empty(), "the live release's own proofs are not spent");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_status_line_names_the_rehearsal_of_a_hold_and_no_stale_one() {
+        let root = test_dir();
+        let s = ReleaseFollowerSettings { hold_rehearsal_s: 7200, ..watched(&root) };
+        write_file(&s.estate_root.join("not-without/row.json"), &serde_json::json!({"bad": OLD, "cure": null, "actor": "a", "reason": "stay", "at": NOW, "until": NOW + 86_400}).to_string());
+        let place = |at: u64| save_state(&s.estate_root.join("follow-state.json"), &FollowState {
+            rehearsal: Some(Rehearsal { sha: TIP.to_owned(), beside: LIVE.to_owned(), at, staged: true }), ..FollowState::default() }).expect("seed state");
+        let says = |at: u64| status(&s, at).expect("status")["says"].as_str().unwrap_or_default().to_owned();
+        place(NOW - 45);
+        let fresh = says(NOW);
+        assert!(fresh.contains(&format!("rehearsing {} beside {}", short(TIP), short(LIVE))), "{fresh}");
+        assert!(fresh.contains("started") && fresh.contains("45s ago") && fresh.contains("staged"), "{fresh}");
+        assert!(fresh.contains("proof not started"), "{fresh}");
+        // The word the owner reads before he moves the switch: the record's own end, never the state's `settled`, which
+        // stands for a pass, a red and no result alike.
+        let record = s.estate_root.join(release_follow_proof::RECORD);
+        let proofing = |started: u64, settled: bool| release_follow_proof::ReleaseProof { release: TIP.to_owned(), started, settled, ..Default::default() };
+        let settled = |proof: release_follow_proof::ReleaseProof| save_state(&s.estate_root.join("follow-state.json"), &FollowState {
+            rehearsal: Some(Rehearsal { sha: TIP.to_owned(), beside: LIVE.to_owned(), at: NOW - 45, staged: true }), release_proof: proof, ..FollowState::default() }).expect("seed state");
+        let line = |started: u64, rows: &[(&'static str, u64)]| {
+            settled(proofing(started, false));
+            let body: String = rows.iter().map(|(end, at)| serde_json::json!({"release": TIP, "at": at, "exit": 1, "job": "job_abc123", "end": end}).to_string() + "\n").collect();
+            std::fs::write(&record, body).unwrap();
+            says(NOW)
+        };
+        // Settled stands for a pass, a red and no result alike, so each of the four has to read differently.
+        assert!(line(NOW - 30, &[("pass", NOW - 30)]).contains("proof pass (job_abc123)"), "{}", says(NOW));
+        assert!(line(NOW - 30, &[("red", NOW - 30)]).contains("proof red (job_abc123)"), "{}", says(NOW));
+        assert!(line(NOW - 30, &[("none", NOW - 30)]).contains("proof none (job_abc123)"), "{}", says(NOW));
+        // A "none" proof is retried once: during that retry the first run's row is still in the record, and reading it
+        // names the dead run while the retry is live. The line reads from the run the state names.
+        assert!(line(NOW - 10, &[("none", NOW - 30)]).contains("proof running"), "the retry names the dead run: {}", says(NOW));
+        assert!(line(NOW - 10, &[("none", NOW - 30), ("red", NOW - 5)]).contains("proof red (job_abc123)"), "the retry's own row: {}", says(NOW));
+        std::fs::remove_file(&record).unwrap();
+        settled(proofing(NOW - 30, false));
+        assert!(says(NOW).contains("proof running"), "{}", says(NOW));
+        settled(proofing(NOW - 30, true));
+        assert!(says(NOW).contains("proof left no result"), "{}", says(NOW));
+        place(NOW - 7200);
+        assert!(says(NOW).contains("started"), "the last second of the time is still the rehearsal");
+        place(NOW - 7201);
+        assert!(!says(NOW).contains("rehearsing"), "an older rehearsal names nothing: {}", says(NOW));
+        std::fs::remove_dir_all(s.estate_root.join("not-without")).unwrap();
+        place(NOW - 45);
+        assert!(!says(NOW).contains("rehearsing"), "no row holds the switch: {}", says(NOW));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// danger: release: what its own tests found broken goes to everybody.
@@ -6437,8 +6752,8 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
                 1_798_000_300_000,
                 vec![
                     Event::Landed(Landed { chosen: vec![t2.clone(), t1.clone()], ..Landed::plain(ChangeId("lane/compact".into()), "b".into(), place('2', '1'), 1_798_000_250_000) }),
-                    Event::Answered(Proof { check: Check::Test(t1.clone()), place: place('2', '1'), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j2".into(), started_ms: 1_798_000_300_000, ended_ms: 1_798_000_300_100, core_ms: 10 }),
-                    Event::Answered(Proof { check: Check::Test(t2.clone()), place: place('2', '1'), answer: Answer::Passed, inputs: Some("d2".into()), runner: "box".into(), job: "j2".into(), started_ms: 1_798_000_300_000, ended_ms: 1_798_000_300_100, core_ms: 10 }),
+                    Event::Answered(Proof { check: Check::Test(t1.clone()), place: place('2', '1'), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j2".into(), started_ms: 1_798_000_300_000, ended_ms: 1_798_000_300_100, core_ms: 10 , tests_ms: 0}),
+                    Event::Answered(Proof { check: Check::Test(t2.clone()), place: place('2', '1'), answer: Answer::Passed, inputs: Some("d2".into()), runner: "box".into(), job: "j2".into(), started_ms: 1_798_000_300_000, ended_ms: 1_798_000_300_100, core_ms: 10 , tests_ms: 0}),
                 ],
             )
             .unwrap();

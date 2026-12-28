@@ -34,23 +34,22 @@ pub(super) struct DiskOperands {
     pub(super) required: u64,
 }
 
-/// A p0 job's part of a full node (`JobEngine::weighed`): the cores in use it wins from the jobs there, and its share of the
-/// node's `cpus` by its weight, `mine`, against theirs together, `others`.
+/// A p0 job's part of a full node (`JobEngine::weighed`): the cores in use it wins from the jobs there, and its share of the node's
+/// `cpus` by its weight, `mine`, against theirs together, `others`. `tightest`: the most a p0 job or landing, it or one there,
+/// needs at least for each unit of its weight.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Weighed { pub(super) wins: f64, pub(super) share: f64, pub(super) cpus: f64, pub(super) mine: u64, pub(super) others: u64 }
+pub(super) struct Weighed { pub(super) tightest: f64, pub(super) wins: f64, pub(super) share: f64, pub(super) cpus: f64, pub(super) mine: u64, pub(super) others: u64 }
 
 impl JobEngine {
     /// The memory operands of `needs` on `node`; None when the node reported no RAM (live then admits on memory).
-    pub(super) fn mem_operands(&self, node: &NodeRecord, light: Option<&crate::light_node::Profile>, needs: &PlacementNeeds<'_>, booked_mem_gb: u64, booked_mem_resident: u64) -> Option<MemOperands> {
+    pub(super) fn mem_operands(&self, node: &NodeRecord, light: Option<&crate::light_node::Profile>, needs: &PlacementNeeds<'_>, booked: &booked_memory::BookedMemory) -> Option<MemOperands> {
         if node.memory_total_bytes == 0 && node.memory_available_bytes == 0 { return None; }
         let reserve_ram = node.reserve().effective().1;
         let slice_budget = node.memory_slice_max_bytes.or_else(|| {
             node_runner::memory_budget_bytes(node.memory_total_bytes, self.config.compute_memory_percent, reserve_ram)
         });
         let base_avail = if node.memory_available_bytes > 0 { node.memory_available_bytes } else { node.memory_total_bytes };
-        let booked_unheld = booked_mem_gb.saturating_mul(crate::BYTES_PER_GIB).saturating_sub(booked_mem_resident);
-        let effective_avail = if node.memory_available_bytes > 0 { base_avail.saturating_sub(booked_unheld) }
-            else { base_avail.saturating_sub(booked_mem_gb.saturating_mul(crate::BYTES_PER_GIB)) };
+        let effective_avail = base_avail.saturating_sub(booked.unheld(node));
         // A light node charges each job crate::light_node::charge (its known need, else job_memory_gb_max) and keeps its own
         // floor.
         let (need, floor) = match light {
@@ -62,18 +61,15 @@ impl JobEngine {
 
     /// The jobs on `node` that count for the next RAM tmp by the memory they have shown (`crate::job_tmp::Shown`).
     pub(super) fn shown_memory(&self, snap: &StoreSnapshot, node: &NodeRecord, now: u64) -> crate::job_tmp::Shown {
-        use crate::job_tmp::{Shown, DEFAULT_SHOWN_PCT, DEFAULT_SHOWN_S, SHOWN_PCT, SHOWN_S};
-        let n = |key: &str, default: u64| self.live_setting(snap, key).and_then(Value::as_u64).unwrap_or(default);
-        let (after_ms, pct) = (n(SHOWN_S, DEFAULT_SHOWN_S).saturating_mul(1000), n(SHOWN_PCT, DEFAULT_SHOWN_PCT));
-        if after_ms == 0 { return Shown::default(); }
+        use crate::job_tmp::{Shown, SHOWN_PCT, SHOWN_S};
         // fail-open-allow: a poisoned book knows no kind's peak; each job then counts its whole claim, as a young one does.
         let Ok(book) = self.scratch_book.lock() else { return Shown::default() };
         let hosts: Vec<&str> = snap.nodes.keys().map(String::as_str).collect();
         let peaks = self.live_job_ids(snap).iter(snap)
             .filter(|j| j.state == JobState::Running && j.assigned_host.as_deref() == Some(node.host.as_str()))
-            .filter(|j| j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).is_some_and(|a| a.started_ms > 0 && now.saturating_sub(a.started_ms) >= after_ms))
+            .filter(|j| j.current_attempt_id.as_ref().and_then(|a| snap.attempts.get(a)).is_some_and(|a| a.started_ms > 0 && now.saturating_sub(a.started_ms) >= SHOWN_S * 1000))
             .map(|j| (j.job_id.clone(), book.memory_peak_on(&Self::kind_key(j), &hosts).map_or(0, |(_, peak)| peak))).collect();
-        Shown { pct, peaks }
+        Shown { pct: SHOWN_PCT, peaks }
     }
 
     /// The hot-disk operands of `needs` (as `node` sees them, PlacementNeeds::on_host) on a node that reported its hot disk.
@@ -119,17 +115,19 @@ impl JobEngine {
         let now = now_ms();
         let apart = fixed_booking::live_fixed_booking_cpus(snap, node, now);
         let cpus = f64::from(node.total_cores.saturating_sub(Self::node_reserve_threads(node)).saturating_sub(apart));
-        let (mut used, mut others, mut read) = (0.0, 0u64, false);
+        let mine = self.cpu_share.weight(least, &CpuClaim::of_class("p0"));
+        let (mut used, mut others, mut read, mut tightest) = (0.0, 0u64, false, f64::from(least) / mine as f64);
         for job in self.live_job_ids(snap).iter(snap).filter(|j| j.assigned_host.as_deref() == Some(node.host.as_str()) && j.job_id != exclude_key && !idle_cap::bound_to_fixed_booking(snap, &node.host, j)) {
             if let Some(rate) = samples.get(&job.job_id).filter(|s| self.read_lately(s, now)).and_then(|s| grant_release::latest_rate(s)) {
                 used += rate.min(f64::from(job.allocated_cores));
                 read = true;
             }
-            others += self.cpu_share.weight(job.allocated_cores, &self.cpu_claim(snap, job, &policy));
+            let weight = self.cpu_share.weight(job.allocated_cores, &self.cpu_claim(snap, job, &policy));
+            others += weight;
+            if job.priority == "p0" || self.lands(job) { tightest = tightest.max(f64::from(job.min_cores.min(job.allocated_cores)) / weight as f64); }
         }
-        let mine = self.cpu_share.weight(least, &CpuClaim::of_class("p0"));
         let share = cpus * mine as f64 / (mine + others) as f64;
-        read.then(|| Weighed { wins: (used - (cpus - share)).max(0.0), share, cpus, mine, others })
+        read.then(|| Weighed { tightest, wins: (used - (cpus - share)).max(0.0), share, cpus, mine, others })
     }
 
     /// The CPUWeight credit node_loaded takes.

@@ -13,6 +13,8 @@ const QUIET_S: f64 = 7.0 * 86_400.0;
 const FIRST_SHOWN: usize = 12;
 const PROJECTS_SHOWN: usize = 10;
 const ROWS_A_PAGE: usize = 15;
+/// A row of "Who can take it" is four lines high on a phone, so fewer of them fill it.
+const TAKE_ROWS_A_PAGE: usize = 12;
 
 /// The open tasks a Work read holds, or `None` when neither `tasks` nor `rows` is an array.
 pub(crate) fn open_rows_opt(data: &PageData) -> Option<&[Value]> {
@@ -126,6 +128,10 @@ fn dead_parts_line(facts: &Map<String, Value>) -> String {
 
 fn moved(r: &Value) -> Option<f64> { fopt(r, "updated_at") }
 fn owner(r: &Value) -> &str { sv(r, "owner") }
+/// Beside the count of tasks nobody owns: one of them that somebody stopped on purpose is not free to take.
+fn free_note(rows: &[Value]) -> String {
+    match rows.iter().filter(|r| owner(r).is_empty() && task_stage(r) == "held").count() { 0 => "free to take".into(), n => format!("free to take, but {n} on hold") }
+}
 fn priority(r: &Value) -> &str { match sv(r, "priority") { "" => "none", p => p } }
 fn quiet(r: &Value, now: f64) -> bool { task_stage(r) == "building" && moved(r).is_some_and(|at| now - at > QUIET_S) }
 fn age_words(r: &Value, now: f64) -> String { moved(r).map_or_else(|| "age unknown".into(), |at| format!("{} ago", ago_words((now - at).max(0.0) as i64))) }
@@ -146,14 +152,16 @@ fn now_tab(rows: &[Value], door: Option<&str>, work_default: &str, health: &str)
     let undated = count(&|r| building(r) && moved(r).is_none());
     let unread = count(&|r| task_stage(r) == "unread");
     let abandoned = count(&|r| task_stage(r) == "abandoned");
+    let held = count(&|r| task_stage(r) == "held");
     let fact = |label, n, note: String, find: &str, warn| Fact { label, value: Some(n), note, href: format!("/work?tab=all&{find}"), warn };
+    let on_hold = (held > 0).then(|| fact("on hold", held, "somebody stopped them on purpose".into(), "state=held", false));
     let numbers = if health.is_empty() {
         facts(&[
             fact("being worked on", being_worked_on(rows) as u64, if unread > 0 { format!("of {} open; {unread} more whose state did not read", rows.len()) } else { format!("of {} open", rows.len()) }, "state=building", false),
             fact("quiet over 7 days", count(&|r| quiet(r, now)), if undated > 0 { format!("of those; {undated} more of unknown age") } else { "of those".into() }, "quiet=1", true),
             fact("abandoned", abandoned, "nobody has spoken for them lately".into(), "state=abandoned", true),
-            fact("nobody owns", count(&|r| owner(r).is_empty()), "free to take".into(), "owner=none", false),
-        ])
+            fact("nobody owns", count(&|r| owner(r).is_empty()), free_note(rows), "owner=none", false),
+        ].into_iter().chain(on_hold).collect::<Vec<_>>())
     } else {
         // The task-health line already states open and quiet counts from one function, so it stands in the
         // repeated tiles' place inside the top row rather than pushing the page down above it.
@@ -165,8 +173,8 @@ fn now_tab(rows: &[Value], door: Option<&str>, work_default: &str, health: &str)
         };
         let rest = facts(&[
             fact("being worked on", being_worked_on(rows) as u64, doing_note, "state=building", false),
-            fact("nobody owns", count(&|r| owner(r).is_empty()), "free to take".into(), "owner=none", false),
-        ]);
+            fact("nobody owns", count(&|r| owner(r).is_empty()), free_note(rows), "owner=none", false),
+        ].into_iter().chain(on_hold).collect::<Vec<_>>());
         rest.replacen(r#"<div class="facts">"#, &format!(r#"<div class="facts"><div class="fact health">{health}</div>"#), 1)
     };
     if rows.is_empty() { return format!(r#"{numbers}<p class="sub">No open task in any project.</p>"#); }
@@ -263,14 +271,26 @@ fn title_words(r: &Value) -> String {
     t
 }
 
+/// A held task's own words: until when beside its state, and who stopped it, why and what ends it in the opened row.
+fn hold_words(r: &Value) -> (String, String) {
+    let Some(held) = r.get("held").filter(|h| h.is_object()) else { return Default::default() };
+    let until = fopt(held, "until").map_or_else(String::new, |at| format!(" until {}", crate::outward::pacific(at)));
+    let by = match sv(held, "by") { "" => String::new(), by => format!(" (by {by})") };
+    let ends = match sv(held, "ends") { "" => String::new(), ends => format!(". What ends it: {ends}") };
+    let mut why = sv(held, "why").to_owned();
+    if let Some(first) = why.get_mut(..1) { first.make_ascii_uppercase(); }
+    (until, format!(r#"<p class="sub">{}</p>"#, esc(&format!("{why}{by}{ends}"))))
+}
+
 fn task_line(r: &Value, door: Option<&str>, now: f64, by_project: bool, _work_default: &str) -> String {
-    let title = title_words(r);
+    let title = match title_words(r) { t if t.is_empty() => "(no title written)".to_owned(), t => t };
     let project = if by_project { format!(r#"<td data-l="Project">{}</td>"#, esc(&ledger_of(r))) } else { String::new() };
     let who = match owner(r) { "" => "nobody yet", w => w };
     let verdict = [sopt(r, "verdict"), sopt(r, "successor").or_else(|| sopt(r, "continued_as"))].into_iter().flatten().collect::<Vec<_>>().join(", now ");
     let verdict = if verdict.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&verdict)) };
+    let (until, hold) = hold_words(r);
     format!(
-        r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary></details>{}{verdict}</td><td data-l="Who">{}</td>{project}<td data-l="State">{}</td><td data-l="Last touched">{}</td></tr>"#,
+        r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary>{hold}</details>{}{verdict}</td><td data-l="Who">{}</td>{project}<td data-l="State">{}{until}</td><td data-l="Last touched">{}</td></tr>"#,
         esc(sv(r, "id")), esc(&title), acts(r, door), esc(who), stage_word(task_stage(r)), esc(&age_words(r, now)),
     )
 }
@@ -363,11 +383,11 @@ fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
     if !plan.is_object() || sopt(plan, "state").is_some_and(|s| s != "ok") {
         return format!(r#"<p class="notice warn">Who can take a task did not read: {}.</p>"#, esc(sopt(plan, "why").unwrap_or("no reason was given")));
     }
-    // Only tasks still waiting to start belong here: building, in review, landed, and abandoned are not waiting.
-    let mut items: Vec<&Value> = arr_field(plan, "items").iter().filter(|r| !matches!(task_stage(r), "building" | "review" | "landed" | "abandoned")).collect();
+    // Only tasks still waiting to start belong here: building, in review, landed, on hold and abandoned are not waiting.
+    let mut items: Vec<&Value> = arr_field(plan, "items").iter().filter(|r| !matches!(task_stage(r), "building" | "review" | "landed" | "held" | "abandoned")).collect();
     if items.is_empty() { return r#"<p class="sub">No task is waiting to start.</p>"#.into(); }
     let ready = |r: &Value| !arr_field(r, "now").is_empty();
-    items.sort_by_key(|r| !ready(r));
+    items.sort_by_key(|r| (!ready(r), !owner(r).is_empty()));
     let can = items.iter().filter(|r| ready(r)).count();
     let lanes_read = plan.pointer("/resources/state").and_then(Value::as_str) == Some("ok");
     let lead = if lanes_read { format!(r#"<p class="lead"><b>{can}</b> of {} waiting tasks have a seat with a free lane in their own project now.{}</p>"#, items.len(),
@@ -379,17 +399,27 @@ fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
             n => format!(" {n} of them have a state that did not read."),
         }) }
         else { format!(r#"<p class="notice warn">The free lanes did not read: {}.</p>"#, esc(plan.pointer("/resources/why").and_then(Value::as_str).unwrap_or("no reason was given"))) };
+    // A free lane is not leave to take another agent's task, so a task that has one names it.
+    let lead = match items.iter().filter(|r| !owner(r).is_empty()).count() {
+        0 => lead,
+        n => format!(r#"{lead}<p class="sub">Already with an agent: {n}, named in the row. Another takes one only when that agent gives it up.</p>"#),
+    };
     // A reason every task shares is said once, not in every row.
     let shared = items.first().and_then(|r| sopt(r, "why")).filter(|why| items.len() > 1 && items.iter().all(|r| sopt(r, "why") == Some(*why)));
     let lead = shared.map_or_else(|| lead.clone(), |why| format!(r#"{lead}<p class="sub">Every one: {}</p>"#, esc(why)));
     let names = |r: &Value, key: &str| if lanes_read { plan_seats(r.get(key), key == "later") } else { "not read".to_owned() };
-    let later = |r: &Value| match arr_field(r, "later").len() { 0 => names(r, "later"), n => folded(&format!("{n} seat{}", if n == 1 { "" } else { "s" }), &names(r, "later")) };
-    let (page, nav) = row_window(&items, query, "page", "/work", ROWS_A_PAGE);
+    // The row says how many; which seats, past the first two, and who could later, are in the row opened.
+    let first = |r: &Value| match (lanes_read, arr_field(r, "now").len()) {
+        (true, n @ 3..) => format!("{} and {} more", arr_field(r, "now")[..2].iter().map(|s| esc(sv(s, "seat"))).collect::<Vec<_>>().join(", "), n - 2),
+        _ => names(r, "now"),
+    };
+    let opened = |r: &Value| format!("{}<p>Later: {}</p>", if lanes_read && arr_field(r, "now").len() > 2 { format!("<p>Free lane now: {}</p>", names(r, "now")) } else { String::new() }, names(r, "later"));
+    let (page, nav) = row_window(&items, query, "page", "/work", TAKE_ROWS_A_PAGE);
     let lines: String = page.iter().map(|r| format!(
-        r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary></details></td><td data-l="Project">{}</td><td data-l="Can start now" class="seats">{}</td><td data-l="Later">{}</td></tr>"#,
-        esc(sv(r, "id")), esc(&title_words(r)), esc(match sv(r, "project") { "" => "none named", p => p }), names(r, "now"), later(r),
+        r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary>{}</details></td><td data-l="Who has it">{}</td><td data-l="Project">{}</td><td data-l="Seats with a free lane" class="seats">{}</td></tr>"#,
+        esc(sv(r, "id")), esc(&title_words(r)), opened(r), esc(match owner(r) { "" => "nobody", o => o }), esc(match sv(r, "project") { "" => "none named", p => p }), first(r),
     )).collect();
-    format!(r#"{lead}<div class="scroll"><table class="cols labelled take"><thead><tr><th>What</th><th>Project</th><th>Can start now</th><th>Later</th></tr></thead><tbody>{lines}</tbody></table></div>{nav}"#)
+    format!(r#"{lead}<div class="scroll"><table class="cols labelled take"><thead><tr><th>What</th><th>Who has it</th><th>Project</th><th>Seats with a free lane</th></tr></thead><tbody>{lines}</tbody></table></div>{nav}"#)
 }
 
 fn plan_seats(v: Option<&Value>, later: bool) -> String {
@@ -511,7 +541,7 @@ mod dead_parts_line_tests {
         let now = 1_798_260_000.0;
         let row = json!({"id": "task/1", "kind": "task", "title": "t", "owner": "seat-a", "state": "open", "created": now - 3_600.0, "touched": now - 3_600.0, "project": "fleet"});
         let rows = [row.as_object().unwrap().clone()];
-        let snap = fleetd_tasks::health::snapshot_rows(rows.iter(), now, &[]);
+        let snap = fleetd_tasks::health::snapshot_rows(rows.iter(), now, &[], None);
         let expected_all = fleetd_tasks::health::line("all projects", &snap.all);
         let expected_fleet = fleetd_tasks::health::line("fleet", &snap.for_project("fleet"));
         let reader: crate::home_work::TaskHealth = std::sync::Arc::new(move || Ok(snap.clone()));

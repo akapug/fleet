@@ -146,6 +146,20 @@ pub trait Roster: Send + Sync {
     }
 }
 
+/// The member of a caller row that says the call is a press on the owner's own signed-in page. The front makes such a row
+/// itself, for the verbs it binds behind the page, whose door proves the session before any press reaches them. A row the
+/// front proves from a key is its typed identity (fleetd-front auth.rs `Identity`), which holds no such member, so no key,
+/// name, capability or word of a call can say it.
+const OWNER_PRESS: &str = "\u{0}owner-press";
+
+/// The caller row of a press on the owner's signed-in page, as `owner` with `capabilities`.
+pub fn owner_press(owner: &str, capabilities: &[&str]) -> Value {
+    json!({"principal_id": owner, "name": owner, "capabilities": capabilities, OWNER_PRESS: true})
+}
+
+/// Whether `caller` is a press on the owner's signed-in page ([`owner_press`]).
+pub fn is_owner_press(caller: &Value) -> bool { caller.get(OWNER_PRESS) == Some(&Value::Bool(true)) }
+
 /// One call, as its duty sees it: the request without its transport members (`auth`, `pages`, `attempt`), the
 /// caller the proof named, who the fleet knows by name, and when the caller stops waiting.
 pub struct Call<'a> {

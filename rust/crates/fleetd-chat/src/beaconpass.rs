@@ -279,7 +279,7 @@ impl Parts {
         self.rows.iter().filter(|p| !p.name.contains('.')).fold((0.0, 0.0), |(c, w), p| (c + p.cpu_ms, w + p.wall_ms))
     }
 
-    /// The one line a bones event carries (`bones.event_data_chars` cuts an event at 160): the pass's CPU and wall, its
+    /// The one line a bones event carries (its data is cut at 160 chars on the line): the pass's CPU and wall, its
     /// costliest part and its costliest inner part. The whole table is [Parts::publish]'s file.
     pub fn headline(&self) -> Value {
         let tenth = |v: f64| (v * 10.0).round() / 10.0;
@@ -546,7 +546,10 @@ impl Beacons {
     }
 
     fn lead_for(&self, seat: &str) -> Option<String> {
-        let lead = self.seats.project_lead(&self.project_of(seat)?).ok().flatten()?;
+        // Substitute only for pages. guest_row checks the authored lead before starting a guest.
+        let project = self.project_of(seat)?;
+        let lead = self.seats.project_lead(&project).ok().flatten()?;
+        let lead = fleetd_seats::team::instead(self.store.fleet_global(), &project, lead, now_epoch());
         (lead != seat).then_some(lead)
     }
 
@@ -556,7 +559,7 @@ impl Beacons {
         let mut alarms: BTreeSet<String> = rows.iter().filter(|(_, r)| edge(r)).map(|(s, _)| s.clone()).collect();
         alarms.extend(carried.keys().map(|s| (*s).to_owned()));
         let working: BTreeSet<&String> = rows.iter().filter(|(_, r)| matches!(field(r, "verdict"), "covered" | "BUSY")).map(|(s, _)| s).collect();
-        let after = self.settings.number("beacons.lead_after_samples");
+        let after = crate::attendance::LEAD_AFTER_SAMPLES;
         let mut out = Vec::new();
         for seat in &alarms {
             let count = carried.get(seat.as_str()).and_then(|a| num(a.get("samples"))).filter(|c| *c != 0.0)
@@ -564,8 +567,7 @@ impl Beacons {
             if working.contains(seat) || count < after {
                 continue;
             }
-            let Some(project) = self.project_of(seat) else { continue };
-            let Ok(Some(lead)) = self.seats.project_lead(&project) else { continue };
+            let Some(lead) = self.lead_for(seat) else { continue };
             if !alarms.contains(&lead) && !working.contains(&lead) {
                 out.push(lead);
             }
@@ -645,6 +647,7 @@ impl Beacons {
     fn record_stops(&self, rep: &Map<String, Value>) -> Vec<String> {
         let (global, now) = (&self.store.global_dir, now_epoch());
         let mut recorded = Vec::new();
+        let mut ended_seats: BTreeSet<(String, String)> = BTreeSet::new();
         for row in rep.get("seats").and_then(Value::as_array).into_iter().flatten() {
             let seat = field(row, "seat");
             if seat.is_empty() {
@@ -654,20 +657,111 @@ impl Beacons {
                 registry::clear_stopped(global, seat);
                 continue;
             }
+            // A retired seat is an end at once, whatever its beacon reads; a restart asked and still promised is not one.
+            let record = self.seats.record(seat);
+            let retired = truthy(record.get("retired"));
+            let restart_pending = crate::look::restarting(&self.store, seat);
             let ended = |k: &str| row.get(k).and_then(Value::as_array).filter(|a| !a.is_empty()).cloned();
             let ends: Vec<String> = ended("expired").or_else(|| ended("terminal")).unwrap_or_default().iter().map(|i| field(i, "cause").to_owned()).collect();
             let died = field(row, "verdict") == "WAKING" && !ends.is_empty() && !ends.iter().any(|c| registry::ONCE_HOWS.contains(&c.as_str()));
-            if field(row, "verdict") != "DEAF" && !died {
+            let deaf = field(row, "verdict") == "DEAF" || died;
+            // A reading proves the seat's program GONE only when the census read `agent` false (never null: an unknown
+            // reading proves nothing) — or the seat is retired on purpose.
+            let gone = row.get("agent").and_then(Value::as_bool) == Some(false);
+            // This reading's proof about the program: retired or agent false is GONE (stamps gone_at), agent true is
+            // ALIVE (removes a stale gone_at), agent null is UNKNOWN (leaves gone_at as it is).
+            let agent_proof = if retired { Some(false) } else { row.get("agent").and_then(Value::as_bool) };
+            if deaf {
+                let why = row.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("no live beacon");
+                let how = row.get("terminal").and_then(Value::as_array).into_iter().flatten().map(|i| field(i, "cause"))
+                    .find(|c| registry::STOPPED_HOWS.contains(c)).unwrap_or("unknown");
+                if registry::record_stopped(global, seat, 0, how, Some(why), Some("census"), &judged_waits(row), now, agent_proof).is_ok() {
+                    recorded.push(seat.to_owned());
+                }
+            } else if agent_proof == Some(true) {
+                if let Some(mut held) = registry::stopped(global, seat, now) {
+                    if held.as_object_mut().is_some_and(|m| m.remove("gone_at").is_some()) {
+                        let _ = crate::store::atomic_write(&registry::stopped_path(global, seat), &serde_json::to_vec(&held).unwrap_or_default());
+                    }
+                }
+            }
+            if restart_pending {
                 continue;
             }
-            let why = row.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("no live beacon");
-            let how = row.get("terminal").and_then(Value::as_array).into_iter().flatten().map(|i| field(i, "cause"))
-                .find(|c| registry::STOPPED_HOWS.contains(c)).unwrap_or("unknown");
-            if registry::record_stopped(global, seat, 0, how, Some(why), Some("census"), &judged_waits(row), now).is_ok() {
-                recorded.push(seat.to_owned());
+            // DEAF alone is not an end: a seat whose program is still ALIVE (the census read `agent` true) has no live
+            // beacon this pass and may answer any moment, so live work is never reassigned on a deaf spell. Only a
+            // program PROVEN GONE (the census read `agent` false) or a seat retired on purpose is an end.
+            if !gone && !retired {
+                continue;
             }
+            let retired_at = record.get("retired_at").and_then(Value::as_f64);
+            if !retired {
+                let Some(s) = registry::stopped(global, seat, now) else {
+                    continue;
+                };
+                let Some(t) = s.get("gone_at").and_then(Value::as_f64) else {
+                    continue;
+                };
+                if now - t < registry::ENDED_AFTER_S {
+                    continue;
+                }
+            }
+            // The stamp the notice is keyed to: the seat's own retired stamp when its record holds one, else the seat's
+            // own name. Neither moves while the seat stays ended, so one end speaks once. `now` never keys a notice, and
+            // neither does a stopped record's `at`: the record expires after STOPPED_TTL_S and is written again at a
+            // new `at`, which would speak again every TTL.
+            let stamp = retired_at.map(|t| format!("ended:{}", t as i64)).unwrap_or_else(|| format!("ended:{seat}"));
+            ended_seats.insert((seat.to_owned(), stamp));
+        }
+        if !ended_seats.is_empty() {
+            self.tell_ended(&ended_seats);
         }
         recorded
+    }
+
+    /// One notice per asker of an ended seat: every open [ACT] row it still owes that asker, in ONE keyed notice naming
+    /// the count, so an asker of a seat with no program and no start pending stops waiting on an answer nobody can give.
+    /// [`crate::ackop::tell_ask_state`] keys the row to (ask, transition, by, stamp), and the stamp is a record that does
+    /// not move while the seat stays ended, so a later pass of the same end writes nothing.
+    fn tell_ended(&self, ended: &BTreeSet<(String, String)>) {
+        let pending = crate::pending::Pending { store: &self.store, settings: &self.settings };
+        for (seat, stamp) in ended {
+            let Ok(asks) = pending.open_asks(seat) else { continue };
+            // (asker) -> (how many open [ACT] rows it owes this seat, one of their ids)
+            let mut owed: BTreeMap<String, (usize, String)> = BTreeMap::new();
+            for ask in &asks {
+                if !ask.act {
+                    continue;
+                }
+                let held = owed.entry(ask.from.clone()).or_insert((0, String::new()));
+                held.0 += 1;
+                if held.1.is_empty() {
+                    held.1 = ask.id.clone();
+                }
+            }
+            for (asker, (count, ask_id)) in owed {
+                let plural = count != 1;
+                let reason = format!(
+                    "{seat} has ended; give its {} open {} to somebody else or withdraw {}",
+                    count,
+                    if plural { "asks" } else { "ask" },
+                    if plural { "them" } else { "it" }
+                );
+                let _ = crate::ackop::tell_ask_state(
+                    &self.store,
+                    &crate::ackop::AskStateChange {
+                        ask_id: &ask_id,
+                        asker: &asker,
+                        from_state: "open",
+                        to_state: "nobody there",
+                        by: "fleet",
+                        reason: &reason,
+                        key_detail: Some(stamp),
+                    },
+                    self.plane.as_deref(),
+                );
+            }
+        }
     }
 
     fn post_pane_unread(&self, rep: &Map<String, Value>) -> Result<Vec<String>, String> {
@@ -690,8 +784,7 @@ impl Beacons {
             if said.get(seat).and_then(Value::as_str) == Some(mark.as_str()) {
                 continue;
             }
-            let lead = self.project_of(seat).and_then(|p| self.seats.project_lead(&p).ok().flatten());
-            let mention = lead.filter(|l| l != seat).map(|l| format!("@{l} ")).unwrap_or_default();
+            let mention = self.lead_for(seat).map(|l| format!("@{l} ")).unwrap_or_default();
             let what = match num(unread.get("at")) {
                 Some(at) => format!("a wake (row {mark}) was typed into its pane {} ago, past beacons.pane_answer_s", age(now - at)),
                 None => "its pane-wake ledger did not read".to_owned(),
@@ -879,16 +972,15 @@ impl Beacons {
             let arm = own_arm(&self.settings, &side.record(seat).unwrap_or_default(), seat);
             // What a working seat lacks: a follower lives through its turns, so one gone for beacons.rearm_grace_s is owed its
             // re-arm. A one-shot's wait ended by ringing it into this turn, and its turn end arms the next: nothing is owed.
-            let grace = self.settings.number("beacons.rearm_grace_s");
+            let grace = crate::beacons::REARM_GRACE_S;
             if verdict == "BUSY" && !(arm.warm && num(img.get("since")).is_some_and(|at| now - at >= grace)) {
                 continue;
             }
             let line = if registered {
                 format!("[fleet] {}", reconcile_line(seat, &judged_waits(row), &arm.said()))
             } else {
-                // A follower is named by its whole tool call: a seat told the command alone ran it in a shell that ended seconds
-                // later.
-                nag_line(seat, false, false, &if arm.warm { format!("{}, as this tool call and not in a shell,", arm.call) } else { arm.said() })
+                let shell = ", as this tool call and not in a shell,";
+                nag_line(seat, false, false, &if arm.warm { format!("{}{shell}", arm.said()) } else { arm.said() })
             };
             let still_owed = || !self.armed(seat);
             let (row_offer, room) = match offer.as_ref() {
@@ -914,8 +1006,8 @@ impl Beacons {
     }
 
     fn rearm_asked(&self, seat: &str, side: &dyn PaneSide, warm: bool) -> (bool, String) {
-        if side.setting("beacons.pass_enabled").as_bool() != Some(true) {
-            return (true, "the beacon keeper is off (beacons.pass_enabled), so nothing was typed".into());
+        if !crate::attendance::PASS_ENABLED {
+            return (true, "the beacon keeper is off, so nothing was typed".into());
         }
         let mut rep = self.census(Some(&[seat.to_owned()]));
         let attendance = Attendance::new(self.store.clone(), self.settings.clone()).off_clock();

@@ -6,14 +6,29 @@ use std::path::Path;
 
 const STAND_IN_HOPS: usize = 2;
 
+/// Each project's lead comes after the seat that stands in for it now ([`crate::standin`]): this is who is told. Who MAY do
+/// what a lead may is [`authority`].
 pub fn candidates(global: &Path, chat_dir: Option<&Path>, record: &Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>, now: f64) -> Vec<String> {
+    order(global, chat_dir, record, setting, now, &|project, lead| {
+        let first = crate::team::instead(global, project, lead.clone(), now);
+        vec![first, lead]
+    })
+}
+
+/// [`candidates`] without the seats that stand in for a lead: who may do what a lead may.
+pub fn authority(global: &Path, chat_dir: Option<&Path>, record: &Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>, now: f64) -> Vec<String> {
+    order(global, chat_dir, record, setting, now, &|_, lead| vec![lead])
+}
+
+fn order(global: &Path, chat_dir: Option<&Path>, record: &Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>, now: f64, of: &dyn Fn(&str, String) -> Vec<String>) -> Vec<String> {
     let text = |key: &str| setting(key).and_then(|v| v.as_str().map(|s| s.trim().to_owned())).filter(|s| !s.is_empty());
     let room = record.get("room").and_then(Value::as_str).filter(|r| !r.is_empty());
     let room_project = room.and_then(|r| crate::duty::project_key_from_global(global, r).ok().flatten());
     let project_leads = [room_project, text("proxywatch.outbox_lead_project")]
         .into_iter()
         .flatten()
-        .filter_map(|project| crate::duty::project_lead(global, &project).ok().flatten().filter(|lead| !lead.is_empty()));
+        .filter_map(|project| crate::duty::project_lead(global, &project).ok().flatten().filter(|lead| !lead.is_empty()).map(|lead| of(&project, lead)))
+        .flatten();
     let roster = chat_dir.and_then(|dir| record::read_roster_view(dir, now as i64).ok());
     let mut out: Vec<String> = Vec::new();
     for name in project_leads.chain(text("seats.integrator_seat")) {

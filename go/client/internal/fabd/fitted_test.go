@@ -40,6 +40,15 @@ func TestQuietPlacementReachesOnlyAFabdNamingTheFeature(t *testing.T) {
 	}
 }
 
+func TestOldFabdKeepsSpeedFloorWithoutItsSource(t *testing.T) {
+	placement := map[string]any{"min_core_speed_milli": 500, "min_core_speed_source": "project"}
+	req := proto.Request{Op: "job.submit", Fields: map[string]any{"placement": placement}}
+	got := fitted(req, map[string]any{"features": []any{PlacementQuiet}}).Fields["placement"].(map[string]any)
+	if _, sent := got["min_core_speed_source"]; sent || got["min_core_speed_milli"] != 500 || placement["min_core_speed_source"] != "project" {
+		t.Fatalf("old fabd got %v; original placement now %v", got, placement)
+	}
+}
+
 func TestExpectSpeedsReachOnlyAFabdNamingTheFeature(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

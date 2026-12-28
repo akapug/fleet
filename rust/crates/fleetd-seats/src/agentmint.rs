@@ -43,6 +43,11 @@ pub struct Knobs {
     pub key_bytes: u64,
 }
 
+/// Maximum HTTP reply body size in bytes read from the agentmint RPC endpoint.
+const AGENTMINT_REPLY_MAX_BYTES: usize = 65_536;
+/// Maximum size in bytes of a seat MCP key file.
+const MCP_KEY_BYTES: u64 = 8192;
+
 impl Knobs {
     pub fn read(setting: Setting<'_>) -> Result<Knobs, String> {
         let flag = |key: &str| setting(key)?.as_bool().ok_or_else(|| format!("{key} is not true or false"));
@@ -63,9 +68,9 @@ impl Knobs {
             scope: words("agentmint.scope")?,
             cli_preference: words("agentmint.cli_preference")?,
             key_file: text("agentmint.key_file")?,
-            timeout_s: number("agentmint.http_timeout_s")?,
-            reply_max_bytes: number("agentmint.reply_max_bytes")? as usize,
-            key_bytes: number("mcp.key_bytes")? as u64,
+            timeout_s: 15.0,
+            reply_max_bytes: AGENTMINT_REPLY_MAX_BYTES,
+            key_bytes: MCP_KEY_BYTES,
         })
     }
 
@@ -188,7 +193,7 @@ fn curl_line(config: &mut String, name: &str, value: &str) {
 }
 
 /// POST `body` to `url` with the bearer `key` -> (status, reply). curl -q (no .curlrc), the whole request in its config on
-/// stdin, so the key is never on argv; no redirect is followed. The reply is bounded by agentmint.reply_max_bytes.
+/// stdin, so the key is never on argv; no redirect is followed. The reply is bounded by `AGENTMINT_REPLY_MAX_BYTES`.
 fn post(knobs: &Knobs, key: &str, body: &str) -> Result<(u16, Vec<u8>), String> {
     check_url(&knobs.rpc_url)?;
     let mut config = String::new();
@@ -212,7 +217,7 @@ fn post(knobs: &Knobs, key: &str, body: &str) -> Result<(u16, Vec<u8>), String> 
         code => return Err(format!("curl exit {}: {}", code.map_or("signal".to_owned(), |c| c.to_string()), redact(got.err_text().lines().next().unwrap_or("").trim()))),
     }
     let mut raw = got.out;
-    if raw.len() > knobs.reply_max_bytes + 4 { return Err("the reply is larger than agentmint.reply_max_bytes".to_owned()); }
+    if raw.len() > knobs.reply_max_bytes + 4 { return Err(format!("the reply is larger than {} bytes", knobs.reply_max_bytes)); }
     let cut = raw.iter().rposition(|b| *b == b'\n').ok_or("the reply carries no status")?;
     let status = std::str::from_utf8(&raw[cut + 1..]).ok().and_then(|s| s.trim().parse().ok()).ok_or("the reply carries no status")?;
     raw.truncate(cut);

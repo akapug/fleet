@@ -183,7 +183,7 @@ fn take_cursor_lock(store: &ChatStore, name: &str, cutoff: Option<Instant>) -> R
     }
     let settings = store.settings();
     let shared = Instant::now() + fleetd_infra::time::safe_duration_secs(settings.number("chat.shared_lock_wait_s").max(0.0));
-    let poll = Duration::from_millis(settings.int("chat.lock_poll_ms").max(1) as u64);
+    let poll = crate::settings::LOCK_POLL;
     let deadline = cutoff.map_or(shared, |at| at.min(shared));
     cursor::check_cutoff(cutoff)?;
     let guard = LockGuard::exclusive_until(&path, deadline, poll)?;
@@ -346,7 +346,8 @@ pub(crate) fn cursor_write_allowed(store: &ChatStore, room: &str, seat: &str, se
     let (old_pos, new_pos) = (cursor::position(&old), cursor::position(next));
     if let Some(st) = fs::symlink_metadata(store.room_path(room)).ok().filter(|st| st.file_type().is_file()) {
         let live = (Some(st.dev()), Some(st.ino()));
-        if cursor::behind(old_pos, new_pos) && (old_pos.0, old_pos.1) == live
+        // A park gives way to a place that was read, and to the reset that ends it: held to its offset, it stood for ever.
+        if cursor::behind(old_pos, new_pos) && (!cursor::parked(&old) || cursor::parked(next)) && (old_pos.0, old_pos.1) == live
             && st.size() >= old_pos.2.unwrap_or(0) && !cursor::replaced_in_place(&st, &old)
         {
             return false;
@@ -481,8 +482,9 @@ pub struct Reanchored {
     /// Stood after a row this file does not hold (journaled without its id, older than the restore window, or never
     /// journaled): at the room's start, so every row the room holds is delivered again rather than one skipped.
     pub rewound: usize,
-    /// A WAKE cursor (`.beacon-`) whose row did not come back: after this boot's restore marker, so the rows the
-    /// restore put back ring no one again. Its read cursor is rewound, so a read still delivers them.
+    /// A WAKE cursor (`.beacon-`) whose row did not come back: where this boot's restore marker lets a position start
+    /// (`wake::Mark::start`), so the rows said before the positions were last kept ring no one again. Its read cursor
+    /// is rewound, so a read still delivers them.
     pub wake_at_marker: usize,
     /// Would not read or parse as a cursor row: left where it was and counted, never taken for absent.
     pub unreadable: usize,
@@ -496,10 +498,6 @@ impl Reanchored {
         self.rewound += other.rewound;
         self.wake_at_marker += other.wake_at_marker;
         self.unreadable += other.unreadable;
-    }
-
-    pub fn moved(&self) -> usize {
-        self.anchored + self.start + self.shifted + self.rewound + self.wake_at_marker
     }
 }
 
@@ -581,6 +579,61 @@ impl Plan {
     }
 }
 
+/// A room's row as a cursor is placed by it.
+struct Said {
+    ts: String,
+    start: u64,
+    end: u64,
+    key: String,
+}
+
+fn said_rows(body: &[u8]) -> Vec<Said> {
+    let mut said = Vec::new();
+    let mut start = 0usize;
+    while start < body.len() {
+        let Some(nl) = body[start..].iter().position(|&b| b == b'\n') else { break };
+        let end = start + nl + 1;
+        if let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(&body[start..end - 1]) {
+            let ts = row.get("ts").and_then(Value::as_str).unwrap_or("").to_owned();
+            said.push(Said { ts, start: start as u64, end: end as u64, key: crate::delivery::row_key(&row) });
+        }
+        start = end;
+    }
+    said
+}
+
+/// Where a cursor stands that has read what was said before `since` and nothing from then on: before the first row
+/// stamped then or later, or at `end`.
+fn before_first_since(said: &[Said], since: &str, end: u64) -> Target {
+    let upto = said.partition_point(|r| r.start < end);
+    let at = said[..upto].iter().position(|r| r.ts.as_str() >= since).unwrap_or(upto);
+    match at.checked_sub(1) {
+        Some(before) => Target::At(said.get(at).map_or(end, |r| r.start.min(end)), Some(said[before].key.clone())),
+        None => Target::At(0, None),
+    }
+}
+
+pub(crate) fn place_since(store: &ChatStore, room: &str, seat: &str, since: &str) -> Result<()> {
+    let path = store.room_path(room);
+    let body = fleetd_infra::fs::read_regular(&path)?;
+    let st = fs::metadata(&path)?;
+    let said = said_rows(&body);
+    let marker = crate::wake::marker_id(&crate::store::slug(room));
+    let end = said.iter().find(|r| r.key == marker).map_or(body.len() as u64, |r| r.end);
+    let Target::At(off, key) = before_first_since(&said, since, end) else { return Ok(()) };
+    let anchor = key.as_deref().map_or(cursor::Anchor::Start, cursor::Anchor::Key);
+    let _held = cursor::minting(store, room, seat, None)?;
+    let row = cursor::state(st.dev(), st.ino(), off, key.as_deref(), Some(st.ctime() * 1_000_000_000 + st.ctime_nsec()), false, off, anchor);
+    cursor::commit(store, room, seat, None, Some(row.clone()), Some(row))?;
+    Ok(())
+}
+
+/// The stamp of the oldest row still told after a restart: `chat.reach_max_age_s` before `now` ("" with no limit).
+pub(crate) fn reach_since(store: &ChatStore, now: u64) -> String {
+    let reach = store.settings().int("chat.reach_max_age_s").max(0) as u64;
+    if reach == 0 { String::new() } else { crate::store::format_unix_ts(now.saturating_sub(reach)) }
+}
+
 /// Every cursor in the cursor directory by room slug, from one listing.
 pub(crate) fn cursors_by_room(store: &ChatStore) -> Result<HashMap<String, Vec<cursor::CursorName>>> {
     let mut out: HashMap<String, Vec<cursor::CursorName>> = HashMap::new();
@@ -601,21 +654,20 @@ pub(crate) fn cursors_by_room(store: &ChatStore) -> Result<HashMap<String, Vec<c
 /// `body` holds no such row a read cursor stands at the start (`Reanchored::rewound`), never past a row it may not have read,
 /// and a wake cursor after this boot's restore marker (`Reanchored::wake_at_marker`): the restored rows are delivered on
 /// read, never rung again.
-pub(crate) fn reanchor_plan(names: Vec<cursor::CursorName>, body: &[u8], here: Option<(u64, u64)>, shift: Option<&Shift>) -> Result<Plan> {
-    let mut ends: HashMap<String, u64> = HashMap::new();
-    let mut start = 0usize;
-    while start < body.len() {
-        let Some(nl) = body[start..].iter().position(|&b| b == b'\n') else { break };
-        let end = start + nl + 1;
-        if let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(&body[start..end - 1]) {
-            ends.insert(crate::delivery::row_key(&row), end as u64);
-        }
-        start = end;
-    }
+pub(crate) fn reanchor_plan(names: Vec<cursor::CursorName>, body: &[u8], here: Option<(u64, u64)>, shift: Option<&Shift>, reached: &str) -> Result<Plan> {
+    let said = said_rows(body);
+    let ends: HashMap<&str, u64> = said.iter().map(|r| (r.key.as_str(), r.end)).collect();
     let mut plan = Plan { moves: Vec::new(), counts: Reanchored::default(), unreadable: Vec::new() };
     // This boot's restore marker closes the rows the restore put back: a wake cursor whose row is gone stands after it.
     let marker = names.first().map(|n| crate::wake::marker_id(&n.room));
-    let marker_end = marker.as_ref().and_then(|m| ends.get(m).copied());
+    let marker_end = marker.as_ref().and_then(|m| ends.get(m.as_str()).copied());
+    let wake_at = said.iter().find(|r| marker.as_ref() == Some(&r.key)).map(|m| {
+        let row = serde_json::from_slice::<Value>(&body[m.start as usize..m.end as usize]).unwrap_or_default();
+        match row.get("start_after").and_then(Value::as_str) {
+            Some(after) => ends.get(after).map_or((0, None), |end| (*end, Some(after.to_owned()))),
+            None => (m.end, marker.clone()),
+        }
+    });
     for name in names {
         let bytes = match fleetd_infra::fs::read_regular(&name.path) {
             Ok(b) => b,
@@ -636,22 +688,35 @@ pub(crate) fn reanchor_plan(names: Vec<cursor::CursorName>, body: &[u8], here: O
         if Some((dev, ino)) == here {
             continue;
         }
-        if shift.is_some_and(|s| s.old == (dev, ino)) {
+        let (known, key) = cursor::cursor_row(&Value::Object(row.clone()));
+        let key = if known { key.map(Some) } else { row.get("rid").and_then(Value::as_str).filter(|r| !r.is_empty()).map(|r| Some(r.to_string())) };
+        let restored = |s: &Shift| {
+            let live = s.map.new_starts.first().copied().unwrap_or(s.map.new_size);
+            key.iter().flatten().any(|k| marker.as_ref() != Some(k) && ends.get(k.as_str()).is_some_and(|end| *end <= live))
+        };
+        if shift.is_some_and(|s| s.old == (dev, ino) && !restored(s)) {
             plan.counts.shifted += 1;
             plan.moves.push((name.path, row, Target::Shift));
             continue;
         }
-        let (known, key) = cursor::cursor_row(&Value::Object(row.clone()));
-        let key = if known { key.map(Some) } else { row.get("rid").and_then(Value::as_str).filter(|r| !r.is_empty()).map(|r| Some(r.to_string())) };
-        // A restore marker's id is the room's, every boot (wake::marker_id): the marker this cursor stood after closed the
-        // previous boot's restore, and the rows posted after it then now sit ABOVE this boot's marker, so its key names a
-        // different place here. Nothing in the restored room marks where that marker stood: the start, never past them.
-        let key = key.filter(|k| k.as_deref() != Some(crate::wake::marker_id(&name.room).as_str()));
+        let stood_on_marker = key.as_ref().is_some_and(|k| k.as_deref() == Some(crate::wake::marker_id(&name.room).as_str()));
+        let key = key.filter(|_| !stood_on_marker);
         let off = row.get("off").and_then(Value::as_u64).unwrap_or(0);
+        if let (true, Some(end), Some((wake_off, wake_key))) = (stood_on_marker, marker_end, &wake_at) {
+            let target = if name.beacon {
+                Target::At(*wake_off, wake_key.clone())
+            } else {
+                let ct = row.get("ct").and_then(Value::as_i64).map(|ct| crate::store::format_unix_ts((ct / 1_000_000_000).max(0) as u64));
+                before_first_since(&said, ct.as_deref().unwrap_or(reached), end)
+            };
+            plan.counts.anchored += 1;
+            plan.moves.push((name.path, row, target));
+            continue;
+        }
         let target = match key {
             Some(None) => Some(Target::At(0, None)),
             None if off == 0 => Some(Target::At(0, None)),
-            Some(Some(k)) => ends.get(&k).map(|&end| Target::At(end, Some(k))),
+            Some(Some(k)) => ends.get(k.as_str()).copied().map(|end| Target::At(end, Some(k))),
             None => None,
         };
         match target {
@@ -663,14 +728,13 @@ pub(crate) fn reanchor_plan(names: Vec<cursor::CursorName>, body: &[u8], here: O
                 }
                 plan.moves.push((name.path, row, t));
             }
-            // Waking is not reading: the wake cursor stands after the marker, the read cursor at the start.
-            None if name.beacon && marker_end.is_some() => {
-                plan.counts.wake_at_marker += 1;
-                plan.moves.push((name.path, row, Target::At(marker_end.unwrap_or(0), marker.clone())));
-            }
+            // Waking is not reading: the wake cursor stands where the marker lets it, the read cursor at the start.
             None => {
-                plan.counts.rewound += 1;
-                plan.moves.push((name.path, row, Target::At(0, None)));
+                let (off, key) = match wake_at.clone().filter(|_| name.beacon) {
+                    Some(at) => { plan.counts.wake_at_marker += 1; at }
+                    None => { plan.counts.rewound += 1; (0, None) }
+                };
+                plan.moves.push((name.path, row, Target::At(off, key)));
             }
         }
     }
@@ -868,7 +932,7 @@ fn valid_rowhome_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && !id.chars().any(char::is_whitespace)
 }
 
-fn append_bounded_rowhome(store: &ChatStore, path: &Path, payload: &[u8]) -> std::io::Result<()> {
+fn append_bounded_rowhome(_store: &ChatStore, path: &Path, payload: &[u8]) -> std::io::Result<()> {
     if payload.is_empty() {
         return Ok(());
     }
@@ -888,7 +952,9 @@ fn append_bounded_rowhome(store: &ChatStore, path: &Path, payload: &[u8]) -> std
         fh.write_all(payload)?;
         fh.metadata()?.len()
     };
-    let keep = store.settings().usize("chat.row_home_keep_bytes") as u64;
+    /// Retained-row-ID file byte budget before trimming to the newest half.
+    const ROW_HOME_KEEP_BYTES: u64 = 1_048_576;
+    let keep = ROW_HOME_KEEP_BYTES;
     if keep > 0 && size > keep {
         let data = fleetd_infra::fs::read_regular(path)?;
         let start = data.len().saturating_sub((keep / 2) as usize);
@@ -1734,9 +1800,6 @@ fn cut_room(
     else {
         return false;
     };
-    if crate::rotate_flush::has_pending_flush(store).unwrap_or(true) {
-        return false;
-    }
     let Ok(mut marks) = crate::rotate_flush::load_flush_marks(store) else {
         return false;
     };
@@ -1785,8 +1848,10 @@ pub fn after_post(store: &ChatStore, room: &str) -> bool {
             return false;
         }
     }
-    let bound = fleetd_infra::time::safe_duration_secs(settings.number("chat.rotation_lock_wait_s").max(0.01));
-    let poll = Duration::from_millis(settings.int("chat.lock_poll_ms").max(1) as u64);
+    /// Non-blocking rotation lock wait bound in seconds.
+    const ROTATION_LOCK_WAIT_S: f64 = 0.5;
+    let bound = fleetd_infra::time::safe_duration_secs(ROTATION_LOCK_WAIT_S);
+    let poll = crate::settings::LOCK_POLL;
     let raw_guard = store.fleet_global().join(".state").join(STATE_GUARD_REL);
     let done = match fleetd_infra::fs::shared_target(&raw_guard) {
         Ok(guard_path) => {

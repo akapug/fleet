@@ -284,17 +284,44 @@ pub fn slug(s: &str) -> String {
 
 // -- the chat finders ------------------------------------------------------------------------------------------------
 
+/// The holder is rostered and `cur`'s DM lane is none of its own, former names and all. Unprovable keeps.
+fn foreign_lane(ctx: &Ctx, cur: &Cursor) -> bool {
+    let Ok(rows) = ctx.roster_rows() else { return false };
+    let Some(name) = rows.keys().find(|s| seat_key(s) == cur.seat_key) else { return false };
+    let store = fleetd_chat::ChatStore::new(&ctx.chat_dir, &ctx.global_dir);
+    !fleetd_chat::readop::own_dm_lanes(&store, name).iter().any(|own| slug(own) == cur.room)
+}
+
+/// Seconds a roomless cursor must sit untouched before it is reaped as dead.
+const ROOMLESS_CURSOR_S: f64 = 3600.0;
+/// Seconds an orphan room lock must sit unminted before it is considered aged.
+const ORPHAN_LOCK_IDLE_S: f64 = 86_400.0;
+
 fn cursor_dead(ctx: &Ctx, cur: &Cursor, live: &BTreeSet<String>, seats: &RefCell<Option<Option<BTreeSet<String>>>>) -> bool {
     let room = &cur.room;
+    let lane = room.starts_with("dm-");
+    let idle = || untouched(&cur.path, ctx.now, ROOMLESS_CURSOR_S);
+    // Another seat's DM lane: no walk of this seat's reads it.
+    if lane && idle() && foreign_lane(ctx, cur) {
+        return true;
+    }
+    // The position was taken in a log that is gone: a boot puts every position back and only a week of rooms. A seat's own
+    // lane keeps its position, which reads the next log's first rows.
+    if !lane && ctx.room_absent(room) && idle() && ctx.chat_dir.join(".restored-this-boot").exists()
+        && read_json(&cur.path).is_some_and(|v| v.get("ino").and_then(Value::as_u64).is_some())
+    {
+        return true;
+    }
+    const RETIRED_CURSOR_S: f64 = 3600.0;
     if ctx.room_absent(room) && ctx.retired().contains_key(room)
-        && untouched(&cur.path, ctx.now, ctx.number("gcloop.retired_cursor_s"))
+        && untouched(&cur.path, ctx.now, RETIRED_CURSOR_S)
     {
         return true;
     }
     if let Some(sid) = &cur.session_key {
         return !live.contains(&sid.chars().take(8).collect::<String>());
     }
-    ctx.room_absent(room) && untouched(&cur.path, ctx.now, ctx.number("gcloop.roomless_cursor_s")) && {
+    ctx.room_absent(room) && idle() && {
         if seats.borrow().is_none() {
             *seats.borrow_mut() = Some(ctx.rostered_keys());
         }
@@ -425,8 +452,9 @@ fn sibling_locks(ctx: &Ctx) -> Result<Vec<PathBuf>, Unprovable> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let table = ctx.setting("gcloop.proc_locks").as_str().unwrap_or("/proc/locks").to_string();
-    let Some(held) = held_inodes(Path::new(&table)) else {
+    /// Path to the kernel lock table read for sibling cursor locks.
+    const PROC_LOCKS_PATH: &str = "/proc/locks";
+    let Some(held) = held_inodes(Path::new(PROC_LOCKS_PATH)) else {
         return Err("/proc/locks is unreadable, so no cursor lock can be proven unheld".into());
     };
     let mut out = Vec::new();
@@ -476,9 +504,9 @@ fn seat_lock_keys(ctx: &Ctx) -> Option<BTreeSet<String>> {
     ctx.rostered_keys().map(|keys| keys.iter().map(|k| slug(&format!("{SEAT_ROOM}{k}"))).collect())
 }
 
-/// Nobody has minted this lock for `gcloop.orphan_lock_idle_s`; unstatable reads as young.
+/// Nobody has minted this lock for 24h (`ORPHAN_LOCK_IDLE_S`); unstatable reads as young.
 pub fn orphan_lock_aged(ctx: &Ctx, path: &Path) -> bool {
-    untouched(path, ctx.now, ctx.number("gcloop.orphan_lock_idle_s"))
+    untouched(path, ctx.now, ORPHAN_LOCK_IDLE_S)
 }
 
 /// Is this room lock or journal one of a gone room that no cursor names?
@@ -663,10 +691,49 @@ pub fn identity(path: &Path) -> io::Result<(u64, u64, u32)> {
 
 const S_IFREG: u32 = 0o100000;
 
-/// The row's one budget, read from its settings map. A count row whose value is 0 keeps none.
+/// Shipped size budgets in bytes for retained JSONL/JSON streams.
+pub(crate) const SIZE_BUDGETS: &[(&str, i64)] = &[
+    ("inject-ledger", 6_291_456),
+    ("events", 6_291_456),
+    ("keepalive-log", 5_242_880),
+    ("native-usage-history", 5_242_880),
+    ("mints", 1_048_576),
+    ("attest-queue", 262_144),
+    ("coinages", 262_144),
+    ("prompt-census", 524_288),
+];
+/// Shipped entry count budgets for retained directories and caches.
+pub(crate) const COUNT_BUDGETS: &[(&str, i64)] = &[
+    ("chat-adoption-remnants", 0),
+    ("chat-flat-layout", 0),
+    ("chat-flat-state", 0),
+    ("chat-cursors", 0),
+    ("chat-unpaired-cursors", 0),
+    ("chat-steer-latches", 0),
+    ("chat-cursor-locks", 0),
+    ("chat-room-locks", 0),
+    ("chat-meld-state", 0),
+    ("gitfacts", 4096),
+    ("drift-snapshots", 64),
+];
+
+/// The row's one budget. A count row whose value is 0 keeps none.
 fn budget(ctx: &Ctx, policy: &Policy) -> Result<(&'static str, i64), String> {
-    let key = match policy.axis { "size" => "gcloop.size_budgets", "age" => "gcloop.age_budgets", _ => "gcloop.count_budgets" };
-    let table = ctx.setting(key);
+    if policy.axis == "size" {
+        return SIZE_BUDGETS
+            .iter()
+            .find(|(s, _)| *s == policy.stream)
+            .map(|(_, v)| (policy.axis, *v))
+            .ok_or_else(|| format!("no size budget for {} in its table", policy.stream));
+    }
+    if policy.axis != "age" {
+        return COUNT_BUDGETS
+            .iter()
+            .find(|(s, _)| *s == policy.stream)
+            .map(|(_, v)| (policy.axis, *v))
+            .ok_or_else(|| format!("no {} budget for {} in its table", policy.axis, policy.stream));
+    }
+    let table = ctx.setting("gcloop.age_budgets");
     match table.get(policy.stream).and_then(Value::as_i64) {
         Some(v) if v >= 0 && !table.get(policy.stream).is_some_and(Value::is_boolean) => Ok((policy.axis, v)),
         _ => Err(format!("no {} budget for {} in its settings map", policy.axis, policy.stream)),
@@ -1347,7 +1414,7 @@ pub fn policies() -> Vec<Policy> {
         note(row("chat-flat-state", "state", "report", "count", flat_state),
              "flat scan rings and seen markers: legacy format residue, reported, never moved"),
         Policy { reproof: Some(Reproof::DeadCursor), lock: Some(topology),
-                 note: Some("cursors of dead sessions, of unrostered seats on rooms with no log, and of any holder on a retired room whose log is gone; reaped under the cursor topology lock, each re-proven"),
+                 note: Some("cursors of dead sessions, in another seat's DM lane, in a room whose log is gone, and of unrostered seats on rooms with no log; reaped under the cursor topology lock, each re-proven"),
                  ..row("chat-cursors", "exhaust", "prune", "count", dead_cursors) },
         row("chat-unpaired-cursors", "exhaust", "prune", "count", unpaired_session_cursors),
         note(row("chat-steer-latches", "exhaust", "prune", "count", dead_steer_latches),
@@ -1356,7 +1423,7 @@ pub fn policies() -> Vec<Policy> {
                  note: Some("per-cursor sibling flocks beside the rooms; each probed unheld before it moves"),
                  ..row("chat-cursor-locks", "exhaust", "prune", "count", sibling_locks) },
         Policy { reproof: Some(Reproof::Orphan), lock: Some(room_lock),
-                 note: Some("locks and cursor journal of a room whose log is gone and that no cursor names; each lock unminted past gcloop.orphan_lock_idle_s and probed unheld"),
+                 note: Some("locks and cursor journal of a room whose log is gone and that no cursor names; each lock unminted past 24h and probed unheld"),
                  ..row("chat-room-locks", "exhaust", "prune", "count", orphan_room_state) },
         Policy { reproof: Some(Reproof::Meld), lock: Some(meld_lock), note: Some("meld actor snapshots of a retired room whose log is gone"),
                  ..row("chat-meld-state", "exhaust", "prune", "count", meld_state) },

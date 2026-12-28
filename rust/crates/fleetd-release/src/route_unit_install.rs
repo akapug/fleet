@@ -9,20 +9,20 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::release_follower::{ReleaseFollowerSettings, LIVE_LINK};
+use crate::release_follower::{Host, ReleaseFollowerSettings, LIVE_LINK};
 use crate::route_units::{render_route_units, RenderTarget};
 use crate::ReleaseError;
 
 /// Run only on the follower's selected green release, under its existing follow lock. With `apply` false nothing is
 /// written: the line names the fragments a refresh would rewrite and the ones it would leave. With it come the timers this
-/// release ships and nobody installed.
+/// release ships and nobody installed, and the installed route timers this release owns.
 pub(crate) fn refresh(
     s: &ReleaseFollowerSettings,
     release: &Path,
     global: &Path,
     now: u64,
     apply: bool,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(String, Vec<String>, Vec<String>), String> {
     let link = s.estate_root.join(LIVE_LINK);
     let expected = release
         .strip_prefix(&s.estate_root)
@@ -63,11 +63,12 @@ pub(crate) fn refresh(
         .collect();
     let mut plan = Refresh::plan(&s.unit_dir, &[&s.estate_root], &rendered)?;
     let missing = std::mem::take(&mut plan.missing);
+    let installed = std::mem::take(&mut plan.installed);
     let mut line = if apply { plan.publish() } else { plan.preview() };
     if !missing.is_empty() {
         line.push_str(&format!("; shipped but NOT installed: {}", missing.join(" ")));
     }
-    Ok((line, missing))
+    Ok((line, missing, installed))
 }
 
 struct Inputs {
@@ -150,6 +151,8 @@ pub(crate) struct Refresh {
     kept: Vec<String>,
     /// Timers the release ships that have no unit here: nothing installs one by itself.
     missing: Vec<String>,
+    /// Route timer unit stems installed here and owned by this estate.
+    installed: Vec<String>,
 }
 
 fn read_fragment(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -287,6 +290,7 @@ impl Refresh {
             fragments: Vec::new(),
             kept: Vec::new(),
             missing: Vec::new(),
+            installed: Vec::new(),
         };
         let mut units = BTreeSet::new();
         for name in rendered.keys() {
@@ -348,6 +352,7 @@ impl Refresh {
                 ));
                 continue;
             }
+            out.installed.push(unit.to_owned());
             for ((name, path), prior) in [&service, &timer, &path_unit]
                 .into_iter()
                 .zip(paths)
@@ -786,6 +791,216 @@ pub(crate) fn stale_daemons_note(proc_root: &Path, estate_root: &Path, live_sha:
 
 /// The most units the stale-daemon note names.
 const STALE_UNITS_NAMED: usize = 10;
+
+#[derive(Default)]
+struct UnitShow {
+    id: String,
+    load_state: String,
+    unit_file_state: String,
+    active_state: String,
+    last_trigger_usec: String,
+    last_trigger_usec_mono: String,
+    exec_main_start_mono: String,
+}
+
+fn parse_show_blocks(raw: &str) -> BTreeMap<String, UnitShow> {
+    let mut out = BTreeMap::new();
+    let mut cur = UnitShow::default();
+    let flush = |out: &mut BTreeMap<String, UnitShow>, cur: &mut UnitShow| {
+        if !cur.id.is_empty() {
+            let entry = std::mem::take(cur);
+            out.insert(entry.id.clone(), entry);
+        }
+    };
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            flush(&mut out, &mut cur);
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k {
+            "Id" => {
+                if !cur.id.is_empty() { flush(&mut out, &mut cur); }
+                cur.id = v.to_owned();
+            }
+            "LoadState" => cur.load_state = v.to_owned(),
+            "UnitFileState" => cur.unit_file_state = v.to_owned(),
+            "ActiveState" => cur.active_state = v.to_owned(),
+            "LastTriggerUSec" => cur.last_trigger_usec = v.to_owned(),
+            "LastTriggerUSecMonotonic" => cur.last_trigger_usec_mono = v.to_owned(),
+            "ExecMainStartTimestampMonotonic" => cur.exec_main_start_mono = v.to_owned(),
+            _ => {}
+        }
+    }
+    flush(&mut out, &mut cur);
+    out
+}
+
+fn is_unset(v: &str) -> bool {
+    let t = v.trim();
+    t.is_empty() || t == "0" || t.eq_ignore_ascii_case("n/a")
+}
+
+fn timer_never_ran(timer: &UnitShow, service: Option<&UnitShow>) -> bool {
+    if timer.load_state != "loaded" {
+        return false;
+    }
+    let enabled = timer.active_state == "active"
+        || matches!(timer.unit_file_state.as_str(), "enabled" | "enabled-runtime");
+    if !enabled || !is_unset(&timer.last_trigger_usec) || !is_unset(&timer.last_trigger_usec_mono) {
+        return false;
+    }
+    service.is_none_or(|svc| {
+        is_unset(&svc.exec_main_start_mono)
+            && !matches!(svc.active_state.as_str(), "active" | "activating" | "reloading")
+    })
+}
+
+fn last_nonempty_line(raw: &str) -> Option<String> {
+    let line = raw.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let clean: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!clean.is_empty()).then(|| clean.chars().take(240).collect())
+}
+
+fn valid_seat(s: &str) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+    .then(|| t.to_owned())
+}
+
+fn parse_commit_author(raw: &str) -> (Option<String>, Option<String>) {
+    let mut lines = raw.lines();
+    let sha = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| is_sha40(s))
+        .map(str::to_owned);
+    let mut seat = None;
+    let mut land_author = None;
+    for line in lines {
+        let t = line.trim();
+        if seat.is_none() {
+            if let Some(rest) = t.strip_prefix("Fleet-Seat:") {
+                seat = rest.split_whitespace().next().and_then(valid_seat);
+            }
+        }
+        if land_author.is_none() {
+            if let Some(rest) = t.strip_prefix("Land-Record:") {
+                if let Ok(doc) = serde_json::from_str::<Value>(rest.trim()) {
+                    land_author = doc.get("author").and_then(Value::as_str).and_then(valid_seat);
+                }
+            }
+        }
+    }
+    (sha, seat.or(land_author))
+}
+
+fn timer_change_author(s: &ReleaseFollowerSettings, host: &mut dyn Host, unit: &str) -> (Option<String>, Option<String>) {
+    let (sha, author) = if s.repo.as_os_str().is_empty() {
+        (None, None)
+    } else {
+        let needle = format!("\"{unit}\"");
+        match crate::release_follower::git(
+            host,
+            &s.repo,
+            &["log", "-n", "1", "--format=%H%n%B", "-S", &needle, "--", "go/kept-client/routes.json"],
+        ) {
+            Ok(out) => parse_commit_author(&out),
+            Err(_) => (None, None),
+        }
+    };
+    (sha, author.or_else(|| valid_seat(&s.page_seat)))
+}
+
+pub(crate) fn first_run_new_timers(
+    s: &ReleaseFollowerSettings,
+    host: &mut dyn Host,
+    rel: &Path,
+    installed: &[String],
+    cwd: &Path,
+) -> String {
+    if installed.is_empty() {
+        return String::new();
+    }
+    let mut show_argv: Vec<String> = vec![
+        "systemctl".into(),
+        "--user".into(),
+        "show".into(),
+        "-p".into(),
+        "Id,LoadState,UnitFileState,ActiveState,LastTriggerUSec,LastTriggerUSecMonotonic,ExecMainStartTimestampMonotonic".into(),
+        "--".into(),
+    ];
+    for unit in installed {
+        show_argv.push(format!("{unit}.timer"));
+        show_argv.push(format!("{unit}.service"));
+    }
+    let (code, raw) = host.run(&show_argv, cwd);
+    if code != 0 {
+        return String::new();
+    }
+    let blocks = parse_show_blocks(&raw);
+    let mut ok_units = Vec::new();
+    let mut failed_notes = Vec::new();
+    for unit in installed {
+        let timer_name = format!("{unit}.timer");
+        let service_name = format!("{unit}.service");
+        let Some(timer) = blocks.get(&timer_name) else { continue };
+        if !timer_never_ran(timer, blocks.get(&service_name)) {
+            continue;
+        }
+        let start_argv = ["systemctl", "--user", "start", "--", service_name.as_str()].map(str::to_owned);
+        let (start_code, start_out) = host.run(&start_argv, cwd);
+        if start_code == 0 {
+            ok_units.push(service_name);
+            continue;
+        }
+        let j_argv = ["journalctl", "--user", "-u", service_name.as_str(), "-n", "20", "--no-pager", "-o", "cat"].map(str::to_owned);
+        let (j_code, j_out) = host.run(&j_argv, cwd);
+        let last = last_nonempty_line(if j_code == 0 { &j_out } else { "" })
+            .or_else(|| last_nonempty_line(&start_out))
+            .unwrap_or_else(|| format!("systemctl start exited {start_code}"));
+        let (commit_sha, author) = timer_change_author(s, host, unit);
+        let room = if !s.project_room.trim().is_empty() {
+            s.project_room.trim()
+        } else if !s.watch.notice_room.trim().is_empty() {
+            s.watch.notice_room.trim()
+        } else {
+            "release"
+        };
+        let who = author.as_deref().map(|a| format!("@{a} ")).unwrap_or_default();
+        let commit_note = commit_sha
+            .as_deref()
+            .map(|c| format!(", {}", crate::release_follower::short(c)))
+            .unwrap_or_default();
+        let text = format!("[ACT] {who}timer first run failed: {service_name} (exit {start_code}{commit_note}): {last}");
+        let key_sha = commit_sha
+            .as_deref()
+            .or_else(|| rel.file_name().and_then(|n| n.to_str()))
+            .map(crate::release_follower::short)
+            .unwrap_or("unknown");
+        let key = format!("timer-first-run/{unit}/{key_sha}");
+        match host.post_room(room, &text, &key) {
+            Ok(()) => failed_notes.push(format!("{service_name} (told {who}in #{room}: {last})")),
+            Err(e) => failed_notes.push(format!("{service_name} (notice to #{room} failed: {e}; {who}last: {last})")),
+        }
+    }
+    let mut parts = Vec::new();
+    if !ok_units.is_empty() {
+        parts.push(format!("started {}", ok_units.join(" ")));
+    }
+    if !failed_notes.is_empty() {
+        parts.push(format!("FAILED {}", failed_notes.join("; ")));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("; timer first runs: {}", parts.join("; "))
+    }
+}
 
 #[cfg(test)]
 mod stale_note_tests {

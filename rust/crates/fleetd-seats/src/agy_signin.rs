@@ -10,10 +10,7 @@
 //! opened here.
 
 use fleetd_bones::seat_passes::{is_box_edge, strip_ansi};
-use fleetd_infra::fs::open_no_follow;
 use serde_json::{json, Map, Value};
-use std::fs::OpenOptions;
-use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// Durable per-seat refused-sign-in record under `<global>/.state/`.
@@ -295,21 +292,9 @@ pub fn agy_pane_login_refusal(tail: &str) -> Option<String> {
     None
 }
 
+/// The document at `path`, from the shared held bytes while the file stands unchanged: every agy agent asks the same few.
 fn read_json_object_bounded(path: &Path, max_bytes: usize) -> Option<Map<String, Value>> {
-    let file = match open_no_follow(path, OpenOptions::new().read(true), true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return None,
-        Err(_) => return None,
-    };
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mut raw = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut raw).ok()?;
-    if raw.len() > max_bytes {
-        return None;
-    }
+    let raw = fleetd_infra::filecache::read_bounded(path, max_bytes as u64).ok()?;
     match serde_json::from_slice::<Value>(&raw) {
         Ok(Value::Object(map)) => Some(map),
         _ => None,

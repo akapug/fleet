@@ -38,19 +38,19 @@ func starts(t *testing.T, logPath string) []string {
 }
 
 func TestSnapshotSafeMakesTheSameSnapshotWithFewerGitStarts(t *testing.T) {
-	full, shallow := shallowPair(t)
+	full, shallow, _, _ := shallowPair(t)
 	for _, tc := range []struct {
 		name, repo string
 		dirty      bool
 		most       int
 	}{
-		{"clean", full, false, 4},
-		{"dirty", full, true, 6},      // + log, commit-tree
-		{"shallow", shallow, true, 8}, // + log, commit-tree for the parentless commit
+		{"clean", full, false, 2},      // rev-parse, status
+		{"dirty", full, true, 8},
+		{"shallow", shallow, true, 12}, // + for-each-ref and log (an earlier snapshot to stand on), log, commit-tree
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.dirty {
-				write(t, filepath.Join(tc.repo, "f.txt"), tc.name+" edit\n")
+				write(t, filepath.Join(tc.repo, "b.txt"), tc.name+" edit\n")
 				write(t, filepath.Join(tc.repo, "new.txt"), "untracked\n")
 			}
 			wantTip, wantTree, err := Snapshot(tc.repo)

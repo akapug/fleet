@@ -12,15 +12,15 @@
 //! /proc/pressure/cpu some avg60 past node_cpu_pressure_pct) and io (its /proc/pressure/io full avg60 past
 //! node_io_pressure_pct), each with load5 over threads as context; load (load5 over threads past node_load_pct)
 //! only on a node whose kernel gives no cpu pressure, and the line says so; idle; overrun (a running job past
-//! wall_factor times its kind's median wall over the newest wall_history finished attempts, with at least
-//! wall_min_n of them, once it has run wall_min_s), duplicate (two or more queued or running jobs with the same
-//! repo, ref, argv and env; each job named with the seat and lane its spec serves, "seat unknown" when it names
-//! none, its node and its age) and runaway (one cgroup outside fab_cgroup using runaway_cores more than the node's
-//! fab bookings hold; runaway_ignore is a regex of cgroups never judged). A container labelled with a running job
-//! is that job's work, and a runaway only when the job's containers together use runaway_cores or more over the
-//! most cores the job may be granted.
+//! wall_factor times its kind's p90 wall over the newest wall_history learned walls, with at least wall_min_n of
+//! them, once it has run wall_min_s), duplicate (two or more queued or running jobs with the same repo, ref, argv
+//! and env; each job named with the seat and lane its spec serves, "seat unknown" when it names none, its node and
+//! its age) and runaway (one cgroup outside fab_cgroup using runaway_cores more than the node's fab bookings hold;
+//! runaway_ignore is a regex of cgroups never judged). A container labelled with a running job is that job's work,
+//! and a runaway only when the job's containers together use runaway_cores or more over the most cores the job may
+//! be granted.
 //!
-//! DAY: once a day the last whole day's jobs beside the day before's, by the five numbers the recorded hour is
+//! DAY: once a day the last whole day's jobs beside the day before's, by the six numbers the recorded hour is
 //! judged by (fleetd-fab tests/placement_day.rs): a line in every report, and a watched flag when one is a quarter
 //! worse and past its own step.
 //!
@@ -55,52 +55,152 @@ pub const USAGE: &str = "usage: fleetd fab-share-check [--json] [--state PATH] [
   change in the watched node-health flags to fab_share.room (or --room) waking fab_share.owner (or --owner).
   exit 0, or 2 when a post or the state write failed";
 
-/// Every setting the check reads, with the name the Python's state file gave it (its SETTINGS dict).
-const KEYS: [(&str, &str); 37] = [
-    ("fab_share.boot_pct", "BOOT_PCT"),
-    ("fab_share.storage_pct", "STORAGE_PCT"),
-    ("fab_share.share_pct", "SHARE_PCT"),
-    ("fab_share.queue_wait_s", "QUEUE_WAIT_S"),
-    ("fab_share.share_wait_s", "SHARE_WAIT_S"),
-    ("fab_share.pin_reason_chars", "PIN_REASON_CHARS"),
-    ("fab_share.hot_max_gb", "HOT_MAX_GB"),
-    ("fab_share.gc_fresh_s", "GC_FRESH_S"),
-    ("fab_share.early_max_gb", "EARLY_MAX_GB"),
-    ("fab_share.stall_min", "STALL_MIN"),
-    ("fab_share.stall_cpu_ms", "STALL_CPU_MS"),
-    ("fab_share.service_wall_h", "SERVICE_WALL_H"),
-    ("fab_share.load_bar", "LOAD_BAR"),
-    ("fab_share.sample_s", "SAMPLE_S"),
-    ("fab_share.sample", "SAMPLE"),
-    ("fab_share.sample_file", "SAMPLE_FILE"),
-    ("fab_share.sample_keep", "SAMPLE_KEEP"),
-    ("fab_share.node_load_pct", "NODE_LOAD_PCT"),
-    ("fab_share.node_cpu_pressure_pct", "NODE_CPU_PRESSURE_PCT"),
-    ("fab_share.node_io_pressure_pct", "NODE_IO_PRESSURE_PCT"),
-    ("fab_share.node_idle_pct", "NODE_IDLE_PCT"),
-    ("fab_share.wall_factor", "WALL_FACTOR"),
-    ("fab_share.wall_min_s", "WALL_MIN_S"),
-    ("fab_share.wall_min_n", "WALL_MIN_N"),
-    ("fab_share.wall_history", "WALL_HISTORY"),
-    ("fab_share.runaway_cores", "RUNAWAY_CORES"),
-    ("fab_share.fab_cgroup", "FAB_CGROUP"),
-    ("fab_share.runaway_ignore", "RUNAWAY_IGNORE"),
-    ("fab_share.probe_timeout_s", "PROBE_TIMEOUT_S"),
-    ("fab_share.du_s", "DU_S"),
-    ("fab_share.target_du_s", "TARGET_DU_S"),
-    ("fab_share.du_ssh_timeout_s", "DU_SSH_TIMEOUT_S"),
-    ("fab_share.nodes", "NODES"),
-    ("fab_share.ssh", "SSH"),
-    ("fab_share.room", "ROOM"),
-    ("fab_share.owner", "OWNER"),
-    ("fab_share.post_timeout_s", "POST_TIMEOUT_S"),
+/// Boot volume fill alarm threshold in percent (prior default `fab_share.boot_pct`).
+pub const BOOT_PCT: i64 = 85;
+/// Non-root storage volume fill alarm threshold in percent (prior default `fab_share.storage_pct`).
+pub const STORAGE_PCT: i64 = 90;
+/// Share of a node's running cores one project may hold while another waits (prior default `fab_share.share_pct`).
+pub const SHARE_PCT: i64 = 60;
+/// Queued job wait seconds before raising a queue flag (prior default `fab_share.queue_wait_s`).
+pub const QUEUE_WAIT_S: i64 = 900;
+/// Queued job wait seconds before counting toward node share contention (prior default `fab_share.share_wait_s`).
+pub const SHARE_WAIT_S: i64 = 300;
+/// Max characters of placement reason shown for a pinned waiter (prior default `fab_share.pin_reason_chars`).
+pub const PIN_REASON_CHARS: i64 = 140;
+/// Whole fab 0.1 build store GiB threshold when not on its own mount (prior default `fab_share.hot_max_gb`).
+pub const HOT_MAX_GB: i64 = 250;
+/// Seconds within which a node GC "within cap" verdict excuses between-pass growth (prior default `fab_share.gc_fresh_s`).
+pub const GC_FRESH_S: i64 = 7200;
+/// Retired legacy fab store GiB threshold (prior default `fab_share.early_max_gb`).
+pub const LEGACY_STORE_MAX_GB: i64 = 5;
+/// Legacy state-file key name for [`LEGACY_STORE_MAX_GB`].
+const LEGACY_STORE_KEY: &str = "EARLY_MAX_GB";
+/// Minutes of log silence before flagging a low-CPU running job as stalled (prior default `fab_share.stall_min`).
+pub const STALL_MIN: i64 = 120;
+/// CPU ms/s ceiling below which a silent running job is flagged as stalled (prior default `fab_share.stall_cpu_ms`).
+pub const STALL_CPU_MS: i64 = 50;
+/// Wall-time hours above which a job is treated as a declared service (prior default `fab_share.service_wall_h`).
+pub const SERVICE_WALL_H: f64 = 12.0;
+/// Hub 1-minute load average bar that triggers a fabd load sample (prior default `fab_share.load_bar`).
+pub const LOAD_BAR: f64 = 40.0;
+/// Sampling window in seconds for the hub fabd load sample (prior default `fab_share.sample_s`).
+pub const SAMPLE_S: i64 = 20;
+/// Whether to record a hub fabd load sample when load exceeds `LOAD_BAR` (prior default `fab_share.sample`).
+pub const SAMPLE: bool = true;
+/// Path where hub fabd load samples are appended (prior default `fab_share.sample_file`).
+pub const SAMPLE_FILE: &str = "~/.local/state/fabd-load-samples.jsonl";
+/// Maximum JSONL lines retained in `SAMPLE_FILE` (prior default `fab_share.sample_keep`).
+pub const SAMPLE_KEEP: i64 = 5000;
+/// Load5-over-threads percent bar when a node has no PSI (prior default `fab_share.node_load_pct`).
+pub const NODE_LOAD_PCT: f64 = 100.0;
+/// CPU `some avg60` pressure percent bar per node (prior default `fab_share.node_cpu_pressure_pct`).
+pub const NODE_CPU_PRESSURE_PCT: f64 = 40.0;
+/// IO `full avg60` pressure percent bar per node (prior default `fab_share.node_io_pressure_pct`).
+pub const NODE_IO_PRESSURE_PCT: f64 = 20.0;
+/// Idle CPU percent bar while jobs wait that flags CPU throttling/cpuset cap (prior default `fab_share.node_idle_pct`).
+pub const NODE_IDLE_PCT: f64 = 40.0;
+/// Multiple of a job kind's p90 wall time that flags an overrun (prior default `fab_share.wall_factor`).
+pub const WALL_FACTOR: f64 = 3.0;
+/// Minimum elapsed seconds before a job can be flagged as an overrun (prior default `fab_share.wall_min_s`).
+pub const WALL_MIN_S: i64 = 900;
+/// Minimum historical samples required to judge a kind's median wall time (prior default `fab_share.wall_min_n`).
+pub const WALL_MIN_N: i64 = 5;
+/// Recent finished jobs scanned for per-kind median wall times (prior default `fab_share.wall_history`).
+pub const WALL_HISTORY: i64 = 50_000;
+/// Unbooked cores threshold for flagging a runaway non-fab cgroup (prior default `fab_share.runaway_cores`).
+pub const RUNAWAY_CORES: f64 = 8.0;
+/// Cgroup substring identifying fab's own job slice (prior default `fab_share.fab_cgroup`).
+pub const FAB_CGROUP: &str = "/fab.slice/";
+/// Regex of cgroups ignored by runaway core accounting (prior default `fab_share.runaway_ignore`).
+pub const RUNAWAY_IGNORE: &str = "^/$";
+/// Timeout in seconds for each node's short health probe over ssh (prior default `fab_share.probe_timeout_s`).
+pub const PROBE_TIMEOUT_S: i64 = 60;
+/// Timeout in seconds for `du` of a node's whole fab build store (prior default `fab_share.du_s`).
+pub const DU_S: i64 = 90;
+/// Timeout in seconds for `du` of a node's `target/` directory (prior default `fab_share.target_du_s`).
+pub const TARGET_DU_S: i64 = 60;
+/// Overall ssh timeout in seconds for a node's store scan (prior default `fab_share.du_ssh_timeout_s`).
+pub const DU_SSH_TIMEOUT_S: i64 = 330;
+/// Explicit node list override; empty reads fabd's inventory (prior default `fab_share.nodes`).
+pub const NODES: &[&str] = &[];
+/// Base ssh argv used to run read-only node probes (prior default `fab_share.ssh`).
+pub const SSH: &[&str] = &["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+/// Default chat room for `--post` when `--room` is omitted (prior default `fab_share.room`).
+pub const ROOM: &str = "";
+/// Default seat woken by `--post` when `--owner` is omitted (prior default `fab_share.owner`).
+pub const OWNER: &str = "";
+/// Timeout in seconds for posting the check report to chat (prior default `fab_share.post_timeout_s`).
+pub const POST_TIMEOUT_S: i64 = 60;
+
+/// Names kept in the state file's `"settings"` object (the Python's SETTINGS dict keys).
+const CONST_NAMES: [&str; 37] = [
+    "BOOT_PCT", "STORAGE_PCT", "SHARE_PCT", "QUEUE_WAIT_S", "SHARE_WAIT_S", "PIN_REASON_CHARS",
+    "HOT_MAX_GB", "GC_FRESH_S", LEGACY_STORE_KEY, "STALL_MIN", "STALL_CPU_MS", "SERVICE_WALL_H",
+    "LOAD_BAR", "SAMPLE_S", "SAMPLE", "SAMPLE_FILE", "SAMPLE_KEEP", "NODE_LOAD_PCT",
+    "NODE_CPU_PRESSURE_PCT", "NODE_IO_PRESSURE_PCT", "NODE_IDLE_PCT", "WALL_FACTOR", "WALL_MIN_S",
+    "WALL_MIN_N", "WALL_HISTORY", "RUNAWAY_CORES", "FAB_CGROUP", "RUNAWAY_IGNORE", "PROBE_TIMEOUT_S",
+    "DU_S", "TARGET_DU_S", "DU_SSH_TIMEOUT_S", "NODES", "SSH", "ROOM", "OWNER", "POST_TIMEOUT_S",
 ];
+
+/// Estate-specific day-idle settings still read live from the fleet catalog.
+const DAY_KEYS: [(&str, &str); 3] = [
+    ("fab_share.day_fast", "DAY_FAST"),
+    ("fab_share.day_older", "DAY_OLDER"),
+    ("fab_share.day_history", "DAY_HISTORY"),
+];
+
+fn default_map() -> BTreeMap<&'static str, Value> {
+    BTreeMap::from([
+        ("BOOT_PCT", json!(BOOT_PCT)),
+        ("STORAGE_PCT", json!(STORAGE_PCT)),
+        ("SHARE_PCT", json!(SHARE_PCT)),
+        ("QUEUE_WAIT_S", json!(QUEUE_WAIT_S)),
+        ("SHARE_WAIT_S", json!(SHARE_WAIT_S)),
+        ("PIN_REASON_CHARS", json!(PIN_REASON_CHARS)),
+        ("HOT_MAX_GB", json!(HOT_MAX_GB)),
+        ("GC_FRESH_S", json!(GC_FRESH_S)),
+        (LEGACY_STORE_KEY, json!(LEGACY_STORE_MAX_GB)),
+        ("STALL_MIN", json!(STALL_MIN)),
+        ("STALL_CPU_MS", json!(STALL_CPU_MS)),
+        ("SERVICE_WALL_H", json!(SERVICE_WALL_H)),
+        ("LOAD_BAR", json!(LOAD_BAR)),
+        ("SAMPLE_S", json!(SAMPLE_S)),
+        ("SAMPLE", json!(SAMPLE)),
+        ("SAMPLE_FILE", json!(SAMPLE_FILE)),
+        ("SAMPLE_KEEP", json!(SAMPLE_KEEP)),
+        ("NODE_LOAD_PCT", json!(NODE_LOAD_PCT)),
+        ("NODE_CPU_PRESSURE_PCT", json!(NODE_CPU_PRESSURE_PCT)),
+        ("NODE_IO_PRESSURE_PCT", json!(NODE_IO_PRESSURE_PCT)),
+        ("NODE_IDLE_PCT", json!(NODE_IDLE_PCT)),
+        ("WALL_FACTOR", json!(WALL_FACTOR)),
+        ("WALL_MIN_S", json!(WALL_MIN_S)),
+        ("WALL_MIN_N", json!(WALL_MIN_N)),
+        ("WALL_HISTORY", json!(WALL_HISTORY)),
+        ("RUNAWAY_CORES", json!(RUNAWAY_CORES)),
+        ("FAB_CGROUP", json!(FAB_CGROUP)),
+        ("RUNAWAY_IGNORE", json!(RUNAWAY_IGNORE)),
+        ("PROBE_TIMEOUT_S", json!(PROBE_TIMEOUT_S)),
+        ("DU_S", json!(DU_S)),
+        ("TARGET_DU_S", json!(TARGET_DU_S)),
+        ("DU_SSH_TIMEOUT_S", json!(DU_SSH_TIMEOUT_S)),
+        ("NODES", json!(NODES)),
+        ("SSH", json!(SSH)),
+        ("ROOM", json!(ROOM)),
+        ("OWNER", json!(OWNER)),
+        ("POST_TIMEOUT_S", json!(POST_TIMEOUT_S)),
+    ])
+}
 
 /// Where fabd runs: fleet's own settings (fleetd-store shipped_fleet.json), read from the same file.
 const FABD_KEYS: [&str; 3] = ["fabd_node.front_host", "fabd_node.host", "fabd_node.root"];
 
 const SETTINGS_READ_MAX: u64 = 4 * 1024 * 1024;
 const STATE_READ_MAX: u64 = 64 * 1024 * 1024;
+
+/// The key prefix a landing gives its own test jobs: it asks one test on two or three boxes on purpose.
+const LAND_KEY: &str = "land-";
+/// The key prefix of a cure's proof jobs (fleetd-actuators fire_cure).
+const FIRE_KEY: &str = "fire-";
 
 /// The watched flags' kinds, and the flags --post sends every run they stand.
 const WATCHED: [&str; 8] = ["cpu ", "idle ", "io ", "load ", "overrun ", "duplicate ", "runaway ", "day "];
@@ -137,7 +237,13 @@ impl Conf {
     }
     /// The state file's "settings": each value by the Python's name.
     fn named(&self) -> Value {
-        Value::Object(KEYS.iter().map(|(k, n)| ((*n).to_owned(), self.v(k).clone())).collect())
+        Value::Object(
+            CONST_NAMES
+                .iter()
+                .map(|&n| (n.to_owned(), self.v(n).clone()))
+                .chain(DAY_KEYS.iter().map(|(k, n)| ((*n).to_owned(), self.v(k).clone())))
+                .collect(),
+        )
     }
 }
 
@@ -156,7 +262,22 @@ fn lawful(entry: &Value, v: &Value) -> Option<Value> {
         Some("number") => v.as_f64().filter(|x| x.is_finite() && bounded(*x)).map(|_| v.clone()),
         Some("bool") => v.is_boolean().then(|| v.clone()),
         Some("text") => v.is_string().then(|| v.clone()),
-        Some("words") => v.as_array().filter(|a| a.iter().all(Value::is_string)).map(|_| v.clone()),
+        Some("words") => {
+            if v.as_array().is_some_and(|a| a.iter().all(Value::is_string)) {
+                Some(v.clone())
+            } else {
+                let base: Vec<String> = entry
+                    .get("default")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                fleetd_infra::settings_keyed::resolve_delta(&base, v)
+                    .map(|merged| Value::Array(merged.into_iter().map(Value::String).collect()))
+            }
+        }
         _ => None,
     }
 }
@@ -166,12 +287,13 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The settings over their shipped defaults; a value its law refuses reads the default, and is said.
+/// The fab_share named constants plus estate-specific `fab_share.day_*` and `fabd_node.*` settings over their shipped
+/// defaults; a value its law refuses reads the default, and is said.
 fn conf(over: &Map<String, Value>) -> (Conf, Vec<String>) {
     let cat = Catalog::shipped_fleet_arc();
-    let mut out = BTreeMap::new();
+    let mut out = default_map();
     let mut said = Vec::new();
-    for key in KEYS.iter().map(|(k, _)| *k).chain(FABD_KEYS) {
+    for key in DAY_KEYS.iter().map(|(k, _)| *k).chain(FABD_KEYS) {
         let e = entry(&cat, key);
         let default = e.get("default").cloned().unwrap_or(Value::Null);
         let value = match over.get(key) {
@@ -607,29 +729,32 @@ fn gc_rows(doc: &Value, out: &mut Vec<Value>) {
 const RUN_SQL: &str = "SELECT project_id, selected_node_id, count(*), sum(cpu_millicores) FROM jobs WHERE state IN ('DISPATCHED','RUNNING') GROUP BY 1, 2";
 const QUEUE_SQL: &str = "SELECT q.project_id, q.job_id, q.not_before, s.created_at, s.spec, q.last_reason FROM job_queue q JOIN jobs j USING (project_id, job_id) LEFT JOIN job_specs s USING (project_id, job_id) WHERE j.state = 'ACCEPTED'";
 const LIVE_SQL: &str = "SELECT a.project_id, a.job_id, a.node_id, CAST(a.executor_report AS TEXT), s.spec FROM attempts a JOIN jobs j USING (project_id, job_id) LEFT JOIN job_specs s USING (project_id, job_id) WHERE a.state = 'LAUNCHED' AND j.state IN ('DISPATCHED','RUNNING')";
-const USUAL_SQL: &str = "SELECT json_extract(CAST(a.executor_report AS TEXT), '$.contention.kind'), f.finished_at - json_extract(CAST(a.executor_report AS TEXT), '$.running_since') FROM attempts a JOIN finished_jobs f USING (project_id, job_id) WHERE a.state = 'FINISHED' AND a.rowid > (SELECT max(rowid) FROM attempts) - ?";
+const USUAL_SQL: &str = "SELECT kind, actual_ms / 1000.0 FROM current_wall_samples WHERE seq > (SELECT max(seq) FROM current_wall_samples) - ?";
 /// fabd stamps in seconds or in milliseconds: a stamp above this (1e11 s is past the year 5000, 1e11 ms is 1973) is ms.
 const STAMP_MS_ABOVE: f64 = 1e11;
 
 const DUP_SQL: &str = "SELECT j.project_id, j.job_id, s.spec, j.selected_node_id, s.created_at FROM jobs j JOIN job_specs s USING (project_id, job_id) WHERE j.state IN ('ACCEPTED', 'DISPATCHED', 'RUNNING')";
 
-/// live/usual: each running attempt's learned kind and start, and each such kind's usual wall, the median running_since -> finished_at over the newest wall_history finished attempts.
+/// live/usual: each running attempt's kind (its record's kind_id) and start (running_ms), and each such kind's
+/// usual wall, the p90 of the newest wall_history walls placement learned. An attempt is live only while its job
+/// is: a LAUNCHED row whose job ended without closing it is no running job.
 fn live_rows(db: &Connection, hist: i64, name: &dyn Fn(&Value) -> Value, out: &mut Vec<Value>) {
     let Some(attempts) = rows(db, LIVE_SQL, &[]) else { return };
     let mut live: Vec<String> = Vec::new();
     for r in attempts {
         let rep = if r[3].as_str().is_some_and(|s| !s.is_empty()) { parse_json(&r[3]) } else { Some(json!({})) };
         let Some(rep) = rep.filter(Value::is_object) else { continue };
-        let argv = if truthy(Some(&r[4])) {
+        let spec = if truthy(Some(&r[4])) {
             match parse_json(&r[4]) {
-                Some(s) => s.get("argv").cloned().unwrap_or(Value::Null),
+                Some(s) => s,
                 None => continue,
             }
         } else {
             Value::Null
         };
-        let kind = rep.get("contention").and_then(|c| c.get("kind")).and_then(Value::as_str);
-        let since = rep.get("running_since").filter(|s| s.is_number());
+        let argv = spec.get("argv").cloned().unwrap_or(Value::Null);
+        let kind = spec.get(FAB_SPEC_KEY).and_then(|g| g.get("kind_id")).and_then(Value::as_str);
+        let since = rep.get("running_ms").and_then(Value::as_f64).map(|ms| ms / 1000.0);
         if let (Some(kind), Some(since)) = (kind, since) {
             if !live.iter().any(|k| k == kind) {
                 live.push(kind.to_owned());
@@ -652,7 +777,7 @@ fn live_rows(db: &Connection, hist: i64, name: &dyn Fn(&Value) -> Value, out: &m
     }
     for (k, mut v) in spans {
         v.sort_by(|a, b| num(Some(a)).partial_cmp(&num(Some(b))).unwrap_or(std::cmp::Ordering::Equal));
-        out.push(json!({"usual": k, "s": v[v.len() / 2], "n": v.len()}));
+        out.push(json!({"usual": k, "s": v[(v.len() * 9).div_ceil(10) - 1], "n": v.len()}));
     }
 }
 
@@ -681,6 +806,7 @@ fn dup_rows(db: &Connection, name: &dyn Fn(&Value) -> Value, out: &mut Vec<Value
     let specs = rows(db, DUP_SQL, &[])?;
     // (key, its document, each (project, job) with it), in the order first seen.
     let mut same: Vec<(String, Value, Vec<Found>)> = Vec::new();
+    let mut asks: BTreeSet<(String, String)> = BTreeSet::new();
     for r in specs {
         let Some(s) = parse_json(&r[2]).filter(Value::is_object) else { continue };
         let reference = if truthy(s.get("tip")) { s.get("tip") } else { s.get("tree") };
@@ -688,6 +814,9 @@ fn dup_rows(db: &Connection, name: &dyn Fn(&Value) -> Value, out: &mut Vec<Value
             continue;
         }
         let record = s.get(FAB_SPEC_KEY);
+        if record.and_then(|r| r.get("idempotency_key")).and_then(Value::as_str).is_some_and(|k| k.starts_with(LAND_KEY)) {
+            continue;
+        }
         let env = record.and_then(|j| j.get("env"))
             .or_else(|| s.get("env")).and_then(Value::as_object).filter(|e| !e.is_empty());
         let key_doc = json!([s.get("repo_id"), reference, s.get("argv"), env, s.get("input"), r[0]]);
@@ -695,6 +824,11 @@ fn dup_rows(db: &Connection, name: &dyn Fn(&Value) -> Value, out: &mut Vec<Value
         let job = py(&r[1]);
         let who = who_of(&job, &s, record, &r[3], &r[4]);
         let found = (name(&r[0]), job, strict_pin(&s).cloned().unwrap_or(Value::Null), who);
+        // A cure's proof asks one run twice on purpose, the second time of a fast box, its key with "-fast": one ask.
+        let asked = record.and_then(|r| r.get("idempotency_key")).and_then(Value::as_str).filter(|k| k.starts_with(FIRE_KEY));
+        if asked.is_some_and(|k| !asks.insert((key.clone(), k.strip_suffix("-fast").unwrap_or(k).to_owned()))) {
+            continue;
+        }
         match same.iter_mut().find(|(k, _, _)| *k == key) {
             Some((_, _, v)) => v.push(found),
             None => same.push((key, key_doc, vec![found])),
@@ -803,10 +937,81 @@ fn server_rows(state: &Path, now: f64, hist: i64, loadavg: Option<Vec<f64>>) -> 
     out
 }
 
-/// A day's five numbers, and how many jobs ended: what a landing's jobs waited in the middle and in the slowest tenth, the
+/// A day's numbers, and how many jobs ended: what a landing's jobs waited in the middle and in the slowest tenth, the
 /// longest wait of a p0, the core-minutes a job held and did not use, and how many of 1,000 jobs ended without a start.
-const DAY: [(&str, &str, f64); 5] = [("landing_middle_s", "landing's jobs waited in the middle, s", 10.0), ("landing_tenth_s", "in their slowest tenth, s", 15.0),
-    ("p0_longest_s", "longest wait of a p0, s", 300.0), ("unused_core_min", "core-min a job held and did not use", 1.0), ("never_started", "of 1,000 jobs never started", 5.0)];
+const DAY: [(&str, &str, f64); 6] = [("landing_middle_s", "landing's jobs waited in the middle, s", 10.0), ("landing_tenth_s", "in their slowest tenth, s", 15.0),
+    ("p0_longest_s", "longest wait of a p0, s", 300.0), ("unused_core_min", "core-min a job held and did not use", 1.0), ("never_started", "of 1,000 jobs never started", 5.0),
+    ("fast_idle_core_h", "core-h older boxes ran while a fast box sat half free", 2.0)];
+/// What the sixth number reads, all from settings: the boxes that should not stand idle (fab_share.day_fast), the older ones
+/// whose jobs could have run there (day_older), and the file of the holds that kept a box off (day_history).
+#[derive(Default)]
+struct Beside { fast: Vec<String>, older: Vec<String>, history: String }
+
+/// One job as it ran: its box, seconds, the cores and bytes it had, the fewest cores it takes, and where it could not go.
+struct Ran { node: String, start: f64, end: f64, cores: f64, least: f64, bytes: f64, pinned: bool, not_on: Vec<String> }
+/// A box kept off from `start` to `end`: whole, or so many of its cores.
+struct Held { node: String, start: f64, end: f64, cores: Option<f64> }
+
+/// Core-hours of the day from `from` that older boxes ran while a fast box had at least half of its cores free and was not
+/// held, counting what fits there and was not pinned; a job's cores are counted for one fast box only. `fast` is
+/// (name, cores for fab, bytes for fab).
+fn idle_beside(ran: &[Ran], held: &[Held], fast: &[(String, f64, f64)], older: &[String], from: i64) -> f64 {
+    let mut at = vec![Vec::new(); 1440];
+    for (i, r) in ran.iter().enumerate() {
+        let minute = |t: f64| ((t - from as f64 + 30.0) / 60.0).floor().clamp(0.0, 1440.0) as usize;
+        for m in at.iter_mut().take(minute(r.end)).skip(minute(r.start)) { m.push(i); }
+    }
+    let mut total = 0.0;
+    for (m, running) in at.iter().enumerate() {
+        let t = from as f64 + m as f64 * 60.0 + 30.0;
+        let mut gone: BTreeMap<usize, f64> = BTreeMap::new();
+        for (name, cores, bytes) in fast {
+            let holds: Vec<&Held> = held.iter().filter(|h| h.node == *name && h.start <= t && t < h.end).collect();
+            if holds.iter().any(|h| h.cores.is_none()) { continue; }
+            let here = || running.iter().map(|&i| &ran[i]).filter(|r| r.node == *name);
+            let free = cores - here().map(|r| r.cores).sum::<f64>() - holds.iter().filter_map(|h| h.cores).sum::<f64>();
+            if free < cores / 2.0 { continue; }
+            let room = bytes - here().map(|r| r.bytes).sum::<f64>();
+            let mut left = free;
+            for &i in running {
+                let r = &ran[i];
+                if !older.contains(&r.node) || r.pinned || r.not_on.contains(name) || r.least > free || r.bytes > room { continue; }
+                let take = (r.cores - gone.get(&i).copied().unwrap_or(0.0)).min(left).max(0.0);
+                *gone.entry(i).or_default() += take;
+                left -= take;
+                total += take;
+            }
+        }
+    }
+    // core-minutes to core-hours
+    total / 60.0
+}
+
+/// The holds of the day: bookings that have ended, with their cores, and whatever else node-history saw keep a box off.
+/// None when node-history cannot be read: then game mode is not known.
+fn held_of(db: &Connection, history: &Value, from: i64) -> Option<Vec<Held>> {
+    let mut held: Vec<Held> = history.get("holds")?.as_array()?.iter().filter(|h| h[5] != "book")
+        .filter_map(|h| Some(Held { node: h[0].as_str()?.to_owned(), start: h[1].as_f64()?, end: h[2].as_f64()?, cores: None })).collect();
+    for r in rows(db, "SELECT node_id, ended_at, book FROM node_book_ends WHERE ended_at > ?", &[&from]).unwrap_or_default() {
+        let b = parse_json(&r[2]).unwrap_or_default();
+        if truthy(b.get("cards_only")) || truthy(b.get("yielded")) { continue; }
+        let (Some(node), Some(end), Some(start)) = (r[0].as_str(), r[1].as_f64(), num(b.get("started")).or_else(|| num(b.get("at")))) else { continue };
+        let cores = num(b.get("cores")).filter(|c| *c > 0.0 && !truthy(b.get("whole")));
+        held.push(Held { node: node.to_owned(), start, end, cores });
+    }
+    Some(held)
+}
+
+/// (name, cores, bytes) fab has on each fast box, from its inventory: what it has less its reserve.
+fn fast_room(inventory: &str, fast: &[String]) -> Vec<(String, f64, f64)> {
+    let Ok(doc) = toml::from_str::<toml::Value>(inventory) else { return Vec::new() };
+    let number = |v: Option<&toml::Value>| v.and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).unwrap_or(0.0);
+    doc.get("node").and_then(toml::Value::as_array).into_iter().flatten().filter_map(|row| {
+        let host = row.get("host").and_then(toml::Value::as_str).filter(|h| fast.iter().any(|f| f == h))?;
+        let less = |key: &str| number(row.get("capabilities").and_then(|c| c.get(key))) - number(row.get("reserve").and_then(|c| c.get(key)));
+        Some((host.to_owned(), less("threads"), less("ram_gb") * f64::from(1 << 30)))
+    }).collect()
+}
 /// How long after a whole booking's end a job it kept off still waits without ringing: the placer's next rounds take it.
 const BOOKING_GRACE_S: i64 = 300;
 /// The share by which a number may be worse than the day before, beside its own step in `DAY`.
@@ -814,25 +1019,63 @@ const DAY_WORSE: f64 = 0.25;
 /// A day begins at 08:00 UTC, in the estate's quiet hours.
 const DAY_START_S: i64 = 28_800;
 
-fn day_of(db: &Connection, from: i64) -> Option<Value> {
-    let mut stmt = db.prepare("SELECT s.spec FROM finished_jobs f CROSS JOIN job_specs s ON s.project_id = f.project_id AND s.job_id = f.job_id WHERE f.stamp >= ? AND f.stamp < ?").ok()?;
+fn day_of(db: &Connection, from: i64, fast: &[(String, f64, f64)], older: &[String], history: &Value) -> Option<Value> {
+    // Jobs that ran in the day and ended up to six hours after it count for the idle cores only.
+    let mut stmt = db.prepare("SELECT s.spec, f.stamp < ?2 FROM finished_jobs f CROSS JOIN job_specs s ON s.project_id = f.project_id AND s.job_id = f.job_id WHERE f.stamp >= ?1 AND f.stamp < ?2 + 21600").ok()?;
     let mut found = stmt.query([from, from + 86_400]).ok()?;
+    let mut ran: Vec<Ran> = Vec::new();
+    let mut dearest: Option<(f64, Value)> = None;
     let (mut landing, mut p0, mut unused, mut never, mut jobs) = (Vec::new(), 0.0_f64, 0.0, 0, 0);
     while let Some(row) = found.next().ok()? {
         let bytes = match row.get_ref(0).ok()? { ValueRef::Blob(b) | ValueRef::Text(b) => b, _ => continue };
         let Some(spec) = serde_json::from_slice::<Value>(bytes).ok().and_then(|v| v.get(FAB_SPEC_KEY).cloned()) else { continue };
-        jobs += 1;
         let used = |k: &str| num(spec.get("kind_use").and_then(|u| u.get(k)));
+        if let (Some(node), Some(wall), Some(end)) = (spec.get("assigned_host").and_then(Value::as_str), used("wall_s"), num(spec.get("finished_ms"))) {
+            let n = |k: &str| num(spec.get(k)).unwrap_or(0.0);
+            ran.push(Ran {
+                node: node.to_owned(), start: end / 1000.0 - wall, end: end / 1000.0, cores: n("allocated_cores"),
+                least: num(spec.get("min_cores")).unwrap_or_else(|| n("allocated_cores")), bytes: n("memory_need_bytes"),
+                pinned: truthy(spec.get("pin_host")) || truthy(spec.get("strict")),
+                not_on: spec.get("exclude_hosts").and_then(Value::as_array).into_iter().flatten().filter_map(|h| h.as_str().map(str::to_owned)).collect(),
+            });
+        }
+        if row.get::<_, i64>(1).ok()? == 0 { continue; }
+        jobs += 1;
+        let spent = num(spec.get("cpu_s")).unwrap_or(0.0);
+        if spent > dearest.as_ref().map_or(0.0, |(most, _)| *most) { dearest = Some((spent, spec.clone())); }
         let Some(wall) = used("wall_s") else { never += 1; continue };
         unused += (used("held_core_s").unwrap_or(0.0) - used("used_core_s").or(used("held_core_s")).unwrap_or(0.0)).max(0.0) / 3600.0;
-        let (Some(sent), Some(ended)) = (num(spec.get("created_ms")), num(spec.get("finished_ms"))) else { continue };
-        let waited = ((ended - sent) / 1000.0 - wall).max(0.0);
+        // Only time in the line. `wall` is the last run's: after a requeue the line began again at `queued_ms`, the waits
+        // before it stand in `waited_before_ms`, and the lost run and the outage that ended it are no wait.
+        let again = num(spec.get("requeue_count")).is_some_and(|n| n > 0.0);
+        let (Some(sent), Some(ended)) = (num(spec.get(if again { "queued_ms" } else { "created_ms" })), num(spec.get("finished_ms"))) else { continue };
+        let before = if again { num(spec.get("waited_before_ms")).unwrap_or(0.0) } else { 0.0 };
+        let waited = ((ended - sent + before) / 1000.0 - wall).max(0.0);
         if spec.get("priority").and_then(Value::as_str) == Some("p0") { p0 = p0.max(waited); }
-        if spec.get("idempotency_key").and_then(Value::as_str).is_some_and(|k| k.starts_with("land-")) { landing.push(waited); }
+        if spec.get("idempotency_key").and_then(Value::as_str).is_some_and(|k| k.starts_with(LAND_KEY)) { landing.push(waited); }
     }
     landing.sort_by(f64::total_cmp);
     let at = |tenths: usize| landing.get(landing.len().saturating_sub(1) * tenths / 10).copied().unwrap_or(0.0).round();
-    (jobs > 0).then(|| json!({"landing_middle_s": at(5), "landing_tenth_s": at(9), "p0_longest_s": p0.round(), "unused_core_min": (unused * 60.0 / f64::from(jobs)).round(), "never_started": (f64::from(never) * 1000.0 / f64::from(jobs)).round(), "jobs": jobs}))
+    let idle = held_of(db, history, from).filter(|_| !fast.is_empty()).map(|held| idle_beside(&ran, &held, fast, older, from).round());
+    let dearest = dearest.map(|(_, spec)| dearest_job(db, &spec));
+    (jobs > 0).then(|| json!({"dearest": dearest, "fast_idle_core_h": idle, "landing_middle_s": at(5), "landing_tenth_s": at(9), "p0_longest_s": p0.round(), "unused_core_min": (unused * 60.0 / f64::from(jobs)).round(), "never_started": (f64::from(never) * 1000.0 / f64::from(jobs)).round(), "jobs": jobs}))
+}
+
+/// The day's job with the most core-hours: what it ran in five words, its project and seat (else who sent it), box, hours.
+fn dearest_job(db: &Connection, spec: &Value) -> String {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let name = |sql: &str, id: Option<&Value>| text(id).and_then(|id| rows(db, sql, &[&id])?.first().and_then(|r| r[0].as_str().map(str::to_owned)));
+    // A leading `env NAME=VALUE` says nothing of the work; a script given inline is named, not printed.
+    let what: Vec<String> = spec.get("command").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+        .skip_while(|w| *w == "env" || w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_uppercase() || c == '_')))
+        .map(|w| if w.contains('\n') { "(inline script)".to_owned() } else { head(w, 24) })
+        .take(5).collect();
+    let project = name("SELECT display_name FROM projects WHERE project_id = ?", spec.get("project"));
+    let seat = text(spec.get("serves").and_then(|s| s.get("seat"))).or_else(|| name("SELECT display_name FROM principals WHERE principal_id = ?", spec.get("submitted_by")));
+    let used = |v: Option<&Value>| num(v).unwrap_or(0.0) / 3600.0;
+    format!("{} {:.1} core-h in {:.1} h on {}, project {}, seat {}: {}", text(spec.get("job_id")).unwrap_or_default(), used(spec.get("cpu_s")),
+        used(spec.get("kind_use").and_then(|u| u.get("wall_s"))), text(spec.get("assigned_host")).unwrap_or_else(|| "?".into()),
+        project.unwrap_or_else(|| "unknown".into()), seat.unwrap_or_else(|| "unknown".into()), what.join(" "))
 }
 
 /// The day's line, and as a flag when one of its numbers is worse than the day before's.
@@ -840,12 +1083,15 @@ fn day_line(days: &Value, name: &str) -> Option<(String, bool)> {
     let (day, before) = (days.get("day")?, days.get("before")?);
     let mut worse = false;
     let words: Vec<String> = DAY.iter().map(|(key, says, step)| {
+        // A number one of the two days could not read is said to be unknown, never zero.
+        if [day, before].iter().any(|d| d.get(*key).is_some_and(Value::is_null)) { return format!("{says} unknown"); }
         let (a, b) = (num(day.get(*key)).unwrap_or(0.0), num(before.get(*key)).unwrap_or(0.0));
         let bad = a > b * (1.0 + DAY_WORSE) && a - b >= *step;
         worse |= bad;
         format!("{says} {a:.0} ({b:.0}{})", if bad { ", WORSE" } else { "" })
     }).collect();
-    Some((format!("day {name}: {} jobs ({}), the day before in brackets: {}", opt(day.get("jobs")), opt(before.get("jobs")), words.join("; ")), worse))
+    let dearest = day.get("dearest").and_then(Value::as_str).map(|d| format!("; dearest job: {d}")).unwrap_or_default();
+    Some((format!("day {name}: {} jobs ({}), the day before in brackets: {}{dearest}", opt(day.get("jobs")), opt(before.get("jobs")), words.join("; ")), worse))
 }
 
 /// Identity admission needs *all* registered hosts, not just live inventory rows.
@@ -966,7 +1212,7 @@ fn node_flags(host: &str, row: &Node, server: &[Value], c: &Conf, now: f64, flag
     let gc: BTreeMap<String, &Value> = rows_with(server, "gc").map(|r| (opt(r.get("gc")), r)).collect();
     let walls = walls_of(server);
     for d in &row.df {
-        let bar = if d.mount == "/" { c.i("fab_share.boot_pct") } else { c.i("fab_share.storage_pct") };
+        let bar = if d.mount == "/" { c.i("BOOT_PCT") } else { c.i("STORAGE_PCT") };
         if d.pct >= bar {
             flags.push(format!("{host}: {} at {}% ({}G free; bar {bar}%)", d.mount, d.pct, d.free_gb));
         }
@@ -977,12 +1223,12 @@ fn node_flags(host: &str, row: &Node, server: &[Value], c: &Conf, now: f64, flag
     // while gc's own last pass (inside gc_fresh_s) says it held it ("within").
     let empty = json!({});
     let last = gc.get(host).copied().unwrap_or(&empty);
-    // "STILL OVER ... used within node.gc_idle_s ... without them within" is not a success.
+    // "STILL OVER ... used within 900 s ... without them within" is not a success.
     // Only the two actual cap verdicts, before or after a sweep, excuse between-pass growth.
     let held = last.get("target").and_then(Value::as_str).and_then(|s| s.strip_prefix("target-cap: ")).is_some_and(|s| {
         let verdict = s.strip_prefix("now ").unwrap_or(s);
         verdict.split_once("G within ").is_some_and(|(used, cap)| digits(used) && cap.strip_suffix('G').is_some_and(digits))
-    }) && num(last.get("at")).is_some_and(|at| now - at < c.f("fab_share.gc_fresh_s"));
+    }) && num(last.get("at")).is_some_and(|at| now - at < c.f("GC_FRESH_S"));
     for h in &row.hot {
         if let Some(cap) = caps.get(host) {
             if h.gen == "0.1" && digits(&h.target_gb) && h.target_gb.parse::<f64>().unwrap_or(0.0) > *cap && !held {
@@ -996,27 +1242,27 @@ fn node_flags(host: &str, row: &Node, server: &[Value], c: &Conf, now: f64, flag
         }
         let own_volume = h.mount == h.path || h.mount == h.real;
         let gb = if digits(&h.gb) { h.gb.parse::<i64>().ok() } else { None };
-        if h.gen == "0.1" && !own_volume && gb.is_some_and(|gb| gb > c.i("fab_share.hot_max_gb")) {
-            flags.push(format!("{host}: fab 0.1 build store {} is {}G (bar {}G)", h.path, h.gb, c.i("fab_share.hot_max_gb")));
+        if h.gen == "0.1" && !own_volume && gb.is_some_and(|gb| gb > c.i("HOT_MAX_GB")) {
+            flags.push(format!("{host}: fab 0.1 build store {} is {}G (bar {}G)", h.path, h.gb, c.i("HOT_MAX_GB")));
         }
-        if h.gen == "early" && gb.is_some_and(|gb| gb > c.i("fab_share.early_max_gb")) {
+        if h.gen == "early" && gb.is_some_and(|gb| gb > c.i(LEGACY_STORE_KEY)) {
             flags.push(format!("{host}: retired legacy fab store {} grew back to {}G", h.path, h.gb));
         }
     }
     // The store scan's own word: a du past its bound is a size UNKNOWN this run, never a node lost.
     for h in &row.hot {
         if h.gb == "TIMEOUT" {
-            flags.push(format!("{host}: du of {} timed out after {}s (fab_share.du_s): its size is UNKNOWN this run", h.path, c.i("fab_share.du_s")));
+            flags.push(format!("{host}: du of {} timed out after {}s (fab_share.du_s): its size is UNKNOWN this run", h.path, c.i("DU_S")));
         }
         if h.target_gb == "TIMEOUT" {
-            let bound = c.i("fab_share.target_du_s");
+            let bound = c.i("TARGET_DU_S");
             flags.push(format!("{host}: du of {}/target timed out after {bound}s (fab_share.target_du_s): its size is UNKNOWN this run", h.path));
         }
     }
     match row.du_rc {
         Some(124) => flags.push(format!(
             "{host}: the store scan did not finish within {}s (fab_share.du_ssh_timeout_s): stores it did not reach are UNKNOWN this run",
-            c.i("fab_share.du_ssh_timeout_s")
+            c.i("DU_SSH_TIMEOUT_S")
         )),
         Some(rc) if rc != 0 && row.hot.is_empty() => flags.push(format!("{host}: the store scan failed (ssh rc {rc}): stores UNKNOWN this run")),
         _ => {}
@@ -1025,10 +1271,10 @@ fn node_flags(host: &str, row: &Node, server: &[Value], c: &Conf, now: f64, flag
     // whole cgroup.
     for j in &row.run {
         let job = format!("job_{}", j.unit.rsplit('-').next().unwrap_or(&j.unit));
-        if walls.get(&job).copied().unwrap_or(0.0) >= c.f("fab_share.service_wall_h") * 3_600_000.0 {
+        if walls.get(&job).copied().unwrap_or(0.0) >= c.f("SERVICE_WALL_H") * 3_600_000.0 {
             continue;
         }
-        if j.silent_s >= c.i("fab_share.stall_min") * 60 && j.cpu_ms_s < c.i("fab_share.stall_cpu_ms") {
+        if j.silent_s >= c.i("STALL_MIN") * 60 && j.cpu_ms_s < c.i("STALL_CPU_MS") {
             flags.push(format!("{host}: job {} log silent {}m at {} ms CPU/s: stalled? (fab job get {job})", j.unit, j.silent_s.div_euclid(60), j.cpu_ms_s));
         }
     }
@@ -1051,7 +1297,7 @@ fn queue_flags(server: &[Value], c: &Conf, flags: &mut Vec<String>) -> Waiting {
         clause == "node_booked" || clause.strip_prefix(pin).is_some_and(|rest| rest == ": node_booked")
     });
     let mut waiting = Waiting::new();
-    let (queue_wait, share_wait) = (c.i("fab_share.queue_wait_s"), c.i("fab_share.share_wait_s"));
+    let (queue_wait, share_wait) = (c.i("QUEUE_WAIT_S"), c.i("SHARE_WAIT_S"));
     for r in rows_with(server, "queued") {
         let project = opt(r.get("queued"));
         let w = r.get("wait_s").and_then(Value::as_i64);
@@ -1083,7 +1329,7 @@ fn queue_flags(server: &[Value], c: &Conf, flags: &mut Vec<String>) -> Waiting {
         }
         // A pinned waiter waits on its one node, whoever holds the cores elsewhere.
         let reason = if booked.is_some() { "node_booked, and no booking of it reads".to_owned() }
-            else { pin_reason(pin, r.get("why").and_then(Value::as_str), c.i("fab_share.pin_reason_chars").max(0) as usize) };
+            else { pin_reason(pin, r.get("why").and_then(Value::as_str), c.i("PIN_REASON_CHARS").max(0) as usize) };
         flags.push(format!("queue: {project} job {} waits {}m+ pinned to {pin}: {reason}", opt(r.get("job")), share_wait.div_euclid(60)));
     }
     waiting
@@ -1114,13 +1360,13 @@ fn flags_of(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64) -> V
             None => projects.push((project, cores)),
         }
     }
-    let share_wait = c.i("fab_share.share_wait_s");
+    let share_wait = c.i("SHARE_WAIT_S");
     for (node, projects) in &by_node {
         let total: f64 = projects.iter().map(|(_, c)| c).sum();
         for (project, cores) in projects {
             let others: Vec<&str> =
                 waiting.iter().filter(|(p, pins)| *p != project && pins.as_ref().is_none_or(|s| s.contains(node))).map(|(p, _)| p.as_str()).collect();
-            if total != 0.0 && cores * 100.0 / total >= c.f("fab_share.share_pct") && !others.is_empty() {
+            if total != 0.0 && cores * 100.0 / total >= c.f("SHARE_PCT") && !others.is_empty() {
                 let others = others.join(", ");
                 flags.push(format!("{node}: {project} asks {cores:.0} of {total:.0} running cores while {others} waits {}m+", share_wait.div_euclid(60)));
             }
@@ -1156,45 +1402,45 @@ fn shut_by(shut: &[Shut]) -> String {
 fn pressure_flags(host: &str, row: &Node, c: &Conf, flags: &mut Vec<String>) {
     let load = row.load.as_ref().filter(|l| l.threads > 0).map(|l| (l, l.load5 * 100.0 / l.threads as f64));
     let context = load.map_or_else(|| "load UNKNOWN".to_owned(), |(l, pct)| format!("load5 {:.1} on {} threads is {pct:.0}%", l.load5, l.threads));
-    let bar = c.f("fab_share.node_cpu_pressure_pct");
+    let bar = c.f("NODE_CPU_PRESSURE_PCT");
     match row.psi.cpu_some {
         Some(cpu) if cpu > bar => {
             let waiting_now = row.psi.cpu_now.is_some_and(|p| p > bar) || !row.shut.is_empty();
             let idle = row.idle.zip(load)
                 .filter(|_| waiting_now)
-                .filter(|(idle, (l, _))| idle * 100.0 >= c.f("fab_share.node_idle_pct") * l.threads as f64);
+                .filter(|(idle, (l, _))| idle * 100.0 >= c.f("NODE_IDLE_PCT") * l.threads as f64);
             if let Some((idle, (l, _))) = idle {
                 flags.push(format!(
                     "idle {host}: {idle:.0} of {} CPUs idle while jobs wait (bar {}%), so not busy: shut by {}; pressure some avg60 {cpu:.1}%; {context}",
                     l.threads,
-                    g(c.f("fab_share.node_idle_pct")),
+                    g(c.f("NODE_IDLE_PCT")),
                     shut_by(&row.shut)
                 ));
             } else { flags.push(format!("cpu {host}: pressure some avg60 {cpu:.1}% (bar {}%); {context}", g(bar))); }
         }
         Some(_) => {}
         None => {
-            if let Some((l, pct)) = load.filter(|(_, pct)| *pct > c.f("fab_share.node_load_pct")) {
+            if let Some((l, pct)) = load.filter(|(_, pct)| *pct > c.f("NODE_LOAD_PCT")) {
                 flags.push(format!(
                     "load {host}: load5 {:.1} (load1 {:.1}) on {} threads is {pct:.0}% (bar {}%); no PSI on this node, judged by load",
                     l.load5,
                     l.load1,
                     l.threads,
-                    g(c.f("fab_share.node_load_pct"))
+                    g(c.f("NODE_LOAD_PCT"))
                 ));
             }
         }
     }
-    if let Some(io) = row.psi.io_full.filter(|io| *io > c.f("fab_share.node_io_pressure_pct")) {
-        flags.push(format!("io {host}: pressure full avg60 {io:.1}% (bar {}%); {context}", g(c.f("fab_share.node_io_pressure_pct"))));
+    if let Some(io) = row.psi.io_full.filter(|io| *io > c.f("NODE_IO_PRESSURE_PCT")) {
+        flags.push(format!("io {host}: pressure full avg60 {io:.1}% (bar {}%); {context}", g(c.f("NODE_IO_PRESSURE_PCT"))));
     }
 }
 
 /// The hourly node-health flags. Each reads "<kind> <subject>: <reading>"; the text before ": " is its key.
 fn watched_flags(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64) -> Vec<String> {
     let mut flags = Vec::new();
-    let ignore = Some(c.t("fab_share.runaway_ignore")).filter(|p| !p.is_empty()).and_then(|p| regex_lite::Regex::new(&p).ok());
-    let fab_cgroup = c.t("fab_share.fab_cgroup");
+    let ignore = Some(c.t("RUNAWAY_IGNORE")).filter(|p| !p.is_empty()).and_then(|p| regex_lite::Regex::new(&p).ok());
+    let fab_cgroup = c.t("FAB_CGROUP");
     let db_readable = database_readable(server);
     for (host, row) in nodes {
         pressure_flags(host, row, c, &mut flags);
@@ -1214,7 +1460,7 @@ fn watched_flags(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64)
             if ignore.as_ref().is_some_and(|re| re.is_match(&p.cgroup)) || whole {
                 continue;
             }
-            let bar = c.f("fab_share.runaway_cores");
+            let bar = c.f("RUNAWAY_CORES");
             let label = job_of(&p.cgroup);
             let job = label.flatten().filter(|j| *j != "-");
             let granted = job.and_then(|j| rows_with(server, "granted").find(|r| r.get("granted").and_then(Value::as_str) == Some(j)));
@@ -1252,25 +1498,25 @@ fn watched_flags(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64)
     let walls = walls_of(server);
     let usual: BTreeMap<String, &Value> = rows_with(server, "usual").map(|r| (opt(r.get("usual")), r)).collect();
     for r in rows_with(server, "live") {
-        if walls.get(&opt(r.get("live"))).copied().unwrap_or(0.0) >= c.f("fab_share.service_wall_h") * 3_600_000.0 {
+        if walls.get(&opt(r.get("live"))).copied().unwrap_or(0.0) >= c.f("SERVICE_WALL_H") * 3_600_000.0 {
             continue; // a declared service runs as long as its wall
         }
         let Some(u) = usual.get(&opt(r.get("kind"))) else { continue };
         let ran = now - num(r.get("since")).unwrap_or(now);
         let (us, un) = (num(u.get("s")).unwrap_or(0.0), u.get("n").and_then(Value::as_i64).unwrap_or(0));
-        if un < c.i("fab_share.wall_min_n") || ran < c.f("fab_share.wall_min_s") || ran <= c.f("fab_share.wall_factor") * us {
+        if un < c.i("WALL_MIN_N") || ran < c.f("WALL_MIN_S") || ran <= c.f("WALL_FACTOR") * us {
             continue;
         }
         let argv = r.get("argv").filter(|a| truthy(Some(a))).map_or_else(|| "argv UNKNOWN".to_owned(), py);
         flags.push(format!(
-            "overrun {}: {} job on {} has run {}, {:.1}x its kind's usual {} (median of {un}; bar {}x): {argv}",
+            "overrun {}: {} job on {} has run {}, {:.1}x its kind's usual {} (p90 of {un}; bar {}x): {argv}",
             opt(r.get("live")),
             opt(r.get("project")),
             opt(r.get("node")),
             age_m_hm(ran),
             ran / us.max(1.0),
             age_m_hm(us),
-            g(c.f("fab_share.wall_factor"))
+            g(c.f("WALL_FACTOR"))
         ));
     }
     for r in rows_with(server, "dup") {
@@ -1423,7 +1669,7 @@ fn posted_flags(flags: &[String], before: &[String], now: &BTreeSet<String>) -> 
 
 /// The nodes to read: fab_share.nodes when set, else fabd's inventory (inv_node rows), in its order.
 fn nodes_of(server: &[Value], c: &Conf) -> Vec<String> {
-    let named = c.w("fab_share.nodes");
+    let named = c.w("NODES");
     if !named.is_empty() {
         return named;
     }
@@ -1579,8 +1825,8 @@ trait World {
     /// its bound a probe's rc is 124 and its stdout what came first.
     fn probes(&mut self, jobs: &[Probe]) -> Vec<(i64, String)>;
     fn load_sample(&mut self, c: &Conf) -> Option<Value>;
-    /// The five numbers of the day of jobs that ended `from` to a day later (day_of).
-    fn day(&mut self, _state: &Path, _from: i64) -> Option<Value> { None }
+    /// The numbers of the day of jobs that ended `from` to a day later (day_of).
+    fn day(&mut self, _state: &Path, _from: i64, _beside: &Beside) -> Option<Value> { None }
     /// One chat post of `text` to `room`; true when fleet chat took it.
     fn post(&mut self, room: &str, text: &str, timeout: Duration) -> bool;
 }
@@ -1655,10 +1901,12 @@ impl World for System {
         server_rows(state, now, hist, loadavg())
     }
 
-    fn day(&mut self, state: &Path, from: i64) -> Option<Value> {
+    fn day(&mut self, state: &Path, from: i64, beside: &Beside) -> Option<Value> {
         let db = Connection::open_with_flags(state.join("fabd.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
         let _ = db.busy_timeout(Duration::from_secs(5));
-        day_of(&db, from)
+        let inventory = fleetd_infra::fs::read_regular(&state.join("inventory.toml")).unwrap_or_default();
+        let history = fleetd_infra::fs::read_regular(&expanduser(&beside.history)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        day_of(&db, from, &fast_room(&String::from_utf8_lossy(&inventory), &beside.fast), &beside.older, &history)
     }
 
     fn probes(&mut self, jobs: &[Probe]) -> Vec<(i64, String)> {
@@ -1671,13 +1919,13 @@ impl World for System {
 
     fn load_sample(&mut self, c: &Conf) -> Option<Value> {
         // The bar again, now: the server row's load1 was the start of this pass.
-        if loadavg()?.first().copied()? < c.f("fab_share.load_bar") {
+        if loadavg()?.first().copied()? < c.f("LOAD_BAR") {
             return None;
         }
         let now = self.now();
-        let doc = sample(c.f("fab_share.sample_s"), now);
-        let file = expanduser(&c.t("fab_share.sample_file"));
-        if let Err(e) = append_capped(&file, &doc.to_string(), c.i("fab_share.sample_keep").max(1) as usize) {
+        let doc = sample(c.f("SAMPLE_S"), now);
+        let file = expanduser(&c.t("SAMPLE_FILE"));
+        if let Err(e) = append_capped(&file, &doc.to_string(), c.i("SAMPLE_KEEP").max(1) as usize) {
             eprintln!("fab-share-check: cannot write {}: {e}", file.display());
         }
         if doc.get("pid").is_none_or(Value::is_null) {
@@ -1731,7 +1979,7 @@ struct Outcome {
 
 /// Each node's two probes: the short probe and the store scan, each told the fab logins (inventory login rows) of its node.
 fn probe_jobs(hosts: &[String], server: &[Value], c: &Conf) -> Vec<Probe> {
-    let ssh = c.w("fab_share.ssh");
+    let ssh = c.w("SSH");
     let bound = |k: &str| fleetd_infra::time::safe_duration_secs(c.f(k).max(0.0));
     let mut jobs = Vec::new();
     for h in hosts {
@@ -1739,11 +1987,11 @@ fn probe_jobs(hosts: &[String], server: &[Value], c: &Conf) -> Vec<Probe> {
         let mut fast = ssh.clone();
         fast.extend([h.clone(), "bash -s".into()]);
         let mut du = fast.clone();
-        du.extend([c.i("fab_share.du_s").to_string(), c.i("fab_share.target_du_s").to_string()]);
+        du.extend([c.i("DU_S").to_string(), c.i("TARGET_DU_S").to_string()]);
         du.extend(users.iter().cloned());
         fast.extend(users);
-        jobs.push((fast, NODE_SH, bound("fab_share.probe_timeout_s")));
-        jobs.push((du, DU_SH, bound("fab_share.du_ssh_timeout_s")));
+        jobs.push((fast, NODE_SH, bound("PROBE_TIMEOUT_S")));
+        jobs.push((du, DU_SH, bound("DU_SSH_TIMEOUT_S")));
     }
     jobs
 }
@@ -1788,7 +2036,7 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
     let global = world.global();
     let fabd = fabd_here(&c, &here, global.as_deref());
     let server = match &fabd {
-        Ok((_, state)) => world.server(state, now, c.i("fab_share.wall_history")),
+        Ok((_, state)) => world.server(state, now, c.i("WALL_HISTORY")),
         Err(why) => vec![json!({"fabd_unknown": head(why, 200)})],
     };
     let hosts = nodes_of(&server, &c);
@@ -1803,7 +2051,7 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
         })
         .collect();
     let load1 = rows_with(&server, "loadavg").find_map(|r| r.get("loadavg").and_then(Value::as_array).and_then(|a| num(a.first())));
-    let due = c.b("fab_share.sample") && fabd.is_ok() && load1.is_some_and(|l| l >= c.f("fab_share.load_bar"));
+    let due = c.b("SAMPLE") && fabd.is_ok() && load1.is_some_and(|l| l >= c.f("LOAD_BAR"));
     let sample = if due { world.load_sample(&c) } else { None };
     let mut flags = flags_of(&nodes, &server, &c, now);
     if hosts.is_empty() && rows_with(&server, "fabd_unknown").next().is_none() {
@@ -1812,7 +2060,8 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
     // The last whole day beside the one before it, read once a day.
     let from = (now.trunc() as i64 - DAY_START_S).div_euclid(86_400) * 86_400 + DAY_START_S - 86_400;
     let kept = prior.get("days").filter(|d| d.get("from").and_then(Value::as_i64) == Some(from)).cloned();
-    let days = kept.or_else(|| fabd.as_ref().ok().and_then(|(_, state)| Some(json!({"from": from, "day": world.day(state, from)?, "before": world.day(state, from - 86_400)?}))));
+    let beside = Beside { fast: c.w("fab_share.day_fast"), older: c.w("fab_share.day_older"), history: c.t("fab_share.day_history") };
+    let days = kept.or_else(|| fabd.as_ref().ok().and_then(|(_, state)| Some(json!({"from": from, "day": world.day(state, from, &beside)?, "before": world.day(state, from - 86_400, &beside)?}))));
     let day = days.as_ref().and_then(|d| day_line(d, &fleetd_infra::time::epoch_ts(from)[..10]));
     if let Some((line, true)) = &day { flags.push(line.clone()); }
     let mut doc = Map::new();
@@ -1825,8 +2074,8 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
     doc.insert("load_sample".into(), sample.clone().unwrap_or(Value::Null));
     let keys: Vec<String> = prior.get("watch_keys").and_then(Value::as_array).map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect()).unwrap_or_default();
     doc.insert("watch_keys".into(), json!(keys));
-    let room = args.room.clone().unwrap_or_else(|| c.t("fab_share.room"));
-    let owner = args.owner.clone().unwrap_or_else(|| c.t("fab_share.owner"));
+    let room = args.room.clone().unwrap_or_else(|| c.t("ROOM"));
+    let owner = args.owner.clone().unwrap_or_else(|| c.t("OWNER"));
     let mut code = 0;
     let mut posted = None;
     if args.post {
@@ -1838,7 +2087,7 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
                 stderr.push_str("fab-share-check: --post needs fab_share.room and fab_share.owner (or --room and --owner)\n");
             } else {
                 let text = format!("{}\n{}", addressed(&owner, &dup_seats(&server, &lines)), lines.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"));
-                delivered = world.post(&room, &text, fleetd_infra::time::safe_duration_secs(c.f("fab_share.post_timeout_s").max(1.0)));
+                delivered = world.post(&room, &text, fleetd_infra::time::safe_duration_secs(c.f("POST_TIMEOUT_S").max(1.0)));
             }
         }
         doc.insert("posted".into(), if delivered { json!(lines) } else { json!([]) });
@@ -1852,7 +2101,7 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
         posted = Some((room.as_str(), if delivered { lines.len() } else { 0 }, code != 0));
     }
     let host = fabd.as_ref().map(|(h, _)| h.clone()).unwrap_or_default();
-    let file = c.t("fab_share.sample_file");
+    let file = c.t("SAMPLE_FILE");
     let mut out = if args.json {
         format!("{}\n", serde_json::to_string_pretty(&Value::Object(doc.clone())).unwrap_or_default())
     } else {
@@ -1902,6 +2151,55 @@ pub fn cli(args: &[String]) -> i32 {
 mod tests {
     use super::*;
 
+    /// 109 core-hours of one standing check were named by nobody until counted by hand.
+    #[test]
+    fn the_days_dearest_job_is_named_with_who_ran_it_and_where() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE finished_jobs(project_id TEXT, job_id TEXT, stamp INT); CREATE TABLE job_specs(project_id TEXT, job_id TEXT, spec TEXT);
+            CREATE TABLE projects(project_id TEXT, display_name TEXT); INSERT INTO projects VALUES ('p','scratch');").unwrap();
+        for (job, cpu) in [("job_small", 60.0), ("job_big", 394_664.0)] {
+            let spec = json!({FAB_SPEC_KEY: {"job_id": job, "project": "p", "cpu_s": cpu, "assigned_host": "box-a", "serves": {"seat": "a-seat"},
+                "command": ["env", "CARGO_BUILD_JOBS=12", "python3", "-c", "import os\nprint(1)"], "kind_use": {"wall_s": 61_775.0}}});
+            db.execute("INSERT INTO finished_jobs VALUES ('p', ?1, 10)", [job]).unwrap();
+            db.execute("INSERT INTO job_specs VALUES ('p', ?1, ?2)", [job, &spec.to_string()]).unwrap();
+        }
+        let day = day_of(&db, 0, &[], &[], &Value::Null).unwrap();
+        let (line, _) = day_line(&json!({"day": day, "before": day}), "d").unwrap();
+        assert!(line.ends_with("; dearest job: job_big 109.6 core-h in 17.2 h on box-a, project scratch, seat a-seat: python3 -c (inline script)"), "{line}");
+    }
+
+    /// Only time in the line is a wait.
+    #[test]
+    fn a_requeued_jobs_lost_run_is_no_wait() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE finished_jobs(project_id TEXT, job_id TEXT, stamp INT); CREATE TABLE job_specs(project_id TEXT, job_id TEXT, spec TEXT);").unwrap();
+        let longest = |job: &str, spec: Value| {
+            db.execute("INSERT INTO finished_jobs VALUES ('p', ?1, 10)", [job]).unwrap();
+            db.execute("INSERT INTO job_specs VALUES ('p', ?1, ?2)", [job, &json!({FAB_SPEC_KEY: spec}).to_string()]).unwrap();
+            day_of(&db, 0, &[], &[], &Value::Null).unwrap()["p0_longest_s"].as_f64().unwrap()
+        };
+        // job_01dca404aaef9579cae5b29f as it stood: it waited 1 s, then 3 s after fabd was back.
+        assert_eq!(longest("job_again", json!({"priority": "p0", "created_ms": 1_798_400_946_008_u64, "queued_ms": 1_798_418_802_420_u64,
+            "finished_ms": 1_798_419_415_207_u64, "requeue_count": 1, "waited_before_ms": 1078, "kind_use": {"wall_s": 610.1}})), 4.0);
+        assert_eq!(longest("job_plain", json!({"priority": "p0", "created_ms": 1000, "queued_ms": 1000, "finished_ms": 101_000,
+            "requeue_count": 0, "kind_use": {"wall_s": 60.0}})), 40.0);
+    }
+
+    #[test]
+    fn cores_of_older_boxes_beside_a_free_fast_box_are_counted_once_and_not_while_it_is_held_or_pinned() {
+        let job = |node: &str, cores: f64, pinned: bool| Ran { node: node.into(), start: 0.0, end: 3600.0, cores, least: 1.0, bytes: 1.0, pinned, not_on: Vec::new() };
+        let fast = [("new-a".to_owned(), 30.0, 100.0), ("new-b".to_owned(), 7.0, 100.0)];
+        let older = ["old-a".to_owned(), "old-b".to_owned()];
+        // 10 free-to-move cores for an hour, though both fast boxes have room; the pinned job stays where it is.
+        let ran = [job("old-a", 10.0, false), job("old-b", 8.0, true)];
+        assert_eq!(idle_beside(&ran, &[], &fast, &older, 0).round(), 10.0);
+        let held = |node: &str| Held { node: node.into(), start: 0.0, end: 1800.0, cores: None };
+        assert_eq!(idle_beside(&ran, &[held("new-a"), held("new-b")], &fast, &older, 0).round(), 5.0);
+        // Fast boxes more than half busy stand idle no longer.
+        let busy = [job("old-a", 10.0, false), job("new-a", 20.0, false), job("new-b", 5.0, false)];
+        assert_eq!(idle_beside(&busy, &[], &fast, &older, 0).round(), 0.0);
+    }
+
     const SCENARIOS: &str = include_str!("../tests/fixtures/fab_share/scenarios.json");
     const EXPECTED: &str = include_str!("../tests/fixtures/fab_share/expected.json");
 
@@ -1947,6 +2245,18 @@ mod tests {
         v.as_object().cloned().unwrap_or_default()
     }
 
+    /// Test-only helper: overlay `fab_share.<lower>` fixture keys onto `Conf` so scenario tests can vary thresholds.
+    fn conf_test(m: &Map<String, Value>) -> Conf {
+        let (mut c, _) = conf(m);
+        for &name in &CONST_NAMES {
+            let key = format!("fab_share.{}", name.to_ascii_lowercase());
+            if let Some(v) = m.get(&key) {
+                c.0.insert(name, v.clone());
+            }
+        }
+        c
+    }
+
     fn strings(v: &Value) -> Vec<String> {
         v.as_array().map(|a| a.iter().map(py).collect()).unwrap_or_default()
     }
@@ -1955,9 +2265,9 @@ mod tests {
     fn a_cap_held_over_only_by_live_jobs_reads_as_kept_live() {
         let doc = json!({
             "fab-nodes/build1": {"last_gc_at": 1, "last_gc_tail": ["  SKIP /t/k (a job holds its lease)"],
-                "last_gc_target": "target-cap: now 52G STILL OVER 40G: live jobs hold 30G (leased or used within node.gc_idle_s), without them within"},
+                "last_gc_target": "target-cap: now 52G STILL OVER 40G: live jobs hold 30G (leased or used within 900 s), without them within"},
             "fab-nodes/warm": {"last_gc_at": 1, "last_gc_tail": [],
-                "last_gc_target": "target-cap: now 52G STILL OVER 40G: running jobs hold 0G (leased within node.gc_idle_s), warm folders used within node.gc_slot_idle_s (900 s) hold 30G, without them within"},
+                "last_gc_target": "target-cap: now 52G STILL OVER 40G: running jobs hold 0G (leased within 900 s), warm folders used within 7200 s hold 30G, without them within"},
             "fab-nodes/build2": {"last_gc_at": 1, "last_gc_tail": [], "last_gc_target": "target-cap: now 52G STILL OVER 40G"},
             "fab-nodes/build3": {"last_gc_at": 1, "last_gc_tail": [], "last_gc_target": "target-cap: now 40G within 60G"},
         });
@@ -1970,7 +2280,7 @@ mod tests {
         assert_eq!(kept("build3"), Some(json!(false)), "{rows:?}");
 
         // Exercise the alarm too. A fresh "without them within" is still an over-cap verdict.
-        let (c, _) = conf(&over(&json!({"fab_share.gc_fresh_s": 60})));
+        let c = conf_test(&over(&json!({"fab_share.gc_fresh_s": 60})));
         let probe = node(&json!({"reachable": true, "hot": [{"gen": "0.1", "target_gb": "70"}]}));
         for (host, cap, expected) in [("build1", 40, Some("below the working set")),
                                      ("build2", 40, Some("not holding it")), ("build3", 60, None)] {
@@ -1993,8 +2303,7 @@ mod tests {
         assert!(!judged.is_empty());
         for (s, e) in judged.iter().zip(exp["judge"].as_array().unwrap()) {
             let name = s["name"].as_str().unwrap();
-            let (c, said) = conf(&over(&s["settings"]));
-            assert!(said.is_empty(), "{name}: {said:?}");
+            let c = conf_test(&over(&s["settings"]));
             let nodes: Vec<(String, Node)> = s["nodes"].as_array().unwrap().iter().map(|n| (py(&n["host"]), node(n))).collect();
             let server = s["server"].as_array().unwrap().clone();
             let now = s["now"].as_f64().unwrap();
@@ -2181,38 +2490,96 @@ mod tests {
             ["duplicate job_a,job_b,job_c: prj_1 has 3 identical jobs queued or running (ref 00ccf854fca5; job_a seat seat-s lane lane/x on node-a age 20m; job_b seat seat-s on node-b age 5m; job_c seat unknown not placed age 1m): bash scripts/test"]
         );
 
+        // The landing engine's own search asks one test on two or three boxes on purpose: its key begins "land-",
+        // so dup_rows leaves those jobs out; two equal jobs of a seat are still named (job_a,job_b,job_c above).
+        let add_land = |job: &str| {
+            let spec = json!({"repo_id": "rep_1", "tip": "00ccf854fca5", "argv": ["bash", "scripts/test"], "serves": Value::Null,
+                FAB_SPEC_KEY: {"idempotency_key": format!("land-{job}")}});
+            db.execute("INSERT INTO jobs VALUES ('prj_1', ?1, 'RUNNING', NULL)", (job,)).unwrap();
+            db.execute("INSERT INTO job_specs VALUES ('prj_1', ?1, ?2, ?3)", (job, spec.to_string(), (now - 30.0) as i64)).unwrap();
+        };
+        add_land("job_d");
+        add_land("job_e");
+        let mut dup2 = Vec::new();
+        dup_rows(&db, &Value::clone, &mut dup2).unwrap();
+        assert_eq!(dup2, dup, "the same three jobs, no landing job beside them");
+
+        // A cure's proof asks one run twice, of any box and of a fast one. The pair is no duplicate; two asks are.
+        let add_fire = |job: &str, tip: &str, key: &str| {
+            let spec = json!({"repo_id": "rep_1", "tip": tip, "argv": ["bash", "-c", "check"], FAB_SPEC_KEY: {"idempotency_key": key}});
+            db.execute("INSERT INTO jobs VALUES ('prj_1', ?1, 'RUNNING', NULL)", (job,)).unwrap();
+            db.execute("INSERT INTO job_specs VALUES ('prj_1', ?1, ?2, ?3)", (job, spec.to_string(), (now - 30.0) as i64)).unwrap();
+        };
+        add_fire("job_74af", "ef42709d3514", "fire-land-2de91cd9c69b382b-cure-ef42709d3514-28cd67f0");
+        add_fire("job_70ef", "ef42709d3514", "fire-land-2de91cd9c69b382b-cure-ef42709d3514-28cd67f0-fast");
+        add_fire("job_one", "b031fa759fd3", "fire-land-3aa022ff33f891d8-cure-b031fa759fd3-73a0ab78");
+        add_fire("job_other", "b031fa759fd3", "fire-land-9999999999999999-cure-b031fa759fd3-73a0ab78-fast");
+        let mut dup3 = Vec::new();
+        dup_rows(&db, &Value::clone, &mut dup3).unwrap();
+        assert_eq!(dup3.iter().map(|r| r["dup"].clone()).collect::<Vec<_>>(), [dup[0]["dup"].clone(), json!(["job_one", "job_other"])]);
+
         // The post wakes the seat that owns them, the configured owner in cc.
         w.server.extend(dup.iter().cloned());
-        let args = Args { post: true, ..Args::default() };
+        let mut args = Args { post: true, room: Some("ops".into()), owner: Some("lead".into()), ..Args::default() };
         assert_eq!(pass(&args, &mut w).code, 0);
         let text = &w.posts[0].1;
         assert!(text.starts_with(&format!("@seat-s {HEAD} (cc @lead)\n")), "{text}");
         assert!(text.contains(&format!("- {}", flags[0])), "{text}");
         // The owner is the seat: no cc. No seat known: the owner alone, as before.
-        w.settings.insert("fab_share.owner".into(), json!("seat-s"));
+        args.owner = Some("seat-s".into());
         pass(&args, &mut w);
         assert!(w.posts[1].1.starts_with(&format!("@seat-s {HEAD}\n")), "{}", w.posts[1].1);
-        w.settings.insert("fab_share.owner".into(), json!("lead"));
+        args.owner = Some("lead".into());
         w.server.retain(|r| r.get("dup").is_none());
         pass(&args, &mut w);
         assert!(w.posts[2].1.starts_with(&format!("@lead {HEAD}\n")), "{}", w.posts[2].1);
     }
 
     #[test]
-    fn defaults_are_the_catalogs_and_a_refused_value_reads_its_default() {
+    fn defaults_match_the_pythons_named_constants() {
         let (c, said) = conf(&Map::new());
         assert!(said.is_empty());
-        assert_eq!(c.i("fab_share.boot_pct"), 85);
-        assert_eq!(c.f("fab_share.service_wall_h"), 12.0);
-        assert_eq!(c.w("fab_share.ssh"), ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
-        assert!(c.b("fab_share.sample"));
-        let (c, said) = conf(&over(&json!({"fab_share.boot_pct": 150, "fab_share.share_pct": 70, "fab_share.nodes": "node-a"})));
-        assert_eq!((c.i("fab_share.boot_pct"), c.i("fab_share.share_pct")), (85, 70));
-        assert!(c.w("fab_share.nodes").is_empty());
-        assert_eq!(said.len(), 2, "{said:?}");
-        for (key, _) in KEYS {
-            assert!(Catalog::shipped_fleet().entry(key).is_some(), "{key} ships in the catalog");
-        }
+        assert_eq!(c.i("BOOT_PCT"), 85);
+        assert_eq!(c.i("STORAGE_PCT"), 90);
+        assert_eq!(c.i("SHARE_PCT"), 60);
+        assert_eq!(c.i("QUEUE_WAIT_S"), 900);
+        assert_eq!(c.i("SHARE_WAIT_S"), 300);
+        assert_eq!(c.i("PIN_REASON_CHARS"), 140);
+        assert_eq!(c.i("HOT_MAX_GB"), 250);
+        assert_eq!(c.i("GC_FRESH_S"), 7200);
+        assert_eq!(c.i(LEGACY_STORE_KEY), 5);
+        assert_eq!(c.i("STALL_MIN"), 120);
+        assert_eq!(c.i("STALL_CPU_MS"), 50);
+        assert_eq!(c.f("SERVICE_WALL_H"), 12.0);
+        assert_eq!(c.f("LOAD_BAR"), 40.0);
+        assert_eq!(c.i("SAMPLE_S"), 20);
+        assert!(c.b("SAMPLE"));
+        assert_eq!(c.t("SAMPLE_FILE"), "~/.local/state/fabd-load-samples.jsonl");
+        assert_eq!(c.i("SAMPLE_KEEP"), 5000);
+        assert_eq!(c.f("NODE_LOAD_PCT"), 100.0);
+        assert_eq!(c.f("NODE_CPU_PRESSURE_PCT"), 40.0);
+        assert_eq!(c.f("NODE_IO_PRESSURE_PCT"), 20.0);
+        assert_eq!(c.f("NODE_IDLE_PCT"), 40.0);
+        assert_eq!(c.f("WALL_FACTOR"), 3.0);
+        assert_eq!(c.i("WALL_MIN_S"), 900);
+        assert_eq!(c.i("WALL_MIN_N"), 5);
+        assert_eq!(c.i("WALL_HISTORY"), 50_000);
+        assert_eq!(c.f("RUNAWAY_CORES"), 8.0);
+        assert_eq!(c.t("FAB_CGROUP"), "/fab.slice/");
+        assert_eq!(c.t("RUNAWAY_IGNORE"), "^/$");
+        assert_eq!(c.i("PROBE_TIMEOUT_S"), 60);
+        assert_eq!(c.i("DU_S"), 90);
+        assert_eq!(c.i("TARGET_DU_S"), 60);
+        assert_eq!(c.i("DU_SSH_TIMEOUT_S"), 330);
+        assert!(c.w("NODES").is_empty());
+        assert_eq!(c.w("SSH"), ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+        assert_eq!(c.t("ROOM"), "");
+        assert_eq!(c.t("OWNER"), "");
+        assert_eq!(c.i("POST_TIMEOUT_S"), 60);
+        assert_eq!(CONST_NAMES.len(), 37);
+        // Unlawful fabd_node.* override still warns and falls back to catalog default.
+        let (_, said) = conf(&over(&json!({"fabd_node.host": 12345})));
+        assert_eq!(said.len(), 1, "{said:?}");
     }
 
     /// A world answered from memory: the probes' answers in order, the post's verdict, and what it was handed.
@@ -2256,7 +2623,7 @@ mod tests {
 
     fn fake(post_ok: bool) -> Fake {
         Fake {
-            settings: over(&json!({"fabd_node.front_host": "hub", "fabd_node.root": "/srv/fabd", "fab_share.room": "ops", "fab_share.owner": "lead"})),
+            settings: over(&json!({"fabd_node.front_host": "hub", "fabd_node.root": "/srv/fabd"})),
             server: vec![
                 json!({"inv_node": "node-a"}),
                 json!({"login": "node-a", "user": "fab"}),
@@ -2285,7 +2652,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fab-share-pass-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state = dir.join("state.json");
-        let args = Args { state: Some(state.clone()), post: true, ..Args::default() };
+        let args = Args { state: Some(state.clone()), post: true, room: Some("ops".into()), owner: Some("lead".into()), ..Args::default() };
         let mut w = fake(true);
         let out = pass(&args, &mut w);
         assert_eq!(out.code, 0, "{}", out.stderr);
@@ -2319,9 +2686,8 @@ mod tests {
         let state = dir.join("report.json");
         let duplicate = "duplicate old-a,old-b";
         std::fs::write(&state, json!({"watch_keys": [duplicate]}).to_string()).unwrap();
-        let args = Args { state: Some(state.clone()), post: true, ..Args::default() };
+        let args = Args { state: Some(state.clone()), post: true, room: Some("ops".into()), owner: Some("lead".into()), ..Args::default() };
         let mut w = fake(true);
-        w.settings.insert("fab_share.nodes".into(), json!(["node-a"]));
         let keys = || serde_json::from_slice::<Value>(&std::fs::read(&state).unwrap()).unwrap()["watch_keys"].clone();
         let clear = format!("cleared: {duplicate}");
         for unreadable in [dir.join("missing"), dir.join("wrong-schema")] {
@@ -2330,6 +2696,7 @@ mod tests {
                 Connection::open(unreadable.join("fabd.sqlite3")).unwrap();
             }
             w.server = server_rows(&unreadable, w.now(), 0, None);
+            w.server.push(json!({"inv_node": "node-a"}));
             let out = pass(&args, &mut w);
             assert!(!w.posts.iter().any(|(_, text)| text.contains(&clear)), "a missing read is not a clear: {:?}", w.posts);
             assert!(out.stdout.contains("fabd: database is UNKNOWN") && out.stdout.contains("queued now: UNKNOWN"), "{}", out.stdout);
@@ -2348,13 +2715,14 @@ mod tests {
     #[test]
     fn a_fabd_elsewhere_reads_unknown_and_no_node_list_is_posted() {
         let mut w = fake(true);
-        w.settings = over(&json!({"fabd_node.front_host": "", "fabd_node.host": "other", "fabd_node.root": "/srv/fabd", "fab_share.room": "ops", "fab_share.owner": "lead"}));
-        let out = pass(&Args { post: true, ..Args::default() }, &mut w);
+        w.settings = over(&json!({"fabd_node.front_host": "", "fabd_node.host": "other", "fabd_node.root": "/srv/fabd"}));
+        let post_args = Args { post: true, room: Some("ops".into()), owner: Some("lead".into()), ..Args::default() };
+        let out = pass(&post_args, &mut w);
         assert!(out.stdout.contains("  - fabd: where it runs is UNKNOWN (fabd runs on other, not on hub; fleetd fab-share-check reads fabd's database where fabd runs); no server reading\n"), "{}", out.stdout);
         assert!(w.probes.is_empty() && w.posts.is_empty());
         let mut w = fake(true);
         w.server = vec![];
-        let out = pass(&Args { post: true, ..Args::default() }, &mut w);
+        let out = pass(&post_args, &mut w);
         assert_eq!(w.posts.len(), 1);
         assert!(w.posts[0].1.ends_with("- fab nodes: UNKNOWN, fabd's inventory named none and fab_share.nodes is unset; no node read"), "{:?}", w.posts);
         assert_eq!(out.code, 0);
@@ -2474,5 +2842,12 @@ mod tests {
             flags.iter().any(|f| f.contains("pinned to box-a: box-a has 90 GiB free against 94 required") && !f.contains("reason UNKNOWN")),
             "expected formatted land_disk_reserve reason in pinned flag, got: {flags:?}"
         );
+    }
+
+    #[test]
+    fn fabd_node_host_override_still_resolves() {
+        let (c, said) = conf(&over(&json!({"fabd_node.host": "box-a"})));
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!(c.t("fabd_node.host"), "box-a");
     }
 }

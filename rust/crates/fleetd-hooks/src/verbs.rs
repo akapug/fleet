@@ -1,5 +1,5 @@
 
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{FileStamp, StatCache};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,64 +8,34 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SWITCH_CACHE_MAX: usize = 256;
 const LEDGER_CACHE_MAX: usize = 16;
 
-
-struct CachedSwitchRecord {
-    path: PathBuf,
-    stamp: FileStamp,
-    target_path: String,
-    seats: Vec<String>,
-}
-
-struct CachedSwitchTarget {
-    path: PathBuf,
-    stamp: FileStamp,
-    events: Vec<String>,
-}
-
-struct CachedRefusedRows {
-    path: PathBuf,
-    stamp: FileStamp,
-    rows: Vec<PyJson>,
-}
-
-struct CachedFrontWindows {
-    path: PathBuf,
-    stamp: FileStamp,
-    windows: Vec<(f64, f64)>,
-}
-
+type SwitchRecordVal = (String, Vec<String>);
+type FrontWindows = Vec<(f64, f64)>;
 type UnansweredRows = Arc<Vec<(f64, Map<String, Value>)>>;
 
-struct CachedUnansweredFile {
-    path: PathBuf,
-    stamp: FileStamp,
-    rows: UnansweredRows,
+static SWITCH_RECORD_CACHE: OnceLock<Mutex<StatCache<PathBuf, SwitchRecordVal>>> = OnceLock::new();
+static SWITCH_TARGET_CACHE: OnceLock<Mutex<StatCache<PathBuf, Vec<String>>>> = OnceLock::new();
+static REFUSED_ROWS_CACHE: OnceLock<Mutex<StatCache<PathBuf, Vec<PyJson>>>> = OnceLock::new();
+static FRONT_WINDOWS_CACHE: OnceLock<Mutex<StatCache<PathBuf, FrontWindows>>> = OnceLock::new();
+static UNANSWERED_FILE_CACHE: OnceLock<Mutex<StatCache<PathBuf, UnansweredRows>>> = OnceLock::new();
+
+fn switch_record_cache() -> &'static Mutex<StatCache<PathBuf, SwitchRecordVal>> {
+    SWITCH_RECORD_CACHE.get_or_init(|| Mutex::new(StatCache::new(SWITCH_CACHE_MAX)))
 }
 
-static SWITCH_RECORD_CACHE: OnceLock<Mutex<Vec<CachedSwitchRecord>>> = OnceLock::new();
-static SWITCH_TARGET_CACHE: OnceLock<Mutex<Vec<CachedSwitchTarget>>> = OnceLock::new();
-static REFUSED_ROWS_CACHE: OnceLock<Mutex<Vec<CachedRefusedRows>>> = OnceLock::new();
-static FRONT_WINDOWS_CACHE: OnceLock<Mutex<Vec<CachedFrontWindows>>> = OnceLock::new();
-static UNANSWERED_FILE_CACHE: OnceLock<Mutex<Vec<CachedUnansweredFile>>> = OnceLock::new();
-
-fn switch_record_cache() -> &'static Mutex<Vec<CachedSwitchRecord>> {
-    SWITCH_RECORD_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+fn switch_target_cache() -> &'static Mutex<StatCache<PathBuf, Vec<String>>> {
+    SWITCH_TARGET_CACHE.get_or_init(|| Mutex::new(StatCache::new(SWITCH_CACHE_MAX)))
 }
 
-fn switch_target_cache() -> &'static Mutex<Vec<CachedSwitchTarget>> {
-    SWITCH_TARGET_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+fn refused_rows_cache() -> &'static Mutex<StatCache<PathBuf, Vec<PyJson>>> {
+    REFUSED_ROWS_CACHE.get_or_init(|| Mutex::new(StatCache::new(LEDGER_CACHE_MAX)))
 }
 
-fn refused_rows_cache() -> &'static Mutex<Vec<CachedRefusedRows>> {
-    REFUSED_ROWS_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+fn front_windows_cache() -> &'static Mutex<StatCache<PathBuf, FrontWindows>> {
+    FRONT_WINDOWS_CACHE.get_or_init(|| Mutex::new(StatCache::new(LEDGER_CACHE_MAX)))
 }
 
-fn front_windows_cache() -> &'static Mutex<Vec<CachedFrontWindows>> {
-    FRONT_WINDOWS_CACHE.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn unanswered_file_cache() -> &'static Mutex<Vec<CachedUnansweredFile>> {
-    UNANSWERED_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+fn unanswered_file_cache() -> &'static Mutex<StatCache<PathBuf, UnansweredRows>> {
+    UNANSWERED_FILE_CACHE.get_or_init(|| Mutex::new(StatCache::new(LEDGER_CACHE_MAX)))
 }
 
 /// Heap census for the `fleet hooks` verb stat-keyed file caches.
@@ -76,7 +46,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
             .read(switch_record_cache(), |r, held| {
                 let bytes: u64 = held
                     .iter()
-                    .map(|e| (e.path.as_os_str().len() + e.target_path.len() + e.seats.iter().map(String::len).sum::<usize>() + 64) as u64)
+                    .map(|(p, _, (tp, seats), _)| (p.as_os_str().len() + tp.len() + seats.iter().map(String::len).sum::<usize>() + 64) as u64)
                     .sum();
                 r.entries(held.len()).bytes(bytes)
             }),
@@ -85,29 +55,54 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
             .read(switch_target_cache(), |r, held| {
                 let bytes: u64 = held
                     .iter()
-                    .map(|e| (e.path.as_os_str().len() + e.events.iter().map(String::len).sum::<usize>() + 48) as u64)
+                    .map(|(p, _, evs, _)| (p.as_os_str().len() + evs.iter().map(String::len).sum::<usize>() + 48) as u64)
                     .sum();
                 r.entries(held.len()).bytes(bytes)
             }),
         fleetd_infra::heap::Reading::new("hooks.verbs.refused_rows", "REFUSED_ROWS_CACHE", "capped")
             .bound(LEDGER_CACHE_MAX)
             .read(refused_rows_cache(), |r, held| {
-                let bytes: u64 = held.iter().map(|e| (e.path.as_os_str().len() + e.rows.len() * 128 + 48) as u64).sum();
+                let bytes: u64 = held.iter().map(|(p, _, rows, _)| (p.as_os_str().len() + rows.len() * 128 + 48) as u64).sum();
                 r.entries(held.len()).bytes(bytes)
             }),
         fleetd_infra::heap::Reading::new("hooks.verbs.front_windows", "FRONT_WINDOWS_CACHE", "capped")
             .bound(LEDGER_CACHE_MAX)
             .read(front_windows_cache(), |r, held| {
-                let bytes: u64 = held.iter().map(|e| (e.path.as_os_str().len() + e.windows.len() * 16 + 48) as u64).sum();
+                let bytes: u64 = held.iter().map(|(p, _, wins, _)| (p.as_os_str().len() + wins.len() * 16 + 48) as u64).sum();
                 r.entries(held.len()).bytes(bytes)
             }),
         fleetd_infra::heap::Reading::new("hooks.verbs.unanswered_files", "UNANSWERED_FILE_CACHE", "capped")
             .bound(LEDGER_CACHE_MAX)
             .read(unanswered_file_cache(), |r, held| {
-                let bytes: u64 = held.iter().map(|e| (e.path.as_os_str().len() + e.rows.len() * 256 + 48) as u64).sum();
+                let bytes: u64 = held.iter().map(|(p, _, rows, _)| (p.as_os_str().len() + rows.len() * 256 + 48) as u64).sum();
                 r.entries(held.len()).bytes(bytes)
             }),
     ]
+}
+
+fn read_settled_cached<T: Clone>(
+    cache: &Mutex<StatCache<PathBuf, T>>,
+    path: &Path,
+    max_len: Option<u64>,
+    load: impl FnOnce() -> Option<(T, Option<FileStamp>)>,
+) -> Option<T> {
+    let pre = FileStamp::of_file(path).filter(|s| max_len.is_none_or(|m| s.len <= m) && s.settled());
+    if let Some(stamp) = pre {
+        if let Ok(mut held) = cache.lock() {
+            if let Some(val) = held.get_matching(path, &stamp) {
+                return Some(val.clone());
+            }
+        }
+    }
+    let (val, post) = load()?;
+    if let (Some(pre_s), Some(post_s)) = (pre, post) {
+        if pre_s == post_s {
+            if let Ok(mut held) = cache.lock() {
+                held.put(path.to_path_buf(), post_s, val.clone(), 0);
+            }
+        }
+    }
+    Some(val)
 }
 
 use fleetd_infra::duty::CliAnswer;
@@ -144,6 +139,7 @@ const GONE: [(&str, &str); 10] = [
 /// The why the client writes for a CLI verb's call the front did not answer (client/cmd/fleet/route.go): the same
 /// ledger, but never a hook.
 const ROUTE_MISS: &str = "route_no_answer";
+const CLIENT_REFUSED: &str = "client_refused";
 /// A seat's hook miss within this many seconds of another named seat's hook miss is CORRELATED with it.
 const SHARED_S: f64 = 60.0;
 /// A miss inside a release flip, widened by these seconds before and after, is the front's, confirmed.
@@ -460,103 +456,51 @@ fn state_tail(path: &Path) -> Option<String> {
 }
 
 fn read_switch_record(where_: &Path) -> Option<(String, Vec<String>)> {
-    let (pre_stamp, pre_settled) = match fs::symlink_metadata(where_) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-            (Some(stamp), settled)
-        }
-        _ => (None, false),
-    };
-    if let (Some(stamp), true) = (pre_stamp, pre_settled) {
-        if let Ok(mut held) = switch_record_cache().lock() {
-            if let Some(pos) = held.iter().position(|e| e.path == where_ && e.stamp == stamp) {
-                let ans = (held[pos].target_path.clone(), held[pos].seats.clone());
-                fleetd_infra::filecache::touch(&mut held, pos);
-                return Some(ans);
-            }
-        }
-    }
-    let (bytes, post_stamp) = state_whole_stamped(where_)?;
-    let record = serde_json::from_slice::<Value>(&bytes).ok()?;
-    let path = record.get("path").and_then(Value::as_str)?.to_owned();
-    let seats: Vec<String> = record
-        .get("seats")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().map(|s| s.as_str().map(str::to_owned).unwrap_or_else(|| s.to_string())).collect())
-        .unwrap_or_default();
-    if pre_settled && pre_stamp == Some(post_stamp) {
-        if let Ok(mut held) = switch_record_cache().lock() {
-            fleetd_infra::filecache::hold_newest(&mut held, SWITCH_CACHE_MAX, CachedSwitchRecord {
-                path: where_.to_path_buf(),
-                stamp: post_stamp,
-                target_path: path.clone(),
-                seats: seats.clone(),
-            }, |a, b| a.path == b.path);
-        }
-    }
-    Some((path, seats))
+    read_settled_cached(switch_record_cache(), where_, None, || {
+        let (bytes, post_stamp) = state_whole_stamped(where_)?;
+        let record = serde_json::from_slice::<Value>(&bytes).ok()?;
+        let path = record.get("path").and_then(Value::as_str)?.to_owned();
+        let seats: Vec<String> = record
+            .get("seats")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|s| s.as_str().map(str::to_owned).unwrap_or_else(|| s.to_string())).collect())
+            .unwrap_or_default();
+        Some(((path, seats), Some(post_stamp)))
+    })
 }
 
 fn read_switch_target(path: &str) -> Option<Vec<String>> {
     let target = fleetd_infra::fs::shared_target(Path::new(path)).ok()?;
-    let (pre_stamp, pre_settled) = match fs::symlink_metadata(&target) {
-        Ok(meta) if meta.file_type().is_file() && meta.len() <= SWITCHED_MAX_BYTES => {
-            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-            (Some(stamp), settled)
-        }
-        _ => (None, false),
-    };
-    if let (Some(stamp), true) = (pre_stamp, pre_settled) {
-        if let Ok(mut held) = switch_target_cache().lock() {
-            if let Some(pos) = held.iter().position(|e| e.path == target && e.stamp == stamp) {
-                let events = held[pos].events.clone();
-                fleetd_infra::filecache::touch(&mut held, pos);
-                return Some(events);
-            }
-        }
-    }
-    let (b, _) = fleetd_infra::fs::read_no_follow(&target, SWITCHED_MAX_BYTES, false).ok()?;
-    let post_stamp = fs::symlink_metadata(&target)
-        .ok()
-        .filter(|m| m.file_type().is_file())
-        .map(|m| fleetd_infra::filecache::meta_stamp(&m).0);
-    let doc = serde_json::from_slice::<Value>(&b).ok()?;
-    let hooks = doc.as_object()?.get("hooks").cloned().unwrap_or(Value::Null);
-    let events = match hooks.as_object() {
-        None if hooks.is_null() => Vec::new(),
-        None => return None,
-        Some(hooks) => {
-            let mut events: Vec<String> = hooks
-                .iter()
-                .filter(|(_, groups)| {
-                    groups.as_array().is_some_and(|groups| {
-                        groups.iter().filter_map(Value::as_object).any(|group| {
-                            group.get("hooks").and_then(Value::as_array).is_some_and(|hooks| {
-                                hooks.iter().filter_map(Value::as_object).any(|hook| {
-                                    hook.get("command").and_then(Value::as_str).is_some_and(runs_early)
+    read_settled_cached(switch_target_cache(), &target, Some(SWITCHED_MAX_BYTES), || {
+        let (b, _) = fleetd_infra::fs::read_no_follow(&target, SWITCHED_MAX_BYTES, false).ok()?;
+        let post_stamp = FileStamp::of_file(&target);
+        let doc = serde_json::from_slice::<Value>(&b).ok()?;
+        let hooks = doc.as_object()?.get("hooks").cloned().unwrap_or(Value::Null);
+        let events = match hooks.as_object() {
+            None if hooks.is_null() => Vec::new(),
+            None => return None,
+            Some(hooks) => {
+                let mut events: Vec<String> = hooks
+                    .iter()
+                    .filter(|(_, groups)| {
+                        groups.as_array().is_some_and(|groups| {
+                            groups.iter().filter_map(Value::as_object).any(|group| {
+                                group.get("hooks").and_then(Value::as_array).is_some_and(|hooks| {
+                                    hooks.iter().filter_map(Value::as_object).any(|hook| {
+                                        hook.get("command").and_then(Value::as_str).is_some_and(runs_early)
+                                    })
                                 })
                             })
                         })
                     })
-                })
-                .map(|(event, _)| event.clone())
-                .collect();
-            events.sort();
-            events
-        }
-    };
-    if let (true, Some(stamp)) = (pre_settled, post_stamp) {
-        if pre_stamp == Some(stamp) {
-            if let Ok(mut held) = switch_target_cache().lock() {
-                fleetd_infra::filecache::hold_newest(&mut held, SWITCH_CACHE_MAX, CachedSwitchTarget {
-                    path: target,
-                    stamp,
-                    events: events.clone(),
-                }, |a, b| a.path == b.path);
+                    .map(|(event, _)| event.clone())
+                    .collect();
+                events.sort();
+                events
             }
-        }
-    }
-    Some(events)
+        };
+        Some((events, post_stamp))
+    })
 }
 
 fn switched_files(artifacts: &Path) -> Vec<Switched> {
@@ -585,47 +529,22 @@ fn runs_early(command: &str) -> bool {
 
 fn refused_rows(global_dir: &Path) -> Vec<PyJson> {
     let path = global_dir.join(".state").join(fleetd_store::settings::products::REFUSED_LEDGER);
-    let (pre_stamp, pre_settled) = match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-            (Some(stamp), settled)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        _ => (None, false),
-    };
-    if let (Some(stamp), true) = (pre_stamp, pre_settled) {
-        if let Ok(mut held) = refused_rows_cache().lock() {
-            if let Some(pos) = held.iter().position(|e| e.path == path && e.stamp == stamp) {
-                let rows = held[pos].rows.clone();
-                fleetd_infra::filecache::touch(&mut held, pos);
-                return rows;
+    read_settled_cached(refused_rows_cache(), &path, None, || {
+        let (bytes, post_stamp) = state_whole_stamped(&path)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let rows: Vec<PyJson> =
+            text.lines().filter_map(pyjson::loads).filter(|row| matches!(row.get("key"), Some(PyJson::Str(_)))).collect();
+        let mark = |row: &PyJson| (row.get("key").cloned(), row.get("why").cloned());
+        let mut out: Vec<PyJson> = Vec::new();
+        let skip = rows.len().saturating_sub(REFUSED_SHOWN);
+        for row in rows.into_iter().skip(skip) {
+            if !out.iter().any(|kept| mark(kept) == mark(&row)) {
+                out.push(row);
             }
         }
-    }
-    let Some((bytes, post_stamp)) = state_whole_stamped(&path) else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let rows: Vec<PyJson> =
-        text.lines().filter_map(pyjson::loads).filter(|row| matches!(row.get("key"), Some(PyJson::Str(_)))).collect();
-    let mark = |row: &PyJson| (row.get("key").cloned(), row.get("why").cloned());
-    let mut out: Vec<PyJson> = Vec::new();
-    let skip = rows.len().saturating_sub(REFUSED_SHOWN);
-    for row in rows.into_iter().skip(skip) {
-        if !out.iter().any(|kept| mark(kept) == mark(&row)) {
-            out.push(row);
-        }
-    }
-    if pre_settled && pre_stamp == Some(post_stamp) {
-        if let Ok(mut held) = refused_rows_cache().lock() {
-            fleetd_infra::filecache::hold_newest(&mut held, LEDGER_CACHE_MAX, CachedRefusedRows {
-                path,
-                stamp: post_stamp,
-                rows: out.clone(),
-            }, |a, b| a.path == b.path);
-        }
-    }
-    out
+        Some((out, Some(post_stamp)))
+    })
+    .unwrap_or_default()
 }
 
 /// A refusal row as `fleet hooks` shows it: never the refused value's contents, which the catalog law did not take,
@@ -645,45 +564,20 @@ fn redacted(row: &PyJson) -> PyJson {
 }
 
 fn read_unanswered_file(path: &Path) -> Option<UnansweredRows> {
-    let (pre_stamp, pre_settled) = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-            (Some(stamp), settled)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        _ => (None, false),
-    };
-    if let (Some(stamp), true) = (pre_stamp, pre_settled) {
-        if let Ok(mut held) = unanswered_file_cache().lock() {
-            if let Some(pos) = held.iter().position(|e| e.path == path && e.stamp == stamp) {
-                let rows = Arc::clone(&held[pos].rows);
-                fleetd_infra::filecache::touch(&mut held, pos);
-                return Some(rows);
+    read_settled_cached(unanswered_file_cache(), path, None, || {
+        let (bytes, post_stamp) = state_whole_stamped(path)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut parsed = Vec::new();
+        for line in text.lines() {
+            let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if let Some(ts) = row.get("ts").and_then(Value::as_f64) {
+                parsed.push((ts, row));
             }
         }
-    }
-    let (bytes, post_stamp) = state_whole_stamped(path)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut parsed = Vec::new();
-    for line in text.lines() {
-        let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if let Some(ts) = row.get("ts").and_then(Value::as_f64) {
-            parsed.push((ts, row));
-        }
-    }
-    let rows = Arc::new(parsed);
-    if pre_settled && pre_stamp == Some(post_stamp) {
-        if let Ok(mut held) = unanswered_file_cache().lock() {
-            fleetd_infra::filecache::hold_newest(&mut held, LEDGER_CACHE_MAX, CachedUnansweredFile {
-                path: path.to_path_buf(),
-                stamp: post_stamp,
-                rows: Arc::clone(&rows),
-            }, |a, b| a.path == b.path);
-        }
-    }
-    Some(rows)
+        Some((Arc::new(parsed), Some(post_stamp)))
+    })
 }
 
 /// The client's NO ANSWER rows in the last `hours`, the rotation first, then the current file.
@@ -695,7 +589,7 @@ fn rows(state_root: &Path, hours: f64, now: f64) -> Vec<Map<String, Value>> {
             continue;
         };
         for (ts, row) in parsed.iter() {
-            if *ts >= since_ms {
+            if *ts >= since_ms && row.get("why").and_then(Value::as_str) != Some(CLIENT_REFUSED) {
                 out.push(row.clone());
             }
         }
@@ -720,58 +614,30 @@ fn why_of(row: &Map<String, Value>) -> String {
 }
 
 fn front_windows(journal: &Path) -> Option<Vec<(f64, f64)>> {
-    let (pre_stamp, pre_settled) = match fs::symlink_metadata(journal) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-            (Some(stamp), settled)
-        }
-        _ => (None, false),
-    };
-    if let (Some(stamp), true) = (pre_stamp, pre_settled) {
-        if let Ok(mut held) = front_windows_cache().lock() {
-            if let Some(pos) = held.iter().position(|e| e.path == journal && e.stamp == stamp) {
-                let windows = held[pos].windows.clone();
-                fleetd_infra::filecache::touch(&mut held, pos);
-                return Some(windows);
-            }
-        }
-    }
-    let raw = state_tail(journal)?;
-    let post_stamp = fs::symlink_metadata(journal)
-        .ok()
-        .filter(|m| m.file_type().is_file())
-        .map(|m| fleetd_infra::filecache::meta_stamp(&m).0);
-    let mut out = Vec::new();
-    let mut opened: Option<f64> = None;
-    for line in raw.lines() {
-        let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let Some(at) = row.get("ts").and_then(Value::as_str).and_then(strict_ts_epoch) else {
-            continue;
-        };
-        match row.get("action").and_then(Value::as_str) {
-            Some("flip-intent" | "restart-pending") if opened.is_none() => opened = Some(at),
-            Some("restart-complete") => {
-                if let Some(start) = opened.take() {
-                    out.push(((start - FRONT_BEFORE_S) * 1000.0, (at + FRONT_AFTER_S) * 1000.0));
+    read_settled_cached(front_windows_cache(), journal, None, || {
+        let raw = state_tail(journal)?;
+        let post_stamp = FileStamp::of_file(journal);
+        let mut out = Vec::new();
+        let mut opened: Option<f64> = None;
+        for line in raw.lines() {
+            let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(at) = row.get("ts").and_then(Value::as_str).and_then(strict_ts_epoch) else {
+                continue;
+            };
+            match row.get("action").and_then(Value::as_str) {
+                Some("flip-intent" | "restart-pending") if opened.is_none() => opened = Some(at),
+                Some("restart-complete") => {
+                    if let Some(start) = opened.take() {
+                        out.push(((start - FRONT_BEFORE_S) * 1000.0, (at + FRONT_AFTER_S) * 1000.0));
+                    }
                 }
-            }
-            _ => {}
-        }
-    }
-    if let (true, Some(stamp)) = (pre_settled, post_stamp) {
-        if pre_stamp == Some(stamp) {
-            if let Ok(mut held) = front_windows_cache().lock() {
-                fleetd_infra::filecache::hold_newest(&mut held, LEDGER_CACHE_MAX, CachedFrontWindows {
-                    path: journal.to_path_buf(),
-                    stamp,
-                    windows: out.clone(),
-                }, |a, b| a.path == b.path);
+                _ => {}
             }
         }
-    }
-    Some(out)
+        Some((out, post_stamp))
+    })
 }
 
 pub fn classify(rows: &[Map<String, Value>], windows: Option<&[(f64, f64)]>) -> Vec<&'static str> {

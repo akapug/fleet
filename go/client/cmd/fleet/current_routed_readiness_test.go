@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -22,8 +23,11 @@ func TestCurrentRoutedReadiness(t *testing.T) {
 		code, connects, requests int
 		stderr                   string
 		minTime, maxTime         time.Duration
+		stopped                  bool // on purpose, a moment ago; its next start is 300 ms away
 	}{
 		{name: "down refused", bound: 2000, code: 2, stderr: "fleet's server does not run", maxTime: 5 * time.Second},
+		{name: "stopped on purpose, then started", stopped: true, bound: 5000, steps: []string{"ok"}, connects: 1, requests: 1,
+			stderr: "stopped on purpose a moment ago", minTime: 250 * time.Millisecond},
 		{name: "start then one write", bound: 1500, steps: []string{"reset", "reset", "ok", "ok"}, connects: 4, requests: 1, minTime: 80 * time.Millisecond},
 		{name: "launch prepares once", launch: "launch", bound: 1500, steps: []string{"reset", "ok", "ok"}, connects: 3, requests: 1},
 		{name: "seat launch prepares once", launch: "seat launch", bound: 1500, steps: []string{"reset", "ok", "ok"}, connects: 3, requests: 1},
@@ -99,6 +103,18 @@ func TestCurrentRoutedReadiness(t *testing.T) {
 			if tc.steps == nil {
 				ln.SetUnlinkOnClose(false) // a down socket in an estate that has served
 				ln.Close()
+			}
+			if tc.stopped {
+				record := filepath.Join(root, phaseFile)
+				selfPhase(t, root, "ready")
+				ready, _ := os.ReadFile(record)
+				boot, _ := bootAndTick(t)
+				os.WriteFile(record, fmt.Appendf(nil, `{"phase":"stopping","asked":"terminate","boot_id":%q,"since":%d}`, boot, time.Now().Unix()), 0o600)
+				os.Rename(path, path+".away")
+				time.AfterFunc(300*time.Millisecond, func() {
+					os.Rename(path+".away", path)
+					os.WriteFile(record, ready, 0o600)
+				})
 			}
 			type tally struct{ connects, requests int }
 			done := make(chan tally, 1)

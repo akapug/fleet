@@ -14,12 +14,20 @@
 //! answered — it is simply not held, so the next call pays the read again (never a wrong answer, only a
 //! missed saving).
 
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
+use std::hash::Hash;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Default idle TTL for [`StatCache`] and other long-lived caches (10 min): an entry nobody asked for in 10 minutes goes.
+pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(600);
+const IDLE_SWEEP_STRIDE: Duration = Duration::from_secs(30);
 
 const RACY_NS: i64 = 2_000_000_000;
 /// The same racy window in unix seconds as an `f64`, for callers whose stamps are
@@ -45,6 +53,9 @@ pub fn hold_newest<T>(held: &mut Vec<T>, cap: usize, entry: T, same: impl Fn(&T,
     held.push(entry);
 }
 
+/// A cached entry nobody asked for in this long goes; the heap census, which reads every cache, drops it (and never waits for its lock).
+pub const IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Moves the entry at `pos`, just read, to the newest end, for a cache of [`hold_newest`] that evicts the least read.
 pub fn touch<T>(held: &mut Vec<T>, pos: usize) {
     if pos + 1 < held.len() {
@@ -54,7 +65,7 @@ pub fn touch<T>(held: &mut Vec<T>, pos: usize) {
 }
 
 /// What names one state of a file on disk: the one stamp every stat-keyed cache in the workspace compares.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileStamp {
     pub dev: u64,
     pub ino: u64,
@@ -82,6 +93,11 @@ impl FileStamp {
     pub fn of_file(path: &Path) -> Option<Self> {
         let m = fs::symlink_metadata(path).ok()?;
         m.file_type().is_file().then(|| Self::from_meta(&m))
+    }
+
+    /// Cursor identity vector for [`crate::checkpoint::Cursor`].
+    pub fn identity(&self) -> Vec<i64> {
+        vec![self.dev as i64, self.ino as i64, self.len as i64, self.mtime, self.mtime_nsec, self.ctime, self.ctime_nsec]
     }
 
     /// Old enough past the racy window that a second write cannot have left it unchanged.
@@ -117,12 +133,20 @@ impl FileStamp {
 }
 
 /// Head+tail byte fingerprint verifying that a growing append-only file kept its previously read prefix intact.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppendProbe {
     pub stamp: FileStamp,
     pub read_to: u64,
     head: Vec<u8>,
     tail: Vec<u8>,
+}
+
+/// Classification of an opened regular file against a previously captured [`AppendProbe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeMatch {
+    Unchanged,
+    Append,
+    Reset,
 }
 
 fn read_head_tail(file: &mut fs::File, read_to: u64) -> io::Result<(Vec<u8>, Vec<u8>)> {
@@ -151,6 +175,14 @@ impl AppendProbe {
         Ok(Self { stamp, read_to, head, tail })
     }
 
+    /// Snapshot head+tail bytes directly from an in-memory buffer already read/written at `stamp`.
+    pub fn from_bytes(stamp: FileStamp, bytes: &[u8]) -> Self {
+        let n = bytes.len().min(Self::BYTES);
+        let head = bytes[..n].to_vec();
+        let tail = bytes[bytes.len() - n..].to_vec();
+        Self { stamp, read_to: bytes.len() as u64, head, tail }
+    }
+
     /// True if `file` (at `post_stamp`) still holds the exact prefix `[0..self.read_to]` previously folded.
     pub fn prefix_matches(&self, file: &mut fs::File, post_stamp: FileStamp) -> bool {
         self.read_to > 0
@@ -161,6 +193,261 @@ impl AppendProbe {
             && read_head_tail(file, self.read_to)
                 .ok()
                 .is_some_and(|(h, t)| h == self.head && t == self.tail)
+    }
+
+    /// Classify `file` (`post_stamp`) against this probe: unchanged, append-only growth, or reset.
+    pub fn match_file(&self, file: &mut fs::File, post_stamp: FileStamp) -> ProbeMatch {
+        if !self.prefix_matches(file, post_stamp) {
+            return ProbeMatch::Reset;
+        }
+        if post_stamp.len == self.read_to {
+            ProbeMatch::Unchanged
+        } else {
+            ProbeMatch::Append
+        }
+    }
+
+    /// Re-verify `path` (no-follow) matches `expected_stamp` and both head and tail probe bytes (even inside the racy window).
+    pub fn matches_exact(&self, path: &Path, expected_stamp: FileStamp) -> bool {
+        let Ok(mut file) = crate::fs::open_no_follow(path, OpenOptions::new().read(true), true) else {
+            return false;
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let post = FileStamp::from_meta(&meta);
+        if post != expected_stamp || post != self.stamp || post.len != self.read_to {
+            return false;
+        }
+        read_head_tail(&mut file, self.read_to)
+            .ok()
+            .is_some_and(|(h, t)| h == self.head && t == self.tail)
+    }
+}
+
+/// Result of attempting an overlap-verified incremental tail read on an append-only regular file.
+pub enum AppendDelta {
+    /// Prefix verified: `buf[..probe_len]` matches `prev_probe`, `buf[probe_len..]` are the newly appended bytes.
+    Delta { buf: Vec<u8>, probe_len: usize, stamp: FileStamp, settled: bool },
+    /// Cannot advance incrementally (missing, rotated, truncated, probe mismatch, or concurrent edit).
+    Fallback,
+}
+
+/// Read newly appended bytes past `prev_end`, verifying `prev_probe` immediately preceding `prev_end`
+/// and confirming `path`'s stat still matches after the read.
+pub fn read_append_delta(
+    path: &Path,
+    prev_stamp: FileStamp,
+    prev_end: u64,
+    prev_probe: &[u8],
+) -> io::Result<AppendDelta> {
+    let mut fh = match crate::fs::open_no_follow(path, OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(AppendDelta::Fallback),
+        Err(e) => return Err(e),
+    };
+    let fmeta = fh.metadata()?;
+    if !fmeta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if fmeta.dev() != prev_stamp.dev
+        || fmeta.ino() != prev_stamp.ino
+        || fmeta.len() <= prev_stamp.len
+        || fmeta.len() < prev_end
+    {
+        return Ok(AppendDelta::Fallback);
+    }
+    let probe_len = prev_probe.len();
+    let Some(read_start) = prev_end.checked_sub(probe_len as u64) else {
+        return Ok(AppendDelta::Fallback);
+    };
+    let delta_total = fmeta.len().saturating_sub(read_start);
+    let Ok(need) = usize::try_from(delta_total) else {
+        return Ok(AppendDelta::Fallback);
+    };
+    if fh.seek(SeekFrom::Start(read_start)).is_err() {
+        return Ok(AppendDelta::Fallback);
+    }
+    let mut buf = Vec::with_capacity(need);
+    if fh.by_ref().take(delta_total).read_to_end(&mut buf).is_err()
+        || buf.len() != need
+        || &buf[..probe_len] != prev_probe
+    {
+        return Ok(AppendDelta::Fallback);
+    }
+    let (stamp, settled) = meta_stamp(&fmeta);
+    if FileStamp::of_file(path) != Some(stamp) {
+        return Ok(AppendDelta::Fallback);
+    }
+    Ok(AppendDelta::Delta { buf, probe_len, stamp, settled })
+}
+
+/// Bounded LRU cache keyed by `K` with stat/stamp `S`, value `V`, optional byte budget, and idle eviction
+/// (default [`DEFAULT_IDLE_TTL`] = 10 min).
+pub struct StatCache<K, V, S = FileStamp> {
+    cap: usize,
+    max_bytes: Option<usize>,
+    max_item_bytes: Option<usize>,
+    idle_ttl: Option<Duration>,
+    last_sweep: Instant,
+    tick: u64,
+    total_bytes: usize,
+    entries: HashMap<K, (u64, Instant, S, usize, V)>,
+}
+
+impl<K, V, S> StatCache<K, V, S>
+where
+    K: Eq + Hash + Clone,
+{
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            max_bytes: None,
+            max_item_bytes: None,
+            idle_ttl: Some(DEFAULT_IDLE_TTL),
+            last_sweep: Instant::now(),
+            tick: 0,
+            total_bytes: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    pub fn with_max_item_bytes(mut self, max_item_bytes: usize) -> Self {
+        self.max_item_bytes = Some(max_item_bytes);
+        self
+    }
+
+    pub fn with_idle_ttl(mut self, idle_ttl: Option<Duration>) -> Self {
+        self.idle_ttl = idle_ttl;
+        self
+    }
+
+    /// Evict entries untouched for at least `idle_ttl` as of `now`, returning how many went.
+    pub fn prune_idle(&mut self, now: Instant) -> usize {
+        self.last_sweep = now;
+        let Some(ttl) = self.idle_ttl else { return 0 };
+        let before = self.entries.len();
+        let mut total = 0usize;
+        self.entries.retain(|_, (_, at, _, b, _)| {
+            let keep = now.saturating_duration_since(*at) < ttl;
+            if keep {
+                total = total.saturating_add(*b);
+            }
+            keep
+        });
+        self.total_bytes = total;
+        before - self.entries.len()
+    }
+
+    fn maybe_sweep(&mut self, now: Instant) {
+        if self.idle_ttl.is_some() && now.saturating_duration_since(self.last_sweep) >= IDLE_SWEEP_STRIDE {
+            self.prune_idle(now);
+        }
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn shallow_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(K, (u64, Instant, S, usize, V))>())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &S, &V, usize)> {
+        self.entries.iter().map(|(k, (_, _, s, b, v))| (k, s, v, *b))
+    }
+
+    pub fn get_if<Q: ?Sized + Hash + Eq>(&mut self, key: &Q, pred: impl FnOnce(&S, &V) -> bool) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        let now = Instant::now();
+        self.maybe_sweep(now);
+        if self.idle_ttl.is_some_and(|ttl| self.entries.get(key).is_some_and(|slot| now.saturating_duration_since(slot.1) >= ttl)) {
+            self.remove(key);
+            return None;
+        }
+        let next = self.tick.wrapping_add(1);
+        let slot = self.entries.get_mut(key)?;
+        if !pred(&slot.2, &slot.4) {
+            return None;
+        }
+        self.tick = next;
+        slot.0 = next;
+        slot.1 = now;
+        Some(&slot.4)
+    }
+
+    pub fn get_matching<Q: ?Sized + Hash + Eq>(&mut self, key: &Q, stamp: &S) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        S: PartialEq,
+    {
+        self.get_if(key, |s, _| s == stamp)
+    }
+
+    pub fn get_entry<Q: ?Sized + Hash + Eq>(&self, key: &Q) -> Option<(&S, &V)>
+    where
+        K: Borrow<Q>,
+    {
+        self.entries.get(key).map(|(_, _, s, _, v)| (s, v))
+    }
+
+    pub fn remove<Q: ?Sized + Hash + Eq>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        let (_, _, _, old_bytes, val) = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        Some(val)
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &S, &V) -> bool) {
+        let mut total = 0usize;
+        self.entries.retain(|k, (_, _, s, b, v)| {
+            let ok = keep(k, s, v);
+            if ok {
+                total = total.saturating_add(*b);
+            }
+            ok
+        });
+        self.total_bytes = total;
+    }
+
+    pub fn put(&mut self, key: K, stamp: S, value: V, cost: usize) -> bool {
+        let now = Instant::now();
+        self.maybe_sweep(now);
+        self.remove(&key);
+        if self.max_item_bytes.is_some_and(|m| cost > m) || self.max_bytes.is_some_and(|m| cost > m) {
+            return false;
+        }
+        while self.entries.len() >= self.cap
+            || self.max_bytes.is_some_and(|m| self.total_bytes.saturating_add(cost) > m)
+        {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, (t, ..))| *t).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(cost);
+        self.entries.insert(key, (self.tick, now, stamp, cost, value));
+        true
     }
 }
 
@@ -216,6 +503,46 @@ impl<T: Clone> AppendLogCache<T> {
             }
             _ => Err((T::default(), 0)),
         }
+    }
+
+    /// The state of the log at `path`, `each` folding in every whole line past the held prefix, in order. A last line not yet
+    /// ended waits for its end; a line past the line bound is passed over.
+    pub fn fold(&self, path: &Path, mut each: impl FnMut(&mut T, crate::lines::Line<'_>)) -> io::Result<T>
+    where
+        T: Default,
+    {
+        if let Some(state) = self.settled_hit(path) {
+            return Ok(state);
+        }
+        let mut file = crate::fs::open_no_follow(path, OpenOptions::new().read(true), true)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        let stamp = FileStamp::from_meta(&meta);
+        let (mut state, mut read_to) = match self.resume_or_hit(path, &mut file, stamp) {
+            Ok(state) => return Ok(state),
+            Err(resume) => resume,
+        };
+        file.seek(SeekFrom::Start(read_to))?;
+        crate::lines::Lines::new(&file, read_to).for_each(|line| {
+            if line.terminated {
+                read_to = line.at.saturating_add(line.len);
+                if !line.over_long {
+                    each(&mut state, line);
+                }
+            }
+        })?;
+        self.store(path, &mut file, stamp, read_to, state.clone());
+        Ok(state)
+    }
+
+    /// `reading` of what the cache holds, each log's state measured by `bytes`.
+    pub fn census(&self, reading: crate::heap::Reading, bytes: impl Fn(&T) -> u64) -> crate::heap::Reading {
+        reading.bound(self.cap).read(&self.entries, |r, held| {
+            let held_bytes = |e: &AppendLogEntry<T>| (e.path.as_os_str().len() + e.probe.head.len() + e.probe.tail.len()) as u64 + bytes(&e.state);
+            r.entries(held.len()).bytes(held.iter().map(held_bytes).sum())
+        })
     }
 
     /// Save the folded prefix `[0..read_to]` when `file` still matches `post_stamp` after scanning.
@@ -520,5 +847,15 @@ mod tests {
             rchar < 4096,
             "second sweep over {n} tiny settled files read {rchar} B (expected < 4 KiB; eviction thrash reads ~254 KiB)"
         );
+    }
+
+    #[test]
+    fn stat_cache_prunes_idle_entries_after_10m_ttl() {
+        let mut cache = StatCache::new(16).with_max_bytes(4096);
+        cache.put("a".to_string(), 1u64, "alpha", 128);
+        assert_eq!((cache.len(), cache.total_bytes()), (1, 128));
+        assert_eq!(cache.prune_idle(Instant::now() + DEFAULT_IDLE_TTL - Duration::from_secs(1)), 0);
+        assert_eq!(cache.prune_idle(Instant::now() + DEFAULT_IDLE_TTL + Duration::from_secs(1)), 1);
+        assert_eq!((cache.len(), cache.total_bytes()), (0, 0));
     }
 }

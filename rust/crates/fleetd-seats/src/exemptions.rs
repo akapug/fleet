@@ -14,8 +14,7 @@
 use fleetd_infra::filecache::FileStamp;
 use crate::record::{archive_live_map, archive_phrase, lineage_path, read_lineage_pub};
 use fleetd_infra::seat_exemption::{
-    off_word, seat_keyed, word_end, DEFAULT_LOOKBACK_DAYS, DEFAULT_MECHANISMS, DEFAULT_NOTICE_H, DEFAULT_REVIEW_DAYS, LOOKBACK_DAYS_KEY,
-    MECHANISMS_KEY, NOTICE_H_KEY, REVIEW_DAYS_KEY,
+    off_word, seat_keyed, word_end, DEFAULT_LOOKBACK_DAYS, DEFAULT_MECHANISMS, DEFAULT_NOTICE_H, DEFAULT_REVIEW_DAYS, REVIEW_DAYS_KEY,
 };
 use fleetd_infra::settings_until::{format_until_iso, parse_until_str, until_view, RECORDS};
 use fleetd_infra::time::{self, Zone};
@@ -111,10 +110,7 @@ impl Review {
     /// reads the shipped default.
     pub fn read(get: &dyn Fn(&str) -> Value) -> Review {
         let positive = |key: &str, default: f64| get(key).as_f64().filter(|d| d.is_finite() && *d > 0.0).unwrap_or(default);
-        let mechanisms = match get(MECHANISMS_KEY).as_array() {
-            Some(words) => words.iter().filter_map(Value::as_str).map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect(),
-            None => DEFAULT_MECHANISMS.iter().map(|w| (*w).to_owned()).collect(),
-        };
+        let mechanisms = DEFAULT_MECHANISMS.iter().map(|w| (*w).to_owned()).collect();
         let text = |key: &str, default: &str| -> String {
             get(key).as_str().map(str::trim).filter(|v| !v.is_empty()).unwrap_or(default).to_owned()
         };
@@ -123,8 +119,8 @@ impl Review {
         Review {
             days: positive(REVIEW_DAYS_KEY, DEFAULT_REVIEW_DAYS),
             mechanisms,
-            lookback_days: positive(LOOKBACK_DAYS_KEY, DEFAULT_LOOKBACK_DAYS),
-            notice_h: positive(NOTICE_H_KEY, DEFAULT_NOTICE_H),
+            lookback_days: DEFAULT_LOOKBACK_DAYS,
+            notice_h: DEFAULT_NOTICE_H,
             zone,
         }
     }
@@ -361,11 +357,11 @@ type Ended = (String, String, String, String, f64, bool);
 fn ended_words(overrides: &Map<String, Value>, estate: &Estate, zone: &Zone) -> Vec<Ended> {
     let mut out = Vec::new();
     for (key, value) in overrides.iter().filter(|(k, _)| k.as_str() != RECORDS) {
-        for word in value.as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if let Some((name, end)) = word_end(word) {
+        for word in written_words(key, value) {
+            if let Some((name, end)) = word_end(&word) {
                 if let Some(at) = until_instant(&end, zone) {
                     let seat = seat_keyed(key) || estate.knows(&name);
-                    out.push((key.clone(), word.to_owned(), name, end, at, seat));
+                    out.push((key.clone(), word, name, end, at, seat));
                 }
             }
         }
@@ -373,10 +369,10 @@ fn ended_words(overrides: &Map<String, Value>, estate: &Estate, zone: &Zone) -> 
     for (key, dose) in overrides.get(RECORDS).and_then(Value::as_object).into_iter().flatten().filter(|(k, _)| seat_keyed(k)) {
         let Some(at) = dose.get("until").and_then(|u| u.as_f64().or_else(|| u.as_str().and_then(parse_until_str))) else { continue };
         let Some(end) = format_until_iso(at) else { continue };
-        for word in dose.get("value").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-            let name = word.split([':', '=']).next().unwrap_or("").trim();
-            if !name.is_empty() && name != "*" && word_end(word).is_none() {
-                out.push((key.clone(), word.to_owned(), name.to_owned(), end.clone(), at, true));
+        for word in dose.get("value").map(|v| written_words(key, v)).unwrap_or_default() {
+            let name = word.split([':', '=']).next().unwrap_or("").trim().to_owned();
+            if !name.is_empty() && name != "*" && word_end(&word).is_none() {
+                out.push((key.clone(), word, name, end.clone(), at, true));
             }
         }
     }
@@ -407,17 +403,25 @@ fn timed(ended: Vec<Ended>, set_by: &BTreeMap<(String, String), SetBy>, zone: &Z
 fn off_words(overrides: &Map<String, Value>, estate: &Estate) -> Vec<(String, String, fleetd_infra::seat_exemption::OffWord)> {
     let mut out = Vec::new();
     for (key, value) in overrides.iter().filter(|(k, _)| k.as_str() != RECORDS) {
-        for word in value.as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if let Some(off) = off_word(word).filter(|o| seat_keyed(key) || estate.knows(&o.seat)) {
-                out.push((key.clone(), word.to_owned(), off));
+        for word in written_words(key, value) {
+            if let Some(off) = off_word(&word).filter(|o| seat_keyed(key) || estate.knows(&o.seat)) {
+                out.push((key.clone(), word, off));
             }
         }
     }
     out
 }
 
-fn words_of(v: &Value) -> BTreeSet<String> {
-    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+/// The words `key`'s written value holds: a list as it stands, and `{add, drop}` over the shipped list.
+fn written_words(key: &str, v: &Value) -> Vec<String> {
+    match fleetd_infra::settings_keyed::parse_delta(v) {
+        Some((add, drop)) => fleetd_infra::settings_keyed::apply_delta(&fleetd_infra::settings_read::fleet_default_words(key), &add, &drop),
+        None => v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+    }
+}
+
+fn words_of(key: &str, v: &Value) -> BTreeSet<String> {
+    written_words(key, v).into_iter().collect()
 }
 
 fn read_setters_probes(file: &std::fs::File, read_to: u64) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
@@ -463,7 +467,7 @@ fn fold_setter_line(all: &mut SetByMap, trimmed: &str) {
         return;
     }
     let Some([old, new]) = row.get("change").and_then(Value::as_array).map(Vec::as_slice) else { return };
-    let (old, new) = (words_of(old), words_of(new));
+    let (old, new) = (words_of(key, old), words_of(key, new));
     let text = |a: &str, b: &str| row.get(a).or_else(|| row.get(b)).and_then(Value::as_str).unwrap_or("").to_owned();
     let ts = text("ts", "ts");
     let until = match row.get("until") {

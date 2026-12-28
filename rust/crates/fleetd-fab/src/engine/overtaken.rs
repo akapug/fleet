@@ -14,9 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// dispatch.overtaken_after_min: how long a background job waits before an overtaken one is cancelled; 0: never.
-pub const OVERTAKEN_AFTER: &str = "dispatch.overtaken_after_min";
-const DEFAULT_OVERTAKEN_AFTER_MIN: u64 = 60;
+/// How long a background job waits before an overtaken one is cancelled: an hour, past which its answer is about old code.
+const OVERTAKEN_AFTER_MS: u64 = 60 * 60_000;
 /// job.submit `lane_head` {lane, head, trunk?}: the branch the caller's checkout is on, its head commit and main's.
 pub(crate) const LANE_HEAD_KEY: &str = "lane_head";
 const LANE_MAX: usize = 512;
@@ -33,11 +32,6 @@ const PAIRS_A_LOOK: usize = 64;
 const CLIENTS_BACK_MS: u64 = 5 * 60_000;
 /// How long one look goes on asking git: it runs on the silence watchdog's thread.
 const GIT_A_LOOK: Duration = Duration::from_secs(5);
-
-/// The setting's refusal, as it is loaded (daemon.rs) and set live (server.rs); None: another setting.
-pub(crate) fn validate(key: &str, v: &Value) -> Option<Result<(), String>> {
-    (key == OVERTAKEN_AFTER).then(|| v.as_u64().map(|_| ()).ok_or_else(|| format!("policy.{key} must be a whole number of minutes (0: off)")))
-}
 
 fn commit(v: Option<&Value>) -> Option<&str> {
     v.and_then(Value::as_str).filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
@@ -147,7 +141,7 @@ impl JobEngine {
         active > 0 || seen.is_some_and(|at| now.saturating_sub(at) < grace_ms)
     }
 
-    /// Cancel each overtaken job that waited past [`OVERTAKEN_AFTER`]; the jobs cancelled. The store lock is held for one
+    /// Cancel each overtaken job that waited past [`OVERTAKEN_AFTER_MS`]; the jobs cancelled. The store lock is held for one
     /// walk of the live jobs and again for the cancels, which judge each job anew; git runs beside it.
     pub fn stop_overtaken(&self, now: u64) -> Vec<String> {
         if now.saturating_sub(self.started_at_ms) < CLIENTS_BACK_MS { return Vec::new(); }
@@ -156,23 +150,21 @@ impl JobEngine {
             _ => return Vec::new(),
         }
         if self.is_draining() { return Vec::new(); }
-        let (after_ms, grace_ms, waiting) = {
+        let (grace_ms, waiting) = {
             let Ok(guard) = self.lock_store() else { return Vec::new() };
             let snap = guard.snapshot();
-            let after_ms = self.live_setting(snap, OVERTAKEN_AFTER).and_then(Value::as_u64).unwrap_or(DEFAULT_OVERTAKEN_AFTER_MIN).saturating_mul(60_000);
-            if after_ms == 0 { return Vec::new(); }
-            let grace_ms = self.client_lost_grace_s(snap).saturating_mul(1000).max(LOOK_EVERY_MS);
+            let grace_ms = self.config.client_lost_grace_s.saturating_mul(1000).max(LOOK_EVERY_MS);
             let Ok(mut heads) = self.lane_heads.lock() else { return Vec::new() };
             let live = self.live_job_ids(snap);
             let waiting: Vec<Waiter> = live.iter(snap).inspect(|j| heads.hear(j))
-                .filter(|j| waited_ms(j, now) >= after_ms && self.may_be_overtaken(j) && !self.awaited(j, now, grace_ms))
+                .filter(|j| waited_ms(j, now) >= OVERTAKEN_AFTER_MS && self.may_be_overtaken(j) && !self.awaited(j, now, grace_ms))
                 .filter_map(|j| Some(Waiter {
                     id: j.job_id.clone(), scope: scope(j), lane: j.extra.get(LANE_HEAD_KEY)?["lane"].as_str()?.to_owned(), seat: seat(j).to_owned(),
                     tip: j.extra.get("tip")?.as_str()?.to_owned(), bare: PathBuf::from(j.extra.get("source_bare_dir")?.as_str()?),
                     trunk: j.extra.get(LANE_HEAD_KEY)?["trunk"].as_str().map(str::to_owned),
                 })).collect();
             heads.forget(now);
-            (after_ms, grace_ms, waiting)
+            (grace_ms, waiting)
         };
         let overtaken = self.overtaken(&waiting);
         if overtaken.is_empty() { return Vec::new(); }
@@ -181,7 +173,7 @@ impl JobEngine {
         for Overtaken { id, by } in overtaken {
             // Judged anew under the lock: it may have started, ended or found a waiter while git ran.
             let Some(job) = guard.snapshot_mut().jobs.get_mut(&id) else { continue };
-            if waited_ms(job, now) < after_ms || !self.may_be_overtaken(job) || self.awaited(job, now, grace_ms) { continue; }
+            if waited_ms(job, now) < OVERTAKEN_AFTER_MS || !self.may_be_overtaken(job) || self.awaited(job, now, grace_ms) { continue; }
             let reason = format!("overtaken by {by} after {} min; send it again if you still need it (--no-supersede keeps it in line)", waited_ms(job, now) / 60_000);
             job.extra.insert("reason".to_owned(), json!(reason));
             job.extra.remove("last_reason");

@@ -5,12 +5,14 @@
 
 use crate::ackop_cache::load_directive_acts;
 use crate::render::py_repr;
+use crate::store::ChatStore;
 use fleetd_infra::ownerwords::SentFrom;
 use fleetd_infra::fs::{open_no_follow, read_regular, LockGuard};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -125,6 +127,87 @@ fn withdrawn_ids(record: &Path) -> Result<BTreeSet<String>, String> {
         }
     }
     Ok(out)
+}
+
+/// Words to one agent this soon after the last line about it make no line of their own.
+const TOLD_WITHIN_S: f64 = 300.0;
+/// A row older than this when it reaches the record (a backfill's history) is news to nobody.
+const NEWS_FOR_S: f64 = 600.0;
+/// How much of the record's end holds the words of one such while.
+const RECENT_BYTES: u64 = 256 * 1024;
+
+/// The length of what he said to an agent in this row, or None where it says nothing to one: no person's typed word, another
+/// person's, a slash command alone or pasted text alone.
+fn said(m: &Map<String, Value>, r: &OwnerRow, owners: &[String]) -> Option<usize> {
+    let his = |s: &String| matches!(s.to_lowercase().as_str(), "owner" | "default") || owners.contains(&s.to_lowercase());
+    if r.not_his.is_some() || !r.speakers.iter().all(his) || m.get("speaker").is_some_and(|s| !s.is_string() && !s.is_array() && !s.is_null()) {
+        return None;
+    }
+    let words = fleetd_infra::ownerwords::strip_pasted(&r.text);
+    let words = words.trim();
+    let command = words.starts_with('/') && !words.contains(char::is_whitespace);
+    (!words.is_empty() && !command).then(|| words.chars().count())
+}
+
+fn epoch(at: &str) -> Option<f64> {
+    UtcTimestamp::parse_iso_utc(at).map(|at| at.as_unix_f64())
+}
+
+pub fn tell_lead(store: &ChatStore, row: &Map<String, Value>, now: f64) -> Result<bool, String> {
+    let settings = store.settings();
+    let (global, owners) = (store.fleet_global(), crate::needs_act::owner_names(&settings));
+    let Some(r) = OwnerRow::of(row) else { return Ok(false) };
+    let (Some(chars), Some(at)) = (said(row, &r, &owners), epoch(&r.at)) else { return Ok(false) };
+    if now - at > NEWS_FOR_S {
+        return Ok(false);
+    }
+    let record = crate::ackop::owner_record_path(store, &settings);
+    let acts = load_directive_acts(&fleetd_infra::ownerwords::acts_path(&record)).map_err(|e| e.to_string())?;
+    let Some(seat) = r.typed_at(&acts) else { return Ok(false) };
+    let Some(project) = fleetd_seats::carryoptin::record_of(None, global, seat).and_then(|s| s.get("project")?.as_str().map(str::to_owned)) else { return Ok(false) };
+    let Some(key) = fleetd_seats::duty::project_key_from_global(global, &project)? else { return Ok(false) };
+    let Some(authored) = fleetd_seats::duty::project_lead(global, &key)? else { return Ok(false) };
+    let Some(lead) = fleetd_seats::standin::lead_now(global, &key, now)? else { return Ok(false) };
+    if [&authored, &lead].iter().any(|l| l.eq_ignore_ascii_case(seat)) {
+        return Ok(false);
+    }
+    // The record itself says when the lead was last told: the first words of each five minutes are the ones it was told of.
+    let mut told: Option<f64> = None;
+    for line in recent(&record)?.split(|b| *b == b'\n') {
+        let Ok(Value::Object(m)) = fleetd_infra::json::decode::<Value>(line) else { continue };
+        let Some(before) = OwnerRow::of(&m) else { continue };
+        if before.id == r.id {
+            break;
+        }
+        let Some(then) = epoch(&before.at).filter(|_| said(&m, &before, &owners).is_some() && before.is_typed_at(seat, &acts)) else { continue };
+        if told.is_none_or(|told| then - told >= TOLD_WITHIN_S) {
+            told = Some(then);
+        }
+    }
+    if told.is_some_and(|told| at - told < TOLD_WITHIN_S) {
+        return Ok(false);
+    }
+    let zone = fleetd_infra::stepins::owner_zone(settings.foreign("clock.zone").as_ref().and_then(Value::as_str)).1;
+    let (clock, abbr, id) = (zone.clock_12h(at as i64), zone.abbr_at(at as i64), r.id.chars().take(8).collect::<String>());
+    let line = format!("[FYI] [OWNER] he wrote to {seat} at {clock} {abbr}, {chars} characters, record {id}");
+    let room = store.resolve_dm_target(&crate::store::dm_room(&lead)).map_err(|e| e.to_string())?;
+    let seed = crate::agreement::load_machine_seed(store).map_err(|e| format!("the machine key does not read: {e}"))?;
+    let key = format!("owner-word/{}", r.id);
+    crate::post::machine_row(store, &room, "bones", &crate::store::address_dm_text(&lead, &line), seed.as_ref(), Some(&key)).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// The last [`RECENT_BYTES`] of the record. A first line cut in two does not decode and is passed over.
+fn recent(record: &Path) -> Result<Vec<u8>, String> {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = open_no_follow(record, OpenOptions::new().read(true), true)?;
+        let from = file.metadata()?.len().saturating_sub(RECENT_BYTES);
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.take(RECENT_BYTES).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    read().map_err(|e| format!("the owner's record {} does not read: {e}", record.display()))
 }
 
 fn lock_path_for(path: &Path) -> PathBuf {

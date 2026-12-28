@@ -1,0 +1,32 @@
+{
+  "name": "pokemon",
+  "places": {
+    "person": "Pokémon Master",
+    "chief": "Elite Four",
+    "lead": "Gym Leader",
+    "expert": "Professor",
+    "reviewer": "Referee",
+    "builder": "Ace Trainer",
+    "worker": "Trainer",
+    "helper": "Rookie",
+    "front door": "Town Guide"
+  },
+  "areas": {
+    "console": "Scoreboard Operator",
+    "change to main": "League Registrar",
+    "landing": "League Registrar",
+    "accounts": "Poké Mart Clerk",
+    "rules": "League Official",
+    "boxes": "PC Box Keeper",
+    "local models": "Day Care Keeper",
+    "memory": "Pokédex Keeper",
+    "cv search": "Pokédex Keeper",
+    "orca": "Bike Mechanic",
+    "seat guides": "Badge Keeper",
+    "chat": "Radio Host",
+    "voice": "Radio Host",
+    "tasks": "Route Guide",
+    "planning": "Town Mapper",
+    "review": "Battle Judge"
+  }
+}

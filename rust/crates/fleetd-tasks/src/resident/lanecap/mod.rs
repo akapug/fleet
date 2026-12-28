@@ -15,7 +15,7 @@ use crate::record::rank_key;
 use crate::settings::Settings;
 use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
 use fleetd_bones::lane_passes::{idle_families, lanecap_offer_text, lanecap_standing_text, offer_sig, LaneCapOffer};
-use fleetd_bones::lanecap_sample::{record, sample, SampleInput, SampleSeat, LEDGER};
+use fleetd_bones::lanecap_sample::{record, sample, SampleInput, SampleSeat, SeatWaiting, LEDGER};
 use fleetd_bones::Bones;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -24,10 +24,6 @@ use std::sync::{Arc, Mutex};
 
 pub const TICK: &str = "timer:kernel:tick:lane-capacity";
 const IDLE_WINDOW_S_KEY: &str = "bones.lanecap.idle_window_s";
-const IDLE_SHARE_KEY: &str = "bones.lanecap.idle_share";
-const OFFER_ESCALATE_S_KEY: &str = "bones.lanecap.offer_escalate_s";
-const ALERT_REPEAT_S_KEY: &str = "bones.lanecap.alert_repeat_s";
-const HEADROOM_RAISE_SHARE_KEY: &str = "planpace.headroom_raise_share";
 const INCIDENTS_LEAD_KEY: &str = "incidents.lead_seat";
 const STANDING_WORK_KEY: &str = "bones.lanecap.standing_work";
 /// A family drawing at these capacity modes is offered rows, never standing work.
@@ -35,7 +31,10 @@ const STANDING_SKIP_MODES: [&str; 2] = ["SIP", "EMPTY"];
 const DEFAULT_IDLE_WINDOW_S: f64 = 900.0;
 const DEFAULT_IDLE_SHARE: f64 = 0.5;
 const DEFAULT_OFFER_ESCALATE_S: f64 = 1800.0;
-const DEFAULT_ALERT_REPEAT_S: f64 = 3600.0;
+/// Minimum seconds between repeated lane-capacity idle alerts.
+const LANECAP_ALERT_REPEAT_S: f64 = 3600.0;
+/// Byte cap for the lane-capacity sample ring ledger before halving.
+const LANECAP_MAX_BYTES: u64 = 33_554_432;
 const FOLLOW_CAP_BYTES: u64 = 8 << 20;
 const FOLLOW_PROBE_BYTES: usize = 128;
 const MAX_OFFERS: usize = 400;
@@ -65,12 +64,12 @@ struct IdleAlertState {
     roles: BTreeMap<String, String>,
     /// Seat records directory (`<global>/fleetd-front/seats`) queried via `offer::seat_held_out_why` for queued fresh starts.
     records_dir: Option<PathBuf>,
+    /// The fleet global dir, for asking the project's team whether a seat leads.
+    global: PathBuf,
 }
 
-/// One registered seat as the sample reads it, from duty 2: its state verdict (the turn bit) and its record's family
-/// and role.
+/// One registered seat as the sample reads it: its record's family and role.
 pub struct SeatFacts {
-    pub verdict: Result<String, String>,
     pub family: Option<String>,
     pub role: Option<String>,
 }
@@ -88,21 +87,24 @@ pub struct SeatPlaces {
 /// Every asked seat's places in one tick; a seat with no memo that reads is absent (left out of the row), and Err
 /// fails the pass without appending (e.g. unread planner settings).
 pub type Places = Arc<dyn Fn(&[String]) -> Result<BTreeMap<String, SeatPlaces>, String> + Send + Sync>;
+/// Each seat's waiting work at `now`, already read by the width's pass; None where it did not.
+pub type Waiting = Arc<dyn Fn(f64) -> Option<BTreeMap<String, SeatWaiting>> + Send + Sync>;
 /// Every registered seat's facts; Err: the register did not read.
 pub type Seats = Arc<dyn Fn() -> Result<BTreeMap<String, SeatFacts>, String> + Send + Sync>;
+/// The state verdicts (the turn bit) of the named seats: duty 2's held reading, the one the board reads.
+pub type Verdicts = Arc<dyn Fn(&[String]) -> BTreeMap<String, Result<String, String>> + Send + Sync>;
 /// The capacity modes' rows in their own order, `(key, mode, lanes)`; Err: the modes did not read.
 pub type Modes = Arc<dyn Fn(f64) -> Result<Vec<(String, String, Option<i64>)>, String> + Send + Sync>;
-/// `{seat: measured per-minute share}`; empty when nothing was measured this minute.
-pub type Pace = Arc<dyn Fn() -> BTreeMap<String, f64> + Send + Sync>;
 
 const FAMILY_MEMO_S: f64 = 600.0;
 
 struct Tick {
     global: PathBuf,
     seats: Seats,
+    verdicts: Verdicts,
     places: Places,
+    waiting: Waiting,
     modes: Modes,
-    pace: Pace,
     labels: Mutex<BTreeMap<String, (String, f64)>>,
     unclaimed: UnclaimedCache,
     ask_pattern: offer::AskPattern,
@@ -311,8 +313,8 @@ impl Offerable {
             .collect();
         let mut sorted = ordered_refs(keys.iter().collect(), st);
         // The lowest priority is offered only when this seat can take nothing above it.
-        let last = st.priorities.len() as i64 - 1;
-        let above = |row: &&Value| row.as_object().is_some_and(|row| rank_key(row, &st.priorities, &st.rank).0 < last);
+        let last = fleetd_infra::intent::PRIORITIES.len() as i64 - 1;
+        let above = |row: &&Value| row.as_object().is_some_and(|row| rank_key(row, &st.labels).0 < last);
         if sorted.first().is_some_and(above) {
             sorted.retain(above);
         }
@@ -346,6 +348,7 @@ fn offerable_rows_by_project(global: &Path, cap: u64, cache: &mut UnclaimedCache
 /// Unchanged settled files cost 0 bytes; appends read only the appended delta (verified against a 128-byte
 /// boundary probe before `offset`); truncation, rotation, oversized appends, or probe mismatch re-read the
 /// bounded tail cleanly without ever scanning from byte 0 on multi-hundred-MB ledgers.
+/// native-only: the idle-lane offer names native rows alone, on purpose: the routed ones are paused projects' and their owner restarts those himself
 fn unclaimed_rows_by_project_cached(
     global: &Path,
     cap: u64,
@@ -565,15 +568,25 @@ fn takes_offers(traits: &[String], seat: &str, role: Option<&str>) -> bool {
     fleetd_infra::role_traits::Traits::new(traits, seat, role).on(fleetd_infra::role_traits::OFFERS)
 }
 
-fn a_senior_role(role: Option<&str>) -> bool {
-    role.is_some_and(|r| ["lead", "expert"].iter().any(|senior| r.trim().eq_ignore_ascii_case(senior)))
+/// Whether the seat's role takes no work fleet routes to it: an expert stays on the record; whether a seat leads is asked of its project's team (`fleetd_seats::duty::leads`), the record's role answering only where there is no team.
+fn a_senior_role(global: &Path, records_dir: Option<&Path>, seat: &str, role: Option<&str>) -> bool {
+    if role.is_some_and(|r| r.trim().eq_ignore_ascii_case("expert")) {
+        return true;
+    }
+    let Some(dir) = records_dir else {
+        return role.is_some_and(|r| r.trim().eq_ignore_ascii_case("lead"));
+    };
+    match fleetd_seats::record::record_read_in_dir(dir, seat) {
+        Ok(Some(record)) => fleetd_seats::duty::leads(global, seat, &record),
+        _ => role.is_some_and(|r| r.trim().eq_ignore_ascii_case("lead")),
+    }
 }
 
 /// The standing briefs of `project`: each `bones.lanecap.standing_work` entry (shipped: none) whose glob matches and whose
 /// brief names its fixed `MEASURE:`. None for a seat recorded as lead or expert, or whose role takes no offer
 /// (`seats.role_traits`, trait offers).
-fn standing_for(settings: &Map<String, Value>, seat: &str, role: Option<&str>, project: &str) -> Vec<String> {
-    if a_senior_role(role)
+fn standing_for(global: &Path, records_dir: Option<&Path>, settings: &Map<String, Value>, seat: &str, role: Option<&str>, project: &str) -> Vec<String> {
+    if a_senior_role(global, records_dir, seat, role)
         || settings.get(INCIDENTS_LEAD_KEY).and_then(Value::as_str).is_some_and(|lead| lead.trim() == seat)
         || !takes_offers(&trait_rows(settings), seat, role)
     {
@@ -629,25 +642,9 @@ impl IdleAlertState {
             DEFAULT_IDLE_WINDOW_S,
         )
         .max(0.0);
-        let share = num(
-            settings.get(IDLE_SHARE_KEY).unwrap_or(&Value::Null),
-            DEFAULT_IDLE_SHARE,
-        )
-        .clamp(0.0, 1.0);
-        let escalate_s = num(
-            settings.get(OFFER_ESCALATE_S_KEY).unwrap_or(&Value::Null),
-            DEFAULT_OFFER_ESCALATE_S,
-        )
-        .max(0.0);
-        let repeat_s = num(
-            settings.get(ALERT_REPEAT_S_KEY).unwrap_or(&Value::Null),
-            DEFAULT_ALERT_REPEAT_S,
-        )
-        .max(0.0);
-        let pace_line = settings
-            .get(HEADROOM_RAISE_SHARE_KEY)
-            .and_then(Value::as_f64)
-            .filter(|x| x.is_finite() && *x > 0.0);
+        let share = DEFAULT_IDLE_SHARE;
+        let escalate_s = DEFAULT_OFFER_ESCALATE_S;
+        let repeat_s = LANECAP_ALERT_REPEAT_S;
         let meta_lead = settings
             .get(INCIDENTS_LEAD_KEY)
             .and_then(Value::as_str)
@@ -679,7 +676,7 @@ impl IdleAlertState {
         }
 
         let recent_slice = self.recent.make_contiguous();
-        let idle = idle_families(recent_slice, window_s, share, now, pace_line);
+        let idle = idle_families(recent_slice, window_s, share, now);
         let mut loaded_unclaimed: Option<Offerable> = None;
         let mut seat_projects: BTreeMap<String, String> = BTreeMap::new();
         for (fam, got) in &idle {
@@ -706,7 +703,7 @@ impl IdleAlertState {
                 .filter_map(|(seat, project, run, eff)| {
                     if self.finishing.contains(seat)
                         || draining(seat)
-                        || a_senior_role(self.roles.get(seat).map(String::as_str))
+                        || a_senior_role(&self.global, self.records_dir.as_deref(), seat, self.roles.get(seat).map(String::as_str))
                         || !takes_offers(&traits, seat, self.roles.get(seat).map(String::as_str))
                     {
                         return None;
@@ -723,7 +720,7 @@ impl IdleAlertState {
                     if unclaimed.global.as_deref().is_some_and(|g| crate::health::quiet(g, project, now)) {
                         return None;
                     }
-                    let briefs = standing_for(settings, seat, self.roles.get(seat).map(String::as_str), project);
+                    let briefs = standing_for(&self.global, self.records_dir.as_deref(), settings, seat, self.roles.get(seat).map(String::as_str), project);
                     if briefs.is_empty() {
                         return None;
                     }
@@ -805,7 +802,7 @@ impl IdleAlertState {
         for key in keys {
             let (fam, seat, sig) = (&key.0, &key.1, &key.2);
             if self.records_dir.as_deref().is_some_and(|dir| offer::seat_held_out_why(dir, seat, now, bound_h).is_some())
-                || a_senior_role(self.roles.get(seat).map(String::as_str))
+                || a_senior_role(&self.global, self.records_dir.as_deref(), seat, self.roles.get(seat).map(String::as_str))
                 || !takes_offers(&traits, seat, self.roles.get(seat).map(String::as_str))
             {
                 self.offers.remove(&key);
@@ -859,8 +856,8 @@ impl Body for Tick {
             return Outcome::Unchanged;
         }
         let memo_s = num(v.get("stopguard.slots_memo_s").unwrap_or(&Value::Null), 300.0);
-        let gone = num(v.get("bones.lanecap.gone_after_s").unwrap_or(&Value::Null), 0.0);
-        let max_bytes = num(v.get("bones.lanecap.max_bytes").unwrap_or(&Value::Null), 16_777_216.0).max(1024.0) as u64;
+        let gone = fleetd_bones::lanecap_sample::GONE_AFTER_S;
+        let max_bytes = LANECAP_MAX_BYTES;
         let seats = match fleetd_bones::clock::note_spent("seat_facts", || (self.seats)()) {
             Ok(s) => s,
             Err(why) => return Outcome::Failed(format!("the seat register did not read: {why}")),
@@ -876,7 +873,10 @@ impl Body for Tick {
         };
         self.idle.finishing.clear();
         self.idle.roles = seats.iter().filter_map(|(seat, f)| Some((seat.clone(), f.role.clone()?))).collect();
-        let verdict = |seat: &str| seats.get(seat).and_then(|f| f.verdict.clone().ok());
+        // Only a seat with a place stands in the sample, so only its verdict is asked: the register keeps every seat.
+        let placed: Vec<String> = places.keys().cloned().collect();
+        let verdicts = fleetd_bones::clock::note_spent("seat_verdicts", || (self.verdicts)(&placed));
+        let verdict = |seat: &str| verdicts.get(seat).and_then(|v| v.clone().ok());
         let mut held = self.labels.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut rows: Vec<SampleSeat> = Vec::new();
         for (seat, facts) in &seats {
@@ -896,22 +896,12 @@ impl Body for Tick {
             rows.push(SampleSeat { seat: seat.clone(), project, family, subs: Some(taken), effective: Some(effective), at });
         }
         drop(held);
-        let pace = fleetd_bones::clock::note_spent("pace_read", || (self.pace)());
-        let offerable = fleetd_bones::clock::note_spent("offerable_rows", || {
-            Rules::of(&v, (self.ask_pattern)().as_deref())
-                .and_then(|rules| Ok((rules.with_global(&self.global), Settings::from_values(&v)?)))
-                .map(|(rules, order)| offerable_rows_by_project(&self.global, FOLLOW_CAP_BYTES, &mut self.unclaimed, now, rules, order))
-        });
-        let waiting: Option<BTreeMap<String, i64>> = offerable
-            .as_ref()
-            .ok()
-            .map(|o| o.by_project.iter().map(|(project, ids)| (project.clone(), ids.len() as i64)).collect());
+        let waiting = (self.waiting)(now);
         let row = sample(&SampleInput {
             now,
             seats: &rows,
             verdict: &verdict,
             families: &families,
-            pace: &pace,
             memo_s,
             gone_after_s: (gone > 0.0).then_some(gone),
             waiting: waiting.as_ref(),
@@ -920,18 +910,15 @@ impl Body for Tick {
             let global = &self.global;
             let cache = &mut self.unclaimed;
             let (ask_pattern, mut unread) = (&self.ask_pattern, None);
-            let mut cached_offerable = Some(offerable);
             fleetd_bones::clock::note_spent("idle_alert", || {
                 self.idle.evaluate_with_unclaimed(
                     row,
                     now,
                     &v,
                     || {
-                        let next = cached_offerable.take().unwrap_or_else(|| {
-                            Rules::of(&v, ask_pattern().as_deref())
-                                .and_then(|rules| Ok((rules.with_global(global), Settings::from_values(&v)?)))
-                                .map(|(rules, order)| offerable_rows_by_project(global, FOLLOW_CAP_BYTES, cache, now, rules, order))
-                        });
+                        let next = Rules::of(&v, ask_pattern().as_deref())
+                            .and_then(|rules| Ok((rules.with_global(global), Settings::from_values(&v)?)))
+                            .map(|(rules, order)| offerable_rows_by_project(global, FOLLOW_CAP_BYTES, cache, now, rules, order));
                         match next {
                             Ok(got) => got,
                             Err(why) => {
@@ -951,25 +938,28 @@ impl Body for Tick {
 }
 
 /// Mount the lane-capacity sample tick on `bones`; its idle-lane offer is judged by [`offer::Rules`] over `ask_pattern`.
-pub fn mount(bones: &Bones, global: &Path, seats: Seats, places: Places, modes: Modes, pace: Pace, ask_pattern: offer::AskPattern) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)] // the sample's readers, one each, bound by the front
+pub fn mount(bones: &Bones, global: &Path, seats: Seats, verdicts: Verdicts, places: Places, modes: Modes, ask_pattern: offer::AskPattern, waiting: Waiting) -> Result<(), String> {
     let every = bones.settings().raw("bones.lanecap.sample_s").and_then(Value::as_f64).unwrap_or(60.0).max(1.0);
     bones
         .mount(TICK, Mount {
             inputs: Vec::new(),
             due_in: Some(safe_duration(every)),
             at_start: false,
-            doc: "one lane-capacity row a minute: each seat's running and available lanes, the families' modes, and the measured pace (fleetd/lanecap.py sample)".into(),
+            doc: "one lane-capacity row a minute: each seat's running and available lanes, and the families' modes (fleetd/lanecap.py sample)".into(),
             body: Box::new(Tick {
                 global: global.to_path_buf(),
                 seats,
+                verdicts,
                 places,
+                waiting,
                 modes,
-                pace,
                 labels: Mutex::new(BTreeMap::new()),
                 unclaimed: UnclaimedCache::default(),
                 ask_pattern,
                 idle: IdleAlertState {
                     records_dir: Some(global.join("fleetd-front/seats")),
+                    global: global.to_path_buf(),
                     ..IdleAlertState::default()
                 },
                 deliver: dm_deliver(global.to_path_buf()),
@@ -987,8 +977,7 @@ mod tests {
         json!({
             "at": at,
             "seats": [["worker-a", "fleet", "morph", run, eff, "turn 0"]],
-            "families": {"morph": ["NORMAL", 4]},
-            "pace": {}
+            "families": {"morph": ["NORMAL", 4]}
         })
     }
 
@@ -996,8 +985,7 @@ mod tests {
         json!({
             "at": at,
             "seats": [["worker-a", "alpha", "claude", run, 8, "turn 1 + 1 subagent"]],
-            "families": {"claude": [mode, 82]},
-            "pace": {}
+            "families": {"claude": [mode, 82]}
         })
     }
 
@@ -1036,7 +1024,7 @@ mod tests {
         let two = (0..21).map(|i| (1000.0 + 50.0 * f64::from(i), if (8..11).contains(&i) { 6 } else { 2 })).collect::<Vec<_>>();
         assert_eq!(standing_run(&cfg, "MIDDLE", &two).len(), 2);
 
-        // Never a family the pace holds, a lead or an expert, the incidents lead, or a role that takes no offer.
+        // Never a lead or an expert, the incidents lead, or a role that takes no offer.
         assert!(standing_run(&cfg, "SIP", &idle).is_empty());
         for (key, value) in [
             ("test.role", json!("lead")),
@@ -1051,12 +1039,9 @@ mod tests {
         }
     }
 
-    fn settings(window_s: f64, share: f64, escalate_s: f64) -> Map<String, Value> {
+    fn settings(window_s: f64, _share: f64, _escalate_s: f64) -> Map<String, Value> {
         let mut m = Map::new();
         m.insert(IDLE_WINDOW_S_KEY.into(), json!(window_s));
-        m.insert(IDLE_SHARE_KEY.into(), json!(share));
-        m.insert(OFFER_ESCALATE_S_KEY.into(), json!(escalate_s));
-        m.insert(ALERT_REPEAT_S_KEY.into(), json!(3600));
         m.insert(INCIDENTS_LEAD_KEY.into(), json!("lead-seat"));
         m
     }
@@ -1091,16 +1076,15 @@ mod tests {
         let (sent, deliver) = captured();
         let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/42".to_owned()])]);
 
-        // Family at 2/5 (40%): under idle_share=0.3 it is NOT idle.
-        let mut tight = IdleAlertState::default();
-        let cfg_tight = settings(100.0, 0.3, 300.0);
-        tight.evaluate(sample_row(1000.0, 2, 5), 1000.0, &cfg_tight, &unclaimed, &deliver);
-        tight.evaluate(sample_row(1095.0, 2, 5), 1095.0, &cfg_tight, &unclaimed, &deliver);
-        assert!(sent.lock().unwrap().is_empty(), "40% running must not trigger under idle_share=0.3");
+        // Family at 3/5 (60%): at/over default idle_share=0.5 it is NOT idle.
+        let mut busy = IdleAlertState::default();
+        let cfg = settings(100.0, 0.5, 1800.0);
+        busy.evaluate(sample_row(1000.0, 3, 5), 1000.0, &cfg, &unclaimed, &deliver);
+        busy.evaluate(sample_row(1095.0, 3, 5), 1095.0, &cfg, &unclaimed, &deliver);
+        assert!(sent.lock().unwrap().is_empty(), "60% running must not trigger under default idle_share=0.5");
 
-        // Under idle_share=0.5 it IS idle: offer fires once at 1095, then escalates past offer_escalate_s=300.
+        // Family at 2/5 (40%): under default idle_share=0.5 it IS idle: offer fires once at 1095, then escalates past 1800s.
         let mut state = IdleAlertState::default();
-        let cfg = settings(100.0, 0.5, 300.0);
         state.evaluate(sample_row(1000.0, 2, 5), 1000.0, &cfg, &unclaimed, &deliver);
         state.evaluate(sample_row(1095.0, 2, 5), 1095.0, &cfg, &unclaimed, &deliver);
         {
@@ -1108,15 +1092,15 @@ mod tests {
             assert_eq!(got.len(), 1, "expected 1 offer DM: {got:?}");
             assert_eq!(got[0].0, "worker-a");
             assert!(got[0].1.contains("task/42"));
-            assert!(got[0].1.contains("5 min"), "offer text must carry offer_escalate_s/60: {}", got[0].1);
+            assert!(got[0].1.contains("30 min"), "offer text must carry 1800/60: {}", got[0].1);
         }
 
-        // Before offer_escalate_s (at +200s): no escalation yet.
-        state.evaluate(sample_row(1295.0, 2, 5), 1295.0, &cfg, &unclaimed, &deliver);
+        // Before 1800s escalation (at +1700s): no escalation yet.
+        state.evaluate(sample_row(2795.0, 2, 5), 2795.0, &cfg, &unclaimed, &deliver);
         assert_eq!(sent.lock().unwrap().len(), 1);
 
-        // At/past offer_escalate_s (at +305s): one escalation to incidents.lead_seat.
-        state.evaluate(sample_row(1400.0, 2, 5), 1400.0, &cfg, &unclaimed, &deliver);
+        // At/past 1800s escalation (at +1805s): one escalation to incidents.lead_seat.
+        state.evaluate(sample_row(2900.0, 2, 5), 2900.0, &cfg, &unclaimed, &deliver);
         {
             let got = sent.lock().unwrap();
             assert_eq!(got.len(), 2, "expected 1 escalation DM: {got:?}");
@@ -1126,7 +1110,7 @@ mod tests {
         }
 
         // Subsequent pass does not duplicate escalation.
-        state.evaluate(sample_row(1460.0, 2, 5), 1460.0, &cfg, &unclaimed, &deliver);
+        state.evaluate(sample_row(2960.0, 2, 5), 2960.0, &cfg, &unclaimed, &deliver);
         assert_eq!(sent.lock().unwrap().len(), 2);
     }
 
@@ -1182,11 +1166,11 @@ mod tests {
         let mut no_lead = with_lead.clone();
         no_lead.remove(INCIDENTS_LEAD_KEY);
         let mut state = IdleAlertState::default();
-        for at in [1000.0, 1095.0, 1400.0] {
+        for at in [1000.0, 1095.0, 2900.0] {
             state.evaluate(sample_row(at, 2, 5), at, &no_lead, &unclaimed, &deliver);
         }
         assert_eq!(*tried.lock().unwrap(), 0, "no lead is named, so none is paged");
-        for at in [1460.0, 1520.0, 1580.0, 1640.0] {
+        for at in [2960.0, 3020.0, 3080.0, 3140.0] {
             state.evaluate(sample_row(at, 2, 5), at, &with_lead, &unclaimed, &deliver);
         }
         let landed = landed.lock().unwrap();
@@ -1371,9 +1355,9 @@ mod tests {
             // The seen case: proposed by another seat, no answer since.
             row("task/proposed", json!({"ev": "close_proposal", "by": "seat-a",
                 "close_proposal": {"project": "alpha", "by": "seat-a", "at": 100.0, "reason": "done"}})),
-            // An answered proposal: another seat spoke on it after, so it stands no more.
+            // An answered proposal: another seat said no to the close after, so it stands no more.
             row("task/answered", json!({"ev": "comment", "by": "seat-b", "at": 200.0,
-                "comments": [{"by": "seat-b", "at": 200.0, "text": "kept"}],
+                "comments": [{"by": "seat-b", "at": 200.0, "text": "kept open"}],
                 "close_proposal": {"project": "alpha", "by": "seat-a", "at": 100.0}})),
             // An expired proposal: its hold lapsed, so it is work again.
             row("task/expired", json!({"ev": "close_proposal", "by": "seat-a",
@@ -1513,7 +1497,7 @@ mod tests {
         doc.insert(queue::QUEUED_AT.into(), json!(1000.0));
         queue::write(&records, "worker-a", &doc).unwrap();
 
-        let mut state = IdleAlertState { records_dir: Some(records.clone()), ..IdleAlertState::default() };
+        let mut state = IdleAlertState { records_dir: Some(records.clone()), global: dir.clone(), ..IdleAlertState::default() };
         state.evaluate(sample_row(1000.0, 1, 5), 1000.0, &cfg, &unclaimed, &deliver);
         state.evaluate(sample_row(1095.0, 1, 5), 1095.0, &cfg, &unclaimed, &deliver);
         assert!(sent.lock().unwrap().is_empty(), "draining seat must receive no idle-lane offer: {:?}", sent.lock().unwrap());
@@ -1526,7 +1510,7 @@ mod tests {
 
         // Re-queue fresh inside bound, then remove queue (start completed): offer resumes.
         sent.lock().unwrap().clear();
-        let mut state2 = IdleAlertState { records_dir: Some(records.clone()), ..IdleAlertState::default() };
+        let mut state2 = IdleAlertState { records_dir: Some(records.clone()), global: dir.clone(), ..IdleAlertState::default() };
         doc.insert(queue::QUEUED_AT.into(), json!(1000.0));
         queue::write(&records, "worker-a", &doc).unwrap();
         state2.evaluate(sample_row(1000.0, 1, 5), 1000.0, &cfg, &unclaimed, &deliver);

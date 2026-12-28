@@ -18,6 +18,19 @@ pub fn collapse(value: &str) -> String {
 /// The first `n` characters.
 pub fn cut(s: &str, n: usize) -> String { s.chars().take(n).collect() }
 
+pub fn sentence(s: &str, n: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= n {
+        return s.to_owned();
+    }
+    let end = (0..n.min(chars.len())).rev().find(|i| ".!?".contains(chars[*i])).or_else(|| (0..n.min(chars.len())).rev().find(|i| chars[*i].is_whitespace()));
+    match end {
+        Some(i) if ".!?".contains(chars[i]) => chars[..=i].iter().collect(),
+        Some(i) => format!("{}…", chars[..i].iter().collect::<String>()),
+        None => format!("{}…", chars[..n.min(chars.len())].iter().collect::<String>()),
+    }
+}
+
 /// An OS error's reason alone (Python's strerror).
 pub fn strerror(e: &std::io::Error) -> String {
     let mut s = e.to_string();
@@ -118,29 +131,47 @@ pub fn hex_ids(note: &str) -> Vec<String> {
         .collect()
 }
 
-/// The job-id and file shapes of [`specific`], alone: whether `note` names a fab job (`job_` + hex)
-/// or a file (a `/`, `~/` or `./` lead, or a known extension) — the pointer half of a `measured`
-/// close's evidence, the thing the measurement ran or wrote. Counts, flags, quoted strings, task
-/// ids and shas are NOT it: they check nothing about where the measurement lives.
-pub fn job_or_file(note: &str) -> bool {
+/// Every job-id or file token of `note` — the pointer half of a `measured` close's evidence, the things the measurement ran or wrote — empty when it names none.
+pub fn job_or_file_tokens(note: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |token: String, out: &mut Vec<String>| {
+        if !out.iter().any(|t| t == &token) { out.push(token); }
+    };
     for (i, _) in note.char_indices() {
         if i == 0 || note[..i].ends_with(|x: char| x.is_whitespace() || x == '(') {
             let rest = &note[i..];
-            if ["~/", "./", "/"].iter().any(|lead| {
-                rest.strip_prefix(lead).is_some_and(|t| t.starts_with(|x| is_word(x) || "./-".contains(x)))
-            }) {
-                return true;
+            if let Some(lead) = ["~/", "./", "/"].iter().find(|lead| rest.starts_with(**lead)) {
+                let tail = &rest[lead.len()..];
+                if tail.starts_with(|x| is_word(x) || "./-".contains(x)) {
+                    let end = tail.find(|c: char| !(is_word(c) || c == '.' || c == '/' || c == '-')).unwrap_or(tail.len());
+                    let stem = tail[..end].trim_end_matches('.');
+                    if stem.chars().any(|c| !(c == '.' || c == '/' || c == '-')) {
+                        push(format!("{lead}{stem}"), &mut out);
+                    }
+                }
             }
         }
     }
-    runs(note).into_iter().any(|(at, run)| {
-        // a job: job_[0-9a-f]{6,}; a file: \b[\w.-]+\.(?:ext)\b
-        run.split("job_").skip(1).any(|t| t.bytes().take_while(|b| is_lower_hex(*b)).count() >= 6)
-            || (FILE_EXTS.contains(&run)
-                && at >= 2
-                && note[..at].ends_with('.')
-                && note[..at - 1].chars().last().is_some_and(|c| is_word(c) || c == '.' || c == '-'))
-    })
+    for (at, run) in runs(note) {
+        // a job: job_[0-9a-f]{6,}
+        if let Some(hex) = run.split("job_").skip(1).find(|t| t.bytes().take_while(|b| is_lower_hex(*b)).count() >= 6) {
+            let end = hex.bytes().take_while(|b| is_lower_hex(*b)).count();
+            push(format!("job_{}", &hex[..end]), &mut out);
+        }
+        // a file: \b[\w.-]+\.(?:ext)\b — the file as cited, back to the last separator before its extension
+        if FILE_EXTS.contains(&run) && at >= 2 && note[..at].ends_with('.') && note[..at - 1].chars().last().is_some_and(|c| is_word(c) || c == '.' || c == '-') {
+            let stem = note[..at - 1].rfind(|c: char| !(is_word(c) || c == '.' || c == '-')).map_or(0, |p| p + 1);
+            push(note[stem..at + run.len()].to_owned(), &mut out);
+        }
+    }
+    out
+}
+
+/// Whether `text` names any of the pointers a `measured` close cites ([`job_or_file_tokens`]'s output):
+/// one of them stands in the row's words, so a job id or a file the row's own text holds is the row
+/// naming it.
+pub fn job_or_file_in(text: &str, pointers: &[String]) -> bool {
+    pointers.iter().any(|token| text.contains(token))
 }
 
 const VERDICT_WORDS: &str = "done fixed ok okay complete completed finished resolved closed handled addressed sorted verified tested \

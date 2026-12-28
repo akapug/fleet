@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
@@ -31,8 +30,8 @@ const HASH_WINDOW: usize = 8;
 /// `fleetd.seats.state.CALL_EDGES`: the counters' call-edge schema.
 const CALL_EDGES: i64 = 2;
 pub const APPLIED: &str = "fx-applied";
-pub const APPLIED_WINDOW_KEY: &str = "fleetd.after_native_applied_window";
-const APPLIED_WINDOW_DEFAULT: usize = 8;
+/// How many marks [`APPLIED`] keeps.
+const APPLIED_WINDOW: usize = 8;
 /// `record._loop_event`: the friction edges kept.
 const LOOP_EVENTS_KEEP: usize = 128;
 
@@ -258,13 +257,8 @@ fn mix(env: &Env<'_>, tool: &str, cmd: &str, cache: &mut Option<Vec<shell::Comma
 }
 
 /// The seat-tools settings (fleetd_seats::toolmix), each at its named default.
-pub fn toolmix_knobs(env: &Env<'_>) -> fleetd_seats::toolmix::Knobs {
-    use fleetd_seats::toolmix::{Knobs, BUCKET_KEY, DIR_KEY, WINDOW_KEY};
-    Knobs::new(
-        env.setting(DIR_KEY).and_then(Value::as_str),
-        env.setting(WINDOW_KEY).and_then(Value::as_f64),
-        env.setting(BUCKET_KEY).and_then(Value::as_f64),
-    )
+pub fn toolmix_knobs(_env: &Env<'_>) -> fleetd_seats::toolmix::Knobs {
+    fleetd_seats::toolmix::Knobs::new(None, None, None)
 }
 
 /// `record.COORD_WRITES`: a fleet WRITE verb (`premise`, any of its subverbs).
@@ -295,23 +289,23 @@ fn coordination_write(env: &Env<'_>, cmd: &str, cache: &mut Option<Vec<shell::Co
     })
 }
 
-/// `record.rearm_only`: every simple command is a designed re-arm or poll verb (`record.loop_rearm_verbs`), so
+const LOOP_REARM_VERBS: &[&str] = &[
+    "chat wait",
+    "chat read",
+    "chat pending",
+    "dispatch list --mine",
+];
+
+/// `record.rearm_only`: every simple command is a designed re-arm or poll verb, so
 /// re-running the line is no loop.
 fn rearm_only(env: &Env<'_>, cmd: &str, cache: &mut Option<Vec<shell::Command>>) -> bool {
     if !CLI_NAMES.iter().any(|w| cmd.contains(w)) {
         return false;
     }
-    let entries: Vec<Vec<String>> = env
-        .setting("record.loop_rearm_verbs")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|e| py_str(e).split_whitespace().map(str::to_string).collect::<Vec<_>>())
-        .filter(|e| !e.is_empty())
+    let entries: Vec<Vec<&str>> = LOOP_REARM_VERBS
+        .iter()
+        .map(|e| e.split_whitespace().collect::<Vec<_>>())
         .collect();
-    if entries.is_empty() {
-        return false;
-    }
     let commands = cached_commands(env, cmd, cache);
     if commands.is_empty() {
         return false;
@@ -320,11 +314,11 @@ fn rearm_only(env: &Env<'_>, cmd: &str, cache: &mut Option<Vec<shell::Command>>)
         let args = words(c);
         CLI_NAMES.contains(&c.program())
             && entries.iter().any(|e| {
-                let verbs: Vec<&str> = e.iter().filter(|w| !w.starts_with('-')).map(String::as_str).collect();
+                let verbs: Vec<&str> = e.iter().copied().filter(|w| !w.starts_with('-')).collect();
                 args.len() >= verbs.len()
                     && args[..verbs.len()] == verbs[..]
-                    && e.iter().filter(|w| w.starts_with('-')).all(|f| {
-                        args.iter().any(|a| a == f || a.strip_prefix(f.as_str()).is_some_and(|r| r.starts_with('=')))
+                    && e.iter().copied().filter(|w| w.starts_with('-')).all(|f| {
+                        args.iter().any(|a| *a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
                     })
             })
     })
@@ -805,6 +799,46 @@ pub(crate) fn is_readonly_bash(settings: &BTreeMap<String, Value>, cmd: &str) ->
         .all(|c| c.origin != "remote" && readonly_command(c, assistant_prog, assistant_sub))
 }
 
+/// Read-only bash check for log-inspection callers (such as `angle-wait` failure scanning): extends
+/// [`is_readonly_bash`] with non-in-place `sed`, `awk`, `less`, `more`, and `bat`, while excluding `fab`
+/// (whose own status/log output reports real job failures).
+pub(crate) fn is_readonly_log_reader_bash(settings: &BTreeMap<String, Value>, cmd: &str) -> bool {
+    if cmd.is_empty() || cmd.contains('`') || cmd.contains("$(") || cmd.contains("<(") || cmd.contains(">(") {
+        return false;
+    }
+    let depth = settings.get("judge.max_depth").and_then(Value::as_u64).unwrap_or(4) as usize;
+    let parsed = shell::read(cmd, None, &BTreeMap::new(), depth);
+    if parsed.unread.is_some() || parsed.commands.is_empty() {
+        return false;
+    }
+    let (assistant_prog, assistant_sub) = assistant_words(settings);
+    parsed.commands.iter().all(|c| {
+        if c.origin == "remote" || c.program() == "fab" {
+            return false;
+        }
+        if readonly_command(c, assistant_prog, assistant_sub) {
+            return true;
+        }
+        if c.words.is_empty()
+            || c.words[0].dynamic
+            || !c.wrapped.iter().all(|w| READONLY_WRAPPERS.contains(&w.as_str()))
+            || !c.redirects.iter().all(|(op, target)| readonly_redirect(op, target))
+        {
+            return false;
+        }
+        match c.program() {
+            "less" | "more" | "bat" | "awk" | "gawk" | "mawk" => true,
+            "sed" => c.args().iter().all(|w| {
+                w.dynamic
+                    || (w.text != "--in-place"
+                        && !w.text.starts_with("--in-place=")
+                        && !(w.text.starts_with('-') && !w.text.starts_with("--") && w.text[1..].contains('i')))
+            }),
+            _ => false,
+        }
+    })
+}
+
 fn mark_worktree_mutated(cache_root: &str) {
     let mark = WORKTREE_MUTATION_GEN.fetch_add(1, Ordering::AcqRel).saturating_add(1);
     {
@@ -963,35 +997,12 @@ pub(crate) fn with_git_bin<T>(bin: Option<&Path>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn git_dirty(env: &Env<'_>, wd: &str) -> Option<bool> {
-    let timeout = env.seconds("record.dirty_probe_timeout_s", 3.0).clamp(0.0, 60.0);
-    let mut cmd = RECORD_GIT_BIN.with(|slot| match slot.borrow().as_deref() {
-        Some(bin) => Command::new(bin),
-        None => Command::new("git"),
-    });
-    cmd.args([
-        "-C",
-        wd,
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "protocol.ext.allow=never",
-        "--no-optional-locks",
-        "status",
-        "--porcelain",
-    ]);
-    for (name, _) in std::env::vars_os() {
-        let n = name.to_string_lossy();
-        if n.starts_with("GIT_") && n != "GIT_CEILING_DIRECTORIES" {
-            cmd.env_remove(&name);
-        }
-    }
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1");
-    let got = fleetd_infra::child::bounded(&mut cmd, None, fleetd_infra::time::safe_duration_secs(timeout)).ok()?;
+fn git_dirty(_env: &Env<'_>, wd: &str) -> Option<bool> {
+    const DIRTY_PROBE_TIMEOUT_S: f64 = 3.0;
+    let bin = RECORD_GIT_BIN.with(|slot| slot.borrow().clone()).unwrap_or_else(|| "git".into());
+    let mut cmd = crate::facts::git::hardened(bin, wd);
+    cmd.args(fleetd_infra::child::QUIET_GIT).args(["status", "--porcelain"]);
+    let got = fleetd_infra::child::bounded(&mut cmd, None, fleetd_infra::time::safe_duration_secs(DIRTY_PROBE_TIMEOUT_S)).ok()?;
     got.ok().then(|| !got.out_text().trim().is_empty())
 }
 
@@ -1382,13 +1393,7 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
         if let Some(mark) = mark {
             let mut marks = applied_marks(&c);
             marks.push(mark);
-            let window = env
-                .setting(APPLIED_WINDOW_KEY)
-                .and_then(Value::as_i64)
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|n| *n >= 1)
-                .unwrap_or(APPLIED_WINDOW_DEFAULT);
-            let start = marks.len().saturating_sub(window);
+            let start = marks.len().saturating_sub(APPLIED_WINDOW);
             c.set(APPLIED, PyJson::Array(marks[start..].iter().map(|s| PyJson::str(s)).collect()));
         }
         write_counters_checked(&path, &c)?;
@@ -1627,6 +1632,7 @@ fn toolsignal(sd: &Path, tool: &str, cmd: &str, resp: Option<&Value>, failed: bo
 mod hardening_tests {
     use super::*;
     use std::time::Duration;
+    use std::process::Command;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
@@ -1641,10 +1647,9 @@ mod hardening_tests {
     }
 
     #[test]
-    fn git_dirty_clamps_huge_timeout_without_panicking() {
+    fn git_dirty_runs_with_bounded_timeout() {
         let dir = fresh_dir("huge-timeout");
-        let mut settings = BTreeMap::new();
-        settings.insert("record.dirty_probe_timeout_s".to_string(), serde_json::json!(1e30));
+        let settings = BTreeMap::new();
         let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
         let wd = dir.to_string_lossy().into_owned();
         let _ = git_dirty(&env, &wd);
@@ -1714,6 +1719,7 @@ mod hardening_tests {
 #[cfg(test)]
 mod dirty_cache_tests {
     use super::*;
+    use std::process::Command;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 

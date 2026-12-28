@@ -194,12 +194,6 @@ impl HeapSize for &str {
     }
 }
 
-impl HeapSize for Box<str> {
-    fn heap_bytes(&self) -> usize {
-        self.len()
-    }
-}
-
 impl HeapSize for PathBuf {
     fn heap_bytes(&self) -> usize {
         self.capacity()
@@ -233,9 +227,9 @@ impl<T: HeapSize, E: HeapSize> HeapSize for Result<T, E> {
     }
 }
 
-impl<T: HeapSize> HeapSize for Box<T> {
+impl<T: HeapSize + ?Sized> HeapSize for Box<T> {
     fn heap_bytes(&self) -> usize {
-        size_of::<T>().saturating_add((**self).heap_bytes())
+        std::mem::size_of_val(&**self).saturating_add((**self).heap_bytes())
     }
 }
 
@@ -519,6 +513,14 @@ impl Reading {
     pub fn read<T>(self, m: &Mutex<T>, read: impl FnOnce(Reading, &T) -> Reading) -> Reading {
         match peek(m) {
             Ok(held) => read(self, &held),
+            Err(why) => self.skipped(why),
+        }
+    }
+
+    /// Mutable twin of [`Self::read`] so a census pass can prune idle entries before measuring.
+    pub fn read_mut<T>(self, m: &Mutex<T>, read: impl FnOnce(Reading, &mut T) -> Reading) -> Reading {
+        match peek(m) {
+            Ok(mut held) => read(self, &mut held),
             Err(why) => self.skipped(why),
         }
     }

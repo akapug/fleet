@@ -437,6 +437,7 @@ mod tests {
             started_ms: at_s * 1000,
             ended_ms: at_s * 1000,
             core_ms: 10,
+            tests_ms: 0,
         }
     }
 

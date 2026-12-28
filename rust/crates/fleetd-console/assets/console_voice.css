@@ -3,6 +3,7 @@
 .vmic:hover{color:var(--fg);background:var(--hover)}
 .vmic.on{color:var(--accent);border-color:var(--accent)}
 .vmic svg{width:1.15rem;height:1.15rem}
+.vnow{display:block;margin:10px 0;padding:18px;text-align:center;font-size:var(--t-lg);font-weight:700}.vsmall{font-size:var(--t-sm);color:var(--mut)}.vcalls{padding:0 14px}.vcalls ol a{color:var(--accent);text-decoration:underline}
 .voverlay{position:fixed;inset:0;z-index:1000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:0;padding:max(20px,env(safe-area-inset-top)) 20px max(40px,env(safe-area-inset-bottom));background:linear-gradient(180deg,#1a1a2e 0%,#16213e 100%);color:#fff;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
 .vclose{position:absolute;top:max(20px,env(safe-area-inset-top));right:20px;width:44px;height:44px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.1);border:0;border-radius:50%;color:#fff;cursor:pointer}
 .vclose svg{width:24px;height:24px}

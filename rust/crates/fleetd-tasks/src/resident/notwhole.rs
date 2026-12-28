@@ -1,12 +1,12 @@
 //! THE CLASS: a row filed without `--criterion` or `--ref` was told at the door (`verbs::add`'s "to make it whole"
-//! line) and then left: nothing told the filer an hour later if the row was still not whole, and an active row
+//! line) and then left: nothing told anybody an hour later if the row was still not whole, and an active row
 //! whose work had gone stale (`runnext.began_stale_h`: no lane, helper, commit or comment younger than it) held
 //! "active" for ever, because the ONE reader of began (`rowclock::began_cutoff`/`started`) had no writer behind
 //! it — its only consumer was `handoff.rs`, which refuses a handoff and moves nothing.
 //!
 //!   tick `not-whole`  every `tasks.not_whole.look_s`: duty 8's task rows; each open row a hour or more old that
 //!   the ONE whole judge (`Rules::not_ready_why`, the same one `verbs::add`'s door line reads)
-//!   still holds not whole is told to its filer once per filing, with the same update command
+//!   still holds not whole is told to its owner (its filer while it has none) once per filing, with the same update command
 //!   the door printed; and each active row whose began no longer holds (`rowclock::began_cutoff`
 //!   over `runnext.began_stale_h`, judged by `rowclock::started`) is written back to open, the
 //!   reopen stamped and counted like every other append.
@@ -19,6 +19,11 @@
 //! leaves it. P0 rows and `runnext.began_stale_h` of 0 never reopen: `began_cutoff` names no cutoff for them.
 //!
 //! OFF: `tasks.not_whole.page` false (the rollback).
+//!
+//! OFF THE CLOCK: the tick declares `"clock": "worker"` in `ledger/duty5.jsonl`, the way the idle-seat pass does:
+//! the whole pass — `not_whole_rows`, `began_stale_rows` and the tell/reopen — runs on the clock's `bones-worker`
+//! thread, one at a time; a tick that finds it still running does not overlap and never holds bones-clock. Its
+//! spent books as the job's `worker` cost (`fleet q clock` reads "worker (off the clock)"), never as clock cost.
 
 use super::{mount_row_watch, row_ended, stamp_minute, tell_once, values, values_arc, Rows, Tell};
 use crate::record::{Expect, Record};
@@ -31,10 +36,12 @@ use std::sync::Arc;
 
 pub const TICK: &str = "timer:kernel:tick:not-whole";
 pub const PAGE: &str = "tasks.not_whole.page";
-pub const GRACE_S: &str = "tasks.not_whole.grace_s";
 pub const GRACE_S_DEFAULT: f64 = 3600.0;
-pub const LOOK_S: &str = "tasks.not_whole.look_s";
-pub const LOOK_S_DEFAULT: f64 = 300.0;
+/// Half an hour between worker-thread looks (formerly `tasks.not_whole.look_s`).
+pub const LOOK_S_DEFAULT: f64 = 1800.0;
+/// The first look after a start, as the other row watches: on a day with a version every 20 minutes a first look
+/// after half an hour never comes.
+const FIRST_LOOK_S: f64 = 300.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Knobs {
@@ -45,20 +52,24 @@ pub struct Knobs {
 
 impl Knobs {
     pub fn of(v: &Map<String, Value>) -> Self {
-        let num = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(d);
         Self {
             page: v.get(PAGE).and_then(Value::as_bool).unwrap_or(false), // as the catalogue ships it: an off that equals the default is stored as nothing
-            grace_s: num(GRACE_S, GRACE_S_DEFAULT).max(0.0),
-            look_s: num(LOOK_S, LOOK_S_DEFAULT).max(1.0),
+            grace_s: GRACE_S_DEFAULT,
+            look_s: LOOK_S_DEFAULT,
         }
     }
 }
 
 /// One row the ONE whole judge still holds not whole, an hour or more after its filing.
+/// The key of an ASK: one message to one seat over the rows of one filing set (`ASK<seat>@<row key>,<row key>`).
+pub const ASK: &str = "bones/not-whole-ask/";
+pub const ASK_WORDS: &str = "still not whole: ";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NotWhole {
     pub id: String,
-    pub filer: String,
+    /// The seat that can make it whole: its owner, or its filer while it has none.
+    pub seat: String,
     pub title: String,
     pub filed: f64,
     /// The whole judge's own words, as the door's line said them.
@@ -97,10 +108,11 @@ pub fn not_whole_rows(
         let filed = row.get("created").and_then(Value::as_f64).filter(|t| t.is_finite()).unwrap_or(0.0);
         if filed <= 0.0 || now - filed < k.grace_s { continue; }
         let Some(why) = rules.not_ready_why(row, now) else { continue };
-        let filer = row.get("by").and_then(Value::as_str).unwrap_or("").trim().to_owned();
-        if filer.is_empty() { continue; }
+        // Who may correct it (update.rs): its owner; the filer only while it has none.
+        let who = |key: &str| row.get(key).and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty());
+        let Some(seat) = who("owner").or_else(|| who("by")).map(str::to_owned) else { continue };
         let title: String = row.get("title").and_then(Value::as_str).unwrap_or("").chars().take(120).collect();
-        out.push(NotWhole { id: id.clone(), filer, title, filed, why });
+        out.push(NotWhole { id: id.clone(), seat, title, filed, why });
     }
     out
 }
@@ -179,26 +191,34 @@ fn began_stale_rows_inner(
     if failed.is_empty() { Ok(out) } else { Err(failed.join("; ")) }
 }
 
-/// One pass: tell each still-not-whole row's filer once per filing, and write each began-stale active row back to
-/// open. `told` holds the keys already sent by this process and is pruned to the rows still not whole. A page
-/// that did not leave is tried again next pass; a write that did not land fails the pass and is tried again.
-pub fn pass(
-    root: &std::path::Path,
-    whole: &[NotWhole],
-    stale: &[Stale],
-    told: &mut BTreeSet<String>,
-    tell: &Tell,
-) -> Result<(Vec<String>, Vec<String>), String> {
-    told.retain(|key| whole.iter().any(|n| &n.key() == key));
+pub struct At<'a> {
+    pub close: &'a super::liveseen::CloseAsks,
+    pub global: &'a std::path::Path,
+    pub first: bool,
+}
+
+/// One pass: tell each seat with rows still not whole ONCE (all its rows in one message), and write each
+/// began-stale active row back to open. `told` holds the ask keys already sent by this process; an ask stands
+/// while every row it named is still not whole, so a filing is told once and a row that became whole takes the
+/// ask (and with it the message for the rest) back for the next pass. A page that did not leave is tried again
+/// next pass; a write that did not land fails the pass and is tried again.
+pub fn pass(root: &std::path::Path, rows: &BTreeMap<String, Arc<Map<String, Value>>>, whole: &[NotWhole], stale: &[Stale], told: &mut BTreeSet<String>, tell: &Tell, at: &At) -> Result<(Vec<String>, Vec<String>), String> {
+    let still_owed = |row_key: &str| whole.iter().any(|n| n.key() == row_key);
+    let told_rows: BTreeSet<String> = told.iter().filter_map(|key| key.strip_prefix(ASK))
+        .filter_map(|rest| rest.split_once('@').map(|(_, rows)| rows))
+        .flat_map(|rows| rows.split(',').map(str::to_owned).collect::<Vec<_>>())
+        .collect();
     let (mut sent, mut failed) = (Vec::new(), Vec::new());
-    let todo: Vec<&NotWhole> = whole.iter().filter(|n| !told.contains(&n.key())).collect();
-    for n in todo {
-        let text = format!(
-            "[ACT] @{} your row {} ({}) is still not whole an hour after it was filed {}: {}. \
-             To make it whole: fab task update {} --criterion TEXT --ref PATH --because TEXT.",
-            n.filer, n.id, n.title, stamp_minute(n.filed), n.why, n.id);
-        match tell_once(tell, told, &n.filer, &text, n.key(), &n.id) {
-            Ok(Some(key)) => sent.push(key),
+    let todo: Vec<&NotWhole> = whole.iter().filter(|n| !told_rows.contains(&n.key())).collect();
+    let mut by_seat: BTreeMap<&str, Vec<&NotWhole>> = BTreeMap::new();
+    for n in &todo {
+        by_seat.entry(n.seat.as_str()).or_default().push(n);
+    }
+    for (seat, rows) in &by_seat {
+        let key = format!("{ASK}{seat}@{}", rows.iter().map(|n| n.key()).collect::<Vec<_>>().join(","));
+        let text = ask_text(seat, rows.as_slice());
+        match tell_once(tell, told, seat, &text, key.clone(), rows[0].id.as_str()) {
+            Ok(Some(_)) => sent.push(key),
             Ok(None) => {}
             Err(why) => failed.push(why),
         }
@@ -211,12 +231,113 @@ pub fn pass(
             Err(why) => failed.push(format!("{}: {why}", s.id)),
         }
     }
+    // The ask of each seat this pass has told (and every ask still standing in `told`): acked once every row
+    // it named reads whole, the close `liveseen` uses for its own asks.
+    if let Err(why) = close_whole(rows, whole, told, at.first, at.close) {
+        failed.push(why);
+    }
+    told.retain(|key| key.strip_prefix(ASK).is_some_and(|rest| {
+        rest.split_once('@').is_some_and(|(_, rows)| rows.split(',').any(still_owed))
+    }));
+    if let Err(why) = persist_told(at.global, told) {
+        failed.push(why);
+    }
     if failed.is_empty() { Ok((sent, reopened)) } else { Err(failed.join("; ")) }
+}
+
+/// One message for one seat: every row it owes, each with what done is for THAT row.
+fn ask_text(seat: &str, rows: &[&NotWhole]) -> String {
+    let named = rows
+        .iter()
+        .map(|n| format!(
+            "{} ({}) filed {} is still not whole: {}. To make it whole: fab task update {} --criterion TEXT --ref PATH --because TEXT.",
+            n.id, n.title, stamp_minute(n.filed), n.why, n.id))
+        .collect::<Vec<_>>();
+    format!(
+        "[ACT] @{} {}{} {} of yours, filed more than an hour ago: {} Done is each of them reading whole: \
+         its own criterion, and a --ref naming the path the work touches. When every row named here \
+         is whole this ask closes itself.",
+        seat,
+        ASK_WORDS,
+        rows.len(),
+        if rows.len() > 1 { "rows" } else { "row" },
+        named.join(" "))
+}
+
+pub fn close_whole(
+    rows: &BTreeMap<String, Arc<Map<String, Value>>>,
+    whole: &[NotWhole],
+    told: &BTreeSet<String>,
+    first: bool,
+    close: &super::liveseen::CloseAsks,
+) -> Result<(), String> {
+    let failed: Vec<String> = ask_seats(rows, told, first)
+        .into_iter()
+        .filter_map(|seat| {
+            close(&seat, &|_text, _sent| match whole.iter().find(|owed| owed.seat == seat.as_str()) {
+                Some(_) => None,
+                None => Some("every row it named reads whole now".to_owned()),
+            })
+            .err()
+            .map(|why| format!("{seat}: {why}"))
+        })
+        .collect();
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+}
+
+fn ask_seats(rows: &BTreeMap<String, Arc<Map<String, Value>>>, told: &BTreeSet<String>, first: bool) -> BTreeSet<String> {
+    let mut seats: BTreeSet<String> = told.iter().filter_map(|key| key.strip_prefix(ASK))
+        .filter_map(|rest| rest.split_once('@').map(|(seat, _)| seat.to_owned()))
+        .collect();
+    if first {
+        let asked: BTreeSet<&str> = told.iter().filter_map(|key| key.strip_prefix(ASK))
+            .filter_map(|rest| rest.split_once('@').map(|(_, rows)| rows))
+            .flat_map(|rows| rows.split(',')).collect();
+        for (id, row) in rows {
+            if row_ended(row) { continue; }
+            let filed = row.get("created").and_then(Value::as_f64).filter(|t| t.is_finite()).unwrap_or(0.0);
+            if asked.contains(&format!("bones/not-whole/{id}@{}", filed as i64).as_str()) { continue; }
+            // Who may correct the row (`not_whole_rows`' own rule): its owner, or its filer while it has none.
+            let who = |key: &str| row.get(key).and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty());
+            if let Some(seat) = who("owner").or_else(|| who("by")) { seats.insert(seat.to_owned()); }
+        }
+    }
+    seats
+}
+
+/// Where the ask keys of this pass are kept, the way liveseen keeps its own (`.state/liveseen/told.json`): a
+/// release restarts the process, and an ask already sent is answered or left by the seat's own DM, not by memory.
+fn told_path(global: &std::path::Path) -> std::path::PathBuf {
+    global.join(".state/not-whole/told.json")
+}
+
+/// Read what was told back into `told`, so a start does not lose the asks it must still close. A file that does
+/// not read fails the pass: the asks it names would be told again.
+pub fn read_told(global: &std::path::Path, told: &mut BTreeSet<String>) -> Result<(), String> {
+    let path = told_path(global);
+    let why = |e: std::io::Error| format!("what was told, {}: {e}", path.display());
+    match fleetd_infra::fs::read_regular(&path) {
+        Ok(bytes) => told.extend(serde_json::from_slice::<Vec<String>>(&bytes).map_err(|e| why(std::io::Error::other(e)))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(why(e)),
+    }
+    Ok(())
+}
+
+/// Write what was told back, so a start keeps the asks it must still close.
+pub fn persist_told(global: &std::path::Path, told: &BTreeSet<String>) -> Result<(), String> {
+    let path = told_path(global);
+    let why = |e: std::io::Error| format!("what was told, {}: {e}", path.display());
+    let bytes = serde_json::to_vec(told).map_err(|e| format!("what was told: {e}"))?;
+    path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(why)?;
+    fleetd_infra::fs::replace_atomic(&path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| why(std::io::Error::other(e)))?;
+    Ok(())
 }
 
 /// Write one began-stale active row back to open, under the custody store's writer lock and the record's writer
 /// lock, stamped `reopen` like every other append (the shape `reopen.rs` rules: the status decides, the close's
 /// object stays). False: the row's state moved under the call (the said form answers, nothing is written).
+/// native-only: the reopen's write: only the native record stamps a row's rev and carries the `reopen` stamp, and the row's state is read back under the record's writer lock (`r.full`/`publish`); the pass's rows are `Tasks`' union view
 fn reopen_stale(root: &std::path::Path, s: &Stale) -> Result<bool, String> {
     let st = Settings::load(root)?;
     let store = crate::custody::Store::open(root, &st);
@@ -257,12 +378,15 @@ fn reopen_stale(root: &std::path::Path, s: &Stale) -> Result<bool, String> {
 /// Mount the tick.
 pub fn mount(bones: &Bones, binds: Binds) -> Result<(), String> {
     let k = Knobs::of(&values_arc(bones.state_root()));
-    let Binds { rows, tell } = binds;
+    let Binds { rows, tell, close, global } = binds;
+    let global = global.to_path_buf();
+    // The first pass of this process: a start's DM asks are answered for the seats of the open rows too.
+    let mut first = true;
     mount_row_watch(
         bones,
         TICK,
-        "each open task row an hour or more old the whole judge still holds not whole is told to its filer once per filing, and each active row whose began no longer holds (runnext.began_stale_h) reads open again",
-        k.look_s,
+        "each open task row an hour or more old the whole judge still holds not whole is told to its owner, or its filer while it has none, once per filing, and each active row whose began no longer holds (runnext.began_stale_h) reads open again",
+        k.look_s.min(FIRST_LOOK_S),
         move |root, now, told| {
             let k = Knobs::of(&values_arc(root));
             if !k.page { told.clear(); return (k.look_s, Outcome::Unchanged); }
@@ -276,10 +400,22 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<(), String> {
                 Ok(stale) => stale,
                 Err(why) => return (k.look_s, Outcome::Failed(format!("began did not read ({why})"))),
             };
-            let outcome = match pass(root, &whole, &stale, told, &tell) {
-                Ok((sent, reopened)) if sent.is_empty() && reopened.is_empty() => Outcome::Unchanged,
-                Ok(_) => Outcome::Changed,
-                Err(why) => Outcome::Failed(why),
+            let pass_at = std::mem::replace(&mut first, false);
+            let (fault, changed) = match read_told(&global, told) {
+                Ok(()) => match pass(root, &rows, &whole, &stale, told, &tell, &At { close: &close, global: &global, first: pass_at }) {
+                    Ok((sent, reopened)) => (None, !sent.is_empty() || !reopened.is_empty()),
+                    Err(why) => (Some(why), false),
+                },
+                Err(why) => (Some(why), false),
+            };
+            let fault = match persist_told(&global, told) {
+                Ok(()) => fault,
+                Err(why) => Some(match fault { Some(w) => format!("{w}; {why}"), None => why }),
+            };
+            let outcome = match fault {
+                Some(why) => Outcome::Failed(why),
+                None if changed => Outcome::Changed,
+                None => Outcome::Unchanged,
             };
             (k.look_s, outcome)
         },
@@ -290,6 +426,8 @@ pub struct Binds {
     /// Duty 8's task rows (the union view).
     pub rows: Rows,
     pub tell: Tell,
+    pub close: super::liveseen::CloseAsks,
+    pub global: std::path::PathBuf,
 }
 
 #[cfg(test)]
@@ -298,15 +436,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn row(id: &str, state: &str, age: f64, crit: Option<&str>, by: &str) -> (String, Arc<Map<String, Value>>) {
+    fn row(id: &str, state: &str, age: f64, crit: Option<&str>, owner: &str) -> (String, Arc<Map<String, Value>>) {
         let mut m = Map::new();
         m.insert("id".into(), json!(id));
         m.insert("kind".into(), json!("task"));
         m.insert("state".into(), json!(state));
         m.insert("status".into(), json!(state));
         m.insert("title".into(), json!(format!("the {id} row")));
-        m.insert("owner".into(), json!("seat-worker"));
-        m.insert("by".into(), json!(by));
+        m.insert("owner".into(), json!(owner));
+        m.insert("by".into(), json!("seat-filer"));
         m.insert("priority".into(), json!("P2"));
         m.insert("created".into(), json!(1_000_000.0 - age));
         if let Some(c) = crit { m.insert("criteria".into(), json!([c])); }
@@ -319,29 +457,135 @@ mod tests {
 
     fn knobs() -> Knobs { Knobs { page: true, grace_s: 3600.0, look_s: 300.0 } }
 
-    // danger: reached-people: a row filed bare is told to its filer once an hour later, and never twice for one filing.
+    fn global() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("c-notwhole-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // danger: reached-people: a row filed bare is told to its owner, or its filer while it has none, once an hour later, and never twice for one filing.
     #[test]
     fn a_bare_row_is_told_its_filer_once_an_hour_later_and_a_second_pass_tells_none() {
         let k = knobs();
+        let global = global();
         let rules = crate::resident::offer::Rules::of_root(std::path::Path::new("/nonexistent-notwhole"));
         let rows = map(vec![
             row("task/1", "open", 7200.0, None, "seat-a"),
             row("task/2", "open", 1800.0, None, "seat-a"),
             row("task/3", "open", 7200.0, Some("it works"), "seat-a"),
             row("task/4", "closed", 7200.0, None, "seat-a"),
+            row("task/5", "open", 7200.0, None, ""),
         ]);
         let whole = not_whole_rows(&rows, &rules, &k, 1_000_000.0);
-        assert_eq!(whole.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["task/1"], "an hour old and not whole, and no more");
+        assert_eq!(whole.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["task/1", "task/5"], "an hour old and not whole, and no more");
         let (tell, said): (Tell, Said) = sink();
         let mut told = BTreeSet::new();
-        let (sent, _) = pass(std::path::Path::new("/nonexistent-notwhole"), &whole, &[], &mut told, &tell).unwrap();
-        assert_eq!(sent.len(), 1, "the filer is told once");
-        let (to, text, key) = said.lock().unwrap()[0].clone();
-        assert_eq!((to.as_str(), key.as_str()), ("seat-a", "bones/not-whole/task/1@992800"), "the filer and the filing key");
+        let (sent, _) = pass(std::path::Path::new("/nonexistent-notwhole"), &rows, &whole, &[], &mut told, &tell, &At { close: &no_close(), global: &global, first: true }).unwrap();
+        assert_eq!(sent.len(), 2, "each seat is told once");
+        let to_of = |id: &str| said.lock().unwrap().iter().find(|(_, text, _)| text.contains(id)).cloned().expect("told");
+        assert_eq!(to_of("task/5").0, "seat-filer", "a row without an owner: its filer may correct it");
+        let (to, text, key) = to_of("task/1");
+        assert_eq!((to.as_str(), key.as_str()), ("seat-a", "bones/not-whole-ask/seat-a@bones/not-whole/task/1@992800"), "its owner, not its filer, whom the program would refuse; and the rows it names");
         assert!(text.contains("fab task update task/1 --criterion TEXT"), "the same update command the door printed: {text}");
-        let (sent2, _) = pass(std::path::Path::new("/nonexistent-notwhole"), &whole, &[], &mut told, &tell).unwrap();
+        let (sent2, _) = pass(std::path::Path::new("/nonexistent-notwhole"), &rows, &whole, &[], &mut told, &tell, &At { close: &no_close(), global: &global, first: true }).unwrap();
         assert!(sent2.is_empty(), "once per filing, never twice");
         let _ = said;
+    }
+
+    #[test]
+    fn three_rows_are_one_message_and_the_ask_closes_when_all_are_whole() {
+        let global = global();
+        let rules = crate::resident::offer::Rules::of_root(std::path::Path::new("/nonexistent-notwhole"));
+        let mut zero = knobs();
+        zero.grace_s = 0.0;
+        let rows = map(vec![
+            row("task/1", "open", 7200.0, None, "seat-a"),
+            row("task/2", "open", 7200.0, None, "seat-a"),
+            row("task/3", "open", 7200.0, None, "seat-a"),
+        ]);
+        let whole = not_whole_rows(&rows, &rules, &zero, 1_000_000.0);
+        assert_eq!(whole.len(), 3, "three rows owed");
+        let (tell, said): (Tell, Said) = sink();
+        let mut told = BTreeSet::new();
+        let (acked, asked): (super::super::liveseen::CloseAsks, std::sync::Arc<std::sync::Mutex<Vec<String>>>) = {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_seen = Arc::clone(&seen);
+            // The real door acks only what its `over` says is over; this one records those, and no others.
+            let door: super::super::liveseen::CloseAsks = Arc::new(move |seat: &str, over: &super::super::liveseen::Over<'_>| {
+                if over("", "").is_some() { sink_seen.lock().unwrap().push(seat.to_owned()); }
+                Ok(())
+            });
+            (door, seen)
+        };
+        let (sent, _) = pass(std::path::Path::new("/nonexistent-notwhole"), &rows, &whole, &[], &mut told, &tell, &At { close: &acked, global: &global, first: true }).unwrap();
+        assert_eq!(sent.len(), 1, "ONE message for the seat, not one per row");
+        let (to, text, _key) = said.lock().unwrap()[0].clone();
+        assert_eq!(to.as_str(), "seat-a");
+        for id in ["task/1", "task/2", "task/3"] {
+            assert!(text.contains(&format!("fab task update {id} --criterion TEXT")), "every row is named with its way to make it whole: {text}");
+        }
+        assert!(text.contains("Done is"), "the message says what done is: {text}");
+        let (sent2, _) = pass(std::path::Path::new("/nonexistent-notwhole"), &rows, &whole, &[], &mut told, &tell, &At { close: &acked, global: &global, first: true }).unwrap();
+        assert!(sent2.is_empty(), "once per filing, never twice");
+        assert!(acked_seen(&asked).is_empty(), "a row still not whole keeps the ask");
+        // Every row whole now: the ask is acked once, and the ask key leaves `told` with it.
+        let (sent3, _) = pass(std::path::Path::new("/nonexistent-notwhole"), &rows, &[], &[], &mut told, &tell, &At { close: &acked, global: &global, first: true }).unwrap();
+        assert!(sent3.is_empty(), "nothing owed, nothing said");
+        assert_eq!(acked_seen(&asked), ["seat-a"], "all whole, the ask is closed once");
+        assert!(!told.iter().any(|key| key.starts_with(ASK)), "the closed ask leaves told");
+    }
+
+    #[test]
+    fn an_empty_told_closes_the_ask_sent_before_the_start_and_leaves_a_seat_that_still_ows() {
+        let rules = crate::resident::offer::Rules::of_root(std::path::Path::new("/nonexistent-notwhole"));
+        let global = global();
+        let mut zero = knobs();
+        zero.grace_s = 0.0;
+        let rows = map(vec![
+            row("task/1", "open", 7200.0, None, "seat-a"),
+            row("task/2", "open", 7200.0, None, "seat-b"),
+        ]);
+        let whole = not_whole_rows(&rows, &rules, &zero, 1_000_000.0);
+        assert_eq!(whole.len(), 2, "both rows owed before the start");
+        let (tell, _said): (Tell, Said) = sink();
+        let (acked, asked): (super::super::liveseen::CloseAsks, std::sync::Arc<std::sync::Mutex<Vec<String>>>) = {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_seen = Arc::clone(&seen);
+            // The real door acks only what its `over` says is over; this one records those, and no others.
+            let door: super::super::liveseen::CloseAsks = Arc::new(move |seat: &str, over: &super::super::liveseen::Over<'_>| {
+                if over("", "").is_some() { sink_seen.lock().unwrap().push(seat.to_owned()); }
+                Ok(())
+            });
+            (door, seen)
+        };
+        let mut told = BTreeSet::new();
+        let (sent, _) = pass(std::path::Path::new("/nonexistent-notwhole"), &rows, &whole, &[], &mut told, &tell, &At { close: &acked, global: &global, first: true }).unwrap();
+        assert_eq!(sent.len(), 2, "one ask to each seat before the start");
+        assert!(acked_seen(&asked).is_empty(), "a seat whose row still owes keeps its ask");
+        // A release: the process starts again with an EMPTY `told`, and seat-a's row now reads whole.
+        let whole_now = map(vec![
+            row("task/1", "open", 7200.0, Some("it works"), "seat-a"),
+            row("task/2", "open", 7200.0, None, "seat-b"),
+        ]);
+        let whole = not_whole_rows(&whole_now, &rules, &zero, 1_000_000.0);
+        assert_eq!(whole.len(), 1, "seat-b alone still owes");
+        let mut told = BTreeSet::new();
+        let (_sent, _) = pass(std::path::Path::new("/nonexistent-notwhole"), &rows, &whole, &[], &mut told, &tell, &At { close: &acked, global: &global, first: true }).unwrap();
+        assert_eq!(acked_seen(&asked), ["seat-a"], "the ask of the seat whose row is whole closes across the start");
+        assert!(told.iter().any(|key| key.starts_with(&format!("{ASK}seat-b@"))), "the seat that still owes keeps its ask");
+        // The teeth: the keys the start wiped are the ones the pass kept, so the next start reads them back.
+        let mut read = BTreeSet::new();
+        read_told(&global, &mut read).unwrap();
+        assert_eq!(read, told, "what a start wiped, the next start reads back");
+    }
+
+    /// A door that acks nothing: the tests that are not about the close.
+    fn no_close() -> super::super::liveseen::CloseAsks { Arc::new(|_, _| Ok(())) }
+
+    fn acked_seen(seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        seen.lock().unwrap().clone()
     }
 
     // The tooth: with the grace at zero the hour-old and the half-hour-old rows alike are told; a judge that

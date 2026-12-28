@@ -16,7 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const DM_PREFIX: &str = "dm-";
 pub const STATE_SUBDIR: &str = "state";
@@ -140,9 +140,10 @@ pub fn is_machine(name: &str) -> bool {
     sender_class(name).is_some()
 }
 
-pub fn is_service_name(settings: &crate::settings::Settings, name: &str) -> bool {
+pub fn is_service_name(_settings: &crate::settings::Settings, name: &str) -> bool {
+    const SERVICE_SENDERS: &[&str] = &["ask-close", "main-watch", "reaper", "voice-front"];
     let name = name.trim();
-    is_machine(name) || settings.words("chat.wait.service_senders").iter().any(|s| s.trim().eq_ignore_ascii_case(name))
+    is_machine(name) || SERVICE_SENDERS.iter().any(|s| s.eq_ignore_ascii_case(name))
 }
 
 pub fn is_verify_sender(name: &str) -> bool {
@@ -791,7 +792,7 @@ impl ChatStore {
         let settings = self.settings();
         let deadline =
             Instant::now() + fleetd_infra::time::safe_duration_secs(settings.number("chat.shared_lock_wait_s"));
-        let poll = Duration::from_millis(settings.int("chat.lock_poll_ms").max(1) as u64);
+        let poll = crate::settings::LOCK_POLL;
         Ok(RoomLockGuard {
             _guard: LockGuard::exclusive_until(&path, deadline, poll)?,
         })
@@ -803,7 +804,7 @@ impl ChatStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let poll = Duration::from_millis(self.settings().int("chat.lock_poll_ms").max(1) as u64);
+        let poll = crate::settings::LOCK_POLL;
         let guard = LockGuard::exclusive_until(&path, deadline, poll)?;
         Ok(RoomLockGuard { _guard: guard })
     }
@@ -963,6 +964,7 @@ impl ChatStore {
         if sync {
             file.sync_data()?;
         }
+        crate::rotate_flush::journal_posted(self, resolved, row);
         crate::delivery::retire_whole(self, &row.from, shown.as_ref());
         Ok(path)
     }
@@ -1032,7 +1034,7 @@ impl ChatStore {
         Some(base)
     }
 
-    /// Load keyring: `keys/public/*.json` overlaid by `keys/*.json` (dotfile-safe, symlink-safe), then the estate's own key files where a fresh install keeps them: a seat's key under `seats.key_dir` (when not the same directory as `keys/`), and the front's administrator key `<state root>/admin-key.json` (keys.rs, never in a keys dir).
+/// own-stamp: fold: the keyring walk folds the identity inline Load keyring: `keys/public/*.json` overlaid by `keys/*.json` (dotfile-safe, symlink-safe), then the estate's own key files where a fresh install keeps them: a seat's key under `seats.key_dir` (when not the same directory as `keys/`), and the front's administrator key `<state root>/admin-key.json` (keys.rs, never in a keys dir).
     pub fn load_keyring(&self) -> BTreeMap<String, String> {
         use std::os::unix::fs::MetadataExt;
         let cache = KEYRING_CACHE.get_or_init(Default::default);
@@ -1042,9 +1044,13 @@ impl ChatStore {
             let same = own == keys_dir
                 || matches!((fs::canonicalize(&own), fs::canonicalize(&keys_dir)), (Ok(a), Ok(b)) if a == b);
             if !same {
+                dirs.push(own.join("public"));
                 dirs.push(own);
             }
         }
+        const TAG_ADMIN: u8 = 100;
+        const TAG_UNIT: u8 = 101;
+        const TAG_UNIT_MAP: u8 = 102;
         let stamp_of = |st: &fs::Metadata| KeyStamp(
             st.dev(), st.ino(), st.size(), st.mtime(), st.mtime_nsec(), st.ctime(), st.ctime_nsec(),
         );
@@ -1068,18 +1074,18 @@ impl ChatStore {
         let admin_key = self.global_dir.join("admin-key.json");
         if let Ok(st) = fs::symlink_metadata(&admin_key) {
             if st.file_type().is_file() {
-                current.insert((3, "admin.json".to_string()), stamp_of(&st));
+                current.insert((TAG_ADMIN, "admin.json".to_string()), stamp_of(&st));
             }
         }
         let (unit_dir, unit_map) = (self.fleet_global().join("unit-keys"), self.fleet_global().join("unit-identities.json"));
         let units = fs::read_dir(&unit_dir).into_iter().flatten().filter_map(|e| e.ok().and_then(|d| d.file_name().into_string().ok()));
         for fname in units.filter(|n| n.ends_with(".json") && !n.starts_with('.')) {
             if let Some(st) = fs::symlink_metadata(unit_dir.join(&fname)).ok().filter(|st| st.file_type().is_file()) {
-                current.insert((4, fname), stamp_of(&st));
+                current.insert((TAG_UNIT, fname), stamp_of(&st));
             }
         }
         if let Ok(st) = fs::symlink_metadata(&unit_map) {
-            current.insert((5, String::new()), stamp_of(&st));   // a service enrolled under another name reads as that name at once
+            current.insert((TAG_UNIT_MAP, String::new()), stamp_of(&st));   // a service enrolled under another name reads as that name at once
         }
         let prev = match cache.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&keys_dir) {
             Some((f, r)) if f.len() == current.len() && f.iter().all(|(k, (st, _))| current.get(k) == Some(st)) => {
@@ -1095,14 +1101,14 @@ impl ChatStore {
             let parsed = match prev.get(&key) {
                 Some((old, pkh)) if *old == stamp => pkh.clone(),
                 _ => match key.0 {
-                    3 => read_key_pkh(&admin_key),
-                    4 => read_key_pkh(&unit_dir.join(&key.1)),
-                    5 => None,
+                    TAG_ADMIN => read_key_pkh(&admin_key),
+                    TAG_UNIT => read_key_pkh(&unit_dir.join(&key.1)),
+                    TAG_UNIT_MAP => None,
                     idx => read_key_pkh(&dirs[idx as usize].join(&key.1)),
                 },
             };
             let stem = key.1.strip_suffix(".json").unwrap_or_default();
-            let holder = if key.0 == 4 {
+            let holder = if key.0 == TAG_UNIT {
                 let unit = &named["units"][stem];
                 unit["key"].as_str().filter(|at| Path::new(at) == unit_dir.join(&key.1)).and_then(|_| unit["name"].as_str())
             } else { Some(stem) };
@@ -1130,9 +1136,8 @@ impl ChatStore {
         machine_states: &BTreeMap<String, String>,
         aliases: &BTreeMap<String, BTreeSet<String>>,
     ) -> (String, Option<String>) {
-        let memo_cap = crate::settings::Settings::new(self.settings_root())
-            .int("chat_signing.verify_memo")
-            .clamp(0, 1_048_576) as usize;
+        const VERIFY_MEMO_CAP: usize = 8_192;
+        let memo_cap = VERIFY_MEMO_CAP;
         let mut canon_buf = Vec::with_capacity(256);
         self.verify_row_value_with_memo(raw, ring, machine_states, aliases, memo_cap, &mut canon_buf)
     }
@@ -1418,9 +1423,8 @@ impl ChatStore {
             findings: Vec::new(),
         };
 
-        let memo_cap = crate::settings::Settings::new(self.settings_root())
-            .int("chat_signing.verify_memo")
-            .clamp(0, 1_048_576) as usize;
+        const VERIFY_MEMO_CAP: usize = 8_192;
+        let memo_cap = VERIFY_MEMO_CAP;
         let mut canon_buf = Vec::with_capacity(512);
 
         for raw_line in bytes.split(|&b| b == b'\n') {
@@ -2163,9 +2167,8 @@ impl VerifyContext {
         let ring = store.load_keyring();
         let machine_states = store.load_machine_key_states()?;
         let aliases = crate::roster::load_alias_map(store);
-        let verify_memo_cap = crate::settings::Settings::new(store.settings_root())
-            .int("chat_signing.verify_memo")
-            .clamp(0, 1_048_576) as usize;
+        const VERIFY_MEMO_CAP: usize = 8_192;
+        let verify_memo_cap = VERIFY_MEMO_CAP;
         let mut h = crypto::Sha256Running::new();
         h.update(b"ring\0");
         for (k, v) in &ring {
@@ -2404,12 +2407,11 @@ mod fail_open_wave7_tests {
         let aliases = BTreeMap::new();
 
         // cap = 0 remembers nothing and still verifies
-        fs::write(dir.join("settings.json"), r#"{"chat_signing.verify_memo": 0}"#).unwrap();
-        let (st0, _) = store.verify_row_value(&val, &ring, &machine_states, &aliases);
+        let mut canon = Vec::new();
+        let (st0, _) = store.verify_row_value_with_memo(&val, &ring, &machine_states, &aliases, 0, &mut canon);
         assert_eq!(st0, STATE_VERIFIED);
 
         // positive cap caches and verifies identically
-        fs::write(dir.join("settings.json"), r#"{"chat_signing.verify_memo": 64}"#).unwrap();
         let (st1, _) = store.verify_row_value(&val, &ring, &machine_states, &aliases);
         let (st2, _) = store.verify_row_value(&val, &ring, &machine_states, &aliases);
         assert_eq!(st1, STATE_VERIFIED);

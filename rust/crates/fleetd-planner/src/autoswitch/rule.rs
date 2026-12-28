@@ -50,17 +50,17 @@ impl Rule {
         let n = |k: &str| s.number(k).unwrap_or_default();
         Rule {
             week_wall: n("switchrule.week_wall_pct"), session_wall: n("switchrule.session_wall_pct"),
-            hard_wall: n("switchrule.hard_wall_pct"), week_room: n("switchrule.week_room_pct"),
-            session_room: n("switchrule.session_room_pct"), stale_pct: n("switchrule.reading_stale_pct"),
-            max_age_s: n("switchrule.reading_max_age_s"), reset_assumed: n("switchrule.reset_assumed_pct"),
-            notice_round_s: s.number("switchrule.notice_round_s").filter(|v| *v > 0.0).unwrap_or(3600.0),
+            hard_wall: 100.0, week_room: n("switchrule.week_room_pct"),
+            session_room: 70.0, stale_pct: n("switchrule.reading_stale_pct"),
+            max_age_s: 86_400.0, reset_assumed: 0.0,
+            notice_round_s: 3600.0,
             live_only: s.get("switchrule.require_live_reading").as_bool() != Some(false),
             blind: s.get("switchrule.blind_destination").as_bool() == Some(true),
             pool_plan: s.text("switchrule.pool_plan").to_lowercase(),
             fallback: s.words("switchrule.fallback_order"), excluded: s.words("switchrule.excluded_homes"),
             last_resort: s.words("switchrule.last_resort_homes"),
             models: s.words("switchrule.proof_models").into_iter().map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect(),
-            proof_fresh_s: n("switchrule.proof_fresh_s"),
+            proof_fresh_s: 1800.0,
         }
     }
 
@@ -300,8 +300,22 @@ pub struct Observed {
 
 pub use fleetd_seats::rehome::measured_key;
 
+/// The meter list of one observed word: `week=P[,model=P]`, each name non-empty and each percent finite and inside 0..=100.
+/// A part that does not read is the word's own failure: the caller's `?` skips that word.
+pub(crate) fn meter_pcts(meters: &str) -> Option<BTreeMap<String, f64>> {
+    let mut pcts = BTreeMap::new();
+    for part in meters.split(',') {
+        let (name, value) = part.split_once('=')?;
+        let pct: f64 = value.trim().parse().ok().filter(|p: &f64| p.is_finite() && (0.0..=100.0).contains(p))?;
+        (!name.trim().is_empty()).then_some(())?;
+        pcts.insert(name.trim().to_lowercase(), pct);
+    }
+    Some(pcts)
+}
+
 pub fn observed(words: &[String], email: &str, last_good: Option<f64>, recorded_reset: Option<f64>, now: f64) -> Option<Observed> {
     let key = measured_key(email);
+    let want = crate::stated::family_word("claude");
     let mut mine: Vec<(f64, f64, BTreeMap<String, f64>, &String)> = words.iter().filter_map(|word| {
         let (head, stamp) = word.trim().rsplit_once('@')?;
         if stamp.len() != 20 || !stamp.ends_with('Z') {
@@ -310,16 +324,10 @@ pub fn observed(words: &[String], email: &str, last_good: Option<f64>, recorded_
         let at = fleetd_infra::time::UtcTimestamp::parse_iso_utc(stamp)?.as_unix_f64();
         let (fam, rest) = head.split_once(':')?;
         let (acct, meters) = rest.rsplit_once(':')?;
-        if fam != "claude" || acct.trim().is_empty() || (measured_key(acct) != key && acct.trim() != key) {
+        if crate::stated::family_word(fam) != want || acct.trim().is_empty() || (measured_key(acct) != key && acct.trim() != key) {
             return None;
         }
-        let mut pcts = BTreeMap::new();
-        for part in meters.split(',') {
-            let (name, value) = part.split_once('=')?;
-            let pct: f64 = value.trim().parse().ok().filter(|p: &f64| p.is_finite() && (0.0..=100.0).contains(p))?;
-            (!name.trim().is_empty()).then_some(())?;
-            pcts.insert(name.trim().to_lowercase(), pct);
-        }
+        let mut pcts = meter_pcts(meters)?;
         let week = pcts.remove("week")?;
         Some((at, week, pcts.into_iter().map(|(k, v)| (format!("7d-{k}"), v)).collect(), word))
     }).collect();

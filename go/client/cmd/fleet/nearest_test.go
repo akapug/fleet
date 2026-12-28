@@ -7,20 +7,29 @@ import (
 	"testing"
 )
 
-// fleet/643: a typo teaches the nearest served spelling without ever running it.
 func TestUnknownCommandNearest(t *testing.T) {
 	client := buildClient(t)
 	_, entry := plantPair(t, client, movedTable())
-	for _, args := range [][]string{{"chat", "raed"}, {"chat", "raed", "--help"}, {"chatt"}, {"chatt", "--help"}} {
-		t.Run(strings.Join(args, " "), func(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want string // what the refusal names; a typo's nearest served spelling, a reading word the domain's read
+	}{
+		{[]string{"chat", "raed"}, "fleet chat read"},
+		{[]string{"chat", "raed", "--help"}, "fleet chat read"},
+		{[]string{"chatt"}, "fleet chat"},
+		{[]string{"chatt", "--help"}, "fleet chat"},
+		{[]string{"chat", "show", "7"}, "fleet chat read"},
+		{[]string{"chat", "list", "--room", "ops"}, "fleet chat read"},
+		{[]string{"chat", "history", "--room", "ops"}, "fleet chat read"},
+	} {
+		t.Run(strings.Join(c.args, " "), func(t *testing.T) {
 			home := t.TempDir()
-			out, stderr, code := runEntry(t, home, entry, nil, args...)
-			want := "fleet chat"
-			if args[0] == "chat" {
-				want += " read"
+			out, stderr, code := runEntry(t, home, entry, nil, c.args...)
+			if code == 0 || out != "" || !strings.Contains(stderr, "Did you mean `"+c.want+"`?") {
+				t.Fatalf("code=%d out=%q err=%q; want refusal suggesting %s", code, out, stderr, c.want)
 			}
-			if code == 0 || out != "" || !strings.Contains(stderr, "Did you mean `"+want+"`?") {
-				t.Fatalf("code=%d out=%q err=%q; want refusal suggesting %s", code, out, stderr, want)
+			if strings.Contains(stderr, "fleet chat post") {
+				t.Fatalf("a reading word was answered by the writing verb: %q", stderr)
 			}
 			if strings.Contains(stderr, "no answer") || strings.Contains(stderr, "connect") {
 				t.Fatalf("replacement reached a service: %q", stderr)
@@ -130,6 +139,44 @@ func TestSemanticNearestRefusesWithoutRunning(t *testing.T) {
 			}
 			if files, err := os.ReadDir(home); err != nil || len(files) != 0 {
 				t.Fatalf("placement suggestion changed home: %v %v", files, err)
+			}
+		})
+	}
+}
+
+func TestUnknownWordIsSuggestedOnlyBySuffixOrDescription(t *testing.T) {
+	// sleep and wake are served; their one-line descriptions hold "power", so a word no spelling reaches lists them.
+	// owed is served too and is within two letters of "power", but its description does not hold "power", so it is
+	// never named. staus reaches no spelling and no description, so nothing is named.
+	table := &routeTable{
+		Routes: map[string]string{"fab sleep": routeNew, "fab wake": routeNew, "fab owed": routeNew},
+		Domains: map[string]routeDomain{
+			"fab-sleep": {Prefix: "fab sleep", Doc: "independent power state, single off"},
+			"fab-wake":  {Prefix: "fab wake", Doc: "power a node on and wait for ssh"},
+			"fab-owed":  {Prefix: "fab owed", Doc: "what is owed"},
+		},
+	}
+	// A fab verb is "moved" only where the release carries the fabc binary (nativeRoute); without it the catalog
+	// lists none as moved and no suggestion is made at all.
+	release := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(release, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(release, fabcBinary), []byte("#!/bin/sh\nexit 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		args []string
+		want string // the answer nearestCommand returns; "" means it names no suggestion at all
+	}{
+		{[]string{"power"}, "verbs whose description holds `power`: fab sleep, fab wake"},
+		{[]string{"power", "--help"}, "verbs whose description holds `power`: fab sleep, fab wake"},
+		{[]string{"staus"}, ""},
+		{[]string{"staus", "--help"}, ""},
+	} {
+		t.Run(strings.Join(c.args, " "), func(t *testing.T) {
+			if got := nearestCommand(table, release, "fab", c.args); got != c.want {
+				t.Errorf("%q: nearest=%q want=%q", c.args, got, c.want)
 			}
 		})
 	}

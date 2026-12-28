@@ -24,6 +24,10 @@ const ROUTE_FIELDS: [&str; 8] = ["prefix", "keep_numbers", "org", "ledger", "ali
 const CONTINUED_AS: &str = "continued_as";
 /// The rows a start folds past which what they leave behind is worth the second that [`Union::take_up_again`] costs.
 const HOLES_ROWS: u64 = 10_000;
+/// How often the resident may keep its fold for the next start, and proves again what is old.
+pub(crate) const CHECKPOINT_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+/// What the ledgers must have gained past the fold on disk before a new one is written: a start folds that much in under a second.
+const CHECKPOINT_TAIL_BYTES: u64 = 32 << 20;
 
 /// Where the union reads: the fab home and, beneath it, the fleet ledger and the route index.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -444,6 +448,7 @@ pub struct Stats {
 
 type Ident = (u64, u64, u64, i64, i64, i64, i64, u32, u64);
 
+/// own-stamp: holds mode and nlink beside the identity
 fn ident(m: &std::fs::Metadata) -> Ident {
     (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.mode(), m.nlink())
 }
@@ -882,17 +887,6 @@ fn relinked(row: &Arc<Row>, aliases: &BTreeMap<String, String>) -> Arc<Row> {
     Arc::new(row)
 }
 
-pub fn union(
-    fleet: &HashMap<String, Arc<Row>>,
-    projects: &BTreeMap<String, &HashMap<String, Arc<Row>>>,
-    routes: &BTreeMap<String, Route>,
-) -> Result<Rows, String> {
-    let empty_cold = HashMap::new();
-    let empty_path = Arc::new(PathBuf::new());
-    let empty_proj: BTreeMap<String, (Arc<PathBuf>, &HashMap<String, ColdLoc>)> = BTreeMap::new();
-    union_with_cold(fleet, &empty_path, &empty_cold, projects, &empty_proj, routes)
-}
-
 fn union_with_cold(
     fleet: &HashMap<String, Arc<Row>>,
     fleet_path: &Arc<PathBuf>,
@@ -1135,8 +1129,7 @@ impl Union {
             let s = self.stats;
             eprintln!("{}", crate::warmup::resume_line(&resumed, &age, began.elapsed().as_secs_f64(), self.ledgers(), s.bytes_read, s.prefix_bytes, s.rows_folded));
         }
-        let every = std::time::Duration::from_secs(st.union_checkpoint_s);
-        if save && self.saved_at.is_none_or(|at| at.elapsed() >= every) {
+        if save && self.saved_at.is_none_or(|at| at.elapsed() >= CHECKPOINT_EVERY) {
             self.saved_at = Some(std::time::Instant::now());
             let saved = self.save_said(&ckpt, st, paths);
             if let Some(line) = self.latch.round_done() { eprintln!("{line}"); }
@@ -1173,7 +1166,7 @@ impl Union {
     /// True when it wrote one.
     fn save_said(&mut self, ckpt: &Path, st: &Settings, paths: &Paths) -> bool {
         use crate::warmup::Saved;
-        let got = self.save_checkpoint(ckpt, paths, st.ledger, st.union_checkpoint_tail_bytes).map(|out| match out {
+        let got = self.save_checkpoint(ckpt, paths, st.ledger, CHECKPOINT_TAIL_BYTES).map(|out| match out {
             SaveOutcome::Written(n) => Saved::Bytes(n),
             SaveOutcome::Unchanged => Saved::Word("unchanged".into()),
             SaveOutcome::NotFolded => Saved::Word("not folded".into()),
@@ -1253,7 +1246,7 @@ impl Union {
         };
         let Some(row) = change(prev)? else { return Ok(false) };
         member.ledger.as_mut().ok_or_else(absent)?.append(&row).map_err(|f| match f {
-            Fault::TooBig(cap) => format!("{id} would not append to {} (over {cap} bytes, tasks.archive_trigger_pct, or a short write)", ledger.display()),
+            Fault::TooBig(cap) => format!("{id} would not append to {} (over {cap} bytes, or a short write)", ledger.display()),
             other => fault(ledger, other),
         })?;
         Ok(true)
@@ -1345,6 +1338,7 @@ impl Union {
         self.current_view(rows, record, true)
     }
 
+    /// native-only: the merged view
     fn current_view(&mut self, rows: &Arc<Rows>, record: &Record, include_native: bool) -> Arc<View> {
         if let Some((laid_on, generation, with_native, view)) = &self.merged {
             if Arc::ptr_eq(laid_on, rows) && *generation == record.generation() && *with_native == include_native {

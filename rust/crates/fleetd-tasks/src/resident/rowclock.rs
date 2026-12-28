@@ -17,7 +17,6 @@ use fleetd_bones::{Bones, Opener};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,18 +28,18 @@ pub const REMEDY_OFFER: &str = "row-first-commit-offer";
 /// The per-priority windows, words `P<n>=<minutes>`; empty is off.
 pub const WINDOWS: &str = "tasks.first_commit_min";
 pub const WINDOWS_DEFAULT: [&str; 3] = ["P0=30", "P1=120", "P2=480"];
-pub const LEAD_X: &str = "tasks.first_commit.lead_x";
+/// Lead-escalation multiple of the owner's first-commit window (formerly `tasks.first_commit.lead_x`).
 pub const LEAD_X_DEFAULT: f64 = 2.0;
-pub const OFFER_X: &str = "tasks.first_commit.offer_x";
+/// Offer-escalation multiple of the owner's first-commit window (formerly `tasks.first_commit.offer_x`).
 pub const OFFER_X_DEFAULT: f64 = 3.0;
-pub const LOOK_S: &str = "tasks.first_commit.look_s";
+/// Seconds between row-first-commit clock ticks (formerly `tasks.first_commit.look_s`).
 pub const LOOK_S_DEFAULT: f64 = 300.0;
-pub const HORIZON_H: &str = "tasks.first_commit.horizon_hours";
+/// Hours after handoff that a row remains on the first-commit clock (formerly `tasks.first_commit.horizon_hours`).
 pub const HORIZON_H_DEFAULT: f64 = 24.0;
-pub const PER_LOOK: &str = "tasks.first_commit.per_look";
-pub const PER_LOOK_DEFAULT: f64 = 5.0;
-pub const GIT_MAX: &str = "tasks.first_commit.git_max";
-pub const GIT_MAX_DEFAULT: f64 = 5000.0;
+/// Max overdue rungs opened per look to prevent first-mount storms (formerly `tasks.first_commit.per_look`).
+pub const PER_LOOK_DEFAULT: usize = 5;
+/// Max git commits walked when probing first commit (formerly `tasks.first_commit.git_max`).
+pub const GIT_MAX_DEFAULT: usize = 5000;
 
 const RUNGS: [&str; 3] = ["owner", "lead", "offer"];
 
@@ -69,13 +68,12 @@ pub struct Knobs {
     pub horizon_s: f64,
     pub per_look: usize,
     pub git_max: usize,
-    /// `tasks.standdown.principal_lift_max_h` in seconds, as [`crate::actuator::standdown_hold`] takes it.
+    /// `idleassigned::STANDDOWN_LIFT_S`, as [`crate::actuator::standdown_hold`] takes it.
     pub lift_s: f64,
 }
 
 impl Knobs {
     pub fn of(v: &Map<String, Value>) -> Self {
-        let num = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(d);
         let words: Vec<String> = match v.get(WINDOWS) {
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
             Some(Value::String(s)) => s.split([',', ' ']).map(str::to_owned).collect(),
@@ -84,13 +82,13 @@ impl Knobs {
         };
         Self {
             windows: parse_windows(&words),
-            lead_x: num(LEAD_X, LEAD_X_DEFAULT).max(1.0),
-            offer_x: num(OFFER_X, OFFER_X_DEFAULT).max(1.0),
-            look_s: num(LOOK_S, LOOK_S_DEFAULT).max(1.0),
-            horizon_s: num(HORIZON_H, HORIZON_H_DEFAULT).max(0.0) * 3600.0,
-            per_look: num(PER_LOOK, PER_LOOK_DEFAULT).max(0.0) as usize,
-            git_max: num(GIT_MAX, GIT_MAX_DEFAULT).max(1.0) as usize,
-            lift_s: super::idleassigned::standdown_lift_s(v),
+            lead_x: LEAD_X_DEFAULT,
+            offer_x: OFFER_X_DEFAULT,
+            look_s: LOOK_S_DEFAULT,
+            horizon_s: HORIZON_H_DEFAULT * 3600.0,
+            per_look: PER_LOOK_DEFAULT,
+            git_max: GIT_MAX_DEFAULT,
+            lift_s: super::idleassigned::STANDDOWN_LIFT_S,
         }
     }
 
@@ -144,6 +142,7 @@ pub struct Clocked {
     pub window_s: f64,
     /// The evidence that started it, or None.
     pub started: Option<String>,
+    pub landed: Option<String>,
 }
 
 #[derive(Default)]
@@ -260,6 +259,11 @@ fn row_evidence(row: &Map<String, Value>, owner: &str) -> Option<String> {
     owner_proofs(row, owner).next().map(|proof| format!("the owner's comment names {proof}"))
 }
 
+fn row_landed(row: &Map<String, Value>) -> Option<String> {
+    let sha = row.get("landed").and_then(Value::as_object)?.get("sha").and_then(Value::as_str)?.trim();
+    (!sha.is_empty()).then(|| format!("its landing record names {sha}"))
+}
+
 /// The shas one row rests on: those of its owner's comments, and the full ones of its next step.
 struct Named<'a> {
     said: Vec<&'a str>,
@@ -374,7 +378,8 @@ pub fn clocked(rows: &BTreeMap<String, Arc<Map<String, Value>>>, commits: &[(Str
         let started = row_evidence(row, owner);
         let project = [s(row, "project"), s(row, "about")].into_iter().find(|p| !p.is_empty()).map(str::to_owned);
         let title: String = s(row, "title").chars().take(120).collect();
-        out.insert(id.clone(), Clocked { id: id.clone(), owner: owner.to_owned(), project, priority, title, start, window_s, started });
+        let landed = row_landed(row);
+        out.insert(id.clone(), Clocked { id: id.clone(), owner: owner.to_owned(), project, priority, title, start, window_s, started, landed });
     }
     apply_git_evidence(&mut out, commits, bound);
     out
@@ -385,40 +390,46 @@ fn git_out(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git_fed(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.args(fleetd_infra::child::QUIET_GIT)
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_LAZY_FETCH", "1");
-    let got = fleetd_infra::child::capped(&mut cmd, stdin, GIT_TIMEOUT, GIT_OUTPUT_MAX)
-        .map_err(|e| format!("git did not run in {}: {e}", repo.display()))?;
     let verb = args.first().copied().unwrap_or("");
-    let Some(status) = got.status else {
-        return Err(format!(
-            "git {verb} in {} ran past {}s",
-            repo.display(),
-            GIT_TIMEOUT.as_secs()
-        ));
-    };
-    if !status.success() {
-        let err = got.err_text();
+    // The same git argv the raw Command ran (`git <QUIET_GIT> -C <repo> <args>`; `-C` and the quiet
+    // globals parse in any order before the verb), through crate::git::Git so the call is bounded, honours
+    // the thread's git-bin override, and keeps the env the raw call set. `raw` keeps the answer untrimmed,
+    // as `Bounded::out_text` gave it.
+    let mut cmd = Vec::with_capacity(args.len() + fleetd_infra::child::QUIET_GIT.len());
+    cmd.extend_from_slice(fleetd_infra::child::QUIET_GIT);
+    cmd.extend_from_slice(args);
+    let ran = crate::git::Git { timeout: GIT_TIMEOUT }.call(repo, &cmd, crate::git::How {
+        stdin,
+        raw: true,
+        read: true,
+        env: &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_NO_LAZY_FETCH", "1")],
+        ..crate::git::How::default()
+    });
+    if ran.code == -1 {
+        // code -1 is "did not run" or the bound's kill; the err text names which, as the raw call's two
+        // failure arms did.
+        return Err(if ran.err.contains("did not finish") {
+            format!("git {verb} in {} ran past {}s", repo.display(), GIT_TIMEOUT.as_secs())
+        } else {
+            let why = ran.err.strip_prefix("git did not run: ").unwrap_or(ran.err.as_str());
+            format!("git did not run in {}: {why}", repo.display())
+        });
+    }
+    if ran.code != 0 {
         return Err(format!(
             "git {verb} in {}: {}",
             repo.display(),
-            err.lines().next().unwrap_or("failed")
+            ran.err.lines().next().unwrap_or("failed")
         ));
     }
-    if got.out.len() >= GIT_OUTPUT_MAX {
+    if ran.out.len() >= GIT_OUTPUT_MAX {
         return Err(format!(
             "git {verb} in {} exceeded {} byte output cap",
             repo.display(),
             GIT_OUTPUT_MAX
         ));
     }
-    Ok(got.out_text())
+    Ok(ran.out)
 }
 
 /// Max `--grep=<id>` patterns per `git log` call so argv stays small even with many unstarted rows.
@@ -497,6 +508,37 @@ pub enum Began {
     Left(Vec<String>),
 }
 
+/// The checkouts of `row`'s project. Err where it names none, or none of them reads.
+fn row_checkouts(root: &Path, settings: &Map<String, Value>, row: &Map<String, Value>) -> Result<Vec<PathBuf>, String> {
+    let owners = fleetd_seats::record::record_read(root, s(row, "owner")).ok().flatten()
+        .and_then(|r| r.get("project").and_then(Value::as_str).map(str::to_owned));
+    let project = [s(row, "project"), s(row, "about"), owners.as_deref().unwrap_or("")].into_iter().find(|p| !p.is_empty())
+        .ok_or("the row names no project")?;
+    let fab_home = settings.get("tasks.fab_home").and_then(Value::as_str).unwrap_or("");
+    let key = crate::custodyserve::project_key(root, Some(project)).unwrap_or_else(|| project.to_owned());
+    let repos: Vec<PathBuf> = crate::commitproof::project_checkouts(root, &key, fab_home).into_iter().filter(|r| crate::vcs::common_of(r).is_some()).collect();
+    if repos.is_empty() { Err(format!("no checkout of {project} reads")) } else { Ok(repos) }
+}
+
+/// The commits on the trunk of `row`'s project whose message names it, newest first, each with its time and its message:
+/// one bounded `git log` a checkout, from the day the row was made.
+pub(super) fn on_trunk(root: &Path, row: &Map<String, Value>) -> Result<Vec<(String, f64, String)>, String> {
+    let settings = values(root);
+    let ids = BTreeSet::from([s(row, "id").to_owned()]);
+    let since: Vec<String> = row.get("created").and_then(Value::as_f64).map(|at| format!("--since=@{}", at as i64)).into_iter().collect();
+    let mut out: Vec<(String, f64, String)> = Vec::new();
+    for repo in row_checkouts(root, &settings, row)? {
+        let Some(trunk) = fleetd_infra::trunk::start_from(&repo, None)? else { continue };
+        for commit in cited_commits_pass(&repo, &[&trunk.name, "--no-merges"], Knobs::of(&settings).git_max, &ids, &since)? {
+            if cites(&commit.2, s(row, "id")) && !out.iter().any(|(sha, ..)| *sha == commit.0) {
+                out.push(commit);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Ok(out)
+}
+
 /// With no `cutoff` any of it, of any age, stands. With one ([`began_cutoff`]) only a live lease on the row's lane or a
 /// commit made since does; the rest is named and left.
 pub fn started(root: &Path, bound: Option<&Path>, row: &Map<String, Value>, cutoff: Option<f64>) -> Result<Began, String> {
@@ -545,16 +587,7 @@ pub fn started_with_grants(
         }
     }
     let settings = values(root);
-    let owners = fleetd_seats::record::record_read(root, s(row, "owner")).ok().flatten()
-        .and_then(|r| r.get("project").and_then(Value::as_str).map(str::to_owned));
-    let project = [s(row, "project"), s(row, "about"), owners.as_deref().unwrap_or("")].into_iter().find(|p| !p.is_empty())
-        .ok_or("the row names no project")?;
-    let fab_home = settings.get("tasks.fab_home").and_then(Value::as_str).unwrap_or("");
-    let key = crate::custodyserve::project_key(root, Some(project)).unwrap_or_else(|| project.to_owned());
-    let mut repos: Vec<PathBuf> = crate::commitproof::project_checkouts(root, &key, fab_home).into_iter().filter(|r| crate::vcs::common_of(r).is_some()).collect();
-    if repos.is_empty() {
-        return Err(format!("no checkout of {project} reads"));
-    }
+    let mut repos = row_checkouts(root, &settings, row)?;
     repos.extend(bound.map(Path::to_path_buf));
     let next_shas: Vec<&str> = proofs(s(row, "next")).filter(|t| !t.starts_with("job_")).collect();
     let note_shas: Vec<&str> = proofs(s(row, "note")).filter(|t| !t.starts_with("job_")).collect();
@@ -751,7 +784,7 @@ impl PassIndex {
         for place in &places {
             out.push(PlaceFacts {
                 lane_tips: lane_tip_times(&place.repo)?,
-                cited: cited_commits_pass(&place.repo, git_max, &ids, &since_arg)?,
+                cited: cited_commits_pass(&place.repo, &["--all"], git_max, &ids, &since_arg)?,
                 named: named_commit_dates(&place.repo, &named)?,
                 bound: bound_rows(&place.common),
             });
@@ -889,12 +922,13 @@ fn lane_tip_times(repo: &Path) -> Result<BTreeMap<String, f64>, String> {
     Ok(out)
 }
 
-/// (sha, epoch, message) of the commits on ANY ref of `repo` whose message carries any of `ids`, ONE `git log --all` capped by `-n` and (when the pass gives a window) bounded by `--since`, with the date in the record so a row can ask how old it is.
-fn cited_commits_pass(repo: &Path, max: usize, ids: &BTreeSet<String>, since: &[String]) -> Result<Vec<(String, f64, String)>, String> {
+/// (sha, epoch, message) of the commits on `refs` of `repo` whose message carries any of `ids`, ONE `git log` capped by `-n` and (when the pass gives a window) bounded by `--since`, with the date in the record so a row can ask how old it is.
+fn cited_commits_pass(repo: &Path, refs: &[&str], max: usize, ids: &BTreeSet<String>, since: &[String]) -> Result<Vec<(String, f64, String)>, String> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut owned: Vec<String> = vec!["log".to_owned(), "--all".to_owned(), "--fixed-strings".to_owned()];
+    let mut owned: Vec<String> = vec!["log".to_owned(), "--fixed-strings".to_owned()];
+    owned.extend(refs.iter().map(|r| (*r).to_owned()));
     owned.extend(since.iter().cloned());
     owned.push(format!("-n{max}"));
     for id in ids {
@@ -1120,8 +1154,7 @@ impl Body for Look {
             g.rows = next.clone();
             moved
         };
-        // Open each unstarted row's next rung, oldest first; at most per_look rungs already past due in one look.
-        let mut todo: Vec<&Clocked> = next.values().filter(|c| c.started.is_none()).collect();
+        let mut todo: Vec<&Clocked> = next.values().filter(|c| c.started.is_none() && c.landed.is_none()).collect();
         todo.sort_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
         let (mut budget, mut failed) = (k.per_look, Vec::new());
         for c in todo {
@@ -1169,6 +1202,7 @@ fn settled(state: &Mutex<ClockState>, b: &Breach, look_s: f64) -> Option<Answer>
     match g.rows.get(row) {
         None => Some(Answer::Done("not paged: the row left the clock".into())),
         Some(c) if c.started.is_some() => Some(Answer::Done(format!("not paged: started ({})", c.started.clone().unwrap_or_default()))),
+        Some(c) if c.landed.is_some() => Some(Answer::Done(format!("not paged: it owes the look ({})", c.landed.clone().unwrap_or_default()))),
         Some(_) => None,
     }
 }
@@ -1355,6 +1389,25 @@ mod tests {
         assert!(single.contains_key("task/6"), "a row whose due has come is asked as any other: {single:#?}");
     }
 
+    // danger: refusal: a row whose code is already on main and only waits for a live look must not ring "no first commit".
+
+    #[test]
+    fn a_row_with_a_landing_on_main_owes_the_look_not_a_first_commit() {
+        let (now, k) = (1_800_000_000.0, Knobs::of(&Map::new()));
+        let row = |id: &str, landed: Value| {
+            let mut m = json!({"id": id, "kind": "task", "status": "open", "owner": "seat-a", "priority": "P1", "title": id, "created": now - 100.0}).as_object().unwrap().clone();
+            if !landed.is_null() { m.insert("landed".into(), landed); }
+            (id.to_owned(), Arc::new(m))
+        };
+        let rows: BTreeMap<String, Arc<Map<String, Value>>> = [row("task/1", json!({"sha": "5e734a6b868a43c24533a2f839392a2e24b5e3ae", "ts": now - 50.0})), row("task/2", json!(null))].into_iter().collect();
+        let single = clocked(&rows, &[], &BTreeSet::new(), now, &k);
+        assert_eq!(single["task/1"].landed.as_deref(), Some("its landing record names 5e734a6b868a43c24533a2f839392a2e24b5e3ae"), "the landed row names its landing");
+        assert_eq!(single["task/2"].landed, None, "a row with no landing owes a first commit as today");
+        // The row the rung-open filter reads: only the unlanded row is still owed a first commit.
+        let todo: Vec<&str> = single.values().filter(|c| c.landed.is_none()).map(|c| c.id.as_str()).collect();
+        assert_eq!(todo, ["task/2"], "only the row with no landing opens a rung; the landed one owes the look");
+    }
+
     /// danger: stuck: `Look::run` previously ran unfiltered `git log --branches --remotes` over the bound repo
     /// (~2.1 MiB/pass every 5 min) instead of filtering to still-unstarted row ids after `bound_rows`.
     #[test]
@@ -1365,17 +1418,21 @@ mod tests {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(["-C", repo.to_str().unwrap()])
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_AUTHOR_NAME", "Tester")
-                .env("GIT_AUTHOR_EMAIL", "t@example.com")
-                .env("GIT_COMMITTER_NAME", "Tester")
-                .env("GIT_COMMITTER_EMAIL", "t@example.com")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            let ran = crate::git::Git { timeout: GIT_TIMEOUT }.call(
+                &repo,
+                args,
+                crate::git::How {
+                    env: &[
+                        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                        ("GIT_AUTHOR_NAME", "Tester"),
+                        ("GIT_AUTHOR_EMAIL", "t@example.com"),
+                        ("GIT_COMMITTER_NAME", "Tester"),
+                        ("GIT_COMMITTER_EMAIL", "t@example.com"),
+                    ],
+                    ..crate::git::How::default()
+                },
+            );
+            assert!(ran.ok(), "git {args:?} failed: {}", ran.err);
         };
         git(&["init", "-b", "main"]);
         let pad = "filler body line ".repeat(240);

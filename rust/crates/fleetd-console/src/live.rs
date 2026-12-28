@@ -77,7 +77,7 @@ struct BoardCacheState {
 ///
 /// Matches `PageCache` SWR semantics: once a board is held, warm draws past `ttl` immediately serve
 /// the held board (with its exact `held_age`) and trigger at most one off-request refresh so warm
-/// `/pulse`, `/quota`, and `/plan` draws never block synchronously on `fleet capacity board`.
+/// `/quota` and `/plan` draws never block synchronously on `fleet capacity board`.
 /// Concurrent cold misses coalesce onto one in-flight read; a failed background refresh drops the
 /// held board so the next draw reads synchronously and surfaces `UNKNOWN` with the exact reason.
 #[derive(Clone)]
@@ -125,10 +125,10 @@ impl BoardCache {
 
     pub(crate) fn get_or_refresh(&self, op: &LocalOp, ttl_s: f64) -> Result<BoardRead, String> {
         let Ok(ttl) = Duration::try_from_secs_f64(ttl_s) else {
-            return capacity_board_doc(op).map(|doc| BoardRead { doc: Arc::new(doc), held_age: None });
+            return words_doc(op, &CAPACITY_WORDS).map(|doc| BoardRead { doc: Arc::new(doc), held_age: None });
         };
         if ttl.is_zero() {
-            return capacity_board_doc(op).map(|doc| BoardRead { doc: Arc::new(doc), held_age: None });
+            return words_doc(op, &CAPACITY_WORDS).map(|doc| BoardRead { doc: Arc::new(doc), held_age: None });
         }
         let flight = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -155,7 +155,7 @@ impl BoardCache {
                                 }
                             }
                             let _guard = FillGuard(cache.clone());
-                            match fleetd_infra::dutyio::fold("console-cap-board", || capacity_board_doc(&op)) {
+                            match fleetd_infra::dutyio::fold("console-cap-board", || words_doc(&op, &CAPACITY_WORDS)) {
                                 Ok(fresh) => {
                                     let mut g = cache.state.lock().unwrap_or_else(|p| p.into_inner());
                                     g.cached = Some(((cache.now)(), Arc::new(fresh)));
@@ -202,7 +202,7 @@ impl BoardCache {
             }
         }
         let mut cold_guard = ColdFlightGuard { cache: self.clone(), flight: Arc::clone(&flight), done: false };
-        let res = capacity_board_doc(op).map(Arc::new);
+        let res = words_doc(op, &CAPACITY_WORDS).map(Arc::new);
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             match &res {
@@ -380,85 +380,27 @@ fn dead_parts_facts(op: &LocalOp) -> Value {
     json!({"state": "ok", "count": count, "lines": lines, "head": head, "largest": largest.iter().take(5).collect::<Vec<_>>()})
 }
 
-/// The fire log's rows with each check line (`kind: check`, fleetd-hooks settle/firelog.rs) folded onto the one
-/// turn that armed it, as that turn's `checked`, `matched` and `not_matched` notes; and how many checks found no
-/// turn here (theirs is older than the rows). A turn number repeats in every session, so a check names its session.
-/// A line written before it did goes to the latest earlier turn of that number that fired the note.
-pub(crate) fn join_checks(rows: Vec<Value>) -> (Vec<Value>, u64) {
-    let (checks, mut turns): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| str_at(r, "kind") == Some("check"));
-    let mut by_turn: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
-    let key = |r: &Value| {
-        let turn = match r.get("turn") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(other) => other.to_string(),
-        };
-        (str_at(r, "seat").unwrap_or_default().to_owned(), turn)
-    };
-    let at = |r: &Value| r.get("t").and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY);
-    for (i, turn) in turns.iter().enumerate() { by_turn.entry(key(turn)).or_default().push(i); }
-    let mut unplaced = 0;
-    for check in &checks {
-        let Some(note) = str_at(check, "note").filter(|n| !n.is_empty()) else { continue };
-        let session = str_at(check, "session");
-        let armed = by_turn.get(&key(check)).into_iter().flatten().copied().filter(|&i| {
-            let turn = &turns[i];
-            at(turn) <= at(check)
-                && (session.is_none() || str_at(turn, "session") == session)
-                && turn.get("fired").and_then(Value::as_array).is_none_or(|f| f.iter().any(|n| n.as_str() == Some(note)))
-        }).max_by(|&a, &b| at(&turns[a]).total_cmp(&at(&turns[b])));
-        let Some(turn) = armed.and_then(|i| turns[i].as_object_mut()) else { unplaced += 1; continue };
-        let verdict = match str_at(check, "verdict") {
-            Some("matched") => Some("matched"),
-            Some("not matched" | "not_matched") => Some("not_matched"),
-            _ => None,
-        };
-        for k in std::iter::once("checked").chain(verdict) {
-            if let Value::Array(notes) = turn.entry(k.to_owned()).or_insert_with(|| json!([])) { notes.push(json!(note)); }
-        }
-    }
-    (turns, unplaced)
-}
-
-pub fn whispers(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
-    let Some(op) = sources.op.as_ref() else { return unbound("whisper fire log", "duty 11's fleet store whispers") };
-    let hours = query.get("hours").and_then(Value::as_str).and_then(|h| h.parse::<u64>().ok())
-        .map_or(settings.whispers_window_h, |h| h.clamp(1, 720));
-    let seat = nonempty_str(query, "seat");
-    let mut args = vec!["whispers".to_owned(), "--hours".into(), hours.to_string()];
-    if let Some(seat) = seat { args.extend(["--seat".into(), seat.to_owned()]); }
-    args.push("--json".into());
-    let what = format!("fleet store {}", args.join(" "));
-    let got = match op("store.command", json_map(json!({"args": args, "cwd": "", "stdin": "", "whole": true}))) {
-        Ok(got) => got,
-        Err(why) => return failed("whisper fire log", &what, why),
-    };
-    let verb = Verb {
-        stdout: str_at(&got, "stdout").unwrap_or_default().to_owned(),
-        stderr: str_at(&got, "stderr").unwrap_or_default().to_owned(),
-        exit: got.get("rc").and_then(Value::as_i64).unwrap_or(0),
-    };
-    let by_seat = match verb_json(&verb) {
-        Ok(v) => v,
-        Err(why) => return failed("whisper fire log", &what, why),
-    };
-    let Some(seat_map) = by_seat.as_object() else {
-        return failed("whisper fire log", &what, "the answer is no seat map".into());
-    };
-    let rows = seat_map.iter().flat_map(|(key, rows)| rows.as_array().into_iter().flatten().filter_map(Value::as_object).map(move |row| {
-        let mut row = row.clone();
-        let seat = nonempty_str(&row, "seat").unwrap_or(key).to_owned();
-        row.insert("seat".into(), Value::String(seat));
-        Value::Object(row)
-    })).collect();
-    let (rows, unplaced) = join_checks(rows);
-    ok("whisper fire log", &what, json_map(json!({"hours": hours, "seat": seat, "rows": rows, "checks_unplaced": unplaced, "turns_shown": settings.whispers_turns_shown})))
-}
-
 pub const CAPACITY_WORDS: [&str; 4] = ["capacity", "board", "--json", "--all"];
 
-fn capacity_board_doc(op: &LocalOp) -> Result<Value, String> {
-    let got = op(fleetd_infra::duty::WORDS_OP, json_map(json!({"words": CAPACITY_WORDS})))?;
+/// The places of each of `projects`, in their order and from one read of the agents, as the seats' own chart has them: what
+/// `fleet team PROJECT` prints less each one's helpers, which the page has from its own list, asked in this process. Its
+/// `team` is the authored team they stand on, from the same read: `{v, members, by, ts, reason}`.
+pub(crate) fn team_charts(op: Option<&LocalOp>, projects: &[&str]) -> Result<Vec<Result<Value, String>>, String> {
+    let words = [&["team"], projects, &["--json", "--places"]].concat();
+    let teams = match words_doc(op.ok_or("the seats are not bound to this console")?, &words)? { Value::Array(teams) => teams, one => vec![one] };
+    Ok(teams.into_iter().map(|mut team| {
+        if team["chart"].is_object() {
+            let mut chart = team["chart"].take();
+            chart["team"] = team;
+            return Ok(chart);
+        }
+        Err(str_at(&team, "chart_unknown").unwrap_or("this server gives no places").to_owned())
+    }).collect())
+}
+
+/// The JSON a read-only `fleet` command answers in this process.
+fn words_doc(op: &LocalOp, words: &[&str]) -> Result<Value, String> {
+    let got = op(fleetd_infra::duty::WORDS_OP, json_map(json!({"words": words})))?;
     let text = |k: &str| got.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
     let (out, notes) = (text("lines"), text("notes"));
     let rc = got.get("rc").and_then(Value::as_i64).unwrap_or(0);
@@ -478,7 +420,7 @@ pub(crate) fn is_inactive_seat(live: Option<&str>) -> bool {
 /// Grouping living seats by `effective_cap_evidence.pool_id`: when `modes` (or `mode.by_pool`) gives `lanes` for that
 /// pool, cap the pool's free headroom at `(lanes - used).max(0)` bounded above by `sum(available)`; without a `modes`
 /// entry, offset `sum(available)` by `sum(overcommitted)`. Unpooled seats contribute their own `available.max(0)`.
-pub(crate) fn board_free_lanes(doc: &Value) -> (Option<u64>, usize, usize) {
+pub(crate) fn board_free_lanes(doc: &Value) -> Option<u64> {
     let mut mode_pools: BTreeMap<String, (i64, Option<i64>)> = BTreeMap::new();
     for m in doc.get("modes").and_then(Value::as_array).into_iter().flatten() {
         if let (Some(pool), Some(lanes)) = (str_at(m, "pool").filter(|p| !p.is_empty()), m.get("lanes").and_then(Value::as_i64)) {
@@ -493,11 +435,10 @@ pub(crate) fn board_free_lanes(doc: &Value) -> (Option<u64>, usize, usize) {
         }
     }
     let mut by_pool: BTreeMap<String, (i64, i64, i64, bool)> = BTreeMap::new();
-    let (mut unpooled_free, mut seats_total, mut seats_read) = (0i64, 0usize, 0usize);
+    let (mut unpooled_free, mut seats_read) = (0i64, 0usize);
     for p in doc.get("projects").and_then(Value::as_object).into_iter().flat_map(|m| m.values()) {
         for s in p.get("seats").and_then(Value::as_array).into_iter().flatten() {
             if is_inactive_seat(str_at(s, "live")) { continue; }
-            seats_total += 1;
             let pool_id = s.pointer("/effective_cap_evidence/pool_id").and_then(Value::as_str).filter(|p| !p.is_empty());
             let run = s.get("running").and_then(Value::as_i64).unwrap_or(0).max(0);
             let avail = s.get("available").and_then(Value::as_i64);
@@ -519,7 +460,7 @@ pub(crate) fn board_free_lanes(doc: &Value) -> (Option<u64>, usize, usize) {
             }
         }
     }
-    if seats_read == 0 { return (None, 0, seats_total); }
+    if seats_read == 0 { return None; }
     let mut total = unpooled_free;
     for (pid, (sum_avail, sum_over, sum_run, any_read)) in by_pool {
         if !any_read { continue; }
@@ -528,7 +469,7 @@ pub(crate) fn board_free_lanes(doc: &Value) -> (Option<u64>, usize, usize) {
             None => (sum_avail - sum_over).max(0),
         };
     }
-    (Some(total.max(0) as u64), seats_read, seats_total)
+    Some(total.max(0) as u64)
 }
 
 fn summarize_board_lanes(doc: &Value) -> Value {
@@ -555,10 +496,8 @@ fn summarize_board_lanes(doc: &Value) -> Value {
             }
         }
     }
-    let (free_lanes, seats_read, _) = board_free_lanes(doc);
+    let free_lanes = board_free_lanes(doc);
     json!({
-        "seats_read": seats_read,
-        "state": "ok",
         "seats": seats,
         "free_seats": free_seats,
         "free_lanes": free_lanes.unwrap_or(0),
@@ -617,19 +556,7 @@ fn parse_free_beside_line(line: &[u8]) -> Option<FreeBesideMinute> {
     }
     let row: FreeBesideRow = serde_json::from_slice(line).ok()?;
     let at = row.at.filter(|v| v.is_finite())?;
-    let mut free_per_project: BTreeMap<&str, i64> = BTreeMap::new();
-    for s in row.seats.as_ref().and_then(Value::as_array).into_iter().flatten() {
-        if s[3].as_i64().is_some_and(|run| run < s[4].as_i64().unwrap_or(i64::MAX)) {
-            if let Some(name) = s.get(1).and_then(Value::as_str) {
-                *free_per_project.entry(name).or_insert(0) += 1;
-            }
-        }
-    }
-    let free_beside = row.waiting.as_ref().and_then(Value::as_object).map(|m| {
-        free_per_project
-            .keys()
-            .any(|name| m.get(*name).and_then(Value::as_i64).unwrap_or(0) > 0)
-    });
+    let free_beside = fleetd_bones::lanecap_sample::beside(row.seats.as_ref(), row.waiting.as_ref(), None);
     Some(FreeBesideMinute { at, free_beside })
 }
 
@@ -809,6 +736,24 @@ pub fn free_beside_facts(global_dir: &Path, settings: &ConsoleSettings) -> Value
     json!({"hours": hours, "why": why})
 }
 
+/// The dollar balances agents spend (`capacity.api_credit_budgets`), as the board's `api_credit` block has them.
+fn credit_rows(board: &Value) -> Value {
+    let accounts = board.pointer("/api_credit/accounts").and_then(Value::as_object);
+    accounts.into_iter().flatten().map(|(key, a)| json!({
+        "seat": key, "state": a["state"], "budget": a["budget"], "spent": a["spent"], "left": a["remaining"], "end": a["cycle_end"],
+        "unread": a["unread"], "gated": a["gated"].as_str().is_some() || a["gated"] == true, "why": a["why"].as_str().or(a["gated"].as_str()),
+    })).collect()
+}
+
+/// The board's pools that the pace record does not hold, so the table of the pools has no row for them: their level is
+/// read, or stated, and no speed. A pool with an id, a Gemini room and one that has no meter are none of these.
+fn beyond_pools(board: &Value) -> Vec<Value> {
+    board.pointer("/pools/rooms").and_then(Value::as_array).into_iter().flatten()
+        .filter(|r| r["pool_id"].is_null() && r["quota_group"].is_null() && r["capacity_pct"].is_number() && !gemini_room(r))
+        .map(|r| json!({"name": r["name"], "family": r["family"], "left_pct": r["left_pct"], "capacity_pct": r["capacity_pct"], "reset_h": r["reset_h"]}))
+        .collect()
+}
+
 pub fn capacity(mut base: PageData, sources: &LiveSources, cache: &BoardCache, ttl_s: f64, global_dir: &Path, settings: &ConsoleSettings) -> PageData {
     const NAME: &str = "capacity board";
     let what = format!("fleet {}", CAPACITY_WORDS.join(" "));
@@ -839,7 +784,8 @@ pub fn capacity(mut base: PageData, sources: &LiveSources, cache: &BoardCache, t
                     "pool_id": r.pointer("/effective_cap_evidence/pool_id").cloned().unwrap_or(Value::Null),
                 }))
                 .collect();
-            let free_lanes = read.as_ref().ok().and_then(|r| board_free_lanes(&r.doc).0);
+            let free_lanes = read.as_ref().ok().and_then(|r| board_free_lanes(&r.doc));
+            if let Ok(r) = &read { base.facts.extend([("credit".to_owned(), credit_rows(&r.doc)), ("beyond".to_owned(), json!({"pools": beyond_pools(&r.doc)}))]); }
             base.facts.extend([
                 ("count".to_owned(), json!(records.len())), ("records".to_owned(), Value::Array(records)),
                 ("free_lanes".to_owned(), free_lanes.map_or(Value::Null, |n| json!(n))),
@@ -859,79 +805,24 @@ pub fn capacity(mut base: PageData, sources: &LiveSources, cache: &BoardCache, t
     base
 }
 
-pub const TRACE_VERB: [&str; 2] = ["q", "trace"];
-
-pub fn trace_facts(mut doc: Value, since: &str, until: &str) -> Map<String, Value> {
-    let events = match doc.get_mut("traceEvents").map(Value::take) { Some(Value::Array(events)) => events, _ => Vec::new() };
-    let mut names: BTreeMap<(i64, i64), String> = BTreeMap::new();
-    for e in &events {
-        if e.get("ph").and_then(Value::as_str) != Some("M") { continue; }
-        let (Some(pid), Some(tid)) = (e.get("pid").and_then(Value::as_i64), e.get("tid").and_then(Value::as_i64)) else { continue };
-        if let Some(name) = e.get("args").and_then(|a| a.get("name")).and_then(Value::as_str) {
-            names.insert((pid, tid), name.to_owned());
-        }
-    }
-    let rows: Vec<Value> = events.into_iter().filter(|e| e.get("ph").and_then(Value::as_str) != Some("M")).map(|e| {
-        let mut row = if let Value::Object(row) = e { row } else { Map::new() };
-        let pid = row.get("pid").and_then(Value::as_i64).unwrap_or(0);
-        let tid = row.get("tid").and_then(Value::as_i64).unwrap_or(0);
-        let seat = names.get(&(pid, 0)).or_else(|| names.get(&(pid, tid))).cloned().unwrap_or_default();
-        let track = names.get(&(pid, tid)).cloned().unwrap_or_default();
-        row.insert("seat".into(), Value::String(seat));
-        row.insert("track".into(), Value::String(track));
-        Value::Object(row)
-    }).collect();
-    let other = doc.get_mut("otherData").map_or(Value::Null, Value::take);
-    let total: u64 = other.get("events").and_then(Value::as_object).map(|c| c.values().filter_map(Value::as_u64).sum()).unwrap_or(0);
-    json_map(json!({
-        "rows": rows, "events_total": total,
-        "events_by_kind": other.get("events").cloned().unwrap_or_else(|| json!({})),
-        "edges": other.get("edges").cloned().unwrap_or_else(|| json!({})),
-        "notes": other.get("notes").cloned().unwrap_or_else(|| json!([])),
-        "from": other.get("from").cloned().unwrap_or(Value::Null),
-        "until_ts": other.get("until").cloned().unwrap_or(Value::Null),
-        "since": since, "until": until, "read_at": now_s(),
-    }))
-}
-
-/// The Trace page: `fleet q trace --since S [--until T] --seat S --json` through the front's router (duty 5's
-/// projection), never a trace file of the console's own. Unbound, or refused, it is UNKNOWN with the reason.
-pub fn trace(sources: &LiveSources, query: &Map<String, Value>) -> PageData {
-    const NAME: &str = "trace";
-    let Some(op) = sources.op.as_ref() else { return unbound(NAME, "duty 5's fleet q trace") };
-    let since = query.get("since").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("1h");
-    let until = query.get("until").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
-    let seat = query.get("seat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
-    let mut words: Vec<&str> = TRACE_VERB.to_vec();
-    words.extend(["--since", since]);
-    if !until.is_empty() { words.extend(["--until", until]); }
-    if !seat.is_empty() { words.extend(["--seat", seat]); }
-    words.push("--json");
-    let what = format!("fleet {}", words.join(" "));
-    let reply = match op(fleetd_infra::duty::WORDS_OP, json_map(json!({"words": words}))) {
-        Ok(reply) => reply,
-        Err(why) => return failed(NAME, &what, why),
-    };
-    if reply.get("rc").and_then(Value::as_i64) != Some(0) {
-        let said = reply.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).find(|s| !s.trim().is_empty())
-            .or_else(|| reply.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).find(|s| !s.trim().is_empty()))
-            .unwrap_or("the trace command answered no reason");
-        return failed(NAME, &what, said.trim().to_owned());
-    }
-    let text = reply.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).find(|s| !s.trim().is_empty()).unwrap_or("");
-    let doc = match serde_json::from_str::<Value>(text) {
-        Ok(doc) => doc,
-        Err(e) => return failed(NAME, &what, format!("the answer is no JSON: {e}")),
-    };
-    ok(NAME, &what, trace_facts(doc, since, until))
-}
-
 pub fn settings_page(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
     let Some(read) = sources.settings.as_ref() else { return unbound("settings product", "duty 11's settings product") };
     let product = if query.get("product").and_then(Value::as_str) == Some("fab") { "fab" } else { "fleet" };
     let q = query.get("q").and_then(Value::as_str).unwrap_or_default();
     match read(product, q, settings.settings_rows_shown) {
-        Ok(Value::Object(facts)) => ok("settings product", product, facts),
+        Ok(Value::Object(mut facts)) => {
+            // The setting the address opens, when this list does not hold it: it comes last, with the value it has.
+            let asked = query.get("setting").and_then(Value::as_str).unwrap_or_default().trim();
+            let is = |row: &Value| row["key"] == asked;
+            let rows = facts.get_mut("rows").and_then(Value::as_array_mut).filter(|rows| !asked.is_empty() && !rows.iter().any(is));
+            if let Some(rows) = rows {
+                let found = read(product, asked, usize::MAX).ok().and_then(|all| all["rows"].as_array()?.iter().find(|r| is(r)).cloned());
+                let apart = found.is_some();
+                rows.extend(found);
+                facts.insert("apart".into(), json!(apart));
+            }
+            ok("settings product", product, facts)
+        }
         Ok(_) => failed("settings product", product, "the product answered no object".into()),
         Err(why) => failed("settings product", product, why),
     }
@@ -1042,17 +933,6 @@ pub(crate) fn budgets(pools: &[Value]) -> Vec<Vec<&Value>> {
     out
 }
 
-/// Each seat's helper limit as the board that shares out helpers has it, put on the Agents page's records: the one limit
-/// /capacity lists. A seat the board gives none keeps its record's.
-pub(crate) fn with_limits(mut data: PageData, board: &Value) -> PageData {
-    let limits: BTreeMap<&str, u64> = board["projects"].as_object().into_iter().flatten().flat_map(|(_, p)| p["seats"].as_array().into_iter().flatten())
-        .filter_map(|r| Some((r["seat"].as_str()?, r["cap"].as_u64()?))).collect();
-    for r in data.facts.get_mut("records").and_then(Value::as_array_mut).into_iter().flatten() {
-        if let Some(cap) = r["seat"].as_str().and_then(|s| limits.get(s)) { r["cap"] = json!(cap); }
-    }
-    data
-}
-
 /// Only the board decides the joint balance, burn and sustainable rate. In particular, the
 /// pane's own left_pct/reset_h can describe a different window than its weekly meter.
 fn weekly_card(read: &BoardRead) -> Option<Value> {
@@ -1076,7 +956,7 @@ fn weekly_card(read: &BoardRead) -> Option<Value> {
         let meter = &r["weekly_meter"];
         let reset = meter["reset"].as_f64().zip(board["at"].as_f64()).filter(|(t, at)| t > at).map(|(t, at)| (t - at) / 3600.0);
         if let (Some(left), Some(h)) = (meter["left"].as_f64(), reset) {
-            draw.push(json!({"label":name, "left_pct":left, "pool_pct":left, "reset_h":h}));
+            draw.push(json!({"label":name, "left_pct":left, "pool_pct":left, "reset_h":h, "reset_at":meter["reset"]}));
             if let Some(note) = str_at(r, "last_good_note") { notes.push(format!("{name}: {note}")); }
         } else {
             unread = true;
@@ -1146,51 +1026,6 @@ pub fn quota(mut base: PageData, sources: &LiveSources, cache: &BoardCache, ttl_
         }
         Err(why) => {
             replace_weekly(pools, Err(&why));
-            base.sources.push(SourceReport::unknown("capacity board", path, true, why));
-        }
-    }
-    base
-}
-
-/// Enrich `/pulse` with live free lanes and pool rooms from `fleet capacity board --json --all` when bound.
-/// Uses the `Console`-scoped stale-while-revalidate `board_cache` (under `settings.seats_ttl_s`) so
-/// warm `/pulse` draws never block 200+ ms on `fleet capacity board` while hub vitals stay live.
-pub fn pulse(mut base: PageData, sources: &LiveSources, board_cache: &BoardCache, ttl_s: f64) -> PageData {
-    let Some(op) = sources.op.as_ref() else { return base };
-    if base.state != "ok" {
-        return base;
-    }
-    let snapshot = base.facts.get_mut("rows").and_then(Value::as_array_mut)
-        .and_then(|rs| rs.iter_mut().rev().find(|r| crate::pages_ops_supply::is_pulse_snapshot(r)));
-    let snap = match snapshot {
-        Some(s) => s,
-        None => match base.facts.get_mut("document").filter(|s| crate::pages_ops_supply::is_pulse_snapshot(s)) {
-            Some(s) => s,
-            None => return base,
-        },
-    };
-    let path = Path::new("fleet capacity board --json --all");
-    match board_cache.get_or_refresh(op, ttl_s) {
-        Ok(read) => {
-            let mut lanes = summarize_board_lanes(&read.doc);
-            if let Some(age) = read.held_age { lanes["board_age_s"] = json!(age.as_secs()); }
-            snap["lanes"] = lanes;
-            // Which budgets there are is the account record's, as /capacity lists them. The board's rooms are its meters, more
-            // than those; the room of the same name only says more about its budget.
-            if let Some(pools) = snap.pointer_mut("/capacity/pools/rooms").and_then(Value::as_array_mut) {
-                let rooms = read.doc["pools"]["rooms"].as_array();
-                for pool in pools.iter_mut() {
-                    if let Some(room) = rooms.into_iter().flatten().find(|r| r["name"] == pool["name"]) { *pool = room.clone(); }
-                }
-                replace_weekly(pools, Ok(&read));
-            }
-            base.sources.push(SourceReport::ready("capacity board", path, true, 0));
-        }
-        Err(why) => {
-            snap["lanes"] = json!({"state":"UNKNOWN", "why":why});
-            if let Some(rooms) = snap.pointer_mut("/capacity/pools/rooms").and_then(Value::as_array_mut) {
-                replace_weekly(rooms, Err(&why));
-            }
             base.sources.push(SourceReport::unknown("capacity board", path, true, why));
         }
     }
@@ -1286,9 +1121,7 @@ pub fn plan(mut base: PageData, sources: &LiveSources, board_cache: &BoardCache,
 pub fn read(key: &str, sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> Option<PageData> {
     match key {
         "work" if sources.op.is_some() => Some(work(sources, settings, query)),
-        "whispers" if sources.op.is_some() => Some(whispers(sources, settings, query)),
         "settings" if sources.settings.is_some() => Some(settings_page(sources, settings, query)),
-        "trace" if sources.op.is_some() => Some(trace(sources, query)),
         _ => None,
     }
 }

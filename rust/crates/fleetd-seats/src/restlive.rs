@@ -129,7 +129,7 @@ impl Authority for HomeAuthority {
             }
             None
         };
-        crate::lead::lead_for(&self.global, self.chat_dir.as_deref(), &record, &setting, self.now)
+        crate::lead::authority(&self.global, self.chat_dir.as_deref(), &record, &setting, self.now).into_iter().next()
     }
 }
 

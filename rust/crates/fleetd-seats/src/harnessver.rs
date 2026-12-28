@@ -57,9 +57,9 @@ pub(crate) fn asked_since(global: &Path, seat: &str, pids: &[i64]) -> Option<f64
 }
 /// The per-family allow list: only a family it names is judged and asked.
 pub const FAMILIES_KEY: &str = "seats.stale_binary_families";
-/// How often the pass looks, and how long one process's ask holds.
+/// How often the pass looks.
 pub const LOOK_KEY: &str = "bones.seat_harness.look_s";
-pub const RETRY_KEY: &str = "bones.seat_harness.retry_s";
+const RETRY_S: f64 = 3600.0;
 /// How many asks one seat gets to move off one running release onto one installed release before the bound stops
 /// asking and pages once instead.
 pub const MAX_ASKS_KEY: &str = "bones.seat_harness.max_asks";
@@ -366,10 +366,6 @@ fn epoch_of(at: std::time::SystemTime) -> Option<f64> {
     at.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
 }
 
-pub fn judge(exe: Option<&str>, install: &Install) -> Reading {
-    judge_with(exe, install, &mut JudgeMemo::default())
-}
-
 /// The line `fleet seat status` prints for a seat the last look read as behind (`behind: runs X, installed Y`).
 pub fn behind_phrase(reading: &Value) -> Option<String> {
     if reading.get("behind").and_then(Value::as_bool) != Some(true) {
@@ -561,7 +557,7 @@ impl<R: Readers> Watch<R> {
             let stuck = if !same {
                 Some(format!("it was asked to relaunch and came back on {} as pid {pid}, so a relaunch does not move it", running.as_deref().unwrap_or("UNKNOWN")))
             } else if now - at < st.retry_s {
-                return with_why(format!("{}; relaunch asked {}s ago for this process ({RETRY_KEY})", reading.why, (now - at) as i64));
+                return with_why(format!("{}; relaunch asked {}s ago for this process", reading.why, (now - at) as i64));
             } else if asks >= st.max_asks {
                 Some(format!("{asks} relaunch ask(s) over {}s did not move it ({MAX_ASKS_KEY} {})", (now - at) as i64, st.max_asks))
             } else {
@@ -607,7 +603,7 @@ impl<R: Readers> Watch<R> {
     }
 
     fn page(&self, said: &str, key: &str) -> String {
-        crate::seatdots::page(&self.seams, said, key).map_or_else(|why| why, |to| format!("paged {to}"))
+        crate::seatdots::page(self.duty.fleet_global(), &self.seams, said, key).map_or_else(|why| why, |to| format!("paged {to}"))
     }
 }
 
@@ -648,7 +644,7 @@ impl<R: Readers> Pass for Watch<R> {
         self.why = None;
         let initial_asked = asked.clone();
         let initial_readings = readings.clone();
-        let mut st = PassState { asks_on: on(&s, ENABLED_KEY), asked, readings, retry_s: num(&s, RETRY_KEY, 3600.0), max_asks: num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64 };
+        let mut st = PassState { asks_on: on(&s, ENABLED_KEY), asked, readings, retry_s: RETRY_S, max_asks: num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64 };
         let Some(scan) = crate::relaunchwatch::scan_seats(
             &self.duty,
             &mut self.why,
@@ -735,7 +731,7 @@ struct Look<R: Readers> {
 impl<R: Readers> Pass for Look<R> {
     fn tick(&mut self, now: f64) -> Vec<Emitted> {
         let setting = &self.harness.seams.setting;
-        let (every, step) = (crate::bodies::num(setting, LOOK_KEY, 900.0), crate::bodies::num(setting, crate::seatdots::LOOK_KEY, crate::seatdots::LOOK_S));
+        let (every, step) = (crate::bodies::num(setting, LOOK_KEY, 900.0), crate::seatdots::LOOK_S);
         let mut out = Vec::new();
         if self.harness_at.is_none_or(|at| now - at >= every - step / 2.0) {
             self.harness_at = Some(now);
@@ -763,7 +759,7 @@ pub fn mount_of<R: Readers + 'static>(watch: Watch<R>) -> Mount {
         due_in: None,
         at_start: true,
         doc: "seats behind the installed harness release are asked to relaunch when idle, and every other dot of the Agents page that is not green gets its remedy, then one page".into(),
-        body: Box::new(Worker::new(Look { harness: watch, dots, harness_at: None }, "seat-harness", setting, crate::seatdots::LOOK_KEY, crate::seatdots::LOOK_S, Box::new(|_, _, _| {}))),
+        body: Box::new(Worker::new(Look { harness: watch, dots, harness_at: None }, "seat-harness", setting, "", crate::seatdots::LOOK_S, Box::new(|_, _, _| {}))),
     }
 }
 

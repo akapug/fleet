@@ -70,7 +70,7 @@ fn handoff_rotated(reads: &mut [Read], donor: Option<CursorMark>) {
 impl Body for Tail {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
-        let (mut polled, mut faults, mut budget) = (Vec::new(), Vec::new(), ctx.settings().ledger_read_max_bytes);
+        let (mut polled, mut faults, mut budget) = (Vec::new(), Vec::new(), crate::settings::LEDGER_READ_MAX_BYTES);
         let mut more_why: Option<String> = None;
         for i in 0..self.reads.len() {
             if i == 1 {
@@ -93,14 +93,14 @@ impl Body for Tail {
             polled.extend(slice.events.into_iter().map(|e| (tail_name.clone(), e)));
             if let Some(why) = tail_why { faults.push(format!("{tail_name}: {why}")); }
             if has_more {
-                more_why = Some(format!("tail {tail_name}: {remaining} bytes past bones.ledger_read_max_bytes"));
+                more_why = Some(format!("tail {tail_name}: {remaining} bytes past the ledger read bound"));
                 break;
             }
             budget = budget.saturating_sub(bytes_read);
             if budget == 0 {
                 more_why = self.reads[i + 1..].iter().find_map(|next| {
                     let rem = next.tail.unread_bytes();
-                    (rem > 0).then(|| format!("tail {}: {rem} bytes past bones.ledger_read_max_bytes", next.tail.name))
+                    (rem > 0).then(|| format!("tail {}: {rem} bytes past the ledger read bound", next.tail.name))
                 });
                 break;
             }
@@ -527,7 +527,7 @@ pub fn mount(bones: &Bones, fold: Option<&Fold>, heal: Option<&heal::Fold>, fab:
         Box::new(move |l, now| ratings(decode_ledger_line(l, now, horizon))),
     );
     mount_tail(bones, "loop-outcomes", "the loops' outcome ledger, folded into fleet q loops", vec![own], folds())?;
-    let outcomes = global.join(&settings.outcomes_file);
+    let outcomes = global.join(crate::settings::OUTCOMES_FILE);
     let kernel = read_seeking(
         "loop-kernel-outcomes",
         outcomes,

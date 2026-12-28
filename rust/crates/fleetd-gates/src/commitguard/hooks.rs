@@ -1,6 +1,6 @@
 //! THE SEAL. Line 2 is `# native guard body-sha256: <hex>`, the sha256 of every other byte of the hook; the managed line and
 //! `MARK` sit in the first eight lines. A hand edit, a weakened body or another generation's hook does not read back armed
-//! (the kept client's verifyGuardChain, go/kept-client/245-guard_native.patch).
+//! (the kept client's verifyGuardChain, go/client/cmd/fleet/current_guardverify.go).
 
 use std::fmt::Write as _;
 
@@ -135,7 +135,7 @@ fab_rung=
 "#;
 
 const CHANGE_RUNG: &str = r#"# The private-name change rung: a merge's staged lines are the commit's, so the same arm (--change) and the same reader
-# run at every door. change_refuse leaves out the lines the published trunk already holds (git::trunk_credit), so a merge
+# run at every door. It leaves out the lines the published trunk already holds (git::trunk_credit), so a merge
 # that only brings main's lines is clean, and a private name a branch main does not contain still refuses.
 if [ "${FAB_PRIVATE_NAME_CHANGE:-}" = "0" ]; then
   :
@@ -152,13 +152,13 @@ else
       [ "$fab_change_time" -le @CHANGE_TIMEOUT_MAX@ ] || fab_change_time=@CHANGE_TIMEOUT_MAX@
       ;;
   esac
-  timeout "$fab_change_time" "$native_fleetd" commit-guard private-name --change --pass "${FAB_PRIVATE_NAME_CHANGE_PASS:-}"
+  timeout "$fab_change_time" "$native_fleetd" commit-guard private-name --change
   fab_change_rc=$?
   fab_rung=
   case "$fab_change_rc" in
     0) ;;
     @CHANGE_REFUSAL@;;
-    *) echo "[fab private-name] CANNOT TELL (exit $fab_change_rc): the change scan did not judge this commit, so it is not a pass; the commit goes on, judged later only where the project has a land door (FAB_PRIVATE_NAME_CHANGE_PASS=<word> only if you know it is clean)" >&2;;
+    *) echo "[fab private-name] CANNOT TELL (exit $fab_change_rc): the change scan did not judge this commit, so it is not a pass; the commit goes on, judged at the push where the project has fleet's push hook" >&2;;
   esac
 fi
 "#;
@@ -228,6 +228,9 @@ FAB_EDIT_FILES
             *note:\ *) printf '%s\n' "$fab_edit_out" | sed -n '/^note: /p' >&2;;
           esac;;
         1)
+          # The owner's word on the checks it names (judge.guard_modes, turned.rs), read now: 9 when each is a note or off.
+          printf '%s\n' "$fab_edit_out" | "$native_fleetd" commit-guard turned-down edit-checks >&2
+          if [ $? = 9 ]; then fab_rung=; else
           fab_edit_remedy=$(printf '%s\n' "$fab_edit_out" | sed -n 's/^remedy //p' | head -1)
           if [ -n "$fab_edit_remedy" ]; then
             printf '[fab edit-checks] REFUSED: stage the fix and retry -- %s\n' "$fab_edit_remedy" >&2
@@ -235,7 +238,8 @@ FAB_EDIT_FILES
             echo "[fab edit-checks] REFUSED: a line in a staged file fails a check the land preflight runs; stage the fix for each line below and retry" >&2
           fi
           printf '%s\n' "$fab_edit_out" >&2
-          exit 1;;
+          exit 1
+          fi;;
         *)
           fab_rung=
           [ "$fab_edit_rc" != 124 ] || fab_edit_out="timed out after @EDIT_TIMEOUT@s${fab_edit_out:+: $fab_edit_out}"
@@ -299,6 +303,7 @@ fab_push_checks() {
     fab_out=$(timeout @EDIT_TIMEOUT@ "$fab_checks" --pushed --root "$fab_top" --remote "$1" --url "$fab_url" --tip "$2" --old "$3" --remote-refs "$fab_push_probe" --guard "$native_fleetd" 2>&1)
     fab_out_rc=$?
   fi
+  fab_unread=
   fab_way="push again; fleet owns it. A leased FAB_EDIT_CHECKS_SKIP=1 passes this rung"
   case "$fab_out_rc" in
     0) ;;
@@ -315,6 +320,7 @@ who can read the remote: ${fab_readers:-UNKNOWN}; its remote is not proven priva
     3)
       # Found, and only words marked as projects or this host's own paths, in a project held to fleet's defaults (checks/pushed.go notedKinds).
       [ -n "$fab_readers" ] || fab_readers=$("$native_fleetd" commit-guard hostpath --readers "$1" "$fab_url" "--push-probe=$fab_push_probe" 2>&1)
+      case "$fab_readers" in *"gh repo view"*) fab_unread=1;; esac
       if [ "$fab_readers" = PRIVATE ]; then
         printf '%s\n' "$fab_out" | sed '/^failed checks: /d; /^[0-9a-f]*: EXPORT_PRIVATE_NAMES: /d; s/^/[fab push-checks] /' >&2
         echo "[fab push-checks] named, not refused: the remote is private, and nothing was found but words marked as projects or this host's own paths" >&2
@@ -330,10 +336,18 @@ $fab_out"
       echo "[fab push-checks] REFUSED (exit $fab_out_rc): nobody looked for private names, addresses or keys in what you push, since the scan program is missing or does not start (checks, beside the guard program this hook names); install the hooks again in this folder (fab work install-guard --apply), then $fab_way" >&2
       exit 1;;
   esac
+  if [ "$fab_out_rc" = 1 ]; then
+    printf '%s\n' "$fab_out" | "$native_fleetd" commit-guard turned-down push-checks >&2
+    [ $? != 9 ] || return 0
+  fi
   [ -z "$fab_out" ] || printf '[fab push-checks] %s\n' "$fab_out" >&2
   [ "$fab_out_rc" != 0 ] || return 0
-  if [ "$fab_out_rc" = 1 ]; then
+  if [ -n "$fab_unread" ]; then
+    echo "[fab push-checks] REFUSED (exit 1): only the read of the remote failed: run the same \`git push\` again and rewrite nothing (if it stays so, \`gh auth status\`)" >&2
+  elif [ "$fab_out_rc" = 1 ]; then
     echo "[fab push-checks] REFUSED (exit 1): an outgoing commit adds what is named above, so rewrite that commit (a later removal still sends it). A leased FAB_EDIT_CHECKS_SKIP=1 passes this rung" >&2
+    # The first of them once more, last: whoever reads only the end sees what is refused, and where.
+    printf '%s\n' "$fab_out" | sed -n '/^REFUSED/{s/^/[fab push-checks] /p;q;}' >&2
   else
     echo "[fab push-checks] REFUSED (exit $fab_out_rc): the scan could not judge what you push, for the reason above, so it is not known to be clean; cure that, then $fab_way" >&2
   fi

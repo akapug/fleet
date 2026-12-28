@@ -7,7 +7,6 @@
 /// The duty this crate owns, as PLAN.md names it.
 pub const DUTY: &str = "chat + melds";
 
-pub mod ackbreakglass;
 pub mod ackop;
 mod ackop_cache;
 pub mod activity;
@@ -20,7 +19,7 @@ pub mod beaconcensus;
 pub mod bootsettle;
 pub mod beaconpass;
 pub mod agreement;
-mod agreement_pub;
+mod agreement_settings;
 pub mod askdue;
 pub mod beacons;
 pub mod boundary;
@@ -87,7 +86,6 @@ pub mod rotate_flush;
 pub mod rowindex;
 pub mod rows;
 pub mod search;
-mod search_cache;
 pub mod settings;
 mod span_index;
 pub mod statkey;
@@ -103,12 +101,13 @@ pub mod wordre;
 pub mod whose;
 
 /// The crate's process-wide memos no duty holds (each module's statics), for the front's heap census. The rooms held
-/// parsed and the row-id index parses are the chat duty's (`ChatDuty::census`), which reads their budgets.
+/// parsed are the chat duty's (`ChatDuty::census`), which reads their budgets.
 pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     let mut out = ackop_cache::census();
     out.extend(activity::census());
     out.extend(askedbefore::census());
     out.extend(boundary::census());
+    out.extend(citenote::census());
     out.extend(cursor::census());
     out.extend(delivery::census());
     out.extend(machinekey::census());
@@ -123,11 +122,11 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     out.extend(owedindex::census());
     out.extend(owner_cards::census());
     out.extend(pending::census());
+    out.extend(positionkeep::census());
     out.extend(reachsaid::census());
     out.extend(roster::census());
     out.extend(rotate::census());
     out.extend(rotate_flush::census());
-    out.extend(search_cache::census());
     out.extend(settings::census());
     out.extend(span_index::census());
     out.extend(stopread::census());
@@ -141,10 +140,8 @@ pub use duty::{chat_pending_writes, chat_post_prepare_writes, ChatDuty, SERVED_O
 pub use error::{ChatError, Result, RC_CLEAN, RC_FINDING, RC_UNKNOWN};
 pub use store::ChatStore;
 pub use types::{
-    ChatRow, FlushMark, FlushReport, InMemorySearchIndex, Ksig,
-    Redaction, RestoreReport,
-    RetentionReport, RoomSummary, RosterEntry, SearchHit, SearchIndex, SeatRenameRecord,
-    SigVerdict, VerifyRowResult, VerifySummary,
+    ChatRow, FlushMark, FlushReport, Ksig, Redaction, RestoreReport,
+    RetentionReport, RoomSummary, RosterEntry, SeatRenameRecord, VerifyRowResult, VerifySummary,
 };
 
 /// The unit tests' allocator: System's, counting each thread's heap high water for the ledger-stream memory teeth.

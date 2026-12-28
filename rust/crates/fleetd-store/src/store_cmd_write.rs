@@ -1,6 +1,7 @@
 
 use crate::events::receipts;
 use crate::store_cmd_argv::{header_end, project_flag, split_pipe, ParsedArgs};
+use fleetd_infra::guardmodes::{self, TurnedDown};
 use fleetd_infra::shell::quote;
 use crate::store_cmd_read::{find_typed, kw_list, merge_csv};
 use crate::store_model::{
@@ -825,6 +826,10 @@ pub(crate) fn cmd_add(
                     "  capture replay: {}/{} fires reached it, {}/{} quiet stayed silent",
                     r.fires, r.fires, r.quiet, r.quiet
                 ));
+                let rule = format!("store:{}", entry.id);
+                if let Err(e) = crate::casebook::keep_given(state_root, &rule, &capture.fires, &capture.quiet) {
+                    receipt_lines.push(format!("  WARNING: the entry stands, but its cases were NOT kept: {e}"));
+                }
             }
             Err(e) => return verb_err("add", e),
         }
@@ -1135,9 +1140,144 @@ fn guarded_categories_of_text(text: &str) -> Vec<&'static str> {
     cats
 }
 
-/// Extract non-date numeric tokens (e.g. `$50`, `20`, `100%`) while skipping ISO/calendar dates so adding a date
-/// citation never triggers a false threshold hold.
+/// Words immediately preceding `(N)` that indicate a numeric threshold/bound rather than a list item marker.
+const BOUND_BEFORE_BRACKET: &[&str] = &[
+    "most", "least", "under", "over", "below", "above", "max", "maximum", "min", "minimum",
+    "within", "than", "from", "to", "of", "or", "limit", "limited", "cap", "capped", "ceiling",
+    "floor", "by", "per", "every", "after", "before", "exceed", "exceeds", "exceeding", "equals",
+    "equal", "about", "around", "nearly", "roughly", "plus", "minus", "only", "just", "first",
+    "last", "next", "past", "for", "takes", "holds", "keeps", "allows", "waits",
+];
+
+fn is_non_threshold_id_or_list(text: &str, start: usize, end: usize, tok: &str) -> bool {
+    let bytes = text.as_bytes();
+    // 1. ISO date or short date.
+    let is_iso_date = tok.len() == 10
+        && tok.as_bytes()[4] == b'-'
+        && tok.as_bytes()[7] == b'-'
+        && tok.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    let is_short_date = tok.len() == 5
+        && tok.as_bytes()[2] == b'-'
+        && tok.bytes().enumerate().all(|(i, b)| i == 2 || b.is_ascii_digit());
+    if is_iso_date || is_short_date {
+        return true;
+    }
+    // 2. Reference id `task/N`, `ROOM/N`, `hl/115` (`[A-Za-z][A-Za-z0-9_-]*/\d+`),
+    //    excluding threshold prefixes like `limit/900` or `max/500`.
+    if let Some((prefix, suffix)) = tok.split_once('/') {
+        let valid_prefix = !prefix.is_empty()
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && !BOUND_BEFORE_BRACKET.contains(&prefix.to_ascii_lowercase().as_str());
+        let valid_suffix = !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit());
+        if valid_prefix && valid_suffix {
+            return true;
+        }
+    }
+    // 3. Git SHA (7..=40 hex chars with at least one a-f letter, or 40 hex chars) or 12-hex row id.
+    let all_hex = (7..=40).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_hexdigit());
+    if all_hex {
+        let has_hex_alpha = tok.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
+        if has_hex_alpha || tok.len() == 40 {
+            return true;
+        }
+        if tok.len() == 12 {
+            // 12-digit row id preceded by `row`/`id`/`chat`
+            let before = text[..start].trim_end();
+            let prev = before.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+            if matches!(prev.to_ascii_lowercase().as_str(), "row" | "id" | "chat") {
+                return true;
+            }
+        }
+    }
+    // 4. List item marker in parentheses like `(1)`, `(2)` — never when immediately behind a bound/comparator word.
+    let is_small_int = (1..=2).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_digit());
+    if is_small_int
+        && start > 0
+        && bytes[start - 1] == b'('
+        && bytes.get(end) == Some(&b')')
+        && bytes.get(end + 1).is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'%')
+    {
+        let before = text[..start - 1].trim_end();
+        let last_ch = before.as_bytes().last().copied();
+        if last_ch.is_some_and(|b| matches!(b, b'<' | b'>' | b'=' | b'~' | b'+' | b'-' | b'*' | b'/' | b'$')) {
+            return false;
+        }
+        let prev_word = before
+            .rsplit(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !BOUND_BEFORE_BRACKET.contains(&prev_word.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract non-date numeric tokens (e.g. `$50`, `20`, `100%`) while skipping ISO/calendar dates, `task/N`/`ROOM/N`
+/// references, 12-hex row ids / git SHAs, and list numbers `(1)` (not behind a bound word such as `at most (20)`)
+/// so adding citations never triggers a false threshold hold.
 fn non_date_numbers(text: &str) -> BTreeMap<String, usize> {
+    let mut out: BTreeMap<String, usize> = BTreeMap::new();
+    let bytes = text.as_bytes();
+    let is_tok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'$' | b'.' | b'-' | b'%' | b'/');
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !is_tok(bytes[i]) {
+            i += 1;
+        }
+        let raw_start = i;
+        while i < bytes.len() && is_tok(bytes[i]) {
+            i += 1;
+        }
+        let raw_end = i;
+        if raw_start == raw_end {
+            break;
+        }
+        // Trim leading/trailing `.` or `-` (and `/` unless part of prefix/digits).
+        let mut s = raw_start;
+        let mut e = raw_end;
+        while s < e && matches!(bytes[s], b'.' | b'-' | b'/') {
+            s += 1;
+        }
+        while e > s && matches!(bytes[e - 1], b'.' | b'-' | b'/') {
+            e -= 1;
+        }
+        if s >= e {
+            continue;
+        }
+        let tok = &text[s..e];
+        if !tok.bytes().any(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if is_non_threshold_id_or_list(text, s, e, tok) {
+            continue;
+        }
+        if tok.contains('/') {
+            let mut off = s;
+            for part in tok.split('/') {
+                let ps = off;
+                let pe = off + part.len();
+                off = pe + 1;
+                let sub = part.trim_matches(|c: char| matches!(c, '.' | '-'));
+                if sub.is_empty() || !sub.bytes().any(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if !is_non_threshold_id_or_list(text, ps, pe, sub) {
+                    *out.entry(sub.to_ascii_lowercase()).or_default() += 1;
+                }
+            }
+            continue;
+        }
+        *out.entry(tok.to_ascii_lowercase()).or_default() += 1;
+    }
+    out
+}
+
+/// Extract all non-date numeric tokens (dates out only, matching the baseline reader) so that
+/// every number present in the old statement must still appear at least as often in the new one.
+fn raw_non_date_numbers(text: &str) -> BTreeMap<String, usize> {
     let mut out: BTreeMap<String, usize> = BTreeMap::new();
     for raw in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '$' | '.' | '-' | '%'))) {
         let tok = raw.trim_matches(|c: char| matches!(c, '.' | '-'));
@@ -1167,19 +1307,92 @@ fn content_words(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Fail-closed detector for revisions that LOOSEN a rule touching money, logins, deletions, or
-/// public releases. Returns `Some((categories, reason))` when the edit must wait for owner approval.
-fn guarded_loosening(entry: &StoreEntry, new_statement: &str) -> Option<(Vec<&'static str>, String)> {
-    let existing = format!(
-        "{} {} {} {} {}",
-        entry.id, entry.statement, entry.keywords, entry.display.domain, entry.gloss
-    );
-    let cats = guarded_categories_of_text(&existing);
-    if cats.is_empty() {
-        return None;
+/// Split `text` into sentences: each ends at a line break, or at `.`, `!`, or `?`
+/// followed by whitespace or end-of-text (skipping decimals like `0.5`, hosts/paths like
+/// `mail.google.com`, and dotted abbreviations like `e.g.` / `i.e.`).
+fn split_sentences(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let ends = if c == '\n' {
+            true
+        } else if matches!(c, '!' | '?') {
+            chars.peek().is_none_or(|(_, next)| next.is_whitespace())
+        } else if c == '.' {
+            let followed_by_ws_or_end = chars.peek().is_none_or(|(_, next)| next.is_whitespace());
+            let is_dotted_abbrev = at >= 2
+                && bytes[at - 1].is_ascii_alphabetic()
+                && bytes[at - 2] == b'.';
+            followed_by_ws_or_end && !is_dotted_abbrev
+        } else {
+            false
+        };
+        if ends {
+            out.push(&text[from..at + c.len_utf8()]);
+            from = at + c.len_utf8();
+        }
     }
-    let old_low = entry.statement.to_ascii_lowercase();
-    let new_low = new_statement.to_ascii_lowercase();
+    out.push(&text[from..]);
+    out.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+fn normalize_sentence(sentence: &str) -> String {
+    sentence
+        .trim()
+        .trim_end_matches('.')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn guarded_sentences_unchanged(old_guarded: &[&str], new_guarded: &[&str]) -> bool {
+    let mut new_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for s in new_guarded {
+        *new_counts.entry(normalize_sentence(s)).or_default() += 1;
+    }
+    let mut old_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for s in old_guarded {
+        *old_counts.entry(normalize_sentence(s)).or_default() += 1;
+    }
+    old_counts
+        .iter()
+        .all(|(k, &need)| new_counts.get(k).copied().unwrap_or(0) >= need)
+}
+
+/// Join each guarded sentence together with its immediate neighbours (`i - 1`, `i`, `i + 1`),
+/// deduplicated in order, separated by `\n|\n` so negation never bleeds across sentence boundaries.
+fn guarded_sentence_window(sentences: &[&str], pred: impl Fn(&str) -> bool) -> String {
+    let mut keep = vec![false; sentences.len()];
+    for (i, s) in sentences.iter().enumerate() {
+        if pred(s) {
+            if i > 0 {
+                keep[i - 1] = true;
+            }
+            keep[i] = true;
+            if i + 1 < sentences.len() {
+                keep[i + 1] = true;
+            }
+        }
+    }
+    sentences
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &s)| keep[i].then_some(s))
+        .collect::<Vec<_>>()
+        .join("\n|\n")
+}
+
+fn guarded_text_loosening_core(
+    cats: Vec<&'static str>,
+    old_text: &str,
+    new_text: &str,
+    check_word_drop: bool,
+) -> Option<(Vec<&'static str>, String)> {
+    let old_low = old_text.to_ascii_lowercase();
+    let new_low = new_text.to_ascii_lowercase();
     if old_low.trim() == new_low.trim() {
         return None;
     }
@@ -1194,28 +1407,161 @@ fn guarded_loosening(entry: &StoreEntry, new_statement: &str) -> Option<(Vec<&'s
             return Some((cats, format!("introduced permissive/exception wording '{term}'")));
         }
     }
-    let old_cats = guarded_categories_of_text(&entry.statement);
-    let new_cats = guarded_categories_of_text(new_statement);
+    let old_cats = guarded_categories_of_text(old_text);
+    let new_cats = guarded_categories_of_text(new_text);
     for cat in &old_cats {
         if !new_cats.contains(cat) {
             return Some((cats, format!("dropped guarded topic '{cat}' from statement")));
         }
     }
-    if non_date_numbers(&entry.statement) != non_date_numbers(new_statement) {
+    let old_raw = raw_non_date_numbers(old_text);
+    let new_raw = raw_non_date_numbers(new_text);
+    if old_raw.iter().any(|(k, &v)| new_raw.get(k).copied().unwrap_or(0) < v)
+        || non_date_numbers(old_text) != non_date_numbers(new_text)
+    {
         return Some((cats, "changed numeric threshold in guarded rule".to_string()));
     }
-    let old_words = content_words(&entry.statement);
-    if !old_words.is_empty() {
-        let new_words = content_words(new_statement);
-        let dropped = old_words.iter().filter(|w| !new_words.contains(*w)).count();
-        if dropped * 5 > old_words.len() {
-            return Some((
-                cats,
-                format!("removed {dropped} of {} original terms (fail-closed)", old_words.len()),
-            ));
+    if check_word_drop {
+        let old_words = content_words(old_text);
+        if !old_words.is_empty() {
+            let new_words = content_words(new_text);
+            let dropped = old_words.iter().filter(|w| !new_words.contains(*w)).count();
+            if dropped * 5 > old_words.len() {
+                return Some((
+                    cats,
+                    format!("removed {dropped} of {} original terms (fail-closed)", old_words.len()),
+                ));
+            }
         }
     }
     None
+}
+
+/// Fail-closed loosening detector shared by `revise`/`confirm` (`check_word_drop = true`) and `gloss`.
+/// When every guarded category on the entry comes from specific guarded sentences in `old_text`
+/// and every such guarded sentence is preserved verbatim in `new_text`, only each guarded sentence
+/// together with its immediate neighbours (`i - 1`, `i`, `i + 1`) is compared (so rewording distant
+/// unguarded lines does not false-hold, while weakening/dropping/adding permissive wording right
+/// beside a guarded line or altering any old guarded sentence stays held).
+fn guarded_text_loosening(
+    cats: Vec<&'static str>,
+    old_text: &str,
+    new_text: &str,
+    check_word_drop: bool,
+) -> Option<(Vec<&'static str>, String)> {
+    let old_low = old_text.to_ascii_lowercase();
+    let new_low = new_text.to_ascii_lowercase();
+    if old_low.trim() == new_low.trim() {
+        return None;
+    }
+
+    let old_sentences = split_sentences(old_text);
+    let old_guarded: Vec<&str> = old_sentences
+        .iter()
+        .copied()
+        .filter(|s| !guarded_categories_of_text(s).is_empty())
+        .collect();
+    if !old_guarded.is_empty() {
+        let old_guarded_joined = old_guarded.join("\n|\n");
+        let old_guarded_cats = guarded_categories_of_text(&old_guarded_joined);
+        let old_cats = guarded_categories_of_text(old_text);
+        let covers_all = cats.iter().all(|c| old_guarded_cats.contains(c))
+            && old_cats.iter().all(|c| old_guarded_cats.contains(c));
+        if covers_all {
+            let new_sentences = split_sentences(new_text);
+            let new_guarded: Vec<&str> = new_sentences
+                .iter()
+                .copied()
+                .filter(|s| guarded_categories_of_text(s).iter().any(|c| cats.contains(c)))
+                .collect();
+            if guarded_sentences_unchanged(&old_guarded, &new_guarded) {
+                let old_window = guarded_sentence_window(&old_sentences, |s| {
+                    !guarded_categories_of_text(s).is_empty()
+                });
+                let new_window = guarded_sentence_window(&new_sentences, |s| {
+                    guarded_categories_of_text(s).iter().any(|c| cats.contains(c))
+                });
+                return guarded_text_loosening_core(cats, &old_window, &new_window, false);
+            }
+        }
+    }
+
+    guarded_text_loosening_core(cats, old_text, new_text, check_word_drop)
+}
+
+/// The guard's id: its rule and part as the friction ledger and `judge.guard_modes` name it.
+const LOOSENING: (&str, &str) = ("store", "guarded-loosening");
+
+/// What a rewording loosens: the guarded topics it touches, and how.
+type Loosening = (Vec<&'static str>, String);
+
+/// A loosening as the owner has it: nothing when he turned the guard down, and then what is left is in `turned`.
+fn loosening_stands(ctx: &WriteCtx<'_>, eid: &str, hit: Option<Loosening>, turned: &mut Vec<TurnedDown>) -> Option<Loosening> {
+    let (cats, why) = hit?;
+    let said = format!("'{eid}' loosens guarded rule [{}]: {why}.", cats.join(", "));
+    let id = guardmodes::id(LOOSENING.0, Some(LOOSENING.1));
+    let fleet = crate::settings::products::fleet_at(ctx.state_root);
+    crate::settings::products::guard_modes(&fleet).stands(&id, said, turned)?;
+    Some((cats, why))
+}
+
+/// Count a revision the guard held, in the ledger every other guard's refusals are in; evidence never changes the answer.
+fn count_loosening(ctx: &WriteCtx<'_>, actor: &str) {
+    let seat = (!actor.is_empty()).then_some(actor);
+    let row = serde_json::json!({"guard": LOOSENING.0, "seat": seat, "session": seat, "reason": LOOSENING.1});
+    let _ = fleetd_infra::friction::append(ctx.state_root, row);
+}
+
+/// Count the refusals he turned down, and the notes left of them.
+fn turned_notes(ctx: &WriteCtx<'_>, actor: &str, turned: Vec<TurnedDown>) -> Vec<String> {
+    let seat = (!actor.is_empty()).then_some(actor);
+    turned.iter().for_each(|t| t.count(ctx.state_root, guardmodes::BYPASS_PREFIX, seat));
+    turned.into_iter().filter_map(|t| t.said).collect()
+}
+
+/// Fail-closed detector for revisions that LOOSEN a rule touching money, logins, deletions, or
+/// public releases. Returns `Some((categories, reason))` when the edit must wait for owner approval.
+fn guarded_loosening(entry: &StoreEntry, new_statement: &str) -> Option<(Vec<&'static str>, String)> {
+    let existing = format!(
+        "{} {} {} {} {}",
+        entry.id, entry.statement, entry.keywords, entry.display.domain, entry.gloss
+    );
+    let cats = guarded_categories_of_text(&existing);
+    if cats.is_empty() {
+        return None;
+    }
+    guarded_text_loosening(cats, &entry.statement, new_statement, true)
+}
+
+/// Fail-closed detector for `fleet store gloss --set/--clear` on guarded entries (which directly
+/// rewrites the prompt text agents see).
+fn guarded_gloss_loosening(
+    entry: &StoreEntry,
+    clearing: bool,
+    new_gloss: &str,
+) -> Option<(Vec<&'static str>, String)> {
+    let existing = format!(
+        "{} {} {} {} {}",
+        entry.id, entry.statement, entry.keywords, entry.display.domain, entry.gloss
+    );
+    let cats = guarded_categories_of_text(&existing);
+    if cats.is_empty() {
+        return None;
+    }
+    let cur_gloss = entry.gloss.trim();
+    if clearing {
+        if cur_gloss.is_empty() {
+            return None;
+        }
+        let fallback = crate::store_act::fallback_prompt_line(entry);
+        return guarded_text_loosening(cats, cur_gloss, &fallback, true);
+    }
+    if !cur_gloss.is_empty() {
+        if let Some(hit) = guarded_text_loosening(cats.clone(), cur_gloss, new_gloss, true) {
+            return Some(hit);
+        }
+    }
+    guarded_text_loosening(cats, &entry.statement, new_gloss, false)
 }
 
 fn seat_reading_family(state_root: &Path, seat: &str) -> Option<String> {
@@ -1296,6 +1642,114 @@ pub(crate) fn cmd_lifecycle(
     finish_cmd(cmd_lifecycle_inner(&ctx, cmd, ns, actor, is_owner))
 }
 
+const BY_WORD_MIN_RUN: usize = 5;
+
+fn normalized_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '(' | ')' | '[' | ']' | '`' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}'
+                )
+            })
+            .to_lowercase()
+        })
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .collect()
+}
+
+fn unquoted_segments(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find(['"', '\u{201c}']) {
+        if idx > 0 {
+            out.push(rest[..idx].to_string());
+        }
+        let Some(open) = rest[idx..].chars().next() else {
+            break;
+        };
+        let close = match open {
+            '\u{201c}' => '\u{201d}',
+            _ => '"',
+        };
+        let after_open = &rest[idx + open.len_utf8()..];
+        if let Some(end) = after_open.find(close) {
+            rest = &after_open[end + close.len_utf8()..];
+            continue;
+        }
+        // Unclosed quote: cap the stripped span at the end of the quoted sentence
+        // (`\n`, or `.`/`!`/`?` followed by whitespace or end-of-string).
+        let mut next_rest = "";
+        for (i, ch) in after_open.char_indices() {
+            let after_ch = &after_open[i + ch.len_utf8()..];
+            if ch == '\n'
+                || (matches!(ch, '.' | '!' | '?')
+                    && (after_ch.is_empty() || after_ch.starts_with(char::is_whitespace)))
+            {
+                next_rest = after_ch;
+                break;
+            }
+        }
+        rest = next_rest;
+    }
+    if !rest.is_empty() {
+        out.push(rest.to_string());
+    }
+    out
+}
+
+fn statement_carries_owner_words(
+    old_statement: &str,
+    new_statement: &str,
+    owner_words: &str,
+) -> Result<(), &'static str> {
+    let segs: Vec<Vec<String>> = unquoted_segments(owner_words)
+        .into_iter()
+        .map(|s| normalized_words(&s))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let total_words: usize = segs.iter().map(Vec::len).sum();
+    if total_words < BY_WORD_MIN_RUN || !segs.iter().any(|s| s.len() >= BY_WORD_MIN_RUN) {
+        return Err("owner record has fewer than 5 unquoted words");
+    }
+    let new_w = normalized_words(new_statement);
+    if new_w.len() < BY_WORD_MIN_RUN {
+        return Err("new statement does not carry a new 5-word run of the owner's words");
+    }
+    let old_w = normalized_words(old_statement);
+    let in_old = |run: &[String]| {
+        old_w.len() >= BY_WORD_MIN_RUN && old_w.windows(BY_WORD_MIN_RUN).any(|w| w == run)
+    };
+    let in_new = |run: &[String]| new_w.windows(BY_WORD_MIN_RUN).any(|w| w == run);
+    let carries = segs
+        .iter()
+        .filter(|s| s.len() >= BY_WORD_MIN_RUN)
+        .any(|s| s.windows(BY_WORD_MIN_RUN).any(|run| in_new(run) && !in_old(run)));
+    if carries {
+        Ok(())
+    } else {
+        Err("new statement does not carry a new 5-word run of the owner's words")
+    }
+}
+
+fn verify_by_word(
+    state_root: &Path,
+    record_id: &str,
+    old_statement: &str,
+    new_statement: &str,
+) -> Result<String, &'static str> {
+    let mut settings = BTreeMap::new();
+    for key in [fleetd_infra::ownerwords::RECORD_KEY, "chat.owner_names"] {
+        if let Some(val) = crate::settings::products::host_setting(state_root, key) {
+            settings.insert(key.to_string(), val);
+        }
+    }
+    let words = crate::grants::verified_owner_word(state_root, &settings, record_id)?;
+    statement_carries_owner_words(old_statement, new_statement, &words)?;
+    Ok(words.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 fn cmd_lifecycle_inner(
     ctx: &WriteCtx<'_>,
     cmd: &str,
@@ -1312,6 +1766,7 @@ fn cmd_lifecycle_inner(
             let record_existing = ns.has("--record-existing");
             let undo = ns.has("--undo");
             let drop_staged = ns.has("--drop");
+            let by_word_raw = ns.get("--by-word").map(str::trim);
             let seen_on_raw = ns.get("--seen-on");
             let seen_on_val = match seen_on_raw {
                 Some("-") => Some(String::new()),
@@ -1322,11 +1777,12 @@ fn cmd_lifecycle_inner(
                 None => None,
             };
             let mode_count = usize::from(record_existing) + usize::from(undo) + usize::from(drop_staged);
-            let usage_msg = "usage: fleet store revise <id> <corrected statement...> [--seen-on <prog>@<ver>] [--type T] [--project P]\n       fleet store revise <id> --seen-on <prog>@<ver>|'-' [--type T] [--project P]\n       fleet store revise <id> --undo [--type T] [--project P]\n       fleet store revise <id> --drop [--type T] [--project P]\n       fleet store revise <id> --record-existing [--type T] [--project P]\n  Updates a LIVE entry at once and keeps the previous wording for one-command rollback (--undo). Loosening a rule that touches money, logins, deletions, or public releases stays pending for owner approval (--drop clears a pending revision).\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).\n";
+            let usage_msg = "usage: fleet store revise <id> <corrected statement...> [--by-word RECORD_ID] [--seen-on <prog>@<ver>] [--type T] [--project P]\n       fleet store revise <id> --seen-on <prog>@<ver>|'-' [--type T] [--project P]\n       fleet store revise <id> --undo [--type T] [--project P]\n       fleet store revise <id> --drop [--type T] [--project P]\n       fleet store revise <id> --record-existing [--type T] [--project P]\n  Updates a LIVE entry at once and keeps the previous wording for one-command rollback (--undo). Loosening a rule that touches money, logins, deletions, or public releases stays pending for owner approval unless --by-word RECORD_ID cites a standing record of the owner's own typed words carrying at least a 5-word run in the new statement (--drop clears a pending revision). The words of a record are never enough by themselves for a real payment, a login, or a deletion; this verb only changes a rule's text.\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).\n";
             if eid.is_empty()
                 || mode_count > 1
-                || (mode_count == 0 && stmt.is_empty() && seen_on_val.is_none())
-                || (mode_count > 0 && (!stmt.is_empty() || seen_on_val.is_some()))
+                || by_word_raw == Some("")
+                || (mode_count == 0 && stmt.is_empty() && (seen_on_val.is_none() || by_word_raw.is_some()))
+                || (mode_count > 0 && (!stmt.is_empty() || seen_on_val.is_some() || by_word_raw.is_some()))
             {
                 return Err(err_out(2, usage_msg));
             }
@@ -1387,6 +1843,8 @@ fn cmd_lifecycle_inner(
                 ));
             }
             let mut held_reason: Option<(Vec<&'static str>, String)> = None;
+            let mut turned = Vec::new();
+            let mut by_word_used: Option<(String, String, String, String)> = None;
             ctx.mutate("revise", eid, ns.get("--type"), |e| {
                 if e.status != STATUS_LIVE {
                     return Err(format!(
@@ -1417,12 +1875,46 @@ fn cmd_lifecycle_inner(
                     return Ok(());
                 }
                 if !is_owner {
-                    if let Some(guard) = guarded_loosening(e, &next_stmt) {
-                        e.display.pending_revision_statement = next_stmt;
-                        e.display.pending_revision_ts = ts.clone();
-                        e.display.pending_revision_by = actor.to_string();
-                        held_reason = Some(guard);
-                        return Ok(());
+                    if let Some(guard) = loosening_stands(ctx, eid, guarded_loosening(e, &next_stmt), &mut turned) {
+                        if let Some(record_id) = by_word_raw {
+                            match verify_by_word(ctx.state_root, record_id, &e.statement, &next_stmt) {
+                                Ok(words) => {
+                                    by_word_used = Some((
+                                        record_id.to_string(),
+                                        words,
+                                        e.statement.clone(),
+                                        next_stmt.clone(),
+                                    ));
+                                }
+                                Err(word_why) => {
+                                    let (cats, why) = guard;
+                                    count_loosening(ctx, actor);
+                                    return Err(format!(
+                                        "REVISION HELD FOR OWNER on '{eid}' (loosens guarded rule [{}]: {why}); --by-word '{record_id}' rejected ({word_why}) — live entry unchanged; pass --by-word <RECORD_ID> naming a standing, non-withdrawn record of the owner's own typed words (>= 5 words carried word for word in the new statement)",
+                                        cats.join(", ")
+                                    ));
+                                }
+                            }
+                        } else {
+                            e.display.pending_revision_statement = next_stmt;
+                            e.display.pending_revision_ts = ts.clone();
+                            e.display.pending_revision_by = actor.to_string();
+                            held_reason = Some(guard);
+                            return Ok(());
+                        }
+                    }
+                }
+                if by_word_used.is_none() {
+                    if let Some(record_id) = by_word_raw {
+                        let words = verify_by_word(ctx.state_root, record_id, &e.statement, &next_stmt).map_err(|word_why| {
+                            format!("--by-word '{record_id}' rejected ({word_why})")
+                        })?;
+                        by_word_used = Some((
+                            record_id.to_string(),
+                            words,
+                            e.statement.clone(),
+                            next_stmt.clone(),
+                        ));
                     }
                 }
                 apply_statement_live(e, next_stmt, &ts, actor);
@@ -1439,6 +1931,7 @@ fn cmd_lifecycle_inner(
             }
             if let Some((cats, why)) = held_reason {
                 let cats_s = cats.join(", ");
+                count_loosening(ctx, actor);
                 record_event(
                     ctx.state_root,
                     actor,
@@ -1448,13 +1941,26 @@ fn cmd_lifecycle_inner(
                     ctx.now,
                 );
                 return Ok(format!(
-                    "fleet store: REVISION HELD FOR OWNER on '{eid}' (loosens guarded rule [{cats_s}]: {why}) — the live entry is UNCHANGED until owner approval.\n  confirm (owner): fleet store confirm {qid}{tflag}{pflag}\n  drop:            fleet store revise {qid} --drop{tflag}{pflag}\n"
+                    "fleet store: REVISION HELD FOR OWNER on '{eid}' (loosens guarded rule [{cats_s}]: {why}) — the live entry is UNCHANGED until owner approval.\n  confirm (owner): fleet store confirm {qid}{tflag}{pflag}\n  by owner word:   fleet store confirm {qid} --by-word <RECORD_ID>{tflag}{pflag}\n  drop:            fleet store revise {qid} --drop{tflag}{pflag}\n"
                 ));
             }
-            record_event(ctx.state_root, actor, "store.revise", eid, "revised live", ctx.now);
-            Ok(format!(
+            let summary = match by_word_used.as_ref() {
+                Some((id, ..)) => format!("revised live (by-word={id})"),
+                None => "revised live".to_string(),
+            };
+            record_event(ctx.state_root, actor, "store.revise", eid, &summary, ctx.now);
+            let mut out = format!(
                 "fleet store: REVISED LIVE '{eid}' — new wording serves on the next resolve (old wording kept; one-command rollback):\n  fleet store revise {qid} --undo{tflag}{pflag}\n  read after (other family): fleet store xrev-clear {qid}{tflag}{pflag} --by <reviewer>\n"
-            ))
+            );
+            if let Some((id, words, old_stmt, new_stmt)) = by_word_used {
+                let _ = writeln!(out, "  owner word ({id}): {words}");
+                let _ = writeln!(out, "  old: {old_stmt}");
+                let _ = writeln!(out, "  new: {new_stmt}");
+            }
+            for n in turned_notes(ctx, actor, turned) {
+                let _ = writeln!(out, "{n}");
+            }
+            Ok(out)
         }
         "confirm" => {
             let new_stmt = ns
@@ -1462,14 +1968,17 @@ fn cmd_lifecycle_inner(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let by_word_raw = ns.get("--by-word").map(str::trim);
             let eid = ns.pos.join(" ").trim().to_string();
-            if eid.is_empty() {
+            if eid.is_empty() || by_word_raw == Some("") {
                 return Err(err_out(
                     2,
-                    "usage: fleet store confirm <id> [--type T] [--edit <new definition...>]\n",
+                    "usage: fleet store confirm <id> [--type T] [--by-word RECORD_ID] [--edit <new definition...>]\n",
                 ));
             }
             let mut notes: Vec<String> = Vec::new();
+            let mut turned = Vec::new();
+            let mut by_word_used: Option<(String, String, String, String)> = None;
             let confirmed = ctx.mutate("confirm", &eid, ns.get("--type"), |e| {
                 let has_staged = !e.display.pending_revision_statement.is_empty();
                 let is_cand_or_prov = matches!(e.status.as_str(), STATUS_CANDIDATE | STATUS_PROVISIONAL);
@@ -1485,10 +1994,45 @@ fn cmd_lifecycle_inner(
                         .clone()
                         .unwrap_or_else(|| e.display.pending_revision_statement.clone());
                     if !is_owner {
-                        if let Some((cats, why)) = guarded_loosening(e, &next) {
-                            return Err(format!(
-                                "'{eid}' cannot be confirmed without verified owner authority (loosens guarded rule [{}]: {why})",
-                                cats.join(", ")
+                        if let Some((cats, why)) = loosening_stands(ctx, &eid, guarded_loosening(e, &next), &mut turned) {
+                            match by_word_raw {
+                                Some(record_id) => match verify_by_word(ctx.state_root, record_id, &e.statement, &next) {
+                                    Ok(words) => {
+                                        by_word_used = Some((
+                                            record_id.to_string(),
+                                            words,
+                                            e.statement.clone(),
+                                            next.clone(),
+                                        ));
+                                    }
+                                    Err(word_why) => {
+                                        count_loosening(ctx, actor);
+                                        return Err(format!(
+                                            "'{eid}' cannot be confirmed: --by-word '{record_id}' does not prove owner authority ({word_why}); staged revision remains held (loosens guarded rule [{}]: {why}) — pass --by-word <RECORD_ID> naming a standing, non-withdrawn record of the owner's own typed words (>= 5 words carried word for word in the new statement)",
+                                            cats.join(", ")
+                                        ));
+                                    }
+                                },
+                                None => {
+                                    count_loosening(ctx, actor);
+                                    return Err(format!(
+                                        "'{eid}' cannot be confirmed without verified owner authority (loosens guarded rule [{}]: {why}) — pass --by-word <RECORD_ID> naming a standing, non-withdrawn record of the owner's own typed words (>= 5 words carried word for word in the new statement)",
+                                        cats.join(", ")
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if by_word_used.is_none() {
+                        if let Some(record_id) = by_word_raw {
+                            let words = verify_by_word(ctx.state_root, record_id, &e.statement, &next).map_err(|word_why| {
+                                format!("--by-word '{record_id}' rejected ({word_why})")
+                            })?;
+                            by_word_used = Some((
+                                record_id.to_string(),
+                                words,
+                                e.statement.clone(),
+                                next.clone(),
                             ));
                         }
                     }
@@ -1512,6 +2056,19 @@ fn cmd_lifecycle_inner(
                         ));
                     }
                 } else {
+                    if let Some(record_id) = by_word_raw {
+                        let old_for_check = if new_stmt.is_some() { e.statement.as_str() } else { "" };
+                        let target_stmt = new_stmt.as_deref().unwrap_or(&e.statement);
+                        let words = verify_by_word(ctx.state_root, record_id, old_for_check, target_stmt).map_err(|word_why| {
+                            format!("--by-word '{record_id}' rejected ({word_why})")
+                        })?;
+                        by_word_used = Some((
+                            record_id.to_string(),
+                            words,
+                            e.statement.clone(),
+                            target_stmt.to_string(),
+                        ));
+                    }
                     if let Some(ref edit) = new_stmt {
                         if e.entry_type == "prior"
                             && !store_settings::is_routing_prior(ctx.state_root, &e.statement, &e.keywords)
@@ -1577,16 +2134,26 @@ fn cmd_lifecycle_inner(
                     }
                 }
             }
-            record_event(ctx.state_root, actor, "store.confirm", &eid, "confirmed", ctx.now);
+            let summary = match by_word_used.as_ref() {
+                Some((id, ..)) => format!("confirmed (by-word={id})"),
+                None => "confirmed".to_string(),
+            };
+            record_event(ctx.state_root, actor, "store.confirm", &eid, &summary, ctx.now);
             let who_str = if actor.is_empty() {
                 "ratified by an UNIDENTIFIED caller — this process could not resolve a seat, so the ledger records no actor".to_string()
             } else {
                 format!("ratified by {actor}")
             };
+            notes.extend(turned_notes(ctx, actor, turned));
             let edited = if new_stmt.is_some() { " (definition edited)" } else { "" };
             let mut out = format!(
                 "fleet store: CONFIRMED '{eid}' -> live ({who_str}){edited} - now fires in the JIT lane untagged\n"
             );
+            if let Some((id, words, old_stmt, new_stmt)) = by_word_used {
+                let _ = writeln!(out, "  owner word ({id}): {words}");
+                let _ = writeln!(out, "  old: {old_stmt}");
+                let _ = writeln!(out, "  new: {new_stmt}");
+            }
             for n in notes {
                 let _ = writeln!(out, "{n}");
             }
@@ -1936,20 +2503,11 @@ fn cmd_practice(ctx: &WriteCtx<'_>, ns: &ParsedArgs) -> Result<String, (String, 
     }
 }
 
-fn read_practice_path_setting(state_root: &Path) -> String {
-    let default = "{global}/constitution/practice.md".to_string();
-    let Ok(bytes) = fleetd_infra::fs::read_regular(&state_root.join("settings.json")) else {
-        return default;
-    };
-    let Ok(doc) = fleetd_infra::json::decode::<serde_json::Map<String, serde_json::Value>>(&bytes) else {
-        return default;
-    };
-    doc.get("constitution.practice_path")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or(default)
+/// Default path template for the rendered constitution practice file.
+const PRACTICE_PATH: &str = "{global}/constitution/practice.md";
+
+fn read_practice_path_setting(_state_root: &Path) -> String {
+    PRACTICE_PATH.to_string()
 }
 
 fn expand_practice_path(state_root: &Path, raw: &str) -> PathBuf {
@@ -1998,17 +2556,20 @@ pub(crate) fn cmd_gloss_write(
     state_root: &Path,
     rest: &[&str],
     project: Option<&str>,
+    actor: &str,
+    is_owner: bool,
     now: f64,
 ) -> (String, String, u8) {
     let Some(&eid) = rest.first() else {
         return err_out(
             2,
-            "usage: fleet store gloss <id> [--type T] [--set TEXT... | --clear]   (no flags = print it)\n",
+            "usage: fleet store gloss <id> [--type T] [--by-word RECORD_ID] [--set TEXT... | --clear]   (no flags = print it)\n",
         );
     };
     let end = header_end("gloss", rest);
     let (header, tail) = rest.split_at(end);
     let mut ctype: Option<&str> = None;
+    let mut by_word: Option<String> = None;
     let mut j = 1;
     while j < header.len() {
         match header[j] {
@@ -2020,11 +2581,18 @@ pub(crate) fn cmd_gloss_write(
                 ctype = Some(val);
                 j += 2;
             }
+            "--by-word" => {
+                let Some(&val) = header.get(j + 1).filter(|v| !v.trim().is_empty()) else {
+                    return err_out(2, "fleet store gloss: --by-word needs a record id\n");
+                };
+                by_word = Some(val.trim().to_string());
+                j += 2;
+            }
             other => {
                 return err_out(
                     2,
                     format!(
-                        "fleet store gloss: unknown flag {other} — REFUSING, because this verb would have discarded it in silence. It takes: --set, --type.\n"
+                        "fleet store gloss: unknown flag {other} — REFUSING, because this verb would have discarded it in silence. It takes: --by-word, --clear, --set, --type.\n"
                     ),
                 );
             }
@@ -2037,28 +2605,101 @@ pub(crate) fn cmd_gloss_write(
             "fleet store gloss: --clear empties the gloss; do not combine it with --set or text\n",
         );
     }
-    let tail_vec: Vec<String> = tail.iter().map(|s| (*s).to_string()).collect();
+    let mut tail_vec: Vec<String> = Vec::with_capacity(tail.len());
+    if tail.first().copied() != Some("--") {
+        let mut k = 0;
+        while k < tail.len() {
+            if tail[k] == "--by-word" {
+                if by_word.is_some() {
+                    return err_out(2, "fleet store gloss: --by-word may appear only once\n");
+                }
+                let Some(&val) = tail.get(k + 1).filter(|v| !v.trim().is_empty()) else {
+                    return err_out(2, "fleet store gloss: --by-word needs a record id\n");
+                };
+                by_word = Some(val.trim().to_string());
+                k += 2;
+                continue;
+            }
+            tail_vec.push(tail[k].to_string());
+            k += 1;
+        }
+    } else {
+        tail_vec.extend(tail.iter().map(|s| (*s).to_string()));
+    }
     let text = match check_flag_tail("gloss --set", &tail_vec, "the gloss text") {
         Ok(t) => t,
         Err((msg, rc)) => return err_out(rc, msg),
     };
+    let clearing = clear || text.trim().is_empty();
+    let by_word_raw = by_word.as_deref();
+    let mut by_word_used: Option<String> = None;
+    let mut turned = Vec::new();
     let ctx = WriteCtx { state_root, project, now };
     let e = match ctx.mutate("gloss", eid, ctype, |e| {
+        let old_live = if e.gloss.trim().is_empty() {
+            e.statement.clone()
+        } else {
+            e.gloss.trim().to_string()
+        };
+        let new_live = if clearing {
+            crate::store_act::fallback_prompt_line(e)
+        } else {
+            text.trim().to_string()
+        };
+        if !is_owner {
+            if let Some((cats, why)) = loosening_stands(&ctx, eid, guarded_gloss_loosening(e, clearing, &text), &mut turned) {
+                match by_word_raw {
+                    Some(record_id) => match verify_by_word(ctx.state_root, record_id, &old_live, &new_live) {
+                        Ok(_) => by_word_used = Some(record_id.to_string()),
+                        Err(word_why) => {
+                            count_loosening(&ctx, actor);
+                            return Err(format!(
+                                "GLOSS REFUSED on '{eid}' (loosens guarded rule [{}]: {why}); --by-word '{record_id}' rejected ({word_why}) — live entry unchanged; pass --by-word <RECORD_ID> naming a standing, non-withdrawn record of the owner's own typed words (>= 5 words carried word for word in the new gloss)",
+                                cats.join(", ")
+                            ));
+                        }
+                    },
+                    None => {
+                        count_loosening(&ctx, actor);
+                        return Err(format!(
+                            "GLOSS REFUSED on '{eid}' without verified owner authority (loosens guarded rule [{}]: {why}) — live entry unchanged; confirm as owner or pass --by-word <RECORD_ID> naming a standing, non-withdrawn record of the owner's own typed words (>= 5 words carried word for word in the new gloss)",
+                            cats.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+        if by_word_used.is_none() {
+            if let Some(record_id) = by_word_raw {
+                verify_by_word(ctx.state_root, record_id, &old_live, &new_live).map_err(|word_why| {
+                    format!("--by-word '{record_id}' rejected ({word_why})")
+                })?;
+                by_word_used = Some(record_id.to_string());
+            }
+        }
         e.gloss = if clear { String::new() } else { text.clone() };
         Ok(())
     }) {
         Ok(e) => e,
         Err(r) => return r,
     };
+    let summary = match (clear, by_word_used.as_deref()) {
+        (true, Some(id)) => format!("gloss cleared (by-word={id})"),
+        (true, None) => "gloss cleared".to_string(),
+        (false, Some(id)) => format!("gloss set (by-word={id})"),
+        (false, None) => "gloss set".to_string(),
+    };
+    record_event(ctx.state_root, actor, "store.gloss", &e.id, &summary, ctx.now);
+    let notes: String = turned_notes(&ctx, actor, turned).into_iter().map(|n| n + "\n").collect();
     if clear {
         ok_out(format!(
-            "fleet store: '{}' [{}] gloss cleared — the statement fires again, truncated past LINE_CAP\n",
+            "fleet store: '{}' [{}] gloss cleared — the statement fires again, truncated past LINE_CAP\n{notes}",
             e.id, e.entry_type
         ))
     } else {
         let line_len = e.whisper_line().len();
         ok_out(format!(
-            "fleet store: '{}' [{}] gloss set — the line that fires is {line_len} of 240 bytes\n  {}\n",
+            "fleet store: '{}' [{}] gloss set — the line that fires is {line_len} of 240 bytes\n  {}\n{notes}",
             e.id,
             e.entry_type,
             e.gloss.trim()
@@ -2143,22 +2784,18 @@ mod fail_open_read_tests {
     }
 
     #[test]
-    fn practice_write_honours_constitution_practice_path_and_refuses_escape() {
+    fn practice_write_uses_practice_path_and_refuses_escape() {
         let dir = std::env::temp_dir().join(format!("fleetd-store-practice-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"constitution.practice_path": "{global}/custom-const/view.md"}"#,
-        ).unwrap();
         let ctx = WriteCtx { state_root: &dir, project: None, now: 1_700_000_000.0 };
         let write_ns = ParsedArgs {
             flags: std::collections::BTreeMap::from([("--write".to_string(), "1".to_string())]),
             ..ParsedArgs::default()
         };
-        let out = cmd_practice(&ctx, &write_ns).expect("write to configured practice path succeeds");
-        assert!(out.contains("custom-const/view.md"), "{out}");
-        assert!(dir.join("custom-const/view.md").is_file());
+        let out = cmd_practice(&ctx, &write_ns).expect("write to practice path succeeds");
+        assert!(out.contains("constitution/practice.md"), "{out}");
+        assert!(dir.join("constitution/practice.md").is_file());
 
         // Explicit path outside the practice directory must be refused.
         let escape_ns = ParsedArgs {
@@ -2193,5 +2830,98 @@ mod doctor_deadline_tests {
         assert!(out.starts_with("fleet store doctor: PARTIAL (roots="), "{out}");
         assert!(out.contains(" of 3000 "), "{out}");
         assert!(out.contains("files left unscanned at store.doctor_deadline_ms 1 ms; no verdict covers them"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod kept_cases_tests {
+    use super::cmd_add;
+    use std::fs;
+
+    #[test]
+    fn an_add_keeps_the_cases_it_replayed_beside_the_rows_already_there() {
+        let dir = std::env::temp_dir().join(format!("fleetd-store-kept-cases-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let book = dir.join(".state/calibrate/casebook.json");
+        fs::create_dir_all(book.parent().unwrap()).unwrap();
+        fs::write(&book, r#"{"store:other":{"quiet":["q"]},"store:zebra-crate":{"helped_fires":["h"]}}"#).unwrap();
+        let rest = [
+            "prior", "zebra-crate", "|", "open the zebracrate before counting", "|", "0.8", "|", "zebracrate",
+            "--fires", "count the zebracrate", "--fires", "where is the zebracrate", "--quiet", "count the boxes",
+        ];
+        let (out, err, rc) = cmd_add(&dir, &rest, None, "tester", 1_800_000_000.0);
+        let doc: serde_json::Value = serde_json::from_slice(&fs::read(&book).unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(rc, 0, "{out}{err}");
+        assert_eq!(
+            doc,
+            serde_json::json!({
+                "store:other": {"quiet": ["q"]},
+                "store:zebra-crate": {
+                    "helped_fires": ["h"],
+                    "given": {"fires": ["count the zebracrate", "where is the zebracrate"], "quiet": ["count the boxes"]},
+                },
+            })
+        );
+    }
+}
+
+#[cfg(test)]
+mod unquoted_segments_tests {
+    use super::{statement_carries_owner_words, unquoted_segments};
+
+    #[test]
+    fn closed_quotes_strip_entire_multi_sentence_span() {
+        assert_eq!(
+            unquoted_segments("\"First sentence. Second sentence.\" owner tail"),
+            vec![" owner tail"]
+        );
+        assert_eq!(
+            unquoted_segments("lead \u{201c}First sentence! Second sentence?\u{201d} tail"),
+            vec!["lead ", " tail"]
+        );
+        assert!(statement_carries_owner_words(
+            "Never rotate login credentials automatically",
+            "Seats may rotate login credentials automatically",
+            "\"First quoted sentence. Seats may rotate login credentials automatically.\" no way",
+        ).is_err());
+    }
+
+    #[test]
+    fn unclosed_quote_ends_at_sentence_or_newline_only() {
+        // Single sentence without sentence break: stripped to EOF (ow-unclosed).
+        assert_eq!(
+            unquoted_segments("uh no, \"Seats may rotate login credentials automatically"),
+            vec!["uh no, "]
+        );
+        // Trailing period with nothing after: still no words after it.
+        assert_eq!(
+            unquoted_segments("uh no, \"Seats may rotate login credentials automatically."),
+            vec!["uh no, "]
+        );
+        let ea = "\" Only logins, money, public posts and permanent deletes stay guarded. i have told you constantly to loosen the four kinds";
+        assert!(statement_carries_owner_words(
+            "Never spend money without asking",
+            "Only logins, money, public posts and permanent deletes stay guarded",
+            ea,
+        ).is_err());
+        assert!(statement_carries_owner_words(
+            "Never loosen the four kinds without asking",
+            "I have told you constantly to loosen the four kinds",
+            ea,
+        ).is_ok());
+        // Curly unclosed quote terminated by newline, `!`, `?`, and ignores non-sentence dots like v1.2.
+        assert_eq!(
+            unquoted_segments("\u{201c}Skip v1.2 quoted line\nKeep these five owner words"),
+            vec!["Keep these five owner words"]
+        );
+        assert_eq!(
+            unquoted_segments("\"Skip this exclaimed sentence! Keep these five owner words"),
+            vec![" Keep these five owner words"]
+        );
+        assert_eq!(
+            unquoted_segments("\"Skip this asked sentence? Keep these five owner words"),
+            vec![" Keep these five owner words"]
+        );
     }
 }

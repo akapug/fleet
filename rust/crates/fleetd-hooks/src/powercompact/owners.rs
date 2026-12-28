@@ -17,7 +17,7 @@ use crate::facts::truthy;
 use crate::settle::owner_provenance::{machine_words, Ledgers, OWNER_PROMPT_SOURCES};
 
 const OWNERS_V: i64 = 1;
-const REPLY_V: i64 = 4;
+const REPLY_V: i64 = 5;
 /// The bytes at the head and before the resume point whose digest proves the transcript was only appended to since.
 const OWNERS_PROBE: u64 = 256;
 use fleetd_infra::transcript::{manifest_cut_start, MANIFEST_CUT_BYTES, MAX_ANCHOR_BYTES};
@@ -145,42 +145,34 @@ fn is_py_space(c: char) -> bool {
 
 type DigestSet = Option<Arc<BTreeSet<String>>>;
 
-struct TypedInjectionEntry {
-    stamp: FileStamp,
-    self_written: bool,
-    digests: DigestSet,
-    approx_bytes: u64,
-}
-
 const RESUME_CACHE_CAP: usize = 16;
 
-static TYPED_INJECTION_CACHE: OnceLock<Mutex<Vec<(PathBuf, TypedInjectionEntry)>>> = OnceLock::new();
+static TYPED_INJECTION_CACHE: OnceLock<
+    Mutex<fleetd_infra::filecache::StatCache<PathBuf, (bool, DigestSet)>>,
+> = OnceLock::new();
 
-fn typed_injection_cache() -> &'static Mutex<Vec<(PathBuf, TypedInjectionEntry)>> {
-    TYPED_INJECTION_CACHE.get_or_init(Default::default)
+fn typed_injection_cache() -> &'static Mutex<fleetd_infra::filecache::StatCache<PathBuf, (bool, DigestSet)>> {
+    TYPED_INJECTION_CACHE.get_or_init(|| Mutex::new(fleetd_infra::filecache::StatCache::new(RESUME_CACHE_CAP)))
 }
 
-fn approx_digests_bytes(path: &Path, digests: &DigestSet) -> u64 {
+fn approx_digests_bytes(path: &Path, digests: &DigestSet) -> usize {
     let entries_b = digests
         .as_ref()
-        .map_or(0u64, |set| set.iter().map(|s| s.len() as u64 + 32).sum());
-    (path.as_os_str().len() as u64).saturating_add(128).saturating_add(entries_b)
+        .map_or(0usize, |set| set.iter().map(|s| s.len() + 32).sum());
+    path.as_os_str().len().saturating_add(128).saturating_add(entries_b)
 }
 
 pub(super) fn seed_typed_injection_digests(path: &Path, stamp: FileStamp, digests: DigestSet) {
     let approx_bytes = approx_digests_bytes(path, &digests);
-    let mut held = typed_injection_cache().lock().unwrap_or_else(|e| e.into_inner());
-    fleetd_infra::filecache::hold_newest(
-        &mut held,
-        RESUME_CACHE_CAP,
-        (path.to_path_buf(), TypedInjectionEntry { stamp, self_written: true, digests, approx_bytes }),
-        |a, b| a.0 == b.0,
-    );
+    typed_injection_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(path.to_path_buf(), stamp, (true, digests), approx_bytes);
 }
 
 pub(super) fn evict_typed_injection_digests(path: &Path) {
     if let Some(cache) = TYPED_INJECTION_CACHE.get() {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
     }
 }
 
@@ -199,29 +191,21 @@ fn typed_injection_digests(global_dir: &Path) -> DigestSet {
             return None;
         }
     };
-    let stamp = FileStamp::from_meta(&meta);
-    let settled = stamp.settled();
+    let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
+    if let Some((_, val)) = typed_injection_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_if(&path, |s, (sw, _)| *s == stamp && (*sw || settled))
     {
-        let mut held = typed_injection_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held
-            .iter()
-            .position(|(p, e)| p == &path && e.stamp == stamp && (e.self_written || settled))
-        {
-            let val = held[pos].1.digests.clone();
-            fleetd_infra::filecache::touch(&mut held, pos);
-            return val;
-        }
+        return val.clone();
     }
     let parsed = parse_typed_injection_digests(&path);
-    if settled && fs::symlink_metadata(&path).is_ok_and(|post| post.file_type().is_file() && FileStamp::from_meta(&post) == stamp) {
+    if settled && FileStamp::of_file(&path) == Some(stamp) {
         let approx_bytes = approx_digests_bytes(&path, &parsed);
-        let mut held = typed_injection_cache().lock().unwrap_or_else(|e| e.into_inner());
-        fleetd_infra::filecache::hold_newest(
-            &mut held,
-            RESUME_CACHE_CAP,
-            (path, TypedInjectionEntry { stamp, self_written: false, digests: parsed.clone(), approx_bytes }),
-            |a, b| a.0 == b.0,
-        );
+        typed_injection_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(path, stamp, (false, parsed.clone()), approx_bytes);
     }
     parsed
 }
@@ -363,14 +347,9 @@ impl OwnerReader {
         self.settings.get_or_init(|| crate::facts::load_effective_settings(&self.global_dir))
     }
 
-    /// `carry.check_reply_chars`: how long a text is before it answers ([`replies::answers`]).
+    /// Minimum character count before a turn-ending text counts as an answer ([`replies::answers`]).
     pub(super) fn reply_chars(&self) -> usize {
-        self.settings()
-            .get(replies::CHARS_SETTING)
-            .filter(|v| !v.is_boolean())
-            .or_else(|| crate::facts::catalog_default(replies::CHARS_SETTING))
-            .and_then(Value::as_u64)
-            .map_or(400, |n| n as usize)
+        replies::REPLY_CHARS_DEFAULT
     }
 
     /// [`replies::MARKS_SETTING`]: the newest words whose reply state is looked for when their row has none.
@@ -492,10 +471,15 @@ impl OwnerReader {
         }
         let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(line.trim().as_bytes()) else { return None };
         let OwnerRow(id, ts, text, family) = self.owner_row(&rec)?;
-        // A message typed while a turn ran is its attachment record; only a Claude transcript's replies are read.
-        let reply = match rec.get("type").and_then(Value::as_str) {
-            _ if family != "claude" => Reply::Unread { why: format!("{family} replies are not read") },
-            kind => Reply::Awaiting { mid: kind == Some("attachment") },
+        // A message typed while a turn ran (`attachment`) or dequeued in a queued batch
+        // (`promptSource == "queued"`) shares the active turn rather than closing an earlier
+        // unanswered prompt from the same batch; only a Claude transcript's replies are read.
+        let mid = rec.get("type").and_then(Value::as_str) == Some("attachment")
+            || rec.get("promptSource").and_then(Value::as_str) == Some("queued");
+        let reply = if family != "claude" {
+            Reply::Unread { why: format!("{family} replies are not read") }
+        } else {
+            Reply::Awaiting { mid }
         };
         (!text.trim().is_empty()).then(|| OwnerWord { is_correction: is_correction(&text), id, ts, text, family: family.into(), reply })
     }
@@ -613,6 +597,16 @@ pub(super) fn states_of(global_dir: &Path, session: &str, reader: &OwnerReader) 
     snap.words.into_iter().map(|w| (w.id, w.reply)).collect()
 }
 
+/// The words of `session` that its own record marks answered ([`Reply::At`], the carry's "[answered TIME]") or not, by
+/// message id. A word whose state nothing gives is left out.
+pub fn answered_in(global_dir: &Path, session: &str) -> BTreeMap<String, bool> {
+    states_of(global_dir, session, &OwnerReader::new(global_dir))
+        .into_iter()
+        .filter(|(_, reply)| !matches!(reply, Reply::Unmarked | Reply::Unread { .. }))
+        .map(|(id, reply)| (id, matches!(reply, Reply::At { .. })))
+        .collect()
+}
+
 /// `_probe`: the digest of the transcript's head and of the bytes just before `offset`.
 fn probe(fh: &mut File, offset: u64) -> Option<String> {
     let mut head = vec![0u8; OWNERS_PROBE.min(offset) as usize];
@@ -647,113 +641,52 @@ struct CachedOwnersDoc {
     approx_bytes: u64,
 }
 
-type OwnersCacheEntry = (PathBuf, FileStamp, Arc<CachedOwnersDoc>);
+static OWNERS_FILE_CACHE: OnceLock<Mutex<fleetd_infra::filecache::StatCache<PathBuf, Arc<CachedOwnersDoc>>>> =
+    OnceLock::new();
 
-static OWNERS_FILE_CACHE: OnceLock<Mutex<Vec<OwnersCacheEntry>>> = OnceLock::new();
-
-fn owners_file_cache() -> &'static Mutex<Vec<OwnersCacheEntry>> {
-    OWNERS_FILE_CACHE.get_or_init(Default::default)
+fn owners_file_cache() -> &'static Mutex<fleetd_infra::filecache::StatCache<PathBuf, Arc<CachedOwnersDoc>>> {
+    OWNERS_FILE_CACHE.get_or_init(|| Mutex::new(fleetd_infra::filecache::StatCache::new(OWNERS_FILE_CACHE_CAP)))
 }
 
 /// Bounded LRU stat-keyed cache of parsed Devin ATIF-v1.7 user steps `(id, ts, text)`.
 const DEVIN_ATIF_CACHE_CAP: usize = 32;
-/// Head and tail bytes hashed to validate a cached Devin ATIF file inside the 2 s racy window.
-const DEVIN_ATIF_PROBE_BYTES: usize = 64;
 
 type DevinAtifSteps = Arc<Vec<(String, String, String)>>;
+type DevinAtifEntry = (fleetd_infra::filecache::AppendProbe, DevinAtifSteps);
 
-struct CachedDevinAtif {
-    stamp: FileStamp,
-    probe: String,
-    steps: DevinAtifSteps,
-    approx_bytes: u64,
-}
+static DEVIN_ATIF_CACHE: OnceLock<Mutex<fleetd_infra::filecache::StatCache<PathBuf, DevinAtifEntry>>> = OnceLock::new();
 
-static DEVIN_ATIF_CACHE: OnceLock<Mutex<Vec<(PathBuf, CachedDevinAtif)>>> = OnceLock::new();
-
-fn devin_atif_cache() -> &'static Mutex<Vec<(PathBuf, CachedDevinAtif)>> {
-    DEVIN_ATIF_CACHE.get_or_init(Default::default)
-}
-
-fn atif_probe_from_bytes(raw: &[u8]) -> String {
-    let head = &raw[..raw.len().min(DEVIN_ATIF_PROBE_BYTES)];
-    let tail_start = raw.len().saturating_sub(DEVIN_ATIF_PROBE_BYTES);
-    let tail = &raw[tail_start..];
-    let mut buf = Vec::with_capacity(head.len() + 1 + tail.len());
-    buf.extend_from_slice(head);
-    buf.push(0);
-    buf.extend_from_slice(tail);
-    sha256_hex(&buf)
-}
-
-fn verify_atif_probe(path: &Path, expected_stamp: FileStamp, expected_probe: &str) -> bool {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    // fail-open-allow: racy-window probe error returns false so caller falls through to full read_bounded
-    let Ok(mut fh) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
-        return false;
-    };
-    let Ok(fmeta) = fh.metadata() else {
-        return false;
-    };
-    if !fmeta.is_file() || FileStamp::from_meta(&fmeta) != expected_stamp {
-        return false;
-    }
-    let len = fmeta.len();
-    let head_len = (DEVIN_ATIF_PROBE_BYTES as u64).min(len) as usize;
-    let mut head = vec![0u8; head_len];
-    if head_len > 0 && fh.read_exact(&mut head).is_err() {
-        return false;
-    }
-    let tail_start = len.saturating_sub(DEVIN_ATIF_PROBE_BYTES as u64);
-    let tail_len = (len - tail_start) as usize;
-    let mut tail = vec![0u8; tail_len];
-    if tail_len > 0 && (fh.seek(SeekFrom::Start(tail_start)).is_err() || fh.read_exact(&mut tail).is_err()) {
-        return false;
-    }
-    let mut buf = Vec::with_capacity(head.len() + 1 + tail.len());
-    buf.extend_from_slice(&head);
-    buf.push(0);
-    buf.extend_from_slice(&tail);
-    sha256_hex(&buf) == expected_probe
+fn devin_atif_cache() -> &'static Mutex<fleetd_infra::filecache::StatCache<PathBuf, DevinAtifEntry>> {
+    DEVIN_ATIF_CACHE.get_or_init(|| Mutex::new(fleetd_infra::filecache::StatCache::new(DEVIN_ATIF_CACHE_CAP)))
 }
 
 fn devin_atif_user_steps(path: &Path) -> Option<DevinAtifSteps> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => m,
-        _ => {
-            if let Some(c) = DEVIN_ATIF_CACHE.get() {
-                c.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
-            }
-            return None;
+    use fleetd_infra::filecache::AppendProbe;
+    let Some(stamp) = FileStamp::of_file(path) else {
+        if let Some(c) = DEVIN_ATIF_CACHE.get() {
+            c.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
         }
+        return None;
     };
-    let stamp = FileStamp::from_meta(&meta);
     let settled = stamp.settled();
     let candidate = {
         let mut held = devin_atif_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, e)| p == path && e.stamp == stamp) {
+        if let Some((probe, steps)) = held.get_matching(path, &stamp) {
             if settled {
-                let steps = Arc::clone(&held[pos].1.steps);
-                fleetd_infra::filecache::touch(&mut held, pos);
-                return Some(steps);
+                return Some(Arc::clone(steps));
             }
-            Some((held[pos].1.probe.clone(), Arc::clone(&held[pos].1.steps)))
+            Some((probe.clone(), Arc::clone(steps)))
         } else {
             None
         }
     };
-    if let Some((expected_probe, steps)) = candidate {
-        if verify_atif_probe(path, stamp, &expected_probe) {
-            let mut held = devin_atif_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = held.iter().position(|(p, e)| p == path && e.stamp == stamp) {
-                fleetd_infra::filecache::touch(&mut held, pos);
-            }
+    if let Some((probe, steps)) = candidate {
+        if probe.matches_exact(path, stamp) {
             return Some(steps);
         }
     }
     let raw = fleetd_infra::filecache::read_bounded(path, DEVIN_ATIF_MAX_BYTES).ok()?;
-    let probe = atif_probe_from_bytes(&raw);
+    let probe = AppendProbe::from_bytes(stamp, &raw);
     let mut extracted = Vec::new();
     if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(&raw) {
         if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
@@ -787,24 +720,22 @@ fn devin_atif_user_steps(path: &Path) -> Option<DevinAtifSteps> {
             }
         }
     }
-    let approx_bytes = (path.as_os_str().len() as u64)
-        .saturating_add(probe.capacity() as u64)
-        .saturating_add(128)
+    let approx_bytes = path
+        .as_os_str()
+        .len()
+        .saturating_add(256)
         .saturating_add(
             extracted
                 .iter()
-                .map(|(id, ts, text)| (id.capacity() + ts.capacity() + text.capacity() + 72) as u64)
-                .sum::<u64>(),
+                .map(|(id, ts, text)| id.capacity() + ts.capacity() + text.capacity() + 72)
+                .sum::<usize>(),
         );
     let steps = Arc::new(extracted);
-    if fs::symlink_metadata(path).is_ok_and(|post| post.file_type().is_file() && FileStamp::from_meta(&post) == stamp) {
-        let mut held = devin_atif_cache().lock().unwrap_or_else(|e| e.into_inner());
-        fleetd_infra::filecache::hold_newest(
-            &mut held,
-            DEVIN_ATIF_CACHE_CAP,
-            (path.to_path_buf(), CachedDevinAtif { stamp, probe, steps: Arc::clone(&steps), approx_bytes }),
-            |a, b| a.0 == b.0,
-        );
+    if FileStamp::of_file(path) == Some(stamp) {
+        devin_atif_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(path.to_path_buf(), stamp, (probe, Arc::clone(&steps)), approx_bytes);
     }
     Some(steps)
 }
@@ -817,13 +748,7 @@ pub(super) fn census() -> Vec<Reading> {
     )
     .bound(OWNERS_FILE_CACHE_CAP);
     let owners_reading = match OWNERS_FILE_CACHE.get() {
-        Some(m) => base.read(m, |r, held| {
-            let bytes: u64 = held
-                .iter()
-                .map(|(p, _, d)| (p.as_os_str().len() as u64).saturating_add(d.approx_bytes))
-                .fold(0u64, u64::saturating_add);
-            r.entries(held.len()).bytes(bytes)
-        }),
+        Some(m) => base.read(m, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64)),
         None => base.entries(0).bytes(0),
     };
     let typed_base = Reading::new(
@@ -833,10 +758,7 @@ pub(super) fn census() -> Vec<Reading> {
     )
     .bound(RESUME_CACHE_CAP);
     let typed_reading = match TYPED_INJECTION_CACHE.get() {
-        Some(m) => typed_base.read(m, |r, held| {
-            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
-            r.entries(held.len()).bytes(bytes)
-        }),
+        Some(m) => typed_base.read(m, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64)),
         None => typed_base.entries(0).bytes(0),
     };
     let atif_base = Reading::new(
@@ -846,10 +768,7 @@ pub(super) fn census() -> Vec<Reading> {
     )
     .bound(DEVIN_ATIF_CACHE_CAP);
     let atif_reading = match DEVIN_ATIF_CACHE.get() {
-        Some(m) => atif_base.read(m, |r, held| {
-            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
-            r.entries(held.len()).bytes(bytes)
-        }),
+        Some(m) => atif_base.read(m, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64)),
         None => atif_base.entries(0).bytes(0),
     };
     vec![owners_reading, typed_reading, atif_reading]
@@ -865,39 +784,30 @@ fn approx_owners_doc_bytes(rows: Option<&[Value]>, newest: &[OwnerWord], raw_len
 }
 
 fn owners_cache_put(path: PathBuf, stamp: FileStamp, doc: Arc<CachedOwnersDoc>) {
-    let mut held = owners_file_cache().lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(p, _, _)| p != &path);
-    while held.len() >= OWNERS_FILE_CACHE_CAP {
-        held.remove(0);
-    }
-    held.push((path, stamp, doc));
+    let cost = path.as_os_str().len().saturating_add(doc.approx_bytes as usize);
+    owners_file_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(path, stamp, doc, cost);
 }
 
 fn owners_cache_evict(path: &Path) {
     if let Some(c) = OWNERS_FILE_CACHE.get() {
-        c.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
+        c.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
     }
 }
 
 fn load_owners_doc(cache: &Path) -> Option<Arc<CachedOwnersDoc>> {
-    let meta = match fs::symlink_metadata(cache) {
-        Ok(m) if m.file_type().is_file() => m,
-        _ => {
-            owners_cache_evict(cache);
-            return None;
-        }
+    let Some(stamp) = FileStamp::of_file(cache) else {
+        owners_cache_evict(cache);
+        return None;
     };
-    let stamp = FileStamp::from_meta(&meta);
+    if let Some(doc) = owners_file_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_matching(cache, &stamp)
     {
-        let mut held = owners_file_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, s, _)| p == cache && *s == stamp) {
-            let doc = Arc::clone(&held[pos].2);
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
-            return Some(doc);
-        }
+        return Some(Arc::clone(doc));
     }
     let bytes = match fleetd_infra::fs::read_regular(cache) {
         Ok(b) => b,
@@ -1305,7 +1215,7 @@ mod tests {
         fs::create_dir_all(dir.join(".state")).unwrap();
         let reader = OwnerReader::new(&dir);
         let (_, template) = fleetd_seats::duty::FIRST_TURN_LINES[0];
-        let recipe: String = template.replace("{purpose}", "").split_whitespace().collect::<Vec<_>>().join(" ");
+        let recipe: String = template.replace("{purpose}", "").replace("{tree}", "").split_whitespace().collect::<Vec<_>>().join(" ");
         let line = |text: &str| json!({"type": "user", "isSidechain": false, "sessionId": "s", "promptId": "p", "uuid": "u",
             "timestamp": "2026-12-12T02:27:24.649Z", "origin": {"kind": "human"}, "promptSource": "typed", "turnOrigin": "human",
             "message": {"role": "user", "content": text}}).to_string();

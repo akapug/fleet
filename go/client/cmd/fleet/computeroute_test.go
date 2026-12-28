@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +24,7 @@ func TestAColdUnboundFabCallBindsWithNoPython(t *testing.T) {
 		"fab run": bindHopFile}
 	estate, entry := plantPair(t, client, table)
 	release := filepath.Join(estate, "releases", testNew)
-	catalog, err := os.ReadFile(filepath.Join("..", "..", "..", "fleetd", "fab-defaults.json"))
+	catalog, err := os.ReadFile(filepath.Join(testdir.Dir(t), "fleetd", "fab-defaults.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +137,7 @@ func TestAColdUnboundFabCallBindsWithNoPython(t *testing.T) {
 // gives home a client root for the unregistered project, so an unbound call from no registered checkout binds there.
 func plantResolver(t *testing.T, release, home string) string {
 	t.Helper()
-	catalog, err := os.ReadFile(filepath.Join("..", "..", "..", "fleetd", "fab-defaults.json"))
+	catalog, err := os.ReadFile(filepath.Join(testdir.Dir(t), "fleetd", "fab-defaults.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +180,7 @@ func TestModuleRunnerSwapsTheOneEngineStep(t *testing.T) {
 	t.Setenv("FLEET_HOME", home)
 	t.Setenv("FAB_HOME", "")
 	tree := t.TempDir()
-	catalog, err := os.ReadFile(filepath.Join("..", "..", "..", "fleetd", "fab-defaults.json"))
+	catalog, err := os.ReadFile(filepath.Join(testdir.Dir(t), "fleetd", "fab-defaults.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

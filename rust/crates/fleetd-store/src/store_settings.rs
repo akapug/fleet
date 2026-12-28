@@ -6,8 +6,28 @@ use fleetd_infra::regex::{python as py_regex, Regex};
 use serde_json::Value;
 use std::path::Path;
 
-const MIN_ROUTING_CONFIDENCE_CAP: f64 = 0.05;
-const MAX_ROUTING_CONFIDENCE_CAP: f64 = 0.99;
+const SUPERSEDED_STATUSES: &[&str] = &["delete_eligible", "superseded"];
+const ROUTING_SEATS: &[&str] = &[
+    "codex", "claude", "opus", "sonnet", "haiku", "fable", "grok", "kimi", "gemini", "devin",
+    "qwen", "ds4", "deepseek", "glm", "cursor", "muse", "spark",
+];
+const ROUTING_SHAPES: &[&str] = &[
+    r"\brout(?:e|es|ed|ing)\b[^.;:\n]{0,40}\b{seat}\w*",
+    r"\b{seat}\w*[^.;:\n]{0,25}\brout(?:e|es|ed|ing)\b",
+    r"\b{seat}\w*[ -](?:lanes?|subagents?|workforce|workhorse|capacity|headroom)\b",
+    r"\blanes per\b",
+    r"\bworkforce\b",
+    r"(?m)^give {seat}\w*$",
+    r"\bgive {seat}\w*\s+(?:the\s+|more\s+|its\s+)?(?:lanes?|rows?|work|builds?|reviews?|reads?)\b",
+];
+const ROUTING_CONFIDENCE_CAP: f64 = 0.7;
+const DUP_NOTE_MIN_WORDS: usize = 5;
+const DUP_NOTE_MIN_PROBES: usize = 2;
+const DUP_NOTE_TOP_CELLS: usize = 2;
+const PREMISE_PLACEHOLDER_SOURCES: &[&str] = &[
+    "human", "explicit", "agent", "agent-inferred", "inferred", "asked-once", "owner", "x", "-",
+    "?", "none", "unknown",
+];
 
 /// Effective mode for `store.premise_warrant` on `fleet store add premise`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,16 +61,6 @@ fn read_words_setting(state_root: &Path, key: &str) -> Vec<String> {
     }
 }
 
-fn read_usize_setting(state_root: &Path, key: &str, min: usize, max: usize) -> usize {
-    let raw = match host_setting(state_root, key) {
-        Some(Value::Number(n)) => n.as_u64().map(|v| v as usize),
-        Some(Value::String(s)) => s.trim().parse::<usize>().ok(),
-        _ => None,
-    };
-    raw.unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_usize(key))
-        .clamp(min, max)
-}
-
 fn escape_regex_literal(text: &str) -> String {
     const REGEX_META: &str = r"\.+*?()|[]{}^$";
     let mut out = String::with_capacity(text.len() + 4);
@@ -63,23 +73,17 @@ fn escape_regex_literal(text: &str) -> String {
     out
 }
 
-/// Casefolded status names treated as the superseded stage (`store.superseded_statuses`).
-pub(crate) fn superseded_statuses(state_root: &Path) -> Vec<String> {
-    read_words_setting(state_root, "store.superseded_statuses")
-        .into_iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
+/// Casefolded status names treated as the superseded stage.
+pub(crate) fn superseded_statuses(_state_root: &Path) -> Vec<String> {
+    SUPERSEDED_STATUSES.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// Seat/family words substituted for `{seat}` in `store.routing_shapes` (`store.routing_seats`).
-pub(crate) fn routing_seats(state_root: &Path) -> Vec<String> {
-    read_words_setting(state_root, "store.routing_seats")
-        .into_iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
+/// Seat/family words substituted for `{seat}` in routing shapes.
+pub(crate) fn routing_seats(_state_root: &Path) -> Vec<String> {
+    ROUTING_SEATS.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// Compiled case-insensitive routing/capacity shape matchers (`store.routing_shapes`).
+/// Compiled case-insensitive routing/capacity shape matchers.
 pub(crate) fn routing_shape_regexes(state_root: &Path) -> Vec<Regex> {
     let seats = routing_seats(state_root);
     let seat_alt = if seats.is_empty() {
@@ -88,16 +92,15 @@ pub(crate) fn routing_shape_regexes(state_root: &Path) -> Vec<Regex> {
         let escaped: Vec<String> = seats.iter().map(|s| escape_regex_literal(s)).collect();
         Some(format!("(?:{})", escaped.join("|")))
     };
-    let templates = read_words_setting(state_root, "store.routing_shapes");
     let mut compiled = Vec::new();
-    for raw in templates {
+    for raw in ROUTING_SHAPES {
         let expanded = if raw.contains("{seat}") {
             let Some(ref alt) = seat_alt else {
                 continue;
             };
             raw.replace("{seat}", alt)
         } else {
-            raw
+            (*raw).to_owned()
         };
         let pattern = format!("(?i){expanded}");
         if let Ok(re) = py_regex(&pattern) {
@@ -107,17 +110,9 @@ pub(crate) fn routing_shape_regexes(state_root: &Path) -> Vec<Regex> {
     compiled
 }
 
-/// Highest confidence a routing or capacity prior may hold (`store.routing_confidence_cap`).
-pub(crate) fn routing_confidence_cap(state_root: &Path) -> f64 {
-    let raw = match host_setting(state_root, "store.routing_confidence_cap") {
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
-        _ => None,
-    };
-    match raw {
-        Some(v) if v.is_finite() => v.clamp(MIN_ROUTING_CONFIDENCE_CAP, MAX_ROUTING_CONFIDENCE_CAP),
-        _ => fleetd_infra::settings_read::fleet_default_f64("store.routing_confidence_cap"),
-    }
+/// Highest confidence a routing or capacity prior may hold.
+pub(crate) fn routing_confidence_cap(_state_root: &Path) -> f64 {
+    ROUTING_CONFIDENCE_CAP
 }
 
 /// Whether `statement` or any comma-separated keyword cell matches a configured routing/capacity shape.
@@ -147,8 +142,8 @@ pub(crate) fn owner_names(state_root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether a retraction's `--owner-said` names the owner as a whole word (casefolded).
-pub(crate) fn warrant_names_owner(state_root: &Path, text: &str) -> bool {
+/// Whether a retraction's `--owner-said` or an entry's `source` names the owner as a whole word (casefolded).
+pub fn warrant_names_owner(state_root: &Path, text: &str) -> bool {
     let extra = owner_names(state_root);
     let lower = text.to_ascii_lowercase();
     for word in lower
@@ -185,19 +180,13 @@ pub(crate) fn is_protected_rule(entry: &StoreEntry) -> bool {
 }
 
 /// Thresholds `(min_words, min_probes, top_cells)` for near-duplicate notes on `fleet store add`.
-pub(crate) fn dup_note_thresholds(state_root: &Path) -> (usize, usize, usize) {
-    let min_words = read_usize_setting(state_root, "store.dup_note_min_words", 1, 100);
-    let min_probes = read_usize_setting(state_root, "store.dup_note_min_probes", 1, 100);
-    let top_cells = read_usize_setting(state_root, "store.dup_note_top_cells", 1, 100);
-    (min_words, min_probes, top_cells)
+pub(crate) fn dup_note_thresholds(_state_root: &Path) -> (usize, usize, usize) {
+    (DUP_NOTE_MIN_WORDS, DUP_NOTE_MIN_PROBES, DUP_NOTE_TOP_CELLS)
 }
 
-/// Casefolded placeholder source words that carry no premise warrant (`store.premise_placeholder_sources`).
-pub(crate) fn premise_placeholder_sources(state_root: &Path) -> Vec<String> {
-    read_words_setting(state_root, "store.premise_placeholder_sources")
-        .into_iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
+/// Casefolded placeholder source words that carry no premise warrant.
+pub(crate) fn premise_placeholder_sources(_state_root: &Path) -> Vec<String> {
+    PREMISE_PLACEHOLDER_SOURCES.iter().map(|s| (*s).to_owned()).collect()
 }
 
 /// Whether `source` carries a premise warrant: non-empty, not an unfilled `<template>` slot,
@@ -319,51 +308,38 @@ mod tests {
     }
 
     #[test]
-    fn superseded_statuses_override_controls_lint_successor_check() {
+    fn superseded_statuses_controls_lint_successor_check() {
         let root = temp_root("sup-status");
         seed_prior(&root, "legacy-row", "archived_old", "Old rule", "alpha", 0.8, false);
+        seed_prior(&root, "sup-row", "superseded", "Superseded rule", "alpha", 0.8, false);
         let now = 1_765_000_000.0;
 
-        let default_issues = store_verbs::lint(&root, None, now);
+        let issues = store_verbs::lint(&root, None, now);
         assert!(
-            !default_issues.iter().any(|i| i.code == "superseded_missing_successor"),
-            "default should not treat archived_old as superseded: {default_issues:?}"
+            !issues.iter().any(|i| i.id == "legacy-row" && i.code == "superseded_missing_successor"),
+            "non-superseded status should not trigger: {issues:?}"
         );
-
-        write_settings(&root, r#"{"store.superseded_statuses": ["archived_old"]}"#);
-        let custom_issues = store_verbs::lint(&root, None, now);
         assert!(
-            custom_issues
-                .iter()
-                .any(|i| i.id == "legacy-row" && i.code == "superseded_missing_successor"),
-            "override should flag archived_old without successor: {custom_issues:?}"
+            issues.iter().any(|i| i.id == "sup-row" && i.code == "superseded_missing_successor"),
+            "superseded without successor should trigger: {issues:?}"
         );
         drop_root(&root);
     }
 
     #[test]
-    fn routing_seats_shapes_and_cap_overrides_enforce_add_evidence_and_lint() {
+    fn routing_seats_shapes_and_cap_enforce_add_evidence_and_lint() {
         let root = temp_root("routing-cap");
         let now = 1_765_000_000.0;
 
-        // Custom seat word + custom shape + custom cap 0.55.
-        write_settings(
-            &root,
-            r#"{
-                "store.routing_seats": ["zirconbot"],
-                "store.routing_shapes": ["\\bassign\\s+{seat}\\b"],
-                "store.routing_confidence_cap": 0.55
-            }"#,
-        );
-        assert!(is_routing_prior(&root, "Always assign zirconbot first", ""));
-        assert!(!is_routing_prior(&root, "Always assign codex first", ""));
+        assert!(is_routing_prior(&root, "Always route codex first", ""));
+        assert!(!is_routing_prior(&root, "Keep thermal latch shut", ""));
 
-        // cmd_add refuses above custom cap 0.55 even when dated and scoped.
+        // cmd_add refuses above cap 0.70 even when dated and scoped.
         let (_out, err, rc) = cmd_add(
             &root,
             &[
                 "prior",
-                "cap-high | Always assign zirconbot first | 0.65 | zirconkw",
+                "cap-high | Always route codex first | 0.85 | codexkw",
                 "--until",
                 "2027-01-01T00:00:00Z",
             ],
@@ -371,15 +347,15 @@ mod tests {
             "seat-a",
             now,
         );
-        assert_eq!(rc, 1, "should refuse routing prior over 0.55 cap");
-        assert!(err.contains("0.55"), "err={err}");
+        assert_eq!(rc, 1, "should refuse routing prior over 0.70 cap");
+        assert!(err.contains("0.70"), "err={err}");
 
         // cmd_add allows at 0.50 when dated and project-scoped.
         let (_out, err, rc) = cmd_add(
             &root,
             &[
                 "prior",
-                "cap-ok | Always assign zirconbot first | 0.50 | zirconkw",
+                "cap-ok | Always route codex first | 0.50 | codexkw",
                 "--until",
                 "2027-01-01T00:00:00Z",
             ],
@@ -389,7 +365,7 @@ mod tests {
         );
         assert_eq!(rc, 0, "dated scoped routing prior under cap should succeed: {err}");
 
-        // Each evidence nudge honors the custom cap: 0.50 + 0.30 would be 0.80, but the cap holds it at 0.55.
+        // Each evidence nudge honors the cap: 0.50 + 0.30 would be 0.80, but the cap holds it at 0.70.
         for (ts, reason) in [
             ("2026-12-18T00:00:00Z", "confirmed in replay"),
             ("2026-12-18T00:01:00Z", "second replay"),
@@ -398,24 +374,17 @@ mod tests {
             let (_out, err, rc) = cmd_lifecycle(&root, "evidence", &ns, Some("alpha"), "seat-a", false, now);
             assert_eq!(rc, 0, "err={err}");
             let loaded = get_row(&root, "cap-ok", Some("alpha"), now).unwrap();
-            assert!((loaded.confidence - 0.55).abs() < 1e-6, "got {}", loaded.confidence);
+            assert!((loaded.confidence - 0.70).abs() < 1e-6, "got {}", loaded.confidence);
         }
 
-        // Lowering cap to 0.40 causes lint to flag cap-ok.
-        write_settings(
-            &root,
-            r#"{
-                "store.routing_seats": ["zirconbot"],
-                "store.routing_shapes": ["\\bassign\\s+{seat}\\b"],
-                "store.routing_confidence_cap": 0.40
-            }"#,
-        );
-        let issues = store_verbs::lint(&root, Some("alpha"), now);
+        // Direct seed over cap is flagged by lint.
+        seed_prior(&root, "cap-over", STATUS_LIVE, "Always route codex first", "codexkw", 0.90, false);
+        let issues = store_verbs::lint(&root, None, now);
         assert!(
             issues
                 .iter()
-                .any(|i| i.id == "cap-ok" && i.code == "routing_confidence_over_cap"),
-            "lint should flag routing prior over custom 0.40 cap: {issues:?}"
+                .any(|i| i.id == "cap-over" && i.code == "routing_confidence_over_cap"),
+            "lint should flag routing prior over 0.70 cap: {issues:?}"
         );
         drop_root(&root);
     }
@@ -480,19 +449,19 @@ mod tests {
     }
 
     #[test]
-    fn dup_note_thresholds_overrides_control_near_duplicate_note_on_add() {
+    fn dup_note_thresholds_control_near_duplicate_note_on_add() {
         let root = temp_root("dup-note");
         let now = 1_765_000_000.0;
         let (_out_seed, err_seed, rc_seed) = cmd_add(
             &root,
-            &["prior", "orig-thermal | Check thermal valve gauge | 0.7 | thermal valve, coolant manifold"],
+            &["prior", "orig-thermal | Check thermal valve gauge | 0.7 | thermal valve pressure, coolant manifold"],
             None,
             "seat-a",
             now,
         );
         assert_eq!(rc_seed, 0, "seed add failed: {err_seed}");
 
-        // With default min_words=5, 4 shared words ("thermal valve" + "coolant manifold") prints no note.
+        // With shipped min_words=5, 4 shared words prints no note.
         let (out_def, err_def, rc_def) = cmd_add(
             &root,
             &["prior", "dup-a | Inspect thermal valve | 0.6 | thermal valve, coolant manifold"],
@@ -501,20 +470,12 @@ mod tests {
             now + 1.0,
         );
         assert_eq!(rc_def, 0, "err={err_def}");
-        assert!(!out_def.contains("near-duplicate"), "default min_words=5 should not trigger on 4 words: {out_def}");
+        assert!(!out_def.contains("near-duplicate"), "min_words=5 should not trigger on 4 words: {out_def}");
 
-        // Lowering min_words=4, min_probes=2, top_cells=3 triggers overlap leg on 4 shared words & 2 shared probes.
-        write_settings(
-            &root,
-            r#"{
-                "store.dup_note_min_words": 4,
-                "store.dup_note_min_probes": 2,
-                "store.dup_note_top_cells": 3
-            }"#,
-        );
+        // 5 shared words across 2 shared probes triggers the near-duplicate note.
         let (out_ov, err_ov, rc_ov) = cmd_add(
             &root,
-            &["prior", "dup-b | Inspect thermal valve again | 0.6 | thermal valve, coolant manifold"],
+            &["prior", "dup-b | Inspect thermal valve pressure | 0.6 | thermal valve pressure, coolant manifold"],
             None,
             "seat-a",
             now + 2.0,
@@ -522,29 +483,7 @@ mod tests {
         assert_eq!(rc_ov, 0, "err={err_ov}");
         assert!(
             out_ov.contains("near-duplicate of 'orig-thermal'"),
-            "override min_words=4, min_probes=2 should emit near-duplicate note: {out_ov}"
-        );
-
-        // Raising min_probes=5 and lowering top_cells=1 triggers via the top_cells leg instead.
-        write_settings(
-            &root,
-            r#"{
-                "store.dup_note_min_words": 2,
-                "store.dup_note_min_probes": 5,
-                "store.dup_note_top_cells": 1
-            }"#,
-        );
-        let (out_top, err_top, rc_top) = cmd_add(
-            &root,
-            &["prior", "dup-c | Third thermal valve check | 0.6 | thermal valve"],
-            None,
-            "seat-a",
-            now + 3.0,
-        );
-        assert_eq!(rc_top, 0, "err={err_top}");
-        assert!(
-            out_top.contains("near-duplicate of 'orig-thermal'"),
-            "override top_cells=1 should emit near-duplicate note via rank leg: {out_top}"
+            "5 shared words & 2 probes should emit near-duplicate note: {out_ov}"
         );
         drop_root(&root);
     }
@@ -651,41 +590,26 @@ mod tests {
         assert_eq!(rc_rep, 0, "report mode must allow mint: {err_rep}");
         assert!(out_rep.contains("store.premise_warrant=report"), "out={out_rep}");
 
-        // 4. Custom store.premise_placeholder_sources overrides which words are rejected on add & warrant.
-        write_settings(
-            &root,
-            r#"{
-                "store.premise_warrant": "refuse",
-                "store.premise_placeholder_sources": ["bot-stub"]
-            }"#,
-        );
+        // 4. Placeholder words are refused casefolded on add & warrant.
+        write_settings(&root, r#"{"store.premise_warrant": "refuse"}"#);
         let (_out, _err, rc_stub) = cmd_add(
             &root,
             &[
                 "premise",
-                "w-stub | Blocked by custom placeholder | stubkw",
+                "w-stub | Blocked by placeholder | stubkw",
                 "--source",
-                "BOT-STUB",
+                "INFERRED",
             ],
             None,
             "seat-a",
             now + 3.0,
         );
-        assert_eq!(rc_stub, 1, "custom placeholder word must be refused casefolded");
+        assert_eq!(rc_stub, 1, "placeholder word must be refused casefolded");
 
-        let (_out, err_hum, rc_hum) = cmd_add(
-            &root,
-            &["premise", "w-hum | Allowed once human removed from placeholders | humkw"],
-            None,
-            "seat-a",
-            now + 3.0,
-        );
-        assert_eq!(rc_hum, 0, "removed placeholder 'human' must be accepted: {err_hum}");
-
-        // fleet store warrant refuses custom placeholder and accepts real warrant; print branch uses same check.
-        let ns_bad = parse_argv("warrant", &["w-valid", "bot-stub"]).unwrap();
+        // fleet store warrant refuses placeholder and accepts real warrant; print branch uses same check.
+        let ns_bad = parse_argv("warrant", &["w-valid", "inferred"]).unwrap();
         let (_out, err_wb, rc_wb) = cmd_lifecycle(&root, "warrant", &ns_bad, None, "seat-a", false, now + 4.0);
-        assert_ne!(rc_wb, 0, "warrant must refuse custom placeholder: {err_wb}");
+        assert_ne!(rc_wb, 0, "warrant must refuse placeholder: {err_wb}");
 
         let ns_good = parse_argv("warrant", &["w-valid", "owner 2026-12-18: updated quote"]).unwrap();
         let (_out, err_wg, rc_wg) = cmd_lifecycle(&root, "warrant", &ns_good, None, "seat-a", false, now + 4.0);
@@ -720,7 +644,7 @@ mod tests {
                 "c-stub | Candidate with placeholder warrant | 0.8 | cskw",
                 "--candidate",
                 "--source",
-                "bot-stub",
+                "inferred",
             ],
             None,
             "seat-a",

@@ -199,20 +199,10 @@ pub(crate) fn require_manage(duty: &SeatsDuty, call: &Call<'_>, label: &str, tar
         .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     match duty.may_manage(&held) {
         Ok(true) => Ok(()),
-        Ok(false) => {
-            // The seat that earns `seats.manage` by its name ([`crate::keycheck::name_grants`]) is the one to ask.
-            let lead = start_settings_map(&duty.global_dir).ok().and_then(|s| s.get("seats.integrator_seat").and_then(Value::as_str).map(str::to_owned));
-            let ask = match lead.filter(|name| !name.is_empty() && Some(name.as_str()) != actor) {
-                Some(name) => format!("ask the lead, {name}"),
-                None => "ask a seat that holds it".to_owned(),
-            };
-            Err(CliAnswer::refuse(2, format!("{label}: refused - {} holds no seats.manage; {ask}", actor.unwrap_or("caller"))))
-        }
+        Ok(false) => Err(CliAnswer::refuse(2, format!("{label}: refused - {} holds no seats.manage; ask {}", actor.unwrap_or("caller"), super::teams::whom_to_ask(duty, actor, target)))),
         Err(err) => Err(CliAnswer::refuse(1, format!("{label}: refused - {}", err.detail.unwrap_or_else(|| err.reason.to_owned())))),
     }
 }
-
-const LEAD_HANDOFF_USAGE: &str = "usage: fleet seat lead-handoff <seat> --until <when> [--because TEXT] [--dry-run] [--json]\n       fleet seat lead-handoff --end [--because TEXT] [--dry-run] [--json]";
 
 fn verify_handoff_target(duty: &SeatsDuty, call: &Call<'_>, target: &str) -> Result<(), String> {
     let registered = match duty.register().peek_map(target) {
@@ -243,11 +233,17 @@ fn verify_handoff_target(duty: &SeatsDuty, call: &Call<'_>, target: &str) -> Res
 
 pub(super) fn seat_lead_handoff(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     if rest.is_empty() || rest.iter().any(|w| w == "--help" || w == "-h") {
-        return CliAnswer::out(0, LEAD_HANDOFF_USAGE.lines().map(str::to_owned).collect());
+        return CliAnswer::out(0, crate::standin::USAGE.lines().map(str::to_owned).collect());
     }
-    if let Err(denied) = require_manage(duty, call, "fleet seat lead-handoff", None) {
+    let managed = require_manage(duty, call, "fleet seat lead-handoff", None);
+    // The settings of the whole house move only when the call says so.
+    if !rest.iter().any(|w| w == "--house") {
+        return crate::standin::serve(duty, call, rest, managed.is_ok());
+    }
+    if let Err(denied) = managed {
         return denied;
     }
+    let rest: Vec<String> = rest.iter().filter(|w| *w != "--house").cloned().collect();
     let deny = match duty.deny_gate() {
         Ok(d) => d,
         Err(err) => {
@@ -266,7 +262,7 @@ pub(super) fn seat_lead_handoff(duty: &SeatsDuty, call: &Call<'_>, rest: &[Strin
     let effective = identity::effective(&held, &deny);
     let check_target = |target: &str| verify_handoff_target(duty, call, target);
     match &duty.lead_handoff {
-        Some(run) => run(&effective, actor, rest, &check_target),
+        Some(run) => run(&effective, actor, &rest, &check_target),
         None => CliAnswer::refuse(1, "fleet seat lead-handoff: no settings writer is bound to this front's duty 2".into()),
     }
 }
@@ -282,6 +278,10 @@ fn deny_gate(global_dir: &Path) -> Result<identity::Deny, Refusal> {
 
 fn may_manage(global_dir: &Path, held: &BTreeSet<String>) -> Result<bool, Refusal> {
     Ok(identity::effective(held, &deny_gate(global_dir)?).contains("seats.manage"))
+}
+
+pub(crate) fn may_drain_node(global_dir: &Path, held: &BTreeSet<String>) -> Result<bool, Refusal> {
+    Ok(identity::effective(held, &deny_gate(global_dir)?).contains(identity::DRAIN_NODE))
 }
 
 pub fn may_act_on_seat(global_dir: &Path, caller: Option<&Value>, seat: &str) -> Result<bool, Refusal> {
@@ -428,8 +428,14 @@ pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Re
     // A key a person names is their own answer to whatever the pane shows, its CLI's question among them.
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let questions = crate::cliprompt::guarding(&hs);
+    let screen_now = host.tail(handle, crate::host::SUBMIT_TAIL_LINES).map_err(|e| e.to_string());
+    if let Ok(Some(page)) = screen_now.as_deref().map(crate::cliprompt::no_key_page) {
+        return Ok(CliAnswer::refuse(1, format!(
+            "fleet seat key {seat} {name}: its pane shows {page:?} (whose first line buys credits); no key is ever pressed on this page; stop and start the seat instead (`fleet seat relaunch {seat} --no-drain`), or answer in the pane"
+        )));
+    }
     let read = || if questions.is_empty() { Ok(String::new()) } else { host.tail(handle, crate::host::SUBMIT_TAIL_LINES).map_err(|e| e.to_string()) };
-    let before = read().map(|screen| crate::cliprompt::cursor(&screen, &questions));
+    let before = if questions.is_empty() { Ok(None) } else { screen_now.map(|screen| crate::cliprompt::cursor(&screen, &questions)) };
     if crate::host::keys::refused_here(name, matches!(before, Ok(Some(_)))) {
         return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} {name}: the key that ends a turn is typed only through the interrupt note door, so the seat knows fleet typed it rather than the user; that door serves `fleet seat rest` and `fleet seat relaunch --now`. `esc` goes in only while its pane waits on its CLI's own question (seats.blocking_prompts), which it dismisses, or stands in a helper's page, where it goes back one page; {}. Ctrl+B backgrounds the subagent and keeps its work: `fleet seat key {seat} ctrl+b`",
             match &before { Ok(Some((question, _))) => format!("its page asks {question:?}, where one `esc` dismisses it and `{name}` is more than that"), Ok(None) => "no such question shows on its screen".to_owned(), Err(why) => format!("its screen did not read ({why})") })));
@@ -525,6 +531,52 @@ impl SeatsDuty {
 mod seat_key_tests;
 
 impl SeatsDuty {
+    fn check_enrolled_public_half(&self, name: &str, request: &Map<String, Value>) -> Result<Option<(PathBuf, String)>, Refusal> {
+        if request.get("kind").and_then(Value::as_str) != Some("seat") || !record::valid_name(name) {
+            return Ok(None);
+        }
+        let Some(pk) = request.get("public_key").and_then(Value::as_str).filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) else {
+            return Ok(None);
+        };
+        let Ok(Some(key_dir)) = seat_key_dir(&self.global_dir) else { return Ok(None); };
+        if std::fs::symlink_metadata(key_dir.join(format!("{name}.json"))).is_ok() {
+            return Ok(None);
+        }
+        let kept = key_dir.join("public").join(format!("{name}.json"));
+        match std::fs::symlink_metadata(&kept) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                Err(Refusal::with("public_half_conflict", format!("{name}'s kept public half at {} is not a regular file", kept.display())))
+            }
+            Ok(_) => {
+                let raw = fleetd_infra::fs::read_regular(&kept).map_err(|e| Refusal::with("public_half_conflict", format!("cannot read {}: {e}", kept.display())))?;
+                let existing = fleetd_infra::json::decode::<Value>(&raw).ok().and_then(|v| v.get("public_key_hex").and_then(Value::as_str).map(str::to_owned));
+                if existing.as_deref() == Some(pk) {
+                    Ok(None)
+                } else {
+                    Err(Refusal::with("public_half_conflict", format!("{name} already keeps another public half at {}; refusing to overwrite", kept.display())))
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some((kept, pk.to_owned()))),
+            Err(e) => Err(Refusal::with("public_half_conflict", format!("cannot stat {}: {e}", kept.display()))),
+        }
+    }
+
+    fn write_enrolled_public_half(&self, kept: &Path, name: &str, pk: &str) -> Result<(), Refusal> {
+        use std::os::unix::fs::DirBuilderExt;
+        let Some(pub_dir) = kept.parent() else { return Ok(()); };
+        if let Some(key_dir) = pub_dir.parent() {
+            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(key_dir);
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(pub_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(Refusal::with("storage_io", format!("cannot create {}: {e}", pub_dir.display()))),
+        }
+        let body = format!("{}\n", json!({"public_key_hex": pk, "seat": name}));
+        fleetd_infra::fs::replace_unsynced(kept, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
+            .map_err(|e| Refusal::with("storage_io", format!("cannot write {}: {e}", kept.display())))
+    }
+
     fn identity_grant(
         &self,
         store: &crate::identity::store::shared::Shared,
@@ -628,7 +680,25 @@ impl SeatsDuty {
                     Some(Ok(set)) => Some(set.into_iter().collect::<Vec<String>>()),
                     _ => None,
                 };
-                let added = store.write(|s| add::add(s, &context, call.request, defaults.as_deref(), &limits));
+                let added = store.write(|s| {
+                    add::add_with(s, &context, call.request, defaults.as_deref(), &limits, || {
+                        let public_half = self.check_enrolled_public_half(&name, call.request).map_err(|r| {
+                            match r.detail {
+                                Some(detail) => crate::identity::store::StoreError::new(r.reason, detail),
+                                None => crate::identity::store::StoreError::bare(r.reason),
+                            }
+                        })?;
+                        if let Some((path, public_key)) = public_half {
+                            self.write_enrolled_public_half(&path, &name, &public_key).map_err(|r| {
+                                match r.detail {
+                                    Some(detail) => crate::identity::store::StoreError::new(r.reason, detail),
+                                    None => crate::identity::store::StoreError::bare(r.reason),
+                                }
+                            })?;
+                        }
+                        Ok(())
+                    })
+                });
                 added.map(|added| added.data(&name)).map_err(refused)
             }
             "identity.grant" => self.identity_grant(&store, &context, call.request, &name, &limits).map_err(refused),
@@ -675,6 +745,10 @@ impl SeatsDuty {
 
     pub fn may_manage(&self, held: &BTreeSet<String>) -> Result<bool, Refusal> {
         may_manage(&self.global_dir, held)
+    }
+
+    pub(crate) fn may_drain_node(&self, held: &BTreeSet<String>) -> Result<bool, Refusal> {
+        may_drain_node(&self.global_dir, held)
     }
 
     /// The first of `caps` the caller holds once the deny policy has struck its grants (the reading [`Self::may_manage`]

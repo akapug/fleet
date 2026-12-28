@@ -209,11 +209,11 @@ impl<P: Pass + 'static> Worker<P> {
         }
         let (pass, running, last, name) = (Arc::clone(&self.pass), Arc::clone(&self.since), Arc::clone(&self.last), self.name);
         std::thread::Builder::new().name(name.into()).spawn(move || {
-            let (answer, spent) = Spent::of(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (answer, spent) = fleetd_infra::dutyio::fold(name, || Spent::of(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut pass = hold(&pass);
                 let out = pass.tick(now);
                 (out, pass.why())
-            })));
+            }))));
             let (out, why) = answer.unwrap_or_else(|_| (Vec::new(), Some(format!("the {name} worker panicked"))));
             *hold(&last) = Some(Answer { out, why, spent });
             *hold(&running) = None;
@@ -328,7 +328,6 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<cr
     crate::relaunchwatch::mount_unified_projection(bones, duty.fleet_global().to_path_buf(), duty.seat_register().records_dir().to_path_buf())
         .map_err(|e| format!("duty 2 relaunch-watch: {e}"))?;
     crate::facemirror::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 face-mirror: {e}"))?;
-    crate::seatvalue::mount(bones, duty.fleet_global(), seams.lands.clone()).map_err(|e| format!("duty 2 seat-value: {e}"))?;
     crate::moodsub::mount_with_doors(bones, duty.fleet_global(), duty.state_root(), duty.chat_dir(), seams, mood).map_err(|e| format!("duty 2 mood: {e}"))
 }
 
@@ -426,7 +425,7 @@ mod worker_tests {
         let worker = row.split_once("worker (off the clock) ").map(|(_, w)| w).unwrap_or_else(|| panic!("the worker's cost is not shown: {row}"));
         #[cfg(target_os = "linux")]
         {
-            let mb: f64 = worker.split_once("read ").and_then(|(_, r)| r.split_once("MB")).and_then(|(n, _)| n.parse().ok()).unwrap_or_else(|| panic!("{row}"));
+            let mb: f64 = worker.split_once("rchar ").and_then(|(_, r)| r.split_once("MB")).and_then(|(n, _)| n.parse().ok()).unwrap_or_else(|| panic!("{row}"));
             assert!(mb >= 8.0, "the worker read {BYTES} bytes: {row}");
             assert!(clock_read.is_some_and(|r| r < BYTES as u64), "the worker's bytes were booked as the clock's: {clock_read:?}");
         }

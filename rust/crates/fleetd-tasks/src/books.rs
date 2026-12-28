@@ -164,21 +164,15 @@ fn saiddone_book(t: &Tasks, st: &Settings, args: &[String], at: f64) -> CliAnswe
     if args.iter().any(|a| a == "--plans" || a == "--plan") {
         return saiddone_plans_book(t, st, args);
     }
-    let vals = crate::resident::values(t.root());
-    let days = vals
-        .get("saiddone.window_days")
-        .and_then(Value::as_i64)
-        .unwrap_or(7)
-        .max(1);
-    let shown = vals
-        .get("saiddone.oldest_shown")
-        .and_then(Value::as_u64)
-        .unwrap_or(3) as usize;
-    let width = vals
-        .get("saiddone.sentence_chars")
-        .and_then(Value::as_u64)
-        .unwrap_or(140)
-        .max(1) as usize;
+    /// Days of said-done ledger history folded into `fleet q saiddone` (formerly `saiddone.window_days`).
+    const SAIDDONE_WINDOW_DAYS: i64 = 7;
+    /// Maximum oldest unstarted promises listed per seat (formerly `saiddone.oldest_shown`).
+    const SAIDDONE_OLDEST_SHOWN: usize = 3;
+    /// Maximum sentence characters shown per promise line (formerly `saiddone.sentence_chars`).
+    const SAIDDONE_SENTENCE_CHARS: usize = 220;
+    let days = SAIDDONE_WINDOW_DAYS;
+    let shown = SAIDDONE_OLDEST_SHOWN;
+    let width = SAIDDONE_SENTENCE_CHARS;
     let only = args
         .iter()
         .position(|a| a == "--seat")
@@ -476,8 +470,17 @@ pub fn fresh_acts(t: &Tasks, seat: &str, at: f64) -> Result<Vec<Value>, String> 
     Ok(open.map(|r| serde_json::json!({"id": r.id, "from": r.from})).collect())
 }
 
-fn acts_horizon_s(vals: &Map<String, Value>) -> f64 {
-    vals.get("bones.acts.horizon_hours").and_then(Value::as_f64).unwrap_or(72.0).max(0.1) * 3600.0
+/// Hours of chat history scanned when folding open `[ACT]` asks.
+const ACTS_HORIZON_HOURS: f64 = 72.0;
+/// Whether unlinked `[ACT]` chat asks are listed as open work.
+const ACTS_LISTED: bool = true;
+/// Historical cutoff timestamp before which chat asks are ignored.
+const ACTS_SINCE: &str = "2026-11-23T00:00:00Z";
+/// Maximum tail bytes scanned per chat room when reading asks.
+pub(crate) const ASKS_SCAN_TAIL_BYTES: u64 = 262_144;
+
+fn acts_horizon_s(_vals: &Map<String, Value>) -> f64 {
+    ACTS_HORIZON_HOURS * 3600.0
 }
 
 /// The commit and row ids a text names: words of 8 to 40 hex digits with a digit among them.
@@ -869,26 +872,13 @@ fn read_room_events_cached(
 
 /// The chat rooms' last `back_s` seconds folded into asks and their closes; Err names the room that did not read.
 fn acts_since(t: &Tasks, vals: &Map<String, Value>, at: f64, horizon_s: f64, back_s: f64) -> Result<ActsProjection, String> {
-    let listed = vals
-        .get("bones.acts.listed")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let listed = ACTS_LISTED;
     let evidence = vals
         .get("chat.ack_done_needs_evidence")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let since = vals
-        .get("bones.acts.since")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(crate::clock::parse_stamp)
-        .unwrap_or(0.0);
-    let tail_bytes = vals
-        .get("bones.asks.scan_tail_bytes")
-        .and_then(Value::as_f64)
-        .unwrap_or(262_144.0)
-        .max(1024.0) as u64;
+    let since = crate::clock::parse_stamp(ACTS_SINCE).unwrap_or(0.0);
+    let tail_bytes = ASKS_SCAN_TAIL_BYTES;
 
     let chat_settings = fleetd_chat::settings::Settings::new(t.root());
     let law = fleetd_chat::needs_act::Law::of(&chat_settings);

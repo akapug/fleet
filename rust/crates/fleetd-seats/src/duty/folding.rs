@@ -259,13 +259,9 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     if let Some((target, stamp)) = &placement {
         job["place"] = json!(true);
         job["place_dir"] = json!(target.project);
-        let cap = match crate::host::Settings::count(&settings, "compaction.fold_handoff_max_bytes") {
-            Ok(cap) if cap >= 0 => cap,
-            Ok(cap) => return CliAnswer::refuse(1, format!("fleet seat fold: compaction.fold_handoff_max_bytes is negative ({cap}); nothing ran")),
-            Err(e) => return CliAnswer::refuse(1, format!("fleet seat fold: {e}; nothing ran")),
-        };
+        const FOLD_HANDOFF_MAX_BYTES: u64 = 8_388_608;
         job["source_stamp"] = json!([stamp.dev, stamp.ino, stamp.size]);
-        job["handoff_cap"] = json!(cap);
+        job["handoff_cap"] = json!(FOLD_HANDOFF_MAX_BYTES);
         job["knobs"]["cv_exe"] = json!(cv_exe);
     }
     let (runner, seat_owned, job_limits, global) = (duty.fold_runner(), seat.clone(), limits.clone(), duty.global_dir.clone());
@@ -432,7 +428,8 @@ fn seat_carry(duty: &SeatsDuty, seat: &str, named: Option<String>, dry: bool, as
 #[allow(clippy::too_many_arguments)]
 fn switch_plan(seat: &str, old: &str, new: &str, running: &Result<Option<Vec<crate::foldswitch::Running>>, String>, resumes: bool, isolated: &[crate::foldswitch::LiveIsolated], answer: &Value, as_json: bool) -> CliAnswer {
     if let Some(why) = answer.get("why").and_then(Value::as_str) {
-        return CliAnswer::refuse(1, format!("fleet seat fold --switch: the fold: {why}; nothing was made"));
+        let (why, next) = child_why(seat, why, answer);
+        return CliAnswer::refuse(1, format!("fleet seat fold --switch: the fold: {why}; nothing was made{next}"));
     }
     let plan = crate::foldswitch::plan(seat, old, new, running, resumes, isolated, answer.get("report"));
     if as_json {
@@ -560,8 +557,8 @@ fn placement_target(record: &Map<String, Value>, home: &str, session: &str) -> R
 fn fold_placed(global: &Path, seat: &str, target: &crate::foldresume::Target, stamp: &crate::foldresume::Stamp, work: &Path, answer: &Value, as_json: bool) -> CliAnswer {
     let kept = if work.is_dir() { format!(" (work files: {})", work.display()) } else { String::new() };
     if let Some(why) = answer.get("why").and_then(Value::as_str) {
-        let over = if answer.get("over_bound").is_some() { "REFUSED - over its bound: " } else { "" };
-        return CliAnswer::refuse(1, format!("fleet seat fold: {over}{why}; no fold was certified or sent{kept}"));
+        let (why, next) = child_why(seat, why, answer);
+        return CliAnswer::refuse(1, format!("fleet seat fold: {why}; no fold was certified or sent{kept}{next}"));
     }
     let Some(report) = answer.get("report").filter(|r| r.is_object()) else {
         return CliAnswer::refuse(1, format!("fleet seat fold: the fold's child answered no report: {answer}; no fold was certified or sent{kept}"));
@@ -617,13 +614,30 @@ fn audit_lines(audit: Option<&Value>) -> Vec<String> {
     out
 }
 
+/// The child's refusal in the caller's words, and what follows the sentence saying nothing came of it.
+fn child_why(seat: &str, why: &str, answer: &Value) -> (String, String) {
+    let Some(over) = answer.get("over_bound") else { return (why.to_owned(), String::new()) };
+    let n = |k: &str| over.get(k).and_then(Value::as_i64).unwrap_or(0);
+    let parts: Vec<String> = over["fill"].as_array().into_iter().flatten()
+        .map(|p| format!("{} {} tokens ({} records)", p[0].as_str().unwrap_or("?"), p[1], p[2]))
+        .collect();
+    let (size, bound) = (n("harness_size"), n("bound"));
+    (
+        format!(
+            "REFUSED - over its bound: the folded conversation would still read as {size} tokens, {} over the bound of {bound}. \
+             The words kept whole are {} of them. Largest parts: {}",
+            size - bound, n("protected_tokens"), parts.join(", ")
+        ),
+        format!(". Next: fleet seat relaunch {seat} --fresh --now \"WHY\" (the old conversation stays saved)"),
+    )
+}
+
+/// The dry run's answer from the child's: its report (`{report: {records, written}}`), or its refusal ([`child_why`]).
 fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, answer: &Value, as_json: bool) -> CliAnswer {
-    let why = answer.get("why").and_then(Value::as_str);
-    if let (Some(why), Some(_)) = (why, answer.get("over_bound")) {
-        return CliAnswer::refuse(1, format!("fleet seat fold: REFUSED - over its bound: {why}; nothing was made"));
-    }
-    if let Some(why) = why {
-        return CliAnswer::refuse(1, format!("fleet seat fold: {why}"));
+    if let Some(why) = answer.get("why").and_then(Value::as_str) {
+        let (why, next) = child_why(seat, why, answer);
+        let made = if next.is_empty() { "" } else { "; nothing was made" };
+        return CliAnswer::refuse(1, format!("fleet seat fold: {why}{made}{next}"));
     }
     let Some(written) = answer.pointer("/report/written").and_then(Value::as_array) else {
         return CliAnswer::refuse(1, format!("fleet seat fold: the fold's child answered no report: {answer}"));
@@ -792,8 +806,8 @@ impl crate::foldresume::Verbs for FoldVerbs<'_> {
         let bound = |key: &str| crate::host::Settings::number(&self.settings, key).ok();
         let record = Map::from_iter([("config_home".to_owned(), json!(config_home))]);
         let tail = bound("seats.transcript_tail_bytes")? as u64;
-        let working = bound(crate::working::WORKING_WRITE_S).unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S);
-        let (word, _) = crate::gather::session_hook_turn(&self.duty.global_dir, session, self.now(), &record, bound("seats.idle_owing_s")?, bound("seats.hook_recent_s")?, tail, working);
+        let working = crate::working::WORKING_WRITE_DEFAULT_S;
+        let (word, _) = crate::gather::session_hook_turn(&self.duty.global_dir, session, self.now(), &record, bound("seats.idle_owing_s")?, bound("seats.hook_recent_s")?, bound("seats.turn_stall_s")?, tail, working);
         word.map(str::to_owned)
     }
     fn host(&self, name: &str) -> Result<Box<dyn crate::host::PaneHost + '_>, crate::host::HostError> { (self.hosts)(name) }

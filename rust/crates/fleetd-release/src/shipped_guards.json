@@ -1,0 +1,665 @@
+{
+  "sampled_on": "2026-12-27",
+  "gone": [
+    "hook-answer",
+    "edit-checks/kept-client-source",
+    "edit-checks/test-presence",
+    "stop-mood",
+    "ledger_rows"
+  ],
+  "guards": [
+    {
+      "id": "hub-cost",
+      "purpose": "Stops heavy commands on the shared computer",
+      "lost": "one heavy command can slow the computer for every agent",
+      "sampled": {
+        "wrong": 9,
+        "of": 25
+      },
+      "example": "a command that read two small files was taken for a heavy search"
+    },
+    {
+      "id": "stop-clean/stop-beacon",
+      "purpose": "Makes an agent set a wake-up before it stops",
+      "lost": "an agent can stop and never wake again"
+    },
+    {
+      "id": "credential-read",
+      "purpose": "Stops agents printing passwords and keys into chat",
+      "lost": "a password or key can end up in a chat record",
+      "sampled": {
+        "wrong": 11,
+        "of": 25
+      },
+      "example": "a list of setting names, without any value"
+    },
+    {
+      "id": "file-write/destructive-git",
+      "purpose": "Stops git commands that throw away unsaved work",
+      "lost": "unsaved work of another agent can be thrown away",
+      "sampled": {
+        "wrong": 9,
+        "of": 25
+      },
+      "example": "a fresh copy with nothing unsaved in it was set back"
+    },
+    {
+      "id": "shared-checkout",
+      "purpose": "Stops one agent overwriting another agent's files",
+      "lost": "one agent can overwrite what another is writing",
+      "sampled": {
+        "wrong": 3,
+        "of": 25
+      },
+      "example": "only bringing the shared copy up to date was refused"
+    },
+    {
+      "id": "stop-clean/stop-inbox",
+      "purpose": "Makes an agent read its messages before stopping",
+      "lost": "your messages can sit unread"
+    },
+    {
+      "id": "row-guard",
+      "purpose": "Stops a new helper on a finished or taken job",
+      "lost": "helpers can repeat or collide with other work"
+    },
+    {
+      "id": "subagent-cap",
+      "purpose": "Limits how many helpers one agent starts",
+      "lost": "one agent can start many helpers and spend much"
+    },
+    {
+      "id": "class-brief",
+      "purpose": "Makes a helper's instructions say what and why",
+      "lost": "helpers can start with vague instructions"
+    },
+    {
+      "id": "public-push",
+      "purpose": "Stops anything being published to the public",
+      "lost": "private work, a key or a name can become public and can not be taken back"
+    },
+    {
+      "id": "class-brief/prior-art",
+      "purpose": "Asks a helper brief: was this already built?",
+      "lost": "the same thing can be built twice"
+    },
+    {
+      "id": "capacity-note/stack-hold",
+      "purpose": "Holds new work while a lower layer is broken",
+      "lost": "new work can pile on top of something broken"
+    },
+    {
+      "id": "owing-stop",
+      "purpose": "Stops an agent with waiting work from just stopping",
+      "lost": "work can sit while the agent goes quiet"
+    },
+    {
+      "id": "file-write/protected-write",
+      "purpose": "Stops edits to guard files and system files",
+      "lost": "an agent can change the guards and system files"
+    },
+    {
+      "id": "file-write/hub-kept",
+      "purpose": "Keeps fleet's settings, releases and start-up files",
+      "lost": "an agent could change what guards it",
+      "fixed": true
+    },
+    {
+      "id": "class-brief/prior-art-history",
+      "purpose": "Asks a helper brief: was this tried before?",
+      "lost": "an old failed try can be repeated"
+    },
+    {
+      "id": "file-write/home-write",
+      "purpose": "Stops writing loose files into your home folder",
+      "lost": "your home folder can fill with agent files"
+    },
+    {
+      "id": "stop-quiet",
+      "purpose": "Stops ending a helper that has unsaved work",
+      "lost": "a helper's unsaved work can be lost"
+    },
+    {
+      "id": "force-push",
+      "purpose": "Stops rewriting the shared main history",
+      "lost": "other people's work can vanish from history"
+    },
+    {
+      "id": "nested-spawn",
+      "purpose": "Stops helpers from starting their own helpers",
+      "lost": "helpers can multiply and spend much"
+    },
+    {
+      "id": "stop-clean/stop-reply",
+      "purpose": "Checks the last reply for known bad habits",
+      "lost": "replies can end with the known bad habits"
+    },
+    {
+      "id": "file-write/shared-write",
+      "purpose": "Stops writing in the shared main copy",
+      "lost": "the copy everyone builds from can be changed"
+    },
+    {
+      "id": "file-write",
+      "purpose": "Stops writing or deleting protected files",
+      "lost": "protected files can be changed or deleted",
+      "sampled": {
+        "wrong": 12,
+        "of": 25,
+        "note": "all file guards together"
+      },
+      "example": "a throwaway test folder in the scratch space"
+    },
+    {
+      "id": "memory-stamp",
+      "purpose": "Makes memory notes carry an end date and check",
+      "lost": "old notes can be trusted forever"
+    },
+    {
+      "id": "public-push/no-such-remote",
+      "purpose": "Refuses a push to an unknown address",
+      "lost": "a push can go to an address nobody knows"
+    },
+    {
+      "id": "class-brief/angles",
+      "purpose": "Asks a helper brief: which other sources were checked?",
+      "lost": "helpers can skip other sources"
+    },
+    {
+      "id": "hub-load-guard",
+      "purpose": "Makes claims about computer load come with a reading",
+      "lost": "an agent can guess about load"
+    },
+    {
+      "id": "stash-lane",
+      "purpose": "Stops taking another agent's set-aside changes",
+      "lost": "set-aside work can be taken or lost"
+    },
+    {
+      "id": "pkill-pattern",
+      "purpose": "Stops commands that would end too many programs",
+      "lost": "one command can end many running programs"
+    },
+    {
+      "id": "file-write/destructive-path",
+      "purpose": "Stops deleting a whole home, project or record folder",
+      "lost": "whole folders can be deleted for good"
+    },
+    {
+      "id": "restart-door",
+      "purpose": "Holds new helpers while an agent restarts",
+      "lost": "a helper can be lost in a restart"
+    },
+    {
+      "id": "fable-spawn",
+      "purpose": "Stops starting the most expensive model",
+      "lost": "the most expensive model can be used freely"
+    },
+    {
+      "id": "owner-door",
+      "purpose": "Stops agents using the door only you may use",
+      "lost": "an agent can press what only you may press"
+    },
+    {
+      "id": "actions",
+      "purpose": "Stops running paid GitHub jobs",
+      "lost": "paid jobs can run and cost money"
+    },
+    {
+      "id": "chat-own-call",
+      "purpose": "Stops an agent faking who sent a message",
+      "lost": "a message can pretend to be from someone else"
+    },
+    {
+      "id": "max-command-chars",
+      "purpose": "Refuses a command too long to check",
+      "lost": "an unreadably long command skips safety checks"
+    },
+    {
+      "id": "sidechain-beacon",
+      "purpose": "Stops helpers taking over the parent's wake-up",
+      "lost": "a helper can replace its parent's wake-up"
+    },
+    {
+      "id": "file-write/instruction-bloat",
+      "purpose": "Keeps the instruction files short",
+      "lost": "instruction files can grow without limit"
+    },
+    {
+      "id": "subagent-cap/agy-helper-list",
+      "purpose": "One agent type may not list its helpers",
+      "lost": "that agent type can spend a lot listing helpers"
+    },
+    {
+      "id": "chat-hold",
+      "purpose": "A reviewer who says stop must give the fix",
+      "lost": "a reviewer can block work and offer nothing"
+    },
+    {
+      "id": "pane-typing",
+      "purpose": "Stops typing over text in an agent's window",
+      "lost": "an agent can type over what you were writing"
+    },
+    {
+      "id": "stop-clean",
+      "purpose": "Holds an agent with unread messages or no wake-up",
+      "lost": "agents can stop with mail unread and no wake-up"
+    },
+    {
+      "id": "class-brief/brief-description",
+      "purpose": "A helper needs a short description of its job",
+      "lost": "helpers can start with no description"
+    },
+    {
+      "id": "class-brief/brief-prompt",
+      "purpose": "A helper needs written instructions",
+      "lost": "helpers can start with no instructions"
+    },
+    {
+      "id": "legacy-fence",
+      "purpose": "Keeps agents off the retired release system",
+      "lost": "an agent can touch the old release system"
+    },
+    {
+      "id": "image-read",
+      "purpose": "Text-only models may not open pictures",
+      "lost": "a text-only model can break on pictures"
+    },
+    {
+      "id": "post-guard",
+      "purpose": "Applies your own rules on what gets posted",
+      "lost": "your posting rules are not applied"
+    },
+    {
+      "id": "spawn-wip",
+      "purpose": "Warns of unfinished work before new work starts",
+      "lost": "new work can start over unfinished work"
+    },
+    {
+      "id": "cut-text",
+      "purpose": "Refuses text that a tool cut in the middle",
+      "lost": "cut-off text can be saved as if whole"
+    },
+    {
+      "id": "unread-write",
+      "purpose": "Refuses a file write fleet could not read",
+      "lost": "a write can go through unchecked"
+    },
+    {
+      "id": "identity",
+      "purpose": "A saved change must carry an allowed author name",
+      "lost": "changes can be saved under the wrong name"
+    },
+    {
+      "id": "never-track",
+      "purpose": "Stops private material entering the project history",
+      "lost": "private files can enter history for good"
+    },
+    {
+      "id": "secret",
+      "purpose": "Stops saving a key or password into history",
+      "lost": "a key or password can become public and can not be taken back"
+    },
+    {
+      "id": "conflict-marker",
+      "purpose": "Stops saving a half-finished merge",
+      "lost": "broken half-merged files can be saved"
+    },
+    {
+      "id": "hostpath",
+      "purpose": "Stops saving this computer's folder paths",
+      "lost": "folder paths of this computer can leak"
+    },
+    {
+      "id": "private-name",
+      "purpose": "Stops private names reaching public files",
+      "lost": "a private name can become public and can not be taken back"
+    },
+    {
+      "id": "extraction-carry",
+      "purpose": "Moved code must keep its earlier fixes",
+      "lost": "fixes can be lost when code moves"
+    },
+    {
+      "id": "commit-message",
+      "purpose": "A change note must be readable and stampable",
+      "lost": "changes can lose their record of origin"
+    },
+    {
+      "id": "lane-discipline",
+      "purpose": "Work must be done on its own branch",
+      "lost": "work can land on the wrong branch"
+    },
+    {
+      "id": "trailer",
+      "purpose": "Stops AI signature lines in saved changes",
+      "lost": "AI signature lines can appear in history"
+    },
+    {
+      "id": "change-note",
+      "purpose": "A change must carry its note",
+      "lost": "changes can arrive without an explanation"
+    },
+    {
+      "id": "help-companion",
+      "purpose": "A new command must update its help",
+      "lost": "commands can lack help text"
+    },
+    {
+      "id": "in-flight-gate",
+      "purpose": "No saving while its test run is going",
+      "lost": "untested work can be saved over its test run"
+    },
+    {
+      "id": "retired-word",
+      "purpose": "Stops retired words from coming back",
+      "lost": "old retired words can return"
+    },
+    {
+      "id": "hardcode",
+      "purpose": "Stops fixed values being written into code",
+      "lost": "values can be buried in code"
+    },
+    {
+      "id": "runner-manifest",
+      "purpose": "A new test runner must be declared",
+      "lost": "a runner can go unrecorded"
+    },
+    {
+      "id": "seam-declare",
+      "purpose": "A new joining point must be declared",
+      "lost": "new joins between parts can go unrecorded"
+    },
+    {
+      "id": "edit-checks",
+      "purpose": "A code check refused without naming which one",
+      "lost": "code can be saved that fails the checks"
+    },
+    {
+      "id": "edit-checks/product-names",
+      "purpose": "No internal nicknames in the product",
+      "lost": "nicknames can show in the product"
+    },
+    {
+      "id": "edit-checks/reach",
+      "purpose": "No code that nothing uses",
+      "lost": "unused code can pile up"
+    },
+    {
+      "id": "edit-checks/wallclock",
+      "purpose": "Tests must not depend on timing",
+      "lost": "tests can fail at random"
+    },
+    {
+      "id": "edit-checks/fail-open-reads",
+      "purpose": "A failed read must not pass silently",
+      "lost": "errors can be hidden as success"
+    },
+    {
+      "id": "edit-checks/danger-tests",
+      "purpose": "Tests must name the harm they guard against",
+      "lost": "tests can exist without a purpose"
+    },
+    {
+      "id": "edit-checks/leak",
+      "purpose": "No private data in public files",
+      "lost": "private data can reach public files"
+    },
+    {
+      "id": "edit-checks/outside-writers",
+      "purpose": "No writing to files outside fleet",
+      "lost": "fleet can change files it does not own"
+    },
+    {
+      "id": "edit-checks/infra-only",
+      "purpose": "Low-level code stays in one place",
+      "lost": "low-level code can spread and diverge"
+    },
+    {
+      "id": "edit-checks/kept-lists",
+      "purpose": "Kept lists must match the code",
+      "lost": "lists can go out of date"
+    },
+    {
+      "id": "edit-checks/export-private-names",
+      "purpose": "Public copies must not carry private names",
+      "lost": "private names can be published"
+    },
+    {
+      "id": "edit-checks/unwired-tests",
+      "purpose": "Every test must actually run",
+      "lost": "tests can sit there and never run"
+    },
+    {
+      "id": "edit-checks/test-globals",
+      "purpose": "Tests must not share hidden state",
+      "lost": "tests can break each other"
+    },
+    {
+      "id": "edit-checks/duration-secs-f64",
+      "purpose": "No time values that can crash the program",
+      "lost": "a bad time value can crash the program"
+    },
+    {
+      "id": "edit-checks/skip-vacuity",
+      "purpose": "A skipped test must say why",
+      "lost": "tests can be skipped quietly"
+    },
+    {
+      "id": "edit-checks/export-decides",
+      "purpose": "The public copy list must decide every file",
+      "lost": "a file can slip into or out of the public copy"
+    },
+    {
+      "id": "edit-checks/conflict-marker",
+      "purpose": "No half-finished merges in the code",
+      "lost": "half-merged files can get through"
+    },
+    {
+      "id": "edit-checks/rule-wall",
+      "purpose": "Rules must run within their time limit",
+      "lost": "a slow rule can stall agents"
+    },
+    {
+      "id": "edit-checks/decision-literals",
+      "purpose": "Decisions must not be written into code",
+      "lost": "choices can be buried in code",
+      "fixed": true
+    },
+    {
+      "id": "edit-checks/vendor-provenance",
+      "purpose": "Copied outside code must be recorded",
+      "lost": "borrowed code can lose its origin",
+      "fixed": true
+    },
+    {
+      "id": "edit-checks/plan-home",
+      "purpose": "Plans are kept in their place",
+      "lost": "plans can scatter"
+    },
+    {
+      "id": "edit-checks/test-size",
+      "purpose": "Tests stay small",
+      "lost": "tests can grow huge and slow"
+    },
+    {
+      "id": "edit-checks/state-census",
+      "purpose": "Stored data needs a reader and a writer",
+      "lost": "data can be stored and never used",
+      "fixed": true
+    },
+    {
+      "id": "edit-checks/stub-census",
+      "purpose": "No empty placeholder code",
+      "lost": "empty placeholders can ship",
+      "fixed": true
+    },
+    {
+      "id": "edit-checks/ledger-rows",
+      "purpose": "Record rows must be complete",
+      "lost": "record rows can be incomplete",
+      "fixed": true
+    },
+    {
+      "id": "edit-checks/refusal-ways",
+      "purpose": "Every refusal must say the way on",
+      "lost": "a refusal can leave an agent stuck",
+      "fixed": true
+    },
+    {
+      "id": "edit-checks/exitwalk",
+      "purpose": "Every guard must have a way out",
+      "lost": "a guard can have no way out",
+      "fixed": true
+    },
+    {
+      "id": "edit-checks/store-placement",
+      "purpose": "Data is stored in the right place",
+      "lost": "data can end up in the wrong place",
+      "fixed": true
+    },
+    {
+      "id": "edit-checks/settings-readers",
+      "purpose": "Every setting must be read by something",
+      "lost": "settings can do nothing"
+    },
+    {
+      "id": "edit-checks/default-off",
+      "purpose": "No feature ships switched off",
+      "lost": "features can ship off and be forgotten",
+      "fixed": true
+    },
+    {
+      "id": "push-checks",
+      "purpose": "Checks of the whole tree before it is sent",
+      "lost": "broken or private material can be sent"
+    },
+    {
+      "id": "push-checks/export-private-names",
+      "purpose": "Stops private names being sent to public places",
+      "lost": "a private name can become public and can not be taken back"
+    },
+    {
+      "id": "push-checks/leak",
+      "purpose": "Stops private data being sent out",
+      "lost": "a key or a private name can become public and can not be taken back"
+    },
+    {
+      "id": "lease-fence",
+      "purpose": "Stops sending over another agent's work",
+      "lost": "another agent's work can be overwritten"
+    },
+    {
+      "id": "shared-history",
+      "purpose": "Stops sending unrelated or private history",
+      "lost": "private history can be sent out"
+    },
+    {
+      "id": "push-land",
+      "purpose": "Stops a send that undoes newer work",
+      "lost": "newer work can be undone"
+    },
+    {
+      "id": "push-tests",
+      "purpose": "Tests must pass before work is sent",
+      "lost": "broken code can reach the shared copy"
+    },
+    {
+      "id": "authorship",
+      "purpose": "Refuses wrongly signed changes at landing",
+      "lost": "wrong authors can reach the shared copy"
+    },
+    {
+      "id": "lane-base",
+      "purpose": "A branch must start from the right place",
+      "lost": "work can start from the wrong base"
+    },
+    {
+      "id": "public-trailers",
+      "purpose": "Public changes may carry no private lines",
+      "lost": "private lines can reach public history"
+    },
+    {
+      "id": "file-write/owner-posture",
+      "purpose": "Holds file writes while you set a posture",
+      "lost": "agents write while you asked them to hold"
+    },
+    {
+      "id": "file-write/edit-past-cap",
+      "purpose": "Stops an edit that makes a file too long",
+      "lost": "files can grow without limit"
+    },
+    {
+      "id": "file-write/staging-dump",
+      "purpose": "Stops staging a whole folder at once",
+      "lost": "stray files can be saved with the work"
+    },
+    {
+      "id": "plan-cases",
+      "purpose": "Holds a build brief with unplaced findings",
+      "lost": "work can start and drop findings"
+    },
+    {
+      "id": "prompt-hold",
+      "purpose": "Holds a new message while the agent is paused",
+      "lost": "messages reach an agent you asked to wait"
+    },
+    {
+      "id": "identity-fence",
+      "purpose": "Stops an agent acting under another agent's name",
+      "lost": "one agent can act as another"
+    },
+    {
+      "id": "land-own-red",
+      "purpose": "Stops landing work whose own test fails",
+      "lost": "work with a failing test can land"
+    },
+    {
+      "id": "store/guarded-loosening",
+      "uncounted": true,
+      "purpose": "Keeps agents from softening a rule about money, logins or publishing",
+      "lost": "a rule about money, logins or publishing can be softened",
+      "sampled": {
+        "wrong": 48,
+        "of": 56,
+        "note": "all the stops of 7 days"
+      },
+      "example": "“a row no longer needed” was read as softening a rule"
+    },
+    {
+      "id": "seat-attribution",
+      "purpose": "Stops sending work that names an AI as author",
+      "lost": "sent work can name an AI as its author"
+    },
+    {
+      "id": "stop-clean/keeper",
+      "purpose": "Makes an agent start its standing helpers before stopping",
+      "lost": "a helper that should be running can stay off"
+    },
+    {
+      "id": "edit-checks/guard-birth",
+      "purpose": "A new refusing rule needs a real case and end",
+      "lost": "new refusing rules can arrive with no reason and never end"
+    },
+    {
+      "id": "class-brief/brief-TARGET",
+      "purpose": "A build request must say what it will make",
+      "lost": "helpers can be sent off with no clear target"
+    },
+    {
+      "id": "class-brief/brief-BENCH",
+      "purpose": "A build request must say how to measure it",
+      "lost": "results can be claimed with nothing to measure them"
+    },
+    {
+      "id": "hand-back",
+      "purpose": "Stops an agent whose message seems to hand you a question you already answered",
+      "lost": "such a message goes out and can ask you the same thing again",
+      "sampled": {
+        "wrong": 10,
+        "of": 11,
+        "note": "its first 14 hours"
+      }
+    }
+  ]
+}

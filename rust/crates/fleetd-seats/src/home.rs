@@ -561,7 +561,7 @@ pub const PR_STATUS_FOOTER_DEFAULT: bool = false;
 /// absent (the home's own answer is kept); the PR status footer is written only where the home holds no answer of its own,
 /// so a home that sets the key itself keeps its value, and a home that never set it is held at fleet's value
 /// (`seats.claude_pr_status_footer`), keeping the vendor's pull-request poll out of the seat.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClaudePrefs {
     /// `seats.claude_first_run_theme`.
     pub theme: String,
@@ -701,6 +701,14 @@ pub fn minted_cwd(record: &serde_json::Map<String, Value>) -> Option<PathBuf> {
     cwd.is_absolute().then(|| realpath(cwd).unwrap_or_else(|| normalize(cwd)))
 }
 
+/// Whether `config_home` holds a person's yes to Claude Code's bypass-permissions page: `skipDangerousModePermissionPrompt` in
+/// its settings.json (2.1.358: "Whether the user has accepted the bypass permissions mode dialog"), or the key .claude.json
+/// kept before, which a newer Claude Code moves there as it starts. Read, never written; a file that is not there holds no yes.
+pub fn bypass_page_accepted(config_home: &Path) -> Result<bool, Error> {
+    let yes = |file: &str, key: &str| -> Result<bool, Error> { Ok(read_trust_doc(&config_home.join(file))?.get(key) == Some(&Value::Bool(true))) };
+    Ok(yes("settings.json", "skipDangerousModePermissionPrompt")? || yes(CLAUDE_STATE, "bypassPermissionsModeAccepted")?)
+}
+
 /// The `minted_home` stamp a record gets when the operator approves its start (`--approve-start` on `fleet seat add` or
 /// `fleet seat rehome`): the home and the one folder it is approved for, the shape `minted_cwd` reads back.
 pub fn approval_stamp(config_home: &str, worktree: &str) -> Value {
@@ -708,8 +716,8 @@ pub fn approval_stamp(config_home: &str, worktree: &str) -> Value {
 }
 
 /// PREFERENCES grant nothing and are seeded into any Claude home (`prefs`, [`ClaudePrefs`]);
-/// PERMISSIONS (the folder trust rows, `bypassPermissionsModeAccepted`) only under `minted`, the approval bound to this home
-/// and this folder, and only for a start in that folder.
+/// PERMISSIONS (the folder trust rows) only under `minted`, the approval bound to this home and this folder, and only for a
+/// start in that folder. The yes to the bypass-permissions page is a person's: [`bypass_page_accepted`] reads it, nothing here writes it.
 fn owed_seed(doc: &Value, cwd: &Path, top: Option<&Path>, minted: Option<&Path>, prefs: Option<&ClaudePrefs>) -> Result<Option<Value>, Error> {
     let mut new = doc.clone();
     let obj = new.as_object_mut().ok_or_else(|| Error::unreadable("the trust document is not a JSON object"))?;
@@ -721,7 +729,6 @@ fn owed_seed(doc: &Value, cwd: &Path, top: Option<&Path>, minted: Option<&Path>,
     }
     if let Some(approved) = minted {
         if realpath(cwd).as_deref() == Some(approved) {
-            obj.entry("bypassPermissionsModeAccepted".to_owned()).or_insert(Value::Bool(true));
             paths.push(approved.to_path_buf());
             if let Some(t) = top.filter(|t| *t != approved) {
                 paths.push(t.to_path_buf());
@@ -796,10 +803,21 @@ pub enum StartTrust {
     Owed,
     /// The home does not trust this repository, so nothing may be seeded.
     Untrusted(PathBuf),
-    /// The repository is trusted, and the row of this checkout says otherwise: an answer is never overwritten.
-    Declined(PathBuf),
+    /// The home's own row `row` for the folder, its checkout or the repository does not accept trust: an answer is never
+    /// overwritten. `untrusted`: the repository, when the home does not trust that either.
+    Declined { row: PathBuf, untrusted: Option<PathBuf> },
     /// The cwd is in no main checkout or linked worktree of one, so no repository can vouch for it.
     Unplaced,
+}
+
+/// The checkout that holds `cwd`, when git's own files on disk prove it: a main checkout, or a linked worktree its repository
+/// attests ([`attested_member`]). -> the repository, and whether `cwd` stands in a linked worktree of it.
+pub fn proven_checkout(cwd: &Path) -> Option<(PathBuf, bool)> {
+    let top = checkout_top(cwd)?;
+    match claimed_admin(&top) {
+        Some((admin, repo)) => attested_member(&top, &admin, &repo).is_none().then_some((repo, true)),
+        None => fs::symlink_metadata(top.join(".git")).is_ok_and(|m| m.is_dir()).then_some((top, false)),
+    }
 }
 
 /// The page a start stops at when its home does not trust its folder.
@@ -816,8 +834,10 @@ impl StartTrust {
             StartTrust::Held | StartTrust::Owed => return None,
             StartTrust::Untrusted(repo) => format!(
                 "WARNING the target home does not trust the repository {}, so no trust is seeded: the seat's next start will {TRUST_PAGE}; {APPROVE_HINT}", repo.display()),
-            StartTrust::Declined(top) => format!(
-                "WARNING the target home trusts the repository, but its row for {} does not accept trust, so no trust is seeded: the seat's next start may {TRUST_PAGE}", top.display()),
+            StartTrust::Declined { row, untrusted: Some(repo) } => format!(
+                "WARNING the target home does not trust the repository {}, and its own row for {} says no, so no trust is seeded: the seat's next start will {TRUST_PAGE}", repo.display(), row.display()),
+            StartTrust::Declined { row, untrusted: None } => format!(
+                "WARNING the target home trusts the repository, but its row for {} does not accept trust, so no trust is seeded: the seat's next start may {TRUST_PAGE}", row.display()),
             StartTrust::Unplaced => format!(
                 "WARNING the target home holds no trust for {}, which is in no main checkout or linked worktree of one, so no trust is seeded: the seat's next start may {TRUST_PAGE}; {APPROVE_HINT}", cwd.display()),
         })
@@ -850,7 +870,15 @@ pub fn start_trust(config_home: &Path, cwd: &Path, minted: Option<&Path>) -> Res
         None if top.join(".git").is_dir() => top.clone(),
         None => return Ok(StartTrust::Unplaced),
     };
-    Ok(if trusted(&doc, &repo) { StartTrust::Declined(top) } else { StartTrust::Untrusted(repo) })
+    // A row that says false is read as a no, though it is not always one: folders a session did run in hold the same
+    // false. No key of a row says "asked, and refused", so every one of them is kept as a no.
+    let said_no = |p: &Path| trust_answered(&doc, p) && !trusted(&doc, p);
+    let no = [real.as_deref(), Some(top.as_path()), Some(repo.as_path())].into_iter().flatten().find(|p| said_no(p)).map(Path::to_path_buf);
+    Ok(match (trusted(&doc, &repo), no) {
+        (true, no) => StartTrust::Declined { row: no.unwrap_or(top), untrusted: None },
+        (false, Some(row)) => StartTrust::Declined { row, untrusted: Some(repo) },
+        (false, None) => StartTrust::Untrusted(repo),
+    })
 }
 
 /// A folder `doc` already trusts (non-`$HOME` ancestor of `cwd` first, else an existing trusted directory in `projects`
@@ -897,9 +925,13 @@ pub fn start_trust_refusal(config_home: &Path, cwd: &Path, minted: Option<&Path>
             "{} does not trust the repository {}, so no trust is seeded: the next page would {TRUST_PAGE}",
             config_home.display(), repo.display()
         ),
-        StartTrust::Declined(top) => format!(
+        StartTrust::Declined { row, untrusted: Some(repo) } => format!(
+            "{} does not trust the repository {}, and its own row for {} says no: the next page would {TRUST_PAGE}",
+            config_home.display(), repo.display(), row.display()
+        ),
+        StartTrust::Declined { row, untrusted: None } => format!(
             "{} trusts the repository, but its row for {} does not accept trust: the next page would {TRUST_PAGE}",
-            config_home.display(), top.display()
+            config_home.display(), row.display()
         ),
         StartTrust::Unplaced => format!(
             "{} holds no trust for {}, which is in no main checkout or linked worktree of one: the next page would {TRUST_PAGE}",
@@ -908,7 +940,9 @@ pub fn start_trust_refusal(config_home: &Path, cwd: &Path, minted: Option<&Path>
     };
     let way = match trusted_folder(config_home, cwd)? {
         Some(p) => format!("; that home trusts {0}, so `--cwd {0}` starts it there", p.display()),
-        None => format!("; {APPROVE_HINT}"),
+        // An approval never writes over a no in the seat's own folder, so it is named only where it would help.
+        None if matches!(start_trust(config_home, cwd, realpath(cwd).as_deref())?, StartTrust::Owed) => format!("; {APPROVE_HINT}"),
+        None => "; `fleet seat launch SEAT` in a terminal shows that page to the person who may answer it".to_owned(),
     };
     Ok(Some(format!("{reason}{way}")))
 }
@@ -934,7 +968,7 @@ fn mint_refused(config_home: &Path, doc: &Value, cwd: &Path, minted: Option<&Pat
 }
 
 /// Canonicalize `path`, or its deepest existing ancestor plus remaining components for a pending move target not yet on disk.
-fn future_realpath(path: &Path) -> PathBuf {
+pub(crate) fn future_realpath(path: &Path) -> PathBuf {
     if let Some(real) = realpath(path) {
         return real;
     }
@@ -1721,8 +1755,14 @@ pub fn named_skip(state: &str, why: Option<&str>) -> String {
 }
 
 pub fn render_line(row: &RenderRow) -> String {
-    let why: String = one_line(&row.why).chars().take(160).collect();
-    format!("  {:<10} {:<40} {why}", row.action, row.seat)
+    let cut = |text: &str| one_line(text).chars().take(160).collect::<String>();
+    // A plan's reason is a head and one line per differing key; every other reason is one line.
+    let mut why = if row.action == "would-render" { row.why.lines().collect() } else { vec![row.why.as_str()] }.into_iter();
+    let mut out = format!("  {:<10} {:<40} {}", row.action, row.seat, cut(why.next().unwrap_or("")));
+    for line in why {
+        out.push_str(&format!("\n             {}", cut(line)));
+    }
+    out
 }
 
 /// Whether an agent has left the mood list and its totals: archived, retired or gone (the states the Agents page leaves
@@ -1784,8 +1824,12 @@ pub fn render_seat(record: &serde_json::Map<String, Value>, global_dir: &Path, v
 pub type ProxyRenderer<'a> =
     &'a (dyn Fn(&serde_json::Map<String, Value>) -> Result<PathBuf, String> + Send + Sync);
 
-// writes: ~/.config/systemd/user/morph-proxy@*; asked fleet seat start
-fn http1_dropin(seat: &str, record: &serde_json::Map<String, Value>, global_dir: &Path, user_home: Option<&Path>) -> Result<Option<String>, String> {
+/// The same renderer asked what it would change, writing nothing (`fleetd_store::proxyconfig::plan`, bound as
+/// `SeatsDuty::proxy_plan`): the second argument is what this duty does to the rendered text afterwards, and the answer is
+/// one line per differing key, none when the file is current.
+pub type ProxyPlanner<'a> = &'a (dyn Fn(&serde_json::Map<String, Value>, &dyn Fn(String) -> String) -> Result<Vec<String>, String> + Send + Sync);
+
+fn http1_wanted(seat: &str, record: &serde_json::Map<String, Value>, global_dir: &Path, user_home: Option<&Path>) -> Result<Option<(PathBuf, Option<&'static str>)>, String> {
     let settings = crate::duty::start_settings_map(global_dir)?;
     let names: Vec<String> = settings
         .get("proxy.http1_families")
@@ -1801,13 +1845,19 @@ fn http1_dropin(seat: &str, record: &serde_json::Map<String, Value>, global_dir:
         Some(h) => h.to_path_buf(),
         None => PathBuf::from(std::env::var("HOME").map_err(|_| "HOME is unset, so the drop-in directory cannot be placed".to_owned())?),
     };
-    let dir = home.join(".config").join("systemd").join("user").join(format!("morph-proxy@{seat}.service.d"));
-    let path = dir.join("http1.conf");
-    if wanted {
-        let text = "[Service]\n# Rendered from proxy.http1_families by `fleet seat rerender`. Do not hand-edit:\n# a family taken out of that setting has this file removed.\nEnvironment=GODEBUG=http2client=0\n";
+    let path = home.join(".config").join("systemd").join("user").join(format!("morph-proxy@{seat}.service.d")).join("http1.conf");
+    let text = "[Service]\n# Rendered from proxy.http1_families by `fleet seat rerender`. Do not hand-edit:\n# a family taken out of that setting has this file removed.\nEnvironment=GODEBUG=http2client=0\n";
+    Ok(Some((path, wanted.then_some(text))))
+}
+
+// writes: ~/.config/systemd/user/morph-proxy@*; asked fleet seat start
+fn http1_dropin(seat: &str, record: &serde_json::Map<String, Value>, global_dir: &Path, user_home: Option<&Path>) -> Result<Option<String>, String> {
+    let Some((path, wanted)) = http1_wanted(seat, record, global_dir, user_home)? else { return Ok(None) };
+    if let Some(text) = wanted {
+        let dir = path.parent().unwrap_or(&path);
         let mut builder = DirBuilder::new();
         builder.recursive(true).mode(0o755);
-        builder.create(&dir).map_err(|e| format!("the drop-in directory {} would not be made: {e}", dir.display()))?;
+        builder.create(dir).map_err(|e| format!("the drop-in directory {} would not be made: {e}", dir.display()))?;
         fs::write(&path, text).map_err(|e| format!("the drop-in {} would not be written: {e}", path.display()))?;
         return Ok(Some("http1 drop-in written".to_owned()));
     }
@@ -1818,14 +1868,86 @@ fn http1_dropin(seat: &str, record: &serde_json::Map<String, Value>, global_dir:
     }
 }
 
+/// What [`http1_dropin`] would change, in the plan's own words.
+fn http1_owed(seat: &str, record: &serde_json::Map<String, Value>, global_dir: &Path, user_home: Option<&Path>) -> Result<Option<&'static str>, String> {
+    let Some((path, wanted)) = http1_wanted(seat, record, global_dir, user_home)? else { return Ok(None) };
+    let held = match fleetd_infra::fs::read_regular(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("the drop-in {} did not read ({})", path.display(), e.kind())),
+    };
+    Ok(match (held, wanted) {
+        (None, Some(_)) => Some("added http1 drop-in"),
+        (Some(_), None) => Some("gone http1 drop-in"),
+        (Some(held), Some(text)) if held != text.as_bytes() => Some("changed http1 drop-in"),
+        _ => None,
+    })
+}
+
+/// The seats a re-render is not for, said by name: the same answer to a plan and to an apply.
+fn not_rerendered(record: &serde_json::Map<String, Value>, global_dir: &Path, verdict: Option<(&str, Option<&str>)>) -> Option<RenderRow> {
+    let seat = record.get("seat").and_then(Value::as_str).unwrap_or("").to_owned();
+    let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
+    if harness != crate::recipe::CLAUDE_PROXY {
+        return Some(RenderRow { seat, action: "skip".into(), state: None, why: format!("not a proxy seat ({})", if harness.is_empty() { "no harness" } else { harness }) });
+    }
+    if crate::proxy::external(record) {
+        return Some(RenderRow { seat, action: "skip".into(), state: None, why: "its proxy is run outside fleet: fleet renders none of its config".into() });
+    }
+    let (state, why) = set_aside_of(global_dir, &seat, verdict)?;
+    let said = one_line(&why);
+    Some(RenderRow { seat, action: "skip".into(), why: format!("set aside ({state}): {}", if said.is_empty() { &state } else { &said }), state: Some(state) })
+}
+
+/// The seat's proxy folder: the record's own, else the register's.
+fn proxy_seat_dir(record: &serde_json::Map<String, Value>, global_dir: &Path, seat: &str) -> Result<PathBuf, String> {
+    match record.get("directory").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => crate::record::seat_dir(&global_dir.join("seats"), seat).map_err(|err| err.to_string()),
+    }
+}
+
+pub fn plan_proxy(
+    record: &serde_json::Map<String, Value>,
+    global_dir: &Path,
+    verdict: Option<(&str, Option<&str>)>,
+    planner: Option<ProxyPlanner<'_>>,
+    user_home: Option<&Path>,
+) -> RenderRow {
+    if let Some(row) = not_rerendered(record, global_dir, verdict) {
+        return row;
+    }
+    let seat = record.get("seat").and_then(Value::as_str).unwrap_or("").to_owned();
+    let Some(planner) = planner else {
+        return RenderRow { seat, action: "refused".into(), state: None, why: "no proxy renderer is wired on this duty; nothing is planned".into() };
+    };
+    let planned = (|| -> Result<(Vec<String>, Option<&'static str>), String> {
+        let dir = proxy_seat_dir(record, global_dir, &seat)?;
+        let settings = crate::duty::start_settings_map(global_dir).map_err(|why| format!("the settings did not read: {why}"))?;
+        let gate = |text: String| notary_gated(&text, &seat, &dir, global_dir, &settings);
+        Ok((planner(record, &gate)?, http1_owed(&seat, record, global_dir, user_home)?))
+    })();
+    match planned {
+        Err(why) => RenderRow { seat, action: "unknown".into(), state: None, why: format!("UNKNOWN: {}", one_line(&why)) },
+        Ok((mut lines, dropin)) => {
+            if lines.is_empty() && dropin.is_none() {
+                return RenderRow { seat, action: "current".into(), state: None, why: "proxy config current".into() };
+            }
+            // Neither half of an apply restarts a unit here; a drop-in is read only when a unit starts.
+            let restart = if dropin.is_some() { "an apply restarts no proxy, and the drop-in waits for the proxy's next start" } else { "an apply restarts no proxy" };
+            lines.extend(dropin.map(str::to_owned));
+            RenderRow { seat, action: "would-render".into(), state: None, why: format!("{restart}\n{}", lines.join("\n")) }
+        }
+    }
+}
+
 pub fn rerender_proxy(
     record: &serde_json::Map<String, Value>,
     global_dir: &Path,
-    apply: bool,
     verdict: Option<(&str, Option<&str>)>,
     ensure: Option<ProxyRenderer<'_>>,
 ) -> Result<RenderRow, Error> {
-    rerender_proxy_with_home(record, global_dir, apply, verdict, ensure, None)
+    rerender_proxy_with_home(record, global_dir, verdict, ensure, None)
 }
 
 /// Same as [`rerender_proxy`], with an explicit `user_home` seam for the systemd user drop-in directory
@@ -1833,39 +1955,23 @@ pub fn rerender_proxy(
 pub fn rerender_proxy_with_home(
     record: &serde_json::Map<String, Value>,
     global_dir: &Path,
-    apply: bool,
     verdict: Option<(&str, Option<&str>)>,
     ensure: Option<ProxyRenderer<'_>>,
     user_home: Option<&Path>,
 ) -> Result<RenderRow, Error> {
+    if let Some(row) = not_rerendered(record, global_dir, verdict) {
+        return Ok(row);
+    }
     let seat = record.get("seat").and_then(Value::as_str).unwrap_or("").to_owned();
-    let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
-    if harness != crate::recipe::CLAUDE_PROXY {
-        return Ok(RenderRow { seat, action: "skip".into(), state: None, why: format!("not a proxy seat ({})", if harness.is_empty() { "no harness" } else { harness }) });
-    }
-    if crate::proxy::external(record) {
-        return Ok(RenderRow { seat, action: "skip".into(), state: None, why: "its proxy is run outside fleet: fleet renders none of its config".into() });
-    }
-    if let Some((state, why)) = set_aside_of(global_dir, &seat, verdict) {
-        let said = one_line(&why);
-        return Ok(RenderRow { seat, action: "skip".into(), why: format!("set aside ({state}): {}", if said.is_empty() { &state } else { &said }), state: Some(state) });
-    }
     let Some(render) = ensure else {
         // No renderer wired: the honest answer is a refusal that writes NOTHING. The old stub wrote
         // `seat:`/`model:` over the real config.yaml — a silent clobber of every key the renderer owns.
         return Ok(RenderRow { seat, action: "refused".into(), state: None,
             why: "no proxy renderer is wired on this duty; its config.yaml is left as it is".into() });
     };
-    if !apply {
-        return Ok(RenderRow { seat, action: "refused".into(), state: None,
-            why: "a plan needs proxyconfig.plan, which is not ported; --apply renders through the wired renderer".into() });
-    }
-    let dir = match record.get("directory").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => match crate::record::seat_dir(&global_dir.join("seats"), &seat) {
-            Ok(dir) => dir,
-            Err(err) => return Ok(RenderRow { seat, action: "refused".into(), state: None, why: err.to_string() }),
-        },
+    let dir = match proxy_seat_dir(record, global_dir, &seat) {
+        Ok(dir) => dir,
+        Err(why) => return Ok(RenderRow { seat, action: "refused".into(), state: None, why }),
     };
     let cfg = dir.join("config.yaml");
     // Read before anything is written: settings that did not read name no notary seat, and a render over them would end a
@@ -1981,12 +2087,8 @@ fn yaml_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-// writes: fleet's own
-fn gate_notary(cfg: &Path, seat: &str, dir: &Path, global_dir: &Path, settings: &serde_json::Map<String, Value>) -> Result<Option<Vec<u8>>, String> {
-    // Fail-closed, as every other read of the seat's files here: a link, a FIFO or a non-UTF-8 config is an error, never
-    // an empty config the gate would then write back.
-    let bytes = fleetd_infra::fs::read_regular(cfg).map_err(|err| format!("{} will not read: {err}", cfg.display()))?;
-    let text = String::from_utf8(bytes).map_err(|err| format!("{} is not UTF-8: {err}", cfg.display()))?;
+/// The rendered text with the seat's own `notary:` block in place of any other: what [`gate_notary`] leaves on disk.
+fn notary_gated(text: &str, seat: &str, dir: &Path, global_dir: &Path, settings: &serde_json::Map<String, Value>) -> String {
     let fleet_home = global_dir.parent().unwrap_or(global_dir);
     let mut gated = String::new();
     let mut skip = false;
@@ -2000,6 +2102,16 @@ fn gate_notary(cfg: &Path, seat: &str, dir: &Path, global_dir: &Path, settings: 
         gated.push('\n');
     }
     if let Some(block) = notary_block(seat, dir, fleet_home, settings) { gated.push_str(&block); }
+    gated
+}
+
+// writes: fleet's own
+fn gate_notary(cfg: &Path, seat: &str, dir: &Path, global_dir: &Path, settings: &serde_json::Map<String, Value>) -> Result<Option<Vec<u8>>, String> {
+    // Fail-closed, as every other read of the seat's files here: a link, a FIFO or a non-UTF-8 config is an error, never
+    // an empty config the gate would then write back.
+    let bytes = fleetd_infra::fs::read_regular(cfg).map_err(|err| format!("{} will not read: {err}", cfg.display()))?;
+    let text = String::from_utf8(bytes).map_err(|err| format!("{} is not UTF-8: {err}", cfg.display()))?;
+    let gated = notary_gated(&text, seat, dir, global_dir, settings);
     if gated == text { return Ok(None); }
     let mode = fs::symlink_metadata(cfg).map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777)
         .map_err(|err| format!("{} will not stat: {err}", cfg.display()))?;
@@ -2008,18 +2120,9 @@ fn gate_notary(cfg: &Path, seat: &str, dir: &Path, global_dir: &Path, settings: 
     Ok(Some(gated.into_bytes()))
 }
 
-pub const PROXY_FOLLOW_RETRY_KEY: &str = "proxy.rerender_follow_retry_s";
-/// The shipped default (fleetd/defaults.d/seats.json).
+/// Seconds a refused or failed follow waits before the seat is tried again.
 const PROXY_FOLLOW_RETRY_DEFAULT_S: f64 = 3600.0;
 pub(crate) const RERENDER_FAILED: [&str; 3] = ["unknown", "refused", "failed"];
-
-/// `float(self.setting("proxy.rerender_follow_retry_s"))`, the estate's settings.json over the catalog default.
-fn proxy_follow_retry_s(global_dir: &Path) -> f64 {
-    crate::duty::read_settings_map(global_dir)
-        .ok().and_then(|map| map.get(PROXY_FOLLOW_RETRY_KEY).and_then(Value::as_f64))
-        .filter(|v| v.is_finite())
-        .unwrap_or(PROXY_FOLLOW_RETRY_DEFAULT_S)
-}
 
 #[derive(Debug, Default)]
 pub struct ProxyFollowLatch {
@@ -2035,7 +2138,7 @@ pub(crate) fn follow_share(route: &Path) -> f64 {
 }
 
 impl ProxyFollowLatch {
-    pub fn step(&mut self, record: &serde_json::Map<String, Value>, global_dir: &Path, ensure: Option<ProxyRenderer<'_>>, verdict: Option<(&str, Option<&str>)>) -> Result<(RenderRow, bool), Error> {
+    pub fn step(&mut self, record: &serde_json::Map<String, Value>, global_dir: &Path, ensure: Option<ProxyRenderer<'_>>, planner: Option<ProxyPlanner<'_>>, verdict: Option<(&str, Option<&str>)>) -> Result<(RenderRow, bool), Error> {
         let seat = record.get("seat").and_then(Value::as_str).unwrap_or("").to_owned();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         if let Some((until, why)) = self.refused.get(&seat) {
@@ -2044,15 +2147,14 @@ impl ProxyFollowLatch {
                 return Ok((RenderRow { seat, action: "refused".into(), state: None, why: said }, false));
             }
         }
+        let planned = plan_proxy(record, global_dir, verdict, planner, None);
+        let owes = planned.action == "would-render";
         let gated = record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_PROXY)
             && !crate::proxy::external(record)
             && ensure.is_some()
             && set_aside_of(global_dir, &seat, verdict).is_none();
-        if gated {
-            let dir = match record.get("directory").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                Some(dir) => PathBuf::from(dir),
-                None => crate::record::seat_dir(&global_dir.join("seats"), &seat).unwrap_or_else(|_| global_dir.join("seats").join(&seat)),
-            };
+        if gated && owes {
+            let dir = proxy_seat_dir(record, global_dir, &seat).unwrap_or_else(|_| global_dir.join("seats").join(&seat));
             let spread = crate::duty::read_settings_map(global_dir).ok()
                 .and_then(|m| m.get("proxy.freeze_front_follow_spread_s").and_then(Value::as_f64))
                 .unwrap_or(600.0);
@@ -2064,9 +2166,9 @@ impl ProxyFollowLatch {
                 }
             }
         }
-        let row = rerender_proxy(record, global_dir, true, verdict, ensure)?;
+        let row = if owes { rerender_proxy(record, global_dir, verdict, ensure)? } else { planned };
         if RERENDER_FAILED.contains(&row.action.as_str()) {
-            self.refused.insert(row.seat.clone(), (now + proxy_follow_retry_s(global_dir), row.why.clone()));
+            self.refused.insert(row.seat.clone(), (now + PROXY_FOLLOW_RETRY_DEFAULT_S, row.why.clone()));
         } else {
             self.refused.remove(&row.seat);
         }
@@ -2114,24 +2216,20 @@ pub fn set_aside_homes(register: &crate::record::Register, global_dir: &Path, ve
 pub const IDLE_COMPACTION_KEY: &str = "seat.idle_compaction_off_roles";
 pub const IDLE_COMPACTION_FIELD: &str = "idleCompaction";
 
-pub fn idle_compaction_role(record: &serde_json::Map<String, Value>, lead_of: Option<&str>) -> String {
-    let role = record.get("role").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-    if role == "lead" {
-        return role;
-    }
+pub fn idle_compaction_role(global: &Path, record: &serde_json::Map<String, Value>) -> String {
     let seat = record.get("seat").and_then(Value::as_str).unwrap_or("");
-    let has_project = record.get("project").and_then(Value::as_str).is_some_and(|p| !p.is_empty());
-    if has_project && !seat.is_empty() && lead_of.is_some_and(|lead| lead.to_lowercase() == seat.to_lowercase()) {
+    if crate::duty::leads(global, seat, record) {
         return "lead".to_owned();
     }
-    if role.is_empty() { "worker".to_owned() } else { role }
+    let role = record.get("role").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+    if role.is_empty() || role == "lead" { "worker".to_owned() } else { role }
 }
 
 // writes: <the agent's claude home>/settings.json and .claude.json; asked fleet seat start
 pub fn apply_idle_compaction(
+    global: &Path,
     record: &serde_json::Map<String, Value>,
     roles: &[String],
-    lead_of: Option<&str>,
     backups: Option<&Path>,
 ) -> Result<Option<PathBuf>, Error> {
     let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
@@ -2142,7 +2240,7 @@ pub fn apply_idle_compaction(
         return Ok(None);
     };
     let wanted: std::collections::BTreeSet<String> = roles.iter().map(|w| w.trim().to_lowercase()).collect();
-    if !wanted.contains(&idle_compaction_role(record, lead_of)) {
+    if !wanted.contains(&idle_compaction_role(global, record)) {
         return Ok(None);
     }
     let path = Path::new(config_home).join("settings.json");

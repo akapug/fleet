@@ -167,7 +167,7 @@ pub(crate) fn of<T>(store: &ChatStore, room: &str, tip: &str, ask: impl FnOnce(&
         .filter(|s| {
             (s.dev, s.ino) == (meta.dev(), meta.ino())
                 && s.off <= meta.len()
-                && crate::search_cache::file_probe(&file, s.off).as_ref() == Some(&s.probe)
+                && crate::statkey::file_probe(&file, s.off).as_ref() == Some(&s.probe)
         })
         .unwrap_or_else(|| RoomIndex { dev: meta.dev(), ino: meta.ino(), ..RoomIndex::default() });
     if meta.len() > idx.off {
@@ -183,7 +183,7 @@ pub(crate) fn of<T>(store: &ChatStore, room: &str, tip: &str, ask: impl FnOnce(&
             }
         })?;
         idx.off = new_off;
-        idx.probe = crate::search_cache::file_probe(&file, idx.off).unwrap_or_default();
+        idx.probe = crate::statkey::file_probe(&file, idx.off).unwrap_or_default();
         idx.recompute_bytes(path.as_os_str().len());
     }
     let spans = idx.candidate_spans(tip);

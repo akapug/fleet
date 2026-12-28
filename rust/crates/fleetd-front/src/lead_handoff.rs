@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-const USAGE: &str = "usage: fleet seat lead-handoff <seat> --until <when> [--because TEXT] [--dry-run] [--json]\n       fleet seat lead-handoff --end [--because TEXT] [--dry-run] [--json]";
+use fleetd_seats::standin::USAGE;
 
 pub fn seat_lead_handoff(
     settings: &Arc<SettingsDuty>,

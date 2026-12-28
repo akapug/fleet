@@ -1,21 +1,21 @@
-//! ONE LINE PER FAMILY over a window (`--hours H`, default contextcost.window_h, capped at contextcost.retain_h): requests,
+//! ONE LINE PER FAMILY over a window (`--hours H`, default `DEFAULT_WINDOW_H`, capped at `RETAIN_H`): requests,
 //! mean context, the share of input served from cache, the uncached share, the compactions (how many, how many routed to
 //! another model, their mean input and own cache hit, the share of the family's uncached input they and the re-prime after
 //! them took), the effort the client asked for, and the BREAK-EVEN ceiling X* = S + sqrt(2 g (R + O p + w S) / w): the
 //! context size at which one compaction plus its re-prime costs less than re-reading the window (g the session's growth a
 //! request, S the post-compaction base, R the re-prime's uncached input, O the summary's output, w the cached weight
-//! contextcost.cached_weight, p the output weight contextcost.output_weight). w = 0 (Morph) has no break-even. The harness
+//! contextcost.cached_weight, p the output weight `OUTPUT_WEIGHT`). w = 0 (Morph) has no break-even. The harness
 //! word is X* + WINDOW_OVERHEAD (Claude Code's summary reserve and buffer).
 //!
-//! A COMPACTION, per (family, session id) in request-clock order: a request of at least contextcost.compaction_min_input
-//! input that writes at least contextcost.compaction_min_output, whose session's next request on the session's own model
+//! A COMPACTION, per (family, session id) in request-clock order: a request of at least `COMPACTION_MIN_INPUT`
+//! input that writes at least `COMPACTION_MIN_OUTPUT`, whose session's next request on the session's own model
 //! within SESSION_GAP_S reads under DROP_SHARE of its input (the re-prime), and whose next request on the thread after that
 //! stays under DROP_SHARE of it too, or the session ends. A request on another model as large as the context is a ROUTED
 //! candidate, counted at its re-prime with no confirmation. A row with no session id counts in the totals only.
 //!
 //! INCREMENTAL: one cursor (device, inode, offset) held by the planner; the first read bisects to the row where
-//! contextcost.retain_h begins (the base tail's seek), every later read takes only whole appended lines; a replaced or
-//! shrunk ledger reseeks; a read inside contextcost.refresh_s of the last touches no file.
+//! `RETAIN_H` begins (the base tail's seek), every later read takes only whole appended lines; a replaced or
+//! shrunk ledger reseeks; a read inside 60 s of the last touches no file.
 
 use crate::settings::Settings;
 use crate::tokencost::{self, Contracts};
@@ -525,24 +525,30 @@ pub struct Reading {
     read_at: Option<f64>,
 }
 
+const REFRESH_S: f64 = 60.0;
+const DEFAULT_WINDOW_H: f64 = 24.0;
+const RETAIN_H: f64 = 48.0;
+const COMPACTION_MIN_INPUT: f64 = 50_000.0;
+const COMPACTION_MIN_OUTPUT: f64 = 1_500.0;
+const OUTPUT_WEIGHT: f64 = 8.0;
+
 impl Reading {
     pub fn new(root: &Path) -> Reading {
         Reading { root: root.to_path_buf(), fold: None, read_at: None }
     }
 
-    /// The fold, read past its cursor unless the last read is inside contextcost.refresh_s.
-    fn refresh(&mut self, s: &Settings, now: f64) -> std::io::Result<&Fold> {
-        let n = |key: &str, default: f64| s.number(key).unwrap_or(default);
+    /// The fold, read past its cursor unless the last read is inside 60 s.
+    fn refresh(&mut self, _s: &Settings, now: f64) -> std::io::Result<&Fold> {
         let fold = self.fold.get_or_insert_with(|| {
             Fold::new(
                 &tokencost::ledger_path(&self.root),
-                n("contextcost.retain_h", 48.0) * HOUR,
-                n("contextcost.compaction_min_input", 50_000.0).trunc(),
-                n("contextcost.compaction_min_output", 1_500.0).trunc(),
+                RETAIN_H * HOUR,
+                COMPACTION_MIN_INPUT,
+                COMPACTION_MIN_OUTPUT,
                 None,
             )
         });
-        if self.read_at.is_none_or(|at| now - at >= n("contextcost.refresh_s", 60.0)) {
+        if self.read_at.is_none_or(|at| now - at >= REFRESH_S) {
             fold.read(now)?;
             self.read_at = Some(now);
         }
@@ -553,7 +559,7 @@ impl Reading {
     pub fn lines(&mut self, args: &[String], now: f64) -> CliAnswer {
         let s = Settings::load(&self.root).unwrap_or_else(|_| Settings::empty());
         let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1));
-        let mut hours = s.number("contextcost.window_h").unwrap_or(24.0);
+        let mut hours = DEFAULT_WINDOW_H;
         if let Some(raw) = after("--hours") {
             match raw.trim().parse::<f64>() {
                 Ok(h) => hours = h,
@@ -567,7 +573,7 @@ impl Reading {
         };
         hours = hours.min(fold.retain_s / HOUR);
         let (mut sums, levels) = fold.window(now - hours * HOUR, now);
-        let (cached, output) = (s.words("contextcost.cached_weight"), s.words("contextcost.output_weight"));
+        let cached = s.words("contextcost.cached_weight");
         let mut out = vec![format!(
             "context-cost over {}h (cursor at byte {} of {}; {} bytes folded since the resident started)",
             py_g(hours),
@@ -585,7 +591,7 @@ impl Reading {
                 continue;
             }
             let w = family_weight(&cached, family, None);
-            let p = family_weight(&output, family, Some(1.0)).unwrap_or(1.0);
+            let p = OUTPUT_WEIGHT;
             out.push(format!("  {}", family_line(family, b, levels.get(family).unwrap_or(&empty), w, p)));
         }
         if unread_rows > 0 {

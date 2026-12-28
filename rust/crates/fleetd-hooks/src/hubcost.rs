@@ -15,8 +15,6 @@ use serde_json::{json, Value};
 
 /// Setting: the published book, relative to the fleet global dir.
 pub const BOOK_FILE_KEY: &str = "hub_cost.book_file";
-/// Setting: seconds a published book is fresh.
-pub const BOOK_TTL_KEY: &str = "hub_cost.book_ttl_s";
 pub const BOOK_VERSION: i64 = 1;
 
 /// The trap wrappers' folder under the hook chain's state root (`ChainConfig::state_root`, the root
@@ -55,9 +53,8 @@ pub fn trap_payload(trap_root: &Path, command: &str) -> Option<String> {
 /// `command` with `prefix` in front of what the seat asked for: inside the trap wrapper when it is one trap call, so the
 /// readers of that exact form still read it.
 pub(crate) fn prefixed(trap_root: &Path, command: &str, prefix: &str) -> String {
-    use crate::hosted::shell_quote;
     raw_payload(trap_root, command)
-        .and_then(|inner| Some(format!("{}{}", command.strip_suffix(&shell_quote(&inner))?, shell_quote(&format!("{prefix}{inner}")))))
+        .and_then(|inner| Some(format!("{}{}", command.strip_suffix(&shell::quote(&inner))?, shell::quote(&format!("{prefix}{inner}")))))
         .unwrap_or_else(|| format!("{prefix}{command}"))
 }
 
@@ -70,16 +67,15 @@ fn raw_payload(trap_root: &Path, command: &str) -> Option<String> {
 /// Recorders attribute the exit and stderr to this operand, unlike a hint. Require the exact
 /// hub_cost.ts prefix for this tool use and hosted.rs quoting: no outer redirects or other shell syntax.
 pub(crate) fn recorded_operand(global_dir: &Path, id: &str, command: &str) -> Option<String> {
-    use crate::hosted::shell_quote;
     let args = command.strip_prefix("bash ")?;
     if id.is_empty() || id.contains('/') {
         return None;
     }
     let root = trap_root(global_dir);
     let script = root.join(TRAP_SCRIPTS).join(format!("{id}.sh"));
-    let tail = args.strip_prefix(&shell_quote(script.to_str()?))?.strip_prefix(' ')?;
+    let tail = args.strip_prefix(&shell::quote(script.to_str()?))?.strip_prefix(' ')?;
     let inner = raw_payload(&root, command)?;
-    (tail == shell_quote(&inner)).then(|| fleetd_chat::delivery::without_own_call(&inner).to_owned())
+    (tail == shell::quote(&inner)).then(|| fleetd_chat::delivery::without_own_call(&inner).to_owned())
 }
 
 fn setting<'a>(settings: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a Value> {
@@ -108,9 +104,9 @@ pub fn book_path(global_dir: &Path, settings: &BTreeMap<String, Value>) -> PathB
     global_dir.join(rel.unwrap_or(".state/hooks/hub-cost-book.json"))
 }
 
-/// Seconds a published book is fresh (`hub_cost.book_ttl_s`).
-pub fn book_ttl_s(settings: &BTreeMap<String, Value>) -> f64 {
-    setting(settings, BOOK_TTL_KEY).and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(300.0)
+/// Seconds a published book is fresh (300 s).
+pub fn book_ttl_s(_settings: &BTreeMap<String, Value>) -> f64 {
+    300.0
 }
 
 /// Publish the book at [`book_path`]: when `<global_dir>/.state/hooks/.state` holds a learned snapshot, ledger,
@@ -396,12 +392,11 @@ mod prefix_tests {
     /// The chat proof goes inside the trap wrapper, and every reader of the wrapped line still reads the seat's own words.
     #[test]
     fn a_chat_proof_goes_inside_the_trap_and_no_recorder_reads_it() {
-        use crate::hosted::shell_quote;
         let (global, asked) = (Path::new("/g"), "fleet chat read --id 'a b' | cut -c1-9");
         let (root, prefix) = (trap_root(global), fleetd_chat::delivery::own_call_prefix("s-1"));
-        let head = format!("bash {} ", shell_quote(root.join(TRAP_SCRIPTS).join("toolu_1.sh").to_str().unwrap()));
-        let changed = prefixed(&root, &format!("{head}{}", shell_quote(asked)), &prefix);
-        assert_eq!(changed, format!("{head}{}", shell_quote(&format!("{prefix}{asked}"))));
+        let head = format!("bash {} ", shell::quote(root.join(TRAP_SCRIPTS).join("toolu_1.sh").to_str().unwrap()));
+        let changed = prefixed(&root, &format!("{head}{}", shell::quote(asked)), &prefix);
+        assert_eq!(changed, format!("{head}{}", shell::quote(&format!("{prefix}{asked}"))));
         assert_eq!(recorded_operand(global, "toolu_1", &changed).as_deref(), Some(asked));
         assert_eq!(trap_payload(&root, &changed).as_deref(), Some(asked));
         assert_eq!(prefixed(&root, asked, &prefix), format!("{prefix}{asked}"), "no trap: in front of the whole command");

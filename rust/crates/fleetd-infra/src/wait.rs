@@ -208,6 +208,7 @@ struct EntrySnap {
 }
 
 impl EntrySnap {
+/// own-stamp: holds is_file beside the identity, and mtime as seconds
     fn from_meta(meta: Metadata) -> Self {
         Self {
             is_file: meta.file_type().is_file(),
@@ -2378,5 +2379,11 @@ mod hardening_w3_tests {
             real.watch_exit(u32::MAX, 2).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn a_waiter_built_on_a_zero_limit_is_ready_to_watch() {
+        let mut w = Waiter::new(0).expect("a zero limit is a valid watcher");
+        let _ = w.wait(Some(Duration::from_millis(1)));
     }
 }

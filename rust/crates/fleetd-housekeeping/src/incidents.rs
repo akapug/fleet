@@ -49,6 +49,8 @@ pub const REPAIR_MIN_SPAN_S: f64 = 60.0;
 pub const UNIT_START_HOLD_S: f64 = 300.0;
 pub const AGENT_LINK_ANTIFIGHT_S: f64 = 86_400.0;
 pub const PRESSURE_FULL_AVG10_BAR: f64 = 10.0;
+/// Window over which `tasks-growing` counts opened rows against ended rows (48 hours).
+pub const TASKS_GROWING_WINDOW_S: f64 = 172_800.0;
 
 /// Legacy incident rows retired because their services/runners no longer exist.
 pub const RETIRED_INCIDENTS: &[(&str, &str)] = &[
@@ -563,6 +565,9 @@ struct EpisodeState {
     green_since: Option<f64>,
     #[serde(default)]
     paged: bool,
+    /// The jobs `jobs-silent` has paged in this episode: one probe reads them all, so each new one pages.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    paged_jobs: BTreeSet<String>,
     #[serde(default)]
     try_log: Vec<RepairAttempt>,
     #[serde(default)]
@@ -598,6 +603,7 @@ impl EpisodeState {
         self.last_fail_at = None;
         self.green_since = None;
         self.paged = false;
+        self.paged_jobs.clear();
         self.tier2_attempted_in_episode = false;
         // Keep `try_log`, `last_repaired_at`, and `last_stomper` durable for the 6h try cap and 24h anti-fight!
     }
@@ -910,9 +916,8 @@ impl IncidentEngine {
         if let Some(f) = self.seams.probe_overrides.get(spec.id) {
             return f(spec.id, now);
         }
-        let timeout = fleetd_infra::time::safe_duration_secs(
-            (settings.int("incidents.probe_timeout_s").max(1)) as f64,
-        );
+        const PROBE_TIMEOUT_S: f64 = 10.0;
+        let timeout = fleetd_infra::time::safe_duration_secs(PROBE_TIMEOUT_S);
         match spec.id {
             "agent-link-stomped" => {
                 let (grok, local) = self.agent_link_paths();
@@ -952,10 +957,10 @@ impl IncidentEngine {
                 None => ProbeReading::unknown("not read: tailnet door not configured"),
             },
             "baseload-switch-log" => {
+                const FILE_TAIL_BYTES: u64 = 4096;
                 let fname = settings.text("autoswitch.log_file");
                 let path = self.state_root.join(if fname.is_empty() { "autoswitch.log" } else { &fname });
-                let tail = settings.int("incidents.file_tail_bytes").max(256) as u64;
-                probe_baseload_switch_log(&path, tail)
+                probe_baseload_switch_log(&path, FILE_TAIL_BYTES)
             }
             "hub-power-on-ac" => {
                 #[cfg(target_os = "linux")]
@@ -975,11 +980,11 @@ impl IncidentEngine {
                 crate::incidents_probes::probe_paused_past_due_live_loaded(loaded, now, &fenced, timeout)
             }
             "quota-underburn" => {
-                let lead_s = settings.int("incidents.quota_underburn_lead_s").max(0) as f64;
-                let pct = settings.number("incidents.quota_underburn_pct");
+                const QUOTA_UNDERBURN_LEAD_S: f64 = 21_600.0;
+                const QUOTA_UNDERBURN_PCT: f64 = 90.0;
                 match &self.seams.quota_rooms {
                     Some(f) => match f(now) {
-                        Ok(rooms) => probe_quota_underburn(&rooms, lead_s, pct),
+                        Ok(rooms) => probe_quota_underburn(&rooms, QUOTA_UNDERBURN_LEAD_S, QUOTA_UNDERBURN_PCT),
                         Err(why) => ProbeReading::unknown(format!("not read: {why}")),
                     },
                     None => ProbeReading::unknown("not read: quota headroom source not bound"),
@@ -994,7 +999,8 @@ impl IncidentEngine {
                         .front_state_root
                         .as_deref()
                         .unwrap_or(&self.state_root);
-                    let proof_bytes = settings.int("incidents.cursor_proof_bytes").clamp(32, 4096) as usize;
+                    const CURSOR_PROOF_BYTES: usize = 256;
+                    let proof_bytes = CURSOR_PROOF_BYTES;
                     let cursor_bytes = settings.int("incidents.cursor_bytes").max(1) as u64;
                     crate::incidents_probes::probe_chat_signing_gap_incremental(
                         cd,
@@ -1106,11 +1112,14 @@ impl IncidentEngine {
             },
             "tasks-growing" => match &self.seams.task_growth {
                 Some(f) => match f(now) {
-                    Ok(growth) => crate::incidents_probes::probe_tasks_growing(
-                        &growth,
-                        settings.int("incidents.tasks_growing.window_s").max(1) as f64,
-                        usize::try_from(settings.int("incidents.tasks_growing.growth")).unwrap_or(20).max(1),
-                    ),
+                    Ok(growth) => {
+                        const TASKS_GROWING_GROWTH: usize = 20;
+                        crate::incidents_probes::probe_tasks_growing(
+                            &growth,
+                            TASKS_GROWING_WINDOW_S,
+                            TASKS_GROWING_GROWTH,
+                        )
+                    }
                     Err(why) => ProbeReading::unknown(why),
                 },
                 None => ProbeReading::unknown("not read: task-list growth source not bound"),
@@ -1119,18 +1128,8 @@ impl IncidentEngine {
         }
     }
 
-    fn http_probe_max_bytes(settings: &Settings) -> u64 {
-        let configured = u64::try_from(settings.int("incidents.document_max_bytes")).unwrap_or(0);
-        configured.max(crate::incidents_probes::DEFAULT_HTTP_JSON_MAX_BYTES)
-    }
-
-    fn probe_health_endpoint(addr: &str, timeout: std::time::Duration, settings: &Settings) -> ProbeReading {
-        let cap = Self::http_probe_max_bytes(settings);
-        if cap <= crate::incidents_probes::DEFAULT_HTTP_JSON_MAX_BYTES {
-            crate::incidents_probes::probe_http_json(addr, "/health?format=json", timeout)
-        } else {
-            crate::incidents_probes::probe_http_json_bounded(addr, "/health?format=json", timeout, cap)
-        }
+    fn probe_health_endpoint(addr: &str, timeout: std::time::Duration, _settings: &Settings) -> ProbeReading {
+        crate::incidents_probes::probe_http_json(addr, "/health?format=json", timeout)
     }
 
     fn agent_link_paths(&self) -> (PathBuf, PathBuf) {
@@ -1201,22 +1200,20 @@ impl IncidentEngine {
         self.pass_count = self.pass_count.saturating_add(1);
         let enabled = settings.bool("incidents.enabled");
         let effects_enabled = settings.bool("incidents.effects_enabled");
-        let episode_file = settings.text("incidents.episode_file");
-        let episode_max_bytes = settings.int("incidents.episode_max_bytes").max(0) as usize;
+        const EPISODE_MAX_BYTES: usize = 65_536;
+        const REMEDY_TRIES: usize = 3;
+        const EPISODE_FILE: &str = "incident-episodes.json";
+        let episode_max_bytes = EPISODE_MAX_BYTES;
         let clear_after_s = settings.int("incidents.clear_after_s").max(0) as f64;
         let self_probe_grace_s = settings.int("incidents.self_probe_grace_s").max(0) as f64;
         let remedy_retry_s = settings.int("incidents.remedy_retry_s").max(0) as f64;
-        let cfg_tries = settings.int("incidents.remedy_tries").max(0) as usize;
+        let cfg_tries = REMEDY_TRIES;
         // Rule 4: hard cap of 2 tries in 6 hours (or lower if operator explicitly sets remedy_tries < 2).
         let max_tries = TRY_LIMIT_IN_WINDOW.min(cfg_tries);
 
-        let wanted_ep_file = if episode_file.trim().is_empty() {
-            "incident-episodes.json".to_string()
-        } else {
-            episode_file.clone()
-        };
-        if self.episodes_loaded_file.as_deref() != Some(wanted_ep_file.as_str()) {
-            self.load_episodes(&wanted_ep_file);
+        let wanted_ep_file = EPISODE_FILE;
+        if self.episodes_loaded_file.as_deref() != Some(wanted_ep_file) {
+            self.load_episodes(wanted_ep_file);
         }
 
         let dark_path = dark_file_path(&self.global, Some(&settings.text("incidents.dark_file")));
@@ -1354,11 +1351,20 @@ impl IncidentEngine {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     if spec.repair_tier.is_none() || elsewhere_only {
-                        let needs_page = effects_enabled && !ep.paged;
+                        let new_jobs: Vec<(&str, &str)> = if spec.id == "jobs-silent" {
+                            let jobs = reading.detail.lines().filter_map(|l| Some((l.strip_prefix("RED ")?.split_once(": ")?.0, l)));
+                            jobs.filter(|(job, _)| !ep.paged_jobs.contains(*job)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let needs_page = effects_enabled && (!ep.paged || !new_jobs.is_empty());
                         if needs_page {
-                            let msg = format!("[incident {}] RED: {}", spec.id, reading.detail);
+                            let lines: Vec<&str> = new_jobs.iter().map(|(_, line)| *line).collect();
+                            let said = if lines.is_empty() { reading.detail.clone() } else { lines.join("\n") };
+                            let msg = format!("[incident {}] RED: {said}", spec.id);
                             if Self::deliver_alert(&self.seams, now, spec.id, spec.owner, msg) {
                                 ep.paged = true;
+                                ep.paged_jobs.extend(new_jobs.iter().map(|(job, _)| (*job).to_owned()));
                             }
                         }
                     } else if let Some(primary_tier) = spec.repair_tier {
@@ -1407,8 +1413,8 @@ impl IncidentEngine {
             if !self.resumed.contains(&id) {
                 let opened = self.store.episodes.get(&id).and_then(|e| e.opened_at).unwrap_or(now);
                 if self.seams.flip_hold.as_ref().is_some_and(|f| f(&id, opened, now)) {
-                    let flip_reprobe_s = settings.int("incidents.flip_reprobe_s").max(1) as f64;
-                    self.flip_reprobe_due.insert(id.clone(), now + flip_reprobe_s);
+                    const FLIP_REPROBE_S: f64 = 30.0;
+                    self.flip_reprobe_due.insert(id.clone(), now + FLIP_REPROBE_S);
                     held_reasons.insert(id, "held: release flip window (waiting for incident-resume)".into());
                     continue;
                 }
@@ -1598,7 +1604,7 @@ impl IncidentEngine {
                 }
                 ep.try_log.len() - 1
             };
-            if let Err(e) = self.save_episodes(&episode_file, episode_max_bytes) {
+            if let Err(e) = self.save_episodes(EPISODE_FILE, episode_max_bytes) {
                 if let Some(ep) = self.store.episodes.get_mut(&id) {
                     ep.try_log.pop();
                     ep.tier2_attempted_in_episode = prev_tier2_flag;
@@ -1658,17 +1664,15 @@ impl IncidentEngine {
             self.last_status.insert(id.clone(), post_probe.status);
             self.last_probed_at.insert(id.clone(), now);
             self.cached_readings.insert(id.clone(), post_probe.clone());
-            let reprobe_s = settings.int("incidents.reprobe_s").max(0) as f64;
-            if reprobe_s > 0.0 {
-                self.reprobe_due.insert(id.clone(), now + reprobe_s);
-            }
+            const REPROBE_S: f64 = 20.0;
+            self.reprobe_due.insert(id.clone(), now + REPROBE_S);
             readings.insert(id, post_probe);
         }
 
         drop(hub_lock);
 
         if self.episodes_corrupt.is_none() {
-            let _ = self.save_episodes(&episode_file, episode_max_bytes);
+            let _ = self.save_episodes(EPISODE_FILE, episode_max_bytes);
         }
 
         let rows: Vec<IncidentRowSnapshot> = specs

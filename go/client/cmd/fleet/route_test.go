@@ -109,10 +109,33 @@ var builtClient struct {
 
 var startEnv = os.Environ()
 
+var testStateHome string
+
 func TestMain(m *testing.M) {
+	var home string
+	if existing := os.Getenv("FLEET_TEST_STATE_ROOT"); existing != "" {
+		testStateHome = existing
+	} else if os.Getenv("FLEETC_HELPER") == "" && os.Getenv("FLEET_TEST_UNIT_CGROUP") == "" && os.Getenv("FLEET_TEST_HANDOFF_FALLBACK") == "" {
+		var err error
+		home, err = os.MkdirTemp("", "fleetc-test-home-")
+		if err != nil {
+			panic(err)
+		}
+		testStateHome = home
+		os.Setenv("FLEET_TEST_STATE_ROOT", home)
+		os.Setenv("HOME", home)
+		os.Setenv("FLEET_HOME", filepath.Join(home, ".fleet"))
+		os.Unsetenv("FAB_HOME")
+		os.Unsetenv("MELD_HOME")
+		os.Unsetenv("FLEETD_SOCK")
+		os.Unsetenv("FLEETD_KEY_FILE")
+	}
 	code := m.Run()
 	if builtClient.dir != "" {
 		os.RemoveAll(builtClient.dir)
+	}
+	if home != "" {
+		os.RemoveAll(home)
 	}
 	os.Exit(code)
 }

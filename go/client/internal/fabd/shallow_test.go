@@ -1,7 +1,6 @@
 package fabd
 
 import (
-	"errors"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -14,23 +13,6 @@ import (
 // failed: 'Failed to traverse parents of commit'. client.py's shallow_safe cured only the Python path. Here a
 // depth-1 clone's snapshot is bundled and unbundled into a fresh bare mirror, and the mirror can walk all it
 // holds, as a push to a node must.
-
-func shallowPair(t *testing.T) (full, shallow string) {
-	t.Helper()
-	tmp := t.TempDir()
-	full = filepath.Join(tmp, "full")
-	runGit(t, tmp, "init", "-q", full)
-	runGit(t, full, "config", "user.name", "t")
-	runGit(t, full, "config", "user.email", "t@example.invalid")
-	for n := 0; n < 3; n++ {
-		write(t, filepath.Join(full, "f.txt"), strconv.Itoa(n)+"\n")
-		runGit(t, full, "add", "f.txt")
-		runGit(t, full, "commit", "-qm", "c"+strconv.Itoa(n))
-	}
-	shallow = filepath.Join(tmp, "shallow")
-	runGit(t, tmp, "clone", "-q", "--depth", "1", "file://"+full, shallow)
-	return full, shallow
-}
 
 // mirrorWalks bundles tip as ShipSource does, unbundles it into a fresh bare mirror, and walks the mirror.
 func mirrorWalks(t *testing.T, repo, tip string) bool {
@@ -46,7 +28,7 @@ func mirrorWalks(t *testing.T, repo, tip string) bool {
 }
 
 func TestAShallowCheckoutsTipShipsAsOneParentlessCommitOfItsTree(t *testing.T) {
-	_, shallow := shallowPair(t)
+	_, shallow, _, _ := shallowPair(t)
 	head := runGit(t, shallow, "rev-parse", "HEAD")
 	tip, tree, err := Snapshot(shallow)
 	if err != nil || tip != head {
@@ -77,8 +59,8 @@ func TestAShallowCheckoutsTipShipsAsOneParentlessCommitOfItsTree(t *testing.T) {
 }
 
 func TestADirtyShallowCheckoutShipsItsWorkingTree(t *testing.T) {
-	_, shallow := shallowPair(t)
-	write(t, filepath.Join(shallow, "f.txt"), "dirty\n")
+	_, shallow, _, _ := shallowPair(t)
+	write(t, filepath.Join(shallow, "b.txt"), "dirty\n")
 	tip, tree, err := Snapshot(shallow)
 	if err != nil {
 		t.Fatal(err)
@@ -87,55 +69,16 @@ func TestADirtyShallowCheckoutShipsItsWorkingTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := runGit(t, shallow, "show", safe+":f.txt"); got != "dirty" {
-		t.Fatalf("f.txt %q", got)
+	if got := runGit(t, shallow, "show", safe+":b.txt"); got != "dirty" {
+		t.Fatalf("b.txt %q", got)
 	}
 	if !mirrorWalks(t, shallow, safe) {
 		t.Fatal("the mirror cannot walk the dirty snapshot")
 	}
 }
 
-func TestAShallowCheckoutsTipFabdHoldsShipsAsItself(t *testing.T) {
-	_, shallow := shallowPair(t)
-	head := runGit(t, shallow, "rev-parse", "HEAD")
-	tree := runGit(t, shallow, "rev-parse", "HEAD^{tree}")
-	snapshot, err := ShallowSafe(shallow, head, tree, nil)
-	if err != nil || snapshot == head {
-		t.Fatalf("the shallow snapshot is a commit of its own: %s %v", snapshot, err)
-	}
-	var asked []string
-	held := func(answer bool, fail error) func(string) (bool, error) {
-		return func(tip string) (bool, error) { asked = append(asked, tip); return answer, fail }
-	}
-	if got, err := ShallowSafe(shallow, head, tree, held(true, nil)); err != nil || got != head {
-		t.Fatalf("a held tip ships as itself: %s %v, want %s", got, err, head)
-	}
-	if got, _, err := SnapshotSafe(shallow, held(true, nil)); err != nil || got != head {
-		t.Fatalf("a clean shallow HEAD fabd holds ships as itself: %s %v, want %s", got, err, head)
-	}
-	if got, _ := ShallowSafe(shallow, head, tree, held(false, nil)); got != snapshot {
-		t.Fatalf("a tip fabd does not hold is the snapshot: %s, want %s", got, snapshot)
-	}
-	if got, _ := ShallowSafe(shallow, head, tree, held(true, errors.New("no answer"))); got != snapshot {
-		t.Fatalf("an unanswered question is the snapshot: %s, want %s", got, snapshot)
-	}
-	if want := []string{head, head, head, head}; strings.Join(asked, ",") != strings.Join(want, ",") {
-		t.Fatalf("asked %v, want the tip each time", asked)
-	}
-	write(t, filepath.Join(shallow, "f.txt"), "dirty\n")
-	asked = nil
-	if got, _, err := SnapshotSafe(shallow, held(true, nil)); err != nil || got == head || len(asked) != 0 {
-		t.Fatalf("a dirty snapshot is never a held tip: %s %v asked %v", got, err, asked)
-	}
-	full, _ := shallowPair(t)
-	asked = nil
-	if _, err := ShallowSafe(full, runGit(t, full, "rev-parse", "HEAD"), tree, held(false, nil)); err != nil || len(asked) != 0 {
-		t.Fatalf("a full checkout asks fabd nothing: %v %v", err, asked)
-	}
-}
-
 func TestAFullCheckoutShipsItsTipUnchanged(t *testing.T) {
-	full, _ := shallowPair(t)
+	full, _, _, _ := shallowPair(t)
 	tip, tree, err := Snapshot(full)
 	if err != nil {
 		t.Fatal(err)
@@ -146,10 +89,10 @@ func TestAFullCheckoutShipsItsTipUnchanged(t *testing.T) {
 }
 
 func TestAncestorsOfStepsBackByPowersOfTwo(t *testing.T) {
-	full, shallow := shallowPair(t)
+	full, shallow, _, _ := shallowPair(t)
 	for n := 3; n < 6; n++ {
-		write(t, filepath.Join(full, "f.txt"), strconv.Itoa(n)+"\n")
-		runGit(t, full, "commit", "-qam", "c"+strconv.Itoa(n))
+		write(t, filepath.Join(full, "b.txt"), strconv.Itoa(n)+"\n")
+		runGit(t, full, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "c"+strconv.Itoa(n))
 	}
 	bases, err := AncestorsOf(full, "HEAD", 16)
 	if err != nil {

@@ -20,7 +20,8 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[("seat.home", read_seat_hom
 const HOMES_KEY: &str = "shared_checkout.home_projects";
 /// How many trunk commits a lane may lack before its first edit is told to take main in, by project; 0 is off.
 const BEHIND_KEY: &str = "shared_checkout.lane_behind_max";
-const HOME_BRANCH_KEY: &str = "seats.home_branch_template";
+/// Seat home branch template (prior default of seats.home_branch_template).
+const HOME_BRANCH_TEMPLATE: &str = "seat/{seat}";
 /// Seconds one local git read may take on the answer path.
 const GIT_S: f64 = 2.0;
 /// What a merge, rebase, pick or revert under way leaves in the worktree's git directory.
@@ -266,7 +267,7 @@ fn home_of(ctx: &LiveFactContext, path: &str, act: &str, word: &str, verb: &str)
     match act {
         "attach" | "create" => {
             let branch = if act == "create" { word.to_owned() } else { here.branch_of(word, path, verb)? };
-            let own = setting(ctx, HOME_BRANCH_KEY).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+            let own = HOME_BRANCH_TEMPLATE
                 .replace("{seat}", &seat).replace("{repo}", here.names.first()?);
             if branch.is_empty() || branch == own || here.trunk().is_some_and(|t| t.branch() == branch) { return None; }
             lane = json!(branch);

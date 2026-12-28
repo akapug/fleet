@@ -763,7 +763,7 @@ impl Toy {
             let (check, place) = (job.ask.check, job.ask.place);
             let core_ms = (spent * 1000.0) as u64;
             let said = if answer == Answer::Failed { self.said(&check, &place, job.seq) } else { None };
-            let _ = tell.send(Proof { check, place, answer, inputs, runner: name.clone(), job: said.unwrap_or_else(|| format!("j{}", job.seq)), started_ms: at, ended_ms: self.now_ms(), core_ms });
+            let _ = tell.send(Proof { check, place, answer, inputs: inputs.map(Into::into), runner: name.clone(), job: said.unwrap_or_else(|| format!("j{}", job.seq)), started_ms: at, ended_ms: self.now_ms(), core_ms , tests_ms: 0 });
         }
     }
     /// A red type check says each file and name, as a compiler does, in a file that is named as the job, as the rooms do.
@@ -959,7 +959,7 @@ impl Run for Toy {
             .map(|(hear, ask)| {
                 hear.recv().unwrap_or_else(|_| {
                     let (now, why) = (self.now_ms(), "the run is over".to_string());
-                    Proof { check: ask.check.clone(), place: ask.place.clone(), answer: Answer::NotAnswered(why), inputs: None, runner: "toy".into(), job: "none".into(), started_ms: now, ended_ms: now, core_ms: 0 }
+                    Proof { check: ask.check.clone(), place: ask.place.clone(), answer: Answer::NotAnswered(why), inputs: None, runner: "toy".into(), job: "none".into(), started_ms: now, ended_ms: now, core_ms: 0 , tests_ms: 0 }
                 })
             })
             .collect()
@@ -977,7 +977,7 @@ impl Shop for Toy {
         }
         let mut bodies: HashMap<usize, String> = HashMap::new();
         let mut body = |f: usize| bodies.entry(f).or_insert_with(|| self.read(place.commit.as_str(), f)).clone();
-        Ok(self.known.iter().enumerate().map(|(t, k)| Listed { test: k.id.clone(), reads: Some(self.digest(t, place.tree.as_str(), &mut body)), danger: true }).collect())
+        Ok(self.known.iter().enumerate().map(|(t, k)| Listed { test: k.id.clone(), reads: Some(self.digest(t, place.tree.as_str(), &mut body).into()), danger: true }).collect())
     }
     /// Each answer as it comes, as the boxes of a real project hand them over.
     fn each(&self, asks: &[Ask], said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) {
@@ -1544,7 +1544,7 @@ fn run_in(s: &Settings, engine: &dyn Engine, rate: &str, over: Option<&Path>) ->
         toy.append(0, Event::Landed(landed)).expect("the log takes the seed");
     }
     for (t, k) in toy.known.iter().enumerate().filter(|_| left.is_none()) {
-        let proof = Proof { check: Check::Test(k.id.clone()), place: first.clone(), answer: Answer::Passed, inputs: Some(toy.digest(t, first.tree.as_str(), &mut |f| toy.read(&seed, f))), runner: "toy".into(), job: "seed".into(), started_ms: 0, ended_ms: 0, core_ms: k.core_ms };
+        let proof = Proof { check: Check::Test(k.id.clone()), place: first.clone(), answer: Answer::Passed, inputs: Some(toy.digest(t, first.tree.as_str(), &mut |f| toy.read(&seed, f)).into()), runner: "toy".into(), job: "seed".into(), started_ms: 0, ended_ms: 0, core_ms: k.core_ms , tests_ms: 0 };
         toy.append(0, Event::Answered(proof)).expect("the log takes the seed's answers");
     }
     let project = Project {
@@ -2011,7 +2011,7 @@ fn say(w: &World, event: Event) {
     w.log.append(w.time.now_ms(), event).expect("the log takes a row");
 }
 fn send_back(w: &World, c: &Change, why: Refusal) {
-    say(w, Event::Refused { change: c.id.clone(), author: c.author.clone(), why });
+    say(w, Event::Refused { change: c.id.clone(), author: c.author.clone(), why, legs: vec![] });
 }
 fn swap(w: &World, old: &str, new: &str) -> bool {
     let trunk = format!("refs/heads/{}", w.project.trunk);

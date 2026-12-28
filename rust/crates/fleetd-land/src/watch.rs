@@ -94,7 +94,7 @@ pub(crate) fn went_round(did: &str) -> bool {
 }
 
 /// The last work that a part has shown.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Work {
     last_ms: u64,
     /// Its last try came to nothing. Until it does something, that it is at it again counts for nothing.
@@ -168,7 +168,7 @@ pub fn unanswered(rows: &[Entry], now_ms: u64) -> Option<String> {
 
 /// Incremental state for [`left`]: tracks only open refused branches and reads on their tips
 /// without retaining every historical change row in memory.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LeftState {
     last: HashMap<String, (Change, Option<(u64, Refusal)>)>,
     reads: HashMap<Oid, Vec<Reader>>,
@@ -374,12 +374,14 @@ pub fn done_on(store: &Path, main: &str, tips: &[&Oid]) -> HashSet<Oid> {
 /// Those of `own` whose patch a commit of main since `since_s` has too.
 fn same_patch<'a>(store: &Path, main: &str, own: &HashSet<&'a str>, since_s: Option<u64>) -> HashSet<&'a str> {
     let Some(since_s) = since_s else { return HashSet::new() };
-    let mut revs: String = own.iter().map(|c| format!("{c}\n")).collect();
-    revs.push_str(&format!("{main}\n"));
     // An hour of room for the clocks of those who commit. A day of it read 3300 commits of main in 21 s, an hour 1100 in 5 s.
     let since = format!("--since=@{}", since_s.saturating_sub(3_600));
-    let Some(patches) = git(store, &["log", "--stdin", "-p", "--no-merges", "--no-ext-diff", "--no-textconv", &since], revs.as_bytes()) else { return HashSet::new() };
-    let Some(ids) = git(store, &["patch-id", "--stable"], &patches) else { return HashSet::new() };
+    let mut revs: Vec<&str> = own.iter().copied().collect();
+    revs.push(main);
+    revs.sort_unstable();
+    let mut log: Vec<&str> = vec!["log", "-p", "--no-merges", "--no-ext-diff", "--no-textconv", since.as_str()];
+    log.extend(revs);
+    let Some(ids) = git_pipe(store, &log, &["patch-id", "--stable"]) else { return HashSet::new() };
     let ids = String::from_utf8_lossy(&ids);
     let ids: Vec<(&str, &str)> = ids.lines().filter_map(|l| l.split_once(' ')).collect();
     let main: HashSet<&str> = ids.iter().filter(|(_, c)| !own.contains(c)).map(|(id, _)| *id).collect();
@@ -398,8 +400,23 @@ fn git(store: &Path, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
     out.status.is_some_and(|s| s.success()).then_some(out.out)
 }
 
+fn git_pipe(store: &Path, producer: &[&str], consumer: &[&str]) -> Option<Vec<u8>> {
+    let command = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"] {
+            cmd.env_remove(name);
+        }
+        cmd.arg("--git-dir").arg(store).args(args);
+        cmd
+    };
+    let (mut prod, mut cons) = (command(producer), command(consumer));
+    // fail-open-allow: no answer means not done, and what is not done is told
+    let out = fleetd_infra::child::bounded_pipe(&mut prod, &mut cons, GIT_LIMIT).ok()?;
+    out.status.is_some_and(|s| s.success()).then_some(out.out)
+}
+
 /// Incremental state for [`silent`]: folds [`Entry`] rows one by one without retaining the log.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SilentState {
     /// The runner said last that the project runs its own tests: none is owed here.
     own_tests: bool,
@@ -412,9 +429,11 @@ pub(crate) struct SilentState {
     // When a round of the tests behind ended.
     rounds: Vec<u64>,
     // The reds of which the last hunt has said all there is: no hunt owes them anything.
+    #[serde(serialize_with = "crate::log::ser_pairs_hash", deserialize_with = "crate::log::de_pairs_hash")]
     told: HashMap<TestId, Oid>,
     // The head that the last hunt for it began at as the first red one, and when it ended. One that broke off has no such row,
     // and its red waits like one that nobody has hunted.
+    #[serde(serialize_with = "crate::log::ser_pairs_hash", deserialize_with = "crate::log::de_pairs_hash")]
     ended: HashMap<TestId, (Option<usize>, u64)>,
     // The commits that an engine up to 7 made for its line of steps: neither main's nor a hunt's.
     line_commits: HashSet<Oid>,

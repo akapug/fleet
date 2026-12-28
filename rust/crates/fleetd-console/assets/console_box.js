@@ -1,7 +1,8 @@
 // What the boxes he answers an agent in share, on Chat and on an agent's own page. Served as a module and loaded
 // by his first mark, his first step into the box (both change the selection: BOX_PRESS in http.rs) or a press on
-// Picture, so neither page pays for it; an agent's lane on Chat asks for it as it is drawn (the taps below). Two
-// things only a pane did: 442 of 1,759 messages quoted a line of the agent's own words, and 118 showed a picture.
+// Picture, so neither page pays for it; an agent's lane on Chat and its own page ask for it as they are drawn (the
+// taps below). Two things only a pane did: 442 of 1,759 messages quoted a line of the agent's own words, and 118
+// showed a picture.
 const box = () => document.querySelector("form[data-write] textarea");
 const say = (text, bad) => {
   const s = document.querySelector("#said");
@@ -17,7 +18,7 @@ function put() {
   // A room's message is also what he replies to (console_chat.js), which puts its writer's name in the box first.
   document.dispatchEvent(new CustomEvent("fleet:quote", {detail: row}));
   const before = b.value.replace(/\n*$/, "\n");
-  b.value = (b.value ? before : "") + text.split("\n").map(l => ("> " + l).trimEnd()).join("\n") + "\n";
+  b.value = (b.value ? before : "") + lines(text) + "\n";
   text = "";
   button.hidden = true;
   b.focus();
@@ -108,8 +109,10 @@ document.addEventListener("fleet:renew", ev => { if (picker || adding) ev.preven
 
 // In an agent's lane any sentence it said can be answered: a tap on it, or on words he marked, puts them above the box, as
 // Reply on its newest answer does with that answer's first line. Sending writes them as "> ..." above his words. A drag or a
-// double tap marks words, and is left alone. console_chat.js asks for this module when such a lane is drawn.
-const SAID = "#rows .turn:not(.asked) .txt", KEPT = "fleet.quote." + location.pathname;
+// double tap marks words, and is left alone. A tap while the box holds words goes below them, so that he answers point by
+// point in one message, each line over its own answer. On the agent's own page every tap goes into the box, also the first:
+// its Send takes what the box shows.
+const SAID = "#rows .turn:not(.asked) .txt,.pane .words:not(.none)", KEPT = "fleet.quote." + location.pathname;
 const lane = () => document.querySelector("form[data-seat]");
 function quote(words) {
   const form = lane();
@@ -142,9 +145,20 @@ function sentence(element, x, y) {
   }
   return line.slice(begin, end).trim();
 }
-let marked = "";
+const lines = words => words.split("\n").map(l => ("> " + l).trimEnd()).join("\n");
+function below(words) {
+  const b = box(), held = lane().dataset.quote, own = b.value.trim();
+  const before = "\n" + (held ? lines(held) + "\n" + own : own), last = "\n" + lines(words);
+  // A second tap on it takes it out again.
+  b.value = (before.endsWith(last) ? before.slice(0, -last.length).trimEnd() : before + "\n" + last + "\n").trimStart();
+  quote("");
+  b.setSelectionRange(b.value.length, b.value.length);
+  b.scrollTop = b.scrollHeight;
+}
+let marked = "", typing = false;
 document.addEventListener("pointerdown", ev => {
   const element = ev.target.closest?.(SAID), held = getSelection();
+  typing = document.activeElement === box();
   marked = element && !held.isCollapsed && element.contains(held.anchorNode) && element.contains(held.focusNode) ? held.toString().trim() : "";
 }, true);
 document.addEventListener("click", ev => {
@@ -155,16 +169,16 @@ document.addEventListener("click", ev => {
     : element && (!now || now === marked) && (marked || sentence(element, ev.clientX, ev.clientY));
   if (!words) return;
   if (!reply && form.dataset.quote === words) return quote("");
-  quote(words);
-  // On a phone a stray tap while he reads brings no keyboard up.
-  if (reply || !matchMedia("(pointer:coarse)").matches) box().focus({preventScroll: true});
+  if (box().value.trim() || element?.closest(".pane")) below(words); else quote(words);
+  // On a phone a stray tap while he reads brings no keyboard up, and one while he writes leaves it up.
+  if (reply || typing || !matchMedia("(pointer:coarse)").matches) box().focus({preventScroll: true});
 });
 document.addEventListener("keydown", ev => { if (ev.key === "Escape" && ev.target === box()) quote(""); });
 // Before console_chat.js reads the box; what the console refuses comes back into it with the quote.
 document.addEventListener("submit", ev => {
   const form = ev.target, field = form.elements?.text, words = form.dataset.quote;
   if (!words || !field.value.trim()) return;
-  field.value = words.split("\n").map(l => ("> " + l).trimEnd()).join("\n") + "\n" + field.value.trim();
+  field.value = lines(words) + "\n" + field.value.trim();
   quote("");
 }, true);
 try { quote(localStorage[KEPT] || ""); } catch {}
@@ -177,3 +191,26 @@ document.addEventListener("paste", ev => {
   pictures(files);
 });
 mark();
+
+const seenRows=new Set();
+let watch;
+const signs=()=>{
+  const room=document.querySelector(".room[data-dm]"),scroller=document.querySelector("#rows");
+  if(!document.body.dataset.key||!room?.dataset.room||!scroller||!IntersectionObserver)return;
+  // One watcher for the page, not one per draw: the live draw adds rows to a page that is already open.
+  if(!watch)watch=new IntersectionObserver(es=>{
+    for(const e of es){
+      const a=e.target,id=a.dataset.id&&!seenRows.has(a.dataset.id)?a.dataset.id:null;
+      clearTimeout(a.seen);a.seen=0;
+      if(!id||!e.isIntersecting||document.hidden)continue;
+      a.seen=setTimeout(()=>{a.seen=0;seenRows.add(id);watch.unobserve(a);fetch("/api/owner/chat/signs",{method:"POST",headers:{"Content-Type":"application/json","X-Fleet-Page":document.body.dataset.key,...win?.headers()},body:JSON.stringify({room:document.querySelector(".room[data-dm]")?.dataset.room||"",rows:[id]})}).catch(()=>{});},1000);
+    }
+  },{root:scroller});
+  scroller.querySelectorAll("article[data-id]").forEach(a=>a.dataset.id&&!seenRows.has(a.dataset.id)&&watch.observe(a));
+};
+// The live draw (console_chat.js) adds rows to a page that is already open, a swapped event replaces them all, and a tab opened in the
+// background starts when he comes to it. Every one of them arms the watch again; the ids already signed stay signed.
+document.addEventListener("swapped",()=>setTimeout(signs,2500));
+document.addEventListener("fleet:chat-drawn",()=>setTimeout(signs,0));
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)setTimeout(signs,0);});
+setTimeout(signs,2500);

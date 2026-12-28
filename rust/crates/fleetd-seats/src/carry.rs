@@ -600,6 +600,9 @@ pub fn carry_env(global_dir: &Path, settings: &Map<String, Value>) -> BTreeMap<S
     for (e, k) in [("FLEET_CARRY_TAIL_PCT", "compaction.carry_tail_pct"), ("FLEET_CARRY_MAX_PCT", "compaction.carry_max_pct")] {
         if let Some(n) = settings.get(k).and_then(Value::as_i64) { env.insert(e.into(), n.to_string()); }
     }
+    // Read by plugins/fleet-carry/hooks/register.ts at each compaction.
+    let names = settings.get("skills.restore_drop_stale").and_then(Value::as_bool).unwrap_or(true);
+    env.insert("FLEET_CARRY_SKILL_NAMES".into(), if names { "1" } else { "0" }.into());
     match settings.get(FACTS_SCOPE_KEY) {
         None => { env.insert(FACTS_SCOPE_ENV.into(), "team".into()); }
         Some(Value::String(s)) if matches!(s.as_str(), "team" | "all") => { env.insert(FACTS_SCOPE_ENV.into(), s.clone()); }
@@ -724,10 +727,7 @@ pub fn facts_card(facts: Option<&Value>, self_seat: Option<&str>, source: &str, 
 const SCORES_FILE: &str = "scores.jsonl";
 /// One terminal record per fold identity under the store, `<session>.<fold id>.json` (the kept client's `carryFoldsPath`).
 const FOLDS_DIR: &str = "folds";
-/// Also the shipped default and hard upper bound of `carry.fold_scan_bytes`.
 pub const FOLD_SCAN_BYTES: u64 = 16 << 20;
-/// `carry.fold_scan_bytes`: the most transcript tail bytes one cold [`FoldScan::read_for`] may read (tighten-only).
-pub const FOLD_SCAN_BOUND_SETTING: &str = "carry.fold_scan_bytes";
 
 fn plain_name(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -749,7 +749,7 @@ pub struct FoldMarks {
     pub fold: Option<String>,
     /// The main-thread boundary the fold follows: the last one before its own, or [`FIRST_FOLD`] for a transcript read
     /// whole with none. It is what a writer can read while the fold is being answered (the kept client's `foldID`,
-    /// go/kept-client/070-fold_score.patch), so it keys the fold's one terminal record ([`record_fold_score`]). None when
+    /// go/client/cmd/fleet/carry.go), so it keys the fold's one terminal record ([`record_fold_score`]). None when
     /// unknown (a cut tail with no boundary, an unreadable transcript).
     pub after: Option<String>,
 }

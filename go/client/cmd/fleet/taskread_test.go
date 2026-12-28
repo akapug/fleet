@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/akapug/fleet/client/internal/testdir"
 	"net"
 	"os"
 	"path/filepath"
@@ -71,11 +72,7 @@ func TestBareTaskShowReachesFleetdForItsUsage(t *testing.T) {
 // auto-promote, so only explicit children reach their handlers (and a parent not_yet row,
 // when present, shadows missing children without blocking declared ones).
 func TestNativeTaskPrioritiesAndHandoffOverrideTheShippedNotYetParent(t *testing.T) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := readRoutes(filepath.Clean(filepath.Join(cwd, "../../..")))
+	loaded, err := readRoutes(testdir.Dir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,11 +184,7 @@ func TestNativeTaskWritersReachFleetd(t *testing.T) {
 }
 
 func TestNativeTaskLifecycleRoutesAreForwardOnly(t *testing.T) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	table, err := readRoutes(filepath.Clean(filepath.Join(cwd, "../../..")))
+	table, err := readRoutes(testdir.Dir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

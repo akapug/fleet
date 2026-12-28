@@ -13,7 +13,8 @@ use fleetd_chat::owneraway;
 use fleetd_infra::fs::read_regular;
 use fleetd_infra::json;
 use fleetd_infra::regex::{python as compile_python_regex, Regex};
-use fleetd_seats::identity::{self, SettingRead, Settings};
+use fleetd_infra::time::{parse_ts_epoch, Zone};
+use fleetd_seats::identity;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -389,6 +390,53 @@ fn read_posture_doc(path: &Path) -> Option<Result<serde_json::Map<String, Value>
 pub(crate) struct PostureRender {
     pub(crate) block: String,
     pub(crate) canonical: String,
+    /// When the owner wrote the notice, where its record says.
+    pub(crate) noticed: Option<i64>,
+}
+
+fn notice_epoch(obj: &serde_json::Map<String, Value>) -> Option<i64> {
+    obj.get("ts")
+        .and_then(|v| {
+            v.as_str()
+                .and_then(parse_ts_epoch)
+                .map(|t| t.floor() as i64)
+                .or_else(|| v.as_i64())
+                .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.floor() as i64))
+        })
+        .filter(|&epoch| epoch > 0)
+}
+
+/// Format an `owner-notice` record as `By, MM-DD H:MM AM/PM PT, standing: TEXT` when `"by"` and/or `"ts"` are
+/// present, falling back to plain `TEXT` when neither is present or parseable.
+fn format_standing_notice(obj: &serde_json::Map<String, Value>, raw_text: &str) -> String {
+    let text = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let by = obj
+        .get("by")
+        .and_then(Value::as_str)
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut chars = s.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        });
+    let when = notice_epoch(obj)
+        .map(|epoch| {
+            let (zone, label) = match Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles") {
+                Ok(z) => (z, "PT"),
+                Err(_) => (Zone::utc(), "UTC"),
+            };
+            let (_, m, d) = zone.date_at(epoch);
+            format!("{m:02}-{d:02} {} {label}", zone.clock_12h(epoch))
+        });
+    match (by, when) {
+        (Some(by), Some(when)) => format!("{by}, {when}, standing: {text}"),
+        (Some(by), None) => format!("{by}, standing: {text}"),
+        (None, Some(when)) => format!("{when}, standing: {text}"),
+        (None, None) => text,
+    }
 }
 
 /// Render what stands about the owner beside the prompt, from `<chat_dir>/owner-notice` and the away flag's read status,
@@ -401,10 +449,12 @@ pub(crate) fn posture_lane_with_canonical(global_dir: &Path, chat_dir: Option<&P
         lines.push(format!("{POSTURE_TAG}unread: {why}"));
     }
     let notice_path = dir.join("owner-notice");
+    let mut noticed = None;
     if let Some(res) = read_posture_doc(&notice_path) {
+        noticed = res.as_ref().ok().and_then(notice_epoch);
         match res {
             Ok(obj) => match obj.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                Some(text) => lines.push(format!("{POSTURE_TAG}{}", text.split_whitespace().collect::<Vec<_>>().join(" "))),
+                Some(text) => lines.push(format!("{POSTURE_TAG}{}", format_standing_notice(&obj, text))),
                 None => lines.push(format!("{POSTURE_TAG}unread: {} holds no notice text", notice_path.display())),
             },
             Err(line) => lines.push(line),
@@ -417,22 +467,13 @@ pub(crate) fn posture_lane_with_canonical(global_dir: &Path, chat_dir: Option<&P
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    Some(PostureRender { block, canonical })
+    Some(PostureRender { block, canonical, noticed })
 }
 
 /// Render what stands about the owner beside the prompt, from `<chat_dir>/owner-notice` and the away flag's read status, capped to `budget` UTF-8 bytes.
 #[cfg(test)]
 pub(crate) fn posture_lane(global_dir: &Path, chat_dir: Option<&Path>, budget: usize) -> Option<String> {
     posture_lane_with_canonical(global_dir, chat_dir, budget).map(|r| r.block)
-}
-
-/// The effective settings map as the identity module reads it.
-struct MapRef<'a>(&'a BTreeMap<String, Value>);
-
-impl Settings for MapRef<'_> {
-    fn read(&self, key: &str) -> SettingRead {
-        self.0.get(key).cloned().map_or(SettingRead::Absent, SettingRead::Value)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,15 +513,14 @@ pub(crate) fn ending_lane(
     heard: impl FnOnce() -> Result<Option<Value>, String>,
     quiet: impl FnOnce() -> bool,
     budget: usize,
+    helper: bool,
 ) -> Ending {
     if budget == 0 || session.is_none_or(str::is_empty) { return Ending::default(); }
     let mode_owned = crate::away_ending::ending_mode(settings);
     let mode = mode_owned.as_str();
     if mode == "off" { return Ending::default(); }
-    let entry = environ.get("CLAUDE_CODE_ENTRYPOINT").map(|s| s.trim()).unwrap_or("");
-    let headless = settings.get("away.headless_entrypoints").and_then(Value::as_array)
-        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(entry)));
-    if !entry.is_empty() && headless { return Ending::default(); }
+    let entry = if helper { "" } else { environ.get("CLAUDE_CODE_ENTRYPOINT").map(|s| s.trim()).unwrap_or("") };
+    if crate::away_ending::is_headless_entrypoint(entry) { return Ending::default(); }
     let render = |line: String, memo| {
         Ending { block: join_within_budget(&[line], budget), memo: Some(memo), ..Ending::default() }
     };
@@ -501,7 +541,7 @@ pub(crate) fn ending_lane(
     } else {
         (settings, mode)
     };
-    let face = seat.filter(|_| identity::shown(&MapRef(settings), "face.show_away")).and_then(|name| {
+    let face = seat.and_then(|name| {
         let path = identity::path_for(&identity::state_dir_of(global_dir));
         identity::worn_for_display(identity::faces_read(&path), name)
     });
@@ -556,19 +596,11 @@ fn tokens_word(n: i64) -> String {
 
 pub(crate) fn fill_clause(
     global_dir: &Path,
-    settings: &BTreeMap<String, Value>,
+    _settings: &BTreeMap<String, Value>,
     seat: Option<&str>,
     transcript_path: Option<&str>,
 ) -> Option<String> {
-    let share = settings
-        .get("inject.fill_share")
-        .or_else(|| crate::facts::catalog_default("inject.fill_share"))
-        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.4);
-    if share <= 0.0 {
-        return None;
-    }
+    let share = 0.4_f64;
     let seat = seat.filter(|s| !s.is_empty())?;
     let transcript = transcript_path.filter(|s| !s.is_empty())?;
     let fill_path = global_dir.join(".state").join("autofold-fill.json");
@@ -638,7 +670,7 @@ pub(crate) fn state_lane(
     global_dir: &Path,
     budget: usize,
     active: bool,
-    owed: usize,
+    owed: crate::facts::owed_by::OwedCounts,
     seat: Option<&str>,
     heard: Option<&str>,
 ) -> StateLane {
@@ -650,7 +682,7 @@ pub(crate) fn state_lane_with_fill(
     global_dir: &Path,
     budget: usize,
     active: bool,
-    owed: usize,
+    owed: crate::facts::owed_by::OwedCounts,
     fill: Option<&str>,
     seat: Option<&str>,
     heard: Option<&str>,
@@ -677,7 +709,7 @@ pub(crate) fn state_lane_with_fill(
                             .and_then(|r| r.get("count"))
                             .and_then(Value::as_u64)
                             .unwrap_or(0) as usize;
-                        if kernel + owed == 0 {
+                        if kernel + owed.total() == 0 {
                             body = swap_owes_clause(&body, None);
                             out.clear_owes = true;
                         } else {
@@ -727,7 +759,10 @@ fn mood_way(id: &str) -> Option<String> {
     let (kind, rest) = id.split_once('/')?;
     let name = rest.split('/').next()?;
     Some(match kind {
-        "mood-blocker" => format!("ends with a task --ref mood:{name}, or its next check-in without a blocker"),
+        "mood-blocker" => format!(
+            "ends with a task --ref mood:{name} (or --ref friction-cause:pain|<slug> for the pain it names), \
+             or its next check-in without a blocker"
+        ),
         "mood-low" => format!("ends when {name} rates itself better and no cure task is open"),
         "mood-pain" => format!("ends with a task --ref mood:{name}"),
         "mood-ask" => format!("ends when {name} checks in"),
@@ -735,9 +770,34 @@ fn mood_way(id: &str) -> Option<String> {
     })
 }
 
-fn owe_clause(kernel: usize, oldest: Option<&str>, since: Option<f64>, owed: usize) -> String {
-    let yours = if owed > 0 {
-        format!(" ({owed} yours: fleet chat pending, fleet chat meld status)")
+fn owed_commands(owed: crate::facts::owed_by::OwedCounts) -> String {
+    match (owed.chat_pending, owed.melds) {
+        (0, 0) => String::new(),
+        (_, 0) => "fleet chat pending".to_string(),
+        (0, _) => "fleet chat meld status".to_string(),
+        (c, m) => format!("{c} fleet chat pending, {m} fleet chat meld status"),
+    }
+}
+
+/// The parenthetical breakdown beside a kernel or fleet obligations count.
+fn owed_paren(owed: crate::facts::owed_by::OwedCounts) -> String {
+    match (owed.chat_pending, owed.melds) {
+        (0, 0) => String::new(),
+        (c, 0) => format!("{c} yours: fleet chat pending"),
+        (0, m) => format!("{m} yours: fleet chat meld status"),
+        (c, m) => format!("{c} fleet chat pending, {m} fleet chat meld status"),
+    }
+}
+
+fn owe_clause(
+    kernel: usize,
+    oldest: Option<&str>,
+    since: Option<f64>,
+    owed: crate::facts::owed_by::OwedCounts,
+) -> String {
+    let total = owed.total();
+    let yours = if total > 0 {
+        format!(" ({})", owed_paren(owed))
     } else {
         String::new()
     };
@@ -751,12 +811,12 @@ fn owe_clause(kernel: usize, oldest: Option<&str>, since: Option<f64>, owed: usi
             detail = format!("{detail}; {way}");
         }
         if detail.is_empty() {
-            format!("you owe {}{yours}", kernel + owed)
+            format!("you owe {}{yours}", kernel + total)
         } else {
-            format!("you owe {}: {detail}{yours}", kernel + owed)
+            format!("you owe {}: {detail}{yours}", kernel + total)
         }
     } else {
-        format!("you owe {owed}: fleet chat pending, fleet chat meld status")
+        format!("you owe {total}: {}", owed_commands(owed))
     }
 }
 
@@ -781,22 +841,23 @@ fn swap_owes_clause(line: &str, clause: Option<&str>) -> String {
     parts.join(" \u{00b7} ")
 }
 
-/// `obligations: N open` becomes `obligations: N+owed open (owed yours: ...)`; a line with no obligations clause gets one.
-fn fold_owed(line: &str, owed: usize) -> String {
-    if owed == 0 {
+/// `obligations: N open` becomes `obligations: N+owed open (...)`; a line with no obligations clause gets one.
+fn fold_owed(line: &str, owed: crate::facts::owed_by::OwedCounts) -> String {
+    let total = owed.total();
+    if total == 0 {
         return line.to_string();
     }
-    let yours = format!("{owed} yours: fleet chat pending, fleet chat meld status");
+    let yours = owed_paren(owed);
     const HEAD: &str = "obligations: ";
     if let Some(at) = line.find(HEAD) {
         let rest = &line[at + HEAD.len()..];
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         if let (Ok(n), Some(tail)) = (digits.parse::<usize>(), rest[digits.len()..].strip_prefix(" open")) {
-            return format!("{}{HEAD}{} open ({yours}){tail}", &line[..at], n + owed);
+            return format!("{}{HEAD}{} open ({yours}){tail}", &line[..at], n + total);
         }
     }
     let body = line.strip_prefix(STATE_TAG).unwrap_or(line);
-    format!("{STATE_TAG}{HEAD}{owed} open ({yours}) \u{00b7} {body}")
+    format!("{STATE_TAG}{HEAD}{total} open ({yours}) \u{00b7} {body}")
 }
 
 #[cfg(test)]
@@ -814,7 +875,7 @@ mod tests {
         let settings = BTreeMap::from([("away.ending_mode".into(), serde_json::json!("headline"))]);
         let render = |budget, prior| ending_lane(
             Path::new("."), &settings, &BTreeMap::new(), None, Some("test-session"),
-            || Arrival::Passive, || Ok(prior), || false, budget,
+            || Arrival::Passive, || Ok(prior), || false, budget, false,
         );
         let clipped = render(16, None);
         assert_eq!(clipped.block.as_deref(), Some("[fleet posture]"));
@@ -831,7 +892,7 @@ mod tests {
             let settings = BTreeMap::from([("away.ending_mode".into(), serde_json::json!(mode))]);
             let render = |arrival| ending_lane(
                 Path::new("."), &settings, &BTreeMap::new(), None, Some("test-session"),
-                || arrival, || panic!("this arm has no passive directive to compare"), || false, 640,
+                || arrival, || panic!("this arm has no passive directive to compare"), || false, 640, false,
             );
             let present = render(Arrival::Present);
             assert!(present.block.as_deref().is_some_and(|s| s.starts_with("[fleet posture] PRESENT:")), "{mode}");
@@ -896,6 +957,47 @@ mod tests {
         let lane = posture_lane(&dir, Some(&dir), 640);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(lane.as_deref(), Some("[fleet posture] back at noon"));
+    }
+
+    /// Standing notice includes `"by"` and `"ts"` in PT (`By, MM-DD H:MM AM/PM PT, standing: TEXT`),
+    /// with graceful fallbacks when either field is missing or unparseable.
+    #[test]
+    fn the_owner_notice_renders_by_and_pt_stamp_when_present() {
+        let dir = scratch("notice-stamp");
+        let check = |body: &str, expected: &str| {
+            fs::write(dir.join("owner-notice"), body).unwrap();
+            assert_eq!(posture_lane(&dir, Some(&dir), 640).as_deref(), Some(expected), "body={body}");
+        };
+        check(
+            r#"{"v": 1, "text": "keep polishing  fab, get the next version live .", "by": "alice", "door": "owner-prompt:demo-front", "ts": "2026-12-25T19:36:42Z"}"#,
+            "[fleet posture] Alice, 12-25 11:36 AM PT, standing: keep polishing fab, get the next version live .",
+        );
+        // Numeric epoch ts (as console chat writes via now_s()) and DST (PDT, UTC-7).
+        check(
+            r#"{"v": 1, "text": "back at 3pm", "by": "Alice", "door": "web", "ts": 1783188300}"#,
+            "[fleet posture] Alice, 07-04 11:05 AM PT, standing: back at 3pm",
+        );
+        // Only "by" present or unparseable "ts".
+        check(
+            r#"{"text": "check in later", "by": "alice", "ts": "not-a-ts"}"#,
+            "[fleet posture] Alice, standing: check in later",
+        );
+        // Only "ts" present ("by" missing/empty).
+        check(
+            r#"{"text": "check in later", "by": " ", "ts": "2026-12-25T19:36:42Z"}"#,
+            "[fleet posture] 12-25 11:36 AM PT, standing: check in later",
+        );
+        // Epoch 0 / fallback timestamp is treated as absent.
+        check(
+            r#"{"text": "check in later", "by": "alice", "ts": 0}"#,
+            "[fleet posture] Alice, standing: check in later",
+        );
+        // Legacy text-only record still falls back to plain "[fleet posture] TEXT".
+        check(
+            r#"{"text": "back at  noon"}"#,
+            "[fleet posture] back at noon",
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn hook_home_with_reflexes(label: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
@@ -1098,8 +1200,9 @@ mod tests {
             br#"{"line":"obligations: 0 open \u00b7 BNW RED: 1 (oldest 65m: task/1)","updated_at":1700000000.0}"#,
         )
         .unwrap();
-        let lane = state_lane(&dir, 640, true, 0, None, None);
-        let owed = state_lane(&dir, 640, true, 3, None, None);
+        let zero = crate::facts::owed_by::OwedCounts::default();
+        let lane = state_lane(&dir, 640, true, zero, None, None);
+        let owed = state_lane(&dir, 640, true, crate::facts::owed_by::OwedCounts { chat_pending: 2, melds: 1 }, None, None);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(
             lane.line.as_deref(),
@@ -1107,7 +1210,7 @@ mod tests {
         );
         assert_eq!(
             owed.line.as_deref(),
-            Some("[fleet state] obligations: 3 open (3 yours: fleet chat pending, fleet chat meld status) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+            Some("[fleet state] obligations: 3 open (2 fleet chat pending, 1 fleet chat meld status) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
         );
     }
 
@@ -1121,7 +1224,8 @@ mod tests {
             br#"{"line":"obligations: 5 open \u00b7 BNW RED: 1 (oldest 65m: task/1)","updated_at":1700000000.0,"owners":{"seat-a":{"count":2,"oldest":"task/7","since":1700000000.0},"seat-b":{"count":3,"oldest":"task/3","since":1699990000.0}}}"#,
         )
         .unwrap();
-        let a = state_lane(&dir, 640, true, 0, Some("seat-a"), None);
+        let zero = crate::facts::owed_by::OwedCounts::default();
+        let a = state_lane(&dir, 640, true, zero, Some("seat-a"), None);
         assert_eq!(
             a.line.as_deref(),
             Some("[fleet state] you owe 2: task/7 (since 22:13Z) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
@@ -1129,14 +1233,14 @@ mod tests {
         let clause = "you owe 2: task/7 (since 22:13Z)";
         assert_eq!(a.clause.as_deref(), Some(clause));
         assert!(!a.clear_owes);
-        // What the seat owes by chat/meld folds into the same clause.
-        let a_owed = state_lane(&dir, 640, true, 1, Some("seat-a"), None);
+        // What the seat owes by chat/meld folds into the same clause, naming only the non-zero command.
+        let a_owed = state_lane(&dir, 640, true, crate::facts::owed_by::OwedCounts { chat_pending: 1, melds: 0 }, Some("seat-a"), None);
         assert_eq!(
             a_owed.line.as_deref(),
-            Some("[fleet state] you owe 3: task/7 (since 22:13Z) (1 yours: fleet chat pending, fleet chat meld status) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+            Some("[fleet state] you owe 3: task/7 (since 22:13Z) (1 yours: fleet chat pending) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
         );
         // seat-b reads its own oldest.
-        let b = state_lane(&dir, 640, true, 0, Some("seat-b"), None);
+        let b = state_lane(&dir, 640, true, zero, Some("seat-b"), None);
         assert!(
             b.line.as_deref().is_some_and(|l| l.contains("you owe 3: task/3 (since ")),
             "seat-b line: {:?}",
@@ -1144,25 +1248,39 @@ mod tests {
         );
         // A seat the owners map does not name owes only its chat/meld debts; owes nothing at all -> the
         // clause is dropped and the lane clears the heard digest.
-        let idle = state_lane(&dir, 640, true, 0, Some("seat-c"), None);
+        let idle = state_lane(&dir, 640, true, zero, Some("seat-c"), None);
         assert_eq!(
             idle.line.as_deref(),
             Some("[fleet state] BNW RED: 1 (oldest 65m: task/1)")
         );
         assert!(idle.clause.is_none());
         assert!(idle.clear_owes);
-        let chat_only = state_lane(&dir, 640, true, 2, Some("seat-c"), None);
+        let chat_only = state_lane(&dir, 640, true, crate::facts::owed_by::OwedCounts { chat_pending: 2, melds: 0 }, Some("seat-c"), None);
         assert_eq!(
             chat_only.line.as_deref(),
-            Some("[fleet state] you owe 2: fleet chat pending, fleet chat meld status \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+            Some("[fleet state] you owe 2: fleet chat pending \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+        );
+        let meld_only = state_lane(&dir, 640, true, crate::facts::owed_by::OwedCounts { chat_pending: 0, melds: 1 }, Some("seat-c"), None);
+        assert_eq!(
+            meld_only.line.as_deref(),
+            Some("[fleet state] you owe 1: fleet chat meld status \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+        );
+        let both = state_lane(&dir, 640, true, crate::facts::owed_by::OwedCounts { chat_pending: 1, melds: 1 }, Some("seat-c"), None);
+        assert_eq!(
+            both.line.as_deref(),
+            Some("[fleet state] you owe 2: 1 fleet chat pending, 1 fleet chat meld status \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
         );
         assert_eq!(
-            super::owe_clause(1, Some("mood-blocker/otter-1"), None, 0),
-            "you owe 1: mood-blocker/otter-1; ends with a task --ref mood:otter-1, or its next check-in without a blocker"
+            super::owe_clause(1, Some("mood-blocker/otter-1"), None, zero),
+            "you owe 1: mood-blocker/otter-1; ends with a task --ref mood:otter-1 (or --ref friction-cause:pain|<slug> for the pain it names), or its next check-in without a blocker"
+        );
+        assert_eq!(
+            super::owe_clause(1, Some("mood-pain/hang"), None, zero),
+            "you owe 1: mood-pain/hang; ends with a task --ref mood:hang"
         );
         // The clause this context already heard is not said again; a changed one is.
         let digest = fleetd_infra::crypto::sha256_hex(clause.as_bytes())[..16].to_string();
-        let heard = state_lane(&dir, 640, true, 0, Some("seat-a"), Some(digest.as_str()));
+        let heard = state_lane(&dir, 640, true, zero, Some("seat-a"), Some(digest.as_str()));
         assert_eq!(
             heard.line.as_deref(),
             Some("[fleet state] BNW RED: 1 (oldest 65m: task/1)")
@@ -1176,14 +1294,15 @@ mod tests {
     #[test]
     fn state_lane_reports_unread_when_pulse_not_published() {
         let dir = scratch("state-missing");
+        let zero = crate::facts::owed_by::OwedCounts::default();
         assert_eq!(
-            state_lane(&dir, 640, true, 0, None, None).line.as_deref(),
+            state_lane(&dir, 640, true, zero, None, None).line.as_deref(),
             Some("[fleet state] unread: bones pulse not published")
         );
-        assert!(state_lane(&dir, 640, false, 0, None, None).line.is_none());
+        assert!(state_lane(&dir, 640, false, zero, None, None).line.is_none());
         assert_eq!(
-            state_lane(&dir, 640, true, 2, None, None).line.as_deref(),
-            Some("[fleet state] obligations: 2 open (2 yours: fleet chat pending, fleet chat meld status) \u{00b7} unread: bones pulse not published")
+            state_lane(&dir, 640, true, crate::facts::owed_by::OwedCounts { chat_pending: 2, melds: 0 }, None, None).line.as_deref(),
+            Some("[fleet state] obligations: 2 open (2 yours: fleet chat pending) \u{00b7} unread: bones pulse not published")
         );
         let _ = fs::remove_dir_all(&dir);
     }

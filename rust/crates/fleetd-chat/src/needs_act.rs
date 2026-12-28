@@ -27,7 +27,7 @@ pub const LEAVE: &str = "leave";
 pub type Row = crate::render::Row;
 
 /// What the classifier reads besides the row: the settings and the owner's names (machine.owner_names, read once a pass).
-/// The argument bundle the meld door and the rapid wait pass through their readers; each method delegates to this module's
+/// The argument bundle the meld door passes through their readers; each method delegates to this module's
 /// free functions so there is one classifier, not a second copy behind the type.
 pub struct Law<'a> {
     pub settings: &'a Settings,
@@ -214,9 +214,31 @@ fn owner_named(low: &str, owners: &[String]) -> bool {
     })
 }
 
+pub(crate) const DM_ASK_WORDS: &[&str] = &[
+    "please", "pls", "can you", "could you", "would you", "will you", "would it", "you must", "(you)",
+    "you should", "you need", "need", "needs", "needed", "if you", "let me know", "lmk", "your row",
+    "your move", "your turn", "your call", "yours", "waiting on you", "waiting for you", "back with you",
+    "owner", "asap", "red", "`fleet", "^read", "^re-read", "^run", "^rerun", "^re-run", "^record",
+    "^review", "^check", "^confirm", "^approve", "^answer", "^reply", "^respond", "^send", "^post",
+    "^land", "^merge", "^rebase", "^push", "^pull", "^take", "^claim", "^stop", "^start", "^restart",
+    "^resume", "^relaunch", "^re-arm", "^rearm", "^fix", "^cure", "^apply", "^use", "^dispatch",
+    "^re-dispatch", "^redispatch", "^ask", "^tell", "^look", "^verify", "^retry", "^release", "^cancel",
+    "^kill", "^set", "^raise", "^file", "^close", "^reopen", "^assign", "^route", "^decide", "^choose",
+    "^pick", "^add", "^remove", "^drop", "^revert", "^ping", "^wake", "^join", "^ack", "^acknowledge",
+    "^sign", "^accept", "^reject", "^concur", "^mark", "^rule", "^go", "^do", "^don't", "^dont", "^never",
+    "^try", "^put", "^grant", "^allow", "^unblock", "^present", "^hand", "^give", "^share", "^report",
+    "^ship", "^build", "^test", "^measure", "^note", "^see", "^hold", "^keep",
+];
+
+pub(crate) const REPORT_LEADS: &[&str] = &["LANDED", "CONCUR", "CLOSED", "ACK", "taking", "accepted", "read recorded"];
+
+fn dm_ask_words_compiled() -> Option<AskWords> {
+    AskWords::compile(&DM_ASK_WORDS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+}
+
 /// `asks(text)`: THE ONE ASK HEURISTIC. Unreadable words, or no text, answer true.
 pub fn asks(settings: &Settings, text: &str) -> bool {
-    let Some(words) = setting_words(settings, "chat.dm_ask_words").and_then(|w| AskWords::compile(&w)) else { return true };
+    let Some(words) = dm_ask_words_compiled() else { return true };
     if text.contains('?') { return true; }
     let low = text.to_lowercase();
     if words.loose_hit(&low) || owner_named(&low, &owner_names(settings)) { return true; }
@@ -415,10 +437,10 @@ pub(crate) fn has_question_or_ask(text: &str) -> bool {
 /// Does the row plainly ask: a "?", a [CLEAR_ASKS] phrase, or an imperative of `chat.dm_ask_words` (its `^` entries) opening
 /// what follows this seat's own name? A pair room's row that does not name the seat speaks to it from the start. Words that
 /// do not read answer `true`.
-fn clear_ask(settings: &Settings, text: &str, names: &[String]) -> bool {
+fn clear_ask(_settings: &Settings, text: &str, names: &[String]) -> bool {
     let compile = |w: Vec<String>| AskWords::compile(&w);
     let (Some(words), Some(phrases)) = (
-        setting_words(settings, "chat.dm_ask_words").and_then(compile),
+        dm_ask_words_compiled(),
         compile(CLEAR_ASKS.map(String::from).to_vec()),
     ) else {
         return true;
@@ -483,25 +505,82 @@ fn orders_nothing(settings: &Settings, row: &Row, names: &[String]) -> bool {
     {
         return false;
     }
-    // A rest's router added this seat to the row (restroute.rs); an <ask> or a verdict sealed for it is an order too.
-    let routed = row.get("addressees").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
-        .any(|a| a.contains_key(crate::restroute::ROUTED_FROM) && addr_matches(a, names));
+    // A routed row is an order; an <ask> or a verdict sealed for the seat is one too.
     let sealed_order = crate::tags::form(row).into_iter().flatten().any(|item| match item.get("tag").and_then(Value::as_str) {
         Some("verdict") => true,
         Some("ask") => item.get("attrs").and_then(|a| a.get("of")).and_then(Value::as_str)
             .is_none_or(|of| names_match(of.strip_prefix("seat:").unwrap_or(of), names.iter())),
         _ => false,
     });
-    !routed && !sealed_order
+    !routed_here(row, names) && !sealed_order
 }
 
-pub fn named_only_below(settings: &Settings, row: &Row, names: &[String]) -> bool {
+/// Words that, right before a name, speak about its agent and ask it nothing ("report to @x", "from @x").
+const BEFORE_ABOUT: [&str; 11] = ["to", "tell", "from", "by", "with", "of", "for", "after", "until", "via", "ask"];
+/// What, right after a name that neither opens its sentence nor follows a colon, only tells of its agent.
+const AFTER_ABOUT: [&str; 11] = ["said", "says", "has", "had", "was", "is", "wrote", "found", "landed", "asked", "took"];
+
+/// Is every mention of `names` in this unquoted sentence PROVEN to ask it nothing? Any doubt is `false`.
+fn only_spoken(sentence: &str, names: &[String]) -> bool {
+    let asks = words(sentence).any(|w| matches!(w, "please" | "pls" | "you" | "your"));
+    sentence.match_indices('@').all(|(at, _)| {
+        let tail = sentence[at + 1..].split('@').next().unwrap_or_default();
+        let this = &sentence[at..at + 1 + tail.len()];
+        if !names.iter().any(|n| mentions(this, n)) {
+            return true;
+        }
+        let after = sentence[at + 1..].trim_start_matches(|c| is_ident_char(c) || c == '/');
+        if asks || after.contains('?') || after.starts_with(':') {
+            return false;
+        }
+        let before = &sentence[..at];
+        let near = before.ends_with(char::is_whitespace)
+            && before.split_whitespace().next_back().is_some_and(|w| BEFORE_ABOUT.contains(&w.trim_start_matches('(')));
+        if near || (before.ends_with('(') && after.starts_with(')')) {
+            return true;
+        }
+        // The sender's own [FYI] on the name, or a mood notice's "@x check-in".
+        if after.starts_with(" [fyi]") || after.starts_with(" check-in") {
+            return true;
+        }
+        // A name that opens its sentence, or follows a colon, may be given a job ("...: @x has read it, it says why").
+        let start = before.trim_start_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '['));
+        if lead_tokens(start).len() >= start.len() || before.trim_end().ends_with(':') {
+            return false;
+        }
+        after.starts_with("'s ") || after.split_whitespace().next().is_some_and(|w| {
+            after.starts_with(' ') && AFTER_ABOUT.contains(&w.trim_end_matches([',', '.', ';', ')']))
+        })
+    })
+}
+
+pub fn spoken_about(row: &Row, names: &[String]) -> bool {
     let Some(text) = text_of(row) else { return false };
-    may_hold(settings, row, names)
+    if ["dm", "react"].iter().any(|k| truthy(row.get(*k))) || rfrom_matches(row, names) || routed_here(row, names)
+        || row.get("origin").and_then(Value::as_str).is_some_and(owner_message_origin)
+    {
+        return false;
+    }
+    let lead = crate::address::addressed_tokens(text);
+    let clean = crate::ownerorder::unquoted(&strip_code_spans(text));
+    !lead.is_empty()
+        && !lead.iter().any(|t| crate::address::is_broadcast(&format!("@{t}")))
+        && !crate::address::lead_names_match(&lead, names)
         && mentions_any(text, names)
-        && !crate::address::addressee_tokens(&lead_tokens(text)).is_empty()
-        && !crate::address::lead_names_match(&crate::address::addressed_tokens(text), names)
-        && !order_beside(&strip_code_spans(text), names)
+        && !order_beside(&clean, names)
+        && crate::ownerorder::sentences(&clean).iter().all(|s| only_spoken(s, names))
+}
+
+/// A rest's router added this seat to the row (restroute.rs).
+fn routed_here(row: &Row, names: &[String]) -> bool {
+    row.get("addressees").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
+        .any(|a| a.contains_key(crate::restroute::ROUTED_FROM) && addr_matches(a, names))
+}
+
+/// Is this a row that only speaks about the seat ([`spoken_about`]) and orders it nothing ([`orders_nothing`])? It needs
+/// no act of it and does not start it; the seat reads it at its next tool boundary.
+pub fn named_only_below(settings: &Settings, row: &Row, names: &[String]) -> bool {
+    may_hold(settings, row, names) && spoken_about(row, names)
 }
 
 /// A meeting's room (`meld-<number>...`), not a pair's standing room.
@@ -551,6 +630,10 @@ pub fn asks_nothing(settings: &Settings, row: &Row, room: &str, names: &[String]
         && !(crate::store::is_verify_sender(&from_str(row)) && urgent(settings, row))
 }
 
+pub fn from_fleet(settings: &Settings, row: &Row, tag: &str) -> bool {
+    crate::store::is_service_name(settings, &from_str(row)) && text_of(row).is_some_and(|text| has_tag(text, tag))
+}
+
 /// `needs_act(row, names)`: does this row need an ACT from the seat whose names are given?
 pub fn needs_act(settings: &Settings, row: &Row, names: &[String]) -> bool {
     if !known_names(names) { return true; }
@@ -572,13 +655,13 @@ pub fn needs_act(settings: &Settings, row: &Row, names: &[String]) -> bool {
 }
 
 /// `post.report_lead`: the failure-report precedence word a text leads with past its mentions, or `None`.
-pub fn report_lead(settings: &Settings, text: &str) -> Option<String> {
+pub fn report_lead(_settings: &Settings, text: &str) -> Option<String> {
     if text.trim().is_empty() { return None; }
     let low = body_after_lead(text).to_lowercase();
-    setting_words(settings, "chat.report_leads")?.into_iter().find(|word| {
+    REPORT_LEADS.iter().find(|word| {
         let lead = word.to_lowercase();
         low.starts_with(&lead) && low.chars().nth(lead.chars().count()).is_none_or(|c| !(is_word_char(c) || c == '-'))
-    })
+    }).map(|w| (*w).to_string())
 }
 
 /// `lead_mention`: `text` led by this seat's @mention when the delivery line would cut every mention of it.

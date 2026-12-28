@@ -178,6 +178,7 @@ pub struct Stamp {
 }
 
 impl Stamp {
+/// own-stamp: a saturating ns fold of the identity for the fold's own resume stamp
     /// statkey.identity over a stat.
     pub fn of(md: &std::fs::Metadata) -> Self {
         Stamp {

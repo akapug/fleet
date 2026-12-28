@@ -7,7 +7,7 @@
 
 use super::agy::{
     account_of, binary_of, cached_reading, five_hour_spent, left, no_conversation, orca_reading,
-    pct, roomy_login, user_home, with_account, Account, Orca,
+    pct, roomy_login, seat_bucket, user_home, with_account, Account, Orca,
 };
 use super::rule::{self, Reading};
 use super::{real, HostAccount, Pass, RETIRING};
@@ -236,23 +236,25 @@ pub(super) fn gemini_orca(
 ) -> Vec<String> {
     let floor = p.num("autoswitch.agy_weekly_floor");
     let reset_s = p.s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
-    let frac = p.s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02);
+    let frac = crate::agymeter::AGY_SAME_ACCOUNT_FRACTION;
     let mut lines = Vec::new();
     for item in seats {
         let Some((_, rec)) = records.iter().find(|(s, _)| s == &item.seat) else {
             continue;
         };
-        let line = rehearse_one_orca(p, o, item, rec, floor, reset_s, frac);
+        let line = rehearse_one_orca(p, o, item, rec, records, floor, reset_s, frac);
         lines.push(line);
     }
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rehearse_one_orca(
     p: &Pass,
     o: &Orca<'_>,
     item: &OrcaRehearsalSeat,
     rec: &Value,
+    records: &[(String, Value)],
     floor: f64,
     reset_s: f64,
     frac: f64,
@@ -274,15 +276,19 @@ fn rehearse_one_orca(
         Ok(r) => r,
         Err(why) => return fail(format!("current account sign-in did not answer ({why})")),
     };
+    let bucket = seat_bucket(&p.s, rec);
     let active_ident = identity_from_reading(own_reading, Some(item.from_id.clone()));
 
-    let chosen = roomy_login(p, o, &item.from_id, own_reading).0;
-    let mut reasons: Vec<String> = Vec::new();
+    let (chosen, _, _, blocked) = roomy_login(p, o, records, &item.seat, &item.from_id, own_reading, &bucket);
+    let mut reasons: Vec<String> = blocked
+        .into_iter()
+        .map(|(name, why)| format!("{name} not taken, because {why}"))
+        .collect();
     for a in &o.listing.accounts {
         if a.id == item.from_id {
             continue;
         }
-        let got = orca_reading(p, o, a);
+        let got = orca_reading(p, o, a, &bucket);
         match got {
             Err(why) => {
                 if let Some(refusal) = fleetd_seats::agy_signin::agy_login_refusal_text(&why) {
@@ -323,7 +329,7 @@ fn rehearse_one_orca(
             }
         }
     }
-    let Some((target, target_r, target_why)) = chosen else {
+    let Some((target, target_r, target_why, resting_note)) = chosen else {
         let why = if reasons.is_empty() {
             "no other antigravity account configured".into()
         } else {
@@ -338,12 +344,13 @@ fn rehearse_one_orca(
     if let Err(why) = check_folders(&o.default_home, rec) {
         return fail(why);
     }
+    let rest_suffix = resting_note.map_or_else(String::new, |n| format!("; {n}"));
     let Some(target_r) = target_r else {
-        return format!("rehearsal gemini: would move {} from {} to {} (program {binary} found, its sign-in not read yet: {target_why}; record and folder fit; no move)",
+        return format!("rehearsal gemini: would move {} from {} to {} (program {binary} found, its sign-in not read yet: {target_why}; record and folder fit{rest_suffix}; no move)",
             item.seat, item.from_name, target.name);
     };
     format!(
-        "rehearsal gemini: would move {} from {} to {} (program {} found, sign-in {} answered {} weekly left / 5h {}, record and folder fit; no move)",
+        "rehearsal gemini: would move {} from {} to {} (program {} found, sign-in {} answered {} weekly left / 5h {}, record and folder fit{rest_suffix}; no move)",
         item.seat,
         item.from_name,
         target.name,
@@ -363,7 +370,7 @@ pub(super) fn gemini_legacy(
 ) -> Vec<String> {
     let floor = p.num("autoswitch.agy_weekly_floor");
     let reset_s = p.s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
-    let frac = p.s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02);
+    let frac = crate::agymeter::AGY_SAME_ACCOUNT_FRACTION;
     let mut lines = Vec::new();
     for seat in seats {
         let Some((_, rec)) = records.iter().find(|(s, _)| s == seat) else {
@@ -387,7 +394,8 @@ pub(super) fn gemini_legacy(
             continue;
         }
         // Recorded readings only: agy is never started here on a login another agent may be running on.
-        let recorded = |name: &str| cached_reading(p, name).map(|(r, _)| r).ok_or_else(|| "no fresh reading on record".to_owned());
+        let bucket = seat_bucket(&p.s, rec);
+        let recorded = |name: &str| cached_reading(p, name, &bucket).map(|(r, _)| r).ok_or_else(|| "no fresh reading on record".to_owned());
         let own = recorded(&active.name);
         let own_r = match own {
             Ok(r) => r,

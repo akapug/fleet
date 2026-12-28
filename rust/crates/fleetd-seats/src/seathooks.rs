@@ -386,7 +386,7 @@ fn hello_ms(settings: &Map<String, Value>) -> u64 {
     settings.get(HELLO_KEY).and_then(Value::as_u64).unwrap_or(HELLO_MS)
 }
 
-/// What every client call in a hook line starts with. The client caps its own processors at one (go/internal/procs), but
+/// What every client call in a hook line starts with. The client caps its own processors at one (go/client/internal/procs), but
 /// only after the Go runtime has started, which by then has woken a thread for each idle processor; a cap in the
 /// environment is there before the runtime. The client starts no program on a hook call that could inherit it.
 const CLIENT_ENV: &str = "GOMAXPROCS=1";
@@ -432,9 +432,10 @@ fn raise_claude_cleanup_days(doc: &mut Map<String, Value>, settings: &Map<String
 /// statusreading.rs).
 pub const STATUSLINE_KEY: &str = "alive.statusline";
 pub const STATUSLINE_DIR_KEY: &str = "statusline.dir";
-/// Which seats get the footer while the switch is off (`*` all), and how often Claude Code redraws it.
+/// Which seats get the footer while the switch is off (`*` all).
 pub const STATUSLINE_SEATS_KEY: &str = "statusline.seats";
-pub const STATUSLINE_REFRESH_KEY: &str = "statusline.refresh_s";
+/// Seconds after which Claude Code redraws fleet's status line while nothing is typed (`refreshInterval`).
+const STATUSLINE_REFRESH_S: u64 = 5;
 /// Words the hook settings' builder resolves and the writer alone reads: the named seats' config homes, and the folder
 /// of the free-slots memos the footer counts helpers from.
 pub const STATUSLINE_HOMES: &str = "statusline homes";
@@ -458,10 +459,7 @@ fn place_statusline(doc: &mut Map<String, Value>, settings: &Map<String, Value>,
         else { return false };
         let memos = text(STATUSLINE_MEMOS).map(|memos| format!(" --memos {memos}")).unwrap_or_default();
         let command = format!("{STATUSLINE_MARK} {CLIENT_ENV} exec {}/live/bin/fleetc statusline --dir {dir}{memos}", estate.trim_end_matches('/'));
-        let mut want = json!({"type": "command", "command": command});
-        if let Some(every) = settings.get(STATUSLINE_REFRESH_KEY).and_then(Value::as_u64).filter(|s| *s > 0) {
-            want["refreshInterval"] = json!(every);
-        }
+        let want = json!({"type": "command", "command": command, "refreshInterval": STATUSLINE_REFRESH_S});
         if doc.get("statusLine") == Some(&want) { return false; }
         if let Some(was) = doc.insert("statusLine".to_owned(), want).filter(|_| !ours) {
             doc.insert(STATUSLINE_WAS.to_owned(), was);
@@ -665,14 +663,25 @@ impl HookLine {
         Ok(HookLine { pins, live: format!("{estate}/live/bin/fleetc"), sock, wait, hello: hello_ms(settings) })
     }
 
+    /// What the client reads from its environment. What the row's timeout leaves beside the call's patience and two hellos is
+    /// the client's for a server that was stopped on purpose or starts, and for nothing else (main.go stopWaitEnv); a row
+    /// that leaves less than the patience itself names none.
+    fn env(&self, row: &HookEvent) -> String {
+        let patience = row.patience_ms;
+        let room = row.timeout_s.saturating_mul(1000).saturating_sub(self.hello.saturating_mul(2)).saturating_sub(patience);
+        let stop = if room > patience { format!("FLEET_HOOK_STOP_WAIT_MS={room} ") } else { String::new() };
+        format!("{stop}{CLIENT_ENV} FLEET_HOOK_RESTART_WAIT_MS={} FLEET_HOOK_PATIENCE_MS={patience}", self.wait)
+    }
+
     /// A Claude settings (or Devin config) row's command, and OpenCode's plugin's: the pinned client when the seat has a pin,
     /// else the live one. `named`: the event, for a CLI whose payload fleet reads by it. Only exit 2 refuses: a client
     /// that got no answer ends with another status, and the call runs.
-    fn claude(&self, patience_ms: u64, named: Option<&str>) -> String {
+    fn claude(&self, row: &HookEvent, named: Option<&str>) -> String {
+        let (env, patience_ms) = (self.env(row), row.patience_ms);
         let named = named.map(|event| format!(" --event {event}")).unwrap_or_default();
         let client = |bin: &str| format!(
-            "{CLIENT_ENV} FLEET_HOOK_RESTART_WAIT_MS={} FLEET_HOOK_PATIENCE_MS={patience_ms} exec {bin} hook{named} --sock {} --timeout {patience_ms} --hello {}",
-            self.wait, self.sock, self.hello
+            "{env} exec {bin} hook{named} --sock {} --timeout {patience_ms} --hello {}",
+            self.sock, self.hello
         );
         let pinned = self.pins.as_deref().map(|front_seats| format!(
             "case \"${{FLEET_CHAT_NAME-}}\" in \"\"|*/*|.|..) ;; *) if [ -L {front_seats}/\"$FLEET_CHAT_NAME\" ]; then {}; fi ;; esac; ",
@@ -683,10 +692,11 @@ impl HookLine {
 
     /// Codex's command for a shared `~/.codex/hooks.json`: exits 0 immediately when `FLEET_CHAT_NAME` is unset (so the
     /// user's own non-Fleet `codex` runs never touch fleetd), else runs the pinned or live `fleetc hook`.
-    fn codex(&self, patience_ms: u64) -> String {
+    fn codex(&self, row: &HookEvent) -> String {
+        let (env, patience_ms) = (self.env(row), row.patience_ms);
         let client = |bin: &str| format!(
-            "{CLIENT_ENV} FLEET_HOOK_RESTART_WAIT_MS={} FLEET_HOOK_PATIENCE_MS={patience_ms} exec {bin} hook --sock {} --timeout {patience_ms} --hello {}",
-            self.wait, self.sock, self.hello
+            "{env} exec {bin} hook --sock {} --timeout {patience_ms} --hello {}",
+            self.sock, self.hello
         );
         let pinned = self.pins.as_deref().map(|front_seats| format!(
             "if [ -L {front_seats}/\"$FLEET_CHAT_NAME\" ]; then {}; fi; ",
@@ -695,7 +705,8 @@ impl HookLine {
         format!("{MARK} case \"${{FLEET_CHAT_NAME-}}\" in \"\"|*/*|.|..) exit 0 ;; esac; {pinned}{}", client(&self.live))
     }
 
-    fn agy(&self, patience_ms: u64, event: &str) -> String {
+    fn agy(&self, row: &HookEvent, event: &str) -> String {
+        let (env, patience_ms) = (self.env(row), row.patience_ms);
         let neutral = agy_neutral(event);
         let pick = match self.pins.as_deref() {
             Some(front_seats) => format!(
@@ -707,8 +718,8 @@ impl HookLine {
         format!(
             "{AGY_MARK} case \"${{FLEET_CHAT_NAME-}}\" in \"\"|*/*|.|..) printf \"%s\\n\" '{neutral}'; exit 0 ;; esac; \
              cd -P \"/proc/$PPID/cwd\" 2>/dev/null; {pick}\
-             {CLIENT_ENV} FLEET_HOOK_RESTART_WAIT_MS={} FLEET_HOOK_PATIENCE_MS={patience_ms} exec \"$c\" hook --event {AGY_PREFIX}{event} --sock {} --timeout {patience_ms} --hello {}",
-            self.wait, self.sock, self.hello
+             {env} exec \"$c\" hook --event {AGY_PREFIX}{event} --sock {} --timeout {patience_ms} --hello {}",
+            self.sock, self.hello
         )
     }
 }
@@ -745,7 +756,7 @@ pub fn agy_hooks(settings: &Map<String, Value>) -> Result<Map<String, Value>, St
     let events = hook_events(settings)?;
     for (name, fleet, grouped) in AGY_EVENTS {
         let Some(row) = events.iter().find(|row| row.event == fleet) else { continue };
-        let handler = json!({"type": "command", "command": line.agy(row.patience_ms, name), "timeout": row.timeout_s});
+        let handler = json!({"type": "command", "command": line.agy(row, name), "timeout": row.timeout_s});
         out.insert(name.to_owned(), if grouped { json!([{"matcher": "*", "hooks": [handler]}]) } else { json!([handler]) });
     }
     Ok(out)
@@ -858,10 +869,10 @@ const OPENCODE_CARRY_EVENT: &str = "opencode:SessionStart";
 fn opencode_plugin(settings: &Map<String, Value>) -> Result<String, String> {
     let events = hook_events(settings)?;
     let row = events.iter().find(|row| row.event == "PreToolUse").ok_or_else(|| format!("{EVENTS_KEY} has no PreToolUse row"))?;
-    let line = Value::from(HookLine::read(settings)?.claude(row.patience_ms, Some(OPENCODE_EVENT)));
+    let line = Value::from(HookLine::read(settings)?.claude(row, Some(OPENCODE_EVENT)));
     // The SessionStart row's line and timeout for the compaction carry; a table without that row leaves no carry line to ask.
     let (carry, limit_carry_s) = match events.iter().find(|row| row.event == "SessionStart") {
-        Some(start) => (Value::from(HookLine::read(settings)?.claude(start.patience_ms, Some(OPENCODE_CARRY_EVENT))), start.timeout_s),
+        Some(start) => (Value::from(HookLine::read(settings)?.claude(start, Some(OPENCODE_CARRY_EVENT))), start.timeout_s),
         None => (Value::from(""), row.timeout_s),
     };
     Ok(format!("// Fleet writes this file at each start of the seat and at each release.\nconst LINE = {line};\nconst LINE_CARRY = {carry};\nconst LIMIT_S = {};\nconst LIMIT_CARRY_S = {limit_carry_s};\n\n{}", row.timeout_s, include_str!("opencode_plugin.js")))
@@ -905,7 +916,10 @@ pub(crate) fn ensure_opencode(record: &Map<String, Value>, seats_root: &Path, se
 /// only when `apply`.
 fn opencode_hooks(record: &Map<String, Value>, seats_root: &Path, settings: &Map<String, Value>, apply: bool) -> Result<bool, String> {
     let plugin = opencode_plugin(settings)?;
-    let made = trimmed(record, "seat").is_some_and(|seat| fs::symlink_metadata(seats_root.join(seat).join("opencode/config")).is_ok());
+    let global = seats_root.parent().unwrap_or(seats_root);
+    let made = trimmed(record, "seat").is_some_and(|seat| {
+        fs::symlink_metadata(crate::opencodestore::seat_folder(global, seats_root, seat).join("opencode/config")).is_ok()
+    });
     if !apply && !made {
         return Ok(true);
     }
@@ -1014,7 +1028,8 @@ fn wanted_rows(settings: &Map<String, Value>, shape: Shape) -> Result<Map<String
     let line = HookLine::read(settings)?;
     let hide_output = shape == Shape::Devin && settings.get(DEVIN_SHOW_OUTPUT_KEY) == Some(&Value::Bool(false));
     let mut rows = Map::new();
-    for HookEvent { event, matcher, timeout_s, patience_ms } in hook_events(settings)? {
+    for asked in hook_events(settings)? {
+        let event = &asked.event;
         if shape == Shape::Devin && !DEVIN_EVENTS.contains(&event.as_str()) {
             continue;
         }
@@ -1022,25 +1037,25 @@ fn wanted_rows(settings: &Map<String, Value>, shape: Shape) -> Result<Map<String
             continue;
         }
         let mut row = Map::new();
-        if let Some(matcher) = matcher {
+        if let Some(matcher) = &asked.matcher {
             let tools = match shape {
                 Shape::Claude => GROK_TOOLS.to_vec(),
                 Shape::Devin => [DEVIN_TOOLS, &[(DEVIN_SPAWN, "Agent")]].concat(),
                 Shape::Codex => CODEX_TOOLS.to_vec(),
             };
-            row.insert("matcher".to_owned(), json!(with_vendor_names(&matcher, &tools)?));
+            row.insert("matcher".to_owned(), json!(with_vendor_names(matcher, &tools)?));
         }
         let command = match shape {
-            Shape::Codex => line.codex(patience_ms),
-            Shape::Devin => line.claude(patience_ms, Some(&format!("{DEVIN_PREFIX}{event}"))),
-            Shape::Claude => line.claude(patience_ms, None),
+            Shape::Codex => line.codex(&asked),
+            Shape::Devin => line.claude(&asked, Some(&format!("{DEVIN_PREFIX}{event}"))),
+            Shape::Claude => line.claude(&asked, None),
         };
-        let mut hook = json!({"type": "command", "command": command, "timeout": timeout_s});
+        let mut hook = json!({"type": "command", "command": command, "timeout": asked.timeout_s});
         if hide_output {
             hook["show_output"] = Value::Bool(false);
         }
         row.insert("hooks".to_owned(), json!([hook]));
-        rows.insert(event, Value::Object(row));
+        rows.insert(asked.event, Value::Object(row));
     }
     Ok(rows)
 }
@@ -1583,7 +1598,8 @@ mod hardening_audit_tests {
         assert_eq!(ups.as_array().unwrap().len(), 2, "never doubled: {ups}");
         let ptu = &doc["hooks"]["PreToolUse"][0];
         assert!(ptu["matcher"].as_str().unwrap().contains("|Read|"), "the row fires for what seathooks.events lists: {ptu}");
-        assert_eq!(ptu["hooks"][0]["timeout"], json!(13), "seathooks.events' timeout");
+        assert_eq!(ptu["hooks"][0]["timeout"], json!(60), "seathooks.events' timeout");
+        assert!(ptu["hooks"][0]["command"].as_str().unwrap().contains("FLEET_HOOK_STOP_WAIT_MS=48000 GOMAXPROCS=1 "), "a planned stop has the rest of it: {ptu}");
         // A row whose timeout left no room for the client's patience gets the setting's, and so its patience.
         assert_eq!(doc["hooks"]["PreCompact"][0]["hooks"][0]["timeout"], json!(10));
         assert!(doc["hooks"]["PreCompact"][0]["hooks"][0]["command"].as_str().unwrap().contains("FLEET_HOOK_RESTART_WAIT_MS=2800 FLEET_HOOK_PATIENCE_MS=6000 exec "));

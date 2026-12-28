@@ -24,7 +24,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Longer keep for unreceived finished outputs stored on a declared cold volume (days).
 pub const GC_OUT_COLD_KEEP_DAYS: &str = "node.gc_out_cold_keep_days";
@@ -86,6 +86,8 @@ impl ArtifactLocation {
 pub struct OffloadSummary {
     pub offloaded: usize,
     pub retired: usize,
+    /// Outputs this pass listed and did not reach before its bound; the next pass takes them, oldest first.
+    pub waiting: usize,
     pub kept: Vec<(String, String)>,
     pub errors: Vec<String>,
 }
@@ -279,9 +281,14 @@ struct Candidate {
     src_dev: String,
     manifest_sha: String,
     job_id: Option<String>,
+    /// The box that ran the job: a cold tree is filed under it.
+    origin: String,
+    /// None: the fast output on the box that ran the job. Some: a cold tree on this box, as (its root, its volume's path).
+    from: Option<(String, String)>,
 }
 
-fn parse_candidates(stdout: &str) -> Vec<Candidate> {
+/// Rows of the `list` action (outputs of `src`) and of the `foreign` action on the volume `vol`, which names each row's origin.
+fn parse_candidates(stdout: &str, src: &str, vol: Option<&str>) -> Vec<Candidate> {
     stdout
         .lines()
         .filter_map(|line| {
@@ -293,7 +300,11 @@ fn parse_candidates(stdout: &str) -> Vec<Candidate> {
             let manifest_sha = cols.next()?.to_owned();
             let job_id = cols.next().filter(|s| !s.is_empty()).map(str::to_owned);
             if att.is_empty() || manifest_sha.len() != 64 { return None; }
-            Some(Candidate { att, bytes, src_dev, manifest_sha, job_id })
+            let (origin, from) = match vol {
+                None => (src.to_owned(), None),
+                Some(vol) => (cols.next()?.to_owned(), Some((cols.next()?.to_owned(), vol.to_owned()))),
+            };
+            Some(Candidate { att, bytes, src_dev, manifest_sha, job_id, origin, from })
         })
         .collect()
 }
@@ -574,18 +585,21 @@ fn find_terminal_job(
     g.read_back_job(jid).ok().flatten().filter(matches)
 }
 
-/// Ordered candidate cold volumes across all usable online nodes:
-/// 1. Same-box trusted (`one_copy: true`)
-/// 2. Remote trusted (`one_copy: true`)
-/// 3. Same-box untrusted (`one_copy: false`)
-/// 4. Remote untrusted (`one_copy: false`)
+struct Target {
+    vol: ColdVolume,
+    root: Option<String>,
+    /// Fab may put the box to sleep: it keeps its own outputs only, which are away with it anyway.
+    may_sleep: bool,
+}
+
+/// The cold volumes of all usable online nodes, and the node root of `src_host`.
 fn eligible_cold_volumes(
     store: &Arc<Mutex<Box<dyn FabStore>>>,
     src_host: &str,
     policy: &NodeGcPolicy,
     asleep: &BTreeSet<String>,
     now: u64,
-) -> (Option<String>, Vec<(ColdVolume, Option<String>)>) {
+) -> (Option<String>, Vec<Target>) {
     let Ok(g) = store.lock() else { return (None, Vec::new()) };
     let snap = g.snapshot();
     let src_root = snap.nodes.get(src_host).and_then(node_root_of);
@@ -595,22 +609,57 @@ fn eligible_cold_volumes(
         if crate::node_gc::NodeGcBook::node_excluded(policy, node) { continue; }
         if crate::node_gc::NodeGcBook::node_held(snap, node, now) { continue; }
         if asleep.contains(&node.host) { continue; }
-        let nr = node_root_of(node);
-        for v in cold_volumes_from_node(node) {
-            vols.push((v, nr.clone()));
+        let may_sleep = crate::node_power::can_autosleep(node, &policy.lifecycle);
+        for vol in cold_volumes_from_node(node) {
+            vols.push(Target { vol, root: node_root_of(node), may_sleep });
         }
     }
-    vols.sort_by_key(|(v, _)| (
-        !v.one_copy,           // trusted first
-        v.host != src_host,    // same-box first
-        v.host.clone(),
-        v.name.clone(),
-    ));
     (src_root, vols)
+}
+
+/// Orders `vols` trusted first, then by the room over each volume's floor, most first; a volume that does not answer is last.
+fn by_room(runner: &NodeRunner, vols: &mut Vec<Target>, timeout: Option<Duration>) {
+    let mut rooms: Vec<(u64, Target)> = std::mem::take(vols)
+        .into_iter()
+        .map(|t| {
+            let out = runner.ssh_in_root(&t.vol.host, t.root.as_deref(), COLD_OUTPUTS_REMOTE_SH, &["room", &t.vol.path], SshCallOpts { timeout, ..SshCallOpts::default() });
+            let kib = out.ok().filter(|o| o.rc == 0).and_then(|o| o.stdout.lines().find_map(|l| l.strip_prefix("ROOM\t")?.trim().parse::<u64>().ok()));
+            (kib.unwrap_or(0).saturating_sub(t.vol.keep_free_gb.saturating_mul(1024 * 1024)), t)
+        })
+        .collect();
+    rooms.sort_by(|a, b| {
+        let key = |(room, t): &(u64, Target)| (!t.vol.one_copy, std::cmp::Reverse(*room), t.vol.host.clone(), t.vol.name.clone());
+        key(a).cmp(&key(b))
+    });
+    vols.extend(rooms.into_iter().map(|(_, t)| t));
+}
+
+/// What `src_host` holds cold for other boxes, when fab may put it to sleep: those trees move on to a box that stays on.
+fn foreign_replicas(
+    runner: &NodeRunner,
+    store: &Arc<Mutex<Box<dyn FabStore>>>,
+    src_host: &str,
+    src_root: Option<&str>,
+    policy: &NodeGcPolicy,
+    timeout: Option<Duration>,
+    errors: &mut Vec<String>,
+) -> Vec<Candidate> {
+    let node = store.lock().ok().and_then(|g| g.snapshot().nodes.get(src_host).cloned());
+    let Some(node) = node.filter(|n| crate::node_power::can_autosleep(n, &policy.lifecycle)) else { return Vec::new() };
+    let mut out = Vec::new();
+    for vol in cold_volumes_from_node(&node) {
+        match runner.ssh_in_root(src_host, src_root, COLD_OUTPUTS_REMOTE_SH, &["foreign", &vol.path, src_host], SshCallOpts { timeout, ..SshCallOpts::default() }) {
+            Ok(o) if o.rc == 0 => out.extend(parse_candidates(&o.stdout, src_host, Some(&vol.path))),
+            Ok(o) => errors.push(format!("foreign on {src_host} exited {}: {}", o.rc, o.stderr.trim())),
+            Err(e) => errors.push(format!("foreign on {src_host}: {}", e.message)),
+        }
+    }
+    out
 }
 
 /// Offload unmarked finished outputs on `src_host` past `policy.gc_out_fetched_h` (oldest first) to declared cold
 /// volumes, persisting verified locations and verifying durable read-back BEFORE retiring fast storage under lock.
+/// The node's gc waits on this pass, so it takes no further output once it has run the bound its ssh calls have.
 pub fn offload_node_outputs(
     runner: &NodeRunner,
     store: &Arc<Mutex<Box<dyn FabStore>>>,
@@ -619,23 +668,36 @@ pub fn offload_node_outputs(
     asleep: &BTreeSet<String>,
     max_tar_bytes: usize,
 ) -> OffloadSummary {
+    offload_node_outputs_for(runner, store, src_host, policy, asleep, max_tar_bytes, Duration::from_secs(policy.gc_timeout_s.min(600)))
+}
+
+/// The same with its bound named: one output is always taken, no further one once `bound` has run.
+pub fn offload_node_outputs_for(
+    runner: &NodeRunner,
+    store: &Arc<Mutex<Box<dyn FabStore>>>,
+    src_host: &str,
+    policy: &NodeGcPolicy,
+    asleep: &BTreeSet<String>,
+    max_tar_bytes: usize,
+    bound: Duration,
+) -> OffloadSummary {
     let mut summary = OffloadSummary::default();
     if policy.gc_out_fetched_h == 0 {
         return summary;
     }
     let now = now_ms();
-    let (src_root, cold_vols) = eligible_cold_volumes(store, src_host, policy, asleep, now);
+    let (src_root, mut cold_vols) = eligible_cold_volumes(store, src_host, policy, asleep, now);
     if cold_vols.is_empty() {
         return summary;
     }
     // Fail fast if no quorum can possibly exist (e.g. a single untrusted volume with no other cold volume).
-    let has_trusted = cold_vols.iter().any(|(v, _)| v.one_copy);
+    let has_trusted = cold_vols.iter().any(|t| t.vol.one_copy);
     if !has_trusted && cold_vols.len() < 2 {
         summary.kept.push((src_host.to_owned(), "only one untrusted cold volume declared; need 2 independent replicas".to_owned()));
         return summary;
     }
 
-    let age_s = policy.gc_out_fetched_h.saturating_mul(3600).max(policy.gc_idle_s);
+    let age_s = policy.gc_out_fetched_h.saturating_mul(3600).max(crate::node_gc::GC_IDLE_S);
     let age_s_str = age_s.to_string();
     let grace_s_str = policy.gc_claim_start_grace_s.to_string();
     let timeout = Some(Duration::from_secs(policy.gc_timeout_s.min(600)));
@@ -657,40 +719,67 @@ pub fn offload_node_outputs(
         }
     };
 
-    for cand in parse_candidates(&list_out.stdout) {
-        let Some(job) = find_terminal_job(store, src_host, &cand.att, cand.job_id.as_deref()) else {
+    let mut candidates = foreign_replicas(runner, store, src_host, src_root.as_deref(), policy, timeout, &mut summary.errors);
+    candidates.extend(parse_candidates(&list_out.stdout, src_host, None));
+    if !candidates.is_empty() {
+        by_room(runner, &mut cold_vols, timeout);
+    }
+    let listed = candidates.len();
+    let begun = Instant::now();
+    for (taken, cand) in candidates.into_iter().enumerate() {
+        if taken > 0 && begun.elapsed() >= bound {
+            summary.waiting = listed - taken;
+            break;
+        }
+        let Some(job) = find_terminal_job(store, &cand.origin, &cand.att, cand.job_id.as_deref()) else {
             summary.kept.push((cand.att, "no matching terminal job record in store".to_owned()));
             continue;
         };
-        if job.extra.get(ARTIFACT_FAST_RETIRED_KEY).and_then(Value::as_bool) == Some(true) {
+        // Cold places of the job other than the tree being moved on: they stay on its record.
+        let mut others: Vec<ArtifactLocation> = Vec::new();
+        if let Some((ref root, _)) = cand.from {
+            let held = artifact_places(&job);
+            if !held.iter().any(|l| l.host == src_host && l.root.as_deref() == Some(root)) {
+                summary.kept.push((cand.att, "the job's record does not name this cold tree".to_owned()));
+                continue;
+            }
+            others = held.into_iter().filter(|l| l.volume.is_some() && !(l.host == src_host && l.root.as_deref() == Some(root))).collect();
+        } else if job.extra.get(ARTIFACT_FAST_RETIRED_KEY).and_then(Value::as_bool) == Some(true) {
             summary.kept.push((cand.att, "already marked retired".to_owned()));
-            continue;
-        }
-        if job.extra.contains_key("finish_hold") {
-            summary.kept.push((cand.att, "job holds a finish hold".to_owned()));
             continue;
         }
 
         let need_kib = cand.bytes.div_ceil(1024);
         let need_kib_s = need_kib.to_string();
-        // (loc, vol_path, expected_sums, expected_meta, node_root)
-        let mut verified_replicas: Vec<(ArtifactLocation, String, String, String, Option<String>)> = Vec::new();
-        let mut src_fp: Option<String> = None;
+        struct VerifiedReplica {
+            loc: ArtifactLocation,
+            vol_path: String,
+            expected_sums: String,
+            expected_meta: String,
+            node_root: Option<String>,
+            created: bool,
+        }
+        let mut verified_replicas: Vec<VerifiedReplica> = Vec::new();
+        // A cold tree is not retired under the fast lock, so it needs no fingerprint.
+        let mut src_fp: Option<String> = cand.from.as_ref().map(|_| String::new());
+        let from_root = cand.from.as_ref().map(|(root, _)| root.as_str());
+        let mut targets: Vec<&Target> = cold_vols.iter().filter(|t| !t.may_sleep || t.vol.host == cand.origin).collect();
+        targets.sort_by_key(|t| (!t.vol.one_copy, t.vol.host != cand.origin));
         let mut cached_tar: Option<(Vec<u8>, VerifiedTar)> = None;
         let mut reject_reasons: Vec<String> = Vec::new();
 
-        for (vol, vol_root) in &cold_vols {
-            let locs_only: Vec<ArtifactLocation> = verified_replicas.iter().map(|(l, _, _, _, _)| l.clone()).collect();
+        for Target { vol, root: vol_root, .. } in targets {
+            let locs_only: Vec<ArtifactLocation> = verified_replicas.iter().map(|r| r.loc.clone()).collect();
             if quorum_met(&locs_only) {
                 break;
             }
             let floor_kib_s = vol.keep_free_gb.saturating_mul(1024 * 1024).to_string();
-            if vol.host == src_host {
+            if vol.host == src_host && cand.from.is_none() {
                 let copy_out = runner.ssh_in_root(
                     src_host,
                     src_root.as_deref(),
                     COLD_OUTPUTS_REMOTE_SH,
-                    &["copy_local", &cand.att, &vol.path, src_host, &floor_kib_s, &cand.manifest_sha, &need_kib_s, &grace_s_str],
+                    &["copy_local", &cand.att, &vol.path, &cand.origin, &floor_kib_s, &cand.manifest_sha, &need_kib_s, &grace_s_str],
                     SshCallOpts { timeout, ..SshCallOpts::default() },
                 );
                 match copy_out {
@@ -707,12 +796,12 @@ pub fn offload_node_outputs(
                             continue;
                         }
                         if replica_already_on_device_or_root(&locs_only, &vol.host, dev, cold_root) {
-                            if !locs_only.iter().any(|r| r.host == vol.host && r.root.as_deref() == Some(cold_root)) {
+                            if created == "1" && !locs_only.iter().any(|r| r.host == vol.host && r.root.as_deref() == Some(cold_root)) {
                                 let _ = runner.ssh_in_root(
                                     &vol.host,
                                     vol_root.as_deref(),
                                     COLD_OUTPUTS_REMOTE_SH,
-                                    &["cleanup_replica", &cand.att, &vol.path, src_host],
+                                    &["cleanup_replica", &cand.att, &vol.path, &cand.origin],
                                     SshCallOpts { timeout, ..SshCallOpts::default() },
                                 );
                             }
@@ -752,7 +841,7 @@ pub fn offload_node_outputs(
                                     &vol.host,
                                     vol_root.as_deref(),
                                     COLD_OUTPUTS_REMOTE_SH,
-                                    &["cleanup_replica", &cand.att, &vol.path, src_host],
+                                    &["cleanup_replica", &cand.att, &vol.path, &cand.origin],
                                     SshCallOpts { timeout, ..SshCallOpts::default() },
                                 );
                             }
@@ -762,8 +851,8 @@ pub fn offload_node_outputs(
                         if src_fp.is_none() {
                             src_fp = Some(fp.to_owned());
                         }
-                        verified_replicas.push((
-                            ArtifactLocation {
+                        verified_replicas.push(VerifiedReplica {
+                            loc: ArtifactLocation {
                                 host: vol.host.clone(),
                                 key: cand.att.clone(),
                                 root: Some(cold_root.to_owned()),
@@ -774,11 +863,12 @@ pub fn offload_node_outputs(
                                 one_copy: vol.one_copy,
                                 verified_ms: Some(now_ms()),
                             },
-                            vol.path.clone(),
-                            sums.to_owned(),
-                            meta.to_owned(),
-                            vol_root.clone(),
-                        ));
+                            vol_path: vol.path.clone(),
+                            expected_sums: sums.to_owned(),
+                            expected_meta: meta.to_owned(),
+                            node_root: vol_root.clone(),
+                            created: created == "1",
+                        });
                     }
                     Ok(o) => reject_reasons.push(format!("{}/{}: {}", vol.host, vol.name, o.stderr.trim())),
                     Err(e) => reject_reasons.push(format!("{}/{}: {}", vol.host, vol.name, e.message)),
@@ -811,7 +901,7 @@ pub fn offload_node_outputs(
                     }
                 }
                 if cached_tar.is_none() {
-                    match runner.fetch_artifacts_tar_raw(src_host, src_root.as_deref(), &cand.att, None, max_tar_bytes) {
+                    match runner.fetch_artifacts_tar_raw(src_host, src_root.as_deref(), &cand.att, from_root, max_tar_bytes) {
                         Ok(Some(bytes)) => {
                             match verify_tar_against_manifest(&bytes, &cand.manifest_sha, &job.job_id, &cand.att) {
                                 Ok(v) => cached_tar = Some((bytes, v)),
@@ -840,7 +930,7 @@ pub fn offload_node_outputs(
                         "unpack_remote",
                         &cand.att,
                         &vol.path,
-                        src_host,
+                        &cand.origin,
                         &floor_kib_s,
                         &cand.manifest_sha,
                         &need_kib_s,
@@ -853,26 +943,26 @@ pub fn offload_node_outputs(
                     Ok(o) if o.rc == 0 => {
                         let line = o.stdout.lines().find(|l| l.starts_with("OK\t")).unwrap_or("");
                         let cols: Vec<&str> = line.split('\t').collect();
-                        if cols.len() != 4 || cols[3] != cand.manifest_sha {
+                        if cols.len() != 5 || cols[3] != cand.manifest_sha {
                             reject_reasons.push(format!("{}/{}: malformed unpack_remote proof", vol.host, vol.name));
                             continue;
                         }
-                        let (dev, cold_root) = (cols[1], cols[2]);
+                        let (dev, cold_root, created) = (cols[1], cols[2], cols[4] == "1");
                         if replica_already_on_device_or_root(&locs_only, &vol.host, dev, cold_root) {
-                            if !locs_only.iter().any(|r| r.host == vol.host && r.root.as_deref() == Some(cold_root)) {
+                            if created && !locs_only.iter().any(|r| r.host == vol.host && r.root.as_deref() == Some(cold_root)) {
                                 let _ = runner.ssh_in_root(
                                     &vol.host,
                                     vol_root.as_deref(),
                                     COLD_OUTPUTS_REMOTE_SH,
-                                    &["cleanup_replica", &cand.att, &vol.path, src_host],
+                                    &["cleanup_replica", &cand.att, &vol.path, &cand.origin],
                                     SshCallOpts { timeout, ..SshCallOpts::default() },
                                 );
                             }
                             reject_reasons.push(format!("{}/{}: shares device {dev} or destination with existing replica", vol.host, vol.name));
                             continue;
                         }
-                        verified_replicas.push((
-                            ArtifactLocation {
+                        verified_replicas.push(VerifiedReplica {
+                            loc: ArtifactLocation {
                                 host: vol.host.clone(),
                                 key: cand.att.clone(),
                                 root: Some(cold_root.to_owned()),
@@ -883,11 +973,12 @@ pub fn offload_node_outputs(
                                 one_copy: vol.one_copy,
                                 verified_ms: Some(now_ms()),
                             },
-                            vol.path.clone(),
-                            verified.tree_sums.clone(),
-                            verified.tree_meta.clone(),
-                            vol_root.clone(),
-                        ));
+                            vol_path: vol.path.clone(),
+                            expected_sums: verified.tree_sums.clone(),
+                            expected_meta: verified.tree_meta.clone(),
+                            node_root: vol_root.clone(),
+                            created,
+                        });
                     }
                     Ok(o) => reject_reasons.push(format!("{}/{}: {}", vol.host, vol.name, o.stderr.trim())),
                     Err(e) => reject_reasons.push(format!("{}/{}: {}", vol.host, vol.name, e.message)),
@@ -895,14 +986,14 @@ pub fn offload_node_outputs(
             }
         }
 
-        let final_locs: Vec<ArtifactLocation> = verified_replicas.iter().map(|(l, _, _, _, _)| l.clone()).collect();
+        let final_locs: Vec<ArtifactLocation> = verified_replicas.iter().map(|r| r.loc.clone()).collect();
         if !quorum_met(&final_locs) || src_fp.is_none() {
-            for (loc, vol_path, _, _, vol_root) in &verified_replicas {
+            for r in verified_replicas.iter().filter(|r| r.created) {
                 let _ = runner.ssh_in_root(
-                    &loc.host,
-                    vol_root.as_deref(),
+                    &r.loc.host,
+                    r.node_root.as_deref(),
                     COLD_OUTPUTS_REMOTE_SH,
-                    &["cleanup_replica", &cand.att, vol_path, src_host],
+                    &["cleanup_replica", &cand.att, &r.vol_path, &cand.origin],
                     SshCallOpts { timeout, ..SshCallOpts::default() },
                 );
             }
@@ -917,24 +1008,24 @@ pub fn offload_node_outputs(
 
         // Step 4a: Live cold volume complete-tree read-back verification on EVERY verified replica BEFORE committing.
         let mut all_readback_ok = true;
-        for (loc, vol_path, exp_sums, exp_meta, vol_root) in &verified_replicas {
+        for r in &verified_replicas {
             let rb = runner.ssh_in_root(
-                &loc.host,
-                vol_root.as_deref(),
+                &r.loc.host,
+                r.node_root.as_deref(),
                 COLD_OUTPUTS_REMOTE_SH,
-                &["readback", &cand.att, vol_path, src_host, &cand.manifest_sha, exp_sums, exp_meta],
+                &["readback", &cand.att, &r.vol_path, &cand.origin, &cand.manifest_sha, &r.expected_sums, &r.expected_meta],
                 SshCallOpts { timeout, ..SshCallOpts::default() },
             );
             match rb {
                 Ok(o) if o.rc == 0 && o.stdout.lines().any(|l| l == "OK") => {}
                 Ok(o) => {
                     all_readback_ok = false;
-                    summary.kept.push((cand.att.clone(), format!("cold read-back failed on {}: {}", loc.host, o.stderr.trim())));
+                    summary.kept.push((cand.att.clone(), format!("cold read-back failed on {}: {}", r.loc.host, o.stderr.trim())));
                     break;
                 }
                 Err(e) => {
                     all_readback_ok = false;
-                    summary.kept.push((cand.att.clone(), format!("cold read-back on {}: {}", loc.host, e.message)));
+                    summary.kept.push((cand.att.clone(), format!("cold read-back on {}: {}", r.loc.host, e.message)));
                     break;
                 }
             }
@@ -942,6 +1033,9 @@ pub fn offload_node_outputs(
         if !all_readback_ok {
             continue;
         }
+
+        others.retain(|o| !final_locs.iter().any(|l| l.host == o.host && l.root == o.root));
+        let final_locs: Vec<ArtifactLocation> = others.into_iter().chain(final_locs).collect();
 
         // Step 4b: Durable commit to FabStore (keep fast_retired = false until after durable store read-back & locked retire).
         let encoded_locs = match serde_json::to_value(&final_locs) {
@@ -953,7 +1047,7 @@ pub fn offload_node_outputs(
         };
         let commit_res = store.lock().map_err(|_| FabError::internal("store lock poisoned")).and_then(|mut g| {
             let mut updater = |j: &mut JobRecord| -> Result<(), FabError> {
-                if !j.state.is_terminal() || j.assigned_host.as_deref() != Some(src_host) || artifact_key(j) != Some(cand.att.as_str()) {
+                if !j.state.is_terminal() || j.assigned_host.as_deref() != Some(cand.origin.as_str()) || artifact_key(j) != Some(cand.att.as_str()) {
                     return Err(FabError::conflict("job changed before cold location commit"));
                 }
                 j.extra.insert(ARTIFACT_LOCATIONS_KEY.to_owned(), encoded_locs.clone());
@@ -990,6 +1084,18 @@ pub fn offload_node_outputs(
             continue;
         }
         summary.offloaded += 1;
+
+        if let Some((_, ref vol_path)) = cand.from {
+            let _ = runner.ssh_in_root(
+                src_host,
+                src_root.as_deref(),
+                COLD_OUTPUTS_REMOTE_SH,
+                &["cleanup_replica", &cand.att, vol_path, &cand.origin],
+                SshCallOpts { timeout, ..SshCallOpts::default() },
+            );
+            summary.retired += 1;
+            continue;
+        }
 
         // Step 5: Retire fast storage under the output directory's exclusive lock (rechecking attempt, manifest, holds, receipt).
         let Some(ref fp) = src_fp else { continue };
@@ -1045,7 +1151,7 @@ pub fn reap_node_cold_outputs(
     let nr = node_root_of(node);
     let cold_days = policy.gc_out_cold_keep_days.to_string();
     let fetch_h = policy.gc_out_fetched_h.to_string();
-    let idle_s = policy.gc_idle_s.to_string();
+    let idle_s = crate::node_gc::GC_IDLE_S.to_string();
     let timeout = Some(Duration::from_secs(policy.gc_timeout_s.min(600)));
     for vol in vols {
         match runner.ssh_in_root(

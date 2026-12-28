@@ -29,7 +29,7 @@ use std::sync::LazyLock;
 /// The table: a list of rows, read live. A row naming a shipped kind replaces only the columns it names; a new kind is read
 /// before the shipped rows that are no markers.
 pub const TABLE_KEY: &str = "job.kinds";
-/// The hello feature of a fabd that takes `placement.work_kind` (go/fabclient leaves it out for one that does not name it).
+/// The hello feature of a fabd that takes `placement.work_kind` (go/client/internal/fabd leaves it out for one that does not name it).
 pub const FEATURE: &str = "work-kinds/1";
 /// The submitter's own word on the job record.
 pub const WORD_KEY: &str = "work_kind_ask";
@@ -59,7 +59,7 @@ pub enum Cores {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stop {
     Yes,
-    /// Only the train gate may, and only while the attempt is younger than placement.pregate_bump_max_age_s.
+    /// Only the train gate may, and only while the attempt is younger than PREGATE_BUMP_MAX_AGE_S (engine.rs).
     Young,
     No,
 }
@@ -96,7 +96,7 @@ pub enum Tmp {
     Disk,
 }
 
-/// The weight class a kind's scope takes in place of its priority's (job.cpu_weight_class_factor). Never a gate's.
+/// The weight class a kind's scope takes in place of its priority's (CPU_WEIGHT_CLASS_FACTOR). Never a gate's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Weight { Normal, Background }
 

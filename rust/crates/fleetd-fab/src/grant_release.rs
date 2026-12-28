@@ -52,15 +52,6 @@ pub struct GrantReleasePolicy {
     pub cores_min_share: BTreeMap<String, f64>, pub hub_port_place_wait_s: u64, pub gate_keeps_width: bool,
 }
 
-/// Settings the one resize round replaced, ignored in a policy file and refused by `config.set`:
-/// `job.idle_claim_window_s` (a waiting job's own reclaim: the round's contested shrink reads
-/// job.busy_window_fab_s), `job.grow_past_placed` (asks are ceilings: an elastic GROW always may reach its ask),
-/// `placement.exact_p0_yield_after_s` (an exact p0 ask reclaims as every outranking waiter does) and
-/// `node.pinned_drain_patience_s` (one pin patience, node.pin_patience_s).
-pub fn retired(key: &str) -> bool {
-    matches!(key, "job.idle_claim_window_s" | "job.grow_past_placed" | "placement.exact_p0_yield_after_s" | "node.pinned_drain_patience_s")
-}
-
 impl Default for GrantReleasePolicy {
     fn default() -> Self {
         Self {
@@ -83,7 +74,7 @@ fn finite_in(v: f64, lo: f64, hi: f64) -> bool { v.is_finite() && (lo..=hi).cont
 /// round with no restart.
 pub(crate) fn live_key(k: &str) -> bool {
     matches!(k, "placement.gate_keeps_width" | "job.grant_release_reserve" | "job.busy_window_s" | "job.busy_window_fab_s"
-        | "job.grant_release_interval_s" | "job.grant_release_margin" | "job.grant_release_floor_cores" | "job.grant_release_grow_share"
+        | "job.grant_release_interval_s" | "job.grant_release_margin" | "job.grant_release_grow_share"
         | POLICY_KEY_GRANT_RELEASE_GROW_MIN_FACTOR | "placement.learned_claim_fresh_s" | POLICY_KEY_HUB_PORT_PLACE_WAIT_S | DOOR_SETTING_HUB_PORT_PLACE_WAIT_S)
 }
 
@@ -101,7 +92,6 @@ pub fn apply_policy_entry(policy: &mut GrantReleasePolicy, k: &str, v: &Value) -
         "job.busy_window_fab_s" => policy.busy_window_fab_s = whole(v).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number of seconds >= 1"))?,
         "job.grant_release_interval_s" => policy.grant_release_interval_s = whole(v).ok_or_else(|| format!("policy.{k} must be a whole number of seconds (0: no grant round)"))?,
         "job.grant_release_margin" => policy.grant_release_margin = v.as_f64().filter(|f| finite_in(*f, 1.0, 4.0)).ok_or_else(|| format!("policy.{k} must be a number from 1 to 4"))?,
-        "job.grant_release_floor_cores" => policy.grant_release_floor_cores = whole(v).and_then(|n| u32::try_from(n).ok()).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number of cores >= 1"))?,
         "job.grant_release_grow_share" => policy.grant_release_grow_share = v.as_f64().filter(|f| f.is_finite() && *f > 0.0 && *f <= 4.0).ok_or_else(|| format!("policy.{k} must be above 0 and at most 4"))?,
         POLICY_KEY_GRANT_RELEASE_GROW_MIN_FACTOR => policy.grant_release_grow_min_factor = v.as_f64().filter(|f| valid_grow_min_factor(*f)).ok_or_else(|| GROW_MIN_FACTOR_RULE.to_owned())?,
         "placement.learned_claim_fresh_s" => policy.learned_claim_fresh_s = v.as_f64().filter(|f| f.is_finite() && *f >= 1.0).ok_or_else(|| format!("policy.{k} must be at least 1"))?,
@@ -161,7 +151,7 @@ pub enum GrantDirection { Grow, Shrink }
 pub struct GrantMove { pub cores: u32, pub direction: GrantDirection, pub why: String }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LastGrantMove { pub at_mono_s: f64, pub ok: bool, pub grew_mono_s: Option<f64>, pub shrunk: bool }
+pub struct LastGrantMove { pub at_mono_s: f64, pub ok: bool, pub grew_mono_s: Option<f64>, pub shrunk: bool, pub grew_sample: Option<(f64, u64)> }
 
 /// An in-flight elastic GROW (`from` -> `to` at `at_s`) awaiting post-grow samples to prove the job
 /// uses more than its pre-grow claim.
@@ -200,6 +190,9 @@ pub struct RunningJobGrantState {
     pub idle_floor: u32,
     /// Tracks whether a recent GROW was actually used; caps futile re-grows and phantom `owed_least` debt.
     pub unused_grow: UnusedGrowState,
+    /// Sticky across daemon restarts (`job.extra["grant_shrunk"]` / `grant_min_seen < placed`): once shrunk,
+    /// a metered docker job never re-enters blind ceiling growth even if adopted back at `placed_cores`.
+    pub ever_shrunk: bool,
 }
 
 /// Stateful per-attempt memory across `grant_round` passes.
@@ -245,8 +238,13 @@ impl GrantRoundTracker {
                 }
             }
             let grew_mono_s = if mv.direction == GrantDirection::Grow && ok { Some(now_mono_s) } else { prev.and_then(|p| p.grew_mono_s) };
+            let grew_sample = if mv.direction == GrantDirection::Grow && ok {
+                samples.last().map(|s| (s.when_s, s.cpu_usec))
+            } else {
+                prev.and_then(|p| p.grew_sample)
+            };
             let shrunk = prev.is_some_and(|p| p.shrunk) || from < placed_cores(state) || (mv.direction == GrantDirection::Shrink && ok);
-            self.memory.insert((*key).to_string(), LastGrantMove { at_mono_s: now_mono_s, ok, grew_mono_s, shrunk });
+            self.memory.insert((*key).to_string(), LastGrantMove { at_mono_s: now_mono_s, ok, grew_mono_s, shrunk, grew_sample });
             applied.push(((*key).to_string(), mv, ok));
         }
         self.memory.retain(|k, _| live.contains(k));
@@ -370,7 +368,7 @@ pub struct IdleClaim {
     /// The cores it holds now.
     pub held: u32,
     /// The grant its use asks: its use at job.grant_release_margin, never under its least (`movable_least`) or
-    /// job.grant_release_floor_cores.
+    /// the release floor (grant_release_floor_cores).
     pub target: u32,
     /// The cores it used: the busiest of its window's whole-span rate and its newest reading, so a burst counts at once.
     pub used: f64,
@@ -452,12 +450,12 @@ pub(crate) fn claim_decision(state: &RunningJobGrantState, samples: &[CpuSample]
         window.as_ref().err().copied()
     };
     let meter_cores = window.as_ref().ok()
-        .map(|(mean, _)| *mean)
+        .map(|(mean, ..)| *mean)
         .filter(|mean| mean.is_finite() && metered(state));
     let Some(least) = movable_least(state, policy) else {
         return ClaimDecision { held, held_back: held, meter_cores, meter_rejection, ..Default::default() };
     };
-    let Ok((mean, window_s)) = window else {
+    let Ok((mean, tail_mean, window_s)) = window else {
         return if meter_rejection == Some(MeterRejection::Young) {
             ClaimDecision { held, young: held, meter_cores, meter_rejection, ..Default::default() }
         } else {
@@ -469,7 +467,7 @@ pub(crate) fn claim_decision(state: &RunningJobGrantState, samples: &[CpuSample]
     if !read_interval(samples) {
         return ClaimDecision { held, held_back: held, meter_cores, meter_rejection, ..Default::default() };
     }
-    let used = mean.max(latest_rate(samples).unwrap_or(0.0));
+    let used = mean.max(tail_mean).max(latest_rate(samples).unwrap_or(0.0));
     let need = used * policy.grant_release_margin;
     let target = ceil_cores(need, policy.grant_release_floor_cores.max(least)).min(held);
     let use_and_margin = ceil_cores(need, 0).min(held);
@@ -480,7 +478,17 @@ pub(crate) fn claim_decision(state: &RunningJobGrantState, samples: &[CpuSample]
     }
 }
 
-fn claim_usage(state: &RunningJobGrantState, samples: &[CpuSample], now_s: f64, policy: &GrantReleasePolicy) -> Result<(f64, f64), MeterRejection> {
+/// Mean CPU rate over the trailing `window_s` seconds of gap-trimmed node readings, so 4-minute-old
+/// pre-grow idle readings in the 300s buffer do not drag down a job that grew and ran busy for 60s.
+fn trailing_window_rate(samples: &[CpuSample], window_s: f64) -> Option<f64> {
+    let reads = node_readings(samples);
+    if reads.len() < 2 || !window_s.is_finite() || window_s <= 0.0 { return None; }
+    let last = *reads.last()?;
+    let idx = reads.iter().rposition(|s| last.when_s - s.when_s >= window_s)?;
+    pair_rate(reads[idx], last)
+}
+
+fn claim_usage(state: &RunningJobGrantState, samples: &[CpuSample], now_s: f64, policy: &GrantReleasePolicy) -> Result<(f64, f64, f64), MeterRejection> {
     let least_window = policy.busy_window_fab_s.min(policy.busy_window_s) as f64;
     // Youth is told apart from a short span only on the two paths that are already rejected (too few
     // points, a span under the minimum window), and only when the known age is finite in [0, min):
@@ -511,7 +519,9 @@ fn claim_usage(state: &RunningJobGrantState, samples: &[CpuSample], now_s: f64, 
         return Err(if young { MeterRejection::Young } else { MeterRejection::ShortSpan });
     }
     // A rate the window could not compute is invalid input, distinct from a gap.
-    Ok((window_rate(samples).ok_or(MeterRejection::Invalid)?, window_s))
+    let whole = window_rate(samples).ok_or(MeterRejection::Invalid)?;
+    let tail = trailing_window_rate(samples, least_window).unwrap_or(whole);
+    Ok((whole, tail, window_s))
 }
 
 /// A missing window is not evidence of idle cores. Under contention only, offer the same
@@ -630,12 +640,15 @@ fn cap_lifted_by_burst(state: &RunningJobGrantState, cap: UnusedGrowCap, samples
 
 /// Update `unused_grow` across a slice of CPU samples (used by both `JobEngine::sample_busy` and
 /// `GrantRoundTracker::run_round`): resets backoff and cap only once a sustained post-grow window
-/// (`>= busy_window_fab_s`) beats `from * 1.1`, or clears `cap` once a post-backoff reading beats
-/// the proven ceiling (preserving `unused_rounds` until a grow proves sustained).
+/// (`>= busy_window_fab_s`) beats `from * 1.1` AND justifies `pending.to` at `grant_release_margin`
+/// (so overshoot grows like 4->8 using 4.5 cores do not wipe `pending` before `record_idle_shrink`),
+/// or clears `cap` once a post-backoff reading beats the proven ceiling.
 pub(crate) fn observe_samples(state: &mut RunningJobGrantState, samples: &[CpuSample], policy: &GrantReleasePolicy) {
     if let Some(pending) = state.unused_grow.pending {
         let beat = f64::from(pending.from) * UNUSED_GROW_TOLERANCE;
-        if post_grow_sustained_rate(samples, pending.at_s, post_grow_settle_s(policy)).is_some_and(|r| r > beat) {
+        if post_grow_sustained_rate(samples, pending.at_s, post_grow_settle_s(policy))
+            .is_some_and(|r| r > beat && ceil_cores(r * policy.grant_release_margin, 1) >= pending.to)
+        {
             state.unused_grow = UnusedGrowState::default();
             return;
         }
@@ -657,10 +670,10 @@ pub(crate) fn record_grow(state: &mut RunningJobGrantState, from: u32, to: u32, 
 }
 
 /// Record a confirmed idle SHRINK (`grant_move`, not a forced reserve/outranked yield or `prior_shrink`).
-/// If a pending GROW's sustained post-grow usage stayed within `from * UNUSED_GROW_TOLERANCE`, escalate
-/// exponential grow backoff (`unused_rounds += 1`) and cap future GROWs and `owed_least` at
-/// `ceil(observed * margin)` (bounded below `pending.to`) until backoff elapses and demand rises
-/// (or docker re-probe elapses).
+/// If a pending GROW's sustained post-grow usage neither beat `from * UNUSED_GROW_TOLERANCE` nor justified
+/// `pending.to` (catching both unused grows and overshoot grows like 4->8->6), escalate exponential grow
+/// backoff (`unused_rounds += 1`) and cap future GROWs and `owed_least` at `ceil(observed * margin)`
+/// (bounded below `pending.to`) until backoff elapses and demand rises (or docker re-probe elapses).
 pub(crate) fn record_idle_shrink(
     state: &mut RunningJobGrantState,
     samples: &[CpuSample],
@@ -668,28 +681,32 @@ pub(crate) fn record_idle_shrink(
     at_s: f64,
     policy: &GrantReleasePolicy,
 ) {
+    state.ever_shrunk = true;
     observe_samples(state, samples, policy);
     let Some(pending) = state.unused_grow.pending.take() else { return };
+    if shrink_to >= pending.to { return; }
     let settle_s = post_grow_settle_s(policy);
     let Some(observed) = post_grow_sustained_rate(samples, pending.at_s, settle_s)
         .or_else(|| window_rate(post_grow_readings(samples, pending.at_s)))
         .or_else(|| latest_rate(samples))
     else { return };
     if !observed.is_finite() { return; }
-    if observed > f64::from(pending.from) * UNUSED_GROW_TOLERANCE {
+    let beat_from = observed > f64::from(pending.from) * UNUSED_GROW_TOLERANCE;
+    if beat_from && ceil_cores(observed * policy.grant_release_margin, 1) >= pending.to {
         state.unused_grow = UnusedGrowState::default();
         return;
     }
     let proven = ceil_cores(observed * policy.grant_release_margin, 1)
         .max(shrink_to)
         .min(pending.to.saturating_sub(1).max(1));
+    let from_cores = if beat_from { shrink_to } else { pending.from };
     let rounds = state.unused_grow.unused_rounds.saturating_add(1);
     let backoff_until_s = at_s + unused_grow_backoff_s(rounds, policy);
     state.unused_grow.unused_rounds = rounds;
     state.unused_grow.last_unused_shrink_s = Some(at_s);
     state.unused_grow.cap = Some(UnusedGrowCap {
         cap_cores: proven,
-        from_cores: pending.from,
+        from_cores,
         observed_use: observed,
         capped_at_s: at_s,
         backoff_until_s,
@@ -700,6 +717,7 @@ pub(crate) fn record_idle_shrink(
 /// Record a forced (reserve, outranked waiter, or unmeasured `prior_shrink`) shrink: if it cut the job
 /// back to or below its pending GROW's origin, clear `pending` without penalizing the job with a cap.
 pub(crate) fn record_forced_shrink(state: &mut RunningJobGrantState, applied: u32) {
+    state.ever_shrunk = true;
     if state.unused_grow.pending.is_some_and(|p| applied <= p.from) {
         state.unused_grow.pending = None;
     }
@@ -745,11 +763,16 @@ pub fn grant_move(state: &RunningJobGrantState, samples: &[CpuSample], moment_s:
     let (claim, ceiling) = (held_cores(state), grow_ceiling(state));
     let effective_ceiling = effective_grow_cap(state, samples, now_mono_s, policy).map_or(ceiling, |c| ceiling.min(c));
     let grow_backed_off = in_unused_grow_backoff(state, now_mono_s, policy);
-    // A docker job that named cores and started short of its ceiling cannot signal demand past its container's
-    // --cpus=claim cap (or at all when unmetered): grow it toward its ceiling while uncontested and never shrunk for
-    // idle. An explicit `fab job resize` (`grant_by`) or self-release (`claim_ceiling`) always wins.
-    let never_shrunk = claim >= placed_cores(state) && last.is_none_or(|p| !p.shrunk);
-    if !grow_backed_off && claim < effective_ceiling && contested.is_none() && can_grow_docker(state, policy) && (!metered(state) || never_shrunk) {
+    // A docker job that named cores and started short of its ceiling cannot signal demand when unmetered
+    // (or before its first node CPU reading arrives). Once metered CPU readings exist (or after any shrink,
+    // including across daemon restarts via `ever_shrunk`), actual CPU readings (`grow_share = 0.8`) govern.
+    let never_shrunk = !state.ever_shrunk && claim >= placed_cores(state) && last.is_none_or(|p| !p.shrunk);
+    if !grow_backed_off
+        && claim < effective_ceiling
+        && contested.is_none()
+        && can_grow_docker(state, policy)
+        && (!metered(state) || (!read_interval(samples) && never_shrunk))
+    {
         return Some(GrantMove { cores: effective_ceiling, direction: GrantDirection::Grow, why: format!("docker job held {claim} of its {effective_ceiling}-core ceiling with room on its node") });
     }
     // No move before an interval the node itself read (`read_interval`): a launch reading's mean is no present use.
@@ -757,7 +780,22 @@ pub fn grant_move(state: &RunningJobGrantState, samples: &[CpuSample], moment_s:
     let (seat, least) = (seat_ask(&state.ask, policy), movable_least(state, policy)?);
     let window = if seat { policy.busy_window_s } else { policy.busy_window_fab_s.min(policy.busy_window_s) };
     let grow_share = grow_share(state, policy);
-    if !grow_backed_off {
+    // Reclaiming an asked least (`claim < owed_floor`) triggers on a single busy reading and continues
+    // immediately as room frees up; speculative growth at or above the asked least requires a fresh
+    // post-grow reading and two consecutive busy intervals once >= 2 node intervals exist.
+    let owed_floor = core_range(&state.ask, policy).map_or(0, |(lo, _)| lo).min(placed_cores(state));
+    let speculative = claim >= owed_floor;
+    let stale_after_grow = speculative
+        && last.and_then(|p| p.grew_sample).is_some_and(|gs| samples.last().map(|s| (s.when_s, s.cpu_usec)) == Some(gs));
+    let reads = node_readings(samples);
+    let prev_busy = if !speculative || reads.len() < 3 {
+        true
+    } else {
+        let prev_floor = state.unused_grow.pending.map_or(claim, |p| p.from.min(claim));
+        pair_rate(reads[reads.len() - 3], reads[reads.len() - 2])
+            .is_some_and(|r| r >= grow_share * f64::from(prev_floor))
+    };
+    if !grow_backed_off && !stale_after_grow && prev_busy {
         if let Some(rate) = (claim < effective_ceiling).then(|| latest_rate(samples)).flatten().filter(|&r| r >= grow_share * claim as f64) {
             let least_jump = ceil_cores(f64::from(claim) * policy.grant_release_grow_min_factor, 0);
             let cores = ((rate * margin).ceil() as u32).max(least_jump).min(effective_ceiling);
@@ -875,6 +913,7 @@ mod claim_tests {
             granted: Some(8), claim_placed: None, claim_ceiling: None, claim_core_s: None,
             claim_since_s: None, running_since_s: None, grant_by: None, unmetered: vec![],
             docker_metered: false, docker_grow: false, idle_floor: 0, unused_grow: UnusedGrowState::default(),
+            ever_shrunk: false,
         }
     }
 
@@ -1137,7 +1176,7 @@ mod claim_tests {
         state.granted = Some(6);
         state.claim_placed = Some(6);
         state.running_since_s = Some(0.0);
-        let grew = Some(LastGrantMove { at_mono_s: 1000.0, ok: true, grew_mono_s: Some(1000.0), shrunk: false });
+        let grew = Some(LastGrantMove { at_mono_s: 1000.0, ok: true, grew_mono_s: Some(1000.0), shrunk: false, grew_sample: None });
         // Contiguous 30s readings (within learned_claim_fresh_s = 30s) at 1.0 core from when it was capped at 1 core.
         let stale = [sample(940.0, 0), sample(970.0, 30_000_000), sample(1000.0, 60_000_000)];
         assert!(idle_claim(&state, &stale, 1000.3, &policy).is_some(), "control: readings alone look idle on 6 cores");
@@ -1147,6 +1186,11 @@ mod claim_tests {
         let still_idle = [sample(1000.0, 0), sample(1030.0, 15_000_000), sample(1060.0, 30_000_000)];
         let mv = grant_move(&state, &still_idle, 1060.0, 1060.0, grew, &policy, Some("waiter")).expect("still-idle job lends again after settle");
         assert_eq!((mv.direction, mv.cores), (GrantDirection::Shrink, 1));
+        // Trailing 60s window prevents 4m-old pre-grow idle samples from over-shrinking a newly busy job (job_e79882ea/job_5e3797a1).
+        state.granted = Some(8);
+        let mut s: Vec<CpuSample> = (0..=16).map(|i| sample(i as f64 * 15.0, i * 7_500_000)).collect(); // 0..240s @ 0.5
+        s.extend([sample(255.0, 210_000_000), sample(270.0, 300_000_000), sample(285.0, 390_000_000), sample(300.0, 427_500_000)]); // 45s @ 6.0 + 15s @ 2.5 -> 60s tail 5.125
+        assert_eq!(idle_claim(&state, &s, 300.0, &policy).unwrap().target, 7, "60s tail 5.125 must not over-shrink to 4");
     }
 
     // danger: stuck: without an unused-GROW cap, single-threaded work loops 1->6->1->6 and holds phantom debt.
@@ -1197,7 +1241,7 @@ mod claim_tests {
         docker.running_since_s = Some(0.0);
         let mut dtracker = GrantRoundTracker::new();
         // Mark as previously shrunk once so `never_shrunk` is false and the metered GROW path governs.
-        dtracker.memory.insert("dk".into(), LastGrantMove { at_mono_s: 900.0, ok: true, grew_mono_s: None, shrunk: true });
+        dtracker.memory.insert("dk".into(), LastGrantMove { at_mono_s: 900.0, ok: true, grew_mono_s: None, shrunk: true, grew_sample: None });
         let d_trig = [sample(990.0, 0), sample(1000.0, 9_000_000)]; // 0.90 >= 0.80 docker share
         let d_grew = dtracker.run_round(&mut [("dk", &mut docker, &d_trig, None)], 1000.0, 1000.0, &policy, |_| None, |_, mv| { mv.cores = 6; true });
         assert_eq!((d_grew[0].1.direction, docker.granted), (GrantDirection::Grow, Some(6)));
@@ -1334,29 +1378,26 @@ mod claim_tests {
         let a_next = atracker.run_round(&mut [("ad", &mut adopted, &a_busy, None)], 41.0, 41.0, &policy, |_| None, |_, _| true);
         assert!(a_next.is_empty(), "adopted shrunk job restored to claim_placed must not blindly jump to ceiling: {a_next:?}");
 
-        // 4. Controls: unshrunk metered docker job whose initial boost fails still retries after backoff;
-        //    unmetered docker job still grows to ceiling when uncontested.
+        // 4. Controls: unshrunk metered docker job with NO node readings yet retries after backoff,
+        //    but once CPU readings show low use (1.09 of 12, job_ce6a721c) it must NOT blind-jump; unmetered still grows.
         let mut fresh = grant();
-        fresh.ask.cpu_millicores = 16_000;
-        fresh.ask.cpu_min_millicores = Some(8_000);
-        fresh.granted = Some(8);
-        fresh.claim_placed = Some(8);
-        fresh.docker_metered = true;
-        fresh.docker_grow = true;
+        (fresh.ask.cpu_millicores, fresh.ask.cpu_min_millicores) = (16_000, Some(8_000));
+        (fresh.granted, fresh.claim_placed, fresh.docker_metered, fresh.docker_grow) = (Some(8), Some(8), true, true);
         let mut ftracker = GrantRoundTracker::new();
         let f_fail = ftracker.run_round(&mut [("fr", &mut fresh, &[], None)], 10.0, 10.0, &policy, |_| None, |_, _| false);
         assert_eq!((f_fail[0].1.direction, f_fail[0].2), (GrantDirection::Grow, false));
-        let f_ok = ftracker.run_round(&mut [("fr", &mut fresh, &[], None)], 75.0, 75.0, &policy, |_| None, |_, _| true);
+        assert!(ftracker.run_round(&mut [("fr", &mut fresh, &[sample(60.0, 0), sample(75.0, 16_350_000)], None)], 75.0, 75.0, &policy, |_| None, |_, _| true).is_empty(),
+            "metered docker with low reading must not blind-jump");
+        fresh.ever_shrunk = true;
+        assert!(ftracker.run_round(&mut [("fr", &mut fresh, &[], None)], 75.5, 75.5, &policy, |_| None, |_, _| true).is_empty(),
+            "adopted job with ever_shrunk must not blind-jump even at granted == placed");
+        fresh.ever_shrunk = false;
+        let f_ok = ftracker.run_round(&mut [("fr", &mut fresh, &[], None)], 76.0, 76.0, &policy, |_| None, |_, _| true);
         assert_eq!((f_ok[0].1.direction, fresh.granted), (GrantDirection::Grow, Some(16)));
 
         let mut unmet = grant();
-        unmet.ask.cpu_millicores = 16_000;
-        unmet.ask.cpu_min_millicores = Some(8_000);
-        unmet.granted = Some(2);
-        unmet.claim_placed = Some(8);
-        unmet.unmetered = vec!["docker".into()];
-        unmet.docker_metered = false;
-        unmet.docker_grow = true;
+        (unmet.ask.cpu_millicores, unmet.ask.cpu_min_millicores) = (16_000, Some(8_000));
+        (unmet.granted, unmet.claim_placed, unmet.unmetered, unmet.docker_metered, unmet.docker_grow) = (Some(2), Some(8), vec!["docker".into()], false, true);
         let mut utracker = GrantRoundTracker::new();
         let u_ok = utracker.run_round(&mut [("um", &mut unmet, &[], None)], 10.0, 10.0, &policy, |_| None, |_, _| true);
         assert_eq!((u_ok[0].1.direction, unmet.granted), (GrantDirection::Grow, Some(16)));
@@ -1411,5 +1452,28 @@ mod claim_tests {
             let mv = rt.run_round(&mut [("rs", &mut riser, &burst(t, rate), None)], t, t, &policy, |_| None, |_, _| true);
             assert_eq!((mv[0].1.direction, riser.granted), (GrantDirection::Grow, Some(want)));
         }
+        // (d) Overshoot grow (4->8, 4.5 cores -> shrunk 8->6, job_5e3797a1) backs off 120s instead of bouncing 3s later.
+        let mut os = grant();
+        (os.ask.cpu_millicores, os.ask.cpu_min_millicores) = (8_000, Some(4_000));
+        (os.granted, os.claim_placed, os.running_since_s) = (Some(4), Some(4), Some(0.0));
+        let mut otr = GrantRoundTracker::new();
+        assert_eq!(otr.run_round(&mut [("os", &mut os, &burst(1000.0, 5.9), None)], 1000.0, 1000.0, &policy, |_| None, |_, _| true)[0].1.cores, 8);
+        let partial = [sample(1000.0, 0), sample(1030.0, 150_000_000), sample(1060.0, 270_000_000)]; // 4.50 mean < 8
+        observe_samples(&mut os, &partial, &policy);
+        assert!(os.unused_grow.pending.is_some(), "4.5 cores on 4->8 must not clear pending");
+        assert_eq!(otr.run_round(&mut [("os", &mut os, &partial, Some("p0"))], 1060.0, 1060.0, &policy, |_| None, |_, _| true)[0].1.cores, 6);
+        assert!(otr.run_round(&mut [("os", &mut os, &burst(1063.0, 6.48), None)], 1063.0, 1063.0, &policy, |_| None, |_, _| true).is_empty(), "overshoot shrink must block 3s bounce");
+        // (e) No chained speculative grow on the same stale reading (job_23575272), and single 15s spike from idle waits for 2nd busy reading while owed (< min) grows on 1st.
+        let mut sp = grant();
+        (sp.ask.cpu_millicores, sp.ask.cpu_min_millicores) = (16_000, Some(8_000));
+        (sp.granted, sp.claim_placed, sp.running_since_s) = (Some(12), Some(12), Some(0.0));
+        let one_spike = [sample(70.0, 0), sample(85.0, 30_000_000), sample(100.0, 240_000_000)]; // 2.0 then 14.0
+        assert_eq!(grant_move(&sp, &one_spike, 100.0, 100.0, None, &policy, None), None, "15s spike from idle holds");
+        let two_busy = [sample(70.0, 0), sample(85.0, 30_000_000), sample(100.0, 240_000_000), sample(115.0, 450_000_000)];
+        let mut str = GrantRoundTracker::new();
+        assert_eq!(str.run_round(&mut [("sp", &mut sp, &two_busy, None)], 115.0, 115.0, &policy, |_| None, |_, mv| { mv.cores = 13; true })[0].1.cores, 13);
+        assert!(str.run_round(&mut [("sp", &mut sp, &two_busy, None)], 115.5, 115.5, &policy, |_| None, |_, _| true).is_empty(), "no chained speculative grow on same reading");
+        (sp.granted, sp.claim_placed) = (Some(2), Some(8));
+        assert_eq!(grant_move(&sp, &one_spike, 100.0, 100.0, None, &policy, None).map(|m| m.direction), Some(GrantDirection::Grow), "owed (< min) still grows on 1st spike");
     }
 }

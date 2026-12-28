@@ -35,8 +35,11 @@ pub const AUTOSWITCH_RUN: &str = "autoswitch.run";
 /// The systemd unit whose identity runs the autoswitch timer (routes.json timers `autoswitch`, unit-identities.json).
 pub const AUTOSWITCH_UNIT: &str = "fleet-autoswitch.service";
 
+pub const DRAIN_NODE: &str = "seats.drain_node";
+
 pub const CAPABILITIES: &[&str] = &[
     "seats.manage",
+    DRAIN_NODE,
     "settings.set",
     "settings.scoped_set",
     "settings.revert",
@@ -436,6 +439,7 @@ fn settled_regular_or_absent(path: &Path) -> Option<FlatFileStamp> {
     settled_stamp(&st)
 }
 
+/// own-stamp: a checked ns fold, settled past FLAT_DENY_RACY_NS of its own
 fn settled_stamp(st: &std::fs::Metadata) -> Option<FlatFileStamp> {
     use std::os::unix::fs::MetadataExt;
     let now = fleetd_infra::time::unix_now_ns()?;
@@ -537,19 +541,25 @@ pub fn flat_deny_read(global_dir: &Path) -> DenyRead {
     // A flat deny override can still answer when the culture did not read. Its
     // enforcement fallback is for this call only, not a successful cache fill.
     cacheable &= culture_doc_res.is_ok();
+    let culture_names_it = |doc: &serde_json::Map<String, serde_json::Value>| {
+        doc.contains_key(DENIED_CAPABILITIES)
+            || doc.get("adds").and_then(serde_json::Value::as_object).is_some_and(|adds| adds.contains_key(DENIED_CAPABILITIES))
+    };
     let deny = if let Some(val) = flat.get(DENIED_CAPABILITIES) {
-        match words(Some(val), &catalog(), false) {
+        // `{add, drop}` is over the shipped list. Over a culture's own list this reader cannot say what it denies.
+        let merged = fleetd_infra::settings_keyed::resolve_delta(&fleetd_infra::settings_read::fleet_default_words(DENIED_CAPABILITIES), val);
+        if merged.is_some() && !matches!(&culture_doc_res, Ok(doc) if !doc.as_ref().is_some_and(&culture_names_it)) {
+            return DenyRead::Unreadable(format!("{DENIED_CAPABILITIES}: {{add, drop}} over a culture's list, or a culture that did not read"));
+        }
+        let merged = merged.map(|w| serde_json::json!(w));
+        match words(Some(merged.as_ref().unwrap_or(val)), &catalog(), false) {
             Some(set) => set,
             None => return DenyRead::Unreadable(format!("{DENIED_CAPABILITIES}: override refused by catalog law")),
         }
     } else {
         match &culture_doc_res {
             Ok(Some(doc)) => {
-                let has_adds = doc
-                    .get("adds")
-                    .and_then(serde_json::Value::as_object)
-                    .is_some_and(|adds| adds.contains_key(DENIED_CAPABILITIES));
-                if doc.contains_key(DENIED_CAPABILITIES) || has_adds {
+                if culture_names_it(doc) {
                     return DenyRead::Unreadable(format!("{DENIED_CAPABILITIES}: a culture answers, not an unscoped default"));
                 }
                 BTreeSet::new()
@@ -917,13 +927,6 @@ pub fn label(record: &serde_json::Value, settings: Option<&dyn Settings>) -> Str
     }
 }
 
-pub fn carried(command: &str) -> Option<String> {
-    match command.split_once(CARRY) {
-        Some((_, tail)) if !tail.is_empty() => Some(tail.to_owned()),
-        _ => None,
-    }
-}
-
 pub fn pairs(settings: Option<&dyn Settings>, key: &str) -> BTreeMap<String, String> {
     let mut table = BTreeMap::new();
     for word in setting_words(settings, key) {
@@ -1077,7 +1080,7 @@ pub fn pane_model(model: &str, provider: Option<&str>, settings: Option<&dyn Set
     }
 }
 
-pub fn pane_name(record: &serde_json::Value, settings: Option<&dyn Settings>) -> String {
+pub fn pane_name(global: Option<&Path>, record: &serde_json::Value, settings: Option<&dyn Settings>) -> String {
     let seat = record.get("seat").and_then(|v| v.as_str()).unwrap_or("");
     let whole = if seat.is_empty() {
         None
@@ -1090,7 +1093,9 @@ pub fn pane_name(record: &serde_json::Value, settings: Option<&dyn Settings>) ->
     let (Some(project), Some(provider)) = (pane_project(record, settings), pane_provider(record, settings)) else {
         return label(record, settings);
     };
-    let last = if record.get("role").and_then(|v| v.as_str()) == Some("lead") {
+    let last = if record.as_object().is_some_and(|obj| {
+        global.is_some_and(|g| crate::duty::leads(g, seat, obj)) || record.get("role").and_then(|v| v.as_str()) == Some("lead")
+    }) {
         Some("lead".to_owned())
     } else {
         let model = record.get("model").and_then(|v| v.as_str()).unwrap_or("");
@@ -1119,14 +1124,10 @@ pub fn sha256_hex(text: &str) -> String {
     crate::kaomoji_id::face_id(text)
 }
 
-/// `face.max_chars`: the most code points a canonical face may hold (RULE.md "Limit").
-pub const FACE_MAX_CHARS_KEY: &str = "face.max_chars";
-/// `face.name_max_passes`: the name skeleton's pass limit (RULE.md "Name skeleton", step 5).
-pub const FACE_NAME_MAX_PASSES_KEY: &str = "face.name_max_passes";
 /// `face.binding`: what this namespace binds to one key, the face id or the (face id, name skeleton) pair.
 pub const FACE_BINDING_KEY: &str = "face.binding";
-/// `face.namespace`: the id of the namespace this `faces.json` issues, named in a `kaomoji_taken` refusal.
-pub const FACE_NAMESPACE_KEY: &str = "face.namespace";
+/// The id of the namespace this `faces.json` issues, named in a `kaomoji_taken` refusal.
+pub const FACE_NAMESPACE: &str = "fleet";
 
 /// What one key's claim is unique over in a namespace (RULE.md "Binding" and "Binding on the pair").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1155,24 +1156,13 @@ impl FaceRules {
     /// Read the four settings through `get` (the settings file's value, else the shipped default). A value that does
     /// not read as its type is an error naming the key, never a guessed default.
     pub fn read(get: &dyn Fn(&str) -> Result<serde_json::Value, String>) -> Result<Self, String> {
-        let count = |key: &str| -> Result<usize, String> {
-            get(key)?
-                .as_u64()
-                .filter(|n| *n >= 1)
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| format!("{key} is not a positive whole number"))
-        };
         let binding = match get(FACE_BINDING_KEY)?.as_str() {
             Some("pair") => Binding::Pair,
             Some("face") => Binding::Face,
             _ => return Err(format!("{FACE_BINDING_KEY} is neither pair nor face")),
         };
-        let namespace = get(FACE_NAMESPACE_KEY)?
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{FACE_NAMESPACE_KEY} is not a non-empty word"))?;
-        Ok(Self { max_chars: count(FACE_MAX_CHARS_KEY)?, max_passes: count(FACE_NAME_MAX_PASSES_KEY)?, binding, namespace })
+        let namespace = FACE_NAMESPACE.to_owned();
+        Ok(Self { max_chars: 48, max_passes: 8, binding, namespace })
     }
 }
 
@@ -1335,25 +1325,16 @@ pub fn worn_for_display(read: FacesRead, name: &str) -> Option<String> {
     }
 }
 
-/// This is why the second reads through [`PANE_TITLE_CHARS`] and the first through [`FACE_SHOW_PANE`],
-/// both named constants rather than inline literals or a formatted prefix: the duty ledger's
-/// `settings_read` scanner quotes each key, so both read as read.
-pub const PANE_TITLE_CHARS: &str = "face.pane_title_chars";
 pub const FACE_SHOW_PANE: &str = "face.show_pane";
-/// The most characters a titled pane may carry when the setting says nothing (`face.py` default).
-pub const PANE_TITLE_CHARS_DEFAULT: usize = 64;
+/// The most characters a titled pane may carry, face included (shipped default 40).
+pub const PANE_TITLE_CHARS_DEFAULT: usize = 40;
 
 pub fn with_face(name: &str, seat: &str, global_dir: &Path, settings: &dyn Settings) -> String {
     if seat.is_empty() || !shown(settings, FACE_SHOW_PANE) {
         return name.to_owned();
     }
     let worn = worn_for_display(faces_read(&path_for(&state_dir_of(global_dir))), seat);
-    let cap = settings
-        .read(PANE_TITLE_CHARS)
-        .unqualified()
-        .and_then(serde_json::Value::as_u64)
-        .filter(|n| *n > 0)
-        .map_or(PANE_TITLE_CHARS_DEFAULT, |n| n as usize);
+    let cap = PANE_TITLE_CHARS_DEFAULT;
     match worn {
         Some(face) if !face.is_empty() && name.chars().count() + 1 + face.chars().count() <= cap => {
             format!("{name} {face}")
@@ -1968,6 +1949,10 @@ mod culture_deny_tests {
         assert_eq!(flat_policy_lookup(&key).unwrap().1, "on");
         std::fs::remove_file(&policy).unwrap();
         assert_eq!(flat_enforcement_mode(&global), "report");
+        let delta = global.join("delta");
+        std::fs::create_dir_all(&delta).unwrap();
+        std::fs::write(delta.join("settings.json"), r#"{"seats.denied_capabilities":{"add":["seats.manage"]}}"#).unwrap();
+        assert_eq!(flat_deny_read(&delta), denied);
         std::fs::remove_dir_all(&global).unwrap();
     }
 

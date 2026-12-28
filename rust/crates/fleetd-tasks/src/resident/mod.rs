@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod after;
 pub mod asks;
-pub mod autoqueue;
+pub(crate) mod blockend;
 pub mod follows;
 pub mod goalround;
 pub mod idleassigned;
@@ -177,22 +177,58 @@ pub(super) fn mount_row_watch<F>(
     tick: &str,
     doc: &str,
     first_look_s: f64,
-    run_pass: F,
+    mut run_pass: F,
 ) -> Result<(), String>
 where
     F: FnMut(&Path, f64, &mut std::collections::BTreeSet<String>) -> (f64, fleetd_bones::clock::Outcome) + Send + 'static,
+{
+    mount_row_watch_on(bones, tick, None, doc, first_look_s, move |root, now, told, _| run_pass(root, now, told))
+}
+
+/// How long a woken row watch gathers further events before its one run.
+pub(super) const GATHER: f64 = 1.0;
+
+/// [`mount_row_watch`] that also runs [`GATHER`] seconds after an event of kind `wake_on`, once for all that came meanwhile;
+/// `run_pass` is handed the seats those events named.
+pub(super) fn mount_row_watch_on<F>(
+    bones: &fleetd_bones::Bones,
+    tick: &str,
+    wake_on: Option<&str>,
+    doc: &str,
+    first_look_s: f64,
+    run_pass: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, f64, &mut std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) -> (f64, fleetd_bones::clock::Outcome)
+        + Send
+        + 'static,
 {
     struct Watch<F> {
         root: PathBuf,
         told: std::collections::BTreeSet<String>,
         run_pass: F,
+        /// When the run the first of the gathered events asked for is due, and the seats they named.
+        woken: Option<f64>,
+        seats: std::collections::BTreeSet<String>,
     }
     impl<F> fleetd_bones::clock::Body for Watch<F>
     where
-        F: FnMut(&Path, f64, &mut std::collections::BTreeSet<String>) -> (f64, fleetd_bones::clock::Outcome) + Send + 'static,
+        F: FnMut(&Path, f64, &mut std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) -> (f64, fleetd_bones::clock::Outcome)
+            + Send
+            + 'static,
     {
         fn run(&mut self, ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
-            let (next_s, outcome) = (self.run_pass)(&self.root, secs(ctx.now), &mut self.told);
+            let now = secs(ctx.now);
+            if ctx.trigger.starts_with("event:") {
+                self.seats.extend(ctx.events().iter().filter_map(|e| e.data["seat"].as_str().map(str::to_owned)));
+                self.woken.get_or_insert(now + GATHER);
+            }
+            if let Some(at) = self.woken.filter(|at| now < *at) {
+                ctx.wake_in(safe_duration(at - now + 0.001));
+                return fleetd_bones::clock::Outcome::Unchanged;
+            }
+            self.woken = None;
+            let (next_s, outcome) = (self.run_pass)(&self.root, now, &mut self.told, std::mem::take(&mut self.seats));
             ctx.wake_in(safe_duration(next_s));
             outcome
         }
@@ -201,11 +237,11 @@ where
     bones.mount(
         tick,
         fleetd_bones::clock::Mount {
-            inputs: Vec::new(),
+            inputs: wake_on.map(|kind| fleetd_bones::clock::Input::Event(kind.to_owned())).into_iter().collect(),
             due_in: Some(safe_duration(first_look_s)),
             at_start: false,
             doc: doc.into(),
-            body: Box::new(Watch { root, told: std::collections::BTreeSet::new(), run_pass }),
+            body: Box::new(Watch { root, told: Default::default(), run_pass, woken: None, seats: Default::default() }),
         },
     )
 }

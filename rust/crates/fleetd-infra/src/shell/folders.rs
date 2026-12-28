@@ -187,6 +187,11 @@ impl Folders {
         }
     }
 
+    /// Whether this point is outside every construct, with nothing before it that this grammar does not follow.
+    pub(super) fn settled_so_far(&self) -> bool {
+        self.frames.is_empty() && !self.opaque
+    }
+
     /// True inside a conditional branch, loop, pipeline, or `&&`/`||` tail where an assignment or `set -e` may not
     /// execute unconditionally in this shell.
     pub(super) fn in_conditional(&self) -> bool {

@@ -23,11 +23,10 @@ pub(super) fn surely_warm(free: &[u64], ahead: usize, idle: &compiler_use::IdleS
 }
 
 impl JobEngine {
-    /// The percent `surely_warm` reads by; None with placement.slot_pick_warm off, or where the runner takes the lowest free
-    /// slot whatever it holds (job.target_slot_closest_s 0).
+    /// The percent `surely_warm` reads by; None with placement.slot_pick_warm off.
     pub(super) fn warm_pick_pct(&self, snap: &StoreSnapshot) -> Option<u64> {
         let on = self.live_setting(snap, SLOT_PICK_WARM).and_then(Value::as_bool).unwrap_or(true);
-        (on && node_runner::slots_go_closest_first(&self.config)).then(|| node_runner::slot_closest_min_pct(&self.config))
+        on.then_some(node_runner::SLOT_CLOSEST_MIN_PCT)
     }
 }
 

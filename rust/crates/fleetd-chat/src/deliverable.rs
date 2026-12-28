@@ -73,61 +73,7 @@ pub struct Scope {
     pub project_only: bool,
 }
 
-/// `meldstanding.is_standing_room`: is `room` a pair's standing room?
-pub fn is_standing_room(room: &str) -> bool {
-    let Some(rest) = room.strip_prefix("meld-0-standing-") else {
-        return false;
-    };
-    (1..=44).contains(&rest.chars().count())
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-/// `meldstanding.room_for(a, b)`: the standing room of the pair `{a, b}`, in either order.
-pub fn room_for(a: &str, b: &str) -> String {
-    let mut raw = [a.to_string(), b.to_string()];
-    raw.sort_by_key(|s| (s.to_lowercase(), s.clone()));
-    let parts: Vec<String> = raw
-        .iter()
-        .map(|s| {
-            let cleaned: String = s
-                .to_lowercase()
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
-                        c
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
-            let trimmed = cleaned.trim_matches('-').to_string();
-            if trimmed.is_empty() {
-                "seat".into()
-            } else {
-                trimmed
-            }
-        })
-        .collect();
-    let name = std::format!("meld-0-standing-{}", parts.join("-"));
-    let clean = parts
-        .iter()
-        .zip(raw.iter())
-        .all(|(p, r)| p == &r.to_lowercase());
-    if !clean || name.chars().count() > 60 {
-        let joined = raw.join("\n");
-        let digest = crate::store::blake2b_hex(joined.as_bytes(), 4);
-        let head: String = parts[0].chars().take(14).collect();
-        let tail: String = parts[1].chars().take(14).collect();
-        return std::format!(
-            "meld-0-standing-{}-{}-{digest}",
-            head.trim_matches('-'),
-            tail.trim_matches('-')
-        );
-    }
-    name
-}
+pub use fleetd_infra::pair_room::{is_pair_room as is_standing_room, room_for};
 
 /// `pair_row`: is `room` this seat's standing room with the row's poster, so the row is addressed to the seat @ or not?
 pub fn pair_row(settings: &Settings, m: &Row, room: &str, names: &[String]) -> bool {
@@ -144,6 +90,14 @@ pub fn pair_row(settings: &Settings, m: &Row, room: &str, names: &[String]) -> b
         .any(|n| !n.is_empty() && room == room_for(n, &frm))
 }
 
+pub const LANDED_LEAD: &str = "FYI, nothing to do: landed: ";
+
+/// Such a line: heard beside the author's next call, and it starts no idle seat by itself, only rides with what does.
+pub fn landed_line(m: &Row) -> bool {
+    let text = m.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+    m.get("from").and_then(|v| v.as_str()) == Some("auto-land") && text[crate::address::lead_tokens(text).len()..].starts_with(LANDED_LEAD)
+}
+
 /// `hold_row`: a meld HOLD turn and nothing more urgent.
 pub fn hold_row(settings: &Settings, m: &Row, room: &str, names: &[String]) -> bool {
     if !needs_act::known_names(names) {
@@ -156,6 +110,9 @@ pub fn hold_row(settings: &Settings, m: &Row, room: &str, names: &[String]) -> b
     let Some(text) = m.get("text").and_then(|v| v.as_str()) else {
         return false;
     };
+    if landed_line(m) {
+        return true;
+    }
     let body = &text[room_address(text)..];
     if let Some(sealed) = needs_act::sealed_form(settings, m, names) {
         return m.get("meld_marker").and_then(|v| v.as_str()) == Some("HOLD")
@@ -275,7 +232,7 @@ pub fn deliverable(
         return false; // machine state the sender pulls, never a wake
     }
     if truthy(m.get("rapid")) {
-        return false; // a rapid meld's line: its parties read it through their wait
+        return false; // an old rapid meld's line rang no seat
     }
     if room.starts_with("meld-blind-") {
         return false; // a converge meld's blind room is never delivered
@@ -335,21 +292,17 @@ pub fn deliverable(
         return true;
     }
     if home != Some(room)
+        && scope.project_only
         && broadcast(
             text,
             settings.flag("wake.broadcast_lead_only"),
             owner_message(m, settings),
         )
     {
-        if scope.project_only {
-            // A project_only seat still gets an @all that needs its ACT while wake.broadcast_act_crosses_projects holds.
-            let act =
-                !needs_act::own_fyi_declaration(m) && needs_act::needs_act(settings, m, &names);
-            if !(settings.flag("wake.broadcast_act_crosses_projects") && act) {
-                return false;
-            }
-        }
-        if room != "main" && !settings.flag("wake.broadcast_any_room") {
+        // A project_only seat still gets an @all that needs its ACT.
+        let act =
+            !needs_act::own_fyi_declaration(m) && needs_act::needs_act(settings, m, &names);
+        if !act {
             return false;
         }
     }
@@ -371,8 +324,8 @@ pub fn addressed(row: &Row, address: &str) -> bool {
         && crate::address::mentions(&crate::address::strip_code_spans(text), address)
 }
 
-/// `address.seat_scope`: the seat's beacon tuning and roster admission from one roster read at `now` (epoch secs). The
-/// rapid wait calls this with the pass's clock; [`crate::delivery::seat_scope`] is the same read for callers with no clock.
+/// `address.seat_scope`: the seat's beacon tuning and roster admission from one roster read at `now` (epoch secs).
+/// [`crate::delivery::seat_scope`] is the same read for callers with no clock.
 pub fn seat_scope(store: &crate::store::ChatStore, seat: &str, now: i64) -> Scope {
     if seat.is_empty() {
         return Scope::default();

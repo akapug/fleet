@@ -155,7 +155,7 @@ case $version in *[!0-9A-Za-z.+-]*) version= ;; esac
 # Keep the caller's target and build flags (package-release cross-compiles these clients). An optional fourth
 # argument is the -ldflags string (the checks build stamps its sources' digest, below).
 build_go_client() (
-    cd "$repo/$1" && GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -ldflags "${4:-}" -o "$built/$2" "$3" || {
+    cd "$repo/$1" && GIT_CONFIG_GLOBAL=/dev/null GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -ldflags "${4:-}" -o "$built/$2" "$3" || {
         printf 'stage-fleetd: bin/%s did not build from %s\n' "$2" "$1" >&2
         exit 1
     }
@@ -163,55 +163,72 @@ build_go_client() (
 
 no_checks=
 # Build all clients before writing anything, so a failed build leaves no half-staged release.
+# Run the independent Go builds in parallel (fleetc+fabc-client, fabclient, checks) and wait for all.
 if [ -n "$client" ]; then
     built=$(mktemp -d)
-    trap 'rm -rf "$built"' EXIT HUP INT TERM
-    if [ -f "$repo/scripts/build-kept-fleet" ]; then
-        sh "$repo/scripts/build-kept-fleet" "$client" "$built/fleetc" "$built/fabc-client" || {
-            printf 'stage-fleetd: the kept client did not build from %s\n' "$client" >&2
-            exit 1
-        }
-    else
-        client_version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$repo/rust/Cargo.toml" 2>/dev/null) || client_version=
-        [ -n "$client_version" ] || client_version=${FLEET_RELEASE_VERSION:-$version}
-        case $client_version in *[!0-9A-Za-z.+-]*) client_version= ;; esac
-        client_stamp="commit=$commit"
-        (
-            cd "$client" &&
-            GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 \
-                GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false" \
-                go build -ldflags "-X main.sourceTree=$client_stamp${client_version:+ -X main.productVersion=$client_version}" -o "$built/fleetc" ./cmd/fleet &&
-            GIT_CONFIG_GLOBAL=/dev/null GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 \
-                GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false" \
-                go build -o "$built/fabc-client" ./cmd/fabc
-        ) || {
-            printf 'stage-fleetd: the client did not build from %s\n' "$client" >&2
-            exit 1
-        }
-    fi
-    build_go_client go fabclient ./cmd/fabclient
-    # The public export carries the push scan's part of the checks module with a policy of its own (checks/scan.go), and no
-    # lander: its bin/checks answers --pushed and judges no commit and no edit.
-    # Where neither the tree nor its commit has the module, the manifest says so (no_checks_program): on that word alone the
-    # push hook goes on without its scan (fleetd-gates commitguard/hooks.rs PUSH_CHECKS). A module lost from the disk is no such word.
+    rc=0
+    trap 'rc=$?; trap "" HUP INT TERM; wait; rm -rf "$built"; exit "$rc"' EXIT
+    trap 'trap "" HUP INT TERM; exit 129' HUP
+    trap 'trap "" HUP INT TERM; exit 130' INT
+    trap 'trap "" HUP INT TERM; exit 143' TERM
+    build_checks=
     if [ -f "$repo/checks/go.mod" ]; then
         [ ! -L "$repo/checks" ] && [ -f "$repo/checks/go.mod" ] &&
             [ -f "$repo/checks/settings.json" ] && [ ! -L "$repo/checks/settings.json" ] || {
             printf '%s\n' 'stage-fleetd: expected the checks module and regular checks/settings.json' >&2
             exit 1
         }
-        # Stamp the checks binary with its sources' digest (checks/stamp.go sourceStamp), so its edit preview can
-        # name when the tree's checks/ has moved on and a refusal may be the stale checker's own. The digest is the
-        # clientSum convention scripts/build-kept-fleet stamps the client with — per-file sha256 lines summed again —
-        # over the *.go/go.mod/go.sum sources alone: the module's data files are read live at run time.
-        # The push scan alone has no edit preview and no stamp, and needs none of these GNU tools.
-        checks_sum=
-        [ ! -f "$repo/checks/stamp.go" ] || checks_sum=$(cd -- "$repo/checks" && find . -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
-        build_go_client checks checks . "-X main.sourceStamp=${checks_sum%% *}"
+        build_checks=1
     elif module=$(GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" ls-tree HEAD -- checks/go.mod) && [ -z "$module" ]; then
         no_checks=1
         printf '%s\n' 'stage-fleetd: no checks module in this tree: this release ships no bin/checks, and its manifest says so' >&2
     fi
+    (
+        if [ -f "$repo/scripts/build-kept-fleet" ]; then
+            sh "$repo/scripts/build-kept-fleet" "$client" "$built/fleetc" "$built/fabc-client" || {
+                printf 'stage-fleetd: the kept client did not build from %s\n' "$client" >&2
+                exit 1
+            }
+        else
+            client_version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$repo/rust/Cargo.toml" 2>/dev/null) || client_version=
+            [ -n "$client_version" ] || client_version=${FLEET_RELEASE_VERSION:-$version}
+            case $client_version in *[!0-9A-Za-z.+-]*) client_version= ;; esac
+            client_stamp="commit=$commit"
+            (
+                cd "$client" &&
+                GIT_CONFIG_GLOBAL=/dev/null GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 \
+                    GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false" \
+                    go build -ldflags "-X main.sourceTree=$client_stamp${client_version:+ -X main.productVersion=$client_version}" -o "$built/fleetc" ./cmd/fleet &&
+                GIT_CONFIG_GLOBAL=/dev/null GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 \
+                    GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false" \
+                    go build -o "$built/fabc-client" ./cmd/fabc
+            ) || {
+                printf 'stage-fleetd: the client did not build from %s\n' "$client" >&2
+                exit 1
+            }
+        fi
+    ) >"$built/client.out" 2>&1 &
+    p_client=$!
+    build_go_client go/client fabclient ./cmd/fabclient >"$built/fabclient.out" 2>&1 &
+    p_fabclient=$!
+    p_checks=
+    : >"$built/checks.out"
+    if [ -n "$build_checks" ]; then
+        (
+            # Stamp the checks binary with its sources' digest (checks/stamp.go sourceStamp), so its edit preview can
+            # name when the tree's checks/ has moved on and a refusal may be the stale checker's own.
+            checks_sum=
+            [ ! -f "$repo/checks/stamp.go" ] || checks_sum=$(cd -- "$repo/checks" && find . -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+            build_go_client checks checks . "-X main.sourceStamp=${checks_sum%% *}"
+        ) >"$built/checks.out" 2>&1 &
+        p_checks=$!
+    fi
+    rc=0
+    wait "$p_client" || rc=$?
+    wait "$p_fabclient" || rc=$?
+    [ -z "$p_checks" ] || wait "$p_checks" || rc=$?
+    cat "$built/client.out" "$built/fabclient.out" "$built/checks.out" >&2
+    [ "$rc" = 0 ] || exit "$rc"
 fi
 # What this makes, a fresh estate's releases/ above $dest too, is writable by its owner alone whatever umask it
 # was run under: the release follower's unit has UMask=0002, so every directory here was 0775.
@@ -272,6 +289,8 @@ if [ -f "$fabd" ] && [ -x "$fabd" ]; then
 else
     printf 'stage-fleetd: no fabd beside %s: this release ships no bin/fabd\n' "$binary" >&2
 fi
+# bin/fab-gate-mint (fleetd-gates), built beside FLEETD: a stub that only says `fab gate` is gone, kept for a follower
+# that still demands it. None beside FLEETD: this release ships none and says so.
 mint=$(dirname -- "$binary")/fab-gate-mint
 if [ -f "$mint" ] && [ -x "$mint" ]; then
     stage_bin "$mint" "$dest/bin/fab-gate-mint"

@@ -217,15 +217,6 @@ fn open_obligations_bounded(
     open.into_iter().take(commitments_max).map(|(_, v)| v).collect()
 }
 
-fn carry_int(settings: &BTreeMap<String, Value>, key: &str, default: i64, lo: i64, hi: i64) -> i64 {
-    settings
-        .get(key)
-        .filter(|v| !v.is_boolean())
-        .and_then(Value::as_i64)
-        .unwrap_or(default)
-        .clamp(lo, hi)
-}
-
 /// `collect_live_workers`: the session's live background worker records (`<session dir>/live-workers.json`).
 fn live_workers(global_dir: &Path, session: &str) -> Vec<Value> {
     if session.is_empty() { return Vec::new(); }
@@ -283,9 +274,9 @@ pub fn precompact_in(
     let (at, attempt, position) = (now(), random_hex16(), transcript_position(transcript));
     let power = agent.is_none() && (knobs.enabled(environ, seat) || (is_devin && knobs.enabled_for_devin(environ, seat)));
     let (obligations, workers, cuts) = if power {
-        let chars = carry_int(settings, "carry.commitment_chars", 420, 80, 4_000) as usize;
-        let max_n = carry_int(settings, "carry.commitments_max", 8, 0, 40) as usize;
-        let win_s = carry_int(settings, "carry.window_s", 21_600, 600, 604_800);
+        let chars: usize = 420;
+        let max_n: usize = 8;
+        let win_s: i64 = 21_600;
         (
             if is_devin { Vec::new() } else { open_obligations_bounded(transcript, knobs.handoff_tail_bytes(), chars, max_n, win_s, at) },
             live_workers(global_dir, session),
@@ -666,7 +657,7 @@ fn recent_tail_with_pending(
     cut: u64,
     want: Option<(u64, u64)>,
 ) -> (Vec<Value>, BTreeMap<String, String>, Option<String>) {
-    let scan = knobs.scan_bytes(TAIL_SCAN_SETTING, DEFAULT_TAIL_SCAN_BYTES);
+    let scan = DEFAULT_TAIL_SCAN_BYTES;
     recent_tail_with_scan(transcript, window_s, now, cut, want, scan, knobs.settings)
 }
 
@@ -1264,7 +1255,8 @@ pub fn fold_carry(
         if sample_len == 0 { 0 } else { (sample_len + 2).min((room / 4).min(1024)) }
     };
     let skills_reserve = if room == 0 || part(&skills).saturating_mul(4) <= room { part(&skills) } else { 0 };
-    let reserve = part(&recovery) + part(&rules_at) + part(best_at) + skills_reserve + rows_reserve + part(head) + if delegated.is_some() { DELEGATED_POINTER_RESERVE } else { 0 };
+    let (grants_head, rules_head) = split_head(head);
+    let base_reserve = part(&recovery) + part(&rules_at) + part(best_at) + skills_reserve + rows_reserve + part(grants_head) + if delegated.is_some() { DELEGATED_POINTER_RESERVE } else { 0 };
     let room_left = |used: usize| (room != 0).then(|| room as i64 - used as i64);
     let delegated_in = |proj: &mut Option<super::delegated::Projection>, used: usize| {
         delegated_within(delegated.clone(), room_left(used), |budget| {
@@ -1317,18 +1309,35 @@ pub fn fold_carry(
     let Some(len) = map_u64(pre, "transcript_len").filter(|_| map_u64(pre, "transcript_ino").is_some() && map_u64(pre, "transcript_dev").is_some()) else {
         return Ok(banner(&mut delegated_proj, "missing-transcript-position", &epoch, ""));
     };
-    let carry_cap = if reserve < room { room - reserve } else { room };
+    let (avail_for_carry_and_rules, carry_cap) = if room == 0 {
+        (0, 0)
+    } else if rules_head.is_empty() {
+        let cap = if base_reserve < room { room - base_reserve } else { room };
+        (cap, cap)
+    } else {
+        let avail = if base_reserve < room { room - base_reserve } else { room };
+        // OWNER WORDS come first, newest first, up to half of what is left (or more when rules need less than half).
+        let rules_reserve = part(rules_head).min(avail / 2);
+        (avail, avail.saturating_sub(rules_reserve).max(1))
+    };
     let witness = witness_sha(session, &epoch, &attempt, len);
     // The response that holds the generation: this one answer, never its logical call (two answers to one attempt are
     // two holders, and the one that fails to send releases only its own hold).
     let holder = random_hex16();
-    Ok(match prepare_attach(&knobs, session, &epoch, &attempt, &witness, seat.unwrap_or(""), carry_cap, transcript, &holder) {
+    Ok(match prepare_attach(&knobs, session, &epoch, &attempt, &witness, seat.unwrap_or(""), carry_cap, avail_for_carry_and_rules, transcript, &holder) {
         Attach::Carried { block, consume, manifest, reason, overflow } => {
             let status = if reason == "verified" { "ok" } else { "stale" };
             let score = fold(&epoch, &witness, Some(&manifest), &block, Some(&overflow), status, reason);
             // prepare_attach carries only the caller seat's own manifest (seat_ok), so DELEGATED RESULTS were rendered
             // for that seat above.
-            let text = join_blocks([head, block.as_str()]);
+            let text = if room == 0 || rules_head.is_empty() || part(rules_head) + block.len() <= avail_for_carry_and_rules {
+                join_blocks([head, block.as_str()])
+            } else {
+                let rules_avail = avail_for_carry_and_rules.saturating_sub(block.len() + 2);
+                let rules_path = rules_file_for_cut(global_dir, session, &overflow, head, &block);
+                let fitted_rules = fit_standing_rules(rules_head, rules_avail, &rules_path);
+                join_blocks([grants_head, block.as_str(), fitted_rules.as_str()])
+            };
             let mut available = room as i64 - text.len() as i64;
             let fit = |p: &str, available: &mut i64| -> String {
                 let size = part(p) as i64;
@@ -1453,6 +1462,83 @@ pub fn fold_carry(
     })
 }
 
+/// Splits a standing head (`STANDING GRANTS` then `HIS STANDING RULES`) into `(grants, rules)` so a tight room can
+/// keep `STANDING GRANTS` intact while giving `OWNER WORDS` precedence over `HIS STANDING RULES`.
+pub(super) fn split_head(head: &str) -> (&str, &str) {
+    let title = fleetd_store::grants::RULES_TITLE;
+    if head.starts_with(title) {
+        return ("", head);
+    }
+    let sep = format!("\n\n{title}");
+    match head.find(&sep) {
+        Some(at) => (&head[..at], &head[at + 2..]),
+        None => (head, ""),
+    }
+}
+
+/// Splits a fallback carry head (`STANDING GRANTS`, `HIS STANDING RULES`, `SETTLED WITH THE OWNER`) into its three parts.
+pub(super) fn split_head_with_settled(head: &str) -> (&str, &str, &str) {
+    let (grants, rest) = split_head(head);
+    if rest.is_empty() {
+        return (grants, "", "");
+    }
+    let settled_sep = format!("\n\n{}", fleetd_seats::settled::HEAD_PREFIX);
+    match rest.find(&settled_sep) {
+        Some(at) => (grants, &rest[..at], &rest[at + 2..]),
+        None => (grants, rest, ""),
+    }
+}
+
+/// Fits `HIS STANDING RULES` line-by-line inside `max_bytes`, naming omitted rules with `file` when cut.
+pub(super) fn fit_standing_rules(rules: &str, max_bytes: usize, file: &Path) -> String {
+    if rules.is_empty() || rules.len() <= max_bytes {
+        return rules.to_string();
+    }
+    let mut iter = rules.lines();
+    let Some(title) = iter.next() else { return String::new() };
+    let lines: Vec<&str> = iter.collect();
+    let total = lines.len();
+    let at = file.display();
+    let cut_note = |kept: usize| {
+        format!("  ... (HIS STANDING RULES cut: {kept}/{total} shown; {} more standing rule(s) verbatim at {at})", total - kept)
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = title.len();
+    for line in &lines {
+        let next = kept.len() + 1;
+        let note_len = if next < total { cut_note(next).len() + 1 } else { 0 };
+        if used + 1 + line.len() + note_len > max_bytes {
+            break;
+        }
+        kept.push(line);
+        used += 1 + line.len();
+    }
+    if !kept.is_empty() {
+        let mut out = Vec::with_capacity(kept.len() + 2);
+        out.push(title.to_string());
+        out.extend(kept.iter().map(|s| (*s).to_string()));
+        if kept.len() < total {
+            out.push(cut_note(kept.len()));
+        }
+        return out.join("\n");
+    }
+    let ptr = format!("HIS STANDING RULES: ({total} standing rule(s) cut to keep owner words inline; verbatim at {at})");
+    if ptr.len() <= max_bytes { ptr } else { String::new() }
+}
+
+fn rules_file_for_cut(global_dir: &Path, session: &str, overflow: &Path, head: &str, block: &str) -> std::path::PathBuf {
+    let fallback = super::fallback::carry_path(global_dir, session);
+    if read_regular(&fallback).ok().is_some_and(|b| String::from_utf8_lossy(&b).contains(fleetd_store::grants::RULES_TITLE)) {
+        return fallback;
+    }
+    match read_regular(overflow).ok().map(|b| String::from_utf8_lossy(&b).into_owned()) {
+        Some(text) if text.contains(fleetd_store::grants::RULES_TITLE) => {}
+        Some(text) => { let _ = super::write_text(overflow, &join_blocks([head, text.as_str()])); }
+        None => { let _ = super::write_text(overflow, &join_blocks([head, block])); }
+    }
+    overflow.to_path_buf()
+}
+
 /// The head of every carry: the STANDING GRANTS card of `seat`, then HIS STANDING RULES for it (fleetd_store::grants), from the
 /// settings and his record as they stand now. "" when it has neither. The one writer of both: the carry file, the
 /// compaction answer, a first turn and a fold seed.
@@ -1530,7 +1616,7 @@ enum Attach {
 /// earlier generation vouched by its own witness, or overtaken by its age or a later compaction) is carried under its
 /// age banner, never dropped; another session's, another seat's or one failing its own witness is not carried.
 #[allow(clippy::too_many_arguments)]
-fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, witness: &str, seat: &str, inline: usize, transcript: &str, holder: &str) -> Attach {
+fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, witness: &str, seat: &str, inline: usize, max_inline: usize, transcript: &str, holder: &str) -> Attach {
     let global_dir = knobs.global_dir;
     let incomplete = |r: &str| Attach::Incomplete(r.to_string());
     let bytes = match read_regular(&manifest_path(global_dir, session)) {
@@ -1575,9 +1661,21 @@ fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, 
     if !reserve(global_dir, session, &key, &format!("{epoch}:{attempt}"), &found.boundary_at, holder, now) {
         return Attach::Deduped;
     }
-    // The manifest's words and those typed since, newest first, each once.
+    // The manifest's words and those typed since, newest first, each once; also refresh
+    // owner-words.jsonl lineage so console or other-session owner words arriving between
+    // PreCompact (especially precomputed compaction) and SessionStart(compact) are carried.
     let mut words = owners::distinct(words);
     words.reverse();
+    let resolved_seat = manifest.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(seat).to_owned();
+    let words = super::lineage::across_sessions(
+        global_dir,
+        knobs.settings,
+        (!resolved_seat.is_empty()).then_some(resolved_seat.as_str()),
+        session,
+        words,
+        now,
+    )
+    .words;
     if !found.newer_tail.is_empty() {
         let mut tail: Vec<Value> = manifest.get("recent_tail").and_then(Value::as_array).cloned().unwrap_or_default();
         tail.extend(found.newer_tail);
@@ -1598,18 +1696,23 @@ fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, 
         manifest.insert("relayed_directives".into(), Value::Array(updated_relayed));
     }
     manifest.insert("owner_words".into(), Value::Array(words.iter().map(OwnerWord::to_json).collect()));
-    let resolved_seat = manifest.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(seat);
     let banner = (reason != "verified").then(|| render::stale_banner(manifest.get("captured_at").and_then(Value::as_f64), reason, now));
     let mut cap = inline;
     if let Some(b) = banner.as_ref().filter(|_| cap > 0) {
         cap = cap.saturating_sub(b.len() + 1).max(1);
     }
     let overflow = overflow_path(global_dir, session, epoch, attempt);
-    let budgets = (knobs.carry_max_bytes(Some(resolved_seat)), Some(knobs.tail_max_bytes(Some(resolved_seat))), Some(cap));
+    let budgets = (knobs.carry_max_bytes(Some(&resolved_seat)), Some(knobs.tail_max_bytes(Some(&resolved_seat))), Some(cap));
     let frame = knobs.selfcheck_frame_text();
     let mut shown = words;
     replies::newest_only(&mut shown, knobs.reply_marks());
-    let (block, _missing) = render_manifest(&manifest, &shown, budgets, Some(&overflow), frame.as_deref(), inline_carry(global_dir, session, now).as_ref());
+    let inline_row = inline_carry(global_dir, session, now);
+    let (mut block, missing) = render_manifest(&manifest, &shown, budgets, Some(&overflow), frame.as_deref(), inline_row.as_ref());
+    if missing == shown.len() && !shown.is_empty() && cap > 0 && max_inline > cap {
+        let wide_cap = max_inline.saturating_sub(banner.as_ref().map_or(0, |b| b.len() + 1)).max(cap);
+        let wide_budgets = (budgets.0, budgets.1, Some(wide_cap));
+        (block, _) = render_manifest(&manifest, &shown, wide_budgets, Some(&overflow), frame.as_deref(), inline_row.as_ref());
+    }
     let block = match banner {
         Some(b) => format!("{b}\n{block}"),
         None => block,
@@ -1973,8 +2076,18 @@ pub(crate) fn devin_compact_carry(
         skills.as_str(),
         what.as_deref().unwrap_or(""),
     ]);
-    let head_reserve = if head.is_empty() { 0 } else { head.len() + 2 };
-    let body_cap = if cap == 0 { 0 } else { cap.saturating_sub(head_reserve).max(1) };
+    let (grants_head, rules_head) = split_head(&head);
+    let grants_reserve = if grants_head.is_empty() { 0 } else { grants_head.len() + 2 };
+    let rules_part_len = if rules_head.is_empty() { 0 } else { rules_head.len() + 2 };
+    let avail = if cap == 0 { 0 } else { cap.saturating_sub(grants_reserve).max(1) };
+    let body_cap = if cap == 0 {
+        0
+    } else if rules_head.is_empty() {
+        avail
+    } else {
+        let rules_reserve = rules_part_len.min(avail / 2);
+        avail.saturating_sub(rules_reserve).max(1)
+    };
     let mut body = fit_inline_block(
         session,
         &witness_field,
@@ -2011,7 +2124,14 @@ pub(crate) fn devin_compact_carry(
             body = format!("{inner}\n\n{tail}");
         }
     }
-    let block = join_blocks([head.as_str(), body.as_str()]);
+    let block = if cap == 0 || rules_head.is_empty() || rules_part_len + body.len() <= avail {
+        join_blocks([head.as_str(), body.as_str()])
+    } else {
+        let rules_avail = avail.saturating_sub(body.len() + 2);
+        let rules_path = rules_file_for_cut(global_dir, session, &overflow, &head, &body);
+        let fitted_rules = fit_standing_rules(rules_head, rules_avail, &rules_path);
+        join_blocks([grants_head, body.as_str(), fitted_rules.as_str()])
+    };
     if !seat_str.is_empty() {
         let _ = super::incident::record_compaction_incident(
             global_dir,
@@ -2163,7 +2283,7 @@ fn fit_inline_block(
     overflow: &Path,
 ) -> String {
     let render = |cap: usize| render_inline_carry(session, witness_field, witness, words, cap, overflow);
-    let held = |block: &str| words.iter().filter(|w| block.contains(&format!("  - [{} {}]", w.id, w.ts))).count();
+    let held = |block: &str| words.iter().filter(|w| block.contains(&render::owner_stamp(w))).count();
     let block = render(cap);
     let Some(what) = what else { return block };
     if cap == 0 {
@@ -2680,7 +2800,7 @@ mod hardening_w3_tests {
         let cap = 2600_usize;
         let mut settings = BTreeMap::new();
         settings.insert("powercompact.enabled".into(), json!(true));
-        settings.insert("powercompact.seats".into(), json!(["fleet-demofc"]));
+        settings.insert("powercompact.seats".into(), json!(["fleet-demojc"]));
         settings.insert("compaction.powercompact_inline_max_bytes".into(), json!(cap));
         settings.insert("skills.front".into(), json!(["learn", "meld"]));
 
@@ -2697,7 +2817,7 @@ mod hardening_w3_tests {
         });
         let mut environ = BTreeMap::new();
         environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
-        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demofc"), checkpoint, 0)
+        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demojc"), checkpoint, 0)
             .expect("agy_checkpoint_carry must return a carry block");
         assert!(block.len() <= cap, "block exceeded cap {cap}: {} bytes\n{block}", block.len());
         assert!(block.contains("WITNESS: session=e7bcf37d-cap-test checkpoint=step-15"), "missing WITNESS:\n{block}");
@@ -2881,5 +3001,96 @@ mod hardening_w3_tests {
             Some(true)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: lost-data: a console or other-session owner word written to owner-words.jsonl between PreCompact
+    // (especially precomputed compaction) and SessionStart(compact) must be carried by prepare_attach instead of
+    // silently dropped from OWNER WORDS, carry.full.txt, and the fold score.
+    #[test]
+    fn fold_carry_includes_console_owner_words_arrived_after_precompact() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-fold-post-precompact-lineage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(store_dir(&dir)).unwrap();
+        fs::create_dir_all(dir.join(".state")).unwrap();
+
+        let session = "sess-post-precompact-lineage";
+        let tx = dir.join(format!("{session}.jsonl"));
+        let now_s = now().floor();
+        let older_ts = fleetd_infra::time::UtcTimestamp::from_unix_parts((now_s - 3600.0) as i64, 0).unwrap().to_string();
+        let console_ts = fleetd_infra::time::UtcTimestamp::from_unix_parts((now_s - 31.0) as i64, 0).unwrap().to_string();
+        let pre_line = format!("{}\n", json!({"type": "user", "message": {"content": "warmup"}}));
+        let pre_len = pre_line.len() as u64;
+        let boundary = format!("{}\n", json!({"type": "system", "subtype": "compact_boundary"}));
+        fs::write(&tx, format!("{pre_line}{boundary}")).unwrap();
+        let meta = fs::metadata(&tx).unwrap();
+
+        let epoch = format!("{}", now_s - 1800.0);
+        let attempt = "att-lineage-1";
+        let witness = witness_sha(session, &epoch, attempt, pre_len);
+        let cut_start = fleetd_infra::transcript::manifest_cut_start(pre_len, pre_len) as usize;
+        let anchor = sha256_hex(&pre_line.as_bytes()[cut_start..pre_len as usize]);
+        let manifest = json!({
+            "session_id": session, "seat": "seat-a", "compact_epoch": epoch, "carry_attempt": attempt,
+            "witness_sha": witness, "transcript_size": pre_len, "transcript_path": tx.to_string_lossy(),
+            "transcript_cursor": {"offset": pre_len, "dev": meta.dev(), "ino": meta.ino(), "anchor": anchor},
+            "captured_at": now_s - 1800.0,
+            "owner_words": [{"id": "older-word-1", "ts": older_ts, "text": "earlier directive before precompact"}],
+            "relayed_directives": [], "open_obligations": [], "live_workers": [], "recent_tail": [], "tail_window_s": 0
+        });
+        fs::write(manifest_path(&dir, session), manifest.to_string()).unwrap();
+
+        let resume = json!({"seat-a": {"precompact": {
+            "session": session, "at": epoch, "carry_attempt": attempt,
+            "transcript_len": pre_len, "transcript_ino": meta.ino(), "transcript_dev": meta.dev()
+        }}});
+        fs::write(dir.join(".state/resumeturn.json"), resume.to_string()).unwrap();
+
+        // Console verdict written to owner-words.jsonl AFTER PreCompact and BEFORE SessionStart(compact).
+        let ow_path = dir.join(".state/owner-words.jsonl");
+        let ow_lines = format!(
+            "{}\n{}\n",
+            json!({
+                "id": "console-word-2", "at": console_ts, "speaker": "owner", "speaker_by": "console",
+                "device": "device", "seat": Value::Null, "session": Value::Null, "to": "seat-a",
+                "text": "updated instruction from console after precompact"
+            }),
+            json!({
+                "id": "other-seat-word-9", "at": console_ts, "speaker": "owner", "speaker_by": "console",
+                "device": "device", "seat": Value::Null, "session": Value::Null, "to": "seat-b",
+                "text": "must not leak to another seat"
+            }),
+        );
+        fs::write(&ow_path, ow_lines).unwrap();
+
+        let mut settings = BTreeMap::new();
+        settings.insert("powercompact.enabled".into(), json!(true));
+        settings.insert("quote_check.record_file".into(), json!(ow_path.to_string_lossy()));
+        let mut environ = BTreeMap::new();
+        environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
+        let payload: Map<String, Value> = serde_json::from_value(json!({
+            "source": "compact", "session_id": session, "transcript_path": tx.to_string_lossy(),
+        })).unwrap();
+        let caller = super::CallerSeat::Seat(Some("seat-a".into()));
+
+        let got = fold_carry(
+            &dir, &settings, &environ, &payload, &caller, "", None, None, None, None, 0, Some(now_s), &[], None,
+        ).unwrap().expect("fold_carry returns Carried");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            got.text.contains("console-word-2") && got.text.contains("updated instruction from console after precompact"),
+            "post-PreCompact console owner word missing from carry: {}", got.text
+        );
+        assert!(got.text.contains("earlier directive before precompact"), "pre-existing owner word dropped: {}", got.text);
+        assert!(
+            !got.text.contains("other-seat-word-9") && !got.text.contains("must not leak to another seat"),
+            "other seat's console word leaked into carry: {}", got.text
+        );
+        let score = got.score.expect("score effect staged");
+        assert_eq!(score.args["row"]["fidelity"]["owner_words_total"], json!(2), "score args: {:?}", score.args);
     }
 }

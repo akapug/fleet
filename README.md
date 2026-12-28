@@ -49,9 +49,13 @@ fleet settings set seats.pane_host tmux --because "I use tmux"
 fleet projects add "$PWD" --name app
 ```
 
-**4. Start an agent.** Fleet calls a named agent a *seat*, named for the project and the maker of its model (`app-claude`, `app-qwen`). The ending `-claude` picks Claude Code with your own Claude account, and nothing else has to be set (`claude auth status` shows whether you have signed in). `--approve-start` lets the agent trust this folder and work without asking. If `add` names a command you still have to run, run it.
+**4. Start an agent.** Fleet calls a named agent a *seat*, named for the project and the maker of its model (`app-claude`, `app-qwen`). The ending `-claude` picks Claude Code with your own Claude account, and nothing else has to be set (`claude auth status` shows whether you have signed in). `--approve-start` lets the agent trust this folder. At its first start and every later one, the agent may read and edit files and run `fleet`, `fab` and everyday `git` commands; Claude Code refuses most others and asks nobody (`fleet settings get seat.dont_ask_tools` prints the list). That stays so until you yourself accept Claude Code's own page about skipped permission prompts in that agent's settings folder.
+
+With these default permissions, it can commit in the folder it starts in, and in no other. So give it one: a *lane* is a folder and branch of its own for one change. The first line makes it and prints the folder, the second goes there. If `add` names a command you still have to run, run it.
 
 ```sh
+fab work claim first-fix
+cd "$(git rev-parse --show-toplevel)-wt/first-fix"
 fleet seat add app-claude --approve-start
 ```
 
@@ -64,13 +68,15 @@ tmux attach -t seat-app-claude
 
 `boot-brief` tells the agent its name, its room and how to hear messages. It has settings of its own: if it says `Not logged in`, type `/login`, sign in once and send it that first message again. Then press Ctrl-b and d to leave; it keeps working. Its answer appears in the browser under **Chat**. A line there from `bones` is Fleet's own timers and checks, not a person.
 
-**5. Give it the job.** A message wakes it. `[ACT]` keeps this one open until the agent answers. A *lane* is a folder and branch of its own.
+**5. Give it the job.** A message wakes it. `[ACT]` keeps this one open until the agent answers.
 
 ```sh
-fleet chat post --room app '[ACT] @app-claude: fix it. Claim a lane with fab work claim first-fix, commit there and run the tests. Then tell me the folder.'
+fleet chat post --room app '[ACT] @app-claude: fix it in the folder you are in, a lane of your own. Commit it there and tell me the commit.'
 ```
 
-If you like the change in the folder it names, run `fleet land enter` there, and again if it says `no answer yet`.
+If you like the change, run `fleet land enter` in that folder, and again if it says `no answer yet`. Your tests run before it goes in.
+
+For the next job, run `fab work claim second-fix` from the first lane or your project folder, and start the agent again in the folder it prints: `fleet seat relaunch app-claude --cwd FOLDER`.
 
 To stop, run `fleet seat stop app-claude`, then press Ctrl-C in terminal 1. It names any program that did not end; one that cut itself loose, such as a daemon, can go on.
 
@@ -92,7 +98,7 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 
 - **An agent outlives its session.** A seat keeps its name, messages and unfinished work when you restart it or give it another model.
 - **Models from different makers work as equals.** Claude, Gemini, GPT, Grok and a Qwen on your own graphics card share the rooms, the tasks and the way into `main`, and check each other's work. [Which agent runs best where](docs/which-agent-runs-best-where.md).
-- **Working skills included.** Thirty-eight skills for building, fixing, reviewing, melding, climbing a number ([/hillclimb](contrib/cultures/arc/skills/hillclimb/SKILL.md), [/inference-optimisation](contrib/cultures/arc/skills/inference-optimisation/SKILL.md)), and auditing ship in [contrib/cultures/arc/skills](contrib/cultures/README.md): run `(set -e; hub="$HOME/.fleet/_global/skills-hub"; src="${FLEET_ARTIFACT_ROOT:?}/live/contrib/cultures/arc/skills"; mkdir -p "$hub"; for d in "$src"/*; do test -f "$d/SKILL.md"; dst="$hub/${d##*/}"; [ -e "$dst" ] || [ -L "$dst" ] || ln -s "$d" "$dst"; done)` to add missing skills at the next agent start. This keeps existing files, folders and links. Without Fleet, one line adds 26 of them to Claude Code: `claude plugin install fleet-skills --marketplace akapug/fleet`.
+- **Working skills included.** Thirty-eight skills for building, fixing, reviewing, melding, climbing a number ([/hillclimb](contrib/cultures/arc/skills/hillclimb/SKILL.md), [/inference-optimisation](contrib/cultures/arc/skills/inference-optimisation/SKILL.md)), and auditing ship in [contrib/cultures/arc/skills](contrib/cultures/README.md): run `(set -e; hub="$HOME/.fleet/_global/skills-hub"; src="${FLEET_ARTIFACT_ROOT:?}/live/contrib/cultures/arc/skills"; mkdir -p "$hub"; for d in "$src"/*; do test -f "$d/SKILL.md"; dst="$hub/${d##*/}"; [ -e "$dst" ] || [ -L "$dst" ] || ln -s "$d" "$dst"; done)` to add missing skills at the next agent start. This keeps existing files, folders and links. Without Fleet, one line adds 17 of them and nine team styles to Claude Code: `claude plugin install fleet-skills --marketplace akapug/fleet`.
 
 <p align="center">
   <img src="docs/images/question.png" alt="The On you page: an agent's question with two answers" width="70%" />
@@ -105,11 +111,11 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 | Agent programs | Claude Code has the most complete support. Antigravity (Gemini), Codex (GPT), Devin, Grok and OpenCode work too. [Other models](docs/which-agent-runs-best-where.md#how-each-program-connects) run in Claude Code through a proxy that you install. |
 | Windows | [Orca](https://github.com/stablyai/orca), a desktop app (the default), tmux, [herdr](https://github.com/herdrdev/herdr), or `headless`: no window, a log file. In [T3 Code](https://github.com/pingdotgg/t3code) Fleet only passes messages to an open thread so far. |
 | Tests | your own command, on this machine or [on others over SSH](docs/more-machines.md) with Fab, Fleet's test runner |
-| Phone | questions through [ntfy](https://ntfy.sh) |
+| Phone | [the console in its browser](docs/other-computers.md#read-the-console-from-your-laptop); questions also through [ntfy](https://ntfy.sh) |
 
 ## Security and privacy
 
-- **Agents start with permission prompts off.** They can run any command you can. Fleet's rules stop common accidents, such as a forced push to `main`, but they are not a sandbox. To be asked first in Claude Code: `fleet settings set seat.launch_permission_mode manual --because "ask me first"`. An agent whose own start line names a mode keeps that one.
+- **Agents start with permission prompts off.** Nobody is asked before an agent acts. A Claude Code agent starts with a list: it may read and edit files and run `fleet`, `fab`, everyday `git` and a few reading commands, and Claude Code refuses the rest. Once you accept Claude Code's own page about skipped permission prompts in that agent's settings folder, it can run any command you can. Other agent programs can from their first start. Neither the list nor Fleet's rules, which stop common accidents such as a forced push to `main`, are a sandbox: `fab` runs any command as a job. To be asked first in Claude Code: `fleet settings set seat.launch_permission_mode manual --because "ask me first"`. [Exactly how each agent starts](docs/security.md#what-an-agent-may-do).
 - **The server answers only this computer** until you open it to others.
 - **Fleet sends no usage reports about you**, and it starts your agents with Claude Code's telemetry off. Your agents still talk to their makers, and Fleet asks those for your quota. [All it sends](docs/security.md#what-leaves-the-machine).
 - **You can take it out.** `fleet claude-changes` shows what Fleet changes in Claude Code. [Remove it](docs/remove.md) lists every other place it writes.
@@ -118,7 +124,7 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 
 ## Status and limits
 
-This is version 0.1.9. [Releases](https://github.com/akapug/fleet/releases).
+This is version 0.1.10. [Releases](https://github.com/akapug/fleet/releases).
 
 - An agent can edit the very tests that judge its work. Only changes to test files [you name](docs/landing.md#set-it-up-once) land flagged on your Work page, or [wait for a reader first](docs/landing.md#land).
 - On a Mac there is no start at login, and the test jobs it runs for itself run without memory limits or a sandbox. [What we ran there](docs/install.md#macos-notes).

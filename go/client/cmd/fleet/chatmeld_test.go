@@ -116,6 +116,11 @@ func TestChatMeldNoText(t *testing.T) {
 		{[]string{"say", "--room", "room", "--marker", "YIELD", "hello"}, false},
 		{[]string{"say", "--room", "room"}, true},
 		{[]string{"say", "--room", "room", "--marker", "YIELD"}, true},
+		{[]string{"say", "room", "--hold-why", "design-fork"}, true},
+		{[]string{"say", "room", "--hold-class", "large"}, true},
+		{[]string{"say", "--room", "room", "--hold-why", "owner", "--marker", "YIELD"}, true},
+		{[]string{"say", "room", "--hold-why", "design-fork", "hello"}, false},
+		{[]string{"say", "room", "--hold-class", "large", "--marker", "YIELD", "hello"}, false},
 	}
 	for _, tc := range cases {
 		got := chatMeldNoText(tc.args)

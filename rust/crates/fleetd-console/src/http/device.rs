@@ -22,6 +22,7 @@ pub(super) fn control_post(path: &str) -> bool {
             | "/api/owner/settings"
             | "/api/owner/posture"
             | "/api/owner/break-glass"
+            | "/api/owner/guard" | "/api/owner/outward"
             | "/api/owner/seat"
             | "/api/owner/seat/rename"
             | "/api/owner/kudos"
@@ -29,6 +30,7 @@ pub(super) fn control_post(path: &str) -> bool {
             | "/api/owner/capacity/set"
             | "/api/owner/land/keep"
             | "/api/owner/land/take-out"
+            | "/api/owner/projects/team"
     )
 }
 
@@ -47,7 +49,6 @@ pub(super) fn hub_post(path: &str) -> bool {
                 | "/api/owner/friction/dial"
                 | "/api/owner/furlough/recall"
                 | "/api/owner/homes"
-                | "/api/owner/inject/act"
                 | "/api/owner/launch"
                 | "/api/owner/modules/loo"
                 | "/api/owner/modules/preset"
@@ -55,7 +56,6 @@ pub(super) fn hub_post(path: &str) -> bool {
                 | "/api/owner/node"
                 | "/api/owner/piece"
                 | "/api/owner/projects/state"
-                | "/api/owner/projects/team"
                 | "/api/owner/prune"
                 | "/api/owner/reboot-plan"
                 | "/api/owner/ship/mode"

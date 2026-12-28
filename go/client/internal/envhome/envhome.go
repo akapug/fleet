@@ -21,7 +21,6 @@ const (
 	Global = "_global"
 	FleetRoot = ".fleet"
 	FabRoot = ".fab"
-	RootMarker = ".root-established"
 	FabHomeEnv = "FAB_HOME"
 
 	PrefixFleet = "FLEET_"
@@ -37,18 +36,7 @@ const (
 
 	ChatSurfaceName = "chat"
 	ChatDefaultDir  = "/dev/shm/fleet-chat"
-	ChatNodeDir     = "/dev/shm/fleet-chat-node"
-	ChatFailuresDir = "/dev/shm/fleet-chat-failures"
-	RamSurfaceName  = "fleet-ram"
-	RamFallbackTmpl = "/tmp/fleet-ram-%d"
-
-	CliNameFab   = "fab"
-	CliNameFleet = "fleet"
 )
-
-var cliNames = []string{CliNameFab, CliNameFleet}
-
-func CliNames() []string { return append([]string(nil), cliNames...) }
 
 var inherited = map[string]string{
 	InheritedProfileEnv0: "CELL_PROFILE",
@@ -129,29 +117,6 @@ func (r Resolver) EnvNames(name string) []string {
 // EnvNames is env_names() on the process environment.
 func EnvNames(name string) []string { return Process.EnvNames(name) }
 
-// Returns (value, companion, ok): ok reports that AT LEAST ONE of the two
-// legs resolved in the winning namespace — Python returns the pair
-// unconditionally, so a set companion beside an unset value still answers
-// ("", companion, true).
-func (r Resolver) EnvPair(name, companion string) (string, string, bool) {
-	env := r.env()
-	// envname.PREFIXES is ("FLEET_",) — one rung today. env_pair iterates
-	// the tuple rather than calling envname.get precisely so the INHERITED
-	// rung does NOT apply here — kept asymmetric on purpose.
-	if v, ok := env[PrefixFleet+name]; ok {
-		c, _ := env[PrefixFleet+companion]
-		return v, c, true
-	}
-	v, vok := env[LegacyEnvPrefix+name]
-	c, cok := env[LegacyEnvPrefix+companion]
-	return v, c, vok || cok
-}
-
-// EnvPair is env_pair() on the process environment.
-func EnvPair(name, companion string) (string, string, bool) {
-	return Process.EnvPair(name, companion)
-}
-
 func (r Resolver) UserHome() (string, error) {
 	return userHome(r.env())
 }
@@ -181,13 +146,6 @@ func (r Resolver) InstallRoot(base string) string { return join(base, FleetRoot)
 
 // InstallRoot is install_root on any resolver (it reads no env).
 func InstallRoot(base string) string { return Process.InstallRoot(base) }
-
-func (r Resolver) EstablishedRoot(base, name string) string {
-	return join(base, name)
-}
-
-// EstablishedRoot is established_root on any resolver.
-func EstablishedRoot(base, name string) string { return Process.EstablishedRoot(base, name) }
 
 func (r Resolver) DefaultHome() (string, error) {
 	home, err := r.UserHome()
@@ -376,15 +334,6 @@ func ProjectEntry(project, owner string, parts ...string) (string, error) {
 	return Process.ProjectEntry(project, owner, parts...)
 }
 
-func (r Resolver) HistoryEntry(project, owner string, parts ...string) (string, error) {
-	return r.ProjectEntry(project, owner, parts...)
-}
-
-// HistoryEntry is history_entry() on the process environment.
-func HistoryEntry(project, owner string, parts ...string) (string, error) {
-	return Process.HistoryEntry(project, owner, parts...)
-}
-
 // UnknownOwnerError is project_entry's KeyError equivalent.
 type UnknownOwnerError struct{ Owner string }
 
@@ -424,15 +373,6 @@ func RuntimeEntry(domain string, parts ...string) (string, error) {
 	return Process.RuntimeEntry(domain, parts...)
 }
 
-func (r Resolver) RuntimeHistoryEntry(domain string, parts ...string) (string, error) {
-	return r.RuntimeEntry(domain, parts...)
-}
-
-// RuntimeHistoryEntry is runtime_history_entry() on the process environment.
-func RuntimeHistoryEntry(domain string, parts ...string) (string, error) {
-	return Process.RuntimeHistoryEntry(domain, parts...)
-}
-
 func (r Resolver) RegistryPath() (string, error) {
 	g, err := r.GlobalDir()
 	if err != nil {
@@ -455,43 +395,6 @@ func (r Resolver) AuthoredPath() (string, error) {
 // AuthoredPath is authored_path() on the process environment.
 func AuthoredPath() (string, error) { return Process.AuthoredPath() }
 
-func (r Resolver) ScanRoots() ([]string, error) {
-	env := r.env()
-	raw := env["FLEET_SCAN_ROOTS"]
-	var roots []string
-	if raw != "" {
-		roots = strings.Split(raw, ":")
-	} else {
-		home, err := userHome(env)
-		if err != nil {
-			return nil, err
-		}
-		roots = []string{join(home, "dev")}
-	}
-	out := make([]string, 0, len(roots))
-	for _, p := range roots {
-		if p == "" {
-			continue
-		}
-		out = append(out, expandUser(p, env))
-	}
-	return out, nil
-}
-
-// ScanRoots is scan_roots() on the process environment.
-func ScanRoots() ([]string, error) { return Process.ScanRoots() }
-
-func (r Resolver) ConfigDir() (string, error) {
-	home, err := r.UserHome()
-	if err != nil {
-		return "", err
-	}
-	return join(home, ".config", "fleet"), nil
-}
-
-// ConfigDir is config_dir()'s path resolution on the process environment.
-func ConfigDir() (string, error) { return Process.ConfigDir() }
-
 func (r Resolver) CacheDir() (string, error) {
 	if v, ok := r.Env("CACHE_DIR", ""); ok && v != "" {
 		return v, nil
@@ -505,47 +408,3 @@ func (r Resolver) CacheDir() (string, error) {
 
 // CacheDir is cache_dir()'s path resolution on the process environment.
 func CacheDir() (string, error) { return Process.CacheDir() }
-
-// claudeSlug mirrors re.sub(r"[^A-Za-z0-9-]", "-", s) RUNE-wise: Python's
-// pattern matches per character, so one multi-byte rune becomes ONE "-",
-// never one per byte. "/" needs no special case — it is outside the
-// allowed class, so the replace("/", "-") pre-pass and the sub agree.
-func claudeSlug(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
-			(r >= '0' && r <= '9') || r == '-' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('-')
-		}
-	}
-	return b.String()
-}
-
-func (r Resolver) AdoptedMemoryDir() (string, error) {
-	home, err := userHome(r.env())
-	if err != nil {
-		return "", err
-	}
-	slugged := claudeSlug(strings.ReplaceAll(home, "/", "-"))
-	return join(home, ".claude", "projects", slugged, "memory"), nil
-}
-
-// AdoptedMemoryDir is adopted_memory_dir() on the process environment.
-func AdoptedMemoryDir() (string, error) { return Process.AdoptedMemoryDir() }
-
-func (r Resolver) ClaudeMemoryDirFor(path string) (string, error) {
-	home, err := userHome(r.env())
-	if err != nil {
-		return "", err
-	}
-	slugged := claudeSlug(strings.ReplaceAll(path, "/", "-"))
-	return join(home, ".claude", "projects", slugged, "memory"), nil
-}
-
-// ClaudeMemoryDirFor is claude_memory_dir_for() on the process environment.
-func ClaudeMemoryDirFor(path string) (string, error) {
-	return Process.ClaudeMemoryDirFor(path)
-}

@@ -139,29 +139,8 @@ fn git_out(at: &str, args: &[&str], seconds: f64, stdin: Option<&[u8]>) -> Resul
     let run = match stdin {
         None => run_git_bounded_ex(at, args, seconds),
         Some(bytes) => {
-            let mut cmd = std::process::Command::new("git");
-            for (name, _) in std::env::vars_os() {
-                let n = name.to_string_lossy();
-                if n.starts_with("GIT_") && n != "GIT_CEILING_DIRECTORIES" {
-                    cmd.env_remove(&name);
-                }
-            }
-            cmd.arg("-C")
-                .arg(at)
-                .args([
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "protocol.ext.allow=never",
-                ])
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_NO_LAZY_FETCH", "1");
             let secs = if seconds.is_finite() { seconds.clamp(0.005, 30.0) } else { 3.0 };
-            match fleetd_infra::child::capped(&mut cmd, Some(bytes), fleetd_infra::time::safe_duration_secs(secs), OUTPUT_CAP) {
+            match fleetd_infra::child::capped(super::git::hardened("git", at).args(args), Some(bytes), fleetd_infra::time::safe_duration_secs(secs), OUTPUT_CAP) {
                 Ok(got) if got.finished() => GitRun::Exited(got.code().unwrap_or(1), got.out_text()),
                 Ok(_) => GitRun::OutOfTime,
                 Err(_) => GitRun::Failed,

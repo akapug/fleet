@@ -2,7 +2,7 @@
 use fleetd_chat::ackop::AskStateChange;
 use fleetd_chat::askedbefore::{self, Asker, Found};
 use fleetd_chat::owner_cards::{asker_of, canonical, first_chars, parse_body};
-use fleetd_chat::pasted::{Reader, PUNCT, RIGHT_WAY};
+use fleetd_chat::pasted::{Reader, COMMAND_WORDS, PUNCT, RIGHT_WAY};
 use fleetd_infra::owner_wait::{card_note, card_refusal, judge_card};
 use super::{
     new_id, now_ts, pop_valued, py, s, say_line, sorted_rows, tail, truthy, Chat, Halt, Queues,
@@ -84,9 +84,8 @@ pub(crate) fn command(
                 return say.fail(2, "fleet asks: name the HUMAN-ONLY input — `--needs \"<what only the owner can supply>\"`.\n  A credential, a physical act, an account only they hold, a vision call. If you cannot name one, this is not an owner ask: put it on the task list and do it.\n  (11 of 19 rows in this queue were not owner gates; they buried the 4 that were.)");
             }
             let told = [text.as_str(), &plain[0].1, &plain[1].1];
-            let command_words = &q.settings.needs_command_words;
-            if runs_a_command(&needs, command_words, &q.settings.needs_command_verbs)
-                || (q.settings.refuse_pasted_command && told.iter().any(|t| Reader(command_words).pastes(t)))
+            if runs_a_command(&needs)
+                || (q.settings.refuse_pasted_command && told.iter().any(|t| Reader.pastes(t)))
             {
                 return say.fail(2, &format!("fleet asks: REFUSED — {RIGHT_WAY} This ledger keeps decisions, credentials, money and hardware."));
             }
@@ -94,7 +93,7 @@ pub(crate) fn command(
                 return say.fail(2, &format!("fleet asks: REFUSED — {why}"));
             }
             let card = json!({"do": plain[0].1, "where": plain[1].1, "takes": plain[2].1, "if_not": plain[3].1, "tried": plain[4].1});
-            if plain.iter().any(|(_, v)| !v.is_empty()) {
+            if four.iter().any(|(_, v)| !v.is_empty()) {
                 let judged = judge_card(&card);
                 if !judged.enters() {
                     return say.fail(2, &card_refusal("fleet asks", &card, &judged));
@@ -390,7 +389,7 @@ pub(crate) fn notify_owner_ask_task_state(
     let _ = chat.ask_state_notice(&change);
 }
 
-fn runs_a_command(needs: &str, command_words: &[String], command_verbs: &[String]) -> bool {
+fn runs_a_command(needs: &str) -> bool {
     if run_mark(needs) || code_span(needs) {
         return true;
     }
@@ -398,13 +397,13 @@ fn runs_a_command(needs: &str, command_words: &[String], command_verbs: &[String
     let bare = |w: &str| w.trim_matches(PUNCT).to_lowercase();
     for (i, w) in words.iter().enumerate() {
         let word = bare(w);
-        if (word == "fleet" || command_words.contains(&word))
+        if COMMAND_WORDS.contains(&word.as_str())
             && (i == 0 || !PROSE_LEAD.contains(&bare(words[i - 1]).as_str()))
         {
             return true;
         }
     }
-    words.iter().any(|w| pathish(w)) && words.iter().any(|w| command_verbs.iter().any(|v| *v == bare(w)))
+    words.iter().any(|w| pathish(w)) && words.iter().any(|w| crate::settings::NEEDS_COMMAND_VERBS.contains(&bare(w).as_str()))
 }
 
 fn run_mark(text: &str) -> bool {
@@ -440,22 +439,16 @@ fn pathish(word: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn cmd(needs: &str) -> bool {
-        let words: Vec<String> = ["git", "ssh"].iter().map(|w| w.to_string()).collect();
-        let verbs: Vec<String> = ["restart", "push"].iter().map(|w| w.to_string()).collect();
-        runs_a_command(needs, &words, &verbs)
-    }
-
     #[test]
     fn a_needs_that_reads_as_a_command_is_one_and_prose_is_not() {
-        assert!(cmd("git push"));
-        assert!(cmd("ok !go"));
-        assert!(!cmd("wow! nice"), "a bang a word runs into is no run mark");
-        assert!(cmd("x `y` z"));
-        assert!(!cmd("x ` ` z"), "an empty span is none");
-        assert!(cmd("restart /etc/x"));
-        assert!(!cmd("the git credentials"));
-        assert!(cmd("Fleet: decide"), "fleet is always a command word");
-        assert!(!cmd("a path a/b"), "a path with no command verb");
+        assert!(runs_a_command("git push"));
+        assert!(runs_a_command("ok !go"));
+        assert!(!runs_a_command("wow! nice"), "a bang a word runs into is no run mark");
+        assert!(runs_a_command("x `y` z"));
+        assert!(!runs_a_command("x ` ` z"), "an empty span is none");
+        assert!(runs_a_command("restart /etc/x"));
+        assert!(!runs_a_command("the git credentials"));
+        assert!(runs_a_command("Fleet: decide"), "fleet is always a command word");
+        assert!(!runs_a_command("a path a/b"), "a path with no command verb");
     }
 }

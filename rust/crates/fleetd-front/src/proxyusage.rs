@@ -33,6 +33,8 @@ struct SeatSnap {
     proxy_dir: Option<String>,
     harness: Option<String>,
     family: Option<String>,
+    /// The run folder of a pi seat, whose own ledger `crate::piusage` reads.
+    pi_dir: Option<PathBuf>,
 }
 
 /// Is this seat ARCHIVED right now — a standing record in the seat-archive book, not ended?
@@ -118,10 +120,25 @@ pub(crate) fn proxy_usage_cache_census() -> ProxyUsageCacheCensus {
 /// `FrontCaches` handle reaches it, so the census reads `seen` through this (the same reach-across-the-file shape as the
 /// process-wide `METER_CACHE` above). Overwritten on each start, so the row names the front that runs, not the first.
 static PROXY_USAGE_METER: Mutex<Option<Weak<ProxyUsageMeter>>> = Mutex::new(None);
+static NOTARY_WITNESS_CENSUS: Mutex<Option<Weak<Mutex<crate::notary::witness::WitnessLoopCensus>>>> = Mutex::new(None);
 
 /// Publish the meter this front will run, so the heap census can read its resident caches.
 pub(crate) fn publish_proxy_usage_meter(meter: &Arc<ProxyUsageMeter>) {
     *PROXY_USAGE_METER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(meter));
+}
+
+/// The census reading of `SeatWitnessLoop::seen` and `SeatWitnessLoop::refused` held on the
+/// `fleetd-proxy-usage` thread. Defaults to zeros before the ticker starts or after it stops.
+pub(crate) fn notary_witness_loop_census() -> crate::notary::witness::WitnessLoopCensus {
+    let Some(slot) = NOTARY_WITNESS_CENSUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    else {
+        return crate::notary::witness::WitnessLoopCensus::default();
+    };
+    fleetd_infra::heap::peek(&slot).map_or_default(|g| *g)
 }
 
 pub(crate) fn proxy_usage_seen_census() -> (usize, u64) {
@@ -174,11 +191,7 @@ fn load_settings(global: &Path) -> MeterSettings {
     let mut out = MeterSettings::default();
     let Ok((bytes, _)) = read_no_follow(&path, FILE_READ_MAX, false) else { return out };
     let Ok(Value::Object(m)) = fleetd_infra::json::decode::<Value>(&bytes) else { return out };
-    if let Some(s) = m.get("proxyusage.management_path").and_then(Value::as_str).filter(|s| !s.is_empty()) { out.management_path = s.to_owned(); }
-    if let Some(n) = m.get("proxyusage.pop_count").and_then(Value::as_u64).filter(|&n| n > 0) { out.pop_count = (n as usize).min(100_000); }
-    if let Some(n) = m.get("proxyusage.max_pages").and_then(Value::as_u64).filter(|&n| n > 0) { out.max_pages = (n as usize).min(100_000); }
     if let Some(s) = m.get("proxyusage.secret_file").and_then(Value::as_str).filter(|s| !s.is_empty()) { out.secret_file = s.to_owned(); }
-    if let Some(n) = m.get("proxyusage.timeout_s").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0) { out.timeout_s = n.clamp(0.1, 60.0); }
     if let Some(n) = m.get("proxyusage.meter_every_s").and_then(Value::as_u64) { out.meter_every_s = n.min(86_400); }
     if let Some(st) = stamp {
         if FileStamp::of_file(&path) == Some(st) {
@@ -406,6 +419,7 @@ fn read_seat_snap_cached(path: &Path, name: &str) -> Option<(String, SeatSnap)> 
                     proxy_dir: opt_str("proxy_dir"),
                     harness: opt_str("harness"),
                     family: opt_str("family"),
+                    pi_dir: doc.as_object().and_then(fleetd_seats::recipe::pi_run_dir).map(PathBuf::from),
                 },
             )
         });
@@ -421,7 +435,7 @@ fn read_seat_snap_cached(path: &Path, name: &str) -> Option<(String, SeatSnap)> 
     parsed
 }
 
-fn sidecars(global: &Path, state_root: &Path) -> Vec<(String, String, PathBuf)> {
+fn seat_snaps(state_root: &Path) -> BTreeMap<String, SeatSnap> {
     let mut seats: BTreeMap<String, SeatSnap> = BTreeMap::new();
     for entry in fs::read_dir(state_root.join("seats")).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -429,6 +443,20 @@ fn sidecars(global: &Path, state_root: &Path) -> Vec<(String, String, PathBuf)> 
         let Some((seat, snap)) = read_seat_snap_cached(&entry.path(), &name) else { continue };
         seats.insert(seat, snap);
     }
+    seats
+}
+
+/// Each pi seat's (family, seat, run folder); a folder two records name is one seat's.
+fn pi_seats(state_root: &Path) -> Vec<(String, String, PathBuf)> {
+    let mut seen = std::collections::HashSet::new();
+    seat_snaps(state_root).into_iter()
+        .filter_map(|(seat, rec)| Some((rec.family.unwrap_or_else(|| seat.clone()), seat, rec.pi_dir?)))
+        .filter(|(_, seat, dir)| fleetd_infra::seat_name::valid_name(seat) && seen.insert(dir.clone()))
+        .collect()
+}
+
+fn sidecars(global: &Path, state_root: &Path) -> Vec<(String, String, PathBuf)> {
+    let seats = seat_snaps(state_root);
     let seats_root = global.join("seats");
     let mut by_dir: HashMap<PathBuf, (String, String, PathBuf, bool)> = HashMap::new();
     for (seat, rec) in seats {
@@ -469,6 +497,8 @@ pub(crate) struct ProxyUsageMeter {
     seen: Mutex<HashMap<String, (String, Option<String>)>>,
     /// How many seats the last pass skipped (archived, or no proxy running and no change). Reported on the pass line.
     skipped: Mutex<usize>,
+    #[cfg(test)]
+    pop_count_override: Option<usize>,
 }
 
 /// Append rows to the pending spool under its own short lock; true when every line was written.
@@ -525,7 +555,14 @@ fn touch_daily_stamp(global: &Path, ts: f64) {
 
 impl ProxyUsageMeter {
     pub(crate) fn new(global: PathBuf, state_root: PathBuf) -> Self {
-        Self { global, state_root, seen: Mutex::new(HashMap::new()), skipped: Mutex::new(0) }
+        Self {
+            global,
+            state_root,
+            seen: Mutex::new(HashMap::new()),
+            skipped: Mutex::new(0),
+            #[cfg(test)]
+            pop_count_override: None,
+        }
     }
 
     #[cfg(test)]
@@ -542,11 +579,14 @@ impl ProxyUsageMeter {
         let mut wrote_any = false;
         let mut skipped = 0usize;
         let mut active_seats: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (family, seat, dir) in sidecars(&self.global, &self.state_root) {
+        let feeds = sidecars(&self.global, &self.state_root).into_iter().map(|feed| (feed, false))
+            .chain(pi_seats(&self.state_root).into_iter().map(|feed| (feed, true)));
+        for ((family, seat, dir), own_ledger) in feeds {
             // An archived seat has no proxy to pop: skipping it is the whole answer.
             // A record that will not read is UNKNOWN, never "not archived": the seat is read as it always was,
             // and its own answer says what is wrong (the meter's existing UNREADABLE arm).
-            if matches!(seat_archived(&self.global, &seat), Ok(true)) {
+            // A pi seat's ledger is a file, not a proxy: what it spent before it was archived still counts.
+            if !own_ledger && matches!(seat_archived(&self.global, &seat), Ok(true)) {
                 skipped += 1;
                 continue;
             }
@@ -554,8 +594,13 @@ impl ProxyUsageMeter {
             let cfg_path = dir.join("config.yaml");
             let cfg = read_config_snap(&cfg_path);
             let (accounts, faults) = pool_accounts(&cfg);
-            let port = cfg.port.ok().and_then(|v| v.parse::<u16>().ok());
+            let port = cfg.port.ok().filter(|_| !own_ledger).and_then(|v| v.parse::<u16>().ok());
+            let mut look = None;
             let (mut status, mut reason, records): (&str, Option<String>, Vec<Value>) = match port {
+                None if own_ledger => match crate::piusage::look(&self.global, &family, &seat, &dir, now) {
+                    Ok(got) => { look = Some(got); ("READ", None, Vec::new()) }
+                    Err(why) => ("UNREADABLE", Some(why), Vec::new()),
+                },
                 None => ("UNREADABLE", Some("config names no port".into()), Vec::new()),
                 Some(_) if !valid_secret_filename(&s.secret_file) => {
                     ("UNREADABLE", Some("management secret filename invalid".into()), Vec::new())
@@ -564,10 +609,14 @@ impl ProxyUsageMeter {
                     Err(e) => ("UNREADABLE", Some(format!("management secret unreadable ({e})")), Vec::new()),
                     Ok((bytes, _)) => {
                         let secret = String::from_utf8_lossy(&bytes).trim().to_owned();
+                        #[cfg(test)]
+                        let pop_count = self.pop_count_override.unwrap_or(s.pop_count);
+                        #[cfg(not(test))]
+                        let pop_count = s.pop_count;
                         let (mut drained, mut err_msg) = (Vec::new(), None);
                         for _ in 0..s.max_pages {
-                            match http_pop(p, &s.management_path, s.pop_count, &secret, timeout) {
-                                Ok(page) => { let short = page.len() < s.pop_count; drained.extend(page); if short { break; } }
+                            match http_pop(p, &s.management_path, pop_count, &secret, timeout) {
+                                Ok(page) => { let short = page.len() < pop_count; drained.extend(page); if short { break; } }
                                 Err(why) => { err_msg = Some(why); break; }
                             }
                         }
@@ -586,6 +635,11 @@ impl ProxyUsageMeter {
                     { unresolved += 1; }
                     events.push(ev);
                 }
+            }
+            if let Some(got) = &mut look {
+                events.append(&mut got.events);
+                // Nothing said since the last pass: no row and no marker, only the place it was read to.
+                if events.is_empty() { got.save(); continue; }
             }
             let unattr = events.iter().filter(|e| e.get("attribution_complete") != Some(&Value::Bool(true))).count();
             let pool = json!({"admitted": accounts.len(), "faults": faults, "unresolved": unresolved});
@@ -679,6 +733,7 @@ impl ProxyUsageMeter {
                         let _ = replace_pending(&pending_path, &pending_lock, &[]);
                     }
                     let mine = persisted.saturating_sub(spooled_n).min(events.len());
+                    if let Some(got) = look.as_ref().filter(|_| refused == 0 || parked > 0) { got.save(); }
                     if mine < events.len() || (spooled_n > 0 && open_err.is_some()) {
                         if mine < events.len() { status = "FAILED-PERSIST"; }
                         if let Some(e) = &open_err {
@@ -726,6 +781,7 @@ impl ProxyUsageMeter {
                     let mut to_park = ev_lines.clone();
                     if let Ok(b) = fleetd_infra::json::encode(&m) { to_park.push(b); }
                     let ok = append_pending(&pending_path, &pending_lock, &to_park);
+                    if let Some(got) = look.as_ref().filter(|_| ok) { got.save(); }
                     if !ok && !events.is_empty() {
                         eprintln!("proxy-usage: ledger lock refused ({e}) and parking failed: {} record(s) lost", events.len());
                     }
@@ -754,6 +810,8 @@ impl ProxyUsageTicker {
     pub(crate) fn start(meter: Arc<ProxyUsageMeter>, global: PathBuf) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
+        let witness_census = Arc::new(Mutex::new(crate::notary::witness::WitnessLoopCensus::default()));
+        *NOTARY_WITNESS_CENSUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&witness_census));
         let handle = thread::Builder::new().name("fleetd-proxy-usage".into()).spawn(move || {
             let witness_every = Duration::from_secs(crate::notary::witness::NOTARY_WITNESS_EVERY_S);
             let mut notary_witness = crate::notary::witness::SeatWitnessLoop::default();
@@ -782,6 +840,7 @@ impl ProxyUsageTicker {
                 }
                 if wake >= next_witness {
                     let report = fleetd_infra::dutyio::fold("fleetd-proxy-usage", || notary_witness.run_pass(&global));
+                    *witness_census.lock().unwrap_or_else(|e| e.into_inner()) = notary_witness.census_snapshot();
                     for (seat, why) in &report.errors {
                         eprintln!("notary-witness: {seat}: {why}");
                     }
@@ -1354,7 +1413,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("seats")).unwrap();
-        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{"proxyusage.meter_every_s":1,"proxyusage.pop_count":1}"#).unwrap();
+        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{"proxyusage.meter_every_s":1}"#).unwrap();
 
         // A seat whose sidecar answers: `config.yaml` + `mgmt.token` + a `claude-proxy` record. When `serve`, a mock
         // management sidecar listens on its port and normally answers one empty page, so the seat answers READ; its
@@ -1451,7 +1510,8 @@ mod tests {
         ).unwrap();
         assert!(archive.get("ended").is_none_or(Value::is_null), "the fixture's archive must be standing");
 
-        let meter = ProxyUsageMeter::new(root.clone(), root.clone());
+        let mut meter = ProxyUsageMeter::new(root.clone(), root.clone());
+        meter.pop_count_override = Some(1);
         let rows = || -> Vec<Value> {
             let mut out = Vec::new();
             let mut entries: Vec<String> = fs::read_dir(&root).map(|d| d.filter_map(|e| e.ok())
@@ -1629,5 +1689,52 @@ mod live_register_tests {
         let seats: Vec<String> = sidecars(&global, &global.join("fleetd-front")).into_iter().map(|(_, seat, _)| seat).collect();
         assert_eq!(seats, ["livealone"]);
         let _ = std::fs::remove_dir_all(&global);
+    }
+
+    /// Its harness ledger is counted, once, at what the vendor charges; one that calls a loopback address is its
+    /// proxy's to count; and the vendor's own word for an empty account closes the budget.
+    #[test]
+    fn a_pi_seat_on_its_own_key_is_counted_against_its_budget() {
+        let root = std::env::temp_dir().join(format!("g5piusage-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let now = UtcTimestamp::parse_rfc3339("2026-12-28T08:00:00Z").unwrap().as_unix_f64();
+        let seat = |name: &str, url: &str| {
+            let run = root.join("seats").join(name).join("pi");
+            fs::create_dir_all(&run).unwrap();
+            fs::write(run.join("models.json"), json!({"providers": {"pi-local": {"baseUrl": url, "api": "anthropic-messages"}}}).to_string()).unwrap();
+            fs::write(root.join("seats").join(format!("{name}.json")), json!({"seat": name, "family": "own-key", "harness": "vendor-cli",
+                "agent_cmd": format!("env A=b python3 -I /x/pi_local.py seat --pi /x/pi --config-dir /x/claude /x/recipe.json {}", run.display())}).to_string()).unwrap();
+            run.join("pi-local-ledger.jsonl")
+        };
+        let add = |path: &Path, lines: &[Value]| {
+            let mut fh = OpenOptions::new().create(true).append(true).open(path).unwrap();
+            for line in lines { writeln!(fh, "{line}").unwrap(); }
+        };
+        let request = json!({"t": now - 60.0, "ev": "request", "proc": "p", "sent": {"model": "claude-opus-5-6"}});
+        let one = 0.4 + 0.02 + 0.5 + 0.8 + 2.0;
+        let reply = |at: f64| json!({"t": at, "ev": "response", "proc": "p", "usage": {"input": 100_000, "output": 100_000, "cacheRead": 100_000,
+            "cacheWrite": 200_000, "cacheWrite1h": 100_000, "reasoning": 40_000}});
+        let (own, proxied) = (seat("own", "https://api.anthropic.com"), seat("proxied", "http://127.0.0.1:18193"));
+        for path in [&own, &proxied] { add(path, &[request.clone(), reply(now - 50.0), json!({"t": now - 45.0, "ev": "tool", "proc": "p"})]); }
+
+        let mut doc = Map::new();
+        doc.insert(fleetd_planner::apicredit::BUDGETS_KEY.into(), json!(["own=130@2026-12-28T07:00:00Z..2026-12-31T08:00:00Z,reserve=3"]));
+        let st = fleetd_planner::settings::Settings::from_doc(doc);
+        let meter = ProxyUsageMeter::new(root.clone(), root.clone());
+        let spent = |at: f64| fleetd_planner::apicredit::Credit::load(&root, &st, at).accounts["own"].as_ref().unwrap().spent;
+        assert_eq!(meter.run_pass(now), 1, "the reply of the seat on its own key, and not the proxied seat's");
+        assert!((spent(now) - one).abs() < 1e-9, "${} for one reply of {one}", spent(now));
+        assert_eq!(meter.run_pass(now + 60.0), 0, "a reply is counted once");
+        // A meter that starts anew goes on where the last one stopped, and still knows the model.
+        add(&own, &[reply(now + 70.0)]);
+        assert_eq!(ProxyUsageMeter::new(root.clone(), root.clone()).run_pass(now + 120.0), 1);
+        assert!((spent(now + 120.0) - 2.0 * one).abs() < 1e-9, "{}", spent(now + 120.0));
+
+        let gate = |at: f64| fleetd_planner::apicredit::Credit::load(&root, &st, at).gate("own", Some("own-key"));
+        assert_eq!(gate(now + 120.0), None);
+        add(&own, &[json!({"t": now + 130.0, "ev": "response", "proc": "p", "error": "400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.\"}}"})]);
+        meter.run_pass(now + 180.0);
+        assert!(gate(now + 180.0).is_some(), "the vendor says the account is empty");
+        let _ = fs::remove_dir_all(&root);
     }
 }

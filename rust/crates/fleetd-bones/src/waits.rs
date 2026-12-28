@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 const GATE_HOURS: f64 = 24.0;
+/// Minimum wait duration in seconds shown by `fleet q waits` unless overridden by `--min`.
+const WAITS_MIN_S: f64 = 600.0;
 
 pub type Lands = Box<dyn Fn(f64) -> Result<Vec<Value>, String> + Send>;
 pub type Lanes = Arc<dyn Fn(Option<&str>, f64) -> Result<Vec<SeatLaneRows>, String> + Send + Sync>;
@@ -18,8 +20,7 @@ pub type Setting = Box<dyn Fn(&str) -> Value + Send>;
 
 struct View {
     gates: PathBuf,
-    live: crate::settings::Live,
-    setting: Setting,
+    _setting: Setting,
     lands: Lands,
     lanes: Lanes,
 }
@@ -49,10 +50,8 @@ impl Body for View {
         let now = secs(SystemTime::now());
         let hours = flag_str(args, "--hours").and_then(|s| s.parse().ok()).unwrap_or(GATE_HOURS);
         let seat = flag_str(args, "--seat").filter(|s| !s.is_empty());
-        let floor = (self.setting)("bones.waits.min_s")
-            .as_f64()
-            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("bones.waits.min_s"));
-        let max_bytes = self.live.now().ledger_read_max_bytes;
+        let floor = WAITS_MIN_S;
+        let max_bytes = crate::settings::LEDGER_READ_MAX_BYTES;
         let mut why = BTreeMap::new();
         let lands = read((self.lands)(now), "land", &mut why);
         let gates = read(gate_rows(&self.gates, max_bytes), "gate", &mut why);
@@ -67,8 +66,7 @@ impl Body for View {
 pub fn mount(bones: &Bones, fab_global: &Path, setting: Setting, lands: Lands, lanes: Lanes) -> Result<(), String> {
     let body = View {
         gates: fab_global.join("gate-jobs.jsonl"),
-        live: bones.live(),
-        setting, lands, lanes,
+        _setting: setting, lands, lanes,
     };
     bones.project("waits", 5, Mount {
         inputs: Vec::new(), due_in: None, at_start: false,

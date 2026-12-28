@@ -102,7 +102,7 @@ pub fn reader_stalled(path: &Path, s: &Settings, now: f64) -> Option<String> {
     // fail-open-allow: the same record's read failure is already the header's reason (read_accounts on this path)
     let doc: Value = fleetd_infra::json::decode(&fleetd_infra::filecache::read_bounded(path, 8 << 20).ok()?).ok()?;
     let at = fnum(&doc["tick_at"])?;
-    let every = s.number("usageread.poll_s").unwrap_or(60.0).max(1.0);
+    let every = 60.0_f64;
     let multiple = s.number("stack.hub.pass_stale_multiple").unwrap_or(2.0).max(1.0);
     (now - at > multiple * every).then(|| {
         format!("STALLED: the usage pass last ran {} ago (every {}), so nothing is refreshing these readings", span(now - at), span(every))

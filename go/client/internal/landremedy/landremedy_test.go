@@ -16,16 +16,3 @@ func TestEveryRowRendersWithNoFieldLeft(t *testing.T) {
 		}
 	}
 }
-
-func TestAttachAddsOneStep(t *testing.T) {
-	got := Attach("CLIENT_BINDING_MISMATCH", "what is wrong", "", "")
-	if !strings.HasPrefix(got, "what is wrong"+Join) || strings.Count(got, Join) != 1 {
-		t.Fatalf("attach: %q", got)
-	}
-	if Attach("CLIENT_BINDING_MISMATCH", got, "", "") != got {
-		t.Fatal("a second attach added a second step")
-	}
-	if Attach("NO_SUCH_CODE", "words", "", "") != "words" {
-		t.Fatal("a code with no row grew a step")
-	}
-}

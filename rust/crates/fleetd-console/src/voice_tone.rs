@@ -33,6 +33,9 @@ const WISH_NOTE: &str = "\n(The lead has these words already. Write ONE short qu
 
 const PUT_OFF_NOTE: &str = "\n(The owner puts this off. Write ONE short dry question, ten words at most, that asks what stops him today, and nothing else: no @ line, no number that he did not say. You may name what he puts off if the talk or the sheet names it.)";
 
+/// Stands after a second put-off right after a first: with no note here the challenging rules asked him again by themselves.
+const PUT_OFF_AGAIN_NOTE: &str = "\n(The owner puts this off again. Accept it in one short line: no question, no @ line, no number that he did not say.)";
+
 const MUSING_NOTE: &str = "\n(Only a thought: nothing to do and nothing to look up. One dry line at most, then ONE short question back to the owner, no @ line, no number that he did not say.)";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,9 +79,18 @@ impl Tone {
         const FILLER: &[&str] = &["hey", "okay", "ok", "please", "now", "turn", "switch", "put", "go", "the", "a", "mode", "tone", "with", "me", "again", "back", "to"];
         let norm = normalize_sentence(utterance);
         let said: Vec<&str> = norm.split(' ').filter(|w| !FILLER.contains(w)).collect();
+        // His "grinch on" is heard as "Grinchon", "Grinch modon", "Grinchov": the letters count, not where the words part.
+        let letters = said.concat();
+        if let Some(rest) = letters.strip_prefix("grinch") {
+            match rest.strip_prefix("mod").unwrap_or(rest) {
+                "on" | "onthe" => return Some(Self::Challenging),
+                "off" | "ov" | "of" => return Some(Self::Plain),
+                _ => {}
+            }
+        }
         match said.join(" ").as_str() {
-            "grinch on" | "on grinch" | "be grinch" | "be challenging" | "challenging on" => Some(Self::Challenging),
-            "grinch off" | "off grinch" | "be plain" | "be normal" | "gentle off" | "challenging off" | "stop being gentle" => Some(Self::Plain),
+            "on grinch" | "be grinch" | "be challenging" | "challenging on" => Some(Self::Challenging),
+            "off grinch" | "be plain" | "be normal" | "gentle off" | "challenging off" | "stop being gentle" => Some(Self::Plain),
             "gentle on" | "be gentle" | "be gentler" | "be more gentle" => Some(Self::Gentle),
             _ => None,
         }
@@ -106,7 +118,7 @@ impl Tone {
     pub(crate) fn for_turn(self, his_words: &str, receivers: &[String]) -> Self {
         let rests = self == Self::Challenging
             && (hand_on(his_words, receivers) != HandOn::No
-                || (looks_like_action_request(his_words) && !is_wish(his_words) && !is_musing(his_words))
+                || (looks_like_action_request(his_words, receivers) && !is_wish(his_words, receivers) && !is_musing(his_words))
                 || tells_a_fault(his_words)
                 || is_hold_phrase(his_words)
                 || takes_it_back(his_words)
@@ -114,14 +126,14 @@ impl Tone {
         if rests { Self::Plain } else { self }
     }
 
-    /// What stands after his words in the prompt. `before`: what he said last; a put-off right after one is not asked again.
+    /// What stands after his words in the prompt. `before`: what he said last; a put-off right after one is accepted, not asked again.
     pub(crate) fn note(self, his_words: &str, receivers: &[String], before: Option<&str>) -> &'static str {
         if self.for_turn(his_words, receivers) != self {
             RESTS_NOTE
-        } else if self == Self::Challenging && is_wish(his_words) {
+        } else if self == Self::Challenging && is_wish(his_words, receivers) {
             WISH_NOTE
-        } else if self == Self::Challenging && is_put_off(his_words) && !before.is_some_and(is_put_off) {
-            PUT_OFF_NOTE
+        } else if self == Self::Challenging && is_put_off(his_words) {
+            if before.is_some_and(is_put_off) { PUT_OFF_AGAIN_NOTE } else { PUT_OFF_NOTE }
         } else if self == Self::Challenging && is_musing(his_words) {
             MUSING_NOTE
         } else {
@@ -134,9 +146,9 @@ impl Tone {
         (self == Self::Challenging).then_some(CHALLENGING_WORDS)
     }
 
-    /// Under the challenging tone a "no", "stop" or "drop it" is the end of it: these words, and no model is asked.
+    /// Under the challenging tone a "no", "stop", "drop it" or "I would rather not" is the end of it: these words, and no model is asked.
     pub(crate) fn ends_topic(self, his_words: &str) -> Option<&'static str> {
-        const ENDS: &[&str] = &["no", "nope", "stop", "stop it", "stop that", "drop it", "drop that", "leave it", "let it go", "enough", "thats enough"];
+        const ENDS: &[&str] = &["no", "nope", "stop", "stop it", "stop that", "drop it", "drop that", "leave it", "let it go", "enough", "thats enough", "not now", "id rather not", "i would rather not", "i dont want to", "i do not want to"];
         const BESIDE: &[&str] = &["okay", "ok", "please", "thanks", "just"];
         if self != Self::Challenging {
             return None;
@@ -170,10 +182,10 @@ fn kept_at(state_root: &Path) -> PathBuf {
 
 /// "I want to make it better", "we should have a map": this is how he gives most of his orders. The lead gets it at once, and he
 /// is asked back beside that. "Please ..." and "I need ..." are plain requests, and what he wants to see is answered.
-pub(crate) fn is_wish(utterance: &str) -> bool {
+pub(crate) fn is_wish(utterance: &str, receivers: &[String]) -> bool {
     let norm = format!(" {} ", normalize_sentence(utterance));
     let holds = |cues: &[&str]| cues.iter().any(|c| norm.contains(c));
-    looks_like_action_request(utterance)
+    looks_like_action_request(utterance, receivers)
         && !is_musing(utterance)
         && holds(&[" i want ", " we should "])
         && !holds(&[" please ", " make sure ", " making sure ", " have them ", " i need ", " i want you to ", " i want to see ", " i want to hear "])
@@ -207,7 +219,7 @@ fn is_put_off(utterance: &str) -> bool {
     const HIMSELF: &[&str] = &[" i will ", " ill ", " let me ", " i am going to ", " im going to "];
     const LATER: &[&str] = &[" tomorrow ", " later ", " next week ", " some other day ", " not today ", " at some point "];
     !utterance.trim_end().ends_with('?')
-        && !looks_like_action_request(utterance)
+        && !looks_like_action_request(utterance, &[])
         && utterance.split(['.', '!', '?', ';']).any(|sentence| {
             let said = format!(" {} ", normalize_sentence(sentence));
             HIMSELF.iter().any(|w| said.contains(w)) && LATER.iter().any(|w| said.contains(w)) && !said.contains(" let me know ")

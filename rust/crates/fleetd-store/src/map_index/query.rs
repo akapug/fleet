@@ -16,8 +16,9 @@ use super::folds::{task_stamp, task_val_str, RoomsFold};
 use super::markdown::md_title;
 use super::render::{QueryResult, RegionEntry, RegionsResult, SourceRecord, TrailheadResult};
 use super::{
-    boxmap, jparse, relock, short_path, terms_of, ReaderOutcome, BUILDING, FOLDED, OPEN_STATUSES,
-    SOURCES, STATE_BUILDING, STATE_NOT_SET_UP, STATE_TIMED_OUT, STATE_UNREADABLE,
+    boxmap, jparse, relock, short_path, terms_of, ReaderOutcome, BUILDING, FOLDED,
+    MAP_TRAILHEAD_EACH, MAP_TRAILHEAD_LINES, OPEN_STATUSES, SOURCES, STATE_BUILDING,
+    STATE_NOT_SET_UP, STATE_TIMED_OUT, STATE_UNREADABLE,
 };
 use crate::store_model::load_all_rows_shared;
 
@@ -510,10 +511,12 @@ impl super::MapIndex {
 
         {
             let b = Instant::now();
+            /// Maximum HTTP response body bytes accepted for a box map fetch.
+            const BOX_MAP_MAX_BYTES: usize = 1_048_576;
             let policy = boxmap::Policy {
                 url: self.str_setting("map.box_map.url"),
                 timeout_s: self.float_setting("map.box_map.timeout_s"),
-                max_bytes: self.int_setting("map.box_map.max_bytes"),
+                max_bytes: BOX_MAP_MAX_BYTES,
                 stale_after_s: self.float_setting("map.box_map.stale_after_s"),
             };
             match boxmap::read(&policy) {
@@ -545,8 +548,8 @@ impl super::MapIndex {
 
     pub fn trailhead(self: &Arc<Self>, project: &str) -> TrailheadResult {
         let t0 = Instant::now();
-        let budget = self.int_setting("map.trailhead_lines");
-        let each = self.int_setting("map.trailhead_each");
+        let budget = MAP_TRAILHEAD_LINES;
+        let each = MAP_TRAILHEAD_EACH;
         let rec = self.projects().get(project).cloned();
         let proj_path = rec
             .as_ref()
@@ -608,19 +611,7 @@ impl super::MapIndex {
                 }
                 avail.push(SourceRecord::unknown("tasks", state, w, 0));
             } else if let Some(union) = union {
-                let ranks: Vec<String> = self
-                    .setting("tasks.priorities")
-                    .and_then(|v| match v {
-                        JsonValue::Array(a) => Some(
-                            a.into_iter()
-                                .filter_map(|x| x.as_str().map(str::to_string))
-                                .collect(),
-                        ),
-                        _ => None,
-                    })
-                    .filter(|v: &Vec<String>| !v.is_empty())
-                    .unwrap_or_else(|| vec!["P0".into(), "P1".into(), "P2".into(), "P3".into()]);
-                let shown: Vec<String> = ranks.into_iter().take(2).collect();
+                let shown = &fleetd_infra::intent::PRIORITIES[..2];
                 let mut rows: Vec<(usize, f64, String, String, String)> = Vec::new();
                 for urow in &union.rows {
                     let r = &urow.whole;
@@ -632,7 +623,7 @@ impl super::MapIndex {
                         continue;
                     }
                     let prio = task_val_str(r.get("priority"));
-                    let Some(rank_idx) = shown.iter().position(|s| s == &prio) else {
+                    let Some(rank_idx) = shown.iter().position(|s| *s == prio) else {
                         continue;
                     };
                     let title = task_val_str(r.get("title"));

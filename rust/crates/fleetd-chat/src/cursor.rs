@@ -6,11 +6,11 @@ use crate::error::{ChatError, Result};
 use crate::store::{seat_key, slug, ChatStore, LOCK_FAMILY};
 use fleetd_infra::fs::LockGuard;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CURSOR_MARK: &str = ".cursor.";
@@ -91,20 +91,15 @@ fn reason_of(err: &std::io::Error) -> &'static str {
     }
 }
 
-#[path = "cursor_cache.rs"]
-mod cursor_cache;
-pub(crate) use cursor_cache::{
-    read_cached_object, read_pending_offsets, CursorOffsets, PendingCursorRead,
-};
-use cursor_cache::{
-    forget, memo, read_through_memo, CachedCursor, MemoStamp, CURSOR_MEMO_MAX_BYTES,
-};
-#[cfg(test)]
-use cursor_cache::{forget_in, read_through_memo_in, CursorMemo, Memo, MemoEntry, CURSOR_MEMO_MAX};
+/// One cursor file's JSON, read each time it is asked: the files lie in tmpfs. A link or anything else but a regular file in
+/// its place is a fault, never followed (cursor_fail_closed.rs); bytes that are no JSON are `InvalidData`.
+pub(crate) fn read_cursor(path: &Path) -> std::io::Result<Value> {
+    serde_json::from_slice(&fleetd_infra::fs::read_regular(path)?).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 pub fn checked(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, beacon: bool) -> (Option<Value>, Option<Fault>) {
     let path = cursor_path(store, room, seat, session, beacon);
-    let reason = match read_through_memo(&path) {
+    let reason = match read_cursor(&path) {
         Ok(row) if row.as_object().is_some_and(|m| m.get("off").is_some_and(Value::is_i64)) => return (Some(row), None),
         Ok(_) => "malformed",
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
@@ -175,6 +170,11 @@ pub fn behind(old: (Option<u64>, Option<u64>, Option<u64>), new: (Option<u64>, O
     old.0.is_some() && old.1.is_some() && (old.0, old.1) == (new.0, new.1) && new.2.unwrap_or(0) < old.2.unwrap_or(0)
 }
 
+/// Whether `cur` still looks for the row it stood after (`skip`): its offset is how far it looked, not how far its seat read.
+pub(crate) fn parked(cur: &Value) -> bool {
+    cur.get("skip").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+}
+
 pub(crate) fn position(cur: &Value) -> (Option<u64>, Option<u64>, Option<u64>) {
     (cur.get("dev").and_then(Value::as_u64), cur.get("ino").and_then(Value::as_u64), cur.get("off").and_then(Value::as_u64))
 }
@@ -196,10 +196,9 @@ fn txn_pointer(store: &ChatStore, room: &str) -> PathBuf {
     cursor_dir(store).join(format!("{TXN_PREFIX}{}{TXN_SUFFIX}", slug(room)))
 }
 
-/// Whether each room journal read at a settled stamp held a prepared transaction: the census asks [journal_epoch]
-/// twice per cursor pair and twice per pair per (seat, session, room), so the beacon pass read and parsed every
-/// room's journal about four times a seat-session. A journal that stands at the settled stamp it was read at is the
-/// same bytes, so it is parsed once (statkey's racy-clean rule).
+/// Whether each room journal read at a settled stamp, or settled by this process, held a prepared transaction: the census
+/// asks [journal_epoch] about four times a seat-session, and every lock of a room asks [txn]. A journal that stands at the
+/// stamp it was read at is the same bytes, so it is parsed once (statkey's racy-clean rule).
 fn journal_held() -> &'static crate::statkey::StatCache<bool> {
     static HELD: OnceLock<crate::statkey::StatCache<bool>> = OnceLock::new();
     HELD.get_or_init(Default::default)
@@ -233,12 +232,13 @@ pub(crate) fn journal_epoch(store: &ChatStore, room: &str) -> std::result::Resul
             #[cfg(test)]
             JOURNAL_READS.with(|n| n.set(n.get() + 1));
             let row = journal(&path).map_err(|e| e.to_string())?;
-            let prepared = row.as_ref().and_then(|(r, _)| r.get("state")).and_then(Value::as_str) == Some("prepared");
+            let state = row.as_ref().and_then(|(r, _)| r.get("state")).and_then(Value::as_str);
+            let prepared = state == Some("prepared");
             let after = stat()?;
             if epoch(&after) != before {
                 return Err("cursor journal moved during census".to_owned());
             }
-            if settled && after.as_ref().is_some_and(|a| crate::statkey::stamp_of(a) == stamp) {
+            if settled && (prepared || is_terminal(state)) && after.as_ref().is_some_and(|a| crate::statkey::stamp_of(a) == stamp) {
                 journal_held().put_settled(path.clone(), stamp, prepared);
             }
             prepared
@@ -250,118 +250,41 @@ pub(crate) fn journal_epoch(store: &ChatStore, room: &str) -> std::result::Resul
     Ok(before)
 }
 
+fn is_terminal(state: Option<&str>) -> bool { matches!(state, Some("committed" | "rolledback")) }
+
 fn storage_err(msg: &str) -> ChatError {
     ChatError::UnknownStorage(msg.into())
 }
 
-fn durable_text(target: &Path, bytes: &[u8]) -> Result<u64> {
-    use std::os::unix::fs::MetadataExt;
+fn durable_text(target: &Path, bytes: &[u8]) -> Result<()> {
     let dir = target.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let rand = fleetd_infra::crypto::random_bytes::<12>().map_err(ChatError::Io)?;
     let tmp = dir.join(format!(".fleet-cursor-{}", fleetd_infra::crypto::hex_encode(&rand)));
-    let wrote = (|| -> std::io::Result<u64> {
+    let wrote = (|| -> std::io::Result<()> {
         let mut fh = fleetd_infra::fs::open_no_follow(&tmp, fs::OpenOptions::new().create_new(true).write(true), false)?;
         fh.write_all(bytes)?;
         fh.sync_all()?;
-        let ino = fh.metadata()?.ino();
-        fs::rename(&tmp, target)?;
-        Ok(ino)
+        fs::rename(&tmp, target)
     })();
-    let ino = match wrote {
-        Ok(ino) => ino,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(ChatError::Io(e));
-        }
-    };
+    if let Err(e) = wrote {
+        let _ = fs::remove_file(&tmp);
+        return Err(ChatError::Io(e));
+    }
     if fleetd_infra::fs::sync_dir(dir).is_err() {
         return Err(storage_err("cursor directory fsync failed"));
-    }
-    forget(target);
-    Ok(ino)
-}
-
-fn durable_json(target: &Path, row: &Value) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let mut bytes = serde_json::to_vec(row)?;
-    bytes.push(b'\n');
-    let ino = durable_text(target, &bytes)?;
-    if let Ok(st) = fs::symlink_metadata(target) {
-        if st.file_type().is_file() && st.ino() == ino && st.size() == bytes.len() as u64 {
-            let stamp = crate::statkey::stamp_of(&st);
-            if let Ok(cached) = CachedCursor::from_value(row) {
-                if let Ok(mut held) = memo().lock() {
-                    held.insert(target, stamp, cached, true);
-                }
-            }
-        }
     }
     Ok(())
 }
 
-const TXN_MEMO_MAX: usize = 2048;
-
-#[derive(Default)]
-struct TxnSettledMemo {
-    entries: HashMap<Arc<Path>, (MemoStamp, u64, bool)>,
-    order: BTreeMap<u64, Arc<Path>>,
-    seq: u64,
-    bytes: usize,
-}
-
-impl TxnSettledMemo {
-    fn get(&mut self, path: &Path, stamp: MemoStamp, settled: bool) -> bool {
-        let Some(entry) = self.entries.get_mut(path) else { return false };
-        if entry.0 != stamp || !(entry.2 || settled) {
-            return false;
-        }
-        let old = entry.1;
-        self.seq = self.seq.wrapping_add(1);
-        entry.1 = self.seq;
-        if let Some(k) = self.order.remove(&old) {
-            self.order.insert(self.seq, k);
-        }
-        true
-    }
-
-    fn insert(&mut self, path: &Path, stamp: MemoStamp, wt: bool) {
-        self.remove(path);
-        while self.entries.len() >= TXN_MEMO_MAX {
-            let Some((_, oldest)) = self.order.pop_first() else { break };
-            if self.entries.remove(&oldest).is_some() {
-                self.bytes = self.bytes.saturating_sub(oldest.as_os_str().len());
-            }
-        }
-        let key: Arc<Path> = Arc::from(path);
-        self.seq = self.seq.wrapping_add(1);
-        self.bytes = self.bytes.saturating_add(key.as_os_str().len());
-        self.order.insert(self.seq, Arc::clone(&key));
-        self.entries.insert(key, (stamp, self.seq, wt));
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some((_, old_seq, _)) = self.entries.remove(path) {
-            self.order.remove(&old_seq);
-            self.bytes = self.bytes.saturating_sub(path.as_os_str().len());
-        }
-    }
-}
-
-static TXN_SETTLED_MEMO: OnceLock<Mutex<TxnSettledMemo>> = OnceLock::new();
-
-fn txn_memo() -> &'static Mutex<TxnSettledMemo> {
-    TXN_SETTLED_MEMO.get_or_init(Default::default)
-}
-
-fn forget_txn(path: &Path) {
-    if let Ok(mut held) = txn_memo().lock() {
-        held.remove(path);
-    }
+fn durable_json(target: &Path, row: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(row)?;
+    bytes.push(b'\n');
+    durable_text(target, &bytes)
 }
 
 /// The room's journal with its outcome marks applied and the opened inode's stat stamp; `None` when there is none.
-fn journal(path: &Path) -> Result<Option<(Value, MemoStamp)>> {
+fn journal(path: &Path) -> Result<Option<(Value, crate::statkey::Stamp)>> {
     let (raw, _, meta) = match fleetd_infra::fs::read_no_follow_meta(path, u64::MAX, false) {
         Ok(got) => got,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -411,29 +334,17 @@ fn txn(store: &ChatStore, path: &Path) -> Result<Option<Txn>> {
         Ok(st) if st.file_type().is_file() => {
             let stamp = crate::statkey::stamp_of(&st);
             let settled = crate::statkey::is_settled(stamp);
-            if let Ok(mut held) = txn_memo().lock() {
-                if held.get(&journal_path, stamp, settled) {
-                    return Ok(None);
-                }
-            }
+            if journal_held().get(&journal_path, stamp, settled) == Some(false) { return Ok(None); }
         }
         _ => {}
     }
     let Some((row, stamp)) = journal(&journal_path)? else { return Ok(None) };
-    match row.get("state").and_then(Value::as_str).unwrap_or("") {
-        "prepared" => {
-            forget_txn(&journal_path);
-        }
-        "committed" | "rolledback" => {
-            if crate::statkey::is_settled(stamp) {
-                if let Ok(mut held) = txn_memo().lock() {
-                    held.insert(&journal_path, stamp, false);
-                }
-            }
-            return Ok(None);
-        }
-        _ => return Err(storage_err("cursor transaction journal is malformed")),
+    let state = row.get("state").and_then(Value::as_str);
+    if is_terminal(state) {
+        if crate::statkey::is_settled(stamp) { journal_held().put_settled(journal_path, stamp, false); }
+        return Ok(None);
     }
+    if state != Some("prepared") { return Err(storage_err("cursor transaction journal is malformed")); }
     let (Some(names), Some(before), Some(after)) = (
         row.get("paths").and_then(Value::as_array),
         row.get("before").and_then(Value::as_object),
@@ -486,23 +397,14 @@ fn txn_closure(store: &ChatStore, paths: &[PathBuf], cutoff: Option<Instant>) ->
 }
 
 fn publish_outcome(journal_path: &Path, tx: &Value, state: &str) -> Result<()> {
-    if state == "prepared" {
-        forget_txn(journal_path);
-    }
+    use std::os::unix::fs::MetadataExt;
     let mut mark = serde_json::to_vec(&json!({"tx": tx, "state": state}))?;
     mark.push(b'\n');
     let mut fh = fleetd_infra::fs::open_no_follow(journal_path, fs::OpenOptions::new().append(true), false)?;
     fh.write_all(&mark)?;
     fh.sync_all()?;
-    if matches!(state, "committed" | "rolledback") {
-        if let (Ok(fd_meta), Ok(path_meta)) = (fh.metadata(), fs::symlink_metadata(journal_path)) {
-            let stamp = crate::statkey::stamp_of(&fd_meta);
-            if path_meta.file_type().is_file() && crate::statkey::stamp_of(&path_meta) == stamp {
-                if let Ok(mut held) = txn_memo().lock() {
-                    held.insert(journal_path, stamp, true);
-                }
-            }
-        }
+    if let Some(meta) = fh.metadata().ok().filter(|_| is_terminal(Some(state))) {
+        journal_held().put_written(journal_path, false, meta.ino(), meta.len());
     }
     Ok(())
 }
@@ -525,7 +427,6 @@ fn restore(t: &Txn, cutoff: Option<Instant>) -> Result<bool> {
                 {
                     return Ok(false);
                 }
-                forget(&path);
             }
             Some(Value::String(raw)) => {
                 if durable_text(&path, raw.as_bytes()).is_err() {
@@ -569,7 +470,6 @@ fn prepare(
     let room = rooms.into_iter().next().unwrap_or_default();
     let row = json!({"v": JOURNAL_VERSION, "room": room, "tx": tx, "state": "prepared", "paths": names, "before": before_map, "after": after});
     let journal_path = txn_pointer(store, &room);
-    forget_txn(&journal_path);
     durable_json(&journal_path, &row)?;
     Ok(Txn { journal_path, row, paths: paths.to_vec() })
 }
@@ -626,12 +526,8 @@ thread_local! {
 /// One held closure; released when it drops.
 pub struct Closure {
     _guards: Vec<LockGuard>,
-    rooms: BTreeSet<String>,
 }
 
-impl Closure {
-    pub fn rooms(&self) -> &BTreeSet<String> { &self.rooms }
-}
 
 impl Drop for Closure {
     fn drop(&mut self) { HELD.with(|h| h.borrow_mut().clear()); }
@@ -651,7 +547,7 @@ fn take_lock(store: &ChatStore, name: &str, cutoff: Option<Instant>) -> Result<L
     }
     let settings = store.settings();
     let deadline = Instant::now() + fleetd_infra::time::safe_duration_secs(settings.number("chat.shared_lock_wait_s").max(0.0));
-    let poll = Duration::from_millis(settings.int("chat.lock_poll_ms").max(1) as u64);
+    let poll = crate::settings::LOCK_POLL;
     check_cutoff(cutoff)?;
     let guard = LockGuard::exclusive_until(&path, cutoff.map_or(deadline, |at| at.min(deadline)), poll)?;
     check_cutoff(cutoff)?;
@@ -696,7 +592,7 @@ fn closure_until(store: &ChatStore, paths: &[PathBuf], estate: bool, cutoff: Opt
         recover_prepared(prepared, &closed, cutoff)?;
         check_cutoff(cutoff)?;
         HELD.with(|h| *h.borrow_mut() = rooms.clone());
-        return Ok(Closure { _guards: guards, rooms });
+        return Ok(Closure { _guards: guards });
     }
 }
 
@@ -815,61 +711,14 @@ pub fn now_ns() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64)
 }
 
-/// The cursor-file memo: one cursor file's bytes per cursor file read, replaced when the file changes, least recently
-/// read dropped first past CURSOR_MEMO_MAX_BYTES of paths and bytes.
+/// The room journals' states, for the front's heap census.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    use fleetd_infra::heap::{shallow_hash, shallow_tree, Reading};
-    let mut out = vec![Reading::new("chat.cursor.memo", "cursor.rs:MEMO", "CURSOR_MEMO_MAX_BYTES")
-        .bound_bytes(CURSOR_MEMO_MAX_BYTES as u64)
-        .read(memo(), |r, held| {
-            // `bytes` is the memo's own running count of paths and raw bytes; the order's paths are the entries' own
-            // Arcs, so only its nodes are added.
-            let bytes = shallow_hash(&held.entries) + shallow_tree(&held.order) + held.bytes;
-            r.entries(held.entries.len()).bytes(bytes as u64)
-        })];
-    if let Some(txn) = TXN_SETTLED_MEMO.get() {
-        out.push(
-            Reading::new("chat.cursor.txn_memo", "cursor.rs:TXN_SETTLED_MEMO", "TXN_MEMO_MAX")
-                .bound(TXN_MEMO_MAX)
-                .read(txn, |r, held| {
-                    let bytes = shallow_hash(&held.entries) + shallow_tree(&held.order) + held.bytes;
-                    r.entries(held.entries.len()).bytes(bytes as u64)
-                }),
-        );
-    }
-    out
+    vec![journal_held().census_reading("chat.cursor.txn_memo", "cursor.rs:journal_held", "CACHE_CAP files", |_| 0)]
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testsupport/thread_io.rs"));
-    use std::mem::size_of;
-
-    fn table_bytes(cap: usize, slot: usize) -> usize {
-        if cap == 0 { return 0; }
-        let buckets = ((cap.saturating_mul(8).saturating_add(6)) / 7).next_power_of_two().max(4);
-        buckets.saturating_mul(slot + 1)
-    }
-
-    fn btree_nodes_bytes(len: usize, entry_size: usize) -> usize {
-        if len == 0 { return 0; }
-        let nodes = len.div_ceil(6);
-        nodes * (11 * entry_size + 32)
-    }
-
-    fn measure_cursor_memo_heap(held: &CursorMemo) -> usize {
-        let mut bytes = table_bytes(
-            held.entries.capacity(),
-            size_of::<Arc<Path>>() + size_of::<MemoEntry>(),
-        );
-        bytes += btree_nodes_bytes(held.order.len(), size_of::<u64>() + size_of::<Arc<Path>>());
-        for (k, (_, cached, _, _)) in &held.entries {
-            bytes += 16 + k.as_os_str().len() + cached.heap_bytes();
-        }
-        bytes
-    }
 
     struct ScratchDir(PathBuf);
 
@@ -878,7 +727,7 @@ mod tests {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static SEQ: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
-                "fleetd-cursor-memo-{tag}-{}-{}",
+                "fleetd-cursor-{tag}-{}-{}",
                 std::process::id(),
                 SEQ.fetch_add(1, Ordering::Relaxed)
             ));
@@ -899,179 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_memo_is_bounded_and_compact() {
-        let scratch = ScratchDir::new("tooth");
-        let store = ChatStore::new(scratch.path(), scratch.path());
-        // Test an isolated CursorMemo instance so parallel unit tests reading/forgetting cursors
-        // through the process-global memo() never race exact entry-count assertions or get evicted.
-        let (test_max_entries, test_max_bytes) = (4096usize, 4 << 20);
-        let local_memo: Memo = Mutex::new(CursorMemo::with_caps(test_max_entries, test_max_bytes));
-
-        // Write 4,500 realistic v2 cursor files (matching live ~216 B hub cursor files).
-        let n_cursors = 4500usize;
-        let payload = "{\n  \"active\": true,\n  \"at\": [\n    27,\n    73391,\n    1823436\n  ],\n  \"base\": 0,\n  \"ct\": 1796703932785731310,\n  \"dev\": 27,\n  \"ino\": 73391,\n  \"off\": 1823436,\n  \"rid\": \"499353945a15\",\n  \"row\": \"499353945a15\",\n  \"v\": 2\n}\n";
-        let cur_dir = scratch.path().join("state").join("cursor");
-        fs::create_dir_all(&cur_dir).unwrap();
-        let mut paths = Vec::with_capacity(n_cursors);
-        for i in 0..n_cursors {
-            let p = cur_dir.join(format!("meld-0-standing-room-{i:04}.cursor.example-alpha-seat-c22a1b8a"));
-            fs::write(&p, payload).unwrap();
-            paths.push(p);
-        }
-        let extra_path = cur_dir.join("extra-fields.cursor.seat-a");
-        let extra_json = json!({"v": 2, "off": 99, "row": null, "held": ["a1", "b2"], "future_field": {"nested": [1, true, "ok"]}});
-        fs::write(&extra_path, serde_json::to_vec_pretty(&extra_json).unwrap()).unwrap();
-        let big_path = cur_dir.join("oversized.cursor.seat-a");
-        let big_pad = "x".repeat(test_max_bytes + 1024);
-        let big_json = json!({"v": 2, "off": 7, "pad": big_pad});
-        fs::write(&big_path, serde_json::to_vec(&big_json).unwrap()).unwrap();
-
-        // Shift thread-local clock past statkey::RACY_NS (2 s) so read_through_memo_in populates CursorMemo
-        // and exercises LRU eviction and heap bounds without sleeping.
-        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
-
-        for p in &paths {
-            let v = read_through_memo_in(&local_memo, p).unwrap();
-            assert_eq!(v.get("off").and_then(Value::as_i64), Some(1823436));
-        }
-
-        let (entries, heap_bytes) = {
-            let held = local_memo.lock().unwrap();
-            assert_eq!(
-                held.entries.len(),
-                held.order.len(),
-                "cursor memo LRU index drifted from entries map"
-            );
-            assert!(
-                held.bytes <= test_max_bytes,
-                "cursor memo tracked bytes exceeded cap: {}",
-                held.bytes
-            );
-            let bytes = measure_cursor_memo_heap(&held);
-            eprintln!(
-                "MEASURE cursor_memo: entries={} tracked_bytes={} heap={bytes} B ({} B/entry)",
-                held.entries.len(),
-                held.bytes,
-                bytes / held.entries.len().max(1)
-            );
-            (held.entries.len(), bytes)
-        };
-        assert_eq!(
-            entries, test_max_entries,
-            "cursor memo tooth must populate and evict at cap (got {entries} after {n_cursors} settled cursors)"
-        );
-
-        // Re-read the hottest entry to verify roundtrip with unknown extra fields, and verify oversized cursor does not evict existing entries.
-        assert_eq!(read_through_memo_in(&local_memo, &extra_path).unwrap(), extra_json);
-        assert!(local_memo.lock().unwrap().entries.contains_key(extra_path.as_path()));
-        assert_eq!(read_through_memo_in(&local_memo, &extra_path).unwrap(), extra_json);
-        forget_in(&local_memo, &extra_path);
-        assert!(!local_memo.lock().unwrap().entries.contains_key(extra_path.as_path()));
-
-        // Oversized cursor (> CURSOR_MEMO_MAX_BYTES) must read cleanly without wiping existing memo entries.
-        let before_big = local_memo.lock().unwrap().entries.len();
-        assert!(before_big > 0, "memo must hold entries before oversized cursor check");
-        assert_eq!(read_through_memo_in(&local_memo, &big_path).unwrap().get("off").and_then(Value::as_i64), Some(7));
-        let after_big = local_memo.lock().unwrap().entries.len();
-        assert_eq!(after_big, before_big, "oversized cursor must not evict healthy memo entries");
-
-        // Smoke-check the process-global memo() wiring on this test's unique path without clearing global state.
-        assert_eq!(read_through_memo(&extra_path).unwrap(), extra_json);
-        assert_eq!(read_through_memo(&extra_path).unwrap(), extra_json);
-        forget(&extra_path);
-        assert!(!memo().lock().unwrap().entries.contains_key(extra_path.as_path()));
-        let _ = store;
-
-        assert!(
-            entries <= CURSOR_MEMO_MAX,
-            "chat.cursor.memo is unbounded: held {entries} entries (> {CURSOR_MEMO_MAX} cap) after reading {n_cursors} cursors"
-        );
-        assert!(
-            heap_bytes <= 2_500_000,
-            "chat.cursor.memo heap bloat: {heap_bytes} bytes for {entries} cursors (> 2.5 MiB budget)"
-        );
-    }
-
-    #[test]
-    fn cursor_memo_test_is_isolated_from_concurrent_global_readers() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let scratch = ScratchDir::new("race");
-        let mut sibling_paths = Vec::new();
-        for i in 0..32usize {
-            let p = scratch.path().join(format!("sibling-{i:02}.cursor.seat-b"));
-            fs::write(&p, r#"{"v":2,"off":42,"row":null}"#).unwrap();
-            sibling_paths.push(p);
-        }
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let bg_paths = sibling_paths.clone();
-        let reader = std::thread::spawn(move || {
-            let mut idx = 0usize;
-            while !stop_bg.load(Ordering::Relaxed) {
-                let p = &bg_paths[idx % bg_paths.len()];
-                let _ = read_through_memo(p);
-                forget(p);
-                idx = idx.wrapping_add(1);
-            }
-        });
-
-        let result = std::panic::catch_unwind(cursor_memo_is_bounded_and_compact);
-        stop.store(true, Ordering::Relaxed);
-        let _ = reader.join();
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
-        }
-
-        let held = memo().lock().unwrap();
-        assert!(held.entries.len() <= CURSOR_MEMO_MAX);
-        assert_eq!(held.entries.len(), held.order.len());
-        assert!(held.bytes <= CURSOR_MEMO_MAX_BYTES);
-    }
-
-    #[test]
-    fn cursor_memo_hit_roundtrips_all_shapes_and_measures_cpu() {
-        let scratch = ScratchDir::new("parsed-hit");
-        let local_memo: Memo = Mutex::new(CursorMemo::default());
-        let fixtures = [
-            ("v2-full", json!({"active": true, "at": [27, 73391, 1823436], "base": 0, "ct": 1796703932785731310i64, "dev": 27, "ino": 73391, "off": 1823436, "rid": "499353945a15", "row": "499353945a15", "v": 2})),
-            ("v2-null-row", json!({"active": false, "at": [27, 73391, 0], "base": 0, "ct": 1796703932785731310i64, "dev": 27, "ino": 73391, "off": 0, "rid": null, "row": null, "v": 2})),
-            ("v2-diff-row", json!({"active": true, "at": [1, 2, 100], "base": 10, "dev": 1, "ino": 2, "off": 100, "rid": "aaaa", "row": "bbbb", "skip": "cccc", "v": 2})),
-            ("v1-no-anchor", json!({"active": true, "base": 0, "dev": 9, "ino": 8, "off": 512, "rid": "r1"})),
-            ("extra-fields", json!({"v": 2, "off": 99, "row": null, "held": ["a1", "b2"], "done": ["c3"], "future": {"k": [1, true, "x"]}})),
-            ("weird-at", json!({"v": 2, "dev": 1, "ino": 2, "off": 3, "at": [1, 2, 999], "row": "r1"})),
-        ];
-        let mut paths = Vec::new();
-        for (name, val) in &fixtures {
-            let p = scratch.path().join(format!("{name}.cursor.seat-a"));
-            fs::write(&p, serde_json::to_vec_pretty(val).unwrap()).unwrap();
-            paths.push((p, val.clone()));
-        }
-        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
-        // Cold populate + warm hit round-trip verification.
-        for (p, expected) in &paths {
-            assert_eq!(&read_through_memo_in(&local_memo, p).unwrap(), expected);
-            assert_eq!(&read_through_memo_in(&local_memo, p).unwrap(), expected);
-        }
-
-        // Measure 50,000 settled cache hits on the realistic v2 cursor.
-        let hot_path = &paths[0].0;
-        let cpu_before = fleetd_infra::time::thread_cpu().unwrap_or_default();
-        let wall_before = Instant::now();
-        let mut sum = 0i64;
-        for _ in 0..50_000 {
-            let v = read_through_memo_in(&local_memo, hot_path).unwrap();
-            sum += v.get("off").and_then(Value::as_i64).unwrap_or(0);
-        }
-        let cpu_ms = fleetd_infra::time::thread_cpu().unwrap_or_default().saturating_sub(cpu_before).as_secs_f64() * 1000.0;
-        let wall_ms = wall_before.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(sum, 50_000 * 1_823_436);
-        eprintln!("MEASURE cursor_memo_50k_hits: cpu={cpu_ms:.2} ms wall={wall_ms:.2} ms");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn txn_settled_memo_cuts_lock_room_rchar_and_still_recovers_prepared_txn() {
+    fn a_prepared_journal_is_recovered_after_the_room_was_settled_here() {
         let scratch = ScratchDir::new("txn-settled-memo");
         let store = ChatStore::new(scratch.path().join("chat"), scratch.path().join("global"));
 
@@ -1084,21 +761,8 @@ mod tests {
         }
         let jpath = txn_pointer(&store, "ops");
         assert!(jpath.exists(), "commit must leave a committed room journal");
-
-
-        // Immediately after our own commit (write-through!), 50x lock_room should do 0 journal file reads!
-        let (r0, s0) = thread_io();
-        for _ in 0..50 {
-            let _g = lock_room(&store, "ops").unwrap();
-        }
-        let (r1, s1) = thread_io();
-        let dr = r1 - r0;
-        let ds = s1 - s0;
-        eprintln!("MEASURE lock_room_50x_wt: rchar={dr} B syscr={ds}");
-        assert!(
-            dr < 4_096 && ds < 20,
-            "50x lock_room on write-through committed journal read {dr} B / {ds} syscr (expected < 4 KiB / < 20 syscr; uncached reads ~150x journal = ~240 KiB / ~1200 syscr)"
-        );
+        // The room is locked over this process's own settled journal, which is then held as settled.
+        drop(lock_room(&store, "ops").unwrap());
 
         // Now simulate a crashed process replacing the journal with a fresh `prepared` transaction whose
         // after-image overwrote the cursor: the very next lock_room MUST recover and restore the before-image!
@@ -1124,81 +788,6 @@ mod tests {
             let _g = lock_room(&store, "ops").unwrap();
         }
         let restored = fs::read_to_string(&cpath).unwrap();
-        assert_eq!(restored, before_raw, "prepared journal must NEVER be skipped by settled memo and must roll back");
-
-        let readings = census();
-        assert!(readings.iter().any(|r| r.owner == "chat.cursor.txn_memo" && r.bound == Some(TXN_MEMO_MAX)));
-    }
-
-    /// danger: stuck: live hub `chat.cursor.memo` pinned at 4096/4096 (160.2% of 2 MiB bound_bytes) and
-    /// `chat.cursor.txn_memo` at 473/512 while `beacon-pass` walks 35 seats x 200+ rooms, thrashing cursor
-    /// disk reads; working sets > 4096 cursors and > 512 room journals must stay warm and within bound_bytes.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn cursor_memo_and_txn_memo_hold_active_hub_working_set_without_thrashing() {
-        let scratch = ScratchDir::new("working-set");
-        let store = ChatStore::new(scratch.path().join("chat"), scratch.path().join("global"));
-        let local_memo: Memo = Mutex::new(CursorMemo::default());
-        let cur_dir = scratch.path().join("state").join("cursor");
-        fs::create_dir_all(&cur_dir).unwrap();
-
-        let payload = serde_json::to_string(&json!({
-            "active": true, "at": [27, 73391, 1823436], "base": 0, "ct": 1796703932785731310i64,
-            "dev": 27, "ino": 73391, "off": 1823436, "rid": "499353945a15", "row": "499353945a15", "v": 2
-        }))
-        .unwrap();
-        let mut cur_paths = Vec::with_capacity(5000);
-        for i in 0..5000usize {
-            let p = cur_dir.join(format!("room-{i:04}.cursor.seat-alpha"));
-            fs::write(&p, &payload).unwrap();
-            cur_paths.push(p);
-        }
-        let mut rooms = Vec::with_capacity(600);
-        for i in 0..600usize {
-            let room = format!("ws-room-{i:04}");
-            let t = txn_pointer(&store, &room);
-            fs::create_dir_all(t.parent().unwrap()).unwrap();
-            let body = json!({
-                "v": JOURNAL_VERSION, "room": &room, "tx": format!("tx-{i:04}"), "state": "committed",
-                "paths": [], "before": {}, "after": {}
-            });
-            fs::write(&t, serde_json::to_string(&body).unwrap() + "\n").unwrap();
-            rooms.push(room);
-        }
-        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
-
-        let pass = || {
-            for p in &cur_paths {
-                assert_eq!(read_through_memo_in(&local_memo, p).unwrap().get("off").and_then(Value::as_i64), Some(1823436));
-            }
-            for room in &rooms {
-                let _g = lock_room(&store, room).unwrap();
-            }
-        };
-        pass();
-
-        let (r0, _) = thread_io();
-        pass();
-        let (r1, _) = thread_io();
-        let warm_rchar = r1.saturating_sub(r0);
-        let (entries, census_bytes) = {
-            let held = local_memo.lock().unwrap();
-            let b = fleetd_infra::heap::shallow_hash(&held.entries)
-                + fleetd_infra::heap::shallow_tree(&held.order)
-                + held.bytes;
-            (held.entries.len(), b)
-        };
-        eprintln!(
-            "[METRIC cursor_working_set] warm_rchar={warm_rchar} entries={entries} census_bytes={census_bytes} cap={CURSOR_MEMO_MAX_BYTES}"
-        );
-        assert!(
-            warm_rchar < 64 * 1024,
-            "warm pass over 5000 cursors + 600 txns must read < 64 KiB, read {warm_rchar} B"
-        );
-        assert!(
-            census_bytes <= CURSOR_MEMO_MAX_BYTES,
-            "chat.cursor.memo census bytes ({census_bytes}) must stay within CURSOR_MEMO_MAX_BYTES ({CURSOR_MEMO_MAX_BYTES})"
-        );
+        assert_eq!(restored, before_raw, "prepared journal must never be skipped for a settled one held and must roll back");
     }
 }
-

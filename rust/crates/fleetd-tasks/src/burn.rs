@@ -1,5 +1,5 @@
 
-use crate::argv::{self, TASK_FLAGS, TASK_USAGE};
+use crate::argv::{self, task_usage, TASK_FLAGS};
 use crate::clock;
 use crate::duetruth;
 use crate::legacy;
@@ -54,7 +54,14 @@ impl Figures {
 }
 
 /// Fold native task rows once into burn figures over `[now - span, now]`.
-pub fn snapshot_rows<'a>(rows: impl Iterator<Item = &'a Row>, now: f64, span: f64, scope: Option<&str>, owners: &[String]) -> Figures {
+pub fn snapshot_rows<'a>(
+    rows: impl Iterator<Item = &'a Row>,
+    now: f64,
+    span: f64,
+    scope: Option<&str>,
+    owners: &[String],
+    root: Option<&std::path::Path>,
+) -> Figures {
     let mut fig = Figures::default();
     for row in rows {
         if let Some(name) = scope {
@@ -62,7 +69,7 @@ pub fn snapshot_rows<'a>(rows: impl Iterator<Item = &'a Row>, now: f64, span: f6
                 continue;
             }
         }
-        count(row, now, span, owners, &mut fig);
+        count(row, now, span, owners, root, &mut fig);
     }
     fig.by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     fig
@@ -77,15 +84,17 @@ pub fn snapshot_rows<'a>(rows: impl Iterator<Item = &'a Row>, now: f64, span: f6
 /// this pass will count are rehydrated in ONE cold read (`Record::full_batch`), not per row.
 pub(crate) fn snapshot_record(record: &Record, routed: &Rows, now: f64, span: f64, scope: Option<&str>) -> Figures {
     let owners = crate::owner::owner_names(&record.settings);
-    snapshot_rows(prepared(record, routed).iter(), now, span, scope, &owners)
+    snapshot_rows(prepared(record, routed, now, span).iter(), now, span, scope, &owners, Some(record.root()))
 }
 
 /// The rows ONE pass of this count reads: the native rows that speak for their id, and the routed ones beside them.
-/// The closed native rows are rehydrated in ONE cold read (`Record::full_batch`), not per row, because the slim fold
-/// keeps `closed.at` but strips `closed.by` and `closed.self_close`. A cold read that fails leaves the slim row in
+/// The native rows closed inside the span are rehydrated in ONE cold read (`Record::full_batch`), not per row, because
+/// the slim fold keeps `closed.at` but strips `closed.by` and `closed.self_close`. [`count`] reads those two for no
+/// older close, so the older rows stay on disk: reading them all kept 36 MB in the cold-row cache. A cold read that fails leaves the slim row in
 /// place (its `at` still counts the end). Goals are in the population (`health::snapshot_rows` counts them), so their
 /// closes are rehydrated too.
-fn prepared(record: &Record, routed: &Rows) -> Vec<Row> {
+/// native-only: the burn-down counts the same population health reads: native rows that speak for their id beside the routed ones, over an arbitrary span; the routed rows come from the union's own fold, and the native ones from the record's own scan
+fn prepared(record: &Record, routed: &Rows, now: f64, span: f64) -> Vec<Row> {
     let native = record.records().filter(|row| legacy::pick(Some(*row), routed.get(s(row, "id"))) == legacy::Home::Native);
     let beside = legacy::routed(routed, record).map(|(_, row)| row).filter(|row| !legacy::continued(row));
     let mut rows: Vec<Row> = native.chain(beside).cloned().collect();
@@ -93,6 +102,7 @@ fn prepared(record: &Record, routed: &Rows) -> Vec<Row> {
     // `cold_ids`) lands on the right row — `rows` iterates a HashMap, so its order is not the cold list's.
     let cold: Vec<(usize, String)> = rows.iter().enumerate()
         .filter(|(_, row)| record.is_cold(s(row, "id")) && closed(row) && !s(row, "state").is_empty())
+        .filter(|(_, row)| duetruth::closed_at(row).is_some_and(|at| now - at <= span))
         .map(|(i, row)| (i, s(row, "id").to_owned()))
         .collect();
     if !cold.is_empty() {
@@ -113,8 +123,8 @@ fn prepared(record: &Record, routed: &Rows) -> Vec<Row> {
 pub fn snapshot_by_project(record: &Record, routed: &Rows, now: f64, span: f64) -> BTreeMap<String, Figures> {
     let owners = crate::owner::owner_names(&record.settings);
     let mut out: BTreeMap<String, Figures> = BTreeMap::new();
-    for row in prepared(record, routed).iter() {
-        count(row, now, span, &owners, out.entry(project_of(row).to_owned()).or_default());
+    for row in prepared(record, routed, now, span).iter() {
+        count(row, now, span, &owners, Some(record.root()), out.entry(project_of(row).to_owned()).or_default());
     }
     for fig in out.values_mut() {
         fig.by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -144,19 +154,19 @@ pub(crate) fn command(record: &Record, mut say: Say, args: &[String], union: Opt
     if !foreign.is_empty() {
         let named: Vec<String> = foreign.iter().map(|k| format!("--{}", k.replace('_', "-"))).collect();
         let be = if foreign.len() == 1 { "is" } else { "are" };
-        return say.fail(2, &format!("fab task burn: {} {be} not read by this verb\n{TASK_USAGE}", named.join(", ")));
+        return say.fail(2, &format!("fab task burn: {} {be} not read by this verb\n{}", named.join(", "), task_usage()));
     }
     if let Some(stray) = words.iter().find(|w| w.starts_with('-')) {
-        return say.fail(2, &format!("fab task burn: unknown flag {stray}\n{TASK_USAGE}"));
+        return say.fail(2, &format!("fab task burn: unknown flag {stray}\n{}", task_usage()));
     }
     if let Some(word) = words.first() {
-        return say.fail(2, &format!("fab task burn: unexpected {}\n{TASK_USAGE}", repr(word)));
+        return say.fail(2, &format!("fab task burn: unexpected {}\n{}", repr(word), task_usage()));
     }
     let Some(span_text) = crate::verbs::flag(&fields, "since") else {
-        return say.fail(2, &format!("fab task burn: --since wants a span (NNs/NNm/NNh/NNd)\n{TASK_USAGE}"));
+        return say.fail(2, &format!("fab task burn: --since wants a span (NNs/NNm/NNh/NNd)\n{}", task_usage()));
     };
     let Some(span) = clock::parse_duration(span_text) else {
-        return say.fail(2, &format!("fab task burn: --since {span_text} is not a span (want NNs/NNm/NNh/NNd, more than zero)\n{TASK_USAGE}"));
+        return say.fail(2, &format!("fab task burn: --since {span_text} is not a span (want NNs/NNm/NNh/NNd, more than zero)\n{}", task_usage()));
     };
     let routed = match union {
         Some(Ok(rows)) => rows,
@@ -176,7 +186,7 @@ pub(crate) fn command(record: &Record, mut say: Say, args: &[String], union: Opt
 }
 
 /// Fold one row into the figures at `now` over a span ending now.
-fn count(row: &Row, now: f64, span: f64, owners: &[String], fig: &mut Figures) {
+fn count(row: &Row, now: f64, span: f64, owners: &[String], root: Option<&std::path::Path>, fig: &mut Figures) {
     let native = !s(row, "state").is_empty();
     let created = if native { f(row, "created") } else { legacy::filed(row) }.unwrap_or(0.0);
     // Opened: every row's filing falls in the span, open or ended — a row opened and ended inside the span was
@@ -224,7 +234,7 @@ fn count(row: &Row, now: f64, span: f64, owners: &[String], fig: &mut Figures) {
     }
     // Open now.
     fig.open += 1;
-    if fleetd_bones::seat_passes::lifecycle::close_proposal_stands(row, now) {
+    if crate::close_proposal::proposal_stands(row, now, root) {
         if let Some(proposal) = row.get("close_proposal").and_then(Value::as_object) {
             let at = proposal.get("at").and_then(Value::as_f64).unwrap_or(created);
             if now - at <= span {

@@ -100,7 +100,7 @@ func cmdStatus(argv []string) int {
 		if !ok {
 			return die("fab: status.read reply carried no job")
 		}
-		printExitRow(doc)
+		fabd.PrintExitRow(doc)
 		return 0
 	}
 	if asJSON {
@@ -112,30 +112,6 @@ func cmdStatus(argv []string) int {
 		return 0
 	}
 	return printStatus(reply, host != "")
-}
-
-// printExitRow is the old `--job` machine read: "<id> exit=<code>". A run
-// with no exit record yet prints its state word instead of a number.
-func printExitRow(v any) {
-	doc, _ := v.(map[string]any)
-	if code, ok := fabd.NumIntOK(doc["exit_code"]); ok {
-		fmt.Printf("%s exit=%d\n", fabd.PyStr(doc["job_id"]), code)
-		return
-	}
-	if fabd.RunnerDialect() {
-		fmt.Println(fabd.RunnerRow(doc))
-		return
-	}
-	fmt.Printf("%s %s\n", fabd.PyStr(doc["job_id"]), fabd.PyStr(doc["state"]))
-}
-
-// exitSortKey orders by_exit keys the way the old `sort -n` did: numeric
-// when the key is a code, lexical for anything else.
-func exitSortKey(key string) string {
-	if n, err := strconv.Atoi(key); err == nil {
-		return fmt.Sprintf("%012d", n)
-	}
-	return "\x7f" + key
 }
 
 // exitWord renders a finished row's tail: "exit=N" when the record has a
@@ -176,7 +152,7 @@ func printStatus(reply map[string]any, singleHost bool) int {
 			for key := range byExit {
 				keys = append(keys, key)
 			}
-			sort.Slice(keys, func(i, j int) bool { return exitSortKey(keys[i]) < exitSortKey(keys[j]) })
+			sort.Slice(keys, func(i, j int) bool { return fabd.ExitSortKey(keys[i]) < fabd.ExitSortKey(keys[j]) })
 			parts := make([]string, 0, len(keys))
 			for _, key := range keys {
 				parts = append(parts, fmt.Sprintf("exit=%s:%d", key, fabd.NumInt(byExit[key])))
@@ -288,12 +264,12 @@ func printLogFrom(binding *fabd.Binding, project, jobID string, offset int64, ou
 	}
 }
 
-const nodeLogUsage = "usage: fab job log JOB --offset N [--bytes M] | fab job log JOB --size"
+const nodeLogUsage = "usage: fab job log JOB [--attempt ID] --offset N [--bytes M] | fab job log JOB [--attempt ID] --size"
 
 // printNodeLog is client.py's _print_node_log: `fab job log JOB --offset N [--bytes M]` writes the log file on the
 // job's node, raw, from byte N to N+M or its end, paged by fabd (read.page_bytes a page). A finished job's stored log
 // is only its last log.tail_bytes; the node's file is whole. `--size` prints the file's bytes.
-func printNodeLog(b *fabd.Binding, project, jobID, offsetArg, countArg string, hasCount, sizeOnly bool, out io.Writer) int {
+func printNodeLog(b *fabd.Binding, project, jobID, attempt, offsetArg, countArg string, hasCount, sizeOnly bool, out io.Writer) int {
 	var offset int64
 	if offsetArg != "" {
 		n, err := strconv.ParseInt(strings.TrimSpace(offsetArg), 10, 64)
@@ -314,8 +290,8 @@ func printNodeLog(b *fabd.Binding, project, jobID, offsetArg, countArg string, h
 		return die(nodeLogUsage)
 	}
 	call := func(fields map[string]any) (map[string]any, error) {
-		fields["project"], fields["job"], fields["node"] = project, jobID, true
-		return fabd.CallRetrying(b, proto.Request{Op: "job.log", Fields: fields}, "")
+		fields["project"], fields["job"], fields["attempt"], fields["node"] = project, jobID, attempt, true
+		return fabd.CallLog(b, fields)
 	}
 	if sizeOnly {
 		reply, err := call(map[string]any{"offset": 0, "limit": 0})
@@ -338,6 +314,11 @@ func printNodeLog(b *fabd.Binding, project, jobID, offsetArg, countArg string, h
 		reply, err := call(fields)
 		if err != nil {
 			return classifyJobErr(err)
+		}
+		// An offset past the end answered nothing with rc 0, which reads as "no more yet".
+		if total, ok := fabd.NumIntOK(reply["total"]); ok && offset > total {
+			errf("fab job log: offset %d is past the end of %s's log, which is %d bytes", offset, jobID, total)
+			return 0
 		}
 		data, err := fabd.B64Decode(fabd.Str(reply["text"]))
 		if err != nil {
@@ -377,63 +358,6 @@ func waitOnce(b *fabd.Binding, project, jobID string, seen any) (map[string]any,
 		return nil, seen, fmt.Errorf("fabd job.wait reply carried no job object")
 	}
 	return job, job["revision"], nil
-}
-
-// lastLines writes the log's last n lines, read backwards in pages, for a tail whose one reply would not fit a frame.
-// The same bytes as job.log's own `lines`: a line ends at its newline, and the log's last byte ends none before it.
-func lastLines(b *fabd.Binding, project, jobID string, n int, out io.Writer) error {
-	page := func(offset, limit int64) (map[string]any, []byte, error) {
-		reply, err := fabd.CallRetrying(b, proto.Request{Op: "job.log", Fields: map[string]any{
-			"project": project, "job": jobID, "offset": offset, "limit": limit,
-		}}, "")
-		if err != nil {
-			return nil, nil, err
-		}
-		data, err := fabd.B64Decode(fabd.Str(reply["text"]))
-		if err != nil {
-			return nil, nil, fmt.Errorf("fabd job.log page is not base64: %v", err)
-		}
-		return reply, data, nil
-	}
-	reply, _, err := page(0, 0)
-	if err != nil {
-		return err
-	}
-	total, ok := fabd.NumIntOK(reply["total"])
-	if !ok {
-		return fmt.Errorf("fabd job.log page carried no total")
-	}
-	var pages [][]byte // the newest first
-	for end, seen := total, 0; end > 0 && seen < n; {
-		start := max(0, end-1<<20)
-		var data []byte
-		for start+int64(len(data)) < end { // fabd's own page may be smaller than asked
-			_, more, err := page(start+int64(len(data)), end-start-int64(len(data)))
-			if err != nil {
-				return err
-			}
-			if len(more) == 0 {
-				return fmt.Errorf("fabd job.log ended at byte %d of %d", start+int64(len(data)), total)
-			}
-			data = append(data, more...)
-		}
-		for i := len(data) - 1; i >= 0; i-- {
-			if data[i] != '\n' || start+int64(i) == total-1 {
-				continue
-			}
-			if seen++; seen == n {
-				data = data[i+1:]
-				break
-			}
-		}
-		pages, end = append(pages, data), start
-	}
-	for i := len(pages) - 1; i >= 0; i-- {
-		if _, err := out.Write(pages[i]); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 const logHelpText = `usage: fab log JOB [-n N] [--project P] [--client-root DIR]
@@ -503,7 +427,7 @@ func cmdTail(argv []string) int {
 		}}, "")
 		var refused *fabd.Refused
 		if errors.As(err, &refused) && refused.Code == "TOO_LARGE" {
-			err = lastLines(binding, project, id, n, os.Stdout)
+			err = fabd.LastLines(binding, project, id, n, os.Stdout)
 		}
 		if err != nil {
 			return classifyJobErr(err)
@@ -530,7 +454,7 @@ func cmdTail(argv []string) int {
 			errf("fab tail: no log for %s", id)
 			return fabd.ExitRefused
 		}
-		if err := fabd.PrintLog(binding, project, id, os.Stdout); err != nil {
+		if err := fabd.PrintLog(binding, project, id, "", os.Stdout, os.Stderr); err != nil {
 			return classifyJobErr(err)
 		}
 		return fabd.ExitFor(doc)
@@ -614,7 +538,7 @@ func cmdCapacity(argv []string) int {
 		return die("fab: capacity.read reply carried no nodes")
 	}
 	meter, _ := reply["meter"].(map[string]any)
-	checked := meterExit(meter, check)
+	checked := fabd.MeterExit(meter, check)
 	if asJSON {
 		out := pyOrdered{
 			{"v", 1}, {"now", reply["now"]}, {"scope", reply["scope"]}, {"fabd", reply["fabd"]},
@@ -782,21 +706,6 @@ func cmdCapacity(argv []string) int {
 		}
 	}
 	return checked
-}
-
-// meterExit never turns absent or insufficient measurements into a green check.
-func meterExit(meter map[string]any, check bool) int {
-	if !check {
-		return 0
-	}
-	switch meter["state"] {
-	case "RED":
-		return 2
-	case "OK":
-		return 0
-	default:
-		return 3
-	}
 }
 
 // capacityLegend says what each column of `fab capacity` counts, under its header.

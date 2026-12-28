@@ -265,6 +265,17 @@ pub fn has_tag(lead: &str, name: &str) -> bool {
 /// classify.py FYI_LEAD.
 pub const FYI_LEAD: &str = "FYI, nothing to do: ";
 
+fn quote_span_end(t: &[char], i: usize) -> Option<usize> {
+    let close = match t.get(i)? {
+        '"' => '"',
+        '`' => '`',
+        '\u{201c}' => '\u{201d}',
+        '\u{2018}' => '\u{2019}',
+        _ => return None,
+    };
+    t[i + 1..].iter().position(|&c| c == close).map(|p| i + 2 + p)
+}
+
 /// needs_act.declared_fyi.
 pub fn declared_fyi(text: &str) -> bool {
     if text.is_empty() {
@@ -309,7 +320,9 @@ fn parse_lead_items(lead: &str, out: &mut Vec<LeadItem>) {
     let t: Vec<char> = lead.chars().collect();
     let mut i = 0;
     while i < t.len() {
-        if t[i] == '@' {
+        if let Some(e) = quote_span_end(&t, i) {
+            i = e;
+        } else if t[i] == '@' {
             let j = scan_while(&t, i + 1, |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
             if j > i + 1 {
                 out.push(LeadItem::Name(t[i + 1..j].iter().collect()));
@@ -351,6 +364,8 @@ fn lead_span(text: &str) -> String {
             e + 1
         } else if t[i..].starts_with(&FYI_LEAD.chars().collect::<Vec<_>>()[..]) || t.get(i) == Some(&'(') {
             break;
+        } else if let Some(e) = quote_span_end(&t, i) {
+            e
         } else {
             // An ordinary word between lead items: carry on past it (and its spaces) to the next `@name`/`[TAG]`.
             let e = scan_while(&t, i, |c| !py_space(c) && !matches!(c, ',' | ':' | '.' | ';'));

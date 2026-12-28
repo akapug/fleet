@@ -31,6 +31,9 @@ func leakPrefilters(patterns []Pattern) []*regexp.Regexp {
 
 // scanLeakContent scans one file's path and line contents with the shared pattern/private-name rules.
 func scanLeakContent(f, shown, pathWhere string, b []byte, l LeakSettings, prefilters []*regexp.Regexp, names []string, nameParts [][]string) []leakHit {
+	if words, picture := pictureWords(b); picture {
+		b = words
+	}
 	hits := leakHitsCore(f, pathWhere, nil, f, l, l.Patterns, names, nameParts)
 	var active []Pattern
 	for i, p := range l.Patterns {
@@ -60,6 +63,24 @@ func scanLeakContent(f, shown, pathWhere string, b []byte, l LeakSettings, prefi
 		rem = rest
 	}
 	return hits
+}
+
+// newLines is b with every line old also holds emptied, so what is left keeps its line number.
+func newLines(old, b []byte) []byte {
+	if len(old) == 0 {
+		return b
+	}
+	held := map[string]bool{}
+	for _, line := range strings.Split(string(old), "\n") {
+		held[line] = true
+	}
+	lines := strings.Split(string(b), "\n")
+	for i, line := range lines {
+		if held[line] {
+			lines[i] = ""
+		}
+	}
+	return []byte(strings.Join(lines, "\n"))
 }
 
 // leakAdvice is the edit-preview advice for one leak finding; it never echoes the matched token or source line.
@@ -114,11 +135,15 @@ func leakHitsCore(path, where string, locFn func() string, line string, l LeakSe
 		return where
 	}
 	for _, p := range patterns {
-		for _, m := range p.re.FindAllStringSubmatch(line, -1) {
-			tok := m[0]
-			if len(m) > 1 {
-				tok = m[1]
+		for _, m := range p.re.FindAllStringSubmatchIndex(line, -1) {
+			start, end := m[0], m[1]
+			if len(m) > 2 {
+				start, end = m[2], m[3]
 			}
+			if start < 0 {
+				continue
+			}
+			tok := line[start:end]
 			if synthetic(tok, l.Synthetic[p.Class]) {
 				continue
 			}
@@ -128,6 +153,10 @@ func leakHitsCore(path, where string, locFn func() string, line string, l LeakSe
 			// lookahead because Go's RE2 has none. (This comment spells the shape with pieces so it does not trip the
 			// very scan it describes.)
 			if systemdUnit(tok) {
+				continue
+			}
+			// The n of a written newline right before a Python decorator is no name of an address.
+			if p.Class == "EMAIL" && strings.HasPrefix(tok, "n@") && strings.HasSuffix(line[:start], `\`) {
 				continue
 			}
 			say := fmt.Sprintf("%s (%s, id %s)", tok, p.Name, leakID(tok, l))
@@ -144,7 +173,7 @@ func leakHitsCore(path, where string, locFn func() string, line string, l LeakSe
 	return out
 }
 
-// synthetic reports whether a token is a fixture's invention: an exact entry, or an entry "*x" the token ends with.
+// synthetic reports whether a token is a fixture's invention: an exact entry, an entry "*x" the token ends with, or "x*" it begins with.
 // systemdUnit reports whether tok is a systemd template unit name: `<name>@<instance><suffix>` where the suffix is one
 // of the unit types systemd defines. The EMAIL pattern matches such a name because `.service` (or `.socket`, and the
 // rest) reads as a TLD; this says what the suffix means, which a regex without lookahead cannot.
@@ -177,7 +206,7 @@ func synthetic(tok string, list []string) bool {
 	low := strings.ToLower(tok)
 	for _, s := range list {
 		s = strings.ToLower(s)
-		if low == s || (strings.HasPrefix(s, "*") && strings.HasSuffix(low, s[1:])) {
+		if low == s || (strings.HasPrefix(s, "*") && strings.HasSuffix(low, s[1:])) || (strings.HasSuffix(s, "*") && strings.HasPrefix(low, s[:len(s)-1])) {
 			return true
 		}
 	}
@@ -222,14 +251,16 @@ func contains(list []string, s string) bool {
 	return false
 }
 
-// readLeakAllow reads the allow file; a tree without one admits nothing. A row with no why, no path, or not exactly one
-// of token and id is an error, never a silent admission; a PRIVATE_NAME row carries an id, never the name.
+// readLeakAllow reads the allow file; a tree without one admits nothing. A top-level "_doc" note string is allowed while
+// every other unknown field stays refused. A row with no why, no path, or not exactly one of token and id is an error,
+// never a silent admission; a PRIVATE_NAME row carries an id, never the name.
 func readLeakAllow(tip Tree, l LeakSettings) ([]LeakAllow, error) {
 	b, ok, err := readOptional(tip, l.AllowFile)
 	if err != nil || !ok {
 		return nil, err
 	}
 	var doc struct {
+		Doc  string      `json:"_doc,omitempty"`
 		Rows []LeakAllow `json:"rows"`
 	}
 	if err := strictJSON(b, &doc); err != nil {
@@ -438,7 +469,7 @@ func privateAdded(path, before, after string, names []string, parts [][]string, 
 // Only edit previews inherit commitguard's default. Never resolve a missing
 // home against the checkout; privateDeltaPolicy requires an absolute path.
 func editNamesPath(leak LeakSettings) string {
-	if path := os.Getenv(leak.NamesFileEnv); path != "" {
+	if path, _ := namedNamesFile(leak); path != "" {
 		return path
 	}
 	root := fleetHome()
@@ -446,6 +477,22 @@ func editNamesPath(leak LeakSettings) string {
 		return ""
 	}
 	return filepath.Join(root, "_global", "local-names.json")
+}
+
+// namesFileWord is every fleet program's word for another private names file. A policy may have a word of its own before it
+// (leak.names_file_env).
+const namesFileWord = "FAB_PRIVATE_NAMES_FILE"
+
+// namedNamesFile is the private names file the environment names, "" where neither word does, and what to say of two files.
+func namedNamesFile(leak LeakSettings) (path, said string) {
+	own, common := os.Getenv(leak.NamesFileEnv), os.Getenv(namesFileWord)
+	switch {
+	case strings.TrimSpace(common) == "" || own == common:
+		return own, ""
+	case own == "":
+		return common, ""
+	}
+	return own, fmt.Sprintf("$%s and $%s name two private names files, and the first one is read", leak.NamesFileEnv, namesFileWord)
 }
 
 // fleetHome is this host's fleet home as every reader of it resolves it; "" where HOME is no absolute path.

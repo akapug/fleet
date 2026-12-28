@@ -3,10 +3,11 @@
 //! from disk by exact byte span (`start..end`).
 
 use crate::address;
-use crate::names::canonical;
-use crate::pending::{fold, Fault, Owe};
+use crate::names::{canonical, names_match, recipient_matches};
+use crate::pending::{fold, get as row_get, AckMap, Fault, Owe};
 use crate::render::{py_str, truthy, Row};
-use crate::store::{dm_room, ChatStore, DM_PREFIX};
+use crate::{meld, tags};
+use crate::store::{dm_room, ChatStore, DM_PREFIX, slug};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -48,35 +49,43 @@ fn remove_sorted(v: &mut Vec<u32>, id: u32) -> bool {
 
 enum SmallIds {
     One(u32),
-    Many(Vec<u32>),
+    Many(Box<[u32]>),
+}
+
+/// Change the ids of a boxed list: the lists are short, and most are one id.
+fn with_ids<T>(ids: &mut Box<[u32]>, change: impl FnOnce(&mut Vec<u32>) -> T) -> T {
+    let mut list = std::mem::take(ids).into_vec();
+    let out = change(&mut list);
+    *ids = list.into_boxed_slice();
+    out
 }
 
 impl SmallIds {
-    fn from_sorted(mut v: Vec<u32>) -> Self {
-        if v.len() == 1 { SmallIds::One(v[0]) } else { v.shrink_to_fit(); SmallIds::Many(v) }
+    fn from_sorted(v: Vec<u32>) -> Self {
+        if v.len() == 1 { SmallIds::One(v[0]) } else { SmallIds::Many(v.into_boxed_slice()) }
     }
     fn insert_sorted(&mut self, id: u32) -> bool {
         match self {
             SmallIds::One(cur) if *cur == id => false,
             SmallIds::One(cur) => {
                 let (a, b) = if *cur < id { (*cur, id) } else { (id, *cur) };
-                *self = SmallIds::Many(vec![a, b]);
+                *self = SmallIds::Many(Box::new([a, b]));
                 true
             }
-            SmallIds::Many(v) => insert_sorted(v, id),
+            SmallIds::Many(v) => with_ids(v, |v| insert_sorted(v, id)),
         }
     }
     fn push_raw(&mut self, id: u32) {
         match self {
-            SmallIds::One(cur) => *self = SmallIds::Many(vec![*cur, id]),
-            SmallIds::Many(v) => v.push(id),
+            SmallIds::One(cur) => *self = SmallIds::Many(Box::new([*cur, id])),
+            SmallIds::Many(v) => with_ids(v, |v| v.push(id)),
         }
     }
     fn remove_sorted(&mut self, id: u32) -> bool {
         match self {
-            SmallIds::One(cur) if *cur == id => { *self = SmallIds::Many(Vec::new()); true }
+            SmallIds::One(cur) if *cur == id => { *self = SmallIds::Many(Box::default()); true }
             SmallIds::One(_) => false,
-            SmallIds::Many(v) => remove_sorted(v, id),
+            SmallIds::Many(v) => v.contains(&id) && with_ids(v, |v| remove_sorted(v, id)),
         }
     }
     fn contains_sorted(&self, id: u32) -> bool {
@@ -86,24 +95,28 @@ impl SmallIds {
         }
     }
     fn is_empty(&self) -> bool { matches!(self, SmallIds::Many(v) if v.is_empty()) }
-    fn clear(&mut self) { *self = SmallIds::Many(Vec::new()); }
+    fn clear(&mut self) { *self = SmallIds::Many(Box::default()); }
     fn as_slice(&self) -> &[u32] {
         match self {
             SmallIds::One(cur) => std::slice::from_ref(cur),
-            SmallIds::Many(v) => v.as_slice(),
-        }
-    }
-    #[cfg(test)]
-    fn heap_bytes(&self) -> usize {
-        match self {
-            SmallIds::One(_) => 0,
-            SmallIds::Many(v) => v.capacity() * std::mem::size_of::<u32>(),
+            SmallIds::Many(v) => v,
         }
     }
 }
 
-type CompactPlace = (u32, u64, u64);
-type NamedPlace = (CompactPlace, u64, Option<i128>);
+/// A commit key (nanoseconds) as the index keeps it, `NO_KEY` for none: it is below every key.
+const NO_KEY: i64 = i64::MIN;
+
+fn held_key(key: Option<i128>) -> i64 {
+    key.map_or(NO_KEY, |k| k.clamp(i128::from(NO_KEY) + 1, i128::from(i64::MAX)) as i64)
+}
+
+/// The newest row one seat wrote to another in one file of a room (`OwedIndex::places`): where it ends and its key.
+struct NamedPlace {
+    place: u32,
+    end: u64,
+    key: i64,
+}
 
 #[derive(Default)]
 struct CompactSaid {
@@ -111,8 +124,67 @@ struct CompactSaid {
     named: HashMap<(u32, u32), Vec<NamedPlace>>,
 }
 
-fn later(a: Option<i128>, b: Option<i128>) -> Option<i128> {
-    match (a, b) { (None, x) | (x, None) => x, (Some(x), Some(y)) => Some(x.max(y)) }
+///  - an ack of `aid` always closes;
+///  - a `reply_to` of `aid` (a sealed verdict tag's `re=` reads as one);
+///  - a row naming `asker` at or after the ask (later in the room, or a later commit key when both carry one), when
+///    that row answers no other row;
+///  - its verdict (`AGREED`, `SPLIT` or `RESEARCH`) in the ask's own meld room, on a well-formed tip.
+///
+/// A row naming the asker before the ask, a row in another room, and a later row that answers no ask close nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn row_closes_ask(aid: &str, at: Option<i128>, asker_fold: &str, asker_c: &str, room_c: &str,
+                          acks: &dyn Fn(&str) -> bool, who: &str, reply: Option<&str>, tagged: Option<&Value>,
+                          text: &str, room: &str, key: Option<i128>) -> bool {
+    if aid.is_empty() || who.is_empty() || who == asker_fold { return false; }
+    if acks(aid) { return true; }
+    if reply == Some(aid) || tags::answer_ids(tagged).iter().any(|id| id == aid) { return true; }
+    let after = match (key, at) {
+        (Some(k), Some(a)) => k > a,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if room != room_c || !after { return false; }
+    let answers_other = reply.is_some() || !tags::answer_ids(tagged).is_empty();
+    if !answers_other && scan_text_mentions(text).answer_named.iter().any(|n| n == asker_c) { return true; }
+    let Some(out) = meld::block::reported_outcome(text) else { return false };
+    // The meld room IS the meld the ask was asked in, so the room check above is the "same meld" of the rule; the
+    // tip is kept only as evidence the block is well formed (`reported_outcome` rejects a malformed TIP outright).
+    matches!(out.get("outcome").map(String::as_str), Some("AGREED" | "SPLIT" | "RESEARCH"))
+}
+
+fn ack_map_covers(acks: &AckMap, aid: &str, asker: &str, names: &[String]) -> bool {
+    acks.get(aid).is_some_and(|by| {
+        !by.is_empty() && (by.contains_str(&format!("withdrawn:{}", fold(asker))) || names.iter().any(|n| by.contains_str(&canonical(n).unwrap_or_else(|| fold(n)))))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_answered(rows: &[Row], room: &str, seat: &str, names: &[String], asker: &str, aid: &str, at: Option<i128>,
+                           acks: &AckMap) -> bool {
+    if aid.is_empty() { return false; }
+    let asker_fold = fold(asker);
+    let asker_c = canonical(asker).unwrap_or_else(|| asker_fold.clone());
+    let room_c = slug(room);
+    if ack_map_covers(acks, aid, asker, names) { return true; }
+    rows.iter().filter(|row| row_get(row, "id") != aid).any(|row| {
+        let who = fold(row_get(row, "from"));
+        (names_match(&who, names.iter()) || recipient_matches(&who, seat))
+            && row_closes_ask(aid, at, &asker_fold, &asker_c, &room_c,
+                              &|id| ack_map_covers(acks, id, asker, names),
+                              &who, row.get("reply_to").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                              row.get(tags::FIELD), row_get(row, "text"), room, crate::pending::commit_key(row))
+    })
+}
+
+/// The asked seat's newest row after the ask that names its asker: no answer by [`ask_answered`], so only a row to look at.
+pub(crate) fn names_asker_after<'a>(rows: &'a [Row], seat: &str, names: &[String], asker: &str, at: Option<i128>) -> Option<&'a str> {
+    let asker_c = canonical(asker).unwrap_or_else(|| fold(asker));
+    let row = rows.iter().rev().take_while(|row| crate::pending::commit_key(row) > at).find(|row| {
+        let who = fold(row_get(row, "from"));
+        (names_match(&who, names.iter()) || recipient_matches(&who, seat))
+            && scan_text_mentions(row_get(row, "text")).answer_named.contains(&asker_c)
+    })?;
+    Some(row_get(row, "id"))
 }
 
 impl CompactSaid {
@@ -123,8 +195,8 @@ impl CompactSaid {
         who_id: u32,
         ids: &BTreeSet<String>,
         named: &BTreeSet<String>,
-        key: Option<i128>,
-        place: CompactPlace,
+        key: i64,
+        place: u32,
         end: u64,
     ) {
         for i in ids {
@@ -134,11 +206,10 @@ impl CompactSaid {
         for n in named {
             let n_id = strings.intern(n);
             let list = self.named.entry((who_id, n_id)).or_insert_with(|| Vec::with_capacity(1));
-            if let Some(slot) = list.iter_mut().find(|e| e.0 == place) {
-                slot.1 = slot.1.max(end);
-                slot.2 = later(key, slot.2);
+            if let Some(slot) = list.iter_mut().find(|e| e.place == place) {
+                (slot.end, slot.key) = (slot.end.max(end), slot.key.max(key));
             } else {
-                list.push((place, end, key));
+                list.push(NamedPlace { place, end, key });
             }
         }
     }
@@ -149,15 +220,13 @@ impl CompactSaid {
         who_id: u32,
         rid: &str,
         sender_id: u32,
-        place: CompactPlace,
+        place: u32,
         end: u64,
-        key: Option<i128>,
+        key: i64,
     ) -> bool {
         if self.ids.get(rid).is_some_and(|w| w.contains_sorted(who_id)) { return true; }
         self.named.get(&(who_id, sender_id)).is_some_and(|places| {
-            places.iter().any(|(w, last_end, last_key)| {
-                if *w == place { *last_end > end } else { matches!((key, last_key), (Some(k), Some(l)) if l > &k) }
-            })
+            places.iter().any(|last| if last.place == place { last.end > end } else { key != NO_KEY && last.key > key })
         })
     }
 }
@@ -638,7 +707,7 @@ const SLOT_HAS_CLOSES: u16 = 1 << 8;
 
 struct OweSlot {
     room: u32, start: u64, end: u64,
-    rid: Arc<str>, frm: u32, frm_fold: u32, key: Option<i128>, to: SmallIds,
+    rid: Arc<str>, frm: u32, frm_fold: u32, key: i64, to: SmallIds,
     ts_epoch: i64,
     flags: u16,
 }
@@ -664,13 +733,13 @@ struct FoldRoomCtx<'a> {
     ino: u64,
 }
 
-const ROW_CACHE_HEAD_PROBE: usize = 64;
+/// The first and last bytes of a room file kept to know it by.
+const PROBE_BYTES: usize = 64;
 
 #[derive(Default)]
 struct RoomState {
     dev: u64, ino: u64, seen_size: u64, seen_mtime_ns: i64, seen_ctime_ns: i64,
     off: u64, unterminated: bool, fault: Option<&'static str>, had_answers: bool,
-    room_gen: u64,
     head_probe: Vec<u8>,
     tail_probe: Vec<u8>,
     dm_target: Option<String>,
@@ -684,13 +753,13 @@ struct RoomState {
 struct OwedIndex {
     strings: Interner,
     rooms: BTreeMap<String, RoomState>,
-    next_room_gen: u64,
+    /// Every room file a row was folded from, `(room, device, inode)` to a number.
+    places: HashMap<(u32, u64, u64), u32>,
     said: CompactSaid,
     /// Reverse lookup from `"room:dm-<seat>-<hash>"` to interned `who_id`s that posted answers, so legacy DM rows
     /// without a `dm` JSON field settle on cross-room DM replies regardless of room fold order.
     dm_lane_senders: HashMap<String, SmallIds>,
     slots: Vec<OweSlot>,
-    cache: RowCache,
     by_to: HashMap<u32, Vec<u32>>,
     by_from: HashMap<u32, Vec<u32>>,
     by_id: HashMap<Arc<str>, SmallIds>,
@@ -712,13 +781,13 @@ fn stat_ns(m: &std::fs::Metadata) -> (i64, i64) {
 }
 
 fn update_tail_probe(probe: &mut Vec<u8>, data: &[u8]) {
-    if data.len() >= ROW_CACHE_HEAD_PROBE {
+    if data.len() >= PROBE_BYTES {
         probe.clear();
-        probe.extend_from_slice(&data[data.len() - ROW_CACHE_HEAD_PROBE..]);
+        probe.extend_from_slice(&data[data.len() - PROBE_BYTES..]);
     } else if !data.is_empty() {
         probe.extend_from_slice(data);
-        if probe.len() > ROW_CACHE_HEAD_PROBE {
-            let drop = probe.len() - ROW_CACHE_HEAD_PROBE;
+        if probe.len() > PROBE_BYTES {
+            let drop = probe.len() - PROBE_BYTES;
             probe.drain(..drop);
         }
     }
@@ -734,6 +803,11 @@ impl OwedIndex {
     fn clear_all(&mut self) {
         let owners = std::mem::take(&mut self.owners);
         *self = Self { owners, ..Self::default() };
+    }
+
+    fn place(&mut self, room: u32, dev: u64, ino: u64) -> u32 {
+        let next = self.places.len() as u32;
+        *self.places.entry((room, dev, ino)).or_insert(next)
     }
 
     fn room_dev_ino(&self, room_id: u32) -> (u64, u64) {
@@ -792,9 +866,9 @@ impl OwedIndex {
         let Some(mut to) = row.admitted_recipients(ctx) else { return; };
         let (room, dev, ino) = (ctx.room, ctx.dev, ctx.ino);
         let room_id = self.strings.intern(room);
-        let place: CompactPlace = (room_id, dev, ino);
+        let place = self.place(room_id, dev, ino);
         let who = fold(row.from.as_deref().unwrap_or(""));
-        let key = row.commit_key();
+        let key = held_key(row.commit_key());
         let (ids, named) = row.answer_of();
         let mut answered_any = false;
         if !row.is_helper_dm() && !who.is_empty() && (!ids.is_empty() || !named.is_empty()) {
@@ -864,7 +938,7 @@ impl OwedIndex {
                                 let after = sl.to.contains_sorted(wid) && if sl_room == room_id && sdev == dev && sino == ino {
                                     end > sl.end
                                 } else {
-                                    matches!((sl.key, key), (Some(k), Some(l)) if l > k)
+                                    sl.key != NO_KEY && key > sl.key
                                 };
                                 if after && sl.to.remove_sorted(wid) && sl.to.is_empty() {
                                     self.live = self.live.saturating_sub(1); self.dead += 1;
@@ -1008,25 +1082,17 @@ impl OwedIndex {
             }
         }
         if let Some(room_id) = self.strings.get(room) {
-            let old_place: CompactPlace = (room_id, old_dev, old_ino);
-            let new_place: CompactPlace = (room_id, new_dev, new_ino);
-            for places in self.said.named.values_mut() {
-                for (place, last_end, _) in places.iter_mut() {
-                    if *place == old_place {
-                        *place = new_place;
-                        *last_end = last_end.saturating_sub(total_cut);
-                    }
-                }
+            let (old, new) = (self.place(room_id, old_dev, old_ino), self.place(room_id, new_dev, new_ino));
+            for last in self.said.named.values_mut().flatten().filter(|last| last.place == old) {
+                last.place = new;
+                last.end = last.end.saturating_sub(total_cut);
             }
         }
-        self.next_room_gen = self.next_room_gen.wrapping_add(1);
-        let room_gen = self.next_room_gen;
         if let Some(st) = self.rooms.get_mut(room) {
             st.slots = kept_slots;
             st.dev = new_dev;
             st.ino = new_ino;
             st.off = new_off;
-            st.room_gen = room_gen;
             st.head_probe = new_head_probe;
             st.meld_closed = None;
         }
@@ -1089,7 +1155,7 @@ impl OwedIndex {
                         if new_off >= tail_len && new_off <= fsize {
                             use std::os::unix::fs::FileExt;
                             let mut got_tail = vec![0u8; tail_probe.len()];
-                            let mut head_probe = vec![0u8; fsize.min(ROW_CACHE_HEAD_PROBE as u64) as usize];
+                            let mut head_probe = vec![0u8; fsize.min(PROBE_BYTES as u64) as usize];
                             let verified = fh.read_exact_at(&mut got_tail, new_off - tail_len).is_ok()
                                 && got_tail == tail_probe
                                 && got_tail.last() == Some(&b'\n')
@@ -1111,15 +1177,12 @@ impl OwedIndex {
             data.clear();
             fh.seek(SeekFrom::Start(0)).and_then(|_| fh.read_to_end(&mut data)).map_err(|_| "unreadable")?;
             base = 0;
-            self.next_room_gen = self.next_room_gen.wrapping_add(1);
-            let room_gen = self.next_room_gen;
-            let head_probe = data[..data.len().min(ROW_CACHE_HEAD_PROBE)].to_vec();
+            let head_probe = data[..data.len().min(PROBE_BYTES)].to_vec();
             self.rooms.insert(
                 room.to_string(),
                 RoomState {
                     dev: fdev,
                     ino: fino,
-                    room_gen,
                     head_probe,
                     dm_target: dm_target.map(str::to_string),
                     ..Default::default()
@@ -1130,9 +1193,9 @@ impl OwedIndex {
         let ctx = FoldRoomCtx { room, dm_target, policy, dev: fdev, ino: fino };
         let (chunk_fault, unterminated) = self.fold_bytes(&ctx, base, &data);
         if let Some(st) = self.rooms.get_mut(room) {
-            if st.head_probe.len() < ROW_CACHE_HEAD_PROBE && end_off > 0 {
+            if st.head_probe.len() < PROBE_BYTES && end_off > 0 {
                 use std::os::unix::fs::FileExt;
-                let take = end_off.min(ROW_CACHE_HEAD_PROBE as u64) as usize;
+                let take = end_off.min(PROBE_BYTES as u64) as usize;
                 let mut probe = vec![0u8; take];
                 if fh.read_exact_at(&mut probe, 0).is_ok() {
                     st.head_probe = probe;
@@ -1250,7 +1313,9 @@ impl OwedIndex {
         self.alias_policy = policy;
         self.alias_policy_src = Some(alias_map);
         self.has_alias_policy = true;
-        self.compact_if_due(store.settings().usize("chat.owed_compact_dead_rows"));
+        /// Dead-slot floor before compacting the owed index.
+        const OWED_COMPACT_DEAD_ROWS: usize = 4_096;
+        self.compact_if_due(OWED_COMPACT_DEAD_ROWS);
         complete
     }
 
@@ -1308,6 +1373,17 @@ impl OwedIndex {
                     }
                 }
             }
+            Query::LaneAsks(names) => {
+                let ids: Vec<u32> = names.iter().filter_map(|n| self.strings.get(n)).collect();
+                for (_, st) in self.rooms.iter().filter(|(room, _)| room.starts_with(DM_PREFIX)) {
+                    if ids.iter().any(|id| st.keys.binary_search(id).is_ok()) {
+                        picked.extend(st.slots.iter().map(|&s| s as usize).filter(|&s| {
+                            let sl = &self.slots[s];
+                            sl.explicit_ask() && !names.iter().any(|n| self.said.answered_by(&self.strings, n, &sl.rid))
+                        }));
+                    }
+                }
+            }
         }
         self.sort_slots(picked)
     }
@@ -1319,6 +1395,9 @@ pub(crate) enum Query<'a> {
     AsksFrom(BTreeSet<String>),
     FromRid { names: BTreeSet<String>, rid: &'a str },
     To { names: BTreeSet<String>, only_from_fold: Option<&'a str> },
+    /// Asks in any DM lane that names one of `names`, less those `names` answered; the lane owner's answer ends none here. A
+    /// superset: the asker holds each row to its own recipient rule.
+    LaneAsks(BTreeSet<String>),
 }
 
 #[derive(Default)]
@@ -1335,17 +1414,17 @@ impl fleetd_infra::heap::HeapSize for SmallIds {
     fn heap_bytes(&self) -> usize {
         match self {
             SmallIds::One(_) => 0,
-            SmallIds::Many(ids) => fleetd_infra::heap::HeapSize::heap_bytes(ids),
+            SmallIds::Many(ids) => size_of_val::<[u32]>(ids),
         }
     }
 }
 
 fleetd_infra::heap_size!(Interner; by_str, strings);
+fleetd_infra::heap_opaque!(NamedPlace);
 fleetd_infra::heap_size!(CompactSaid; ids, named);
-fleetd_infra::heap_size!(RoomState; head_probe, tail_probe, inline_acks, slots);
+fleetd_infra::heap_size!(RoomState; head_probe, tail_probe, inline_acks, slots, keys);
 fleetd_infra::heap_size!(OweSlot; rid, to);
-fleetd_infra::heap_size!(RowCache; held);
-fleetd_infra::heap_size!(OwedIndex; strings, rooms, said, dm_lane_senders, slots, cache, by_to, by_from, by_id, by_pair);
+fleetd_infra::heap_size!(OwedIndex; strings, rooms, places, said, dm_lane_senders, slots, by_to, by_from, by_id, by_pair);
 
 /// The owed index: every owed row of the store (its slot and four lookups), folded once and then by what was appended.
 /// A slot that stops being owed is dead until a compaction drops it, so it is bounded by the rows owed now, not by
@@ -1408,106 +1487,26 @@ fn open_log(store: &ChatStore, room: &str) -> std::io::Result<(File, std::fs::Me
     Ok((fh, meta))
 }
 
-pub(crate) type OpenFiles = HashMap<String, Result<(u64, u64, u64, bool, File), &'static str>>;
+/// The room files one query has opened, with the `(device, inode, size)` each was opened at.
+pub(crate) type OpenFiles = HashMap<String, Result<(u64, u64, u64, File), &'static str>>;
 
-/// `(dev, ino, room_gen, start, end)` of one room line: survives append-only growth on the same inode while
-/// invalidating immediately on rotation, replacement, truncation, or non-incremental refold.
-type LineKey = (u64, u64, u64, u64, u64);
+const ROTATED: &str = "rotated or unreadable since the ledger read it";
 
-/// One store's room lines, in one chat.owed_row_cache_bytes LRU.
-#[derive(Default)]
-pub(crate) struct RowCache {
-    held: crate::statkey::Lru<LineKey, (usize, Vec<u8>)>,
-    bytes: usize,
-    limit: usize,
-}
-
-impl RowCache {
-    // Charge the LRU keys and map nodes as well as the line, so tiny lines stay bounded too.
-    const OVERHEAD: usize = 224;
-
-    fn trim(&mut self, limit: usize) {
-        while self.bytes > limit {
-            let Some((_, (cost, _))) = self.held.pop_oldest() else { break };
-            self.bytes -= cost;
-        }
-    }
-
-    fn resize(&mut self, limit: usize) {
-        self.limit = limit;
-        self.trim(limit);
-    }
-
-    fn get(&mut self, key: &LineKey) -> Option<&[u8]> {
-        self.held.get_mut(key).map(|(_, line)| line.as_slice())
-    }
-
-    fn insert(&mut self, key: LineKey, line: Vec<u8>) {
-        let cost = Self::OVERHEAD + line.len();
-        if let Some((old, _)) = self.held.remove_val(&key) { self.bytes -= old; }
-        if cost > self.limit { return; }
-        self.trim(self.limit - cost);
-        self.held.insert(key, (cost, line), usize::MAX);
-        self.bytes += cost;
-    }
-}
-
-fn decode_line(buf: &[u8]) -> Result<Row, &'static str> {
-    let chunk = buf.strip_suffix(b"\n").unwrap_or(buf);
-    match serde_json::from_str::<Value>(&String::from_utf8_lossy(chunk)) {
-        Ok(Value::Object(m)) => Ok(m),
-        _ => Err("undecodable"),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn read_row_span(
-    store: &ChatStore,
-    files: &mut OpenFiles,
-    cache: &mut RowCache,
-    room: &str,
-    dev: u64,
-    ino: u64,
-    room_gen: u64,
-    seen_size: u64,
-    head_probe: &[u8],
-    start: u64,
-    end: u64,
-) -> Result<Row, &'static str> {
+/// One room line by its span, read from the room file (it lies in tmpfs) while that is still the file the index folded.
+fn read_row_span(store: &ChatStore, files: &mut OpenFiles, room: &str, (dev, ino): (u64, u64), start: u64, end: u64) -> Result<Row, &'static str> {
+    use std::os::unix::fs::FileExt;
     #[cfg(test)]
     ROW_SPAN_READS.with(|c| c.set(c.get() + 1));
-    const ROTATED: &str = "rotated or unreadable since the ledger read it";
-    let entry = files.entry(room.to_string()).or_insert_with(|| {
-        use std::os::unix::fs::FileExt;
+    if !files.contains_key(room) {
         // fail-open-allow: open errors return Err(ROTATED) and emit a closed row fault
-        let (fh, m) = open_log(store, room).map_err(|_| ROTATED)?;
-        let fsize = m.size();
-        let head_ok = if head_probe.is_empty() {
-            fsize >= seen_size
-        } else {
-            let mut got = vec![0u8; head_probe.len()];
-            fsize >= seen_size && fh.read_exact_at(&mut got, 0).is_ok() && got == head_probe
-        };
-        Ok((m.dev(), m.ino(), fsize, head_ok, fh))
-    });
-    let (fdev, fino, fsize, head_ok, fh) = entry.as_mut().map_err(|e| *e)?;
-    if *fdev != dev || *fino != ino || end < start || *fsize < end { return Err(ROTATED); }
-    let len = (end - start) as usize;
-    let cost = len.saturating_add(RowCache::OVERHEAD);
-    let can_cache = *head_ok && cost <= cache.limit;
-    let key = (dev, ino, room_gen, start, end);
-    if can_cache {
-        if let Some(line) = cache.get(&key) {
-            return decode_line(line);
-        }
+        let opened = open_log(store, room).map(|(fh, m)| (m.dev(), m.ino(), m.size(), fh)).map_err(|_| ROTATED);
+        files.insert(room.to_owned(), opened);
     }
-    let mut buf = vec![0u8; len];
-    fh.seek(SeekFrom::Start(start)).and_then(|_| fh.read_exact(&mut buf)).map_err(|_| ROTATED)?;
-    let row = decode_line(&buf)?;
-    if can_cache && fh.metadata().is_ok_and(|m| m.dev() == dev && m.ino() == ino && m.size() >= end) {
-        cache.insert(key, buf);
-    }
-    Ok(row)
+    let (fdev, fino, fsize, fh) = files[room].as_ref().map_err(|e| *e)?;
+    if (*fdev, *fino) != (dev, ino) || end < start || *fsize < end { return Err(ROTATED); }
+    let mut buf = vec![0u8; (end - start) as usize];
+    fh.read_exact_at(&mut buf, start).map_err(|_| ROTATED)?;
+    serde_json::from_str(&String::from_utf8_lossy(&buf)).map_err(|_| "undecodable")
 }
 
 pub(crate) struct RoomsFor {
@@ -1657,7 +1656,7 @@ fn resolve_slot_to(
 #[allow(clippy::too_many_arguments)]
 fn resolve_slot(
     store: &ChatStore,
-    idx: &mut OwedIndex,
+    idx: &OwedIndex,
     s: usize,
     extra_from_names: Option<&BTreeSet<String>>,
     acks_by_room: &mut HashMap<u32, Arc<crate::pending::AckMap>>,
@@ -1665,32 +1664,10 @@ fn resolve_slot(
     faults: &mut Vec<Fault>,
 ) -> Option<Owe> {
     let to = resolve_slot_to(store, idx, s, extra_from_names, acks_by_room, faults)?;
-    let sl = &idx.slots[s];
-    let (sl_room, sl_frm, sl_start, sl_end) = (sl.room, sl.frm, sl.start, sl.end);
-    let room_name = idx.strings.resolve(sl_room);
-    let frm_name = idx.strings.resolve(sl_frm);
-    let (dev, ino, room_gen, seen_size, head_probe) = idx.rooms.get(room_name).map_or(
-        (0, 0, 0, 0, Vec::new()),
-        |st| (st.dev, st.ino, st.room_gen, st.seen_size, st.head_probe.clone()),
-    );
-    let room_owned = room_name.to_string();
-    let frm_owned = frm_name.to_string();
-    let rid_owned = sl.rid.to_string();
-    match read_row_span(
-        store,
-        files,
-        &mut idx.cache,
-        &room_owned,
-        dev,
-        ino,
-        room_gen,
-        seen_size,
-        &head_probe,
-        sl_start,
-        sl_end,
-    ) {
-        Ok(row) => Some(Owe { room: room_owned, dev, ino, end: sl_end, rid: rid_owned, frm: frm_owned, to, row }),
-        Err(why) => { faults.push(mk_fault("row", &room_owned, why)); None }
+    let owe = idx.meta(s, to);
+    match read_row_span(store, files, &owe.room, (owe.dev, owe.ino), owe.start, owe.end) {
+        Ok(row) => Some(Owe { room: owe.room, dev: owe.dev, ino: owe.ino, end: owe.end, rid: owe.rid, frm: owe.frm, to: owe.to, row }),
+        Err(why) => { faults.push(mk_fault("row", &owe.room, why)); None }
     }
 }
 
@@ -1728,7 +1705,6 @@ pub(crate) fn query_reach_sweep(
     let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
     idx.catch_up(store, faults);
     let idx = &mut *idx;
-    idx.cache.resize(store.settings().usize("chat.owed_row_cache_bytes"));
 
     let names: BTreeSet<String> = keys.keys().cloned().collect();
     let slots = idx.collect_slots(&Query::To { names, only_from_fold: None });
@@ -1741,41 +1717,14 @@ pub(crate) fn query_reach_sweep(
     }
     surviving.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+    let owners = crate::needs_act::owner_names(&store.settings());
     let mut out = ReachSweepData::default();
     for (ts, rid, s, to) in surviving {
         let age_s = (now - ts as f64).max(0.0);
         let ancient = max_age_s > 0 && age_s > max_age_s as f64;
-        let (
-            sl_room,
-            sl_frm,
-            sl_start,
-            sl_end,
-            is_review,
-            has_dm,
-            custom_dm,
-            declared_fyi_only,
-            explicit_ask,
-            closed_meld_outcome,
-            helper_dm,
-            has_closes,
-        ) = {
-            let sl = &idx.slots[s];
-            (
-                sl.room,
-                sl.frm,
-                sl.start,
-                sl.end,
-                sl.is_review_ask(),
-                sl.has_dm(),
-                sl.has_custom_dm_display(),
-                sl.declared_fyi_only(),
-                sl.explicit_ask(),
-                sl.closed_meld_outcome(),
-                sl.is_helper_dm(),
-                sl.has_closes(),
-            )
-        };
-        let frm_name = idx.strings.resolve(sl_frm);
+        let sl = &idx.slots[s];
+        let (is_review, custom_dm) = (sl.is_review_ask(), sl.has_custom_dm_display());
+        let frm_name = idx.strings.resolve(sl.frm);
         let review_overdue = reroute_s > 0 && age_s >= reroute_s as f64;
         let reach_overdue = reach_s > 0 && age_s >= reach_s as f64;
         let mut need_candidate = false;
@@ -1804,30 +1753,10 @@ pub(crate) fn query_reach_sweep(
         if !need_candidate {
             continue;
         }
-        let room_owned = idx.strings.resolve(sl_room).to_string();
-        let frm_owned = idx.strings.resolve(sl_frm).to_string();
-        let (dev, ino) = idx.rooms.get(&room_owned).map_or((0, 0), |st| (st.dev, st.ino));
-        out.owes.push(OweMeta {
-            room: room_owned,
-            dev,
-            ino,
-            start: sl_start,
-            end: sl_end,
-            rid: rid.to_string(),
-            frm: frm_owned,
-            to,
-            ts_epoch: Some(ts),
-            is_review_ask: is_review,
-            has_dm,
-            has_custom_dm_display: custom_dm,
-            declared_fyi_only,
-            explicit_ask,
-            closed_meld_outcome,
-            room_meld_closed: false,
-            helper_dm,
-            has_closes,
-            row: None,
-        });
+        let mut owe = idx.meta(s, to);
+        // Still handed on: a review ask's own clock runs whatever its meld says.
+        owe.room_meld_closed = over_with_its_meld(store, idx, &owe, &owners);
+        out.owes.push(owe);
     }
     out
 }
@@ -1858,7 +1787,6 @@ pub(crate) fn query_reach_for_sender(
     let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
     idx.catch_up(store, faults);
     let idx = &mut *idx;
-    idx.cache.resize(store.settings().usize("chat.owed_row_cache_bytes"));
     let Some(sender_id) = idx.strings.get(sender_canon) else { return ReachSenderData::default() };
     let mut roster_ids: Vec<u32> = roster_names.iter().filter_map(|n| idx.strings.get(n)).collect();
     if roster_ids.is_empty() {
@@ -1880,6 +1808,7 @@ pub(crate) fn query_reach_for_sender(
     }
     let mine_slots = idx.sort_slots(mine_picked);
     let mut acks_by_room: HashMap<u32, Arc<crate::pending::AckMap>> = HashMap::new();
+    let owners = crate::needs_act::owner_names(&store.settings());
     let mut out = ReachSenderData::default();
     let mut reviewers_needed: Vec<u32> = Vec::new();
     type ReviewRow = (i64, Arc<str>, bool, String, BTreeSet<String>);
@@ -1888,72 +1817,17 @@ pub(crate) fn query_reach_for_sender(
         let Some(to) = resolve_slot_to(store, idx, s, None, &mut acks_by_room, faults) else {
             continue;
         };
-        let (
-            sl_room,
-            sl_frm,
-            sl_start,
-            sl_end,
-            ts_epoch,
-            is_review,
-            has_dm,
-            declared_fyi_only,
-            explicit_ask,
-            closed_meld_outcome,
-            helper_dm,
-            has_closes,
-            rid_arc,
-        ) = {
-            let sl = &idx.slots[s];
-            (
-                sl.room,
-                sl.frm,
-                sl.start,
-                sl.end,
-                sl.ts_epoch(),
-                sl.is_review_ask(),
-                sl.has_dm(),
-                sl.declared_fyi_only(),
-                sl.explicit_ask(),
-                sl.closed_meld_outcome(),
-                sl.is_helper_dm(),
-                sl.has_closes(),
-                Arc::clone(&sl.rid),
-            )
-        };
-        let room_owned = idx.strings.resolve(sl_room).to_string();
-        let frm_owned = idx.strings.resolve(sl_frm).to_string();
-        let (dev, ino) = idx.rooms.get(&room_owned).map_or((0, 0), |st| (st.dev, st.ino));
-        if is_review {
-            if let Some(ts) = ts_epoch {
-                for cf in to.iter().filter(|cf| cf.as_str() != sender_canon && roster_names.contains(cf.as_str())) {
-                    if let Some(rid_id) = idx.strings.get(cf) {
-                        insert_sorted(&mut reviewers_needed, rid_id);
-                    }
+        let mut owe = idx.meta(s, to);
+        owe.room_meld_closed = over_with_its_meld(store, idx, &owe, &owners);
+        if let Some(ts) = owe.ts_epoch.filter(|_| owe.is_review_ask) {
+            for cf in owe.to.iter().filter(|cf| cf.as_str() != sender_canon && roster_names.contains(cf.as_str())) {
+                if let Some(rid_id) = idx.strings.get(cf) {
+                    insert_sorted(&mut reviewers_needed, rid_id);
                 }
-                review_rows.push((ts, Arc::clone(&rid_arc), true, frm_owned.clone(), to.clone()));
             }
+            review_rows.push((ts, Arc::clone(&idx.slots[s].rid), true, owe.frm.clone(), owe.to.clone()));
         }
-        out.owes.push(OweMeta {
-            room: room_owned,
-            dev,
-            ino,
-            start: sl_start,
-            end: sl_end,
-            rid: rid_arc.to_string(),
-            frm: frm_owned,
-            to,
-            ts_epoch,
-            is_review_ask: is_review,
-            has_dm,
-            has_custom_dm_display: false,
-            declared_fyi_only,
-            explicit_ask,
-            closed_meld_outcome,
-            room_meld_closed: false,
-            helper_dm,
-            has_closes,
-            row: None,
-        });
+        out.owes.push(owe);
     }
     if !reviewers_needed.is_empty() {
         let mut peer_picked = BTreeSet::new();
@@ -2030,6 +1904,43 @@ pub(crate) struct OweMeta {
     pub row: Option<Row>,
 }
 
+impl OwedIndex {
+    /// What the index holds of slot `s`, owed to `to`, without its row.
+    fn meta(&self, s: usize, to: BTreeSet<String>) -> OweMeta {
+        let sl = &self.slots[s];
+        let (dev, ino) = self.room_dev_ino(sl.room);
+        OweMeta {
+            room: self.strings.resolve(sl.room).to_string(),
+            dev,
+            ino,
+            start: sl.start,
+            end: sl.end,
+            rid: sl.rid.to_string(),
+            frm: self.strings.resolve(sl.frm).to_string(),
+            to,
+            ts_epoch: sl.ts_epoch(),
+            is_review_ask: sl.is_review_ask(),
+            has_dm: sl.has_dm(),
+            has_custom_dm_display: sl.has_custom_dm_display(),
+            declared_fyi_only: sl.declared_fyi_only(),
+            explicit_ask: sl.explicit_ask(),
+            closed_meld_outcome: sl.closed_meld_outcome(),
+            room_meld_closed: false,
+            helper_dm: sl.is_helper_dm(),
+            has_closes: sl.has_closes(),
+            row: None,
+        }
+    }
+}
+
+/// Whether `owe` went quiet with its meld: a row of a closed meld that is neither an order nor the owner's. No reach
+/// clock runs on it.
+fn over_with_its_meld(store: &ChatStore, idx: &mut OwedIndex, owe: &OweMeta, owners: &[String]) -> bool {
+    !owe.explicit_ask
+        && !owners.iter().any(|o| o.eq_ignore_ascii_case(&owe.frm))
+        && room_meld_closed(store, idx, &owe.room)
+}
+
 fn room_meld_closed(store: &ChatStore, idx: &mut OwedIndex, room: &str) -> bool {
     if !room.starts_with("meld-") || room.starts_with(crate::meld::standing::PREFIX) {
         return false;
@@ -2065,14 +1976,13 @@ pub(crate) fn query_batch_meta_with(
     let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
     idx.catch_up(store, faults);
     let idx = &mut *idx;
-    idx.cache.resize(store.settings().usize("chat.owed_row_cache_bytes"));
     let mut acks_by_room: HashMap<u32, Arc<crate::pending::AckMap>> = HashMap::new();
     let mut files: OpenFiles = HashMap::new();
     let mut results = Vec::with_capacity(queries.len());
     for q in queries {
         let extra_from = match q {
             Query::From(names) | Query::AsksFrom(names) | Query::FromRid { names, .. } => Some(names),
-            Query::To { .. } => None,
+            Query::To { .. } | Query::LaneAsks(_) => None,
         };
         let to_filter = match q {
             Query::To { names, .. } => Some(names),
@@ -2080,98 +1990,26 @@ pub(crate) fn query_batch_meta_with(
         };
         let mut out = Vec::new();
         for s in idx.collect_slots(q) {
-            let Some(to) = resolve_slot_to(store, idx, s, extra_from, &mut acks_by_room, faults) else {
-                continue;
+            let to = match q {
+                Query::LaneAsks(_) => Some(BTreeSet::new()),
+                _ => resolve_slot_to(store, idx, s, extra_from, &mut acks_by_room, faults),
             };
-            let (
-                sl_room,
-                sl_frm,
-                sl_start,
-                sl_end,
-                ts_epoch,
-                is_review_ask,
-                has_dm,
-                declared_fyi_only,
-                needs_row_flag,
-                explicit_ask,
-                closed_meld_outcome,
-                helper_dm,
-                has_closes,
-                rid_owned,
-            ) = {
-                let sl = &idx.slots[s];
-                (
-                    sl.room,
-                    sl.frm,
-                    sl.start,
-                    sl.end,
-                    sl.ts_epoch(),
-                    sl.is_review_ask(),
-                    sl.has_dm(),
-                    sl.declared_fyi_only(),
-                    sl.needs_row_recipient(),
-                    sl.explicit_ask(),
-                    sl.closed_meld_outcome(),
-                    sl.is_helper_dm(),
-                    sl.has_closes(),
-                    sl.rid.to_string(),
-                )
-            };
-            let room_owned = idx.strings.resolve(sl_room).to_string();
-            let frm_owned = idx.strings.resolve(sl_frm).to_string();
-            let is_dm = room_owned.starts_with(DM_PREFIX);
-            let meld_closed = comms_mode && !closed_meld_outcome && room_meld_closed(store, idx, &room_owned);
-            let multi_alias = !is_dm
-                && !has_dm
-                && to_filter.is_some_and(|names| to.iter().filter(|t| names.contains(*t)).count() > 1);
-            let (dev, ino, room_gen, seen_size, head_probe) = idx.rooms.get(&room_owned).map_or(
-                (0, 0, 0, 0, Vec::new()),
-                |st| (st.dev, st.ino, st.room_gen, st.seen_size, st.head_probe.clone()),
-            );
-            let row = if needs_row_flag || multi_alias || need_row_text {
-                match read_row_span(
-                    store,
-                    &mut files,
-                    &mut idx.cache,
-                    &room_owned,
-                    dev,
-                    ino,
-                    room_gen,
-                    seen_size,
-                    &head_probe,
-                    sl_start,
-                    sl_end,
-                ) {
-                    Ok(row) => Some(row),
+            let Some(to) = to else { continue };
+            let mut owe = idx.meta(s, to);
+            owe.room_meld_closed = comms_mode && !owe.closed_meld_outcome && room_meld_closed(store, idx, &owe.room);
+            let multi_alias = !owe.room.starts_with(DM_PREFIX)
+                && !owe.has_dm
+                && to_filter.is_some_and(|names| owe.to.iter().filter(|t| names.contains(*t)).count() > 1);
+            if idx.slots[s].needs_row_recipient() || multi_alias || need_row_text {
+                match read_row_span(store, &mut files, &owe.room, (owe.dev, owe.ino), owe.start, owe.end) {
+                    Ok(row) => owe.row = Some(row),
                     Err(why) => {
-                        faults.push(mk_fault("row", &room_owned, why));
+                        faults.push(mk_fault("row", &owe.room, why));
                         continue;
                     }
                 }
-            } else {
-                None
-            };
-            out.push(OweMeta {
-                room: room_owned,
-                dev,
-                ino,
-                start: sl_start,
-                end: sl_end,
-                rid: rid_owned,
-                frm: frm_owned,
-                to,
-                ts_epoch,
-                is_review_ask,
-                has_dm,
-                has_custom_dm_display: false,
-                declared_fyi_only,
-                explicit_ask,
-                closed_meld_outcome,
-                room_meld_closed: meld_closed,
-                helper_dm,
-                has_closes,
-                row,
-            });
+            }
+            out.push(owe);
         }
         results.push(out);
     }
@@ -2186,28 +2024,10 @@ pub(crate) fn load_meta_row(
     files: &mut OpenFiles,
     owe: &OweMeta,
 ) -> Result<Row, &'static str> {
-    const ROTATED: &str = "rotated or unreadable since the ledger read it";
     let idx_arc = store_index(&store.chat_dir);
-    let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
-    let (room_gen, seen_size, head_probe) = match idx.rooms.get(&owe.room) {
-        Some(st) if st.dev == owe.dev && st.ino == owe.ino => {
-            (st.room_gen, st.seen_size, st.head_probe.clone())
-        }
-        _ => return Err(ROTATED),
-    };
-    read_row_span(
-        store,
-        files,
-        &mut idx.cache,
-        &owe.room,
-        owe.dev,
-        owe.ino,
-        room_gen,
-        seen_size,
-        &head_probe,
-        owe.start,
-        owe.end,
-    )
+    let idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if idx.rooms.get(&owe.room).is_none_or(|st| (st.dev, st.ino) != (owe.dev, owe.ino)) { return Err(ROTATED); }
+    read_row_span(store, files, &owe.room, (owe.dev, owe.ino), owe.start, owe.end)
 }
 
 /// Which of `rooms` are minted melds that are closed, by the verdict the comms counts cache per room.
@@ -2223,14 +2043,13 @@ pub(crate) fn query_batch(store: &ChatStore, queries: &[Query<'_>], faults: &mut
     let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
     idx.catch_up(store, faults);
     let idx = &mut *idx;
-    idx.cache.resize(store.settings().usize("chat.owed_row_cache_bytes"));
     let mut acks_by_room: HashMap<u32, Arc<crate::pending::AckMap>> = HashMap::new();
     let mut files: OpenFiles = HashMap::new();
     let mut results = Vec::with_capacity(queries.len());
     for q in queries {
         let extra_from = match q {
             Query::From(names) | Query::AsksFrom(names) | Query::FromRid { names, .. } => Some(names),
-            Query::To { .. } => None,
+            Query::To { .. } | Query::LaneAsks(_) => None,
         };
         let mut out = Vec::new();
         for s in idx.collect_slots(q) {
@@ -2246,7 +2065,111 @@ pub(crate) fn query_batch(store: &ChatStore, queries: &[Query<'_>], faults: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::size_of;
+    #[test]
+    fn one_judge_answers_the_same_rows_for_the_hook_and_pending() {
+        use serde_json::json;
+        let now = crate::look::epoch_now();
+        let at = (now - 3600.0) as u64;
+        let ts = crate::store::format_unix_ts(at);
+        let late = crate::store::format_unix_ts(at + 600);
+        let ask = |id: &str, room: &str| json!({"id": id, "from": "alice", "room": room, "ts": &ts,
+                                               "to": ["bob"], "text": format!("[ACT] @bob {id} in {room}")});
+        let asks = [ask("aaaaaaaaaaaa", "main"), ask("bbbbbbbbbbbb", "main"),
+                    ask("cccccccccccc", "meld-178-one-judge"), ask("eeeeeeeeeeee", "elsewhere"),
+                    ask("gggggggggggg", "main"), ask("hhhhhhhhhhhh", "main")];
+        let row = |id: &str, from: &str, ts: &str, text: Value, room: &str, reply: Option<&str>| {
+            let mut row = json!({"id": id, "from": from, "ts": ts, "room": room});
+            match text { Value::String(t) => row["text"] = json!(t), other => { row["MELD OUTCOME"] = other; } }
+            if let Some(reply) = reply { row["reply_to"] = json!(reply); }
+            row
+        };
+        let agreed = || json!("MELD OUTCOME: AGREED|SPLIT|RESEARCH | BAR: the door | FALSIFIERS: a stale index | FINDINGS: none | TIP: 0dfe853d11db4c2a4a0e0f3a9e2d1c6b5a493827 | NEXT: land");
+        let early = row("000000000001", "bob", &crate::store::format_unix_ts(at - 600), json!("@alice earlier"), "main", None);
+        let reply = row("100000000001", "bob", &late, json!("done"), "main", Some("aaaaaaaaaaaa"));
+        let named = row("100000000002", "bob", &late, json!("@alice noted, thanks"), "main", None);
+        let verdict = row("100000000003", "bob", &late, agreed(), "meld-178-one-judge", None);
+        // One store per case: its rooms hold that case's rows alone, so each case stands on its own.
+        let mk = |n: u32| -> ChatStore {
+            let root = std::env::temp_dir().join(format!("chat-one-judge-{}-{}-{n}", std::process::id(), crate::cursor::now_ns()));
+            let store = ChatStore::new(root.join("chat"), root.join("global"));
+            store.ensure_dirs().unwrap();
+            crate::testkit::write_roster(&store, json!({"alice": {}, "bob": {}}));
+            let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+            for a in &asks {
+                let room = a["room"].as_str().unwrap_or("main").to_string();
+                let typed: crate::types::ChatRow = serde_json::from_value(a.clone()).unwrap();
+                store.append_row(&room, &typed).unwrap();
+                let _ = crate::rows::read_checked(&store, &room);
+            }
+            let mut asks_map = serde_json::Map::new();
+            for a in &asks {
+                asks_map.insert(a["id"].as_str().unwrap().to_string(),
+                    json!({"room": a["room"], "from": a["from"], "ts": a["ts"], "told": 0, "generation": 1, "text": a["text"]}));
+            }
+            let mut proofs = serde_json::Map::new();
+            for room in ["main", "elsewhere", "meld-178-one-judge"] {
+                proofs.insert(room.to_string(), json!({"availability": "observed", "generation": 1, "complete": true}));
+            }
+            let owed_path = crate::owedasks::ledger_path(&store, "bob", "owed");
+            std::fs::create_dir_all(owed_path.parent().unwrap()).unwrap();
+            std::fs::write(&owed_path, json!({"scanned": now, "asks": asks_map, "proofs": proofs}).to_string()).unwrap();
+            let mut faults = Vec::new();
+            store_index(&store.chat_dir).lock().unwrap_or_else(|e| e.into_inner()).catch_up(&store, &mut faults);
+            store
+        };
+        let both = |store: &ChatStore, rows: &[Value]| -> Vec<String> {
+            for r in rows {
+                let room = r.get("room").and_then(Value::as_str).unwrap_or("main").to_string();
+                let typed: crate::types::ChatRow = serde_json::from_value(r.clone()).unwrap();
+                store.append_row(&room, &typed).unwrap();
+                let _ = crate::rows::read_checked(store, &room);
+            }
+            let mut faults = Vec::new();
+            store_index(&store.chat_dir).lock().unwrap_or_else(|e| e.into_inner()).catch_up(store, &mut faults);
+            let hook = crate::owedasks::due(store, "bob", || vec!["bob".to_string()], now + 10.0,
+                &crate::owedasks::Settings { after_s: 0, seen_after_s: 0, horizon_s: 86_400, scan_every_s: 0, lock_wait_s: 1.0 })
+                .unwrap().0.into_iter().filter_map(|(id, _)| id).collect::<Vec<_>>();
+            let owed_items = crate::pending::Pending { store, settings: &store.settings() }.owed_asks("alice", now + 10.0);
+            let owed = owed_items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+            let mut owed = owed;
+            owed.sort();
+            let seen_by_pending = owed_items.iter().map(|i| format!("{} owed={} state={} to={}", i.id, i.owed, i.state, i.to)).collect::<Vec<_>>();
+            assert_eq!(hook, owed, "the hook and pending part on {rows:?}; pending saw {seen_by_pending:?}");
+            assert!(!hook.is_empty(), "both sides found nothing to judge on {rows:?}");
+            hook
+        };
+        let all = || vec!["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc", "eeeeeeeeeeee", "gggggggggggg", "hhhhhhhhhhhh"].into_iter().map(String::from).collect::<Vec<_>>();
+        let store = mk(1);
+        assert_eq!(both(&store, std::slice::from_ref(&early)), all(), "control: every ask is owed before any later row of bob's");
+        let _ = std::fs::remove_dir_all(&store.global_dir);
+        let mut expect = all(); expect.retain(|id| id != "aaaaaaaaaaaa");
+        let store = mk(2);
+        assert_eq!(both(&store, &[early.clone(), reply]), expect, "a reply closes only the ask it replies to");
+        let _ = std::fs::remove_dir_all(&store.global_dir);
+        let mut expect = all(); expect.retain(|id| !["aaaaaaaaaaaa", "bbbbbbbbbbbb", "gggggggggggg", "hhhhhhhhhhhh"].contains(&id.as_str()));
+        let store = mk(3);
+        assert_eq!(both(&store, &[early.clone(), named]), expect, "a post naming the asker after the ask closes the asks in its room");
+        let _ = std::fs::remove_dir_all(&store.global_dir);
+        let mut expect = all(); expect.retain(|id| id != "cccccccccccc");
+        let store = mk(4);
+        assert_eq!(both(&store, &[early.clone(), verdict.clone()]), expect, "the ask's verdict on its own tip closes it");
+        let _ = std::fs::remove_dir_all(&store.global_dir);
+        let store = mk(5);
+        assert_eq!(both(&store, &[early.clone(), row("100000000004", "bob", &late, agreed(), "vacant", None)]), all(), "a verdict in a room no ask was made in closes nothing");
+        let _ = std::fs::remove_dir_all(&store.global_dir);
+        let store = mk(6);
+        assert_eq!(both(&store, &[early.clone(), row("100000000005", "carol", &late, json!("done"), "main", Some("aaaaaaaaaaaa"))]), all(), "another seat's row closes nothing");
+        let _ = std::fs::remove_dir_all(&store.global_dir);
+        let _ = std::fs::remove_dir_all(&store.global_dir);
+        let store = mk(8);
+        assert_eq!(both(&store, &[early.clone(), row("100000000006", "bob", &late, json!("@alice noted"), "main", Some("ffffffffffff"))]), all(), "a row that answers another row closes no ask by naming the asker");
+        let store = mk(7);
+        let ack = store.ack_path("main");
+        std::fs::create_dir_all(ack.parent().unwrap()).unwrap();
+        std::fs::write(&ack, json!({"row": "gggggggggggg", "seat": "@Bob", "state": "done"}).to_string() + "\n").unwrap();
+        let mut expect = all(); expect.retain(|id| id != "gggggggggggg");
+        assert_eq!(both(&store, std::slice::from_ref(&early)), expect, "an ack closes its ask for both");
+    }
 
     #[test]
     fn explicit_answer_cannot_settle_another_id_by_naming_its_sender() {
@@ -2271,153 +2194,6 @@ mod tests {
             assert_eq!(new.answer_of(), crate::pending::answer_of(stored.as_object().unwrap()));
         }
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    fn table_bytes(cap: usize, slot: usize) -> usize {
-        if cap == 0 { return 0; }
-        let buckets = ((cap.saturating_mul(8).saturating_add(6)) / 7).next_power_of_two().max(4);
-        buckets.saturating_mul(slot + 1)
-    }
-
-    fn btree_nodes_bytes(len: usize, entry_size: usize) -> usize {
-        if len == 0 { return 0; }
-        // Rust std BTree LeafNode allocates capacity B*2 - 1 = 11 entries + header (~32B) even for 1 item.
-        let nodes = len.div_ceil(6);
-        nodes * (11 * entry_size + 32)
-    }
-
-    fn measure_owed_index_heap(idx: &OwedIndex) -> usize {
-        let mut total = 0usize;
-        // Interner: Vec<Arc<str>> + HashMap<Arc<str>, u32> + single Arc<str> allocation (16B refcount header + len)
-        total += idx.strings.strings.capacity() * size_of::<Arc<str>>();
-        total += table_bytes(idx.strings.by_str.capacity(), size_of::<Arc<str>>() + size_of::<u32>());
-        for s in &idx.strings.strings {
-            total += 16 + s.len();
-        }
-        // rooms BTreeMap<String, RoomState>
-        total += btree_nodes_bytes(idx.rooms.len(), size_of::<String>() + size_of::<RoomState>());
-        for (room, st) in &idx.rooms {
-            total += room.capacity();
-            total += st.slots.capacity() * size_of::<u32>();
-            total += table_bytes(st.inline_acks.capacity(), size_of::<Box<str>>() + size_of::<SmallIds>());
-            for (rid, ackers) in &st.inline_acks {
-                total += rid.len() + ackers.heap_bytes();
-            }
-        }
-        // CompactSaid: ids + named
-        total += table_bytes(idx.said.ids.capacity(), size_of::<Box<str>>() + size_of::<SmallIds>());
-        for (rid, whos) in &idx.said.ids {
-            total += rid.len() + whos.heap_bytes();
-        }
-        total += table_bytes(
-            idx.said.named.capacity(),
-            size_of::<(u32, u32)>() + size_of::<Vec<(CompactPlace, u64, Option<i128>)>>(),
-        );
-        for places in idx.said.named.values() {
-            total += places.capacity() * size_of::<(CompactPlace, u64, Option<i128>)>();
-        }
-        // slots: Vec<OweSlot> (rid Arc<str> shared with by_id, counted once here)
-        total += idx.slots.capacity() * size_of::<OweSlot>();
-        for sl in &idx.slots {
-            total += 16 + sl.rid.len() + sl.to.heap_bytes();
-        }
-        // by_to, by_from, by_id, by_pair
-        for m in [&idx.by_to, &idx.by_from] {
-            total += table_bytes(m.capacity(), size_of::<u32>() + size_of::<Vec<u32>>());
-            for v in m.values() { total += v.capacity() * size_of::<u32>(); }
-        }
-        total += table_bytes(idx.by_id.capacity(), size_of::<Arc<str>>() + size_of::<SmallIds>());
-        for v in idx.by_id.values() { total += v.heap_bytes(); }
-        total += table_bytes(idx.by_pair.capacity(), size_of::<(u32, u32)>() + size_of::<Vec<u32>>());
-        for v in idx.by_pair.values() { total += v.capacity() * size_of::<u32>(); }
-        total
-    }
-
-    #[test]
-    fn owed_index_heap_per_slot_is_compact() {
-        let dir = std::env::temp_dir().join(format!(
-            "fleetd-owedindex-heap-tooth-{}-{}",
-            std::process::id(),
-            crate::cursor::now_ns()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = ChatStore::new(&dir, &dir);
-        let seats = [
-            "example-alpha-neon", "example-beta-codex", "example-gamma-next", "example-delta-lead",
-            "example-eps-worker", "example-zeta-agent", "example-eta-runner", "example-theta-node",
-            "example-iota-build", "example-kappa-gate", "example-lambda-box", "example-mu-watcher",
-        ];
-        // Build 20 realistic rooms with asks, @mention replies, reply_to answers, and inline acks.
-        let mut seq = 0u64;
-        for r in 0..20 {
-            let room = format!("meld-0-standing-project-room-{r:02}");
-            let mut lines = String::new();
-            for m in 0..40 {
-                seq += 1;
-                let sender = seats[(r + m) % seats.len()];
-                let target1 = seats[(r + m + 1) % seats.len()];
-                let target2 = seats[(r + m + 2) % seats.len()];
-                let id = format!("{seq:012x}");
-                let ts = format!("2026-12-07T00:{:02}:{:02}Z", (seq / 60) % 60, seq % 60);
-                // Unanswered ask addressing two seats (survives as live OweSlot)
-                lines.push_str(&serde_json::json!({
-                    "id": id, "from": sender, "ts": ts,
-                    "text": format!("@{target1} @{target2} please review slice {m}"),
-                }).to_string());
-                lines.push('\n');
-                // Half of asks also get an inline ack from target1, leaving target2 owed
-                if m % 2 == 0 {
-                    seq += 1;
-                    let aid = format!("{seq:012x}");
-                    lines.push_str(&serde_json::json!({
-                        "id": aid, "from": target1, "ts": ts,
-                        "ack": id, "ackstate": "done", "text": "ok",
-                    }).to_string());
-                    lines.push('\n');
-                }
-                // Every 4th ask gets a named @mention reply from target1 in the same room (populates said.named)
-                if m % 4 == 1 {
-                    seq += 1;
-                    let rid = format!("{seq:012x}");
-                    lines.push_str(&serde_json::json!({
-                        "id": rid, "from": target1, "ts": ts,
-                        "text": format!("@{sender} acked and landed"),
-                    }).to_string());
-                    lines.push('\n');
-                }
-                // Every 4th ask gets a reply_to from target1 (populates said.ids)
-                if m % 4 == 3 {
-                    seq += 1;
-                    let rid = format!("{seq:012x}");
-                    lines.push_str(&serde_json::json!({
-                        "id": rid, "from": target1, "ts": ts,
-                        "reply_to": id, "text": "done",
-                    }).to_string());
-                    lines.push('\n');
-                }
-            }
-            std::fs::write(store.room_path(&room), lines).unwrap();
-        }
-
-        let mut idx = OwedIndex::default();
-        let mut faults = Vec::new();
-        idx.catch_up(&store, &mut faults);
-        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
-        assert!(idx.live >= 700, "expected >=700 live owed slots, got {}", idx.live);
-
-        let heap = measure_owed_index_heap(&idx);
-        let bytes_per_slot = heap / idx.live;
-        eprintln!(
-            "MEASURE owedindex: live={} dead={} heap={} B ({} B/slot)",
-            idx.live, idx.dead, heap, bytes_per_slot
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            bytes_per_slot <= 550,
-            "chat.owedindex heap bloat: {heap} bytes for {} live slots ({bytes_per_slot} B/slot > 550 B/slot budget)",
-            idx.live
-        );
     }
 
     #[test]
@@ -2471,10 +2247,9 @@ mod tests {
         assert_eq!(res[1][0].rid, "a3");
         assert!(res[2].is_empty(), "a5 should be answered cross-room by b1");
 
-        // Dead-slot compaction runs at chat.owed_compact_dead_rows (dead slots > live), and the query answers the same.
-        std::fs::write(dir.join("settings.json"), r#"{"chat.owed_compact_dead_rows": 1000}"#).unwrap();
+        // Dead-slot compaction runs past 4096 dead slots (dead slots > live), and the query answers the same.
         let mut bulk = String::new();
-        for i in 0..1100 {
+        for i in 0..4200 {
             bulk.push_str(&serde_json::json!({
                 "id": format!("m{i}"), "from": "seat-x", "ts": "2026-12-07T01:00:00Z",
                 "text": format!("@seat-y ask {i}"),

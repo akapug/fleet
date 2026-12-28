@@ -3,7 +3,7 @@ mod autopilot;
 pub(crate) mod dial;
 mod outcome;
 
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{AppendProbe, FileStamp, ProbeMatch};
 pub use autopilot::{FrictionSeams, NativeTaskOp, RoomPoster};
 pub use dial::read_dial;
 
@@ -14,8 +14,8 @@ const FIRST_FLOOR_S: f64 = 30.0;
 pub const DEFAULT_PASS_EVERY_S: f64 = 900.0;
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -23,8 +23,40 @@ use std::sync::{Arc, Mutex, OnceLock};
 const FRICTION_CACHE_MAX: usize = 64;
 /// Only persist on-disk checkpoints for friction files at least this large (avoids tiny test churn).
 const FRICTION_CKPT_MIN_BYTES: u64 = 64 << 10;
-const FRICTION_CKPT_STAMP: &str = "fleetd-hooks/friction-fold/v2";
-pub(super) const FRICTION_FOLD_VERSION: u8 = 3;
+const FRICTION_CKPT_STAMP: &str = "fleetd-hooks/friction-fold/v3";
+pub(super) const FRICTION_FOLD_VERSION: u8 = 4;
+pub(crate) const FRICTION_TAIL_MAX_BYTES: usize = 8 << 20;
+const INDEX_CKPT_WRITE_EVERY_S: f64 = 300.0;
+
+/// Record a stop-reply refusal (`holds`) or outcome (`acted` = right, `dismissed` = wrong) under its trigger id.
+fn record_stop_reply_trigger(
+    triggers: &mut BTreeMap<String, [i64; 3]>,
+    row: &Value,
+    guard: &str,
+    refusal_rung: Option<&str>,
+) {
+    if guard != "stop-guard" {
+        return;
+    }
+    let cell_trigger = row
+        .pointer("/facts/cell")
+        .and_then(Value::as_str)
+        .and_then(|c| c.strip_prefix("stop-reply:"))
+        .filter(|s| !s.is_empty());
+    if refusal_rung == Some("stop-reply") {
+        let trig = cell_trigger.unwrap_or("(unattributed)");
+        triggers.entry(trig.to_owned()).or_default()[0] += 1;
+        return;
+    }
+    if refusal_rung.is_none() && row.get("kind").and_then(Value::as_str) == Some("outcome") {
+        let Some(trig) = cell_trigger else { return };
+        match row.pointer("/facts/outcome").and_then(Value::as_str) {
+            Some("acted") => triggers.entry(trig.to_owned()).or_default()[1] += 1,
+            Some("dismissed") => triggers.entry(trig.to_owned()).or_default()[2] += 1,
+            _ => {}
+        }
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct CensusAgg {
@@ -35,6 +67,8 @@ struct CensusAgg {
     shapes: BTreeMap<String, i64>,
     shapes_by_rung: BTreeMap<String, BTreeMap<String, i64>>,
     per_check: BTreeMap<String, BTreeMap<String, i64>>,
+    #[serde(default)]
+    stop_reply_triggers: BTreeMap<String, [i64; 3]>,
     by_guard: BTreeMap<String, BTreeMap<String, i64>>,
     by_env: BTreeMap<String, i64>,
     bypass_total: i64,
@@ -76,6 +110,7 @@ impl CensusAgg {
                 let seat = label(row);
                 *self.guards.entry(guard.to_owned()).or_default().entry(seat.clone()).or_default() += 1;
                 let rung = rung_of(guard, row.get("reason").and_then(Value::as_str));
+                record_stop_reply_trigger(&mut self.stop_reply_triggers, row, guard, Some(rung.as_str()));
                 let reason = row.get("reason").and_then(Value::as_str).unwrap_or_default();
                 if guard == "argv-guard"
                     && (reason.starts_with("PreToolUse:Bash:") || reason.starts_with("PreToolUse:Monitor:"))
@@ -115,7 +150,43 @@ impl CensusAgg {
                 }
                 self.total += 1;
             }
+            None => record_stop_reply_trigger(&mut self.stop_reply_triggers, row, guard, None),
             _ => {}
+        }
+    }
+
+    fn merge(&mut self, other: &CensusAgg) {
+        self.total += other.total;
+        for (dst, src) in self.passes.iter_mut().zip(other.passes) {
+            *dst += src;
+        }
+        let add1 = |dst: &mut BTreeMap<String, i64>, src: &BTreeMap<String, i64>| {
+            for (k, &n) in src { *dst.entry(k.clone()).or_default() += n; }
+        };
+        let add2 = |dst: &mut BTreeMap<String, BTreeMap<String, i64>>, src: &BTreeMap<String, BTreeMap<String, i64>>| {
+            for (k, inner) in src { add1(dst.entry(k.clone()).or_default(), inner); }
+        };
+        add2(&mut self.guards, &other.guards);
+        for (g, seats) in &other.per_rung { add2(self.per_rung.entry(g.clone()).or_default(), seats); }
+        add1(&mut self.shapes, &other.shapes);
+        add2(&mut self.shapes_by_rung, &other.shapes_by_rung);
+        add2(&mut self.per_check, &other.per_check);
+        for (trig, counts) in &other.stop_reply_triggers {
+            let dst = self.stop_reply_triggers.entry(trig.clone()).or_default();
+            for (d, s) in dst.iter_mut().zip(counts) { *d += *s; }
+        }
+        add2(&mut self.by_guard, &other.by_guard);
+        add1(&mut self.by_env, &other.by_env);
+        self.bypass_total += other.bypass_total;
+        self.mismatched += other.mismatched;
+        add2(&mut self.by_gate, &other.by_gate);
+        add1(&mut self.by_declared, &other.by_declared);
+        self.declared_total += other.declared_total;
+        for (g, whys) in &other.whys {
+            let dst = self.whys.entry(g.clone()).or_default();
+            for (raw, &at) in whys {
+                dst.entry(raw.clone()).and_modify(|prev| *prev = prev.max(at)).or_insert(at);
+            }
         }
     }
 
@@ -126,6 +197,7 @@ impl CensusAgg {
                 .sum()
         };
         let map1 = |m: &BTreeMap<String, i64>| -> usize { m.keys().map(|k| k.len() + 40).sum() };
+        let trig_b: usize = self.stop_reply_triggers.keys().map(|k| k.len() + 56).sum();
         let whys_b: usize = self
             .whys
             .iter()
@@ -137,6 +209,7 @@ impl CensusAgg {
             + map1(&self.shapes)
             + map2(&self.shapes_by_rung)
             + map2(&self.per_check)
+            + trig_b
             + map2(&self.by_guard)
             + map1(&self.by_env)
             + map2(&self.by_gate)
@@ -145,31 +218,7 @@ impl CensusAgg {
     }
 }
 
-/// Prefix/suffix bytes verified before trusting an incremental cursor on a growing friction file.
-const CURSOR_PROBE_BYTES: usize = 64;
-
-mod stamp_serde {
-    use fleetd_infra::filecache::FileStamp;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(s: &FileStamp, ser: S) -> Result<S::Ok, S::Error> {
-        (s.dev, s.ino, s.len, s.mtime, s.mtime_nsec, s.ctime, s.ctime_nsec).serialize(ser)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<FileStamp, D::Error> {
-        let (dev, ino, len, mtime, mtime_nsec, ctime, ctime_nsec) = Deserialize::deserialize(de)?;
-        Ok(FileStamp { dev, ino, len, mtime, mtime_nsec, ctime, ctime_nsec })
-    }
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct FileCursor {
-    #[serde(with = "stamp_serde")]
-    stamp: FileStamp,
-    read_to: u64,
-    head_probe: Vec<u8>,
-    tail_probe: Vec<u8>,
-}
+type FileCursor = AppendProbe;
 
 fn ckpt_path(path: &Path, kind: &str) -> Option<PathBuf> {
     let dir = path.parent()?;
@@ -191,65 +240,131 @@ fn save_ckpt<T: Serialize>(path: &Path, kind: &str, cursor: &FileCursor, value: 
     }
     let Some(dst) = ckpt_path(path, kind) else { return };
     let Ok(payload) = serde_json::to_vec(value) else { return };
-    let s = cursor.stamp;
     let cur = fleetd_infra::checkpoint::Cursor {
         path: path.to_string_lossy().into_owned(),
-        identity: vec![s.dev as i64, s.ino as i64, s.len as i64, s.mtime, s.mtime_nsec, s.ctime, s.ctime_nsec],
+        identity: cursor.stamp.identity(),
         offset: cursor.read_to,
         sha256: None,
     };
     let _ = fleetd_infra::checkpoint::save(&dst, FRICTION_CKPT_STAMP, &[cur], &payload);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CursorMatch {
-    Unchanged,
-    Append,
-    Reset,
-}
-
 fn open_regular_stamped(path: &Path) -> std::io::Result<Option<(std::fs::File, FileStamp)>> {
-    Ok(fleetd_infra::fs::open_regular(path)?.map(|(file, meta)| (file, fleetd_infra::filecache::meta_stamp(&meta).0)))
+    Ok(fleetd_infra::fs::open_regular(path)?.map(|(file, meta)| (file, FileStamp::from_meta(&meta))))
 }
 
-fn read_cursor_probes(file: &mut std::fs::File, read_to: u64) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
-    let n = (read_to as usize).min(CURSOR_PROBE_BYTES);
-    if n == 0 {
-        return Ok((Vec::new(), Vec::new()));
+type CkptCadenceMap = Mutex<HashMap<PathBuf, (f64, u64)>>;
+
+fn save_ckpt_due(cadence: Option<&CkptCadenceMap>, path: &Path, read_to: u64, every_s: f64) -> bool {
+    let Some(map) = cadence else { return true };
+    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+    let Ok(mut held) = map.lock() else { return false };
+    if let Some(&(at, prev_off)) = held.get(path) {
+        if prev_off == read_to || now - at < every_s {
+            return false;
+        }
     }
-    let mut head = vec![0u8; n];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut head)?;
-    if read_to <= CURSOR_PROBE_BYTES as u64 {
-        return Ok((head.clone(), head));
-    }
-    let mut tail = vec![0u8; n];
-    file.seek(SeekFrom::Start(read_to - n as u64))?;
-    file.read_exact(&mut tail)?;
-    Ok((head, tail))
+    held.insert(path.to_path_buf(), (now, read_to));
+    true
 }
 
-fn match_cursor(file: &mut std::fs::File, cur: &FileCursor, post_stamp: FileStamp) -> CursorMatch {
-    if cur.read_to == 0 || cur.stamp.dev != post_stamp.dev || cur.stamp.ino != post_stamp.ino {
-        return CursorMatch::Reset;
-    }
-    if post_stamp.len < cur.read_to {
-        return CursorMatch::Reset;
-    }
-    if post_stamp.len == cur.read_to && post_stamp != cur.stamp {
-        return CursorMatch::Reset;
-    }
-    let ok = read_cursor_probes(file, cur.read_to)
+/// Shared settled-cache + checkpoint + incremental-append driver for friction generation folds.
+#[allow(clippy::too_many_arguments)]
+fn fold_generation_cached<T>(
+    cache: &Mutex<Vec<Arc<T>>>,
+    path: &Path,
+    kind: &str,
+    save_cadence: Option<(&CkptCadenceMap, f64)>,
+    same_key: impl Fn(&T) -> bool,
+    same_pair: impl Fn(&T, &T) -> bool,
+    load_filter: impl Fn(&mut T) -> bool,
+    cursor_of: impl Fn(&T) -> &AppendProbe,
+    cursor_mut: impl Fn(&mut T) -> &mut AppendProbe,
+    fresh: impl Fn() -> T,
+    mut try_fast_hit: impl FnMut(&T, Option<&mut std::fs::File>) -> std::io::Result<bool>,
+    scan_lines: impl FnOnce(&mut std::fs::File, u64, &mut T) -> std::io::Result<()>,
+) -> std::io::Result<Option<Arc<T>>>
+where
+    T: Clone + Serialize + serde::de::DeserializeOwned,
+{
+    let (pre_stamp, pre_settled) = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
+            (Some(stamp), settled)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut held) = cache.lock() { held.retain(|e| !same_key(e)); }
+            return Ok(None);
+        }
+        _ => (None, false),
+    };
+    let mut from_ckpt = false;
+    let existing = cache
+        .lock()
         .ok()
-        .is_some_and(|(h, t)| h == cur.head_probe && t == cur.tail_probe);
-    if !ok {
-        return CursorMatch::Reset;
+        .and_then(|mut held| {
+            let pos = held.iter().position(|e| same_key(e))?;
+            fleetd_infra::filecache::touch(&mut held, pos);
+            Some(Arc::clone(held.last()?))
+        })
+        .or_else(|| {
+            let mut loaded: T = load_ckpt(path, kind)?;
+            if !load_filter(&mut loaded) {
+                return None;
+            }
+            from_ckpt = true;
+            Some(Arc::new(loaded))
+        });
+    let promote = |cached: &Arc<T>| {
+        if from_ckpt {
+            if let Ok(mut held) = cache.lock() {
+                fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(cached), |a, b| same_pair(a, b));
+            }
+        }
+    };
+    if let (Some(stamp), true, Some(cached)) = (pre_stamp, pre_settled, existing.as_ref()) {
+        if cursor_of(cached).stamp == stamp && try_fast_hit(cached, None)? {
+            promote(cached);
+            return Ok(Some(Arc::clone(cached)));
+        }
     }
-    if post_stamp.len == cur.read_to {
-        CursorMatch::Unchanged
-    } else {
-        CursorMatch::Append
+    let Some((mut file, post_stamp)) = open_regular_stamped(path)? else {
+        if let Ok(mut held) = cache.lock() { held.retain(|e| !same_key(e)); }
+        return Ok(None);
+    };
+    let (mut entry, start_off) = match existing.as_ref() {
+        Some(cached) => match cursor_of(cached).match_file(&mut file, post_stamp) {
+            ProbeMatch::Unchanged => {
+                let _ = try_fast_hit(cached, Some(&mut file))?;
+                promote(cached);
+                return Ok(Some(Arc::clone(cached)));
+            }
+            ProbeMatch::Append => ((**cached).clone(), cursor_of(cached).read_to),
+            ProbeMatch::Reset => (fresh(), 0),
+        },
+        None => (fresh(), 0),
+    };
+    file.seek(SeekFrom::Start(start_off))?;
+    scan_lines(&mut file, start_off, &mut entry)?;
+    let read_to = cursor_of(&entry).read_to;
+    *cursor_mut(&mut entry) = AppendProbe::capture(&mut file, post_stamp, read_to)?;
+    let _ = try_fast_hit(&entry, Some(&mut file))?;
+    if post_stamp.len >= fleetd_infra::fs::COLD_FADVISE_BYTES && read_to > start_off {
+        if start_off == 0 {
+            fleetd_infra::fs::fadvise_dontneed(&file);
+        } else {
+            fleetd_infra::fs::fadvise_dontneed_range(&file, start_off, read_to - start_off);
+        }
     }
+    let (cad_map, cad_s) = save_cadence.map_or((None, 0.0), |(m, s)| (Some(m), s));
+    if read_to >= FRICTION_CKPT_MIN_BYTES && save_ckpt_due(cad_map, path, read_to, cad_s) {
+        save_ckpt(path, kind, cursor_of(&entry), &entry);
+    }
+    let arc = Arc::new(entry);
+    if let Ok(mut held) = cache.lock() {
+        fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(&arc), |a, b| same_pair(a, b));
+    }
+    Ok(Some(arc))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -316,9 +431,36 @@ struct CachedCostFile {
     hours: BTreeMap<i64, CachedCostHour>,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct CachedIndexFile {
+    path: PathBuf,
+    cursor: FileCursor,
+    /// Guard -> reason -> unix-second timestamps of every row carrying guard, reason, and ts.
+    entries: BTreeMap<String, BTreeMap<String, Vec<i64>>>,
+    /// Seat -> guard -> reason -> timestamps of refusal rows (excluding NON_REFUSAL_KINDS).
+    refusals: BTreeMap<String, BTreeMap<String, BTreeMap<String, Vec<i64>>>>,
+}
+
+impl CachedIndexFile {
+    fn approx_bytes(&self) -> usize {
+        let map_b = |m: &BTreeMap<String, BTreeMap<String, Vec<i64>>>| -> usize {
+            m.iter().map(|(g, rs)| {
+                g.len() + 48 + rs.iter().map(|(r, ats)| {
+                    std::mem::size_of::<(String, Vec<i64>)>() + 24 + r.len() + ats.capacity() * std::mem::size_of::<i64>()
+                }).sum::<usize>()
+            }).sum()
+        };
+        self.path.as_os_str().len()
+            + map_b(&self.entries)
+            + self.refusals.iter().map(|(s, m)| s.len() + 48 + map_b(m)).sum::<usize>()
+    }
+}
+
 static CENSUS_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedCensusFile>>>> = OnceLock::new();
 static BREAKS_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedBreaksFile>>>> = OnceLock::new();
 static COST_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedCostFile>>>> = OnceLock::new();
+static INDEX_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedIndexFile>>>> = OnceLock::new();
+static INDEX_CKPT_CADENCE: OnceLock<CkptCadenceMap> = OnceLock::new();
 
 fn census_cache() -> &'static Mutex<Vec<Arc<CachedCensusFile>>> {
     CENSUS_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
@@ -330,6 +472,127 @@ fn breaks_cache() -> &'static Mutex<Vec<Arc<CachedBreaksFile>>> {
 
 fn cost_cache() -> &'static Mutex<Vec<Arc<CachedCostFile>>> {
     COST_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn index_cache() -> &'static Mutex<Vec<Arc<CachedIndexFile>>> {
+    INDEX_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn index_ckpt_cadence() -> &'static CkptCadenceMap {
+    INDEX_CKPT_CADENCE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_index_file(path: &Path, max_bytes: usize) -> Result<Option<Arc<CachedIndexFile>>, String> {
+    load_index_file_into(index_cache(), path, max_bytes)
+}
+
+fn load_index_file_into(cache: &Mutex<Vec<Arc<CachedIndexFile>>>, path: &Path, max_bytes: usize) -> Result<Option<Arc<CachedIndexFile>>, String> {
+    let loaded = fold_generation_cached(
+        cache,
+        path,
+        "index",
+        Some((index_ckpt_cadence(), INDEX_CKPT_WRITE_EVERY_S)),
+        |e| e.path == path,
+        |a, b| a.path == b.path,
+        |loaded| { loaded.path = path.to_path_buf(); true },
+        |e| &e.cursor,
+        |e| &mut e.cursor,
+        || CachedIndexFile { path: path.to_path_buf(), ..CachedIndexFile::default() },
+        |_, _| Ok(true),
+        |file, start_off, entry| {
+            fleetd_infra::lines::Lines::new(&*file, start_off).for_each(|line| {
+                if !line.terminated { return; }
+                entry.cursor.read_to = line.at.saturating_add(line.len);
+                if line.over_long { return; }
+                let raw = line.bytes().strip_suffix(b"\r").unwrap_or(line.bytes());
+                let Ok(row) = fleetd_infra::json::decode::<Value>(raw) else { return };
+                let (Some(g), Some(r)) = (row.get("guard").and_then(Value::as_str), row.get("reason").and_then(Value::as_str)) else { return };
+                let Some(at) = row.get("ts").and_then(Value::as_str).and_then(fleetd_infra::time::strict_ts_epoch).map(|e| e as i64) else { return };
+                entry.entries.entry(g.to_owned()).or_default().entry(r.to_owned()).or_default().push(at);
+                let counted = row.get("kind").and_then(Value::as_str).is_none_or(|k| !NON_REFUSAL_KINDS.contains(&k));
+                if let Some(seat) = row.get("seat").and_then(Value::as_str).filter(|_| counted) {
+                    entry.refusals.entry(seat.to_owned()).or_default().entry(g.to_owned()).or_default().entry(r.to_owned()).or_default().push(at);
+                }
+            }).map(|_| ())
+        },
+    ).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Ok(mut held) = cache.lock() {
+        let mut total: usize = held.iter().map(|e| e.approx_bytes()).sum();
+        while total > max_bytes && !held.is_empty() {
+            let evicted = held.remove(0);
+            total = total.saturating_sub(evicted.approx_bytes());
+        }
+    }
+    Ok(loaded)
+}
+
+fn in_window(ats: &[i64], since: f64, now: f64) -> i64 {
+    ats.iter().filter(|&&at| since <= at as f64 && at as f64 <= now).count() as i64
+}
+
+fn index_generations(global_dir: &Path, since: f64, now: f64, retain_days: i64) -> Vec<PathBuf> {
+    let base = global_dir.join(".state").join("friction.jsonl");
+    let days = ((now - since).max(0.0) / 86_400.0).ceil() as i64;
+    read_generations(&base, days, now, retain_days)
+}
+
+pub(crate) fn count_friction_passes(global_dir: &Path, guard: &str, reason: &str, window_s: i64, now: f64, retain_days: i64, max_bytes: usize) -> Result<i64, String> {
+    let since = now - window_s.max(0) as f64;
+    let mut total = 0;
+    for path in index_generations(global_dir, since, now, retain_days) {
+        if let Some(entry) = load_index_file(&path, max_bytes)? {
+            total += entry.entries.get(guard).and_then(|m| m.get(reason)).map_or(0, |ats| in_window(ats, since, now));
+        }
+    }
+    Ok(total)
+}
+
+/// The refusals `seat` met in `since..=now`, by guard and then by check (the reason's last part). A skipped rung (`prefix`) is no refusal.
+pub(crate) fn refusals_by_guard(global_dir: &Path, seat: &str, prefix: &str, since: f64, now: f64, retain_days: i64, max_bytes: usize) -> Result<BTreeMap<String, BTreeMap<String, i64>>, String> {
+    let mut out: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    for path in index_generations(global_dir, since, now, retain_days) {
+        let Some(entry) = load_index_file(&path, max_bytes)? else { continue };
+        let Some(guards) = entry.refusals.get(seat) else { continue };
+        for (guard, reasons) in guards {
+            for (reason, ats) in reasons.iter().filter(|(r, _)| prefix.is_empty() || !r.starts_with(prefix)) {
+                let n = in_window(ats, since, now);
+                if n > 0 {
+                    let check = canonical_stop_rung(guard, reason.rsplit(':').next().unwrap_or_default()).to_owned();
+                    *out.entry(guard.clone()).or_default().entry(check).or_default() += n;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) fn index_ckpt_path(path: &Path) -> Option<PathBuf> {
+    ckpt_path(path, "index")
+}
+
+#[cfg(test)]
+pub(crate) fn evict_index_paths(paths: &[&Path]) {
+    if let Ok(mut held) = index_cache().lock() {
+        held.retain(|e| !paths.iter().any(|p| e.path == *p));
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestIndexCache(Mutex<Vec<Arc<CachedIndexFile>>>);
+
+#[cfg(test)]
+impl TestIndexCache {
+    pub(crate) fn count(&self, path: &Path, guard: &str, reason: &str, since: f64, now: f64, max_bytes: usize) -> Result<i64, String> {
+        Ok(load_index_file_into(&self.0, path, max_bytes)?.and_then(|e| e.entries.get(guard)?.get(reason).map(|ats| in_window(ats, since, now))).unwrap_or(0))
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.approx_bytes()).sum()
+    }
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.path.clone()).collect()
+    }
 }
 
 /// Heap census for the friction generation-file caches (`fleet friction`, `breaks`, `cost`).
@@ -377,6 +640,12 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
                     .sum();
                 r.entries(held.len()).bytes(bytes)
             }),
+        fleetd_infra::heap::Reading::new("hooks.friction.index_cache", "INDEX_FILE_CACHE", "capped")
+            .bound(FRICTION_CACHE_MAX)
+            .read(index_cache(), |r, held| {
+                let bytes: u64 = held.iter().map(|e| e.approx_bytes() as u64).sum();
+                r.entries(held.len()).bytes(bytes)
+            }),
         autopilot::heap_reading(),
     ]
 }
@@ -385,31 +654,13 @@ fn hour_bucket(at: f64) -> i64 {
     (at.floor() as i64).div_euclid(3_600)
 }
 
-fn apply_cached_census(
-    cached: &CachedCensusFile,
+fn for_each_straddling_line(
     path: &Path,
+    expected_stamp: FileStamp,
     open_file: Option<&mut std::fs::File>,
-    census: &mut Census,
+    straddling: &[(i64, u64, u64)],
+    mut on_row: impl FnMut(i64, &Value),
 ) -> std::io::Result<bool> {
-    let mut straddling: Vec<(i64, u64, u64)> = Vec::new();
-    for (&hr, slot) in &cached.hours {
-        if slot.max_ts < census.since || slot.min_ts > census.until {
-            continue;
-        }
-        if slot.min_ts >= census.since && slot.max_ts <= census.until {
-            continue;
-        }
-        straddling.push((hr, slot.first_off, slot.last_end_off));
-    }
-    if straddling.is_empty() {
-        census.invalid += cached.invalid;
-        for slot in cached.hours.values() {
-            if slot.min_ts >= census.since && slot.max_ts <= census.until {
-                census.merge_agg(&slot.agg);
-            }
-        }
-        return Ok(true);
-    }
     let mut reopened;
     let file = match open_file {
         Some(f) => f,
@@ -419,347 +670,222 @@ fn apply_cached_census(
             if !meta.is_file() {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
             }
-            if fleetd_infra::filecache::meta_stamp(&meta).0 != cached.cursor.stamp {
+            if fleetd_infra::filecache::meta_stamp(&meta).0 != expected_stamp {
                 return Ok(false);
             }
             &mut reopened
         }
     };
-    census.invalid += cached.invalid;
-    for slot in cached.hours.values() {
-        if slot.min_ts >= census.since && slot.max_ts <= census.until {
-            census.merge_agg(&slot.agg);
-        }
-    }
-    for (hr, first_off, last_end_off) in straddling {
+    for &(hr, first_off, last_end_off) in straddling {
         file.seek(SeekFrom::Start(first_off))?;
         let mut lines = fleetd_infra::lines::Lines::new(&*file, first_off);
         while let Some(line) = lines.next_line()? {
-            if line.at >= last_end_off {
-                break;
-            }
-            if line.over_long {
-                continue;
-            }
+            if line.at >= last_end_off { break; }
+            if line.over_long { continue; }
             let raw = line.bytes();
             let stripped = raw.strip_suffix(b"\r").unwrap_or(raw);
-            let Ok(row) = fleetd_infra::json::decode::<Value>(stripped) else {
-                continue;
-            };
-            if excluded(&row, &census.excluded) {
-                continue;
-            }
-            let at = row.get("ts").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc);
-            let guard = token_of(row.get("guard"));
-            if row.get("kind").and_then(Value::as_str) != Some(DECLARED) && (guard.is_empty() || at.is_none()) {
-                continue;
-            }
-            if let Some(at_f64) = at.map(UtcTimestamp::as_unix_f64) {
-                if hour_bucket(at_f64) == hr && (census.since..=census.until).contains(&at_f64) {
-                    census.record_valid_row(&row, at_f64, &guard);
-                }
+            if let Ok(row) = fleetd_infra::json::decode::<Value>(stripped) {
+                on_row(hr, &row);
             }
         }
     }
     Ok(true)
 }
 
-fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
-    let (pre_stamp, pre_settled) = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-            (Some(stamp), settled)
+fn apply_cached_census(
+    cached: &CachedCensusFile,
+    path: &Path,
+    open_file: Option<&mut std::fs::File>,
+    census: &mut Census,
+) -> std::io::Result<bool> {
+    let straddling: Vec<(i64, u64, u64)> = cached.hours.iter()
+        .filter(|(_, s)| s.max_ts >= census.since && s.min_ts <= census.until && !(s.min_ts >= census.since && s.max_ts <= census.until))
+        .map(|(&hr, s)| (hr, s.first_off, s.last_end_off))
+        .collect();
+    let merge_whole = |census: &mut Census| {
+        census.invalid += cached.invalid;
+        for slot in cached.hours.values() {
+            if slot.min_ts >= census.since && slot.max_ts <= census.until {
+                census.agg.merge(&slot.agg);
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        _ => (None, false),
     };
-    let mut from_ckpt = false;
-    let existing = census_cache()
-        .lock()
-        .ok()
-        .and_then(|mut held| {
-            let pos = held
-                .iter()
-                .position(|e| e.path == path && e.prefix == census.prefix && e.excluded == census.excluded)?;
-            fleetd_infra::filecache::touch(&mut held, pos);
-            Some(Arc::clone(held.last()?))
-        })
-        .or_else(|| {
-            let mut loaded: CachedCensusFile = load_ckpt(path, "census")?;
-            if loaded.version != FRICTION_FOLD_VERSION
-                || loaded.prefix != census.prefix
-                || loaded.excluded != census.excluded
-            {
-                return None;
-            }
-            loaded.path = path.to_path_buf();
-            from_ckpt = true;
-            Some(Arc::new(loaded))
-        });
-    if let (Some(stamp), true, Some(cached)) = (pre_stamp, pre_settled, existing.as_ref()) {
-        if cached.cursor.stamp == stamp && apply_cached_census(cached, path, None, census)? {
-            if from_ckpt {
-                if let Ok(mut held) = census_cache().lock() {
-                    fleetd_infra::filecache::hold_newest(
-                        &mut held,
-                        FRICTION_CACHE_MAX,
-                        Arc::clone(cached),
-                        |a, b| a.path == b.path && a.prefix == b.prefix && a.excluded == b.excluded,
-                    );
-                }
-            }
-            return Ok(());
-        }
+    if straddling.is_empty() {
+        merge_whole(census);
+        return Ok(true);
     }
-
-    let Some((mut file, post_stamp)) = open_regular_stamped(path)? else {
-        return Ok(());
-    };
-    let (mut entry, start_off) = match existing.as_ref() {
-        Some(cached) => match match_cursor(&mut file, &cached.cursor, post_stamp) {
-            CursorMatch::Unchanged => {
-                let _ = apply_cached_census(cached, path, Some(&mut file), census)?;
-                if from_ckpt {
-                    if let Ok(mut held) = census_cache().lock() {
-                        fleetd_infra::filecache::hold_newest(
-                            &mut held,
-                            FRICTION_CACHE_MAX,
-                            Arc::clone(cached),
-                            |a, b| a.path == b.path && a.prefix == b.prefix && a.excluded == b.excluded,
-                        );
-                    }
-                }
-                return Ok(());
-            }
-            CursorMatch::Append => {
-                let off = cached.cursor.read_to;
-                ((**cached).clone(), off)
-            }
-            CursorMatch::Reset => (
-                CachedCensusFile {
-                    version: FRICTION_FOLD_VERSION,
-                    path: path.to_path_buf(),
-                    prefix: census.prefix.clone(),
-                    excluded: census.excluded.clone(),
-                    cursor: FileCursor::default(),
-                    invalid: 0,
-                    hours: BTreeMap::new(),
-                },
-                0,
-            ),
-        },
-        None => (
-            CachedCensusFile {
-                version: FRICTION_FOLD_VERSION,
-                path: path.to_path_buf(),
-                prefix: census.prefix.clone(),
-                excluded: census.excluded.clone(),
-                cursor: FileCursor::default(),
-                invalid: 0,
-                hours: BTreeMap::new(),
-            },
-            0,
-        ),
-    };
-    file.seek(SeekFrom::Start(start_off))?;
-    let mut extra_invalid = 0_i64;
-    let mut extra_rows: Vec<(Value, f64, String)> = Vec::new();
-    let res = fleetd_infra::lines::Lines::new(&file, start_off).for_each(|line| {
-        let end_off = line.at.saturating_add(line.len);
-        if line.terminated {
-            entry.cursor.read_to = end_off;
-        }
-        if line.over_long {
-            return;
-        }
-        let raw = line.bytes();
-        let stripped = raw.strip_suffix(b"\r").unwrap_or(raw);
-        let Ok(row) = fleetd_infra::json::decode::<Value>(stripped) else {
-            return;
-        };
-        if excluded(&row, &census.excluded) {
-            return;
-        }
+    let mut matched = Vec::new();
+    if !for_each_straddling_line(path, cached.cursor.stamp, open_file, &straddling, |hr, row| {
+        if excluded(row, &census.excluded) { return; }
         let at = row.get("ts").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc);
         let guard = token_of(row.get("guard"));
-        if row.get("kind").and_then(Value::as_str) != Some(DECLARED) && (guard.is_empty() || at.is_none()) {
-            if line.terminated {
-                entry.invalid += 1;
-            } else {
-                extra_invalid += 1;
+        if row.get("kind").and_then(Value::as_str) != Some(DECLARED) && (guard.is_empty() || at.is_none()) { return; }
+        if let Some(at_f64) = at.map(UtcTimestamp::as_unix_f64) {
+            if hour_bucket(at_f64) == hr && (census.since..=census.until).contains(&at_f64) {
+                matched.push((row.clone(), at_f64, guard));
             }
-            return;
         }
-        let Some(at_f64) = at.map(UtcTimestamp::as_unix_f64) else {
-            return;
-        };
-        if !line.terminated {
-            if (census.since..=census.until).contains(&at_f64) {
-                extra_rows.push((row, at_f64, guard));
+    })? {
+        return Ok(false);
+    }
+    merge_whole(census);
+    for (row, at_f64, guard) in matched {
+        census.agg.record_row(&row, at_f64, &guard, &census.prefix);
+    }
+    Ok(true)
+}
+
+fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
+    let prefix = census.prefix.clone();
+    let excluded_list = census.excluded.clone();
+    let mut extra_invalid = 0_i64;
+    let mut extra_rows: Vec<(Value, f64, String)> = Vec::new();
+    let _ = fold_generation_cached(
+        census_cache(),
+        path,
+        "census",
+        None,
+        |e| e.path == path && e.prefix == prefix && e.excluded == excluded_list,
+        |a, b| a.path == b.path && a.prefix == b.prefix && a.excluded == b.excluded,
+        |loaded| {
+            if loaded.version != FRICTION_FOLD_VERSION || loaded.prefix != prefix || loaded.excluded != excluded_list {
+                return false;
             }
-            return;
-        }
-        let hr = hour_bucket(at_f64);
-        let slot = entry.hours.entry(hr).or_insert_with(|| CachedCensusHour {
-            min_ts: at_f64,
-            max_ts: at_f64,
-            first_off: line.at,
-            last_end_off: end_off,
-            agg: CensusAgg::default(),
-        });
-        slot.min_ts = slot.min_ts.min(at_f64);
-        slot.max_ts = slot.max_ts.max(at_f64);
-        slot.first_off = slot.first_off.min(line.at);
-        slot.last_end_off = slot.last_end_off.max(end_off);
-        slot.agg.record_row(&row, at_f64, &guard, &census.prefix);
-    });
-    res?;
-    let (head_probe, tail_probe) = read_cursor_probes(&mut file, entry.cursor.read_to)?;
-    entry.cursor.stamp = post_stamp;
-    entry.cursor.head_probe = head_probe;
-    entry.cursor.tail_probe = tail_probe;
-    let _ = apply_cached_census(&entry, path, Some(&mut file), census)?;
+            loaded.path = path.to_path_buf();
+            true
+        },
+        |e| &e.cursor,
+        |e| &mut e.cursor,
+        || CachedCensusFile {
+            version: FRICTION_FOLD_VERSION,
+            path: path.to_path_buf(),
+            prefix: prefix.clone(),
+            excluded: excluded_list.clone(),
+            cursor: FileCursor::default(),
+            invalid: 0,
+            hours: BTreeMap::new(),
+        },
+        |cached, open_file| apply_cached_census(cached, path, open_file, census),
+        |file, start_off, entry| {
+            fleetd_infra::lines::Lines::new(&*file, start_off).for_each(|line| {
+                let end_off = line.at.saturating_add(line.len);
+                if line.terminated {
+                    entry.cursor.read_to = end_off;
+                }
+                if line.over_long {
+                    return;
+                }
+                let raw = line.bytes();
+                let stripped = raw.strip_suffix(b"\r").unwrap_or(raw);
+                let Ok(row) = fleetd_infra::json::decode::<Value>(stripped) else {
+                    return;
+                };
+                if excluded(&row, &excluded_list) {
+                    return;
+                }
+                let at = row.get("ts").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc);
+                let guard = token_of(row.get("guard"));
+                if row.get("kind").and_then(Value::as_str) != Some(DECLARED) && (guard.is_empty() || at.is_none()) {
+                    if line.terminated {
+                        entry.invalid += 1;
+                    } else {
+                        extra_invalid += 1;
+                    }
+                    return;
+                }
+                let Some(at_f64) = at.map(UtcTimestamp::as_unix_f64) else {
+                    return;
+                };
+                if !line.terminated {
+                    extra_rows.push((row, at_f64, guard));
+                    return;
+                }
+                let hr = hour_bucket(at_f64);
+                let slot = entry.hours.entry(hr).or_insert_with(|| CachedCensusHour {
+                    min_ts: at_f64,
+                    max_ts: at_f64,
+                    first_off: line.at,
+                    last_end_off: end_off,
+                    agg: CensusAgg::default(),
+                });
+                slot.min_ts = slot.min_ts.min(at_f64);
+                slot.max_ts = slot.max_ts.max(at_f64);
+                slot.first_off = slot.first_off.min(line.at);
+                slot.last_end_off = slot.last_end_off.max(end_off);
+                slot.agg.record_row(&row, at_f64, &guard, &prefix);
+            })
+            .map(|_| ())
+        },
+    )?;
     census.invalid += extra_invalid;
     for (row, at_f64, guard) in extra_rows {
-        census.record_valid_row(&row, at_f64, &guard);
-    }
-    if post_stamp.len >= fleetd_infra::fs::COLD_FADVISE_BYTES && start_off == 0 {
-        fleetd_infra::fs::fadvise_dontneed(&file);
-    }
-    save_ckpt(path, "census", &entry.cursor, &entry);
-    if let Ok(mut held) = census_cache().lock() {
-        fleetd_infra::filecache::hold_newest(
-            &mut held,
-            FRICTION_CACHE_MAX,
-            Arc::new(entry),
-            |a, b| a.path == b.path && a.prefix == b.prefix && a.excluded == b.excluded,
-        );
+        if (census.since..=census.until).contains(&at_f64) {
+            census.agg.record_row(&row, at_f64, &guard, &census.prefix);
+        }
     }
     Ok(())
 }
 
 fn load_breaks_file(path: &Path) -> std::io::Result<Option<Arc<CachedBreaksFile>>> {
-    let (pre_stamp, pre_settled) = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-            (Some(stamp), settled)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => (None, false),
-    };
-    let mut from_ckpt = false;
-    let existing = breaks_cache()
-        .lock()
-        .ok()
-        .and_then(|mut held| {
-            let pos = held.iter().position(|e| e.path == path)?;
-            fleetd_infra::filecache::touch(&mut held, pos);
-            Some(Arc::clone(held.last()?))
-        })
-        .or_else(|| {
-            let mut loaded: CachedBreaksFile = load_ckpt(path, "breaks")?;
+    fold_generation_cached(
+        breaks_cache(),
+        path,
+        "breaks",
+        None,
+        |e| e.path == path,
+        |a, b| a.path == b.path,
+        |loaded| {
             loaded.path = path.to_path_buf();
-            from_ckpt = true;
-            Some(Arc::new(loaded))
-        });
-    if let (Some(stamp), true, Some(cached)) = (pre_stamp, pre_settled, existing.as_ref()) {
-        if cached.cursor.stamp == stamp {
-            if from_ckpt {
-                if let Ok(mut held) = breaks_cache().lock() {
-                    fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(cached), |a, b| a.path == b.path);
-                }
-            }
-            return Ok(Some(Arc::clone(cached)));
-        }
-    }
-
-    let Some((mut file, post_stamp)) = open_regular_stamped(path)? else {
-        return Ok(None);
-    };
-    let (mut entry, start_off) = match existing.as_ref() {
-        Some(cached) => match match_cursor(&mut file, &cached.cursor, post_stamp) {
-            CursorMatch::Unchanged => {
-                if from_ckpt {
-                    if let Ok(mut held) = breaks_cache().lock() {
-                        fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(cached), |a, b| a.path == b.path);
-                    }
-                }
-                return Ok(Some(Arc::clone(cached)));
-            }
-            CursorMatch::Append => {
-                let off = cached.cursor.read_to;
-                ((**cached).clone(), off)
-            }
-            CursorMatch::Reset => (
-                CachedBreaksFile {
-                    path: path.to_path_buf(),
-                    cursor: FileCursor::default(),
-                    min_ts: None,
-                    events: Vec::new(),
-                },
-                0,
-            ),
+            true
         },
-        None => (
-            CachedBreaksFile {
-                path: path.to_path_buf(),
-                cursor: FileCursor::default(),
-                min_ts: None,
-                events: Vec::new(),
-            },
-            0,
-        ),
-    };
-    file.seek(SeekFrom::Start(start_off))?;
-    let res = fleetd_infra::lines::Lines::new(&file, start_off).for_each(|line| {
-        if !line.terminated {
-            return;
-        }
-        entry.cursor.read_to = line.at.saturating_add(line.len);
-        if line.over_long {
-            return;
-        }
-        let Ok(row) = fleetd_infra::json::decode::<Value>(line.bytes()) else {
-            return;
-        };
-        let at = row
-            .get("ts")
-            .and_then(Value::as_str)
-            .and_then(UtcTimestamp::parse_utc_seconds)
-            .map(UtcTimestamp::as_unix_f64);
-        if let Some(at) = at {
-            entry.min_ts = Some(entry.min_ts.map_or(at, |r| r.min(at)));
-        }
-        let kind = match row.get("kind").and_then(Value::as_str) {
-            Some("break") => BreakKind::Break,
-            Some("notice") => BreakKind::Notice,
-            Some("fix") => BreakKind::Fix,
-            _ => return,
-        };
-        let Some(at) = at else {
-            return;
-        };
-        entry.events.push(CachedBreakEvent {
-            kind,
-            ref_key: token_of(row.get("ref")),
-            id_key: token_of(row.get("id")),
-            at,
-        });
-    });
-    res?;
-    let (head_probe, tail_probe) = read_cursor_probes(&mut file, entry.cursor.read_to)?;
-    entry.cursor.stamp = post_stamp;
-    entry.cursor.head_probe = head_probe;
-    entry.cursor.tail_probe = tail_probe;
-    if post_stamp.len >= fleetd_infra::fs::COLD_FADVISE_BYTES && start_off == 0 {
-        fleetd_infra::fs::fadvise_dontneed(&file);
-    }
-    save_ckpt(path, "breaks", &entry.cursor, &entry);
-    let entry = Arc::new(entry);
-    if let Ok(mut held) = breaks_cache().lock() {
-        fleetd_infra::filecache::hold_newest(&mut held, FRICTION_CACHE_MAX, Arc::clone(&entry), |a, b| a.path == b.path);
-    }
-    Ok(Some(entry))
+        |e| &e.cursor,
+        |e| &mut e.cursor,
+        || CachedBreaksFile {
+            path: path.to_path_buf(),
+            cursor: FileCursor::default(),
+            min_ts: None,
+            events: Vec::new(),
+        },
+        |_, _| Ok(true),
+        |file, start_off, entry| {
+            fleetd_infra::lines::Lines::new(&*file, start_off).for_each(|line| {
+                if !line.terminated {
+                    return;
+                }
+                entry.cursor.read_to = line.at.saturating_add(line.len);
+                if line.over_long {
+                    return;
+                }
+                let Ok(row) = fleetd_infra::json::decode::<Value>(line.bytes()) else {
+                    return;
+                };
+                let at = row
+                    .get("ts")
+                    .and_then(Value::as_str)
+                    .and_then(UtcTimestamp::parse_utc_seconds)
+                    .map(UtcTimestamp::as_unix_f64);
+                if let Some(at) = at {
+                    entry.min_ts = Some(entry.min_ts.map_or(at, |r| r.min(at)));
+                }
+                let kind = match row.get("kind").and_then(Value::as_str) {
+                    Some("break") => BreakKind::Break,
+                    Some("notice") => BreakKind::Notice,
+                    Some("fix") => BreakKind::Fix,
+                    _ => return,
+                };
+                let Some(at) = at else {
+                    return;
+                };
+                entry.events.push(CachedBreakEvent {
+                    kind,
+                    ref_key: token_of(row.get("ref")),
+                    id_key: token_of(row.get("id")),
+                    at,
+                });
+            })
+            .map(|_| ())
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,17 +899,11 @@ fn apply_cached_cost(
     counts: &mut BTreeMap<String, i64>,
     invalid: &mut i64,
 ) -> std::io::Result<bool> {
-    let mut straddling: Vec<(i64, u64, u64)> = Vec::new();
-    for (&hr, slot) in &cached.hours {
-        if slot.max_ts < since || slot.min_ts > now {
-            continue;
-        }
-        if slot.min_ts >= since && slot.max_ts <= now {
-            continue;
-        }
-        straddling.push((hr, slot.first_off, slot.last_end_off));
-    }
-    if straddling.is_empty() {
+    let straddling: Vec<(i64, u64, u64)> = cached.hours.iter()
+        .filter(|(_, s)| s.max_ts >= since && s.min_ts <= now && !(s.min_ts >= since && s.max_ts <= now))
+        .map(|(&hr, s)| (hr, s.first_off, s.last_end_off))
+        .collect();
+    let merge_whole = |counts: &mut BTreeMap<String, i64>, invalid: &mut i64| {
         *invalid += cached.invalid;
         for slot in cached.hours.values() {
             if slot.min_ts >= since && slot.max_ts <= now {
@@ -792,62 +912,24 @@ fn apply_cached_cost(
                 }
             }
         }
+    };
+    if straddling.is_empty() {
+        merge_whole(counts, invalid);
         return Ok(true);
     }
-    let mut reopened;
-    let file = match open_file {
-        Some(f) => f,
-        None => {
-            reopened = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)?;
-            let meta = reopened.metadata()?;
-            if !meta.is_file() {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
-            }
-            if fleetd_infra::filecache::meta_stamp(&meta).0 != cached.cursor.stamp {
-                return Ok(false);
-            }
-            &mut reopened
+    let mut keys = Vec::new();
+    if !for_each_straddling_line(path, cached.cursor.stamp, open_file, &straddling, |hr, row| {
+        if row.get("kind").and_then(Value::as_str).is_some_and(|k| NON_REFUSAL_KINDS.contains(&k)) { return; }
+        let Some(at) = row.get("ts").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64) else { return };
+        if hour_bucket(at) == hr && since <= at && at <= now && !excluded(row, excluded_prefixes) {
+            keys.push(cost_key(row));
         }
-    };
-    *invalid += cached.invalid;
-    for slot in cached.hours.values() {
-        if slot.min_ts >= since && slot.max_ts <= now {
-            for (k, n) in &slot.counts {
-                *counts.entry(k.clone()).or_default() += *n;
-            }
-        }
+    })? {
+        return Ok(false);
     }
-    for (hr, first_off, last_end_off) in straddling {
-        file.seek(SeekFrom::Start(first_off))?;
-        let mut lines = fleetd_infra::lines::Lines::new(&*file, first_off);
-        while let Some(line) = lines.next_line()? {
-            if line.at >= last_end_off {
-                break;
-            }
-            if line.over_long {
-                continue;
-            }
-            let raw = line.bytes();
-            let stripped = raw.strip_suffix(b"\r").unwrap_or(raw);
-            let Ok(row) = fleetd_infra::json::decode::<Value>(stripped) else {
-                continue;
-            };
-            if row.get("kind").and_then(Value::as_str).is_some_and(|k| NON_REFUSAL_KINDS.contains(&k)) {
-                continue;
-            }
-            let Some(at) = row
-                .get("ts")
-                .and_then(Value::as_str)
-                .and_then(UtcTimestamp::parse_iso_utc)
-                .map(UtcTimestamp::as_unix_f64)
-            else {
-                continue;
-            };
-            if hour_bucket(at) == hr && since <= at && at <= now && !excluded(&row, excluded_prefixes) {
-                let key = cost_key(&row);
-                *counts.entry(key).or_default() += 1;
-            }
-        }
+    merge_whole(counts, invalid);
+    for key in keys {
+        *counts.entry(key).or_default() += 1;
     }
     Ok(true)
 }
@@ -860,176 +942,93 @@ fn fold_cost_file(
     counts: &mut BTreeMap<String, i64>,
     invalid: &mut i64,
 ) -> std::io::Result<()> {
-    let (pre_stamp, pre_settled) = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
-            (Some(stamp), settled)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        _ => (None, false),
-    };
-    let mut from_ckpt = false;
-    let existing = cost_cache()
-        .lock()
-        .ok()
-        .and_then(|mut held| {
-            let pos = held
-                .iter()
-                .position(|e| e.path == path && e.excluded == excluded_prefixes)?;
-            fleetd_infra::filecache::touch(&mut held, pos);
-            Some(Arc::clone(held.last()?))
-        })
-        .or_else(|| {
-            let mut loaded: CachedCostFile = load_ckpt(path, "cost")?;
-            if loaded.version != FRICTION_FOLD_VERSION || loaded.excluded != excluded_prefixes {
-                return None;
-            }
-            loaded.path = path.to_path_buf();
-            from_ckpt = true;
-            Some(Arc::new(loaded))
-        });
-    if let (Some(stamp), true, Some(cached)) = (pre_stamp, pre_settled, existing.as_ref()) {
-        if cached.cursor.stamp == stamp
-            && apply_cached_cost(cached, path, None, excluded_prefixes, since, now, counts, invalid)?
-        {
-            if from_ckpt {
-                if let Ok(mut held) = cost_cache().lock() {
-                    fleetd_infra::filecache::hold_newest(
-                        &mut held,
-                        FRICTION_CACHE_MAX,
-                        Arc::clone(cached),
-                        |a, b| a.path == b.path && a.excluded == b.excluded,
-                    );
-                }
-            }
-            return Ok(());
-        }
-    }
-
-    let Some((mut file, post_stamp)) = open_regular_stamped(path)? else {
-        return Ok(());
-    };
-    let (mut entry, start_off) = match existing.as_ref() {
-        Some(cached) => match match_cursor(&mut file, &cached.cursor, post_stamp) {
-            CursorMatch::Unchanged => {
-                let _ = apply_cached_cost(cached, path, Some(&mut file), excluded_prefixes, since, now, counts, invalid)?;
-                if from_ckpt {
-                    if let Ok(mut held) = cost_cache().lock() {
-                        fleetd_infra::filecache::hold_newest(
-                            &mut held,
-                            FRICTION_CACHE_MAX,
-                            Arc::clone(cached),
-                            |a, b| a.path == b.path && a.excluded == b.excluded,
-                        );
-                    }
-                }
-                return Ok(());
-            }
-            CursorMatch::Append => {
-                let off = cached.cursor.read_to;
-                ((**cached).clone(), off)
-            }
-            CursorMatch::Reset => (
-                CachedCostFile {
-                    version: FRICTION_FOLD_VERSION,
-                    path: path.to_path_buf(),
-                    excluded: excluded_prefixes.to_vec(),
-                    cursor: FileCursor::default(),
-                    invalid: 0,
-                    hours: BTreeMap::new(),
-                },
-                0,
-            ),
-        },
-        None => (
-            CachedCostFile {
-                version: FRICTION_FOLD_VERSION,
-                path: path.to_path_buf(),
-                excluded: excluded_prefixes.to_vec(),
-                cursor: FileCursor::default(),
-                invalid: 0,
-                hours: BTreeMap::new(),
-            },
-            0,
-        ),
-    };
-    file.seek(SeekFrom::Start(start_off))?;
     let mut extra_invalid = 0_i64;
     let mut extra_keys: Vec<String> = Vec::new();
-    let res = fleetd_infra::lines::Lines::new(&file, start_off).for_each(|line| {
-        let end_off = line.at.saturating_add(line.len);
-        if line.terminated {
-            entry.cursor.read_to = end_off;
-        }
-        if line.over_long {
-            return;
-        }
-        let raw = line.bytes();
-        let stripped = raw.strip_suffix(b"\r").unwrap_or(raw);
-        let Ok(row) = fleetd_infra::json::decode::<Value>(stripped) else {
-            return;
-        };
-        if row.get("kind").and_then(Value::as_str).is_some_and(|k| NON_REFUSAL_KINDS.contains(&k)) {
-            return;
-        }
-        let Some(at) = row
-            .get("ts")
-            .and_then(Value::as_str)
-            .and_then(UtcTimestamp::parse_iso_utc)
-            .map(UtcTimestamp::as_unix_f64)
-        else {
-            if line.terminated {
-                entry.invalid += 1;
-            } else {
-                extra_invalid += 1;
+    let _ = fold_generation_cached(
+        cost_cache(),
+        path,
+        "cost",
+        None,
+        |e| e.path == path && e.excluded == excluded_prefixes,
+        |a, b| a.path == b.path && a.excluded == b.excluded,
+        |loaded| {
+            if loaded.version != FRICTION_FOLD_VERSION || loaded.excluded != excluded_prefixes {
+                return false;
             }
-            return;
-        };
-        if excluded(&row, excluded_prefixes) {
-            return;
-        }
-        let key = cost_key(&row);
-        if !line.terminated {
-            if since <= at && at <= now {
-                extra_keys.push(key);
-            }
-            return;
-        }
-        let hr = hour_bucket(at);
-        let slot = entry.hours.entry(hr).or_insert_with(|| CachedCostHour {
-            min_ts: at,
-            max_ts: at,
-            first_off: line.at,
-            last_end_off: end_off,
-            counts: BTreeMap::new(),
-        });
-        slot.min_ts = slot.min_ts.min(at);
-        slot.max_ts = slot.max_ts.max(at);
-        slot.first_off = slot.first_off.min(line.at);
-        slot.last_end_off = slot.last_end_off.max(end_off);
-        *slot.counts.entry(key).or_default() += 1;
-    });
-    res?;
-    let (head_probe, tail_probe) = read_cursor_probes(&mut file, entry.cursor.read_to)?;
-    entry.cursor.stamp = post_stamp;
-    entry.cursor.head_probe = head_probe;
-    entry.cursor.tail_probe = tail_probe;
-    let _ = apply_cached_cost(&entry, path, Some(&mut file), excluded_prefixes, since, now, counts, invalid)?;
+            loaded.path = path.to_path_buf();
+            true
+        },
+        |e| &e.cursor,
+        |e| &mut e.cursor,
+        || CachedCostFile {
+            version: FRICTION_FOLD_VERSION,
+            path: path.to_path_buf(),
+            excluded: excluded_prefixes.to_vec(),
+            cursor: FileCursor::default(),
+            invalid: 0,
+            hours: BTreeMap::new(),
+        },
+        |cached, open_file| apply_cached_cost(cached, path, open_file, excluded_prefixes, since, now, counts, invalid),
+        |file, start_off, entry| {
+            fleetd_infra::lines::Lines::new(&*file, start_off).for_each(|line| {
+                let end_off = line.at.saturating_add(line.len);
+                if line.terminated {
+                    entry.cursor.read_to = end_off;
+                }
+                if line.over_long {
+                    return;
+                }
+                let raw = line.bytes();
+                let stripped = raw.strip_suffix(b"\r").unwrap_or(raw);
+                let Ok(row) = fleetd_infra::json::decode::<Value>(stripped) else {
+                    return;
+                };
+                if row.get("kind").and_then(Value::as_str).is_some_and(|k| NON_REFUSAL_KINDS.contains(&k)) {
+                    return;
+                }
+                let Some(at) = row
+                    .get("ts")
+                    .and_then(Value::as_str)
+                    .and_then(UtcTimestamp::parse_iso_utc)
+                    .map(UtcTimestamp::as_unix_f64)
+                else {
+                    if line.terminated {
+                        entry.invalid += 1;
+                    } else {
+                        extra_invalid += 1;
+                    }
+                    return;
+                };
+                if excluded(&row, excluded_prefixes) {
+                    return;
+                }
+                let key = cost_key(&row);
+                if !line.terminated {
+                    if since <= at && at <= now {
+                        extra_keys.push(key);
+                    }
+                    return;
+                }
+                let hr = hour_bucket(at);
+                let slot = entry.hours.entry(hr).or_insert_with(|| CachedCostHour {
+                    min_ts: at,
+                    max_ts: at,
+                    first_off: line.at,
+                    last_end_off: end_off,
+                    counts: BTreeMap::new(),
+                });
+                slot.min_ts = slot.min_ts.min(at);
+                slot.max_ts = slot.max_ts.max(at);
+                slot.first_off = slot.first_off.min(line.at);
+                slot.last_end_off = slot.last_end_off.max(end_off);
+                *slot.counts.entry(key).or_default() += 1;
+            })
+            .map(|_| ())
+        },
+    )?;
     *invalid += extra_invalid;
     for key in extra_keys {
         *counts.entry(key).or_default() += 1;
-    }
-    if post_stamp.len >= fleetd_infra::fs::COLD_FADVISE_BYTES && start_off == 0 {
-        fleetd_infra::fs::fadvise_dontneed(&file);
-    }
-    save_ckpt(path, "cost", &entry.cursor, &entry);
-    if let Ok(mut held) = cost_cache().lock() {
-        fleetd_infra::filecache::hold_newest(
-            &mut held,
-            FRICTION_CACHE_MAX,
-            Arc::new(entry),
-            |a, b| a.path == b.path && a.excluded == b.excluded,
-        );
     }
     Ok(())
 }
@@ -1059,6 +1058,8 @@ pub const USAGE: &str = "usage: fleet friction [--days N] [--seat] [--json]
        fleet friction record <guard> [--reason TOKEN]
        fleet friction cost [--days N] [--top N|--all] [--json]
        fleet friction outcome REFUSAL-ID wrong-guard|prevented-mistake --proof TASK-NUMBER
+       fleet friction outcome last|REFUSAL-ID wrong-guard --why TEXT
+       fleet friction outcome - wrong-tool --call CMD --said ANSWER --why TEXT
   Refusals per guard over the window (default 7 days), read from the friction ledger; --seat adds the per-seat split.
   Skipped-rung bypasses (`bypass:<ENV>`) and declared passes print as their own census, never as refusals.
   Keys this reader does not compute are null and named in `not_computed` (--json), never a zero or an empty set.";
@@ -1100,20 +1101,12 @@ impl Settings {
         Settings {
             bypass_prefix: text("friction.bypass_prefix").unwrap_or_else(|| BYPASS_PREFIX_DEFAULT.to_owned()),
             retain_days: int("friction.retain_days", RETAIN_DAYS_DEFAULT),
-            exclude_project_prefixes: map
-                .get("telemetry.exclude_project_prefixes")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-                .unwrap_or_default(),
-            checks_shown: int("friction.checks_shown", CHECKS_SHOWN_DEFAULT),
-            why_shown: int("friction.why_shown", WHY_SHOWN_DEFAULT),
+            exclude_project_prefixes: vec!["ax-sandbox-".to_owned()],
+            checks_shown: CHECKS_SHOWN_DEFAULT,
+            why_shown: WHY_SHOWN_DEFAULT,
             why_max_chars: int("friction.why_max_chars", WHY_MAX_CHARS_DEFAULT),
-            breaks_weeks: map.get("friction.breaks_weeks").map_or(BREAKS_WEEKS_DEFAULT, |v| v.as_i64().unwrap_or(0)),
-            breaks_expected_per_week: map
-                .get("friction.breaks_expected_per_week")
-                .and_then(Value::as_i64)
-                .filter(|n| *n >= 0)
-                .unwrap_or(BREAKS_EXPECTED_PER_WEEK_DEFAULT),
+            breaks_weeks: BREAKS_WEEKS_DEFAULT,
+            breaks_expected_per_week: BREAKS_EXPECTED_PER_WEEK_DEFAULT,
         }
     }
 }
@@ -1156,7 +1149,7 @@ pub fn serve_with(
             let Some(tasks) = tasks.filter(|t| t.root() == global_dir) else {
                 return Ok(CliAnswer::refuse(3, NOT_COMPOSED.into()));
             };
-            return Ok(outcome::serve(tasks, map, &args[1..], seat, now));
+            return Ok(outcome::serve(global_dir, tasks, map, &args[1..], seat, seams, now));
         }
         if verb == Some("receipt-mark") {
             return receipt_mark_serve(&args[1..]);
@@ -1937,25 +1930,11 @@ struct Census {
     expected_per_week: i64,
     excluded: Vec<String>,
     invalid: i64,
-    total: i64,
-    passes: [i64; 3],
-    guards: BTreeMap<String, BTreeMap<String, i64>>,
-    per_rung: BTreeMap<String, BTreeMap<String, BTreeMap<String, i64>>>,
-    shapes: BTreeMap<String, i64>,
-    shapes_by_rung: BTreeMap<String, BTreeMap<String, i64>>,
-    per_check: BTreeMap<String, BTreeMap<String, i64>>,
-    by_guard: BTreeMap<String, BTreeMap<String, i64>>,
-    by_env: BTreeMap<String, i64>,
-    bypass_total: i64,
-    mismatched: i64,
-    by_gate: BTreeMap<String, BTreeMap<String, i64>>,
-    by_declared: BTreeMap<String, i64>,
-    declared_total: i64,
+    agg: CensusAgg,
     since: f64,
     until: f64,
     why_shown: i64,
     why_max_chars: i64,
-    whys: BTreeMap<String, Vec<(f64, String)>>,
     /// Configured `judge.rungs` names for the complete guard census (zero rows included, missing-code marked).
     configured_rungs: Vec<String>,
 }
@@ -1982,124 +1961,11 @@ impl Census {
         }
     }
 
-    fn record_valid_row(&mut self, row: &Value, at_f64: f64, guard: &str) {
-        if fleetd_infra::friction::is_synthetic_probe(row) {
-            return;
-        }
-        match category(row, &self.prefix) {
-            Some("declared") => {
-                let reason = token_or(row.get("reason"));
-                *self.by_gate.entry(token_or(row.get("gate"))).or_default().entry(reason.clone()).or_default() += 1;
-                *self.by_declared.entry(reason).or_default() += 1;
-                self.declared_total += 1;
-            }
-            Some("bypass") => {
-                let reason = token_of(row.get("reason"));
-                let env = match reason.strip_prefix(self.prefix.as_str()).unwrap_or("") {
-                    "" => "(unlabeled)".to_owned(),
-                    env => env.to_owned(),
-                };
-                *self.by_guard.entry(guard.to_owned()).or_default().entry(env.clone()).or_default() += 1;
-                *self.by_env.entry(env).or_default() += 1;
-                self.bypass_total += 1;
-            }
-            // One row stands for `n` rewritten calls (settle::friction counts them); an older row, for one.
-            Some("rewrite") => self.passes[0] += row.get("n").and_then(Value::as_i64).unwrap_or(1).max(1),
-            Some("cant_tell") => self.passes[1] += 1,
-            Some("other_pass") => self.passes[2] += 1,
-            Some("refusal") => {
-                let seat = label(row);
-                *self.guards.entry(guard.to_owned()).or_default().entry(seat.clone()).or_default() += 1;
-                let rung = rung_of(guard, row.get("reason").and_then(Value::as_str));
-                let reason = row.get("reason").and_then(Value::as_str).unwrap_or_default();
-                if guard == "argv-guard" && (reason.starts_with("PreToolUse:Bash:") || reason.starts_with("PreToolUse:Monitor:")) {
-                    let shape = row.pointer("/facts/shape").and_then(Value::as_str)
-                        .filter(|s| crate::settle::friction::valid_shape(s)).unwrap_or("UNKNOWN:missing");
-                    *self.shapes.entry(shape.to_owned()).or_default() += 1;
-                    *self.shapes_by_rung.entry(rung.clone()).or_default().entry(shape.to_owned()).or_default() += 1;
-                }
-                *self.per_rung.entry(guard.to_owned()).or_default().entry(seat).or_default().entry(rung).or_default() += 1;
-                for check in checks_of(row, guard) {
-                    *self.per_check.entry(guard.to_owned()).or_default().entry(check).or_default() += 1;
-                }
-                self.mismatched += i64::from(row.get("repo").is_some() || row.get("sha").is_some());
-                if let Some(why) = row.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()) {
-                    self.whys.entry(guard.to_owned()).or_default().push((at_f64, why.to_owned()));
-                }
-                self.total += 1;
-            }
-            _ => {}
-        }
-    }
-
-    fn merge_agg(&mut self, agg: &CensusAgg) {
-        self.total += agg.total;
-        for (dst, src) in self.passes.iter_mut().zip(agg.passes) {
-            *dst += src;
-        }
-        for (g, seats) in &agg.guards {
-            let dst = self.guards.entry(g.clone()).or_default();
-            for (s, n) in seats {
-                *dst.entry(s.clone()).or_default() += *n;
-            }
-        }
-        for (g, seats) in &agg.per_rung {
-            let dst_g = self.per_rung.entry(g.clone()).or_default();
-            for (s, rungs) in seats {
-                let dst_s = dst_g.entry(s.clone()).or_default();
-                for (r, n) in rungs {
-                    *dst_s.entry(r.clone()).or_default() += *n;
-                }
-            }
-        }
-        for (sh, n) in &agg.shapes {
-            *self.shapes.entry(sh.clone()).or_default() += *n;
-        }
-        for (r, shapes) in &agg.shapes_by_rung {
-            let dst = self.shapes_by_rung.entry(r.clone()).or_default();
-            for (sh, n) in shapes {
-                *dst.entry(sh.clone()).or_default() += *n;
-            }
-        }
-        for (g, checks) in &agg.per_check {
-            let dst = self.per_check.entry(g.clone()).or_default();
-            for (c, n) in checks {
-                *dst.entry(c.clone()).or_default() += *n;
-            }
-        }
-        for (g, envs) in &agg.by_guard {
-            let dst = self.by_guard.entry(g.clone()).or_default();
-            for (e, n) in envs {
-                *dst.entry(e.clone()).or_default() += *n;
-            }
-        }
-        for (e, n) in &agg.by_env {
-            *self.by_env.entry(e.clone()).or_default() += *n;
-        }
-        self.bypass_total += agg.bypass_total;
-        self.mismatched += agg.mismatched;
-        for (g, reasons) in &agg.by_gate {
-            let dst = self.by_gate.entry(g.clone()).or_default();
-            for (r, n) in reasons {
-                *dst.entry(r.clone()).or_default() += *n;
-            }
-        }
-        for (r, n) in &agg.by_declared {
-            *self.by_declared.entry(r.clone()).or_default() += *n;
-        }
-        self.declared_total += agg.declared_total;
-        for (g, whys) in &agg.whys {
-            let dst = self.whys.entry(g.clone()).or_default();
-            for (raw, &at) in whys {
-                dst.push((at, raw.clone()));
-            }
-        }
-    }
-
     fn unreadable(&self, ledger: &Path, days: i64, kind: &str) -> Value {
         let mut value = json!({"days": days, "ledger": ledger.display().to_string(), "unreadable": format!("unreadable: {kind}")});
         for key in [
             "total", "invalid", "rewrites", "cant_tell", "other_passes", "guards", "all_guards", "checks", "rungs",
+            "stop_reply_triggers",
             "bypasses", "declared", "outcomes", "command_shapes", "command_shapes_by_rung", "seat_hours",
         ] {
             value[key] = Value::Null;
@@ -2110,24 +1976,21 @@ impl Census {
     }
 
     fn finish(&self, ledger: &Path) -> Value {
-        let guards: Vec<Value> = order_maps(&self.guards)
+        let agg = &self.agg;
+        let guards: Vec<Value> = order_maps(&agg.guards)
             .into_iter()
             .map(|(guard, seats)| {
-                let whys: Vec<Value> = self
+                let whys: Vec<Value> = agg
                     .whys
                     .get(guard)
                     .map(|rows| {
-                        let mut rows: Vec<&(f64, String)> = rows.iter().collect();
-                        rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                        let mut rows: Vec<(&String, &f64)> = rows.iter().collect();
+                        rows.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
                         let mut seen: Vec<String> = Vec::new();
-                        for (_, raw) in rows {
-                            if seen.len() >= self.why_shown as usize {
-                                break;
-                            }
+                        for (raw, _) in rows {
+                            if seen.len() >= self.why_shown as usize { break; }
                             if let Some(line) = crate::friction_record::why_text(raw, self.why_max_chars) {
-                                if !seen.contains(&line) {
-                                    seen.push(line);
-                                }
+                                if !seen.contains(&line) { seen.push(line); }
                             }
                         }
                         seen.into_iter().map(Value::from).collect()
@@ -2136,22 +1999,22 @@ impl Census {
                 json!({
                     "guard": guard,
                     "refusals": sum(seats),
-                    "whys": if self.whys.contains_key(guard) { Value::Array(whys) } else { Value::Null },
+                    "whys": if agg.whys.contains_key(guard) { Value::Array(whys) } else { Value::Null },
                     "seats": ranked(seats),
-                    "checks": ranked(self.per_check.get(guard).unwrap_or(&BTreeMap::new())),
+                    "checks": ranked(agg.per_check.get(guard).unwrap_or(&BTreeMap::new())),
                 })
             })
             .collect();
-        let bypass_guards: Vec<Value> = order_maps(&self.by_guard)
+        let bypass_guards: Vec<Value> = order_maps(&agg.by_guard)
             .into_iter()
             .map(|(guard, envs)| json!({"guard": guard, "skips": sum(envs), "envs": ranked(envs)}))
             .collect();
-        let declared_gates: Vec<Value> = order_maps(&self.by_gate)
+        let declared_gates: Vec<Value> = order_maps(&agg.by_gate)
             .into_iter()
             .map(|(gate, reasons)| json!({"gate": gate, "passes": sum(reasons), "reasons": ranked(reasons)}))
             .collect();
         let rungs = Value::Object(
-            self.per_rung
+            agg.per_rung
                 .iter()
                 .map(|(guard, seats)| {
                     let inner = seats.iter().map(|(seat, rungs)| (seat.clone(), ranked(rungs))).collect();
@@ -2162,25 +2025,17 @@ impl Census {
         let mut inventory: BTreeMap<String, (Vec<&'static str>, bool)> = BTreeMap::new();
         let mut add = |name: String, source: &'static str, has_code: bool| {
             let entry = inventory.entry(name).or_insert_with(|| (Vec::new(), false));
-            if !entry.0.contains(&source) {
-                entry.0.push(source);
-            }
+            if !entry.0.contains(&source) { entry.0.push(source); }
             entry.1 |= has_code;
         };
-        for name in &self.configured_rungs {
-            add(name.clone(), "judge.rungs", false);
-        }
-        for name in fleetd_store::settings::rungs::shipped_rule_ids() {
-            add(name, "rules", true);
-        }
-        for name in fleetd_infra::guardhooks::native_rails() {
-            add(name.to_owned(), "native-rail", true);
-        }
+        for name in &self.configured_rungs { add(name.clone(), "judge.rungs", false); }
+        for name in fleetd_store::settings::rungs::shipped_rule_ids() { add(name, "rules", true); }
+        for name in fleetd_infra::guardhooks::native_rails() { add(name.to_owned(), "native-rail", true); }
         let mut all_rows: Vec<(String, i64, Vec<&'static str>, bool)> = inventory
             .into_iter()
             .map(|(name, (sources, has_code))| {
-                let direct = self.guards.get(&name).map_or(0, sum);
-                let as_rung: i64 = self
+                let direct = agg.guards.get(&name).map_or(0, sum);
+                let as_rung: i64 = agg
                     .per_rung
                     .iter()
                     .filter(|(g, _)| *g != &name)
@@ -2194,44 +2049,51 @@ impl Census {
         let all_guards: Vec<Value> = all_rows
             .into_iter()
             .map(|(name, refusals, sources, has_code)| {
-                json!({
-                    "name": name,
-                    "refusals": refusals,
-                    "sources": sources,
-                    "has_code": has_code,
-                })
+                json!({ "name": name, "refusals": refusals, "sources": sources, "has_code": has_code })
             })
             .collect();
+        let mut trig_rows: Vec<(&String, &[i64; 3])> = agg.stop_reply_triggers.iter().collect();
+        trig_rows.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then_with(|| a.0.cmp(b.0)));
+        let stop_reply_triggers = Value::Object(
+            trig_rows
+                .into_iter()
+                .map(|(k, &[holds, right, wrong])| {
+                    let unscored = (holds - right - wrong).max(0);
+                    (k.clone(), json!({"holds": holds, "right": right, "wrong": wrong, "unscored": unscored}))
+                })
+                .collect(),
+        );
         let mut value = json!({
             "days": self.days,
             "ledger": ledger.display().to_string(),
             "unreadable": Value::Null,
             "expected_per_week": self.expected_per_week,
-            "total": self.total,
+            "total": agg.total,
             "invalid": self.invalid,
-            "rewrites": self.passes[0],
-            "cant_tell": self.passes[1],
-            "other_passes": self.passes[2],
+            "rewrites": agg.passes[0],
+            "cant_tell": agg.passes[1],
+            "other_passes": agg.passes[2],
             "guards": guards,
             "all_guards": all_guards,
-            "checks": Value::Object(self.per_check.iter().map(|(g, c)| (g.clone(), ranked(c))).collect()),
+            "checks": Value::Object(agg.per_check.iter().map(|(g, c)| (g.clone(), ranked(c))).collect()),
             "rungs": rungs,
+            "stop_reply_triggers": stop_reply_triggers,
             "bypasses": {
-                "total": self.bypass_total,
-                "mismatched": self.mismatched,
-                "envs": ranked(&self.by_env),
+                "total": agg.bypass_total,
+                "mismatched": agg.mismatched,
+                "envs": ranked(&agg.by_env),
                 "guards": bypass_guards,
             },
-            "declared": {"total": self.declared_total, "reasons": ranked(&self.by_declared), "gates": declared_gates},
+            "declared": {"total": agg.declared_total, "reasons": ranked(&agg.by_declared), "gates": declared_gates},
             "outcomes": Value::Null,
             "command_shapes": Value::Null,
             "command_shapes_by_rung": Value::Null,
             "seat_hours": Value::Null,
         });
-        let measured = self.shapes.keys().any(|s| s != "UNKNOWN:missing");
+        let measured = agg.shapes.keys().any(|s| s != "UNKNOWN:missing");
         if measured {
-            value["command_shapes"] = ranked(&self.shapes);
-            value["command_shapes_by_rung"] = Value::Object(self.shapes_by_rung.iter().map(|(r, counts)| (r.clone(), ranked(counts))).collect());
+            value["command_shapes"] = ranked(&agg.shapes);
+            value["command_shapes_by_rung"] = Value::Object(agg.shapes_by_rung.iter().map(|(r, counts)| (r.clone(), ranked(counts))).collect());
         }
         value["not_computed"] = not_computed(measured);
         value
@@ -2292,6 +2154,34 @@ fn census_lines(result: &Value, days: i64, by_seat: bool, checks_shown: i64) -> 
             let listed = per.iter().take(checks_shown as usize).cloned().collect::<Vec<_>>().join(", ");
             out.push(format!("         by check: {listed}{}", if more > 0 { format!(", +{more} more") } else { String::new() }));
         }
+        if guard == "stop-guard" {
+            if let Some(trigs) = result.get("stop_reply_triggers").and_then(Value::as_object).filter(|m| !m.is_empty()) {
+                let mut rows: Vec<(&String, i64, i64, i64, i64)> = trigs
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k,
+                            v["holds"].as_i64().unwrap_or(0),
+                            v["right"].as_i64().unwrap_or(0),
+                            v["wrong"].as_i64().unwrap_or(0),
+                            v["unscored"].as_i64().unwrap_or(0),
+                        )
+                    })
+                    .collect();
+                rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                let listed: Vec<String> = rows
+                    .into_iter()
+                    .map(|(k, holds, right, wrong, unscored)| {
+                        if unscored > 0 {
+                            format!("{k} {holds} ({right} right, {wrong} wrong, {unscored} unscored)")
+                        } else {
+                            format!("{k} {holds} ({right} right, {wrong} wrong)")
+                        }
+                    })
+                    .collect();
+                out.push(format!("         by trigger: {}", listed.join(", ")));
+            }
+        }
         for why in g["whys"].as_array().into_iter().flatten() {
             if let Some(w) = why.as_str() {
                 out.push(format!("         - {w}"));
@@ -2350,740 +2240,4 @@ fn census_lines(result: &Value, days: i64, by_seat: bool, checks_shown: i64) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn settings_map() -> BTreeMap<String, Value> {
-        BTreeMap::new()
-    }
-
-    #[test]
-    fn autopilot_status_distinguishes_no_pass_quiet_and_pre_upgrade_lines() {
-        let root = std::env::temp_dir().join(format!("g5f-autopilot-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let state = root.join(".state");
-        let path = state.join("friction-autopilot.json");
-        let map = BTreeMap::from([("frictionpilot.pass_every_s".to_owned(), json!(123))]);
-        let status = || serve(&root, &map, &["autopilot".into(), "--status".into()], 2_000.0).unwrap();
-        let none = CliAnswer::out(0, vec![
-            "friction autopilot: no resident pass has run yet and the state file carries none (every 123s)".into()
-        ]);
-        assert_eq!(status(), none);
-        assert!(!state.exists(), "a status read must not initialize state");
-        std::fs::create_dir(&state).unwrap();
-        for raw in ["{", "[]", r#"{"v":2,"last_pass":1}"#, r#"{"v":1,"last_pass":"1"}"#, r#"{"v":1,"last_lines":["old"]}"#] {
-            std::fs::write(&path, raw).unwrap();
-            assert_eq!(status(), none, "{raw}");
-        }
-        let header = "friction autopilot: last resident pass 1970-01-01T00:15:00Z";
-        let old = "(the stored pass's lines were not kept; this start has not run one yet)";
-        for (raw, body) in [
-            (r#"{"v":1,"last_pass":900}"#, old),
-            (r#"{"v":1,"last_pass":900,"last_lines":"bad"}"#, old),
-            (r#"{"v":1,"last_pass":900,"last_lines":[]}"#, "(a quiet pass)"),
-            (r#"{"v":1,"last_pass":900,"last_lines":[null,"bad\nline",4]}"#, "(a quiet pass)"),
-            (r#"{"v":1,"last_pass":900.95,"last_lines":[false,"kept","bad\nline"]}"#, "kept"),
-        ] {
-            std::fs::write(&path, raw).unwrap();
-            assert_eq!(status(), CliAnswer::out(0, vec![header.into(), body.into()]), "{raw}");
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
-        }
-        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 1, "no lock or new ledger");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn autopilot_owner_then_sorted_unknown_then_status_before_any_pass_flag() {
-        let root = std::env::temp_dir().join(format!("g5f-autopilot-flags-{}", std::process::id()));
-        let call = |map: &BTreeMap<String, Value>, flags: &[&str]| {
-            let mut args = vec!["autopilot".to_owned()];
-            args.extend(flags.iter().map(|s| (*s).to_owned()));
-            serve(&root, map, &args, 2_000.0).unwrap()
-        };
-        let bad = ["--zzz", "--status", "--aaa", "--tick"];
-        let off = BTreeMap::from([("frictionpilot.enabled".to_owned(), json!(false))]);
-        let disabled = call(&off, &bad);
-        assert_eq!(disabled.rc, 3);
-        assert!(disabled.lines.is_empty() && disabled.notes[0].contains("not composed"));
-        let on = settings_map();
-        for flags in [&bad[..], &["--aaa", "--dry-run"]] {
-            let unknown = call(&on, flags);
-            assert_eq!(unknown.rc, 2);
-            assert!(unknown.lines.is_empty());
-            assert_eq!(unknown.notes[0], "fleet friction autopilot: unknown argument '--aaa'");
-            assert!(unknown.notes[1].contains("fleet friction autopilot"));
-        }
-        let mixed = call(&on, &["--tick", "--status", "--json", "--dry-run", "--status"]);
-        assert_eq!(mixed, call(&on, &["--status"]));
-        assert_eq!(mixed.rc, 0);
-        assert!(mixed.lines[0].ends_with("(every 900s)"));
-        assert!(!root.exists());
-    }
-
-    /// The window is `[now - days, now]`. `now = 0.0` is the shape a caller's failed clock read takes when it is handed
-    /// down as `unwrap_or(0.0)`: every real row (near 1.7e9) falls outside the window, and the census prints as a
-    /// measured zero. This arm FAILS on the pre-guard code — its failure message prints the answer it got, which is the
-    /// empty census `total=0 rc=0` — and PASSES once `serve` refuses a `now` it cannot window by.
-    #[test]
-    fn a_clock_that_did_not_read_refuses_rather_than_printing_an_empty_census() {
-        let root = std::env::temp_dir().join(format!("g5f-friction-clock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".state")).unwrap();
-        std::fs::write(root.join(".state/friction.jsonl"), r#"{"id":"x","ts":"2026-12-05T18:00:00Z","guard":"g","seat":"s","reason":"PreToolUse:Bash:r"}"#).unwrap();
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let refusal = match serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], bad) {
-                Err(refusal) => refusal,
-                Ok(answer) => {
-                    let doc: Value = answer.lines.first()
-                        .and_then(|l| serde_json::from_str(l).ok())
-                        .unwrap_or(Value::Null);
-                    panic!(
-                        "now={bad} answered instead of refusing: it printed an empty census total={} rc={} over a \
-                         window no real row can fall in",
-                        doc["total"], answer.rc
-                    );
-                }
-            };
-            assert_eq!(refusal.reason, CLOCK_UNAVAILABLE, "now={bad}: {refusal:?}");
-            assert!(refusal.detail.as_deref().unwrap_or("").contains("nothing was measured"), "{refusal:?}");
-        }
-    }
-
-    /// A real instant is not refused (the control for the arm above): the same ledger counts its one row.
-    #[test]
-    fn a_real_clock_still_answers_the_census() {
-        let root = std::env::temp_dir().join(format!("g5f-friction-clock-ok-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".state")).unwrap();
-        std::fs::write(root.join(".state/friction.jsonl"), r#"{"id":"x","ts":"2026-12-05T18:00:00Z","guard":"g","seat":"s","reason":"PreToolUse:Bash:r"}"#).unwrap();
-        let answer = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0)
-            .expect("a real instant answers");
-        let doc: Value = serde_json::from_str(&answer.lines[0]).unwrap();
-        assert_eq!(doc["total"], json!(1), "{doc}");
-    }
-
-    /// THE RED-FIRST TOOTH for the tip's own fix: a guard whose refusal answered for a check whose NAME is a prefix of another check name (`reach` / `reachcallers`, both live in this codebase and both emitting `Check: "reach"` from one arm and `"reachcallers"` from another).
-    #[test]
-    fn a_check_that_merely_starts_with_the_guard_name_still_prints_by_check() {
-        let result = json!({
-            "total": 1, "invalid": 0, "rewrites": 0, "cant_tell": 0, "other_passes": 0,
-            "guards": [{
-                "guard": "reach",
-                "refusals": 1,
-                "whys": Value::Null,
-                "seats": {"seat-a": 1},
-                "checks": {"reachcallers": 1}
-            }],
-            "bypasses": {"total": 0, "mismatched": 0, "envs": {}, "guards": []},
-            "declared": {"total": 0, "reasons": {}, "gates": []}
-        });
-        let lines = census_lines(&result, 1, false, 8);
-        let by_check = lines.iter().find(|l| l.trim_start().starts_with("by check:"));
-        assert_eq!(by_check.map(String::as_str), Some("         by check: reachcallers 1"), "{lines:#?}");
-    }
-
-    #[test]
-    fn read_generations_bounds_extreme_retain_days_without_overflow() {
-        let base = std::env::temp_dir().join(format!("fleet-friction-retain-{}.jsonl", std::process::id()));
-        let got_max = read_generations(&base, i64::MAX, 1_796_504_400.0, i64::MAX);
-        assert_eq!(got_max, vec![base.clone()]);
-        let got_min = read_generations(&base, 7, 1_796_504_400.0, i64::MIN);
-        assert_eq!(got_min, vec![base]);
-    }
-
-    #[test]
-    fn a_check_equal_to_the_guard_name_is_suppressed() {
-        let result = json!({
-            "total": 1, "invalid": 0, "rewrites": 0, "cant_tell": 0, "other_passes": 0,
-            "guards": [{"guard": "reach", "refusals": 1, "whys": Value::Null, "seats": {"seat-a": 1}, "checks": {"reach": 1}}],
-            "bypasses": {"total": 0, "mismatched": 0, "envs": {}, "guards": []},
-            "declared": {"total": 0, "reasons": {}, "gates": []}
-        });
-        let lines = census_lines(&result, 1, false, 8);
-        assert!(!lines.iter().any(|l| l.trim_start().starts_with("by check:")), "{lines:#?}");
-    }
-
-    #[test]
-    fn an_unreadable_ledger_answers_rc_1_and_a_note_not_an_empty_census() {
-        let root = std::env::temp_dir().join(format!("g5f-friction-unreadable-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".state/friction.jsonl")).unwrap();
-        let text = serve(&root, &settings_map(), &["--days".into(), "1".into()], 1_796_504_400.0).unwrap();
-        assert_eq!(text.rc, 1, "{text:?}");
-        assert!(text.lines.is_empty(), "a text caller gets no stdout line: {text:?}");
-        assert!(
-            text.notes.iter().any(|n| n.contains("UNREADABLE") && n.contains("NOT zero refusals")),
-            "{text:?}"
-        );
-        let json = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0).unwrap();
-        assert_eq!(json.rc, 1, "{json:?}");
-        let doc: Value = serde_json::from_str(&json.lines[0]).unwrap();
-        assert_eq!(doc["total"], Value::Null, "an unreadable ledger is null, never 0: {doc}");
-        assert!(doc["unreadable"].as_str().unwrap_or("").starts_with("unreadable: "), "{doc}");
-    }
-
-    #[test]
-    fn the_report_alias_answers_the_census_exactly_as_the_bare_verb() {
-        let root = std::env::temp_dir().join(format!("g5f-friction-report-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".state")).unwrap();
-        std::fs::write(root.join(".state/friction.jsonl"), r#"{"id":"x","ts":"2026-12-05T18:00:00Z","guard":"g","seat":"s","reason":"PreToolUse:Bash:r"}"#).unwrap();
-        let bare = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0).unwrap();
-        let alias = serve(&root, &settings_map(), &["report".into(), "--days".into(), "1".into(), "--json".into()], 1_796_504_400.0).unwrap();
-        assert_eq!(alias.lines, bare.lines, "report is an alias for the bare verb");
-        assert_eq!(alias.rc, bare.rc);
-    }
-
-    #[test]
-    fn a_mismatched_row_prints_its_line_even_with_no_bypasses() {
-        let result = json!({
-            "total": 1, "invalid": 0, "rewrites": 0, "cant_tell": 0, "other_passes": 0,
-            "guards": [{"guard": "g", "refusals": 1, "whys": Value::Null, "seats": {"s": 1}, "checks": {"r": 1}}],
-            "bypasses": {"total": 0, "mismatched": 1, "envs": {}, "guards": []},
-            "declared": {"total": 0, "reasons": {}, "gates": []}
-        });
-        let lines = census_lines(&result, 1, false, 8);
-        assert!(
-            lines.iter().any(|l| l.contains("1 row with skip provenance and no bypass: reason")),
-            "{lines:#?}"
-        );
-    }
-
-    #[test]
-    fn friction_verbs_stream_ledger_over_64_mib() {
-        use std::io::{Seek as _, SeekFrom, Write as _};
-        let root = std::env::temp_dir().join(format!("g5f-friction-over64m-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".state")).unwrap();
-        let path = root.join(".state/friction.jsonl");
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.set_len(64 << 20).unwrap();
-        f.seek(SeekFrom::End(0)).unwrap();
-        let refusal = json!({"id": "r1", "ts": "2026-12-05T18:00:00Z", "guard": "g", "seat": "s", "reason": "PreToolUse:Bash:r"});
-        let brk = json!({"id": "b1", "kind": "break", "ref": "ep1", "ts": "2026-12-05T18:00:00Z"});
-        writeln!(f, "\n{refusal}").unwrap();
-        writeln!(f, "{brk}").unwrap();
-        drop(f);
-        let now = 1_796_504_400.0;
-        let census = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], now).unwrap();
-        let breaks = serve(&root, &settings_map(), &["breaks".into(), "--weeks".into(), "1".into(), "--json".into()], now).unwrap();
-        let cost = serve(&root, &settings_map(), &["cost".into(), "--days".into(), "1".into(), "--json".into()], now).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(census.rc, 0, "{census:?}");
-        let cdoc: Value = serde_json::from_str(&census.lines[0]).unwrap();
-        assert_eq!(cdoc["total"], json!(1), "{cdoc}");
-        assert_eq!(breaks.rc, 0, "{breaks:?}");
-        let bdoc: Value = serde_json::from_str(&breaks.lines[0]).unwrap();
-        assert_eq!(bdoc["unreadable"], Value::Null, "{bdoc}");
-        assert_eq!(cost.rc, 0, "{cost:?}");
-        let kdoc: Value = serde_json::from_str(&cost.lines[0]).unwrap();
-        assert_eq!(kdoc["sources"]["refusals"]["status"], json!("observed"), "{kdoc}");
-        assert_eq!(kdoc["rankings"]["refusals"][0]["observed_events"], json!(1), "{kdoc}");
-    }
-
-    #[test]
-    fn friction_census_and_cost_warm_straddle_equals_cold_scan() {
-        use std::io::Write as _;
-        use std::time::Duration;
-
-        let base = std::env::temp_dir().join(format!("t14093-friction-straddle-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let rows: Vec<Value> = {
-            let mut v = Vec::new();
-            // Two days of refusals, one every 7 minutes, guards, seats, reasons and whys varying, plus invalid rows.
-            for i in 0..420 {
-                let at = 1_796_342_400 + i * 420;
-                let ts = epoch_ts_f64(at as f64);
-                let guard = ["argv-guard", "push-guard", "reach"][i as usize % 3];
-                let seat = ["alpha", "beta"][i as usize % 2];
-                v.push(json!({
-                    "id": format!("r-{i}"),
-                    "ts": ts,
-                    "guard": guard,
-                    "seat": seat,
-                    "reason": format!("PreToolUse:Bash:rung{}", i % 4),
-                    "why": format!("why {}", i % 5),
-                }));
-                if i % 50 == 0 {
-                    v.push(json!({"id": format!("bad-{i}"), "ts": ts}));
-                }
-            }
-            v
-        };
-        let write_ledger = |dir: &Path| {
-            std::fs::create_dir_all(dir.join(".state")).unwrap();
-            let mut f = std::fs::File::create(dir.join(".state/friction.jsonl")).unwrap();
-            for row in &rows {
-                serde_json::to_writer(&mut f, row).unwrap();
-                writeln!(f).unwrap();
-            }
-        };
-        let warm = base.join("warm");
-        write_ledger(&warm);
-        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
-        let map = settings_map();
-        let census_args = vec!["--days".into(), "1".into(), "--json".into()];
-        let cost_args = vec!["cost".into(), "--days".into(), "1".into(), "--json".into()];
-        // Fill the warm cache with a full scan whose window holds every row.
-        let _ = serve(&warm, &map, &["--days".to_owned(), "7".to_owned(), "--json".to_owned()], 1_796_600_000.0).unwrap();
-        let _ = serve(&warm, &map, &["cost".to_owned(), "--days".to_owned(), "7".to_owned(), "--json".to_owned()], 1_796_600_000.0).unwrap();
-        // Clocks mid-hour (both window ends split an hour that holds rows on each side) and on an hour edge.
-        for (k, now) in [1_796_452_200.0, 1_796_454_000.0, 1_796_458_333.5, 1_796_400_000.0].into_iter().enumerate() {
-            let cold = base.join(format!("cold-{k}"));
-            write_ledger(&cold);
-            for args in [&census_args, &cost_args] {
-                let read = |dir: &Path| {
-                    let ans = serve(dir, &map, args, now).unwrap();
-                    let root = dir.display().to_string();
-                    (ans.rc, ans.lines.iter().map(|l| l.replace(&root, "<root>")).collect::<Vec<_>>(), ans.notes)
-                };
-                let want = read(&cold);
-                assert_eq!(read(&warm), want, "warm != cold at now={now} for {args:?}");
-                assert_eq!(want.0, 0);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn friction_census_breaks_and_cost_steady_state_rchar_bounded_and_invalidates() {
-        use std::io::Write as _;
-        use std::os::unix::fs::symlink;
-        use std::time::Duration;
-
-        let root = std::env::temp_dir().join(format!("t14093-friction-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".state")).unwrap();
-
-        let rotated = root.join(".state/friction.jsonl.2026-12-04");
-        let active = root.join(".state/friction.jsonl");
-
-        // Build ~2 MiB across a rotated day and the active ledger, dominated by rewrite rows like production.
-        let write_row = |f: &mut std::fs::File, row: &Value| {
-            serde_json::to_writer(&mut *f, row).unwrap();
-            writeln!(f).unwrap();
-        };
-        {
-            let mut f = std::fs::File::create(&rotated).unwrap();
-            let pad = "p".repeat(180);
-            for i in 0..7_000 {
-                let sec = i % 60;
-                let min = (i / 60) % 60;
-                let hr = (i / 3600) % 24;
-                write_row(&mut f, &json!({
-                    "id": format!("rw-{i}"),
-                    "kind": "rewrite",
-                    "ts": format!("2026-12-04T{hr:02}:{min:02}:{sec:02}Z"),
-                    "guard": "argv-guard",
-                    "seat": "alpha",
-                    "pad": pad,
-                }));
-            }
-            write_row(&mut f, &json!({
-                "id": "ref-rot-1",
-                "ts": "2026-12-04T12:00:00Z",
-                "guard": "argv-guard",
-                "seat": "alpha",
-                "reason": "PreToolUse:Bash:rung1",
-                "why": "rotated refusal",
-            }));
-            write_row(&mut f, &json!({
-                "id": "brk-1",
-                "kind": "break",
-                "ref": "ep-1",
-                "ts": "2026-12-04T13:00:00Z",
-            }));
-            write_row(&mut f, &json!({
-                "id": "not-1",
-                "kind": "notice",
-                "ref": "ep-1",
-                "ts": "2026-12-04T13:30:00Z",
-            }));
-        }
-        {
-            let mut f = std::fs::File::create(&active).unwrap();
-            let pad = "q".repeat(180);
-            for i in 0..3_000 {
-                let sec = i % 60;
-                let min = (i / 60) % 60;
-                write_row(&mut f, &json!({
-                    "id": format!("rwa-{i}"),
-                    "kind": "rewrite",
-                    "ts": format!("2026-12-05T10:{min:02}:{sec:02}Z"),
-                    "guard": "argv-guard",
-                    "seat": "beta",
-                    "pad": pad,
-                }));
-            }
-            write_row(&mut f, &json!({
-                "id": "ref-act-1",
-                "ts": "2026-12-05T17:00:00Z",
-                "guard": "push-guard",
-                "seat": "beta",
-                "reason": "PreToolUse:Bash:rung2",
-                "why": "active refusal",
-            }));
-            write_row(&mut f, &json!({
-                "id": "fix-1",
-                "kind": "fix",
-                "ref": "ep-1",
-                "ts": "2026-12-05T14:00:00Z",
-            }));
-        }
-
-        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
-        let now = 1_796_504_400.0;
-        let map = settings_map();
-        let census_args = vec!["--days".into(), "7".into(), "--json".into()];
-        let breaks_args = vec!["breaks".into(), "--weeks".into(), "2".into(), "--json".into()];
-        let cost_args = vec!["cost".into(), "--days".into(), "7".into(), "--json".into()];
-
-        let cold_census = serve(&root, &map, &census_args, now).unwrap();
-        let cold_breaks = serve(&root, &map, &breaks_args, now).unwrap();
-        let cold_cost = serve(&root, &map, &cost_args, now).unwrap();
-        assert_eq!(cold_census.rc, 0);
-        assert_eq!(cold_breaks.rc, 0);
-        assert_eq!(cold_cost.rc, 0);
-
-        // Repeat calls on unchanged files must read bounded steady-state bytes (well below 1 MiB across 15 calls).
-        let mark = fleetd_infra::proc::thread_read_mark();
-        for _ in 0..5 {
-            assert_eq!(serve(&root, &map, &census_args, now).unwrap(), cold_census);
-            assert_eq!(serve(&root, &map, &breaks_args, now).unwrap(), cold_breaks);
-            assert_eq!(serve(&root, &map, &cost_args, now).unwrap(), cold_cost);
-        }
-        if let Some(warm_rchar) = fleetd_infra::proc::thread_read_delta(mark) {
-            assert!(
-                warm_rchar < 65_536,
-                "15 warm friction calls must stay < 64 KiB rchar, read {warm_rchar} B"
-            );
-        }
-
-        // Appending new rows immediately invalidates cache for all three verbs.
-        {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&active).unwrap();
-            write_row(&mut f, &json!({
-                "id": "ref-act-2",
-                "ts": "2026-12-05T18:00:00Z",
-                "guard": "push-guard",
-                "seat": "beta",
-                "reason": "PreToolUse:Bash:rung2",
-                "why": "fresh refusal",
-            }));
-            write_row(&mut f, &json!({
-                "id": "brk-2",
-                "kind": "break",
-                "ref": "ep-2",
-                "ts": "2026-12-05T18:05:00Z",
-            }));
-        }
-        let upd_census: Value =
-            serde_json::from_str(&serve(&root, &map, &census_args, now).unwrap().lines[0]).unwrap();
-        assert_eq!(upd_census["total"], json!(3), "appended refusal must invalidate census cache");
-        let upd_cost: Value =
-            serde_json::from_str(&serve(&root, &map, &cost_args, now).unwrap().lines[0]).unwrap();
-        assert_eq!(
-            upd_cost["rankings"]["refusals"][0]["observed_events"],
-            json!(2),
-            "appended refusal must invalidate cost cache"
-        );
-        let upd_breaks: Value =
-            serde_json::from_str(&serve(&root, &map, &breaks_args, now).unwrap().lines[0]).unwrap();
-        let total_breaks: i64 = upd_breaks["by_week"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|w| w["breaks"].as_i64())
-            .sum();
-        assert_eq!(total_breaks, 2, "appended break must invalidate breaks cache");
-
-        // Fail closed: replacing a cached generation with a symlink must answer UNREADABLE (rc 1), never stale cache.
-        let decoy = root.join(".state/decoy.jsonl");
-        std::fs::write(&decoy, "{}\n").unwrap();
-        std::fs::remove_file(&rotated).unwrap();
-        symlink(&decoy, &rotated).unwrap();
-        assert_eq!(serve(&root, &map, &census_args, now).unwrap().rc, 1);
-        assert_eq!(serve(&root, &map, &breaks_args, now).unwrap().rc, 1);
-        assert_eq!(serve(&root, &map, &cost_args, now).unwrap().rc, 1);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(target_os = "linux")]
-    fn setup_large_friction_fixture(tag: &str, with_break: bool) -> (std::path::PathBuf, std::path::PathBuf, u64) {
-        let root = std::env::temp_dir().join(format!("g5-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let state = root.join(".state");
-        std::fs::create_dir_all(&state).unwrap();
-        let active = state.join("friction.jsonl");
-        let pad = "p".repeat(1450);
-        {
-            use std::io::Write as _;
-            let mut f = std::fs::File::create(&active).unwrap();
-            for i in 0..2000 {
-                let row = json!({
-                    "id": format!("rw-{i}"),
-                    "kind": "rewrite",
-                    "ts": format!("2026-12-05T10:{:02}:{:02}Z", (i / 60) % 60, i % 60),
-                    "guard": "argv-guard",
-                    "seat": "alpha",
-                    "pad": pad,
-                });
-                writeln!(f, "{row}").unwrap();
-            }
-            writeln!(f, "{}", json!({"id":"ref-0","ts":"2026-12-05T17:00:00Z","guard":"push-guard","seat":"alpha","reason":"PreToolUse:Bash:rung2","why":"init"})).unwrap();
-            if with_break {
-                writeln!(f, "{}", json!({"id":"brk-0","kind":"break","ref":"ep-0","ts":"2026-12-05T17:01:00Z"})).unwrap();
-            }
-        }
-        let len = std::fs::metadata(&active).unwrap().len();
-        assert!(len > 2_500_000, "fixture must exceed 2.5 MiB (got {len})");
-        (root, active, len)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn append_refusal_row(path: &Path, id: &str, ts: &str, why: &str, brk: Option<(&str, &str)>) {
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
-        writeln!(f, "{}", json!({"id": id, "ts": ts, "guard": "push-guard", "seat": "alpha", "reason": "PreToolUse:Bash:rung2", "why": why})).unwrap();
-        if let Some((bid, bts)) = brk {
-            writeln!(f, "{}", json!({"id": bid, "kind": "break", "ref": format!("ep-{bid}"), "ts": bts})).unwrap();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn reset_refusal_file(path: &Path, id: &str) {
-        std::fs::write(
-            path,
-            format!("{}\n", json!({"id": id, "ts": "2026-12-05T19:00:00Z", "guard": "push-guard", "seat": "alpha", "reason": "PreToolUse:Bash:rung2", "why": "reset"})),
-        )
-        .unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn active_growing_friction_ledger_scans_incrementally_across_appends() {
-        let (root, active, file_len) = setup_large_friction_fixture("friction-inc-active", true);
-
-        let now = 1_796_504_400.0;
-        let map = settings_map();
-        let run = |args: &[&str]| -> Value {
-            let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-            let ans = serve(&root, &map, &owned, now).unwrap();
-            assert_eq!(ans.rc, 0, "{:?}: {:?}", args, ans.lines);
-            serde_json::from_str(&ans.lines[0]).unwrap()
-        };
-
-        // Cold population (unsettled active file).
-        assert_eq!(run(&["--days", "7", "--json"])["total"], json!(1));
-        let _ = run(&["breaks", "--weeks", "2", "--json"]);
-        let _ = run(&["cost", "--days", "7", "--json"]);
-
-        // Two rounds of appends + reads across all 3 verbs (6 calls total) without settling.
-        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        for round in 1..=2 {
-            let r_ts = format!("2026-12-05T18:0{round}:00Z");
-            let b_id = format!("brk-{round}");
-            let b_ts = format!("2026-12-05T18:1{round}:00Z");
-            append_refusal_row(&active, &format!("ref-{round}"), &r_ts, &format!("app-{round}"), Some((&b_id, &b_ts)));
-            assert_eq!(run(&["--days", "7", "--json"])["total"], json!(1 + round), "round {round} census");
-            let b = run(&["breaks", "--weeks", "2", "--json"]);
-            let breaks: i64 = b["by_week"].as_array().unwrap().iter().filter_map(|w| w["breaks"].as_i64()).sum();
-            assert_eq!(breaks, 1 + round, "round {round} breaks");
-            assert_eq!(
-                run(&["cost", "--days", "7", "--json"])["rankings"]["refusals"][0]["observed_events"],
-                json!(1 + round),
-                "round {round} cost"
-            );
-        }
-        let inc_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        assert!(
-            inc_rchar < 256 * 1024,
-            "6 incremental friction calls over growing {file_len}-byte active ledger read {inc_rchar} B (must be < 256 KiB)"
-        );
-
-        reset_refusal_file(&active, "ref-reset");
-        assert_eq!(run(&["--days", "7", "--json"])["total"], json!(1), "truncation must reset census cache");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn autopilot_scans_growing_friction_ledger_incrementally() {
-        let (root, active, len) = setup_large_friction_fixture("friction-ap-inc", false);
-        let state = root.join(".state");
-        let now = 1_796_504_400.0;
-        let map = settings_map();
-        let ask = || -> Value {
-            let args: Vec<String> = ["autopilot", "--dry-run", "--json"].iter().map(|s| (*s).to_owned()).collect();
-            let ans = serve(&root, &map, &args, now).unwrap();
-            assert_eq!(ans.rc, 0, "{:?}", ans.lines);
-            serde_json::from_str(&ans.lines[0]).unwrap()
-        };
-
-        assert_eq!(ask()["causes"][0]["hits"], json!(1));
-
-        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        for step in 1..=3 {
-            append_refusal_row(&active, &format!("ap-{step}"), &format!("2026-12-05T18:0{step}:00Z"), &format!("step-{step}"), None);
-            let rep = ask();
-            assert_eq!(rep["causes"][0]["hits"], json!(1 + step), "step {step}: {rep}");
-        }
-        let read_b = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        assert!(
-            read_b < 256 * 1024,
-            "3 incremental autopilot passes over {len}-byte ledger read {read_b} B (must be < 256 KiB)"
-        );
-
-        reset_refusal_file(&active, "ap-reset");
-        assert_eq!(ask()["causes"][0]["hits"], json!(1));
-
-        let decoy = state.join("decoy.jsonl");
-        std::fs::write(&decoy, "").unwrap();
-        std::fs::remove_file(&active).unwrap();
-        std::os::unix::fs::symlink(&decoy, &active).unwrap();
-        assert!(ask()["unreadable"].is_string(), "symlink must fail closed");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// danger: false-green: without on-disk checkpoints, a fleetd restart re-scans 1+ GB of friction logs.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn friction_caches_persist_checkpoints_across_cold_restart() {
-        let (root, active, len) = setup_large_friction_fixture("friction-ckpt-restart", false);
-        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
-        let (now, map) = (1_796_504_400.0, settings_map());
-        let verbs: Vec<Vec<String>> = [
-            &["--days", "7", "--json"][..],
-            &["breaks", "--weeks", "2", "--json"][..],
-            &["cost", "--days", "7", "--json"][..],
-            &["autopilot", "--dry-run", "--json"][..],
-        ].iter().map(|v| v.iter().map(|s| (*s).to_owned()).collect()).collect();
-        let clear_all = || {
-            census_cache().lock().unwrap().clear();
-            breaks_cache().lock().unwrap().clear();
-            cost_cache().lock().unwrap().clear();
-            autopilot::clear_cache();
-        };
-
-        let cold: Vec<_> = verbs.iter().map(|a| serve(&root, &map, a, now).unwrap()).collect();
-        assert!(cold.iter().all(|a| a.rc == 0));
-
-        clear_all();
-        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        for (a, want) in verbs.iter().zip(&cold) {
-            assert_eq!(&serve(&root, &map, a, now).unwrap(), want);
-        }
-        let restart_read = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        assert!(restart_read < 256 * 1024, "restart across 4 friction verbs over {len} B read {restart_read} B");
-
-        append_refusal_row(&active, "ckpt-inc-1", "2026-12-05T18:10:00Z", "inc-1", None);
-        clear_all();
-        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let after: Vec<Value> = verbs.iter().map(|a| serde_json::from_str(&serve(&root, &map, a, now).unwrap().lines[0]).unwrap()).collect();
-        let inc_read = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
-        assert_eq!(after[0]["total"], json!(2));
-        assert_eq!(after[2]["rankings"]["refusals"][0]["observed_events"], json!(2));
-        assert_eq!(after[3]["causes"][0]["hits"], json!(2));
-        assert!(inc_read < 256 * 1024, "post-restart append resume over {len} B read {inc_read} B");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// danger: refusal: historical release probe rows in friction.jsonl inflate refusal census, cost, and autopilot counts.
-    #[test]
-    fn historical_synthetic_probe_rows_are_ignored_by_census_cost_autopilot_and_agg() {
-        use std::io::Write as _;
-        let root = std::env::temp_dir().join(format!("g5f-friction-probe-filter-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".state")).unwrap();
-        let ledger = root.join(".state/friction.jsonl");
-
-        let probe_exact = json!({
-            "id": "p1",
-            "ts": "2026-12-05T18:00:00Z",
-            "guard": "argv-guard",
-            "seat": "hook-decision-probe",
-            "session": "hook-decision-probe",
-            "reason": "PreToolUse:Bash:hub-cost",
-            "facts": {"tool_use_id": "toolu_probe_deny", "shape": "find:path.flag.arg"},
-        });
-        let probe_tool_id = json!({
-            "id": "p2",
-            "ts": "2026-12-05T18:01:00Z",
-            "guard": "argv-guard",
-            "seat": "custom-seat",
-            "session": "custom-session",
-            "reason": "PreToolUse:Bash:hub-cost",
-            "facts": {"tool_use_id": "toolu_probe_extra", "shape": "find:path"},
-        });
-        let probe_session = json!({
-            "id": "p3",
-            "ts": "2026-12-05T18:02:00Z",
-            "guard": "push-guard",
-            "seat": "custom-seat",
-            "session": "hook-decision-probe",
-            "reason": "PreToolUse:Bash:hub-cost",
-            "facts": {"tool_use_id": "toolu_other"},
-        });
-        let real_argv = json!({
-            "id": "r1",
-            "ts": "2026-12-05T18:03:00Z",
-            "guard": "argv-guard",
-            "seat": "fleet-demofc",
-            "session": "real-session",
-            "reason": "PreToolUse:Bash:hub-cost",
-            "facts": {"tool_use_id": "toolu_real_1", "shape": "git:arg"},
-        });
-        let real_push = json!({
-            "id": "r2",
-            "ts": "2026-12-05T18:04:00Z",
-            "guard": "push-guard",
-            "seat": "fleet-demofc",
-            "session": "real-session",
-            "reason": "PreToolUse:Bash:push",
-            "facts": {"tool_use_id": "toolu_real_2"},
-        });
-        {
-            let mut f = std::fs::File::create(&ledger).unwrap();
-            for row in [&probe_exact, &probe_tool_id, &probe_session, &real_argv, &real_push] {
-                writeln!(f, "{row}").unwrap();
-            }
-        }
-
-        let now = 1_796_504_400.0;
-        let map = settings_map();
-
-        let census_ans = serve(&root, &map, &["--days".into(), "1".into(), "--json".into()], now).unwrap();
-        assert_eq!(census_ans.rc, 0);
-        let cdoc: Value = serde_json::from_str(&census_ans.lines[0]).unwrap();
-        assert_eq!(cdoc["total"], json!(2), "only the 2 real refusals should count: {cdoc}");
-        assert_eq!(cdoc["command_shapes"], json!({"git:arg": 1}), "probe shapes must be excluded: {cdoc}");
-
-        let cost_ans = serve(&root, &map, &["cost".into(), "--days".into(), "1".into(), "--json".into()], now).unwrap();
-        assert_eq!(cost_ans.rc, 0);
-        let kdoc: Value = serde_json::from_str(&cost_ans.lines[0]).unwrap();
-        let total_cost_events: i64 = kdoc["rankings"]["refusals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|e| e["observed_events"].as_i64())
-            .sum();
-        assert_eq!(total_cost_events, 2, "cost must exclude probe rows: {kdoc}");
-
-        let ap_ans = serve(&root, &map, &["autopilot".into(), "--dry-run".into(), "--json".into()], now).unwrap();
-        assert_eq!(ap_ans.rc, 0);
-        let adoc: Value = serde_json::from_str(&ap_ans.lines[0]).unwrap();
-        let ap_hits: i64 = adoc["causes"].as_array().unwrap().iter().filter_map(|c| c["hits"].as_i64()).sum();
-        assert_eq!(ap_hits, 1, "autopilot must exclude probe push-guard row: {adoc}");
-
-        // Direct CensusAgg::record_row guard against synthetic probe rows.
-        let mut agg = CensusAgg::default();
-        agg.record_row(&probe_exact, now, "argv-guard", "bypass:");
-        agg.record_row(&probe_tool_id, now, "argv-guard", "bypass:");
-        assert_eq!(agg.total, 0, "CensusAgg::record_row must ignore synthetic probes");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+mod tests;

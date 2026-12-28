@@ -6,8 +6,12 @@ use super::val::{self, Value};
 pub const INT_STR_DIGITS: usize = 4300;
 
 /// Grammar names a catalog entry's `word_grammar` may carry.
-pub(crate) const GRAMMARS: [&str; 18] = [
-    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "waiting_ceiling_x", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env", "launch_flags", "lend_projects", "door_b_lead_model_roof", "door_b_timed_bounds", "door_b_card_gates",
+pub(crate) const GRAMMARS: [&str; 21] = [
+    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "waiting_ceiling_x", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env", "launch_flags", "dont_ask_tools", "project_pages", "lend_projects", "door_b_lead_model_roof", "door_b_timed_bounds", "door_b_card_gates", "owner_turn_pass_kind",
+];
+
+pub const OWNER_TURN_PASS_KINDS: [&str; 8] = [
+    "cost", "file", "git", "landing", "delete", "login", "public", "money",
 ];
 
 const WORD_UNTIL: [&str; 2] = ["valid_until", "until"];
@@ -95,10 +99,12 @@ fn form(grammar: &str) -> &'static str {
         "outward_allowed" => "<owner>/<repo> | push:<owner>/<repo>[@<RFC3339>] | release:<owner>/<repo>#<tag>:commit=<40-hex>:sums=<64-hex>@<RFC3339> | public:<owner>/<repo>@<RFC3339>",
         "job_kind" => "<kind>={\"<column>\":<value>,...} (e.g. timed-test={\"own_cores\":1})",
         "fraction" => "<seat, @seat, family or *>=<a number above 0 and below 1> (e.g. qwen4=0.25)",
-        "waiting_ceiling_x" => "<seat, @seat, family, tier or *>=<a number from 1 to 16> (e.g. *=2, fleet-demojc-qwen-2=1)",
+        "waiting_ceiling_x" => "<seat, @seat, family, tier or *>=<a number from 1 to 16> (e.g. *=2, fleet-demonc-qwen-2=1)",
         "profile" => "<profile>:<key>=<value> (e.g. short:compaction.carry_max_pct=27)",
         "launch_env" => "<family>:<NAME>=<VALUE> or @<seat>:<NAME>=<VALUE>",
         "launch_flags" => "<seat>=<flag> (e.g. flexy=--debug-file={seat_dir}/d-{start}.log)",
+        "dont_ask_tools" => "[<seat or project>=]<one tool rule> (e.g. shop=Bash(make test *))",
+        "project_pages" => "<project>=http(s)://<host>[:<port|*>], no * in host (e.g. shop=http://localhost:3000)",
         "profile_of" => "<seat, @seat, family, tier or *>=<profile> (e.g. always-on=short)",
         "rules_of" => "<seat, @seat, family, tier or *>=<record id>[#<sentence>][,...] (e.g. qwen4=1b2c3d4e,5f6a7b8c#2)",
         "engine_of" => "<seat, @seat, family, tier or *>=<model>@http://<host:port>[/v1] (e.g. qwen4=qwen4-35b@http://box:8000)",
@@ -107,6 +113,7 @@ fn form(grammar: &str) -> &'static str {
         "door_b_lead_model_roof" => "<model-pattern or *>=<N> (e.g. claude-opus=4)",
         "door_b_timed_bounds" => "<seat, family or *><=N@<unix|RFC3339> | <seat, family or *>>=N@<unix|RFC3339>",
         "door_b_card_gates" => "<family>=<budget_tokens>[:<min_helper_tokens>]@http://<host:port>[/path][,...]",
+        "owner_turn_pass_kind" => "one of: cost, file, git, landing, delete, login, public, money",
         _ => "<family>=<N>[:basis=<slug>]",
     }
 }
@@ -379,10 +386,19 @@ pub fn word_error(grammar: &str, word: &str) -> Option<String> {
         }),
         "role_traits" => fleetd_infra::role_traits::row_error(word),
         "launch_flags" => fleetd_infra::launchflags::word_error(word),
+        "dont_ask_tools" => fleetd_infra::startmode::word_error(word),
+        "project_pages" => fleetd_infra::startmode::project_page_error(word),
         "lend_projects" => lend_projects_why(word),
         "door_b_lead_model_roof" => door_b_lead_model_roof_why(word),
         "door_b_timed_bounds" => door_b_timed_bounds_why(word),
         "door_b_card_gates" => door_b_card_gates_why(word),
+        "owner_turn_pass_kind" => (!OWNER_TURN_PASS_KINDS.contains(&word)).then(|| {
+            format!(
+                "the guard kind {} is not one of {}",
+                r(word),
+                OWNER_TURN_PASS_KINDS.join(", ")
+            )
+        }),
         _ => plan_lanes_why(word),
     }
 }
@@ -596,6 +612,16 @@ mod launch_env {
         }
         for bad in ["beta", "beta=gemini", "beta=gemini:two", "beta=gemini:-1", "=gemini:1", "beta=:1"] {
             assert!(super::refused_word("lend_projects", bad).is_some(), "should refuse {bad}");
+        }
+    }
+
+    #[test]
+    fn project_pages_grammar_refuses_missing_scheme_or_wildcard_host() {
+        let entry = super::val::loads_strict(r#"{"word_grammar":"project_pages","default":[]}"#).unwrap();
+        let list = |words: &[&str]| super::Value::Array(words.iter().map(|w| super::Value::Str((*w).to_string())).collect());
+        assert_eq!(super::refusal("seats.project_pages", Some(&entry), &list(&[]), &list(&["shop=http://localhost:3000", "shop=http://localhost:*", "shop=https://app.example.test"])), None);
+        for bad in ["http://localhost:3000", "shop=localhost:3000", "shop=https://*", "shop=https://*.example.test"] {
+            assert!(super::refusal("seats.project_pages", Some(&entry), &list(&[]), &list(&[bad])).is_some(), "should refuse {bad}");
         }
     }
 }

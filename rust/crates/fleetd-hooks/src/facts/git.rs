@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use fleetd_infra::filecache::{meta_stamp, FileStamp, StatCache};
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_store::store_jit::FileSig;
 use serde_json::{json, Map, Value};
@@ -65,6 +66,14 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn git_cmd_realpath_calls() -> usize {
     GIT_CMD_REALPATH_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn count_bounded_git_spawns<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = TEST_BOUNDED_GIT_SPAWNS.with(std::cell::Cell::get);
+    let out = f();
+    let delta = TEST_BOUNDED_GIT_SPAWNS.with(std::cell::Cell::get).saturating_sub(before);
+    (out, delta)
 }
 
 fn git_cmd_realpath(path: &str) -> Result<String, String> {
@@ -271,7 +280,8 @@ fn places(cmd: &ShellCommand, verb_idx: usize) -> Vec<Option<String>> {
             if w.dynamic {
                 unread = true;
             } else if matches!(t, "-C" | "--work-tree" | "--git-dir") {
-                let value = args.get(i + 1).and_then(settled);
+                let made = |w: &ShellWord| cmd.made_dirs.iter().find(|(said, _, need)| *said == w.text && Path::new(need).is_dir());
+                let value = args.get(i + 1).and_then(|w| settled(w).or_else(|| made(w).map(|(_, dir, _)| dir.clone())));
                 match t {
                     "-C" => at = value.and_then(|v| place(at.as_deref(), &v)),
                     "--work-tree" => tree = Some(value),
@@ -577,7 +587,7 @@ fn read_git_clean_ff(args: &Value) -> Result<Value, String> {
         }
     }
     let mut cmd = Command::new("git");
-    cmd.args(["-C", top, "--no-optional-locks", "status", "--porcelain", "-unormal"]);
+    cmd.args(fleetd_infra::child::QUIET_GIT).args(["-C", top, "status", "--porcelain", "-unormal"]);
     let clean = match fleetd_infra::child::capped(&mut cmd, None, CLEAN_FF_STATUS_SECS, CLEAN_FF_STATUS_MAX) {
         Ok(got) if got.ok() => Value::Bool(got.out.is_empty()),
         _ => Value::Null,
@@ -799,10 +809,6 @@ struct GitCfgLine {
 
 const GIT_CONFIG_CACHE_MAX_ENTRIES: usize = 512;
 const GIT_CONFIG_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
-const NS_PER_SEC: i64 = 1_000_000_000;
-const GIT_CONFIG_RACY_NS: i64 = 2 * NS_PER_SEC;
-
-pub(super) type GitConfigStamp = (u64, u64, u64, i64, i64);
 
 pub(super) struct CachedGitConfig {
     push_lines: Vec<GitCfgLine>,
@@ -817,48 +823,24 @@ pub(super) struct CachedGitConfig {
     approx_bytes: usize,
 }
 
-#[derive(Default)]
-struct GitConfigCache {
-    tick: u64,
-    total_bytes: usize,
-    entries: BTreeMap<PathBuf, (u64, GitConfigStamp, Arc<CachedGitConfig>)>,
-}
+static GIT_CONFIG_CACHE: OnceLock<Mutex<StatCache<PathBuf, Arc<CachedGitConfig>>>> = OnceLock::new();
 
-static GIT_CONFIG_CACHE: OnceLock<Mutex<GitConfigCache>> = OnceLock::new();
-
-fn git_config_cache() -> &'static Mutex<GitConfigCache> {
-    GIT_CONFIG_CACHE.get_or_init(Default::default)
+fn git_config_cache() -> &'static Mutex<StatCache<PathBuf, Arc<CachedGitConfig>>> {
+    GIT_CONFIG_CACHE.get_or_init(|| {
+        Mutex::new(
+            StatCache::new(GIT_CONFIG_CACHE_MAX_ENTRIES)
+                .with_max_bytes(GIT_CONFIG_CACHE_MAX_BYTES)
+                .with_max_item_bytes(GIT_CONFIG_CACHE_MAX_BYTES / 2),
+        )
+    })
 }
 
 fn git_config_evict(path: &Path) {
     if let Some(c) = GIT_CONFIG_CACHE.get() {
         if let Ok(mut guard) = c.lock() {
-            if let Some((_, _, cfg)) = guard.entries.remove(path) {
-                guard.total_bytes = guard.total_bytes.saturating_sub(cfg.approx_bytes);
-            }
+            guard.remove(path);
         }
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_GIT_CLOCK_SHIFT_NS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
-}
-
-fn git_unix_now_ns() -> Option<i128> {
-    let base = fleetd_infra::time::unix_now_ns()?;
-    #[cfg(test)]
-    let base = base.saturating_add(i128::from(TEST_GIT_CLOCK_SHIFT_NS.with(std::cell::Cell::get)));
-    Some(base)
-}
-
-fn git_config_stamp(meta: &fs::Metadata) -> (GitConfigStamp, bool) {
-    use std::os::unix::fs::MetadataExt as _;
-    let mtime_ns = meta.mtime().saturating_mul(NS_PER_SEC).saturating_add(meta.mtime_nsec());
-    let ctime_ns = meta.ctime().saturating_mul(NS_PER_SEC).saturating_add(meta.ctime_nsec());
-    let now_ns = git_unix_now_ns();
-    let settled = now_ns.is_some_and(|now| now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(GIT_CONFIG_RACY_NS));
-    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
 }
 
 fn parse_cached_git_config(bytes: &[u8]) -> Arc<CachedGitConfig> {
@@ -966,18 +948,10 @@ fn cached_git_config_in(ctx: Option<&LiveFactContext>, path: &Path) -> Result<Ar
         evict_call(path);
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "git config is not a regular file"));
     }
-    let (stamp, settled) = git_config_stamp(&meta);
+    let (stamp, settled) = meta_stamp(&meta);
     if settled {
         if let Ok(mut c) = git_config_cache().lock() {
-            let hit = c.entries.get(path).and_then(|(_, cached_stamp, cfg)| {
-                (*cached_stamp == stamp).then(|| Arc::clone(cfg))
-            });
-            if let Some(cfg) = hit {
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                if let Some(entry) = c.entries.get_mut(path) {
-                    entry.0 = tick;
-                }
+            if let Some(cfg) = c.get_matching(path, &stamp).cloned() {
                 return Ok(cfg);
             }
         }
@@ -1001,32 +975,13 @@ fn cached_git_config_in(ctx: Option<&LiveFactContext>, path: &Path) -> Result<Ar
     };
     let parsed = parse_cached_git_config(&bytes);
     let post_ok = if settled || ctx.is_some() {
-        fs::symlink_metadata(path)
-            .ok()
-            .filter(|m| m.file_type().is_file())
-            .is_some_and(|m| git_config_stamp(&m).0 == stamp)
+        FileStamp::of_file(path) == Some(stamp)
     } else {
         false
     };
-    if settled && post_ok && parsed.approx_bytes <= GIT_CONFIG_CACHE_MAX_BYTES / 2 {
+    if settled && post_ok {
         if let Ok(mut c) = git_config_cache().lock() {
-            if let Some((_, _, old)) = c.entries.remove(path) {
-                c.total_bytes = c.total_bytes.saturating_sub(old.approx_bytes);
-            }
-            while c.entries.len() >= GIT_CONFIG_CACHE_MAX_ENTRIES
-                || c.total_bytes.saturating_add(parsed.approx_bytes) > GIT_CONFIG_CACHE_MAX_BYTES
-            {
-                let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) else {
-                    break;
-                };
-                if let Some((_, _, old)) = c.entries.remove(&oldest) {
-                    c.total_bytes = c.total_bytes.saturating_sub(old.approx_bytes);
-                }
-            }
-            c.tick = c.tick.wrapping_add(1);
-            let tick = c.tick;
-            c.total_bytes = c.total_bytes.saturating_add(parsed.approx_bytes);
-            c.entries.insert(path.to_path_buf(), (tick, stamp, Arc::clone(&parsed)));
+            c.put(path.to_path_buf(), stamp, Arc::clone(&parsed), parsed.approx_bytes);
         }
     }
     if let Some(ctx) = ctx.filter(|_| post_ok) {
@@ -1669,11 +1624,31 @@ pub(crate) enum GitRun {
     Failed,
 }
 
+/// `bin -C at` for a question fleet asks on its own behalf: the caller's `GIT_*` selection and the global config put aside, the
+/// repository's hooks, file monitor and `ext::` transport off, no optional lock taken and no missing object fetched.
+pub(crate) fn hardened(bin: impl AsRef<std::ffi::OsStr>, at: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(bin);
+    for (name, _) in std::env::vars_os() {
+        let n = name.to_string_lossy();
+        if n.starts_with("GIT_") && n != "GIT_CEILING_DIRECTORIES" {
+            cmd.env_remove(&name);
+        }
+    }
+    cmd.arg("-C")
+        .arg(at)
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    cmd
+}
+
 pub(crate) fn run_git_bounded_ex(at: &str, args: &[&str], seconds: f64) -> GitRun {
     run_git_bounded_ex_with(None, at, args, seconds)
 }
 
-fn is_full_oid(s: &str) -> bool {
+pub(crate) fn is_full_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -1839,6 +1814,28 @@ pub(crate) fn run_git_bounded_ex_with(git_bin: Option<&Path>, at: &str, args: &[
     run_git_bounded_spawn(git_bin, at, args, seconds)
 }
 
+/// Repository-selection env vars dropped by `run_git_quiet_ok` so `git -C root` never reads a caller's repo.
+const SELECTION_ENV: [&str; 8] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+];
+
+/// Bounded quiet `git -C root` returning stdout on exit 0; drops repo-selection env and uses `bounded_git_fastpath`.
+pub(crate) fn run_git_quiet_ok(root: &Path, args: &[&str], timeout: Duration, cap: usize) -> Option<String> {
+    if let Some(at) = root.to_str() {
+        if let Some(GitRun::Exited(rc, out)) = bounded_git_fastpath(at, args, timeout.as_secs_f64()) {
+            return (rc == 0).then_some(out);
+        }
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(fleetd_infra::child::QUIET_GIT).arg("-C").arg(root).args(args);
+    for name in SELECTION_ENV {
+        cmd.env_remove(name);
+    }
+    let ran = fleetd_infra::child::capped(&mut cmd, None, timeout, cap).ok()?;
+    (ran.finished() && ran.ok()).then(|| ran.out_text())
+}
+
 pub(crate) fn run_git_bounded(at: &str, args: &[&str], seconds: f64) -> Option<(i32, String)> {
     match run_git_bounded_ex(at, args, seconds) {
         GitRun::Exited(rc, out) => Some((rc, out)),
@@ -1849,24 +1846,19 @@ pub(crate) fn run_git_bounded(at: &str, args: &[&str], seconds: f64) -> Option<(
 const GIT_IGNORED_CACHE_MAX_ENTRIES: usize = 512;
 const GIT_IGNORED_MAX_DEPTH: usize = 32;
 
-type IgnoreStampVec = Vec<Option<GitConfigStamp>>;
-
-#[derive(Default)]
-struct GitIgnoredCache {
-    tick: u64,
-    entries: BTreeMap<(PathBuf, String), (u64, IgnoreStampVec, bool)>,
-}
+type IgnoreStampVec = Vec<Option<FileStamp>>;
+type GitIgnoredCache = StatCache<(PathBuf, String), bool, IgnoreStampVec>;
 
 static GIT_IGNORED_CACHE: OnceLock<Mutex<GitIgnoredCache>> = OnceLock::new();
 
 fn git_ignored_cache() -> &'static Mutex<GitIgnoredCache> {
-    GIT_IGNORED_CACHE.get_or_init(Default::default)
+    GIT_IGNORED_CACHE.get_or_init(|| Mutex::new(StatCache::new(GIT_IGNORED_CACHE_MAX_ENTRIES)))
 }
 
-fn opt_settled_stamp(path: &Path) -> Option<(Option<GitConfigStamp>, bool)> {
+fn opt_settled_stamp(path: &Path) -> Option<(Option<FileStamp>, bool)> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => {
-            let (st, settled) = git_config_stamp(&m);
+            let (st, settled) = meta_stamp(&m);
             Some((Some(st), settled))
         }
         Ok(_) => None,
@@ -1933,13 +1925,7 @@ fn read_git_ignored(ctx: Option<&LiveFactContext>, args: &Value) -> Result<Value
     let cache_probe = ignore_cache_key_and_stamps(ctx, dir, path);
     if let Some((ref key, ref stamps)) = cache_probe {
         if let Ok(mut c) = cache_handle.lock() {
-            let hit = c.entries.get(key).and_then(|(_, saved, ignored)| (saved == stamps).then_some(*ignored));
-            if let Some(ignored) = hit {
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                if let Some(entry) = c.entries.get_mut(key) {
-                    entry.0 = tick;
-                }
+            if let Some(&ignored) = c.get_matching(key, stamps) {
                 return Ok(Value::Bool(ignored));
             }
         }
@@ -1952,14 +1938,7 @@ fn read_git_ignored(ctx: Option<&LiveFactContext>, args: &Value) -> Result<Value
     if let (Some(ignored), Some((key, stamps))) = (ans, cache_probe) {
         if ignore_cache_key_and_stamps(ctx, dir, path).is_some_and(|(k2, s2)| k2 == key && s2 == stamps) {
             if let Ok(mut c) = cache_handle.lock() {
-                if !c.entries.contains_key(&key) && c.entries.len() >= GIT_IGNORED_CACHE_MAX_ENTRIES {
-                    if let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _))| *t).map(|(k, _)| k.clone()) {
-                        c.entries.remove(&oldest);
-                    }
-                }
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                c.entries.insert(key, (tick, stamps, ignored));
+                c.put(key, stamps, ignored, 0);
             }
         }
     }
@@ -2066,15 +2045,19 @@ fn read_outward_setting_until(ctx: &LiveFactContext) -> (Option<String>, Option<
     if ctx.now_epoch < exp {
         return (Some(until_iso), None);
     }
-    let words: Vec<String> = rec_val
-        .as_array()
-        .map(|arr| {
+    let words: Vec<String> = fleetd_infra::settings_keyed::resolve_delta(
+        &fleetd_infra::settings_read::fleet_default_words(KEY),
+        rec_val,
+    )
+    .or_else(|| {
+        rec_val.as_array().map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default();
+    })
+    .unwrap_or_default();
     (None, Some(json!({ "until": until_iso, "words": words })))
 }
 
@@ -2082,46 +2065,32 @@ const OUTWARD_RULING_CACHE_MAX_ENTRIES: usize = 16;
 const OUTWARD_RULING_CACHE_MAX_BYTES: usize = 256 * 1024;
 
 type OutwardRulingKey = (PathBuf, usize, Vec<String>);
-type OutwardRulingStamp = (u64, u64, u64, i64, i64, u32, u32);
-
-#[derive(Default)]
-struct OutwardRulingCache {
-    tick: u64,
-    total_bytes: usize,
-    entries: BTreeMap<OutwardRulingKey, (u64, OutwardRulingStamp, usize, Value)>,
-}
+type OutwardRulingCache = StatCache<OutwardRulingKey, Value, (FileStamp, u32, u32)>;
 
 static OUTWARD_RULING_CACHE: OnceLock<Mutex<OutwardRulingCache>> = OnceLock::new();
 
 fn outward_ruling_cache() -> &'static Mutex<OutwardRulingCache> {
-    OUTWARD_RULING_CACHE.get_or_init(Default::default)
+    OUTWARD_RULING_CACHE.get_or_init(|| {
+        Mutex::new(
+            StatCache::new(OUTWARD_RULING_CACHE_MAX_ENTRIES)
+                .with_max_bytes(OUTWARD_RULING_CACHE_MAX_BYTES)
+                .with_max_item_bytes(OUTWARD_RULING_CACHE_MAX_BYTES / 2),
+        )
+    })
 }
 
 fn outward_ruling_evict_path(path: &Path) {
     if let Some(c) = OUTWARD_RULING_CACHE.get() {
         if let Ok(mut guard) = c.lock() {
-            let keys: Vec<OutwardRulingKey> = guard
-                .entries
-                .keys()
-                .filter(|(p, _, _)| p == path)
-                .cloned()
-                .collect();
-            for k in keys {
-                if let Some((_, _, bytes, _)) = guard.entries.remove(&k) {
-                    guard.total_bytes = guard.total_bytes.saturating_sub(bytes);
-                }
-            }
+            guard.retain(|(p, _, _), _, _| p != path);
         }
     }
 }
 
-fn outward_ruling_stamp(meta: &fs::Metadata) -> (OutwardRulingStamp, bool) {
+fn outward_ruling_stamp(meta: &fs::Metadata) -> ((FileStamp, u32, u32), bool) {
     use std::os::unix::fs::MetadataExt as _;
-    let mtime_ns = meta.mtime().saturating_mul(NS_PER_SEC).saturating_add(meta.mtime_nsec());
-    let ctime_ns = meta.ctime().saturating_mul(NS_PER_SEC).saturating_add(meta.ctime_nsec());
-    let now_ns = fleetd_infra::time::unix_now_ns();
-    let settled = now_ns.is_some_and(|now| now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(GIT_CONFIG_RACY_NS));
-    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns, meta.mode(), meta.uid()), settled)
+    let (stamp, settled) = meta_stamp(meta);
+    ((stamp, meta.mode(), meta.uid()), settled)
 }
 
 fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
@@ -2167,15 +2136,7 @@ fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
     let cache_key: OutwardRulingKey = (path.clone(), max_bytes, owner_names.iter().cloned().collect());
     if settled {
         if let Ok(mut c) = outward_ruling_cache().lock() {
-            let hit = c.entries.get(&cache_key).and_then(|(_, cached_stamp, _, val)| {
-                (*cached_stamp == stamp).then(|| val.clone())
-            });
-            if let Some(val) = hit {
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                if let Some(entry) = c.entries.get_mut(&cache_key) {
-                    entry.0 = tick;
-                }
+            if let Some(val) = c.get_matching(&cache_key, &stamp).cloned() {
                 return val;
             }
         }
@@ -2288,26 +2249,8 @@ fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
                 + path.as_os_str().len()
                 + cache_key.2.iter().map(|s| s.capacity() + 24).sum::<usize>()
                 + fleetd_infra::heap::HeapSize::heap_bytes(&out);
-            if approx_bytes <= OUTWARD_RULING_CACHE_MAX_BYTES / 2 {
-                if let Ok(mut c) = outward_ruling_cache().lock() {
-                    if let Some((_, _, old_bytes, _)) = c.entries.remove(&cache_key) {
-                        c.total_bytes = c.total_bytes.saturating_sub(old_bytes);
-                    }
-                    while c.entries.len() >= OUTWARD_RULING_CACHE_MAX_ENTRIES
-                        || c.total_bytes.saturating_add(approx_bytes) > OUTWARD_RULING_CACHE_MAX_BYTES
-                    {
-                        let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _, _))| *t).map(|(k, _)| k.clone()) else {
-                            break;
-                        };
-                        if let Some((_, _, old_bytes, _)) = c.entries.remove(&oldest) {
-                            c.total_bytes = c.total_bytes.saturating_sub(old_bytes);
-                        }
-                    }
-                    c.tick = c.tick.wrapping_add(1);
-                    let tick = c.tick;
-                    c.total_bytes = c.total_bytes.saturating_add(approx_bytes);
-                    c.entries.insert(cache_key, (tick, stamp, approx_bytes, out.clone()));
-                }
+            if let Ok(mut c) = outward_ruling_cache().lock() {
+                c.put(cache_key, stamp, out.clone(), approx_bytes);
             }
         }
     }
@@ -2666,9 +2609,6 @@ pub(crate) fn fab_nodes_path(ctx: &LiveFactContext) -> PathBuf {
 }
 
 const FAB_NODES_CACHE_CAP: usize = 64;
-const FAB_NODES_RACY_NS: i64 = 2_000_000_000;
-
-type FabNodesStamp = (u64, u64, u64, i64, i64);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedFabNodes {
@@ -2726,16 +2666,10 @@ impl ParsedFabNodes {
     }
 }
 
-#[derive(Default)]
-struct FabNodesCache {
-    tick: u64,
-    entries: BTreeMap<PathBuf, (u64, FabNodesStamp, bool, Arc<ParsedFabNodes>)>,
-}
+static FAB_NODES_CACHE: OnceLock<Mutex<StatCache<PathBuf, Arc<ParsedFabNodes>>>> = OnceLock::new();
 
-static FAB_NODES_CACHE: OnceLock<Mutex<FabNodesCache>> = OnceLock::new();
-
-fn fab_nodes_cache() -> &'static Mutex<FabNodesCache> {
-    FAB_NODES_CACHE.get_or_init(Default::default)
+fn fab_nodes_cache() -> &'static Mutex<StatCache<PathBuf, Arc<ParsedFabNodes>>> {
+    FAB_NODES_CACHE.get_or_init(|| Mutex::new(StatCache::new(FAB_NODES_CACHE_CAP)))
 }
 
 pub(crate) fn nodes_census() -> Vec<fleetd_infra::heap::Reading> {
@@ -2749,8 +2683,8 @@ pub(crate) fn nodes_census() -> Vec<fleetd_infra::heap::Reading> {
             )
             .bound(FAB_NODES_CACHE_CAP)
             .read(c, |r, held| {
-                let bytes: u64 = held.entries.iter().map(|(p, (_, _, _, v))| p.as_os_str().len() as u64 + v.approx_bytes()).sum();
-                r.entries(held.entries.len()).bytes(bytes).estimate()
+                let bytes: u64 = held.iter().map(|(p, _, v, _)| p.as_os_str().len() as u64 + v.approx_bytes()).sum();
+                r.entries(held.len()).bytes(bytes).estimate()
             }),
         );
     }
@@ -2763,9 +2697,7 @@ pub(crate) fn nodes_census() -> Vec<fleetd_infra::heap::Reading> {
             )
             .bound(GIT_CONFIG_CACHE_MAX_ENTRIES)
             .bound_bytes(GIT_CONFIG_CACHE_MAX_BYTES as u64)
-            .read(c, |r, held| {
-                r.entries(held.entries.len()).bytes(held.total_bytes as u64).estimate()
-            }),
+            .read(c, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64).estimate()),
         );
     }
     if let Some(c) = OUTWARD_RULING_CACHE.get() {
@@ -2777,9 +2709,7 @@ pub(crate) fn nodes_census() -> Vec<fleetd_infra::heap::Reading> {
             )
             .bound(OUTWARD_RULING_CACHE_MAX_ENTRIES)
             .bound_bytes(OUTWARD_RULING_CACHE_MAX_BYTES as u64)
-            .read(c, |r, held| {
-                r.entries(held.entries.len()).bytes(held.total_bytes as u64).estimate()
-            }),
+            .read(c, |r, held| r.entries(held.len()).bytes(held.total_bytes() as u64).estimate()),
         );
     }
     if let Some(c) = GIT_IGNORED_CACHE.get() {
@@ -2792,26 +2722,16 @@ pub(crate) fn nodes_census() -> Vec<fleetd_infra::heap::Reading> {
             .bound(GIT_IGNORED_CACHE_MAX_ENTRIES)
             .read(c, |r, held| {
                 let bytes: u64 = held
-                    .entries
                     .iter()
-                    .map(|((p, rel), (_, st, _))| {
+                    .map(|((p, rel), st, _, _)| {
                         96 + p.as_os_str().len() as u64 + rel.capacity() as u64 + (st.len() as u64) * 48
                     })
                     .sum();
-                r.entries(held.entries.len()).bytes(bytes).estimate()
+                r.entries(held.len()).bytes(bytes).estimate()
             }),
         );
     }
     out
-}
-
-fn fab_nodes_stamp(meta: &fs::Metadata) -> (FabNodesStamp, bool) {
-    use std::os::unix::fs::MetadataExt as _;
-    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
-    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec());
-    let now_ns = fleetd_infra::time::unix_now_ns();
-    let settled = now_ns.is_some_and(|now| now - i128::from(mtime_ns.max(ctime_ns)) > i128::from(FAB_NODES_RACY_NS));
-    ((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns), settled)
 }
 
 /// Cached read & parse of `nodes.toml` (follows symlinks as `fs::read_to_string` does), returning `Ok(None)` on NotFound.
@@ -2820,26 +2740,18 @@ pub(crate) fn cached_fab_nodes(ctx: &LiveFactContext) -> Result<Option<Arc<Parse
     let meta = match fs::metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Ok(mut c) = fab_nodes_cache().lock() { c.entries.remove(&path); }
+            if let Ok(mut c) = fab_nodes_cache().lock() { c.remove(&path); }
             return Ok(None);
         }
         Err(e) => {
-            if let Ok(mut c) = fab_nodes_cache().lock() { c.entries.remove(&path); }
+            if let Ok(mut c) = fab_nodes_cache().lock() { c.remove(&path); }
             return Err(e);
         }
     };
-    let (stamp, settled) = fab_nodes_stamp(&meta);
+    let (stamp, settled) = meta_stamp(&meta);
     if settled {
         if let Ok(mut c) = fab_nodes_cache().lock() {
-            let hit = c.entries.get(&path).and_then(|(_, cached_stamp, cached_settled, parsed)| {
-                (*cached_stamp == stamp && *cached_settled).then(|| Arc::clone(parsed))
-            });
-            if let Some(parsed) = hit {
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                if let Some(entry) = c.entries.get_mut(&path) {
-                    entry.0 = tick;
-                }
+            if let Some(parsed) = c.get_matching(&path, &stamp).cloned() {
                 return Ok(Some(parsed));
             }
         }
@@ -2847,27 +2759,20 @@ pub(crate) fn cached_fab_nodes(ctx: &LiveFactContext) -> Result<Option<Arc<Parse
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Ok(mut c) = fab_nodes_cache().lock() { c.entries.remove(&path); }
+            if let Ok(mut c) = fab_nodes_cache().lock() { c.remove(&path); }
             return Ok(None);
         }
         Err(e) => {
-            if let Ok(mut c) = fab_nodes_cache().lock() { c.entries.remove(&path); }
+            if let Ok(mut c) = fab_nodes_cache().lock() { c.remove(&path); }
             return Err(e);
         }
     };
     let parsed = Arc::new(ParsedFabNodes::parse(&text));
     if let Ok(post) = fs::metadata(&path) {
-        let (post_stamp, post_settled) = fab_nodes_stamp(&post);
+        let (post_stamp, post_settled) = meta_stamp(&post);
         if post_stamp == stamp && post_settled {
             if let Ok(mut c) = fab_nodes_cache().lock() {
-                if !c.entries.contains_key(&path) && c.entries.len() >= FAB_NODES_CACHE_CAP {
-                    if let Some(oldest) = c.entries.iter().min_by_key(|(_, (t, _, _, _))| *t).map(|(k, _)| k.clone()) {
-                        c.entries.remove(&oldest);
-                    }
-                }
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                c.entries.insert(path, (tick, post_stamp, true, Arc::clone(&parsed)));
+                c.put(path, post_stamp, Arc::clone(&parsed), 0);
             }
         }
     }
@@ -3290,14 +3195,7 @@ mod git_facts_security_tests {
         assert_eq!(m2, 0, "warm merge-base on immutable 40-hex OIDs must spawn 0 git children");
 
         // 3. read_git_ignored caches across warm settled calls and invalidates immediately on .gitignore edit.
-        struct ClockShiftGuard(i64);
-        impl Drop for ClockShiftGuard {
-            fn drop(&mut self) {
-                TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.set(self.0));
-            }
-        }
-        let prev_shift = TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.replace(10_000_000_000));
-        let _clock_guard = ClockShiftGuard(prev_shift);
+        let _clock_guard = fleetd_infra::time::advance_test_clock(Duration::from_secs(10));
 
         let ig_cold = count_bounded_spawns(&|| {
             assert_eq!(read_git_ignored(None, &json!([at, "x.tmp"])).unwrap(), Value::Bool(true));
@@ -3441,7 +3339,7 @@ mod git_facts_security_tests {
         fs::write(&cfg_path, &body).unwrap();
 
         let common = dir.to_str().unwrap();
-        TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.set(5 * NS_PER_SEC));
+        let _clock_guard = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
 
         let assert_mine = |holder: &str| {
             assert_eq!(branch_lease(None, common, "lane/mine"), Some((holder.into(), Some("2026-12-25T00:00:00Z".into()))));
@@ -3472,7 +3370,6 @@ mod git_facts_security_tests {
         std::os::unix::fs::symlink(&decoy, &cfg_path).unwrap();
         assert_eq!(branch_lease(None, common, "lane/mine"), None);
 
-        TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.set(0));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3600,14 +3497,7 @@ mod git_facts_security_tests {
             small_dirs.push(d);
         }
 
-        struct ShiftGuard(i64);
-        impl Drop for ShiftGuard {
-            fn drop(&mut self) {
-                TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.set(self.0));
-            }
-        }
-        let prev = TEST_GIT_CLOCK_SHIFT_NS.with(|c| c.replace(10 * NS_PER_SEC));
-        let _guard = ShiftGuard(prev);
+        let _guard = fleetd_infra::time::advance_test_clock(Duration::from_secs(10));
 
         // Warm big config, then touch 80 tiny configs (still well under 8 MiB byte cap).
         assert_eq!(branch_lease(None, big_dir.to_str().unwrap(), "lane/hot"), Some(("seat-a".into(), None)));

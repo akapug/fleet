@@ -10,9 +10,16 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{json, Map, Value};
 
-pub const ROOM_BYTES: &str = "beacons.census_room_bytes";
-pub const PASS_BYTES: &str = "beacons.census_pass_bytes";
-pub const SESSIONS_KEPT: &str = "beacons.census_sessions_kept";
+pub const CENSUS_ROOM_BYTES: i64 = 2_097_152;
+pub const CENSUS_PASS_BYTES: i64 = 4_194_304;
+pub const CENSUS_SESSIONS_KEPT: usize = 512;
+
+/// Tag passed to [`Rooms::setting`] for the per-room byte cap (tests may override).
+pub const ROOM_BYTES: &str = "census_room_bytes";
+/// Tag passed to [`Rooms::setting`] for the per-pass byte cap (tests may override).
+pub const PASS_BYTES: &str = "census_pass_bytes";
+/// Tag passed to [`Rooms::setting`] for the retained session-cache cap (tests may override).
+pub const SESSIONS_KEPT: &str = "census_sessions_kept";
 
 /// A parsed chat row.
 pub type Row = Map<String, Value>;
@@ -396,7 +403,7 @@ impl<R: Rooms> Backlog<R> {
     }
 
     fn kept_bound(&self) -> usize {
-        usize::try_from(self.rooms.setting(SESSIONS_KEPT)).unwrap_or(512).max(1)
+        usize::try_from(self.rooms.setting(SESSIONS_KEPT)).unwrap_or(CENSUS_SESSIONS_KEPT).max(1)
     }
 
     fn pass(&self, inner: &mut Inner, seat: &str, session: &str, scope: &R::Scope, rooms: &[String], ev: &mut Evidence) -> Vec<(String, Arc<Cand>)> {

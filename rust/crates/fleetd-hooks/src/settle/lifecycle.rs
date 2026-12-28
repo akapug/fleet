@@ -1,5 +1,5 @@
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use fleetd_chat::post::{dm as chat_dm, PostOptions};
 use fleetd_chat::store::ChatStore;
 use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::filecache::{FileStamp, StatCache};
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::heap::Reading;
 use fleetd_infra::lines::read_span;
@@ -21,7 +22,6 @@ const SAECHO_PENDING_CACHE_MAX: usize = 256;
 const SAECHO_PENDING_MAX_OWNER_ENTRIES: usize = 64;
 const SAECHO_PENDING_MAX_OWNER_BYTES: usize = 64 * 1024;
 const SAECHO_PENDING_PROBE_BYTES: u64 = 64;
-const SAECHO_PENDING_RACY_NS: i128 = 2_000_000_000;
 const SAECHO_SENDER: &str = "sa-echo";
 const STALE_BACKLOG_AGE_S: f64 = 3600.0;
 const DEFAULT_DIGEST_OVER: usize = 3;
@@ -228,12 +228,6 @@ pub(crate) fn echo_cursor(chat_dir: &Path, agent: &str, session: &str) -> (u64, 
 
 #[derive(Clone)]
 struct SaechoPendingEntry {
-    tick: u64,
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
     start: u64,
     counted_end: u64,
     lines: usize,
@@ -242,27 +236,10 @@ struct SaechoPendingEntry {
     owners: CachedOwners,
 }
 
-#[derive(Default)]
-struct SaechoPendingCache {
-    tick: u64,
-    entries: HashMap<PathBuf, SaechoPendingEntry>,
-}
+static SAECHO_PENDING_CACHE: OnceLock<Mutex<StatCache<PathBuf, SaechoPendingEntry>>> = OnceLock::new();
 
-static SAECHO_PENDING_CACHE: OnceLock<Mutex<SaechoPendingCache>> = OnceLock::new();
-
-fn saecho_pending_cache() -> &'static Mutex<SaechoPendingCache> {
-    SAECHO_PENDING_CACHE.get_or_init(Default::default)
-}
-
-fn saecho_meta_ns(meta: &fs::Metadata) -> (i128, i128) {
-    let mtime = i128::from(meta.mtime()).saturating_mul(1_000_000_000).saturating_add(i128::from(meta.mtime_nsec()));
-    let ctime = i128::from(meta.ctime()).saturating_mul(1_000_000_000).saturating_add(i128::from(meta.ctime_nsec()));
-    (mtime, ctime)
-}
-
-fn saecho_settled(mtime_ns: i128, ctime_ns: i128) -> bool {
-    fleetd_infra::time::unix_now_ns()
-        .is_some_and(|now_ns| now_ns.saturating_sub(mtime_ns.max(ctime_ns)) >= SAECHO_PENDING_RACY_NS)
+fn saecho_pending_cache() -> &'static Mutex<StatCache<PathBuf, SaechoPendingEntry>> {
+    SAECHO_PENDING_CACHE.get_or_init(|| Mutex::new(StatCache::new(SAECHO_PENDING_CACHE_MAX)))
 }
 
 fn saecho_probes_from_slice(slice: &[u8], start: u64, counted_end: u64, slice_file_start: u64) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -358,20 +335,20 @@ fn count_complete_lines_streaming(
 
 fn saecho_cache_evict(path: &Path) {
     if let Some(c) = SAECHO_PENDING_CACHE.get() {
-        c.lock().unwrap_or_else(|e| e.into_inner()).entries.remove(path);
+        c.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
     }
 }
 
-fn saecho_cache_store(path: PathBuf, mut entry: SaechoPendingEntry) {
-    let mut guard = saecho_pending_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if !guard.entries.contains_key(&path) && guard.entries.len() >= SAECHO_PENDING_CACHE_MAX {
-        if let Some(oldest) = guard.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
-            guard.entries.remove(&oldest);
-        }
-    }
-    guard.tick = guard.tick.wrapping_add(1);
-    entry.tick = guard.tick;
-    guard.entries.insert(path, entry);
+fn saecho_cache_store(path: PathBuf, stamp: FileStamp, entry: SaechoPendingEntry) {
+    let cost = path.as_os_str().len()
+        + entry.head_probe.capacity()
+        + entry.tail_probe.capacity()
+        + entry.owners.heap_bytes()
+        + std::mem::size_of::<SaechoPendingEntry>();
+    saecho_pending_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(path, stamp, entry, cost);
 }
 
 /// Non-blocking heap census reading for `saecho.pending` incremental transcript line cache.
@@ -385,20 +362,7 @@ pub(crate) fn saecho_pending_census() -> Reading {
     let Some(m) = SAECHO_PENDING_CACHE.get() else {
         return base.entries(0).bytes(0);
     };
-    base.read(m, |r, c| {
-        let bytes: u64 = c
-            .entries
-            .iter()
-            .map(|(p, e)| {
-                (p.as_os_str().len()
-                    + e.head_probe.capacity()
-                    + e.tail_probe.capacity()
-                    + e.owners.heap_bytes()
-                    + std::mem::size_of::<SaechoPendingEntry>()) as u64
-            })
-            .fold(0u64, u64::saturating_add);
-        r.entries(c.entries.len()).bytes(bytes)
-    })
+    base.read(m, |r, c| r.entries(c.len()).bytes(c.total_bytes() as u64))
 }
 
 /// Exact complete-line count in `[start, min(size, start + MAX_TRANSCRIPT_SCAN_BYTES))` matching
@@ -417,30 +381,17 @@ pub(crate) fn count_pending_transcript_lines(
             return None;
         }
     };
-    let sdev = smeta.dev();
-    let sino = smeta.ino();
-    let ssize = smeta.len();
-    let (smtime_ns, sctime_ns) = saecho_meta_ns(&smeta);
+    let sstamp = FileStamp::from_meta(&smeta);
     let sstart = scan_start(&smeta, prior).0;
 
     // Fast path 1: settled unchanged regular file -> 0 opens, 0 bytes read.
-    if saecho_settled(smtime_ns, sctime_ns) {
-        let mut guard = saecho_pending_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let hit = guard
-            .entries
-            .get(&real)
-            .filter(|e| {
-                (e.dev, e.ino, e.size, e.mtime_ns, e.ctime_ns, e.start)
-                    == (sdev, sino, ssize, smtime_ns, sctime_ns, sstart)
-            })
-            .map(|e| e.lines);
-        if let Some(lines) = hit {
-            guard.tick = guard.tick.wrapping_add(1);
-            let tick = guard.tick;
-            if let Some(e) = guard.entries.get_mut(&real) {
-                e.tick = tick;
-            }
-            return Some(lines);
+    if sstamp.settled() {
+        if let Some(e) = saecho_pending_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_if(&real, |s, e| *s == sstamp && e.start == sstart)
+        {
+            return Some(e.lines);
         }
     }
 
@@ -448,21 +399,14 @@ pub(crate) fn count_pending_transcript_lines(
     // fail-open-allow: a transcript that does not open is nothing to echo; pending reads zero matching open_transcript
     let mut f = open_no_follow(&real, OpenOptions::new().read(true), true).ok()?;
     let fmeta = f.metadata().ok().filter(fs::Metadata::is_file)?;
-    let fdev = fmeta.dev();
-    let fino = fmeta.ino();
-    let fsize = fmeta.len();
-    let (fmtime_ns, fctime_ns) = saecho_meta_ns(&fmeta);
+    let fstamp = FileStamp::from_meta(&fmeta);
+    let fsize = fstamp.len;
     let fstart = scan_start(&fmeta, prior).0;
     if fstart == fsize {
         saecho_cache_store(
             real,
+            fstamp,
             SaechoPendingEntry {
-                tick: 0,
-                dev: fdev,
-                ino: fino,
-                size: fsize,
-                mtime_ns: fmtime_ns,
-                ctime_ns: fctime_ns,
                 start: fstart,
                 counted_end: fstart,
                 lines: 0,
@@ -479,27 +423,18 @@ pub(crate) fn count_pending_transcript_lines(
     let cached = saecho_pending_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entries
-        .get(&real)
-        .cloned();
-    if let Some(entry) = cached.filter(|e| {
-        (e.dev, e.ino, e.start) == (fdev, fino, fstart)
+        .get_entry(&real)
+        .map(|(&s, e)| (s, e.clone()));
+    if let Some((_, entry)) = cached.filter(|(es, e)| {
+        (es.dev, es.ino, e.start) == (fstamp.dev, fstamp.ino, fstart)
             && e.counted_end >= fstart
             && e.counted_end <= limit
-            && (fsize > e.size || (fsize == e.size && (fmtime_ns, fctime_ns) == (e.mtime_ns, e.ctime_ns)))
+            && (fsize > es.len || fstamp == *es)
             && saecho_verify_probes(&f, e)
     }) {
         if entry.counted_end == limit {
             let lines = entry.lines;
-            saecho_cache_store(
-                real,
-                SaechoPendingEntry {
-                    size: fsize,
-                    mtime_ns: fmtime_ns,
-                    ctime_ns: fctime_ns,
-                    ..entry
-                },
-            );
+            saecho_cache_store(real, fstamp, entry);
             return Some(lines);
         }
         // Check warm transcript_tail for `[entry.counted_end..limit)` before streaming disk delta.
@@ -510,7 +445,7 @@ pub(crate) fn count_pending_transcript_lines(
                     .or_else(|| (path != real).then(|| crate::transcript_tail::read_tail_if_warm(path, delta_want, settings)).flatten())
             })
             .flatten()
-            .filter(|t| (t.dev, t.ino) == (fdev, fino) && t.size == fsize && t.file_start <= entry.counted_end);
+            .filter(|t| (t.dev, t.ino) == (fstamp.dev, fstamp.ino) && t.size == fsize && t.file_start <= entry.counted_end);
 
         let mut owners = entry.owners;
         let (add_lines, new_end) = if let Some(ref tail) = warm_delta {
@@ -530,13 +465,8 @@ pub(crate) fn count_pending_transcript_lines(
         if let Some((head_probe, tail_probe)) = probes {
             saecho_cache_store(
                 real,
+                fstamp,
                 SaechoPendingEntry {
-                    tick: 0,
-                    dev: fdev,
-                    ino: fino,
-                    size: fsize,
-                    mtime_ns: fmtime_ns,
-                    ctime_ns: fctime_ns,
                     start: fstart,
                     counted_end: new_end,
                     lines: total_lines,
@@ -557,7 +487,7 @@ pub(crate) fn count_pending_transcript_lines(
                 .or_else(|| (path != real).then(|| crate::transcript_tail::read_tail_if_warm(path, cold_want, settings)).flatten())
         })
         .flatten()
-        .filter(|t| (t.dev, t.ino) == (fdev, fino) && t.size == fsize && t.file_start <= fstart);
+        .filter(|t| (t.dev, t.ino) == (fstamp.dev, fstamp.ino) && t.size == fsize && t.file_start <= fstart);
 
     let mut owners = CachedOwners::default();
     let (lines, counted_end, probes) = if let Some(ref tail) = warm_cold {
@@ -575,13 +505,8 @@ pub(crate) fn count_pending_transcript_lines(
     if let Some((head_probe, tail_probe)) = probes {
         saecho_cache_store(
             real,
+            fstamp,
             SaechoPendingEntry {
-                tick: 0,
-                dev: fdev,
-                ino: fino,
-                size: fsize,
-                mtime_ns: fmtime_ns,
-                ctime_ns: fctime_ns,
                 start: fstart,
                 counted_end,
                 lines,
@@ -623,49 +548,36 @@ fn scan_transcript(path: &Path, prior: (u64, u64)) -> (Vec<OwnerEntry>, (u64, u6
     if off.0 == fsize {
         return (Vec::new(), off, true);
     }
-    let fdev = meta.dev();
-    let fino = meta.ino();
-    let (fmtime_ns, fctime_ns) = saecho_meta_ns(&meta);
+    let fstamp = FileStamp::from_meta(&meta);
     let fstart = off.0;
     let limit = fsize.min(fstart.saturating_add(MAX_TRANSCRIPT_SCAN_BYTES));
 
     let cached = SAECHO_PENDING_CACHE
         .get()
-        .and_then(|c| c.lock().unwrap_or_else(|e| e.into_inner()).entries.get(&real).cloned());
-    if let Some(entry) = cached.filter(|e| {
+        .and_then(|c| c.lock().unwrap_or_else(|e| e.into_inner()).get_entry(&real).map(|(&s, e)| (s, e.clone())));
+    if let Some((es, entry)) = cached.filter(|(es, e)| {
         !e.owners.overflow
-            && (e.dev, e.ino, e.start) == (fdev, fino, fstart)
+            && (es.dev, es.ino, e.start) == (fstamp.dev, fstamp.ino, fstart)
             && e.counted_end >= fstart
             && e.counted_end <= limit
-            && (fsize > e.size || (fsize == e.size && (fmtime_ns, fctime_ns) == (e.mtime_ns, e.ctime_ns)))
-            && ((fsize == e.size
-                && (fmtime_ns, fctime_ns) == (e.mtime_ns, e.ctime_ns)
-                && saecho_settled(fmtime_ns, fctime_ns))
-                || saecho_verify_probes(&f, e))
+            && (fsize > es.len || fstamp == *es)
+            && ((fstamp == *es && fstamp.settled()) || saecho_verify_probes(&f, e))
     }) {
         let mut entries = entry.owners.entries;
-        if fsize == entry.size {
-            return (entries, (entry.counted_end, fino), true);
+        if fsize == es.len {
+            return (entries, (entry.counted_end, fstamp.ino), true);
         }
         return match scan_file_owner_entries(&mut f, entry.counted_end, limit, &mut entries) {
-            Some(end) => (entries, (end, fino), true),
+            Some(end) => (entries, (end, fstamp.ino), true),
             None => (Vec::new(), prior, false),
         };
     }
 
     let mut entries = Vec::new();
     match scan_file_owner_entries(&mut f, fstart, limit, &mut entries) {
-        Some(end) => (entries, (end, fino), true),
+        Some(end) => (entries, (end, fstamp.ino), true),
         None => (Vec::new(), prior, false),
     }
-}
-
-fn setting_usize(settings: Option<&BTreeMap<String, Value>>, key: &str, default: usize, min: usize, max: usize) -> usize {
-    settings
-        .and_then(|s| s.get(key))
-        .and_then(Value::as_i64)
-        .and_then(|n| usize::try_from(n).ok())
-        .map_or(default, |n| n.clamp(min, max))
 }
 
 fn opening_line(text: &str, max_chars: usize) -> String {
@@ -745,7 +657,7 @@ pub(crate) fn saecho_sweep_with_store(
     atpath: Option<&str>,
     seat: &str,
     store: Option<&ChatStore>,
-    settings: Option<&BTreeMap<String, Value>>,
+    _settings: Option<&BTreeMap<String, Value>>,
 ) -> Result<(), String> {
     let agent = agent_id.trim();
     if agent.is_empty() || seat.is_empty() { return Ok(()); }
@@ -779,9 +691,9 @@ pub(crate) fn saecho_sweep_with_store(
     } else if fresh.is_empty() {
         new_off
     } else if let Some(chat_store) = store {
-        let digest_over = setting_usize(settings, "saecho.digest_over", DEFAULT_DIGEST_OVER, 1, 256);
-        let line_chars = setting_usize(settings, "saecho.digest_line_chars", DEFAULT_DIGEST_LINE_CHARS, 40, 2000);
-        let max_posts = setting_usize(settings, "saecho.max_posts_per_pass", DEFAULT_MAX_POSTS_PER_PASS, 1, 256);
+        let digest_over = DEFAULT_DIGEST_OVER;
+        let line_chars = DEFAULT_DIGEST_LINE_CHARS;
+        let max_posts = DEFAULT_MAX_POSTS_PER_PASS;
         let batch = &fresh[..fresh.len().min(max_posts)];
         let capped = fresh.len() > max_posts;
         let now_s = fleetd_infra::time::UtcTimestamp::now().map(fleetd_infra::time::UtcTimestamp::as_unix_f64);
@@ -828,18 +740,12 @@ pub(crate) fn saecho_sweep_with_store(
     replace_atomic(&spath, pyjson::dumps_spaced(&PyJson::from(&doc)).as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| format!("saecho save: {e}"))?;
     if ok && final_off != prior {
         let real = fs::canonicalize(&path).unwrap_or(path);
-        if let Ok(meta) = fs::symlink_metadata(&real) {
-            if meta.file_type().is_file() && meta.ino() == final_off.1 && meta.len() == final_off.0 {
-                let (mtime_ns, ctime_ns) = saecho_meta_ns(&meta);
+        if let Some(stamp) = FileStamp::of_file(&real) {
+            if stamp.ino == final_off.1 && stamp.len == final_off.0 {
                 saecho_cache_store(
                     real,
+                    stamp,
                     SaechoPendingEntry {
-                        tick: 0,
-                        dev: meta.dev(),
-                        ino: meta.ino(),
-                        size: final_off.0,
-                        mtime_ns,
-                        ctime_ns,
                         start: final_off.0,
                         counted_end: final_off.0,
                         lines: 0,

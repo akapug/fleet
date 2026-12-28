@@ -7,9 +7,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-/// `job_wait_poll_ms` paced the reads this feed replaced. A policy file that still holds it starts fabd as before.
-pub fn retired(key: &str) -> bool { key == "job_wait_poll_ms" }
-
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }
 
 /// Who waits for which job. Its lock is taken under the store lock (`publish`), never the other way round.

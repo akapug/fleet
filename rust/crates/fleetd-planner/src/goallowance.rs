@@ -348,7 +348,7 @@ pub fn read_board(root: &Path, s: &Settings, now: f64, months: &BTreeMap<String,
     if !ledger_resume::has_ledger(&path) {
         return (None, Some(format!("no proxy-usage ledger at {}", path.display())), Census::new());
     }
-    let retain_s = s.number("proxyusage.retain_s").unwrap_or(691_200.0);
+    let retain_s = 691_200.0_f64;
     let floor = now - retain_s;
     let ckpt = checkpoint_path(&path, CKPT_NAME);
     if slot.is_none() {

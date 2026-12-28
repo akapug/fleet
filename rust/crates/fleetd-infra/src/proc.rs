@@ -161,8 +161,8 @@ pub fn children_of(pid: u32) -> Vec<u32> {
     direct_children_macos(pid)
 }
 
-/// Direct children the kernel still lists under this process (`/proc/<pid>/task/<tid>/children`).
-fn direct_children(proc_root: &Path, pid: u32) -> Vec<u32> {
+/// Direct children the kernel still lists under this process (`<proc_root>/<pid>/task/<tid>/children`).
+pub fn direct_children(proc_root: &Path, pid: u32) -> Vec<u32> {
     let mut kids = Vec::new();
     let Ok(tasks) = std::fs::read_dir(proc_root.join(pid.to_string()).join("task")) else {
         return kids;
@@ -319,6 +319,19 @@ pub fn thread_id() -> Option<u32> {
     u32::try_from(tid).ok()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn thread_label() -> Option<String> {
+    let current = std::thread::current();
+    let name = current.name().unwrap_or("thread");
+    Some(format!("{name}#{}", thread_id()?))
+}
+
+/// No kernel thread id off Linux/macOS: unknown is `None`, never a guess.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn thread_label() -> Option<String> {
+    None
+}
+
 /// CPU time the calling thread has run (its schedstat's first field on Linux; `CLOCK_THREAD_CPUTIME_ID` on macOS).
 #[cfg(target_os = "linux")]
 pub fn thread_cpu() -> Option<Duration> {
@@ -363,7 +376,7 @@ pub fn task_cpu(tid: u32) -> Option<Duration> {
     ))
 }
 
-/// Bytes the calling thread has read from files, pipes and sockets alike (its io record's rchar).
+/// Bytes the calling thread has read from files, pipes and sockets alike (its io record's rchar): counts copies too (rchar).
 #[cfg(target_os = "linux")]
 pub fn thread_read_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/thread-self/io").ok()?;
@@ -431,7 +444,14 @@ pub fn thread_io_delta(mark: Option<ThreadIo>) -> Option<(u64, u64)> {
     Some((after.rchar.saturating_sub(before.rchar.saturating_add(before.own)), after.wchar.saturating_sub(before.wchar)))
 }
 
-#[cfg(target_os = "linux")]
+/// What one `/proc/<pid>/io` record says went to and from the DISK: `(read_bytes, write_bytes - cancelled_write_bytes)`,
+/// each None where its line does not read. `rchar` and `wchar` count every byte a call moved, so a copy out of the page
+/// cache, /dev/shm, a pipe or a socket counts like the disk; these two do not.
+pub fn disk_io(text: &str) -> (Option<u64>, Option<u64>) {
+    let cancelled = io_counter(text, "cancelled_write_bytes:").unwrap_or(0);
+    (io_counter(text, "read_bytes:"), io_counter(text, "write_bytes:").map(|w| w.saturating_sub(cancelled)))
+}
+
 pub(crate) fn io_counter(text: &str, field: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(field))?.trim().parse().ok()
 }
@@ -1260,6 +1280,8 @@ pub fn lower_own_priority(increment: i32) {
 /// SIGABRT, the signal a Rust process ends by when an allocation fails (under [`limit_own_data`]'s bound).
 pub const SIGABRT: i32 = libc::SIGABRT;
 
+/// SIGTERM, SIGKILL and SIGINT as this platform numbers them, for callers that signal through [`signal_pid`] and
+/// [`signal_group`].
 pub const SIGTERM: i32 = libc::SIGTERM;
 pub const SIGKILL: i32 = libc::SIGKILL;
 pub const SIGINT: i32 = libc::SIGINT;

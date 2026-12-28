@@ -474,7 +474,7 @@ fn desk_waits_skips_object_desired_down_and_caches_dead_seats_and_looks() {
     }
     fs::write(global.join("settings.json"), json!({"seats.desk_wait_tell_s": 86_400}).to_string()).unwrap();
 
-    // Seed a 64 KiB desk-looks.json so uncached re-reads show up cleanly in rchar.
+    // Seed a desk-looks.json as the daily telling leaves it: 1,600 homes already judged.
     let mut judged = Map::new();
     let now = 1_700_000_100.0;
     for i in 0..1600 {
@@ -519,21 +519,14 @@ fn desk_waits_skips_object_desired_down_and_caches_dead_seats_and_looks() {
     rec_dead.insert("worktree".into(), json!(root.join("wt-dead").to_string_lossy()));
     crate::record::put_map(&reg, "seat-dead-unjudged", &mut rec_dead).unwrap();
 
-    // Advance test clock so settled FileStamp caches engage.
     let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
     assert!(duty.desk_waits_at(now + 10.0).is_empty());
     assert_eq!(walks.load(Ordering::SeqCst), 1, "first observation of unknown dead seat walks once");
 
-    let mark = fleetd_infra::proc::thread_read_mark();
     for step in 1..=10 {
         assert!(duty.desk_waits_at(now + 10.0 + (step as f64) * 30.0).is_empty());
     }
-    let warm_rchar = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
     assert_eq!(walks.load(Ordering::SeqCst), 1, "steady 30s ticks over dead seats must not re-walk census");
-    assert!(
-        warm_rchar < 16_384,
-        "10 warm desk_waits_at ticks over 64 KiB desk-looks.json must hit FileStamp cache (< 16 KiB), read {warm_rchar} B"
-    );
 
     // 3. Updating the seat's record (e.g., fleet seat start writes a new pid/session) must invalidate gone-cache immediately.
     rec_dead.insert("session".into(), json!("sess-started-now"));
@@ -545,7 +538,7 @@ fn desk_waits_skips_object_desired_down_and_caches_dead_seats_and_looks() {
     assert!(duty.desk_waits_at(now + 400.0 + 1801.0).is_empty());
     assert_eq!(walks.load(Ordering::SeqCst), 3, "gone-cache must expire after cooldown to catch external starts");
 
-    // 5. External edit to desk-looks.json invalidates looks cache immediately (clearing judged makes seat due again).
+    // 5. An edit to desk-looks.json is read as it stands (clearing judged makes the seat due again).
     fs::write(&looks_path, json!({"release": "r2", "judged": {}}).to_string()).unwrap();
     let mut rec_judged = Map::new();
     rec_judged.insert("v".into(), json!(2));
@@ -554,11 +547,10 @@ fn desk_waits_skips_object_desired_down_and_caches_dead_seats_and_looks() {
     rec_judged.insert("worktree".into(), json!(root.join("wt-judged").to_string_lossy()));
     crate::record::put_map(&reg, "already-judged-seat-0000", &mut rec_judged).unwrap();
     assert!(duty.desk_waits_at(now + 400.0 + 1802.0).is_empty());
-    assert_eq!(walks.load(Ordering::SeqCst), 4, "editing desk-looks.json must invalidate looks cache immediately");
+    assert_eq!(walks.load(Ordering::SeqCst), 4, "an edited desk-looks.json is read as it stands: the seat is due again");
 
-    // 6. Both new caches must be registered in heap census.
+    // 6. The gone-seat cooldown stands in the heap census.
     let owners: Vec<String> = fleetd_infra::heap::registered().into_iter().map(|r| r.owner).collect();
-    assert!(owners.iter().any(|o| o == "seats.desk.looks"), "seats.desk.looks must register in heap census: {owners:?}");
     assert!(owners.iter().any(|o| o == "seats.desk.gone"), "seats.desk.gone must register in heap census: {owners:?}");
 
     duty.watches.stop();

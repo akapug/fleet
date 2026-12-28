@@ -201,7 +201,7 @@ fn program(duty: &SeatsDuty, settings: &Map<String, Value>, caller_path: Option<
 }
 
 /// The folder's git checkout: its top, and the main checkout it is a worktree of.
-fn checkout(folder: &str) -> Option<(PathBuf, PathBuf)> {
+pub(super) fn checkout(folder: &str) -> Option<(PathBuf, PathBuf)> {
     let out = std::process::Command::new("git").args(["-C", folder, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])
         .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_COMMON_DIR").output().ok().filter(|o| o.status.success())?;
     let text = String::from_utf8(out.stdout).ok()?;

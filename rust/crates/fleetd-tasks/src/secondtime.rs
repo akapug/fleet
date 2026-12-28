@@ -103,6 +103,7 @@ fn matters(row: &Row) -> Vec<Matter> {
 }
 
 /// Every matter on `r`, oldest task first (deterministic numeric order so `.rev().take(MATTERS_MAX)` keeps the newest).
+/// native-only: the repeats this door itself counted, natively
 fn all_matters(r: &record::Record) -> Vec<Matter> {
     let mut rows: Vec<&Row> = r.records().filter(|row| said_of(row).next().is_some()).collect();
     rows.sort_by(|a, b| {
@@ -206,6 +207,7 @@ impl Tasks {
     }
 
     /// The open tasks that hold no repeat yet, as (id, title): what a repeat may turn out to be about.
+    /// native-only: the rows a repeat may be counted on: the count is a native write, so a repeat of a routed task opens its own row
     pub fn second_time_tasks(&self) -> Result<Vec<(String, String)>, String> {
         self.with_record(|r| {
             r.refresh()?;
@@ -309,6 +311,7 @@ fn matter_owner(global: &std::path::Path, st: &settings::Settings, said: &Said) 
 }
 
 /// The one write of [`Tasks::second_time`], under the record's lock.
+/// native-only: the row a repeat is counted on, which is written natively; a new id is minted past the union's
 fn place(r: &mut record::Record, said: &Said, by: &str, rows_per_day: usize, past: u64, owner: &str) -> Result<(String, How), String> {
     let all = all_matters(r);
     if let Some(m) = all.iter().find(|m| r.get(&m.row).is_some_and(|row| said_of(row).any(|x| record::s(x, "id") == said.id))) {

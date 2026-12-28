@@ -19,8 +19,8 @@ Seven short engineering rules that every agent starts with. They apply within th
   is capacity for it. Stay in your own project. Do not invent tasks to stay
   busy. An empty list is a good place to stop.
 - [scope] You may make the code safer without asking, when nobody loses a
-  feature. Remove duplicates. Ask a person before you remove a feature or do
-  something that cannot be undone.
+  feature. Remove duplicates. Remove it when you can put it back, and say so.
+  Ask before what cannot come back.
 - [oversight] An automatic fix needs clear evidence, a record of what it did,
   and an undo that will not overwrite newer work. Keep doubt visible.
 - [calibration] Note when a rule here helped and when it was overridden. Rules

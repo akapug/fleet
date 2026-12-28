@@ -112,7 +112,7 @@ Start it with `fleet seat spawn NAME`. `fleet seat list` shows what is running.
 
 | Flag | Taken from |
 |---|---|
-| `--cli` | the name's ending (`-claude`, `-codex`, `-neon`, `-devin`, `-grok`), else the only agent program on the server's `PATH` |
+| `--cli` | the name's ending: the program (`-claude`, `-codex`, `-agy`, `-devin`, `-grok`, `-opencode`) or the maker of a model it runs (`-neon`); else the only agent program found on your `PATH`, then the server's, then in the usual install folders |
 | `--harness`, `--family` | that program |
 | `--model` | the program's default in `seats.vendor_cli_model`; for Claude Code, `seat.start_model` |
 | `--project` | the project your folder belongs to, else the folder's name |

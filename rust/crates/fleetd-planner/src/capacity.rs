@@ -281,7 +281,7 @@ pub struct Seat {
     pub project: Option<String>,
     /// `retired` or `archived` when the record says so.
     pub gone: Option<&'static str>,
-    /// The record as it read (the plan-pace key and model fields are read from it), None when it did not read.
+    /// The record as it read (the role and model fields are read from it), None when it did not read.
     pub record: Option<Value>,
 }
 
@@ -310,6 +310,9 @@ pub struct Inputs {
     pub verdicts: Option<LiveReader>,
     /// Which split seats spend now ([`Activity`]); None reads every seat unread.
     pub activity: Option<Activity>,
+    running: BTreeMap<String, Option<u64>>,
+    /// The seats the round's process census proved gone, told by whoever took that census.
+    pub(crate) gone: std::sync::OnceLock<std::collections::BTreeSet<String>>,
     /// The API-credit accounts (`capacity.api_credit_budgets`): a seat whose key is gated answers 0 lanes at every door.
     pub credit: crate::apicredit::Credit,
     /// Measured Antigravity pool room from the agy account meter (`agymeter::room`, distinct logins summed once):
@@ -341,6 +344,7 @@ pub struct Inputs {
 /// Round-scoped records read once by [`Inputs::load_with_shared`] and reused by [`crate::reading::Room::load_with_shared`],
 /// avoiding duplicate reads of `even-pace.json`, `agy-usage.json`, and the seat register within the same resident round.
 pub(crate) struct SharedRoundReads {
+    pub(crate) memos: Result<Vec<crate::reading::Memo>, (&'static str, String)>,
     pub(crate) published_pools: Result<Vec<crate::pools::Pool>, String>,
     pub(crate) publication_fresh_until: Result<f64, String>,
     pub(crate) agy_doc: Result<Option<Value>, String>,
@@ -353,9 +357,35 @@ impl Inputs {
     }
 
     pub(crate) fn load_with_shared(root: &Path, now: f64) -> (Inputs, Option<SharedRoundReads>) {
+        let (mut inputs, shared, credit) = Self::load_core(root, now, true);
+        if let Some(credit) = credit {
+            inputs = inputs.with_credit(credit);
+        }
+        inputs.finish_deferred(now, false);
+        (inputs, shared)
+    }
+
+    /// Lean input load for `modetell::Pass`: loads only what `reading::judge` and `record` read
+    /// (`settings`, `even-pace`, `agy-usage`, `register`, `memos`, `budgets`), deferring `seat-catalog`,
+    /// `apicredit` (`proxy-usage` fold), `word_history` (`settings-changes.jsonl`), `seat-facts.json`,
+    /// `autoswitch.json`, and `compute_shares` until [`Self::finish_for_modetell`] is called on an actual
+    /// mode-edge delivery to a worded seat.
+    pub(crate) fn load_for_modetell(root: &Path, now: f64) -> (Inputs, Option<SharedRoundReads>) {
+        let (inputs, shared, _) = Self::load_core(root, now, false);
+        (inputs, shared)
+    }
+
+    /// Complete the deferred fields skipped by [`Self::load_for_modetell`] so [`Self::width_over_plan`] /
+    /// [`Self::door`] answer identically to [`Self::load_with_shared`].
+    pub(crate) fn finish_for_modetell(&mut self, now: f64) {
+        self.finish_deferred(now, true);
+    }
+
+    fn load_core(root: &Path, now: f64, eager: bool) -> (Inputs, Option<SharedRoundReads>, Option<crate::apicredit::Credit>) {
         let settings = Settings::load(root);
         let mut shared = None;
-        let (clock, register, catalog, pool_words, agy_room) = match &settings {
+        let mut running = BTreeMap::new();
+        let (clock, register, catalog, pool_words, agy_room, credit) = match &settings {
             Ok(s) => {
                 let bound = s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64;
                 let max_age = s.number("vendorread.max_age_s").unwrap_or(2400.0);
@@ -376,51 +406,67 @@ impl Inputs {
                     .flag("capacity.hide_unused_accounts")
                     .then(|| register.as_ref().ok().cloned())
                     .flatten();
+                // One snapshot for the board and the door. A bad file makes only its own count unread.
+                let fresh_s = s.number("stopguard.slots_memo_s").unwrap_or(300.0);
+                let memos = crate::reading::read_memos(&s.path(root, "planner.slots_dir"), s, |name, memo| {
+                    if memo.is_some_and(|m| now - m.at > fleetd_bones::lanecap_sample::GONE_AFTER_S) { return; }
+                    let count = memo.filter(|m| now - m.at <= fresh_s).and_then(|m| m.running).and_then(|n| u64::try_from(n).ok());
+                    running.insert(name.to_lowercase(), count);
+                });
                 shared = Some(SharedRoundReads {
+                    memos,
                     published_pools: published,
                     publication_fresh_until,
                     agy_doc,
                     raw_register,
                 });
-                (
-                    cap_clock(s, now),
-                    register,
-                    read_catalog(&s.path(root, "planner.catalog_file")),
-                    pool_words,
-                    agy_room,
-                )
+                let credit = eager.then(|| crate::apicredit::Credit::load_with_register(root, s, now, register.as_ref().ok()));
+                let catalog = if eager {
+                    read_catalog(&s.path(root, "planner.catalog_file"))
+                } else {
+                    Ok(BTreeMap::new())
+                };
+                (cap_clock(s, now), register, catalog, pool_words, agy_room, credit)
             }
             Err(why) => {
                 let why = format!("settings unread ({why})");
-                (Clock::utc(now), Err(why.clone()), Err(why), Vec::new(), None)
+                (Clock::utc(now), Err(why.clone()), Err(why), Vec::new(), None, None)
             }
         };
-        let credit = settings.as_ref().map_or_else(|_| crate::apicredit::Credit::default(), |s| crate::apicredit::Credit::load(root, s, now));
-        let mut inputs = Inputs::new(clock, settings, register, catalog).with_credit(credit).with_agy_room(agy_room);
+        let mut inputs = Inputs::new(clock, settings, register, catalog).with_agy_room(agy_room);
         inputs.root = root.to_path_buf();
-        // Each width word with its write (the settings ledger): of two words of one name the newer stands, and the door and
-        // the board say each binding word's age and because, so a stale word reads as stale.
-        if let Ok(s) = &inputs.settings {
-            inputs.words = words::cap_words_aged(&s.words(WORDS_KEY), &inputs.clock, &word_history(root));
-        }
+        inputs.running = running;
         if let (Ok(seats), Ok(s)) = (&mut inputs.register, &inputs.settings) {
             sanitize_register(seats, s, &pool_words);
         }
-        inputs.shares = inputs.compute_shares();
-        inputs.measured = crate::usagefold::published_ceilings(root, now);
-        inputs.last_measured = crate::usagefold::last_published_ceilings(root);
-        let details = crate::usagefold::published_measured_details(root, now);
-        inputs.measured_without_word = details.without_word;
-        inputs.measured_why = details.why;
-        inputs.measured_parked = details.parked_on_admitting;
+        (inputs, shared, credit)
+    }
+
+    fn finish_deferred(&mut self, now: f64, load_credit_and_catalog: bool) {
+        let root = self.root.clone();
+        if let Ok(s) = &self.settings {
+            if load_credit_and_catalog {
+                self.catalog = read_catalog(&s.path(&root, "planner.catalog_file"));
+                self.credit = crate::apicredit::Credit::load(&root, s, now);
+            }
+            // Each width word with its write (the settings ledger): of two words of one name the newer stands, and the door and
+            // the board say each binding word's age and because, so a stale word reads as stale.
+            self.words = words::cap_words_aged(&s.words(WORDS_KEY), &self.clock, &word_history(&root));
+        }
+        self.shares = self.compute_shares();
+        self.measured = crate::usagefold::published_ceilings(&root, now);
+        self.last_measured = crate::usagefold::last_published_ceilings(&root);
+        let details = crate::usagefold::published_measured_details(&root, now);
+        self.measured_without_word = details.without_word;
+        self.measured_why = details.why;
+        self.measured_parked = details.parked_on_admitting;
         // An unread cut leaves the authorization standing, but the board must say why.
-        if let Ok(s) = &inputs.settings {
-            match crate::autoswitch::lane_cuts_with(root, s, now) {
-                Ok(cuts) => inputs.pace_cuts = cuts,
-                Err(why) => inputs.pace_unread = Some(why),
+        if let Ok(s) = &self.settings {
+            match crate::autoswitch::lane_cuts_with(&root, s, now) {
+                Ok(cuts) => self.pace_cuts = cuts,
+                Err(why) => self.pace_unread = Some(why),
             }
         }
-        (inputs, shared)
     }
 
     pub fn new(
@@ -448,6 +494,8 @@ impl Inputs {
             catalog,
             verdicts: None,
             activity: None,
+            running: BTreeMap::new(),
+            gone: Default::default(),
             credit: crate::apicredit::Credit::default(),
             agy_room: None,
             measured: BTreeMap::new(),
@@ -472,7 +520,38 @@ impl Inputs {
         self
     }
 
-    /// These inputs with the API-credit accounts `credit` read (`Inputs::load` reads them from the ledger).
+    /// The seats whose helper count did not read: the board asks the process census which of them are gone.
+    pub(crate) fn uncounted(&self) -> impl Iterator<Item = String> + '_ {
+        let unread = |name: &str| self.running.get(&name.to_lowercase()) == Some(&None);
+        self.register.iter().flatten().filter(move |(name, _)| unread(name)).map(|(name, _)| name.clone())
+    }
+
+    /// The places the siblings of `word` already hold: every seat the register gives to that word's family or pool, other
+    /// than `seat` itself. `(holders, sum, unread)`; a seat whose count does not read is named, and `unread` says so.
+    fn word_holders(&self, word: &str, seat: &str) -> (Vec<String>, u64, bool) {
+        let (mut holders, mut sum, mut unread) = (Vec::new(), 0u64, false);
+        let Ok(register) = &self.register else { return (holders, sum, unread) };
+        for (name, sibling) in register {
+            if name == seat || sibling.gone.is_some() || sibling.family.as_deref() != Ok(word) {
+                continue;
+            }
+            match self.running.get(&name.to_lowercase()) {
+                Some(Some(n)) if *n > 0 => {
+                    holders.push(format!("{name}={n}"));
+                    sum = sum.saturating_add(*n);
+                }
+                // A seat proved gone runs no helper, whatever its last memo says.
+                Some(None) if !self.gone.get().is_some_and(|g| g.contains(name)) => {
+                    holders.push(format!("{name} unread"));
+                    unread = true;
+                }
+                _ => {}
+            }
+        }
+        (holders, sum, unread)
+    }
+
+    /// The API-credit accounts `credit` read (`Inputs::load` reads them from the ledger).
     pub fn with_credit(mut self, credit: crate::apicredit::Credit) -> Inputs {
         self.credit = credit;
         self
@@ -527,6 +606,8 @@ impl Inputs {
             catalog: self.catalog.clone(),
             verdicts: None,
             activity: self.activity.clone(),
+            running: self.running.clone(),
+            gone: self.gone.clone(),
             credit: self.credit.clone(),
             agy_room: self.agy_room.clone(),
             measured: self.measured.clone(),
@@ -687,15 +768,29 @@ impl Inputs {
     ///
     /// The bound reads the ceiling the estate-wide board PUBLISHED (seat-facts.json), never a fresh water-fill: the board
     /// computes ceilings from the unbound authorization ([`Self::door`]), so the bound cannot ratchet its own input down.
-    /// A seat's own standing word is the owner-exception form and is never bounded here; an UNKNOWN or fallback ceiling
-    /// (no pool meters the seat) is not published as one, so it never binds; off with [`MEASURED_BINDS_KEY`] false.
+    /// A seat's own standing word is the owner-exception form and is never bounded here; a fallback ceiling (no pool meters
+    /// the seat) is not published as one, so it never binds; off with [`MEASURED_BINDS_KEY`] false. Where the pool's
+    /// reading is missing, the last published ceiling holds, and without one yesterday's peak, at least 1.
     fn measured_under(&self, seat: &str, cap: &Limit) -> Option<(u64, String)> {
         let on = self.settings.as_ref().is_ok_and(|s| s.get(MEASURED_BINDS_KEY) != Value::Bool(false));
         if !on || self.own_word(seat).is_some() {
             return None;
         }
-        let (lanes, from) = self.measured.get(seat)?;
-        cap.lanes_over(*lanes).then(|| (*lanes, format!("measured ceiling {lanes} (from {from})")))
+        let unread = self.measured_why.get(seat).is_some_and(|why| why.starts_with("pool ceiling UNKNOWN"));
+        let (lanes, said) = if let Some((lanes, from)) = self.measured.get(seat) {
+            (*lanes, format!("measured ceiling {lanes} (from {from})"))
+        } else if let Some((lanes, from)) = self.last_measured.get(seat) {
+            // An idle pool reads again only once somebody works on it, so an old 0 leaves one place.
+            let lanes = if unread { (*lanes).max(1) } else { *lanes };
+            (lanes, format!("last published ceiling {lanes} (from {from})"))
+        } else if unread {
+            let peak = crate::doorb::yesterday_peak_by_seat(&self.root, self.clock.now).remove(seat);
+            let lanes = peak.unwrap_or(0).max(1);
+            (lanes, format!("unread pool, so yesterday's peak, at least 1: {lanes}"))
+        } else {
+            return None;
+        };
+        cap.lanes_over(lanes).then_some((lanes, said))
     }
 
     /// Build B's [`crate::doorb::DoorInput`] with caller-supplied rival history (zero extra disk reads when `Room` is held).
@@ -902,6 +997,27 @@ impl Inputs {
         })
     }
 
+    fn shared_word(&self, seat: &str, name: &str, source: String) -> Option<Cap> {
+        let n = self.words.get(name).and_then(CapWord::standing)?;
+        let (holders, held, unread) = self.word_holders(name, seat);
+        let mut left = (n.max(0) as u64).saturating_sub(held);
+        // A sibling that did not read may hold any of what is left: this seat then keeps what it runs, never more, and
+        // is never stopped at 0 by a count nobody read.
+        if unread {
+            left = left.min(self.running.get(&seat.to_lowercase()).copied().flatten().unwrap_or(0).max(1));
+        }
+        // An uncapped word (-1) stays uncapped: it says nothing about a count, so there is no sum to take from.
+        let limit = if n < 0 { Limit::of(n) } else { Limit::Lanes(left) };
+        Some(Cap {
+            limit,
+            source: if holders.is_empty() {
+                source
+            } else {
+                format!("{source}; its agents hold {held} of it: {}", holders.join(", "))
+            },
+        })
+    }
+
     fn authorized(&self, seat: &str) -> Result<Cap, Raised> {
         let s = self
             .settings
@@ -935,6 +1051,7 @@ impl Inputs {
                     source,
                 })
         };
+        // `pool` is reserved, not a family name. Its word still precedes the catalog.
         if let Some(cap) = word("pool", "pool word pool=".into()) {
             return Ok(cap);
         }
@@ -948,7 +1065,7 @@ impl Inputs {
                 source: format!("family {family}'s catalog card"),
             });
         }
-        if let Some(cap) = word(&family, format!("family word {family}=")) {
+        if let Some(cap) = self.shared_word(seat, &family, format!("family word {family}=")) {
             return Ok(cap);
         }
         let pairs: Vec<(String, String)> = s
@@ -979,6 +1096,10 @@ impl Inputs {
                     source: room.why.clone(),
                 });
             }
+        }
+        // A local card's share for an agent with no word, as the last board measured it (crate::localmeter).
+        if let Some((n, at)) = crate::localmeter::card_share(&self.root, seat) {
+            return Ok(Cap { limit: Limit::of(n), source: format!("local card share {n}, from the card's reading of {at}") });
         }
         let width = s.get("subagent_cap.default").as_u64().unwrap_or(ONE_LANE);
         let class = if width <= 1 {
@@ -1582,6 +1703,39 @@ mod tests {
 
 
     #[test]
+    fn a_family_word_bounds_the_sum_of_its_agents_and_not_each_one() {
+        let counted = |mut i: Inputs, holders: &[(&str, u64)]| -> Inputs {
+            i.running = holders.iter().map(|(s, n)| ((*s).to_owned(), Some(*n))).collect();
+            i
+        };
+        let two = || vec![seat("neon", "gemini-agy"), seat("mediateor", "gemini-agy")];
+        let worded = |holders: &[(&str, u64)]| {
+            counted(inputs(json!({"subagent_cap.by_family": ["gemini-agy=6"]}), two()), holders)
+        };
+        // One agent holds five and the other one: the word of 6 is spent, so each is left the rest of the sum.
+        let i = worded(&[("neon", 5), ("mediateor", 1)]);
+        assert_eq!(i.limit("neon").unwrap(), lanes(5, "family word gemini-agy=; its agents hold 1 of it: mediateor=1"));
+        assert_eq!(i.limit("mediateor").unwrap().limit, Limit::Lanes(1), "{:?}", i.limit("mediateor"));
+        // The account's 6 is spent on one agent: the seventh place is refused, and the refusal names who holds them.
+        let full = worded(&[("neon", 0), ("mediateor", 6)]);
+        let refused = full.limit("neon").unwrap();
+        assert_eq!(refused.limit, Limit::Lanes(0), "{refused:?}");
+        assert!(refused.source.contains("mediateor=6"), "{}", refused.source);
+        // One goes idle and the other gets its place.
+        let idle = worded(&[("neon", 0), ("mediateor", 0)]);
+        assert_eq!(idle.limit("neon").unwrap().limit, Limit::Lanes(6), "an idle agent holds no place");
+        // MUST NOT CHANGE: a family without a word, and an agent's own word.
+        let own_word = counted(inputs(json!({"subagent_cap.by_family": ["neon=4"]}), two()), &[("neon", 5)]);
+        assert_eq!(own_word.limit("neon").unwrap().limit, Limit::Lanes(4), "an agent's own word is its own");
+        let wordless = json!({"subagent_cap.by_family": []});
+        assert_eq!(
+            counted(inputs(wordless.clone(), two()), &[("neon", 5)]).limit("neon"),
+            inputs(wordless, two()).limit("neon"),
+            "a family without a word is unchanged"
+        );
+    }
+
+    #[test]
     fn the_spawn_door_bounds_a_seat_by_its_published_measured_ceiling() {
         let sip = "mode claude SIP: 12 lanes for 6 seats";
         let mut i = inputs(json!({"subagent_cap.by_family": ["claude=48", "o=5"]}), vec![seat("h", "claude"), seat("o", "claude"), seat("w", "claude")]);
@@ -1597,6 +1751,45 @@ mod tests {
         let mut off = inputs(json!({"subagent_cap.by_family": ["claude=48"], "capacity.measured_ceiling_binds": false}), vec![seat("h", "claude")]);
         off.measured = i.measured.clone();
         assert_eq!(off.spawn_limit("h").unwrap().limit, Limit::Lanes(48), "off, the door judges the authorization alone");
+    }
+
+    #[test]
+    fn a_pool_that_does_not_read_holds_its_last_ceiling_or_yesterdays_peak_never_the_family_word() {
+        use crate::usagefold::{last_published_ceilings, publish_seat_facts, published_ceilings, published_measured_details};
+        let root = std::env::temp_dir().join(format!("g5-cap-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        let now = 2.0 * 86400.0;
+        let publish = |ceiling: Option<i64>, at: f64| {
+            let row = json!({"seat": "g", "family": "claude", "cap": 16, "effective_cap": ceiling,
+                "effective_cap_evidence": ceiling.map(|_| json!({"source": "mode claude@g MIDDLE: 2 lanes"})),
+                "effective_why": ceiling.is_none().then_some("pool ceiling UNKNOWN: mode claude@g MIDDLE: its pace per lane is unmeasured")});
+            publish_seat_facts(&root, &json!({"projects": {"p": {"seats": [row]}}}), at, &Settings::from_doc(Default::default()), &|_| None, None);
+        };
+        let read = || {
+            let mut i = inputs(json!({"subagent_cap.by_family": ["claude=16"]}), vec![seat("g", "claude")]);
+            i.root = root.clone();
+            i.measured = published_ceilings(&root, now);
+            i.last_measured = last_published_ceilings(&root);
+            i.measured_why = published_measured_details(&root, now).why;
+            i.spawn_limit("g").unwrap()
+        };
+        publish(Some(2), now - 120.0);
+        publish(None, now - 60.0);
+        publish(None, now);
+        let held = read();
+        assert_eq!(held.limit, Limit::Lanes(2), "the last published ceiling holds: {held:?}");
+        publish(Some(0), now - 30.0);
+        publish(None, now);
+        let from_zero = read();
+        assert_eq!(from_zero.limit, Limit::Lanes(1), "an old 0 never shuts an idle pool for good: {from_zero:?}");
+        std::fs::remove_file(root.join(".state/rulehost/seat-facts.json")).unwrap();
+        publish(None, now);
+        let line = json!({"at": now - 3600.0, "seats": [["g", "p", "claude", 3, 17, "turn 1 + 2 subagents"]]});
+        std::fs::write(root.join(".state/lane-capacity.jsonl"), format!("{line}\n")).unwrap();
+        let peak = read();
+        assert_eq!(peak.limit, Limit::Lanes(2), "with no ceiling ever, yesterday's peak: {peak:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

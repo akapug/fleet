@@ -32,14 +32,6 @@ impl Reading {
     /// Is the seat measured AND faulty? The only answer that opens an episode.
     pub fn is_unwell(&self) -> bool { matches!(self, Reading::Unwell(_)) }
 
-    /// The words a page would print, or `None` when there is no fault to page.
-    pub fn words(&self) -> Option<&str> {
-        match self {
-            Reading::Unwell(words) => Some(words),
-            _ => None,
-        }
-    }
-
     /// The reason the sensor did not read, or `None` when it did.
     pub fn why(&self) -> Option<&str> {
         match self {
@@ -807,8 +799,10 @@ fn is_overlay(tail: &str) -> bool {
 pub fn pane_mark(tail: &str, settings: &PaneSettings) -> Option<(String, String)> {
     let prompts = &settings.prompts;
     // A HELPER'S PAGE FIRST: its exact last line says what the pane is, whatever the chat it covers still shows above.
-    if let Some(page) = crate::cliprompt::asking(tail, prompts).filter(|p| p.helper_page()) {
-        return Some(("prompt".to_owned(), crate::cliprompt::blocked(page)));
+    if crate::cliprompt::has_helper_page_tail(tail, prompts) {
+        if let Some(page) = crate::cliprompt::asking(tail, prompts).filter(|p| p.helper_page()) {
+            return Some(("prompt".to_owned(), crate::cliprompt::blocked(tail, page)));
+        }
     }
     if settings.agy_signin {
         if let Some(why) = agy_pane_login_refusal(tail) {
@@ -840,7 +834,7 @@ pub fn pane_mark(tail: &str, settings: &PaneSettings) -> Option<(String, String)
     // question in the window is then a remnant of one already answered or dead, still inside the scrollback window —
     // so only a pane that is none of those reads blocked at the question it still shows.
     if let Some(prompt) = crate::cliprompt::asking(tail, prompts) {
-        return Some(("prompt".to_owned(), crate::cliprompt::blocked(prompt)));
+        return Some(("prompt".to_owned(), crate::cliprompt::blocked(tail, prompt)));
     }
     // THE TOP OF THE BOX AND NOTHING UNDER IT: the deciding row is a rule with the session's name in it, so the input
     // box is there and its prompt was not yet drawn when the look was taken. That look says nothing: it begins a
@@ -872,6 +866,31 @@ use fleetd_bones::seat_passes::{boxed_composer, is_box_edge, rules_off, PaneChro
 pub const ROWS_PER_SEAT: usize = 512;
 
 pub const LEDGER_VERSION: i64 = 1;
+
+/// The words a reading begins with when the vendor says the account's prepaid balance is gone ([`credit_empty`]); the
+/// Agents page names the fault by them (`pages_people_trace.rs` `faults_of`).
+pub const CREDIT_EMPTY: &str = "its credit is empty";
+const CREDIT_CLASS: &str = "credit_balance_exhausted";
+
+/// Whether an error answer says the account's prepaid balance is gone, by the vendor's code or its sentence. The gateway
+/// passes it on as a 502, so the status says nothing.
+pub fn credit_empty(answer: &str) -> bool {
+    let text = answer.trim();
+    let body = api_status(text).and_then(|status| text.split_once(&status)).map_or(text, |(_, rest)| rest.trim_start_matches([' ', ':']));
+    // OpenAI's sentence, and Anthropic's, which comes as a plain `invalid_request_error` with no code of its own.
+    let sentence = |s: &str| s == "You have no credits remaining" || s.starts_with("You have no credits remaining.")
+        || s.starts_with("Your credit balance is too low to access the Anthropic API");
+    // An explicit error code wins over the prose, which can quote another error.
+    if body.starts_with('{') {
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(body) else { return false };
+        let error = doc.get("error").unwrap_or(&doc);
+        return match error.get("code").and_then(|v| v.as_str()) {
+            Some(code) => code == CREDIT_CLASS,
+            None => error.get("message").and_then(|v| v.as_str()).is_some_and(sentence),
+        };
+    }
+    body == CREDIT_CLASS || sentence(body)
+}
 
 pub const CLASSES: &[&str] = &[
     "invalid_request_error",
@@ -1009,6 +1028,7 @@ pub fn error_class(body: Option<&str>) -> String {
     if let Some(code) = refusal_code(body) {
         return format!("content refusal ({code})");
     }
+    if credit_empty(body) { return CREDIT_CLASS.to_owned(); }
     match json_class_opt(body) {
         JsonClass::Parsed(class) => class.to_owned(),
         JsonClass::ParsedUnknown => {
@@ -1332,6 +1352,7 @@ pub fn ending_remedy(ending: &serde_json::Value) -> (String, Option<&'static str
     let error = ending.get("error").and_then(|e| e.as_str()).unwrap_or("");
     let text = ending.get("text").and_then(|t| t.as_str()).unwrap_or("");
     let code = api_status(text);
+    if credit_empty(text) { return ("credit empty".to_owned(), None, false); }
     if NO_RETRY.contains(&error)
         || matches!(code.as_deref(), Some("401") | Some("403") | Some("404"))
         || auth_text(text)
@@ -1541,15 +1562,20 @@ pub struct ApiSettings {
     pub vendor_reset_zone: Vec<String>,
 }
 
+/// Consecutive API errors before the seat-health api sensor fires.
+const API_ERRORS_BAR: i64 = 3;
+/// Seconds a seat may keep sending with no request going through before its api sensor fires.
+const API_NO_SUCCESS_S: f64 = 600.0;
+
 impl ApiSettings {
     /// The settings as `get` answers each key; a key it does not answer keeps the shipped default.
     pub fn read(get: impl Fn(&str) -> Option<serde_json::Value>) -> ApiSettings {
         let d = ApiSettings::default();
         let num = |key: &str, default: f64| get(key).and_then(|v| v.as_f64()).unwrap_or(default);
         ApiSettings {
-            api_errors: num("bones.seathealth.api_errors", d.api_errors as f64) as i64,
-            api_no_success_s: num("bones.seathealth.api_no_success_s", d.api_no_success_s),
-            overload_broken_after_s: num("bones.seathealth.overload_broken_after_s", d.overload_broken_after_s),
+            api_errors: API_ERRORS_BAR,
+            api_no_success_s: API_NO_SUCCESS_S,
+            overload_broken_after_s: d.overload_broken_after_s,
             errored_min: num("bones.seathealth.errored_min", d.errored_min),
             transient_resume_after_s: num("seat.transient_error_resume_after_s", d.transient_resume_after_s),
             dated_wait_grace_s: num("bones.seathealth.dated_wait_grace_s", d.dated_wait_grace_s),
@@ -1742,6 +1768,8 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
         words = format!("content refusal ({code}): the provider refused the seat's context; retrying it cannot pass. {words}");
     } else if over {
         words = format!("request over its cap: fleet's proxy refused the seat's request for its size; retrying it cannot pass, a fold can. {words}");
+    } else if count > 0 && run.sign.as_deref().and_then(|s| s.split_whitespace().nth(1)) == Some(CREDIT_CLASS) {
+        words = format!("{CREDIT_EMPTY}: the vendor refuses each request until it is renewed or topped up. {words}");
     } else if remedy == Some("wait") {
         let prov = provider.clone().unwrap_or_else(|| "upstream".to_owned());
         let hold_words = if let (Some(wu), Some(ra)) = (wait_until, retry_after_s) {
@@ -1759,8 +1787,8 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
         if healed_by_post {
             words.push_str(" (the seat posted to chat after the run, so it is sending, not broken)");
         } else if let Some(mins) = overload_held {
-            words.push_str(&format!(" for {mins} min, past bones.seathealth.overload_broken_after_s"));
-        } else if overload { words.push_str(" (within bones.seathealth.overload_broken_after_s: not paged yet)"); }
+            words.push_str(&format!(" for {mins} min, past overload grace"));
+        } else if overload { words.push_str(" (within overload grace: not paged yet)"); }
     }
     if count > 0 {
         if let Some(sign) = &run.sign {
@@ -1880,6 +1908,7 @@ pub fn turn_reading(
         clock_hm(at),
         (age / 60.0) as i64
     );
+    if credit_empty(&full) { words = format!("{CREDIT_EMPTY}: {words}"); }
     if let (Some(w), Some("continue")) = (walled, remedy_owned.as_deref()) {
         words.push_str(&format!("; it is walled until {} by its error's stated wait", crate::pytext::epoch_ts(w)));
     }
@@ -1936,6 +1965,114 @@ pub struct PaneWatch {
     pub asked: std::collections::BTreeMap<String, Result<Option<Asked>, String>>,
     /// The seats whose last read screen shows neither an input box nor anything else the reader knows.
     pub unknown: std::collections::BTreeSet<String>,
+    /// The permission page ([`crate::cliprompt::permission`]) each seat's one Esc went into, while it stands.
+    pub dismissed: std::collections::BTreeMap<String, String>,
+    /// Per-seat memoized pure screen evaluation keyed by `(settings_sig, tail)`, reused only when both match byte-for-byte.
+    pub(crate) screen_cache: std::collections::BTreeMap<String, (u64, String, ScreenEval)>,
+    /// Optional monotonic signature set by `healthtick::Tick` for the current seat's `PaneSettings`; None disables cross-call memoization.
+    pub(crate) screen_sig: Option<u64>,
+}
+
+/// Pure deterministic screen classifications of one `(tail, PaneSettings)` pair, computed once per changed screen instead
+/// of re-running `pane_mark`, `asking`, `permission`, `accountpage`, and `claude_box_live` 3–4 times per seat per pass.
+#[derive(Debug, Clone)]
+pub(crate) struct ScreenEval {
+    blank: bool,
+    mark: Option<(String, String)>,
+    unknown: bool,
+    asked_prompt: Option<(String, Vec<crate::cliprompt::Choice>, bool)>,
+    shown_prompt: Option<crate::cliprompt::Prompt>,
+    at_account: Option<bool>,
+    at_agy_signin: bool,
+    permission: Option<crate::cliprompt::Permission>,
+}
+
+impl ScreenEval {
+    fn compute(tail: &str, settings: &PaneSettings) -> Self {
+        let blank = tail.trim().is_empty();
+        let mark = pane_mark(tail, settings);
+        let unknown = mark
+            .as_ref()
+            .is_some_and(|(kind, _)| kind == "frozen" || kind == UNDRAWN)
+            && !crate::host::claude_box_live(tail);
+        let shown_prompt = mark.as_ref().and_then(|(kind, _)| {
+            if kind == "prompt" {
+                crate::cliprompt::asking(tail, &settings.prompts).cloned()
+            } else {
+                None
+            }
+        });
+        let asked_prompt = if blank {
+            None
+        } else {
+            shown_prompt
+                .as_ref()
+                .filter(|p| !p.helper_page())
+                .map(|p| (crate::cliprompt::asks(tail, p), crate::cliprompt::choices(tail, p), p.answer.is_some()))
+        };
+        let at_account = if blank {
+            None
+        } else {
+            settings.account.as_ref().map(|(rows, pages)| {
+                crate::accountpage::read(tail, *rows, pages).is_some()
+                    || crate::accountpage::unknown(tail, 1, pages, &settings.prompts).is_some()
+            })
+        };
+        let at_agy_signin = settings.agy_signin && agy_pane_login_refusal(tail).is_some();
+        let permission = (!settings.prompts.is_empty())
+            .then(|| crate::cliprompt::permission(tail))
+            .flatten();
+        ScreenEval { blank, mark, unknown, asked_prompt, shown_prompt, at_account, at_agy_signin, permission }
+    }
+}
+
+fn eval_screen(watch: &mut PaneWatch, seat: &str, tail: &str, settings: &PaneSettings, settings_sig: Option<u64>) -> ScreenEval {
+    if let Some(sig) = settings_sig {
+        if let Some((cached_sig, cached_tail, cached_eval)) = watch.screen_cache.get(seat) {
+            if *cached_sig == sig && cached_tail == tail {
+                return cached_eval.clone();
+            }
+        }
+        let eval = ScreenEval::compute(tail, settings);
+        watch.screen_cache.insert(seat.to_owned(), (sig, tail.to_owned(), eval.clone()));
+        return eval;
+    }
+    ScreenEval::compute(tail, settings)
+}
+
+/// Memoized [`pane_mark`] backed by `PaneWatch::screen_cache`, shared by held (`rested`) and unheld (`pane`) reads.
+pub(crate) fn eval_screen_mark(
+    watch: &mut PaneWatch,
+    seat: &str,
+    tail: &str,
+    settings: &PaneSettings,
+    settings_sig: Option<u64>,
+) -> Option<(String, String)> {
+    eval_screen(watch, seat, tail, settings, settings_sig).mark
+}
+
+/// Apply one pass's pure [`ScreenEval`] (or read error) to `watch.unknown` and `watch.asked`.
+fn note_asked_eval(watch: &mut PaneWatch, seat: &str, now: f64, eval: Result<&ScreenEval, String>) {
+    watch.unknown.remove(seat);
+    if eval.as_ref().is_ok_and(|e| e.unknown) {
+        watch.unknown.insert(seat.to_owned());
+    }
+    let got = eval.and_then(|e| {
+        if e.blank {
+            return Err("its screen reads blank".to_owned());
+        }
+        match e.mark.as_ref() {
+            Some((kind, why)) if kind == NARROW => Err(why.clone()),
+            Some((kind, _)) if kind == "prompt" => Ok(e.asked_prompt.clone()),
+            _ => Ok(None),
+        }
+    });
+    let before = watch.asked.remove(seat);
+    let got = got.map(|asks| asks.map(|(words, choices, answered)| {
+        let since = match before { Some(Ok(Some(b))) if b.words == words => b.since, _ => now };
+        Asked { words, choices, since, answered }
+    }));
+    watch.asked.insert(seat.to_owned(), got);
 }
 
 /// One question a CLI waits on in its own pane, whoever is owed what: the console's On You page names it.
@@ -1949,32 +2086,6 @@ pub struct Asked {
     pub since: f64,
     /// Fleet has an answer of its own for it, so it waits on a person only once it has stood `seats.prompt_stall_s`.
     pub answered: bool,
-}
-
-/// Keep what one look at `seat`'s pane read for the person. A question keeps its first look while its words stand.
-fn note_asked(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, read: Result<&str, String>) {
-    watch.unknown.remove(seat);
-    // A turn or an empty box on the screen is no page to ask the pane host about, whatever it still says. A menu the reader
-    // does not know ends in the named rule under it, which reads `UNDRAWN` (2.1.358's pages do) or `frozen`.
-    let unknown = |tail: &str| !crate::host::claude_box_live(tail) && pane_mark(tail, settings).is_some_and(|(kind, _)| kind == "frozen" || kind == UNDRAWN);
-    if read.as_deref().is_ok_and(unknown) {
-        watch.unknown.insert(seat.to_owned());
-    }
-    let got = read.and_then(|tail| {
-        if tail.trim().is_empty() { return Err("its screen reads blank".to_owned()); }
-        match pane_mark(tail, settings) {
-            Some((kind, why)) if kind == NARROW => Err(why),
-            Some((kind, _)) if kind == "prompt" => Ok(crate::cliprompt::asking(tail, &settings.prompts).filter(|p| !p.helper_page())
-                .map(|p| (crate::cliprompt::asks(tail, p), crate::cliprompt::choices(tail, p), p.answer.is_some()))),
-            _ => Ok(None),
-        }
-    });
-    let before = watch.asked.remove(seat);
-    let got = got.map(|asks| asks.map(|(words, choices, answered)| {
-        let since = match before { Some(Ok(Some(b))) if b.words == words => b.since, _ => now };
-        Asked { words, choices, since, answered }
-    }));
-    watch.asked.insert(seat.to_owned(), got);
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -2002,6 +2113,8 @@ pub struct PaneRecord {
     pub live: bool,
     /// The age of the pane look behind a held reading (`looked_s`); the fresh look is `0.0`.
     pub looked_s: f64,
+    /// A line this look owes the seat itself; on the fresh look only.
+    pub say: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2065,11 +2178,13 @@ where
             let age = now - *at;
             let mut out = held.clone();
             out.looked_s = age;
+            out.say = None;
             out.reading = aged(held.reading.clone(), age);
             return out;
         }
     }
-    let got = look_now(watch, seat, now, settings, look, owed, answer, live);
+    let settings_sig = watch.screen_sig;
+    let got = look_now(watch, seat, now, settings, settings_sig, look, owed, answer, live);
     watch.look.insert(seat.to_owned(), (now, got.clone()));
     let mut out = got;
     out.looked_s = 0.0;
@@ -2077,49 +2192,73 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn look_now<F, O>(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, look: &mut F, owed: &mut O, mut answer: PromptAnswer<'_>, mut live: LiveTurn<'_>) -> PaneRecord
+fn look_now<F, O>(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, settings_sig: Option<u64>, look: &mut F, owed: &mut O, mut answer: PromptAnswer<'_>, mut live: LiveTurn<'_>) -> PaneRecord
 where
     F: FnMut() -> (Option<String>, Option<String>),
     O: FnMut() -> (Option<bool>, Option<String>),
 {
     let (held, owed_why) = owed();
     let Some(held) = held else {
-        note_asked(watch, seat, now, settings, Err(owed_why.clone().unwrap_or_else(|| "the tasks did not read".to_owned())));
+        note_asked_eval(watch, seat, now, Err(owed_why.clone().unwrap_or_else(|| "the tasks did not read".to_owned())));
         return PaneRecord { firing: None, why: owed_why, ..Default::default() };
     };
-    let at_account = |tail: &str| settings.account.as_ref().map(|(rows, pages)| {
-        crate::accountpage::read(tail, *rows, pages).is_some()
-            || crate::accountpage::unknown(tail, 1, pages, &settings.prompts).is_some()
-    });
-    let at_agy_signin = |tail: &str| settings.agy_signin && agy_pane_login_refusal(tail).is_some();
     watch.account.remove(seat);
     let first = (!held && (settings.account.is_some() || settings.agy_signin || !settings.prompts.is_empty())).then(&mut *look);
+    let mut cached_eval: Option<ScreenEval> = None;
     if let Some((tail, why)) = &first {
-        note_asked(watch, seat, now, settings, tail.as_deref().ok_or_else(|| why.clone().unwrap_or_else(|| "the pane did not read".to_owned())));
+        match tail.as_deref() {
+            Some(t) => {
+                let ev = eval_screen(watch, seat, t, settings, settings_sig);
+                note_asked_eval(watch, seat, now, Ok(&ev));
+                cached_eval = Some(ev);
+            }
+            None => {
+                note_asked_eval(watch, seat, now, Err(why.clone().unwrap_or_else(|| "the pane did not read".to_owned())));
+            }
+        }
     }
-    let urgent_unowed = first.as_ref().and_then(|(tail, _)| {
-        let t = tail.as_deref()?;
-        Some(at_account(t).unwrap_or(false) || at_agy_signin(t))
-    }).unwrap_or(false);
+    let urgent_unowed = cached_eval.as_ref().is_some_and(|ev| {
+        ev.at_account.unwrap_or(false) || ev.at_agy_signin || ev.permission.is_some()
+    });
     if !held && !urgent_unowed {
-        if settings.account.is_some() && first.is_some_and(|(tail, _)| tail.is_some_and(|t| !t.trim().is_empty())) { watch.account.insert(seat.to_owned(), false); }
+        if settings.account.is_some() && cached_eval.as_ref().is_some_and(|ev| !ev.blank) {
+            watch.account.insert(seat.to_owned(), false);
+        }
         watch.stuck.remove(seat);
         return benign("no rows are owed to it");
     }
     let (tail, why) = first.unwrap_or_else(&mut *look);
-    if held { note_asked(watch, seat, now, settings, tail.as_deref().ok_or_else(|| why.clone().unwrap_or_else(|| "the pane did not read".to_owned()))); }
-    if let Some(at) = tail.as_deref().filter(|t| !t.trim().is_empty()).and_then(at_account) { watch.account.insert(seat.to_owned(), at); }
-    let Some(tail) = tail else {
+    let eval = match (&tail, cached_eval) {
+        (Some(_), Some(ev)) => {
+            if held { note_asked_eval(watch, seat, now, Ok(&ev)); }
+            Some(ev)
+        }
+        (Some(t), None) => {
+            let ev = eval_screen(watch, seat, t, settings, settings_sig);
+            if held { note_asked_eval(watch, seat, now, Ok(&ev)); }
+            Some(ev)
+        }
+        (None, _) => {
+            if held { note_asked_eval(watch, seat, now, Err(why.clone().unwrap_or_else(|| "the pane did not read".to_owned()))); }
+            None
+        }
+    };
+    if let Some(at) = eval.as_ref().and_then(|ev| ev.at_account) {
+        watch.account.insert(seat.to_owned(), at);
+    }
+    let (Some(tail), Some(eval)) = (tail, eval) else {
         return PaneRecord {
             firing: None,
             why: Some(why.unwrap_or_else(|| "the pane did not read".to_owned())),
             ..Default::default()
         };
     };
-    let marked = pane_mark(&tail, settings);
-    let shown = marked.as_ref().and_then(|(kind, _)| {
-        if kind == "prompt" { crate::cliprompt::asking(&tail, &settings.prompts) } else { None }
-    });
+    if let Some(page) = eval.permission.as_ref() {
+        return permission_look(watch, seat, now, settings, page, look, answer);
+    }
+    watch.dismissed.remove(seat);
+    let marked = eval.mark;
+    let shown = eval.shown_prompt.as_ref();
     prompt_appearance(watch, seat, shown.map(|p| if p.helper_page() { PAGE_REPLY } else { p.text.as_str() }));
     let Some((kind, words)) = marked else {
         watch.stuck.remove(seat);
@@ -2212,6 +2351,38 @@ where
             if let Some(s) = watch.stuck.get_mut(seat) { s.confirmed = true; }
             stuck_read(&kind, &words, now, &prior.since)
         }
+    }
+}
+
+/// Claude Code asks before a command and the agent stands.
+fn permission_look<F>(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, page: &crate::cliprompt::Permission, look: &mut F, answer: PromptAnswer<'_>) -> PaneRecord
+where
+    F: FnMut() -> (Option<String>, Option<String>),
+{
+    let words = format!("blocked at a CLI prompt: a permission question about {:?}", page.command);
+    let Some(since) = watch.stuck.get(seat).filter(|s| s.tail == page.page).map(|s| s.since) else {
+        watch.dismissed.remove(seat);
+        return stretch_starts(watch, seat, &page.page, "prompt", &words, now);
+    };
+    if watch.dismissed.get(seat) == Some(&page.page) {
+        return firing_read(Some(format!("{words}; esc went in once and it still stands")), Some(since));
+    }
+    let stood = now - since;
+    if stood < 2.0 * settings.prompt_stall_s {
+        return PaneRecord { firing: Some(false), reading: Some(words), ..Default::default() };
+    }
+    match look() {
+        (Some(again), _) if crate::cliprompt::permission(&again).is_some_and(|a| a.page == page.page) => {}
+        (again, why) => return PaneRecord { firing: None, why: Some(why.unwrap_or_else(|| if again.is_some() { "the question left the pane or changed" } else { "the pane did not read" }.to_owned())), ..Default::default() },
+    }
+    let left = answer.map_or_else(|| Err("no gated prompt typer is bound".to_owned()), |answer| answer(seat, &crate::cliprompt::dismiss_row()));
+    match left {
+        Ok(_) => {
+            watch.dismissed.insert(seat.to_owned(), page.page.clone());
+            let say = format!("[fleet seat-health] a permission question stood in your window for {}s and was answered No (esc): {:?}. The form that asks nothing: give long text on stdin with a quoted heredoc, as in `fleet chat post --stdin <<'EOF'`.", stood as i64, page.command);
+            PaneRecord { firing: Some(false), reading: Some(format!("{words}; esc dismissed it")), say: Some(say), ..Default::default() }
+        }
+        Err(why) => firing_read(Some(format!("{words}; esc was not pressed: {why}")), Some(since)),
     }
 }
 
@@ -2327,17 +2498,6 @@ pub struct FoldRecord {
     pub why: Option<String>,
     pub since: Option<f64>,
     pub cause: Option<String>,
-}
-
-impl FoldRecord {
-    /// The three-way reading: `firing None` with a `why` is `Unknown`, never `Healthy`.
-    pub fn reading(&self) -> Reading {
-        match self.firing {
-            Some(true) => Reading::Unwell(self.reading.clone()),
-            Some(false) => Reading::Healthy,
-            None => Reading::Unknown(self.why.clone().unwrap_or_else(|| "the fold receipt did not read".to_owned())),
-        }
-    }
 }
 
 pub fn fold_reading(
@@ -2512,123 +2672,6 @@ pub fn doctor_skills_link(record: &serde_json::Map<String, serde_json::Value>, s
         S::Ok => Check::new("skills-link", OK, detail.to_owned()),
         S::Noncanonical | S::Unknown => Check::new("skills-link", DOCTOR_UNKNOWN, detail.to_owned()),
     }
-}
-
-
-pub fn senders(
-    seat: &str,
-    requests: Option<i64>,
-    probes: Option<i64>,
-    shared: &[String],
-    live: Option<&[String]>,
-    upstream: Option<&(String, String)>,
-    hedge: bool,
-) -> Vec<(String, String)> {
-    let _ = probes;
-    let requests = requests.unwrap_or(0);
-    if requests == 0 { return vec![]; }
-    let live = match live {
-        Some(l) => l,
-        None => {
-            return if hedge && upstream.is_none() {
-                vec![("unknown".to_owned(), "sender not named: the live-process census could not answer, and a request line names no client".to_owned())]
-            } else {
-                vec![]
-            };
-        }
-    };
-    let riding: Vec<String> = shared.iter().filter(|s| live.iter().any(|l| l == *s)).cloned().collect();
-    if live.iter().any(|l| l == seat) {
-        if !riding.is_empty() {
-            let mut names = vec![seat.to_owned()];
-            names.extend(riding.iter().cloned());
-            return vec![("seat".to_owned(), format!("sent by seats {} (both live on this sidecar)", names.join(", ")))];
-        }
-        return vec![("seat".to_owned(), format!("sent by seat {seat} (live, and its record names this sidecar)"))];
-    }
-    if !riding.is_empty() {
-        let one = riding.len() == 1;
-        return vec![(
-            "seat".to_owned(),
-            format!(
-                "sent by {} {}, which {} live and {} this sidecar",
-                if one { "seat" } else { "seats" },
-                riding.join(", "),
-                if one { "is" } else { "are" },
-                if one { "rides" } else { "ride" }
-            ),
-        )];
-    }
-    if hedge && upstream.is_none() {
-        return vec![("none".to_owned(), "sender not named: no live process of this fleet answers for this sidecar, and a request line names no client".to_owned())];
-    }
-    vec![]
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct WindowReading {
-    pub basis: String,
-    pub state: String,
-    pub requests: Option<i64>,
-    pub probes: Option<i64>,
-    pub shared: Vec<String>,
-    pub senders: Vec<(String, String)>,
-    pub why: Option<String>,
-    pub upstream: Option<(String, String)>,
-    pub last_24h: Option<Box<WindowReading>>,
-}
-
-impl WindowReading {
-}
-
-pub fn counts(got: &WindowReading, label: &str) -> String {
-    let why = got.why.clone().unwrap_or_default();
-    let probes = got.probes.filter(|p| *p > 0);
-    let mut said = match got.state.as_str() {
-        "NOT MEASURED" => return format!("{label} NOT MEASURED ({why})"),
-        "NOT SEPARABLE" => {
-            let mut s = format!("{label} NOT SEPARABLE: {} request(s) ({why}", got.requests.unwrap_or(0));
-            if let Some(p) = probes {
-                s.push_str(&format!("; {p} fleet canary probe(s) not counted as the seat's"));
-            }
-            s.push(')');
-            return s;
-        }
-        "AT LEAST" => format!(
-            "{label} AT LEAST {} {} ({why}",
-            got.requests.unwrap_or(0),
-            if !got.shared.is_empty() { "proxy request(s), not separable for this seat" } else { "request(s)" }
-        ),
-        _ => format!("{label} {} request(s) (MEASURED from proxy.log", got.requests.unwrap_or(0)),
-    };
-    if let Some(p) = probes {
-        said.push_str(&format!("; {p} fleet canary probe(s) not counted as the seat's"));
-    }
-    if !got.shared.is_empty() && got.requests.unwrap_or(0) == 0 {
-        said.push_str(&format!("; shared sidecar with {}, and it asked for nothing either", got.shared.join(", ")));
-    }
-    said.push(')');
-    said
-}
-
-pub fn phrase(got: &WindowReading) -> String {
-    let mut said = vec![counts(got, &got.basis)];
-    let mut named: Vec<String> = Vec::new();
-    if let Some(day) = &got.last_24h {
-        said.push(counts(day, "last 24h"));
-        for (_k, v) in &day.senders { named.push(v.clone()); }
-    }
-    for (_k, v) in &got.senders { named.push(v.clone()); }
-    let mut seen = std::collections::BTreeSet::new();
-    for n in named {
-        if seen.insert(n.clone()) { said.push(n); }
-    }
-    if let Some((name, host)) = &got.upstream {
-        said.push(format!(
-            "local model server {name} at {host} serves this folder, so its clients' requests land here and they are not seats"
-        ));
-    }
-    said.join("; ")
 }
 
 
@@ -2866,8 +2909,6 @@ pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Op
 }
 
 /// How many trailing pane lines can hold the CURRENT wall of a CLI that prints no turn-end line (agy, grok, cursor).
-pub const WALL_TAIL_LINES_KEY: &str = "seats.wall_tail_lines";
-/// [`WALL_TAIL_LINES_KEY`]'s shipped value, for a reader whose settings predate the key.
 pub const WALL_TAIL_LINES_DEFAULT: usize = 16;
 /// The lines below a limit message's first that may be its own in any shape, an indented hint among them (`pane_reset`
 /// joins as many to read its reset clause); the flush-left ones directly under it are its own however many ([`own_wrap`]).
@@ -2888,12 +2929,9 @@ fn own_wrap<S: AsRef<str>>(first: &str, below: &[S]) -> usize {
     }).count()
 }
 
-/// [`WALL_TAIL_LINES_KEY`] through a seat-recipe settings reader: its value, else the shipped default.
-pub fn wall_tail_lines(settings: &dyn crate::recipe::Settings) -> usize {
-    match settings.setting(WALL_TAIL_LINES_KEY) {
-        crate::recipe::Lookup::Value(v) => v.as_u64().map_or(WALL_TAIL_LINES_DEFAULT, |n| n as usize),
-        _ => WALL_TAIL_LINES_DEFAULT,
-    }
+/// Shipped wall tail lines window.
+pub fn wall_tail_lines(_settings: &dyn crate::recipe::Settings) -> usize {
+    WALL_TAIL_LINES_DEFAULT
 }
 
 /// A line of the CLI's own input chrome (the rule above and below its prompt box, a dialog's border): box-drawing or
@@ -3117,6 +3155,27 @@ mod v1_tests {
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+
+    #[test]
+    fn a_seat_the_vendor_calls_empty_says_so_and_is_offered_no_continue() {
+        let read = |message: &str, code: &str| {
+            let mut state = ApiState::new(3600.0);
+            for i in 0..3 {
+                let body = serde_json::json!({"error": {"message": message, "type": "insufficient_quota", "code": code}, "sequence_number": 2});
+                state.add(&serde_json::json!({"kind": "request", "v": 1, "at": 100.0 + i as f64, "seat": "s1", "failed": true,
+                                              "fail": {"status_code": 502, "body": body.to_string()}}));
+            }
+            ledger_reading("s1", 110.0, LedgerInput { state: &state, why: None, main: MainBinding::Unbound, settings: &ApiSettings::default(),
+                                                      provider_from_record: None, posted_epoch: None })
+        };
+        let empty = read("You have no credits remaining.", "credit_balance_exhausted");
+        assert!(empty.reading.is_unwell() && empty.text.starts_with("its credit is empty: "), "{}", empty.text);
+        assert!(!read("upstream error", "server_error").text.contains("credit is empty"));
+        let ending = serde_json::json!({"at": 100.0, "error": "server_error", "text": "API Error: 502 You have no credits remaining. Add credits to continue"});
+        assert_eq!(ending_remedy(&ending).1, None, "no continue can pass");
+        let quiet = turn_reading(9000.0, ApiReading::healthy(0, ApiRun::default()), Some(&ending), None, None, None, &ApiSettings::default(), None);
+        assert!(quiet.text.starts_with("its credit is empty: "), "{}", quiet.text);
+    }
 
     #[test]
     fn wait_in_handles_overflowing_reset_durations_without_panicking() {
@@ -3515,6 +3574,60 @@ mod prompt_block_tests {
         assert_eq!(typed.len(), 1, "{last:?}");
         let (typed, _, fired) = run(&|now| if now <= 1600.0 { page.clone() } else { HelperPane::chat() }, false, Ok(String::new()));
         assert_eq!((typed.len(), fired), (1, 0));
+    }
+
+    // danger: lost-data: a Yes to a dangerous removal, or a key into a page that is a person's, cannot be taken back.
+    #[test]
+    fn a_permission_question_gets_one_esc_and_one_line_and_no_other_page_does() {
+        use crate::cliprompt::tests::{CLAUDE_ACCOUNT, CLAUDE_CHOICE, CLAUDE_EXIT_DIALOG, CLAUDE_PERMISSION, CLAUDE_TRUST_357};
+        let settings = PaneSettings { prompt_stall_s: 60.0, ..pane_settings() };
+        let run = |screen: &dyn Fn(f64) -> String, owed_rows: bool, result: Result<String, String>| {
+            let typed = std::cell::RefCell::new(Vec::new());
+            let (mut watch, mut said, mut fired, mut last) = (PaneWatch::default(), Vec::new(), 0, PaneRecord::default());
+            for minute in 0..=20 {
+                let now = 1000.0 + 60.0 * f64::from(minute);
+                let mut look = || (Some(screen(now)), None);
+                let mut owed = || (Some(owed_rows), None);
+                let mut answer = |_: &str, p: &crate::cliprompt::Prompt| { if *p == crate::cliprompt::dismiss_row() { typed.borrow_mut().push(now); } result.clone() };
+                last = pane_reading(&mut watch, "claude-seat", now, &settings, &mut look, &mut owed, Some(&mut answer), None);
+                said.extend(last.say.clone().map(|line| (now, line)));
+                fired += usize::from(last.firing == Some(true));
+            }
+            (typed.into_inner(), said, fired, last)
+        };
+        let gone = |now: f64| if now <= 1120.0 { CLAUDE_PERMISSION.to_owned() } else { "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} \n".to_owned() };
+        for owed_rows in [true, false] {
+            let (typed, said, fired, last) = run(&gone, owed_rows, Ok(String::new()));
+            assert_eq!((typed, fired), (vec![1120.0], 0), "{last:?}");
+            assert!(said.len() == 1 && said[0].1.contains("rm -rf ./scratch-out") && said[0].1.contains("--stdin"), "{said:?}");
+        }
+        for (harness, no) in [("claude-native", true), ("claude-proxy", true), ("vendor-cli", false), ("agy", false), ("", true), ("claude", true), ("vendor-cli", true), ("claude-proxy", false)] {
+            let said = crate::duty::may_answer(harness, no);
+            assert_eq!(said.is_ok(), matches!(harness, "claude-native" | "claude-proxy" if no) || matches!(harness, "vendor-cli" | "agy" if !no), "{harness} {no}: {said:?}");
+        }
+        let still = |_: f64| CLAUDE_PERMISSION.to_owned();
+        let (typed, said, fired, last) = run(&still, false, Ok(String::new()));
+        assert_eq!((typed.len(), said.len()), (1, 1), "once a question: {last:?}");
+        assert!(fired > 0 && last.reading.as_deref().is_some_and(|r| r.contains("still stands")), "{last:?}");
+        let (_, said, fired, last) = run(&still, false, Err("it is held (a person)".into()));
+        assert!(said.is_empty() && fired > 0 && last.reading.as_deref().is_some_and(|r| r.contains("not pressed")), "{last:?}");
+        let three = CLAUDE_PERMISSION.replace("   2. No", "   2. Yes, and don't ask again\n   3. No");
+        assert_eq!(run(&|_| three.clone(), false, Ok(String::new())).0.len(), 1);
+        for (name, page) in [
+            ("an agent's own choices", CLAUDE_CHOICE.replace("Which day do we move the machines?", "Do you want to proceed?")),
+            ("a file edit", CLAUDE_PERMISSION.replace("Do you want to proceed?", "Do you want to make this edit to x.rs?")),
+            ("a second option that is no yes", CLAUDE_PERMISSION.replace("   2. No", "   2. Delete it all\n   3. No")),
+            ("answered, the box back", format!("{CLAUDE_PERMISSION}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} \n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  bypass permissions on\n")),
+            ("trust", CLAUDE_TRUST_357.to_owned()),
+            ("account", CLAUDE_ACCOUNT.to_owned()),
+            ("exit", CLAUDE_EXIT_DIALOG.to_owned()),
+            ("limit", "Add AI credits\n\u{276f} 1. Yes\n  2. No\n".to_owned()),
+            ("bypass", "WARNING: Claude Code running in Bypass Permissions mode\n\u{276f} 1. No, exit\n  2. Yes, I accept\n".to_owned()),
+            ("login", "Select login method:\n\u{276f} 1. Claude account\n  2. Console account\n".to_owned()),
+        ] {
+            let typed = run(&|_| page.clone(), false, Ok(String::new())).0;
+            assert!(typed.is_empty(), "{name}: {typed:?}");
+        }
     }
 
     #[test]

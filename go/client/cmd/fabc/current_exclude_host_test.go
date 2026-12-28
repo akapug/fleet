@@ -6,7 +6,7 @@ import (
 )
 
 // --exclude-host joins FAB_EXCLUDE_HOSTS as placement.exclude_hosts on every compute verb; FAB_AVOID_HOSTS is its own field.
-// danger: false-green: the flag is dropped on its way and the job runs on the node it excludes
+// danger: refusal: the flag is dropped on its way and the job runs on the node it excludes
 func TestExcludeHostFlagAndAvoidReachTheSubmit(t *testing.T) {
 	for _, verb := range []string{"test", "build", "run"} {
 		repo := makeGitRepo(t)

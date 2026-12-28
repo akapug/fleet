@@ -24,10 +24,10 @@ pub(crate) const STAMP_SEP: char = '/';
 pub(crate) const LEGACY_STAMP_SEP: char = '@';
 const STAMP_HEX: usize = 8;
 pub(crate) const AUTHORED_FIELDS: &[&str] = &[
-    "edges", "notes", "aliases", "external", "retired", "adopt", "gate", "state", "residency",
+    "edges", "notes", "aliases", "external", "retired", "adopt", "gate", "state", "said", "residency",
     "team", "credhome", "successor",
 ];
-pub(crate) const NEVER_MIGRATED: &[&str] = &["gate", "state", "residency", "team", "credhome"];
+pub(crate) const NEVER_MIGRATED: &[&str] = &["gate", "state", "said", "residency", "team", "credhome"];
 pub(crate) const ARCHIVED_AUTHORED_KEY: &str = "authored_fields";
 
 #[derive(Debug)]
@@ -389,6 +389,7 @@ fn full_ns(sec: i64, nsec: i64) -> i128 {
         .saturating_add(i128::from(nsec))
 }
 
+/// own-stamp: holds mode and nlink beside the identity
 fn meta_sig(m: &std::fs::Metadata) -> Sig {
     (
         m.dev(),

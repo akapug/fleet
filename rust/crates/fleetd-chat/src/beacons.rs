@@ -4,6 +4,7 @@
 //! the wake, so a row that ended inside the re-arm grace reads WAKING, not dead, exactly as the census reads it.
 
 use crate::error::{ChatError, Result};
+use crate::store::ChatStore;
 use crate::settings::Settings;
 use crate::render::truthy as render_truthy;
 use std::collections::BTreeMap;
@@ -15,10 +16,18 @@ pub const WAKING: &str = "WAKING";
 pub const BUSY: &str = "BUSY";
 pub const DEAF: &str = "DEAF";
 pub const PANE: &str = "PANE";
+/// `wake_path`'s word for a registered seat that has not begun: it holds no roster row, so no row can be owed by it and
+/// the post door refuses one to it (postop.rs). It has no beacon because it has not started, not because it stopped.
+pub const NOT_BEGUN: &str = "NOT-BEGUN";
 
 pub const NOT_WAITING: &[&str] = &["arming", "deferring"];
 /// The end causes a one-shot's or a WARM wait's exit records, after which it reads WAKING inside the re-arm grace.
 pub const ONCE_HOWS: &[&str] = &["once", "warm-expiry"];
+
+/// How long a seat must stand proven down before its open asks are told it has ended: ten minutes, so a seat whose
+/// program is only restarting (its own relaunch already promised is a start pending, never read here) is never named
+/// ended. A retired seat is an end at once and does not wait this out.
+pub const ENDED_AFTER_S: f64 = 600.0;
 
 pub const STOPPED_HOWS: &[&str] = &[
     "no_reader",
@@ -115,10 +124,19 @@ pub fn pid_running(pid: u64, proc: &Path) -> bool {
     proc.join(pid.to_string()).exists()
 }
 
-pub fn horizon_s(settings: &Settings) -> f64 {
-    settings.number("beacons.lease_s")
-        + settings.number("beacons.rearm_grace_s")
-        + settings.number("beacons.expiry_skew_s")
+/// Streaming Monitor lease duration in seconds (prior default `beacons.lease_s`).
+pub const LEASE_S: f64 = fleetd_seats::wake::waiters::LEASE_S as f64;
+/// Seconds past a beacon's end during which a seat still counts as re-arming (`WAKING`; prior default `beacons.rearm_grace_s`).
+pub const REARM_GRACE_S: f64 = 600.0;
+/// Clock/timer skew margin in seconds around beacon expiry boundaries (prior default `beacons.expiry_skew_s`).
+pub const EXPIRY_SKEW_S: f64 = 60.0;
+/// Seconds ended beacon registry rows are retained for diagnostics before prune (prior default `beacons.history_s`).
+pub const HISTORY_S: f64 = 86_400.0;
+/// Maximum ended beacon registry rows retained per seat before oldest eviction (prior default `beacons.history_per_seat`).
+pub const HISTORY_PER_SEAT: usize = 10;
+
+pub fn horizon_s(_settings: &Settings) -> f64 {
+    LEASE_S + REARM_GRACE_S + EXPIRY_SKEW_S
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,8 +172,8 @@ pub fn select(
     };
     let key = seat.map(registry_key);
     let floor = horizon_s(settings);
-    let history = settings.number("beacons.history_s");
-    let depth = settings.usize("beacons.history_per_seat");
+    let history = HISTORY_S;
+    let depth = HISTORY_PER_SEAT;
 
     let mut by_seat: BTreeMap<String, Vec<RegistryRow>> = BTreeMap::new();
     for entry in names.flatten() {
@@ -244,7 +262,7 @@ pub fn prune(
         kept: kept.len(),
         ..PruneReport::default()
     };
-    let history = settings.number("beacons.history_s");
+    let history = HISTORY_S;
     let names: Vec<String> = match fs::read_dir(where_) {
         Ok(rd) => rd
             .flatten()
@@ -512,6 +530,7 @@ pub fn record_stopped(
     by: Option<&str>,
     waiters: &[(u64, u64)],
     now: f64,
+    agent: Option<bool>,
 ) -> Result<()> {
     if !valid_name(seat) || !STOPPED_HOWS.contains(&how) {
         return Ok(());
@@ -528,6 +547,25 @@ pub fn record_stopped(
     let dir = registry_dir(global_dir);
     fs::create_dir_all(&dir)?;
     let path = stopped_path(global_dir, seat);
+    // This reading's proof about the program, applied to a record: a GONE proof (`Some(false)`) stamps `gone_at` once
+    // and never moves it; an ALIVE proof (`Some(true)`) REMOVES it, for a gone proof the alive reading made stale (a
+    // seat gone once, back but DEAF, then gone again waits its ten minutes from the new proof); an UNKNOWN proof
+    // (`None`) never sets nor removes it. Returns whether the record changed.
+    let apply_agent = |rec: &mut serde_json::Value| -> bool {
+        let Some(map) = rec.as_object_mut() else { return false };
+        match agent {
+            Some(false) => {
+                if map.get("gone_at").is_none() {
+                    map.insert("gone_at".into(), serde_json::json!(now));
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(true) => map.remove("gone_at").is_some(),
+            None => false,
+        }
+    };
     if let Some(held) = read_stopped(global_dir, seat, now)? {
         let same_how = held.get("how").and_then(serde_json::Value::as_str) == Some(how);
         let same_by = match by {
@@ -538,17 +576,22 @@ pub fn record_stopped(
             let same_waiters = held.get("waiters") == Some(&judged_value)
                 || (held.get("waiters").map(serde_json::Value::is_null).unwrap_or(true) && judged_value.is_null());
             if by.is_none() || same_waiters {
+                let mut updated = held;
+                if apply_agent(&mut updated) {
+                    crate::store::atomic_write(&path, &serde_json::to_vec(&updated)?)?;
+                }
                 return Ok(());
             }
             let mut updated = held;
             if let Some(map) = updated.as_object_mut() {
                 map.insert("waiters".into(), judged_value);
             }
+            apply_agent(&mut updated);
             crate::store::atomic_write(&path, &serde_json::to_vec(&updated)?)?;
             return Ok(());
         }
     }
-    let row = serde_json::json!({
+    let mut row = serde_json::json!({
         "seat": seat,
         "pid": pid,
         "how": how,
@@ -557,6 +600,7 @@ pub fn record_stopped(
         "by": by,
         "waiters": judged_value,
     });
+    apply_agent(&mut row);
     crate::store::atomic_write(&path, &serde_json::to_vec(&row)?)?;
     Ok(())
 }
@@ -672,38 +716,8 @@ pub fn proven_wake(row: &serde_json::Value, seat: &str, proc: &Path, readings: &
     proof.wakes
 }
 
-pub fn waking(
-    where_: &Path,
-    seat: &str,
-    session: Option<&str>,
-    now: f64,
-    proc: &Path,
-    settings: &Settings,
-    readings: &Readings,
-) -> Vec<u64> {
-    let (rows, blind) = entries(where_, seat, now, proc, settings);
-    if blind {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for row in rows {
-        let Some(body) = row_body(where_, &row) else { continue };
-        let session_ok = match session {
-            None => true,
-            Some(s) => match body.get("session") {
-                None => true,
-                Some(v) if v.is_null() => true,
-                Some(v) => v.as_str() == Some(s),
-            },
-        };
-        if session_ok && proven_wake(&body, seat, proc, readings) {
-            out.push(row.pid);
-        }
-    }
-    out
-}
 
-pub fn once_age(row: &serde_json::Value, now: f64, settings: &Settings) -> Option<f64> {
+pub fn once_age(row: &serde_json::Value, now: f64, _settings: &Settings) -> Option<f64> {
     if phase_not_waiting(row) {
         return None;
     }
@@ -715,8 +729,8 @@ pub fn once_age(row: &serde_json::Value, now: f64, settings: &Settings) -> Optio
         return None;
     }
     let past = now - fleetd_infra::json::py_float(row.get("ended"))?;
-    let grace = settings.number("beacons.rearm_grace_s");
-    let skew = settings.number("beacons.expiry_skew_s");
+    let grace = REARM_GRACE_S;
+    let skew = EXPIRY_SKEW_S;
     if -skew <= past && past <= grace {
         Some(past)
     } else {
@@ -729,7 +743,7 @@ fn positive(value: Option<f64>) -> Option<f64> {
     (got.is_finite() && got > 0.0).then_some(got)
 }
 
-pub fn cap_deadline(row: &serde_json::Value, settings: &Settings) -> Option<f64> {
+pub fn cap_deadline(row: &serde_json::Value, _settings: &Settings) -> Option<f64> {
     let waiter = row
         .get("waiter")
         .filter(|v| v.is_object())
@@ -740,7 +754,7 @@ pub fn cap_deadline(row: &serde_json::Value, settings: &Settings) -> Option<f64>
         return Some(armed + timeout);
     }
     if render_truthy(waiter.get("follow")) {
-        return Some(armed + settings.number("beacons.lease_s"));
+        return Some(armed + LEASE_S);
     }
     None
 }
@@ -751,7 +765,7 @@ pub fn cap_deadline(row: &serde_json::Value, settings: &Settings) -> Option<f64>
 pub fn ended_early(row: &serde_json::Value, settings: &Settings) -> bool {
     let unrecorded = ["ended", "ended_how"].iter().all(|k| row.get(*k).is_none_or(serde_json::Value::is_null));
     let hold = settings.int("chat.wait_hold_ms").max(0) as f64 / 1000.0;
-    let skew = settings.number("beacons.expiry_skew_s");
+    let skew = EXPIRY_SKEW_S;
     unrecorded && cap_deadline(row, settings).zip(row.get("written").and_then(serde_json::Value::as_f64))
         .is_some_and(|(deadline, written)| written + hold + skew < deadline - skew)
 }
@@ -765,7 +779,7 @@ pub fn cap_lapsed(row: &serde_json::Value, now: f64, settings: &Settings) -> boo
         return false;
     }
     match cap_deadline(row, settings) {
-        Some(deadline) => now >= deadline - settings.number("beacons.expiry_skew_s"),
+        Some(deadline) => now >= deadline - EXPIRY_SKEW_S,
         None => false,
     }
 }
@@ -775,8 +789,8 @@ pub fn cap_age(row: &serde_json::Value, now: f64, settings: &Settings) -> Option
         return None;
     }
     let past = now - cap_deadline(row, settings)?;
-    let grace = settings.number("beacons.rearm_grace_s");
-    let skew = settings.number("beacons.expiry_skew_s");
+    let grace = REARM_GRACE_S;
+    let skew = EXPIRY_SKEW_S;
     if -skew <= past && past <= grace {
         Some(past)
     } else {
@@ -795,9 +809,9 @@ pub fn lease_age(row: &serde_json::Value, now: f64, settings: &Settings) -> Opti
         return None;
     }
     let armed = fleetd_infra::json::py_float(row.get("armed"))?;
-    let past = now - armed - settings.number("beacons.lease_s");
-    let grace = settings.number("beacons.rearm_grace_s");
-    let skew = settings.number("beacons.expiry_skew_s");
+    let past = now - armed - LEASE_S;
+    let grace = REARM_GRACE_S;
+    let skew = EXPIRY_SKEW_S;
     if -skew <= past && past <= grace {
         Some(past)
     } else {
@@ -876,14 +890,14 @@ fn ago(seconds: f64) -> String {
 /// even while the seat works: where no beacon is WAKING, first veto a measured DOWN, then read the one live-turn sensor
 /// (BUSY). No edge, a stale edge, or a known dead program remains DEAF. The pane/program verdict belongs to `readings`,
 /// not a second seat reader here.
-pub fn wake_path(seat: &str, readings: &Readings, now: f64, proc: &Path, settings: &Settings, global_dir: &Path) -> (String, String) {
-    observed_wake_path(seat, readings, now, proc, settings, global_dir).unwrap_or_else(|| {
+pub fn wake_path(seat: &str, readings: &Readings, now: f64, proc: &Path, settings: &Settings, global_dir: &Path, store: &ChatStore) -> (String, String) {
+    observed_wake_path(seat, readings, now, proc, settings, global_dir, store).unwrap_or_else(|| {
         (COVERED.to_string(), "the beacon registry could not be listed, so no absence is claimed".to_string())
     })
 }
 
 /// A blind registry is not evidence of a working wake path. Only the legacy absence alarm defaults to COVERED.
-pub(crate) fn observed_wake_path(seat: &str, readings: &Readings, now: f64, proc: &Path, settings: &Settings, global_dir: &Path) -> Option<(String, String)> {
+pub(crate) fn observed_wake_path(seat: &str, readings: &Readings, now: f64, proc: &Path, settings: &Settings, global_dir: &Path, store: &ChatStore) -> Option<(String, String)> {
     // 1. A seat only its pane wakes.
     if matches!(readings.pane_wakes, Reading::Known(true)) {
         if let Reading::Known(Some(_state)) = &readings.down {
@@ -945,6 +959,10 @@ pub(crate) fn observed_wake_path(seat: &str, readings: &Readings, now: f64, proc
         }
         let why = terminal_reason(&terminal);
         let detail = if why.is_empty() { String::new() } else { format!(": {why}") };
+        let (roster, failed) = crate::roster::roster_checked_shared(store);
+        if !failed && !roster.is_empty() && !roster.keys().any(|k| k.to_lowercase() == seat.to_lowercase()) {
+            return Some((NOT_BEGUN.to_string(), format!("{seat} has not begun (since {})", ago(now))));
+        }
         return Some((DEAF.to_string(), format!("no live beacon{detail}")));
     }
     let row = waking
@@ -957,7 +975,7 @@ pub(crate) fn observed_wake_path(seat: &str, readings: &Readings, now: f64, proc
         .expect("waking is non-empty");
     let past = row.get("rearm_age").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
     let why_word = row.get("why").and_then(serde_json::Value::as_str).unwrap_or("");
-    let grace = settings.number("beacons.rearm_grace_s");
+    let grace = REARM_GRACE_S;
     Some((
         WAKING.to_string(),
         format!("{why_word} {} ago; re-arm expected within {}", ago(past), ago(grace - past)),
@@ -1042,8 +1060,8 @@ impl ListenSnapshot {
             proc: PathBuf::from("/proc"),
             now,
             floor: horizon_s(&settings),
-            history: settings.number("beacons.history_s"),
-            depth: settings.usize("beacons.history_per_seat"),
+            history: HISTORY_S,
+            depth: HISTORY_PER_SEAT,
             index: None,
         }
     }
@@ -1221,7 +1239,7 @@ mod tests {
         // PID 1 is deliberately absent here even though it exists on the host.
         let proc = global.join("proc");
         fs::create_dir_all(proc.join("4242")).unwrap();
-        let now = horizon_s(&settings).max(settings.number("beacons.history_s")) + 1.0;
+        let now = horizon_s(&settings).max(HISTORY_S) + 1.0;
         for name in ["live.4242.json", "dead.1.json"] {
             let path = beacons.join(name);
             fs::write(&path, b"{}").unwrap();
@@ -1289,7 +1307,7 @@ mod tests {
         let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let kept_now = prune(&registry_dir(&global), fresh, Path::new("/proc"), &settings, true).unwrap();
         assert_eq!(kept_now.unproven, 0, "a record inside beacons.history_s stays");
-        let later = fresh + settings.number("beacons.history_s") + 10.0;
+        let later = fresh + HISTORY_S + 10.0;
         let report = prune(&registry_dir(&global), later, Path::new("/proc"), &settings, true).unwrap();
         assert_eq!(report.unproven, 1, "{report:?}");
         assert!(!path.exists(), "pruned past beacons.history_s");
@@ -1317,19 +1335,19 @@ mod tests {
     fn a_stopped_record_stands_once_per_how() {
         let global = tmpdir("stopped");
         let now = 5000.0;
-        record_stopped(&global, "alice", 7, "no_reader", Some("why"), None, &[], now).unwrap();
+        record_stopped(&global, "alice", 7, "no_reader", Some("why"), None, &[], now, None).unwrap();
         let first = stopped(&global, "alice", now).unwrap();
         assert_eq!(first["how"], "no_reader");
         assert_eq!(first["at"].as_f64(), Some(now));
         // A second record for the same how leaves the stamp alone (no re-nag).
-        record_stopped(&global, "alice", 7, "no_reader", Some("why"), None, &[], now + 900.0).unwrap();
+        record_stopped(&global, "alice", 7, "no_reader", Some("why"), None, &[], now + 900.0, None).unwrap();
         let held = stopped(&global, "alice", now + 900.0).unwrap();
         assert_eq!(held["at"].as_f64(), Some(now), "the first pass owns the stamp");
         // The census's record (by=Some) replaces a wait's exit record of the same how; an exit record never replaces it.
-        record_stopped(&global, "alice", 7, "no_reader", None, Some("census"), &[(7, 99)], now + 1000.0).unwrap();
+        record_stopped(&global, "alice", 7, "no_reader", None, Some("census"), &[(7, 99)], now + 1000.0, None).unwrap();
         let census = stopped(&global, "alice", now + 1000.0).unwrap();
         assert_eq!(census["by"], "census");
-        record_stopped(&global, "alice", 7, "no_reader", None, None, &[], now + 1100.0).unwrap();
+        record_stopped(&global, "alice", 7, "no_reader", None, None, &[], now + 1100.0, None).unwrap();
         let still = stopped(&global, "alice", now + 1100.0).unwrap();
         assert_eq!(still["by"], "census", "a wait's exit never replaces the census's word");
         clear_stopped(&global, "alice");
@@ -1340,7 +1358,7 @@ mod tests {
     #[test]
     fn a_stopped_record_past_its_ttl_is_silence() {
         let global = tmpdir("stoppedttl");
-        record_stopped(&global, "alice", 7, "error", None, None, &[], 1000.0).unwrap();
+        record_stopped(&global, "alice", 7, "error", None, None, &[], 1000.0, None).unwrap();
         assert!(stopped(&global, "alice", 1000.0 + STOPPED_TTL_S + 1.0).is_none());
         let _ = fs::remove_dir_all(&global);
     }
@@ -1369,15 +1387,36 @@ mod tests {
         assert_eq!(cap_deadline(&row, &settings), Some(1050.0));
         // `cap_lapsed` allows `expiry_skew_s` early (default 60): a row stamped after the harness starts its wait lands a
         // little before its deadline. So an instant well before deadline-skew is not lapsed; at the deadline it is.
-        let skew = settings.number("beacons.expiry_skew_s");
+        let skew = EXPIRY_SKEW_S;
         assert!(!cap_lapsed(&row, 1050.0 - skew - 5.0, &settings));
         assert!(cap_lapsed(&row, 1051.0, &settings));
         // A follower with no timeout declares the lease as its cap.
         let follower = serde_json::json!({ "phase": "waiting", "armed": 1000.0, "waiter": { "follow": true } });
-        assert_eq!(cap_deadline(&follower, &settings), Some(1000.0 + settings.number("beacons.lease_s")));
+        assert_eq!(cap_deadline(&follower, &settings), Some(1000.0 + LEASE_S));
         // A plain one-shot declares no cap.
         let plain = serde_json::json!({ "phase": "waiting", "armed": 1000.0, "waiter": {} });
         assert_eq!(cap_deadline(&plain, &settings), None);
+        let _ = fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn wake_path_names_a_seat_with_no_roster_row_as_not_begun_and_keeps_deaf_for_one_that_joined() {
+        let global = tmpdir("notbegun");
+        let store = crate::store::ChatStore::new(global.join("chat"), &global);
+        let settings = settings_at(&global);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let readings = Readings::default();
+        let _ = fs::create_dir_all(store.chat_dir.join(".roster.json"));
+        let unreadable = wake_path("demodd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store).0;
+        assert_ne!(unreadable, NOT_BEGUN, "an unreadable roster claims nothing: {unreadable}");
+        let _ = fs::remove_dir_all(store.chat_dir.join(".roster.json"));
+        let (verdict, why) = wake_path("demodd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store);
+        assert_eq!(verdict, DEAF, "a roster that reads empty knows no seat yet: {why}");
+        let mut rows = serde_json::Map::new();
+        rows.insert("alice".to_string(), serde_json::json!({}));
+        crate::roster::publish(&store, &rows).unwrap();
+        assert_eq!(wake_path("alice", &readings, now, Path::new("/proc"), &settings, &global, &store).0, DEAF,
+            "a seat that DID join keeps its DEAF verdict");
         let _ = fs::remove_dir_all(&global);
     }
 
@@ -1398,7 +1437,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        let (verdict, why) = wake_path("alice", &readings, now, Path::new("/proc"), &settings, &global);
+        let store = crate::store::ChatStore::new(global.join("chat"), &global);
+        crate::testkit::write_roster(&store, serde_json::json!({"alice": {}}));
+        let (verdict, why) = wake_path("alice", &readings, now, Path::new("/proc"), &settings, &global, &store);
         assert_eq!(verdict, COVERED, "{why}");
         assert!(why.contains("waits for it"), "{why}");
         let _ = fs::remove_dir_all(&global);
@@ -1411,10 +1452,12 @@ mod tests {
         fs::create_dir_all(global.join(".state")).unwrap();
         fs::write(global.join(".state").join("beacons"), b"not a dir").unwrap();
         let settings = settings_at(&global);
+        let store = crate::store::ChatStore::new(global.join("chat"), &global);
+        fs::create_dir_all(store.chat_dir.join(".roster.json")).unwrap();
         let readings = Readings::default();
-        let (verdict, why) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global);
+        let (verdict, why) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global, &store);
         assert_eq!(verdict, COVERED, "an unreadable registry never claims absence: {why}");
-        assert!(observed_wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global).is_none());
+        assert!(observed_wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global, &store).is_none());
         assert!(why.contains("could not be listed"), "{why}");
         let _ = fs::remove_dir_all(&global);
     }
@@ -1423,16 +1466,18 @@ mod tests {
     fn wake_path_reads_a_pane_only_seat_as_pane_or_deaf() {
         let global = tmpdir("wakepane");
         let settings = settings_at(&global);
+        let store = crate::store::ChatStore::new(global.join("chat"), &global);
+        crate::testkit::write_roster(&store, serde_json::json!({"alice": {}}));
         let mut readings = Readings {
             pane_wakes: Reading::known(true),
             down: Reading::Unknown,
             ..Readings::default()
         };
-        let (verdict, _) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global);
+        let (verdict, _) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global, &store);
         assert_eq!(verdict, PANE);
         // A measured-DOWN pane-only seat is DEAF: a pane line cannot wake a program with no pane.
         readings.down = Reading::known(Some("Crashed".into()));
-        let (verdict, why) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global);
+        let (verdict, why) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global, &store);
         assert_eq!(verdict, DEAF);
         assert!(why.contains("no live pane or process"), "{why}");
         let _ = fs::remove_dir_all(&global);
@@ -1443,16 +1488,18 @@ mod tests {
         let global = tmpdir("wakebusy");
         fs::create_dir_all(registry_dir(&global)).unwrap();
         let settings = settings_at(&global);
+        let store = crate::store::ChatStore::new(global.join("chat"), &global);
+        crate::testkit::write_roster(&store, serde_json::json!({"alice": {}}));
         let mut readings = Readings {
             busy: Reading::known(true),
             ..Readings::default()
         };
-        let (verdict, why) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global);
+        let (verdict, why) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global, &store);
         assert_eq!(verdict, BUSY);
         assert!(why.starts_with(MID_TURN) && why.contains(" 300s live-turn window"), "{why}");
         // No busy edge and no rows: DEAF, with the one tool-boundary sensor read and stale.
         readings.busy = Reading::known(false);
-        let (verdict, why) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global);
+        let (verdict, why) = wake_path("alice", &readings, 1000.0, Path::new("/proc"), &settings, &global, &store);
         assert_eq!(verdict, DEAF);
         assert!(why.starts_with("no live beacon"), "{why}");
         let _ = fs::remove_dir_all(&global);

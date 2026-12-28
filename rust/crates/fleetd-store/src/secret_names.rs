@@ -1,4 +1,4 @@
-//! Which file names read as a secret's: `go/fabclient/secret-names.json`, the one list. The fab clients leave such an
+//! Which file names read as a secret's: `go/client/internal/fabd/secret-names.json`, the one list. The fab clients leave such an
 //! untracked file out of what they send, and the config editors (here and in the console) do not open one.
 
 use std::path::Path;
@@ -15,7 +15,7 @@ struct Names {
 }
 
 static NAMES: LazyLock<Names> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../../../go/fabclient/secret-names.json")).expect("the built-in list of secret names parses")
+    serde_json::from_str(include_str!("../../../../go/client/internal/fabd/secret-names.json")).expect("the built-in list of secret names parses")
 });
 
 /// Whether `path`'s file name is a secret's. A source file is none for holding a word.

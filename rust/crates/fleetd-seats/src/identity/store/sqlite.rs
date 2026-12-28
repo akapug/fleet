@@ -400,7 +400,10 @@ fn check_ro_store_files(root: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::MetadataExt;
     let uid = fleetd_infra::peer::effective_uid();
     let rmeta = std::fs::symlink_metadata(root).map_err(|_| StoreError::bare(code::FENCED))?;
-    if !rmeta.is_dir() || rmeta.uid() != uid || rmeta.mode() & 0o077 != 0 {
+    if !rmeta.is_dir()
+        || rmeta.uid() != uid
+        || rmeta.mode() & fleetd_infra::os_user::state_root_forbidden_mode_bits(root) != 0
+    {
         return Err(StoreError::bare(code::UNSAFE_PATH));
     }
     for (name, required) in [

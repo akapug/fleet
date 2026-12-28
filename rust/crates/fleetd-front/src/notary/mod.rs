@@ -25,6 +25,26 @@ What a seat's agents asked to run, from its proxy or hook-recorded notary log: `
 const DISCLAIMER: &str = "Notary receipt shows the record unaltered, its origin, and what that executor saw; not that the work is right.";
 const MIN_BUDGET: i64 = 1 << 20;
 
+/// How many threads verify a log's new head signatures and witness rows at once; only a cold check has many.
+const CHECK_THREADS: usize = 4;
+/// Pages of the witness's kept heads one status reads before it answers, and the time they may take together.
+const WITNESS_PAGES: usize = 4;
+const WITNESS_BUDGET: Duration = Duration::from_secs(4);
+/// The time one page of an audit's read of every kept head may take (the audit runs outside the resident).
+const WITNESS_CALL: Duration = Duration::from_secs(120);
+/// Bytes a log is read in per step: the peak of a whole read is about two of these.
+const READ_CHUNK_BYTES: usize = 8 << 20;
+/// Below this many bytes between the bounds, finding one entry by bisection reads the rest line by line.
+const ENTRY_SCAN_BYTES: u64 = 65_536;
+/// Characters of a call's command text a held digest entry keeps: the most any reader takes.
+const TEXT_KEEP: usize = 2000;
+/// How far a held digest window's checkpoint may lag the window.
+const WINDOW_SAVE_EVERY: Duration = Duration::from_secs(1800);
+/// The time one call to the embedder of `digest --embedder URL` may take before the rules' answer stands.
+const EMBEDDER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bytes before the held digest window's offset whose sha256 it checks before resuming.
+const CURSOR_TAIL_BYTES: u64 = 65_536;
+
 /// Every limit one answer runs under, read from the settings at each answer.
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -46,17 +66,13 @@ pub struct Limits {
     pub checker_bytes: u64,
 }
 
+/// A setting by key, read through the fleet's overrides.
 pub type Lookup = dyn Fn(&str) -> Option<PyJson> + Send + Sync;
 
+/// The shipped catalog, where the notary's keys stand with every other.
 pub fn catalog() -> &'static fleetd_store::settings::catalog::Catalog {
-    static CAT: OnceLock<fleetd_store::settings::catalog::Catalog> = OnceLock::new();
-    CAT.get_or_init(|| {
-        use fleetd_store::settings::catalog::Catalog;
-        let mut cat = Catalog::shipped_fleet();
-        let own = Catalog::from_json_str(include_str!("settings.json")).expect("the notary settings load");
-        cat.keys.extend(own.keys);
-        cat
-    })
+    static CAT: OnceLock<Arc<fleetd_store::settings::catalog::Catalog>> = OnceLock::new();
+    CAT.get_or_init(fleetd_store::settings::catalog::Catalog::shipped_fleet_arc)
 }
 
 pub fn fleet_lookup(global: &Path) -> Arc<Lookup> {
@@ -101,18 +117,10 @@ pub fn env_lookup(global: Option<&Path>) -> Arc<Lookup> {
     let base: Option<Arc<Lookup>> = global.map(fleet_lookup);
     Arc::new(move |key: &str| {
         let env = |name: &str| std::env::var(name).ok();
-        match key {
-            "notary.witness_client_root" => {
-                if let Some(v) = env("NOTARY_WITNESS_CLIENT_ROOT") {
-                    return Some(PyJson::str(&v));
-                }
+        if key == "notary.witness_client_root" {
+            if let Some(v) = env("NOTARY_WITNESS_CLIENT_ROOT") {
+                return Some(PyJson::str(&v));
             }
-            "notary.digest_look" => {
-                if let Some(n) = env("NOTARY_DIGEST_LOOK").and_then(|v| v.parse().ok()) {
-                    return Some(PyJson::int(n));
-                }
-            }
-            _ => {}
         }
         base.as_ref()
             .and_then(|f| f(key))
@@ -130,18 +138,6 @@ impl Limits {
                 .and_then(|v| fleetd_store::settings::val::as_i64(&v))
                 .or_else(|| default_of(k).and_then(fleetd_store::settings::val::as_i64))
                 .unwrap_or(0)
-        };
-        let secs = |k: &str| {
-            get(k)
-                .and_then(|v| fleetd_store::settings::val::as_f64(&v))
-                .filter(|v| v.is_finite())
-                .and_then(|v| Duration::try_from_secs_f64(v.max(0.0)).ok())
-                .unwrap_or_else(|| {
-                    let d = default_of(k)
-                        .and_then(fleetd_store::settings::val::as_f64)
-                        .unwrap_or(0.0);
-                    fleetd_infra::time::safe_duration_secs(d)
-                })
         };
         let text = |k: &str| {
             get(k)
@@ -162,18 +158,22 @@ impl Limits {
         };
         Limits {
             param: text("notary.param"),
-            threads: int("notary.check_threads").max(1) as usize,
+            threads: CHECK_THREADS,
             witness_root: expand(&text("notary.witness_client_root"), home),
-            look: int("notary.digest_look").max(0) as usize,
-            pages: int("notary.witness_pages").max(1) as usize,
-            witness_budget: secs("notary.witness_seconds"),
-            witness_call: secs("notary.witness_call_timeout_s"),
-            read_chunk: int("notary.read_chunk_bytes").max(1) as usize,
-            scan_bytes: int("notary.entry_scan_bytes").max(1) as u64,
-            text_keep: int("notary.text_keep").max(160) as usize,
-            save_every: secs("notary.window_save_every_s"),
-            embedder_timeout: secs("notary.embedder_timeout_s"),
-            tail_bytes: int("notary.cursor_tail_bytes").max(1) as u64,
+            look: std::env::var("NOTARY_DIGEST_LOOK")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(5)
+                .max(0) as usize,
+            pages: WITNESS_PAGES,
+            witness_budget: WITNESS_BUDGET,
+            witness_call: WITNESS_CALL,
+            read_chunk: READ_CHUNK_BYTES,
+            scan_bytes: ENTRY_SCAN_BYTES,
+            text_keep: TEXT_KEEP,
+            save_every: WINDOW_SAVE_EVERY,
+            embedder_timeout: EMBEDDER_TIMEOUT,
+            tail_bytes: CURSOR_TAIL_BYTES,
             prefix_budget: int("notary.prefix_hash_bytes").max(1) as u64,
             window_bytes: budget("notary.window_cache_max_bytes"),
             checker_bytes: budget("notary.checker_cache_max_bytes"),
@@ -260,9 +260,62 @@ impl Default for Notary {
 
 impl Notary {
     pub(crate) fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
+        use fleetd_infra::heap::{peek, Reading};
+        let lru_items = {
+            let reading = Reading::new(
+                "front.notary.lru_items",
+                "notary/mod.rs:Lru::items",
+                "notary.window_cache_max_bytes+checker_cache_max_bytes",
+            );
+            match (peek(&self.windows), peek(&self.checkers)) {
+                (Ok(windows), Ok(checkers)) => {
+                    // Entries across both LRU maps; bytes stay None so front.notary.windows / checkers are not double-counted.
+                    let r = reading.entries(windows.items.len().saturating_add(checkers.items.len()));
+                    if windows.limit < u64::MAX && checkers.limit < u64::MAX {
+                        r.bound_bytes(windows.limit.saturating_add(checkers.limit))
+                    } else {
+                        r
+                    }
+                }
+                (Err(why), _) | (_, Err(why)) => reading.skipped(why),
+            }
+        };
+        let checker_wrows = {
+            let reading = Reading::new(
+                "front.notary.checker_wrows",
+                "notary/chain.rs:Checker::wrows",
+                "notary.checker_cache_max_bytes",
+            );
+            match peek(&self.checkers) {
+                Ok(cache) => {
+                    let mut total = 0usize;
+                    let mut busy = None;
+                    for (slot, _, _) in cache.items.values() {
+                        match peek(slot) {
+                            Ok(checker) => total = total.saturating_add(checker.wrows_len()),
+                            Err(why) => {
+                                busy = Some(why);
+                                break;
+                            }
+                        }
+                    }
+                    // Bytes stay None because Checker::bytes() already counts wrows inside front.notary.checkers.
+                    match busy {
+                        Some(why) => reading.skipped(why),
+                        None => {
+                            let r = reading.entries(total);
+                            if cache.limit < u64::MAX { r.bound_bytes(cache.limit) } else { r }
+                        }
+                    }
+                }
+                Err(why) => reading.skipped(why),
+            }
+        };
         vec![
             Lru::census(&self.windows, "front.notary.windows", "notary/mod.rs:Notary::windows", "notary.window_cache_max_bytes"),
             Lru::census(&self.checkers, "front.notary.checkers", "notary/mod.rs:Notary::checkers", "notary.checker_cache_max_bytes"),
+            lru_items,
+            checker_wrows,
             self.witnesses.census(),
         ]
     }
@@ -1159,18 +1212,6 @@ mod hardening_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn limits_read_does_not_panic_on_overflow_or_infinite_seconds() {
-        let lookup = |k: &str| match k {
-            "notary.witness_seconds" => Some(PyJson::Float(1e30)),
-            "notary.embedder_timeout_s" => Some(PyJson::Float(f64::INFINITY)),
-            _ => None,
-        };
-        let limits = Limits::read(&lookup, Path::new("/tmp"));
-        assert_eq!(limits.witness_budget, Duration::from_secs(4));
-        assert_eq!(limits.embedder_timeout, Duration::from_secs(30));
-    }
-
     // danger: release: prevents unnamed notary Window/Checker/Witnesses caches and retained Vec slack from blowing box_fleetd_mb
     #[test]
     fn notary_duty_census_names_caches_and_window_shrinks_after_retain() {
@@ -1178,14 +1219,19 @@ mod hardening_tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let duty = NotaryDuty::new(&base, &base);
-        let readings = Duty::census(&duty);
-        for want in ["front.notary.windows", "front.notary.checkers", "front.notary.witnesses"] {
-            let r = readings
-                .iter()
-                .find(|r| r.owner == want)
-                .unwrap_or_else(|| panic!("missing census reading {want} in {readings:?}"));
+        for want in [
+            "front.notary.windows",
+            "front.notary.checkers",
+            "front.notary.lru_items",
+            "front.notary.checker_wrows",
+            "front.notary.witnesses",
+        ] {
+            let r = crate::census_row::of(want, || Duty::census(&duty));
             if want != "front.notary.witnesses" {
                 assert!(r.bound_bytes.is_some(), "{want} must declare bound_bytes: {r:?}");
+            }
+            if matches!(want, "front.notary.lru_items" | "front.notary.checker_wrows") {
+                assert!(r.bytes.is_none(), "{want} must not double-count parent cache bytes: {r:?}");
             }
         }
 

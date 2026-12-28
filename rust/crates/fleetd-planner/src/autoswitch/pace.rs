@@ -212,7 +212,7 @@ which ones you will not answer today, then end your turn.", mp.pool, rule::short
 }
 
 /// What a seat that answers only draws of `mp`'s pool, by the per-seat record, and whether the pool runs past its pace all the
-/// same: the reading the pace is judged on (the burn over `pace.main_window_s`), never a second meter.
+/// same: the reading the pace is judged on (the burn over `crate::modes::MAIN_PACE_WINDOW_S`), never a second meter.
 fn answers_spend(mp: &MainPace, seat: &str, now: f64) -> String {
     let (Some((window, burn, _)), Some(target)) = (&mp.burn, mp.target(now)) else { return String::new() };
     let whole: f64 = mp.shares.values().sum();
@@ -338,17 +338,25 @@ impl Pass<'_> {
         self.set(key, Value::Object(doc));
     }
 
-    /// One keyed row to the seat and one to each registered lead of its project (the register's `role`), as the mode edges
-    /// tell (crate::modetell): what was told, or why not.
+    /// One keyed row to the seat and one to the lead its project's team names (without a team, each lead by the
+    /// register's `role`), as the mode edges tell (crate::modetell): what was told, or why not.
     pub(super) fn notify(&self, word: &str, seat: &str, text: &str, kind: &str) -> String {
         let room = self.s.text("autoswitch.chat_room");
         let project = |r: &Value| r["project"].as_str().filter(|x| !x.is_empty()).map(str::to_owned);
-        let (leads, why) = match self.pass_records() {
-            Ok(recs) => {
-                let mine = recs.iter().find(|(s, _)| s == seat).and_then(|(_, r)| project(r));
-                (recs.iter().filter(|(s, r)| s != seat && r["role"] == "lead" && mine.is_some() && project(r) == mine)
-                    .map(|(s, _)| s.clone()).collect::<Vec<_>>(), None)
-            }
+        let led = self.pass_records().and_then(|recs| {
+            let Some(mine) = recs.iter().find(|(s, _)| s == seat).and_then(|(_, r)| r.as_object()) else { return Ok(Vec::new()) };
+            let mut leads: Vec<String> = match fleetd_seats::duty::team_of_record(&self.root, mine)? {
+                Some(team) => team.lead().into_iter().collect(),
+                None => {
+                    let mine = project(&Value::Object(mine.clone()));
+                    recs.iter().filter(|(_, r)| r["role"] == "lead" && mine.is_some() && project(r) == mine).map(|(s, _)| s.clone()).collect()
+                }
+            };
+            leads.retain(|lead| lead != seat);
+            Ok(leads)
+        });
+        let (leads, why) = match led {
+            Ok(leads) => (leads, None),
             Err(e) => (Vec::new(), Some(format!("its lead UNKNOWN ({e})"))),
         };
         let key = format!("{word}-pace/{seat}/{kind}@{}", self.now as i64);

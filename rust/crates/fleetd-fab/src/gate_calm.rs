@@ -7,7 +7,7 @@
 //! reading (its claim wait; that short keeps the node from new ordinary starts too). First what a job uses past its
 //! grant (`job.cpu_burst` lets an ordinary scope run on idle cores by its weight alone, with no CPUQuota): its
 //! scope is held to its grant x job.cpu_quota_percent_per_core (never under 100 %). Then its grant shrinks toward
-//! its claim (its own least, job.grant_release_floor_cores) and its scope is held there. At most this many cores a
+//! its claim (its own least, grant_release_floor_cores) and its scope is held there. At most this many cores a
 //! round; never a stop, a requeue, a job under its claim, land, p0 or quiet work; no ordinary grant grows on the
 //! kept node meanwhile. A held job keeps its cap for the rest of its attempt at whatever grant the grant round
 //! gives it, and the round grows it back once the gate has gone; a hold its node does not confirm is an error and
@@ -136,7 +136,7 @@ pub fn start_hold_refusal(host: &str, gate: &str, waited_s: u64, rule: &str, pat
 }
 
 /// The hello feature of a fabd that takes a submit's `placement.quiet` (`fab test --quiet-node`) and records the calm
-/// gate's outcome (go/fabclient `PlacementQuiet`: a client strips `placement.quiet` for a fabd that does not name it).
+/// gate's outcome (go/client/internal/fabd `PlacementQuiet`: a client strips `placement.quiet` for a fabd that does not name it).
 pub const PLACEMENT_QUIET_FEATURE: &str = "placement-quiet/1";
 /// The job and attempt field holding the calm gate's outcome (`CalmResult::doc`).
 pub const CALM_KEY: &str = "placement_calm";

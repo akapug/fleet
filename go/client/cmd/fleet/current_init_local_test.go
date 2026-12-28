@@ -86,7 +86,7 @@ func TestInitLocalSetsUpOnceAndARerunChangesNothing(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(fabHome, "_global"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(fabHome, "_global", "settings.json"), []byte(`{"fabd.unregistered_project":"scratch"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(fabHome, "_global", "settings.json"), []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	oldRelease, oldRun, oldStart := initLocalRelease, initLocalRun, initLocalStart

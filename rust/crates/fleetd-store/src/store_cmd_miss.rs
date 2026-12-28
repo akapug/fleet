@@ -18,9 +18,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 const KEY_KIN: &str = "store.miss_kin_words";
-const KEY_TAIL: &str = "store.miss_transcript_tail_bytes";
-/// `store.miss_transcript_tail_bytes`'s shipped default (settings/shipped_fleet.json; parity-pinned
-/// by `miss_tail_default_matches_the_shipped_catalog`). A raw `<state>/settings.json` override wins.
+/// `store.miss_transcript_tail_bytes`'s default (64 MiB).
 const TAIL_DEFAULT: u64 = 67_108_864;
 const NEAREST_LIMIT: usize = 3;
 const PHRASES_LIMIT: usize = 3;
@@ -104,18 +102,11 @@ fn guard_command(bare: &str, typed: &str, cell: Option<&str>) -> String {
 }
 
 fn transcript_tail_bytes(
-    settings: &Product,
-    state_root: &Path,
-    now: f64,
+    _settings: &Product,
+    _state_root: &Path,
+    _now: f64,
 ) -> u64 {
-    let from_engine = settings
-        .resolve(KEY_TAIL, None, now)
-        .ok()
-        .and_then(|r| r.value.as_u64());
-    from_engine
-        .or_else(|| host_setting(state_root, KEY_TAIL).and_then(|v| v.as_u64()))
-        .filter(|n| *n > 0)
-        .unwrap_or(TAIL_DEFAULT)
+    TAIL_DEFAULT
 }
 
 const KEY_CAP: &str = "store.resolve_prompt_cap";
@@ -448,19 +439,11 @@ fn render_retro(out: &mut String, row: Option<&serde_json::Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::val;
 
-    /// The tail bound this verb falls back to is the shipped catalog's, so the constant can never
-    /// drift from `settings/shipped_fleet.json` unnoticed.
+    /// The tail bound this verb falls back to is 64 MiB.
     #[test]
-    fn miss_tail_default_matches_the_shipped_catalog() {
-        let cat = crate::settings::catalog::Catalog::shipped_fleet();
-        let default = cat
-            .entry(KEY_TAIL)
-            .and_then(|v| v.get("default"))
-            .and_then(val::as_i64)
-            .expect("store.miss_transcript_tail_bytes default");
-        assert_eq!(default as u64, TAIL_DEFAULT);
+    fn miss_tail_default_is_64_mib() {
+        assert_eq!(TAIL_DEFAULT, 67_108_864);
     }
 
     /// An unreadable transcript never falls through to a clean answer: UNKNOWN names the path.

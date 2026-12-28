@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 /// Who the page is drawn for: whether its acts are his to press ([`in_place`]), and whether he may write a message.
 #[derive(Clone, Copy)]
-pub(crate) struct Hand<'a> {
+pub struct Hand<'a> {
     pub door: Option<&'a str>,
     pub can_dm: bool,
     /// Whether the message may carry a picture.
@@ -16,6 +16,7 @@ pub(crate) struct Hand<'a> {
     pub signed_in: bool,
     /// Which buttons a signed-in reader lacks here, why, and what to do.
     pub missing: Option<&'a str>,
+    pub press: bool,
 }
 
 /// The button that adds a picture to the message beside it (assets/console_box.js): on a phone it opens the camera roll.
@@ -207,7 +208,7 @@ pub(crate) fn more(seat: &str, state: &str, held: bool, hand: Hand<'_>, query: &
     } else {
         write!(
             out,
-            r#"{}<h3>Rest it</h3><p class="sub">Its turn ends now, also in the middle of it. Its program stays open, and nothing wakes it until the rest ends.</p><label>Why<input name="because" value="{}" data-else="Rested from the console" placeholder="Optional"></label><label>Until<input name="until" value="{}" placeholder="30m, 2h or 1d. Empty: until you end it"></label><button data-busy="Resting…">Rest it</button>{end}"#,
+            r#"{}<h3>Rest it</h3><p class="sub">Its turn ends now, also in the middle of it. Messages of agents no longer wake it until the rest ends. If its program runs, it stays open and you can still talk to it.</p><label>Why<input name="because" value="{}" data-else="Rested from the console" placeholder="Optional"></label><label>Until<input name="until" value="{}" placeholder="30m, 2h or 1d. Empty: until you end it"></label><button data-busy="Resting…">Rest it</button>{end}"#,
             seat_form("rest"), q("because"), q("until"),
         )
     };
@@ -308,7 +309,7 @@ mod tests {
     /// Each state has the acts that fit it, pressed on the page the route is mounted beside; elsewhere they open the agent's page.
     #[test]
     fn acts_are_buttons_where_the_route_is_mounted_and_links_elsewhere() {
-        let at = |door: Option<&'static str>, state: &str, held: bool| acts("seat-a", state, held, Hand { door, can_dm: true, can_picture: true, signed_in: true, missing: None });
+        let at = |door: Option<&'static str>, state: &str, held: bool| acts("seat-a", state, held, Hand { door, can_dm: true, can_picture: true, signed_in: true, missing: None, press: false });
         let here = at(Some("/owner/"), "Asleep", false);
         assert!(here.contains(r#"<button type="button" data-act="resume" data-seat="seat-a">Resume</button>"#), "{here}");
         assert_eq!(here.matches("data-act").count(), 1, "one that is down is woken, nothing else: {here}");
@@ -332,7 +333,7 @@ mod tests {
     /// The model is changed by one press on the agent's page, and only where he may act.
     #[test]
     fn the_model_press_names_the_agent_and_the_model_it_runs() {
-        let hand = |door: Option<&'static str>| Hand { door, can_dm: true, can_picture: true, signed_in: true, missing: None };
+        let hand = |door: Option<&'static str>| Hand { door, can_dm: true, can_picture: true, signed_in: true, missing: None, press: false };
         assert_eq!(model_act("seat-a", "m-1", hand(Some("/owner/"))), r#"<button type="button" data-act="model" data-seat="seat-a" data-model="m-1">Model</button>"#);
         assert_eq!(model_act("seat-a", "m-1", hand(Some("http://127.0.0.1:1/"))), "");
         assert_eq!(model_act("seat-a", "m-1", hand(None)), "");
@@ -359,7 +360,7 @@ mod tests {
             said: &Value::Null, helpers: "0".into(), places: None, model: "", last: "1m".into(),
         };
         let unread = serde_json::json!({"name": "dm-seat-a", "not_read": true, "lines": []});
-        let html = pane(&line, "", "", &unread, "", 100.0, Hand { door: None, can_dm: true, can_picture: false, signed_in: true, missing: None });
+        let html = pane(&line, "", "", &unread, "", 100.0, Hand { door: None, can_dm: true, can_picture: false, signed_in: true, missing: None, press: false });
         assert!(html.contains("The chat could not be read."), "{html}");
         assert!(!html.contains("Nothing written in it yet."), "{html}");
     }

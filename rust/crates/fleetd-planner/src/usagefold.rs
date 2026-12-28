@@ -271,6 +271,7 @@ pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, s: &Setti
     let on = accounts.map(|read| read(&names)).unwrap_or_default();
     let weeks = on.values().any(Result::is_ok).then(|| crate::autoswitch::read_json(&s.path(root, "planner.pace_record"), s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64).ok()).flatten();
     let mut seats = Map::new();
+    let before = read_seat_facts_doc(root);
     let offs = crate::offboard::entries(s);
     for rows in board["projects"].as_object().into_iter().flatten().map(|(_, v)| v) {
         for r in rows["seats"].as_array().into_iter().flatten() {
@@ -298,6 +299,13 @@ pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, s: &Setti
                 if measured.is_none() {
                     if let Some(why) = r["effective_why"].as_str().filter(|s| !s.is_empty()) {
                         row["ceiling_why"] = json!(why);
+                        // A pool that did not read this round keeps the last ceiling it published; a parked seat's 0 and
+                        // a word's count are not the pool's.
+                        let prev = before.as_ref().map(|doc| &doc["seats"][name]).filter(|p| why.starts_with("pool ceiling UNKNOWN")
+                            && p["ceiling_parked"] != true && !p["ceiling_source"].as_str().is_some_and(|s| s.starts_with("in force by a word")));
+                        if let Some(last) = prev.and_then(|p| p["lanes_ceiling"].as_u64().or_else(|| p["ceiling_last"].as_u64())) {
+                            row["ceiling_last"] = json!(last);
+                        }
                     }
                 }
                 if board["door_b"]["pool_unread"].as_array().is_some_and(|a| a.iter().any(|x| x == name)) {
@@ -363,8 +371,13 @@ pub(crate) fn published_measured_details(root: &Path, now: f64) -> PublishedMeas
     })
 }
 
+/// When the board last published seat-facts.json.
+pub(crate) fn published_at(root: &Path) -> Option<f64> {
+    read_seat_facts_doc(root)?["at"].as_f64()
+}
+
 /// Each seat's published measured ceiling (`lanes_ceiling`, `ceiling_source`) while the file is within its own
-/// `max_age_s` of `now`; empty when it is missing, unreadable or stale, so an old reading never bounds a spawn.
+/// `max_age_s` of `now`; empty when it is missing, unreadable or stale.
 pub(crate) fn published_ceilings(root: &Path, now: f64) -> BTreeMap<String, (u64, String)> {
     with_fresh_seat_facts(root, now, |seats| {
         seats.iter().filter_map(|(name, f)| {
@@ -380,17 +393,18 @@ pub(crate) fn last_published_ceilings(root: &Path) -> BTreeMap<String, (u64, Str
     // fail-open-allow: absent or unreadable seat-facts.json falls back to default cap (1), never widens to family word
     let Some(doc) = read_seat_facts_doc(root) else { return BTreeMap::new() };
     doc["seats"].as_object().into_iter().flatten().filter_map(|(name, f)| {
-        let lanes = f["lanes_ceiling"].as_u64()?;
-        Some((name.clone(), (lanes, f["ceiling_source"].as_str().unwrap_or("last published ceiling").to_owned())))
+        let lanes = f["lanes_ceiling"].as_u64().or_else(|| f["ceiling_last"].as_u64())?;
+        Some((name.clone(), (lanes, f["ceiling_source"].as_str().unwrap_or("an earlier reading").to_owned())))
     }).collect()
 }
 
-/// Each seat's share as the last board gave it, and the one a `capacity.lane_step_max` cut is measured from with its
-/// instant: {seat: (given, from, at)}, from the same fresh file. A seat no board gave a share has none.
+/// Each seat's share as the last board gave it (beside a standing word, the one it would have without), and the one a
+/// `capacity.lane_step_max` cut is measured from with its instant: {seat: (given, from, at)}, from the same fresh file. A
+/// seat no board gave a share has none.
 pub(crate) fn published_shares(root: &Path, now: f64) -> BTreeMap<String, (i64, Option<(i64, f64)>)> {
     with_fresh_seat_facts(root, now, |seats| {
         seats.iter().filter_map(|(name, f)| {
-            let given = f["lanes_ceiling"].as_i64()?;
+            let given = f["planner_would_give"].as_i64().or_else(|| f["lanes_ceiling"].as_i64())?;
             Some((name.clone(), (given, f["step_from"].as_i64().zip(f["step_at"].as_f64()))))
         }).collect()
     })
@@ -552,7 +566,6 @@ pub(crate) struct FactsPass {
     sources: crate::board::Sources,
     fold: FoldSlot,
     go_fold: Arc<crate::goallowance::FoldSlot>,
-    resident: Arc<crate::resident::Resident>,
     worker: Option<std::thread::JoinHandle<()>>,
     watched_link: Option<(PathBuf, LinkMark)>,
 }
@@ -575,12 +588,12 @@ impl FactsPass {
         Self::fleet_home_path(root).into_iter().map(fleetd_bones::clock::Input::File).collect()
     }
 
-    pub(crate) fn new(root: &Path, sources: crate::board::Sources, fold: FoldSlot, go_fold: Arc<crate::goallowance::FoldSlot>, resident: Arc<crate::resident::Resident>) -> Self {
+    pub(crate) fn new(root: &Path, sources: crate::board::Sources, fold: FoldSlot, go_fold: Arc<crate::goallowance::FoldSlot>) -> Self {
         let watched_link = Self::fleet_home_path(root).map(|p| {
             let mark = LinkMark::of(&p);
             (p, mark)
         });
-        Self { root: root.to_path_buf(), sources, fold, go_fold, resident, worker: None, watched_link }
+        Self { root: root.to_path_buf(), sources, fold, go_fold, worker: None, watched_link }
     }
 }
 
@@ -609,13 +622,12 @@ impl Body for FactsPass {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
-        let (root, sources, fold, go_fold, resident) = (self.root.clone(), self.sources.clone(), Arc::clone(&self.fold), Arc::clone(&self.go_fold), Arc::clone(&self.resident));
+        let (root, sources, fold, go_fold) = (self.root.clone(), self.sources.clone(), Arc::clone(&self.fold), Arc::clone(&self.go_fold));
         let spawned = std::thread::Builder::new().name("seat-facts".into()).spawn(move || {
             fleetd_infra::dutyio::fold("seat-facts", || {
                 let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
                 let verb = crate::Verb { state_root: &root, caller: crate::Caller::default(), stdin: None, now, sources: &sources, deadline: None };
-                let held = resident.held();
-                let _ = crate::board::serve_held(&verb, &["--json".to_owned()], Some(Arc::clone(&fold)), Some(held.pace.held.clone()), Some(Arc::clone(&go_fold)), None);
+                let _ = crate::board::serve_held(&verb, &["--json".to_owned()], Some(Arc::clone(&fold)), Some(Arc::clone(&go_fold)), None);
             });
         });
         match spawned {
@@ -729,8 +741,7 @@ mod audit18_fail_open_state_tests {
 
         let fold: FoldSlot = Arc::new(Mutex::new(None));
         let go_fold: Arc<crate::goallowance::FoldSlot> = Arc::new(Mutex::new(None));
-        let resident = Arc::new(crate::resident::Resident::start(&dir));
-        let mut pass = FactsPass::new(&dir, crate::board::Sources::default(), fold, go_fold, resident);
+        let mut pass = FactsPass::new(&dir, crate::board::Sources::default(), fold, go_fold);
         let trigger = format!("file:{}", link.display());
 
         // Routine Claude write inside profile-a changes the target dir's mtime/ctime/size, NOT the symlink.

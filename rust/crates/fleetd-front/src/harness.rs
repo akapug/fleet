@@ -1,7 +1,7 @@
 
 use crate::server::FleetSettings;
 use fleetd_infra::duty::CliAnswer;
-use fleetd_seats::host::{self, Settings as _};
+use fleetd_seats::host;
 use fleetd_seats::pytext::py_repr;
 use serde_json::{json, Value};
 use std::path::{Component, Path};
@@ -367,11 +367,9 @@ pub fn serve(
             if rest.len() < 3 {
                 return refuse_json("seat-home-claim: wants <repo-root> <worktree-path> <branch>".to_string());
             }
-            let template = match settings.text("seats.home_branch_template") {
-                Ok(template) => template,
-                Err(_) => return fleetd_seats::sessions_catalog::defer("harness", "cli.run.harness.setting"),
-            };
-            let claim = seat_home_claim_one(&template, rest[0], rest[1], rest[2]);
+            /// Seat home branch template (prior default of seats.home_branch_template).
+            const HOME_BRANCH_TEMPLATE: &str = "seat/{seat}";
+            let claim = seat_home_claim_one(HOME_BRANCH_TEMPLATE, rest[0], rest[1], rest[2]);
             CliAnswer::out(0, vec![json_doc_line(&json!({"claim": claim}))])
         }
         "seat-home-claims" => {
@@ -389,16 +387,14 @@ pub fn serve(
             if !items.iter().all(Value::is_object) {
                 return refuse_json("seat-home-claims: stdin wants a JSON list of {path, branch} rows".to_string());
             }
-            let template = match settings.text("seats.home_branch_template") {
-                Ok(template) => template,
-                Err(_) => return fleetd_seats::sessions_catalog::defer("harness", "cli.run.harness.setting"),
-            };
+            /// Seat home branch template (prior default of seats.home_branch_template).
+            const HOME_BRANCH_TEMPLATE: &str = "seat/{seat}";
             let claims: Vec<Value> = items
                 .iter()
                 .map(|row| {
                     let path = row.get("path").and_then(Value::as_str).unwrap_or("");
                     let branch = row.get("branch").and_then(Value::as_str).unwrap_or("");
-                    Value::Bool(seat_home_claim_one(&template, root, path, branch))
+                    Value::Bool(seat_home_claim_one(HOME_BRANCH_TEMPLATE, root, path, branch))
                 })
                 .collect();
             CliAnswer::out(0, vec![json_doc_line(&json!({"claims": claims}))])

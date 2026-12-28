@@ -51,17 +51,20 @@ impl Reading {
 pub struct Trial {
     pub result: String,
     pub why: String,
+    /// Every record type the installed cv marked new in the trial's own conversation: names only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<String>,
 }
 
 impl Trial {
     pub fn pass(model: &str) -> Trial {
-        Trial { result: "pass".into(), why: format!("a prompt, a tool call through one probe hook (not our own hooks) and --resume, on our own model {model}") }
+        Trial { result: "pass".into(), why: format!("a prompt, a tool call through one probe hook (not our own hooks) and --resume, on our own model {model}"), unknown: Vec::new() }
     }
     pub fn failed(why: impl Into<String>) -> Trial {
-        Trial { result: "fail".into(), why: why.into() }
+        Trial { result: "fail".into(), why: why.into(), unknown: Vec::new() }
     }
     pub fn not_tried(why: impl Into<String>) -> Trial {
-        Trial { result: "not_tried".into(), why: why.into() }
+        Trial { result: "not_tried".into(), why: why.into(), unknown: Vec::new() }
     }
 }
 

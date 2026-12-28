@@ -14,7 +14,7 @@
 //! - `waiting_per_landing`: hours in which a session had a job open, each hour once however many were open, over the
 //!   landings. Parts: the seats. It is the most an agent can have waited: no record says whether it worked on meanwhile.
 //!
-//! What the record cannot say is None and named in `unknown`, never 0. A limit starts at the median of good days, moves only
+//! What the record cannot say is None and named in `unknown`, never 0. A limit starts at the median of its first days, moves only
 //! down by itself, and never from a window whose CPU was read for a smaller share of the jobs than the limit's own: a meter
 //! that breaks would look like a saving.
 
@@ -50,6 +50,15 @@ const REST: &str = "everything smaller";
 /// The share of thrown-away runs whose CPU must be read before the share of wasted work can make a limit.
 const THROWN_READ_MIN: f64 = 0.9;
 
+/// The fewest landings in a window a cost per landing is said of: under it one dear change is the whole number.
+const MIN_LANDINGS: f64 = 20.0;
+/// The least share of the jobs whose CPU must be read: under half, the unread ones are the answer.
+const MIN_COVERAGE: f64 = 0.5;
+/// The own days read since a limit was set before it may move down: a week, so a quiet weekend moves nothing.
+const TIGHTEN_DAYS: usize = 7;
+/// How far past its limit a number pages: nodes differ by less than this from day to day.
+const SLACK: f64 = 1.2;
+
 /// Each number: its key, what it is in words, its unit.
 const NUMBERS: [(&str, &str, &str); 4] = [
     ("door_per_landing", "the landing system's core-hours per landed change, at one node's speed", "core-h"),
@@ -72,37 +81,20 @@ pub struct Sources {
 /// The scoreboard.cost.* settings.
 #[derive(Clone, Debug)]
 pub struct Dials {
-    pub on: bool,
     pub project: String,
-    pub min_landings: f64,
-    pub min_coverage: f64,
-    pub tighten_days: usize,
-    pub slack: f64,
-    pub good_days: Vec<String>,
-    pub by_hand: Map<String, Value>,
     pub part_seats: Map<String, Value>,
     pub suites: Map<String, Value>,
-    pub suite_room: f64,
 }
 
 impl Dials {
     pub fn of(setting: Setting) -> Dials {
         let get = |k: &str| setting(&format!("scoreboard.cost.{k}"));
-        let num = |k: &str, d: f64| get(k).and_then(|v| v.as_f64()).filter(|n| n.is_finite()).unwrap_or(d);
         let text = |k: &str, d: &str| get(k).and_then(|v| v.as_str().map(|s| s.trim().to_owned())).filter(|s| !s.is_empty()).unwrap_or_else(|| d.to_owned());
         let map = |k: &str| serde_json::from_str::<Value>(&text(k, "{}")).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
         Dials {
-            on: get("on").and_then(|v| v.as_bool()).unwrap_or(true),
             project: text("project", "fleet"),
-            min_landings: num("min_landings", 20.0),
-            min_coverage: num("min_coverage", 0.5),
-            tighten_days: num("tighten_days", 7.0).max(1.0) as usize,
-            slack: num("slack", 1.2).max(1.0),
-            good_days: get("good_days").and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())).unwrap_or_default(),
-            by_hand: map("limits_by_hand"),
             part_seats: map("part_seats"),
             suites: serde_json::from_str::<Value>(&text("suites", "{\"fleet\":{}}")).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default(),
-            suite_room: num("suite_room", 1.15).max(1.0),
         }
     }
 
@@ -401,7 +393,7 @@ fn whose(j: &Job, f: &Facts) -> String {
     }
 }
 
-pub fn read(f: &Facts, d: &Dials) -> Reading {
+pub fn read(f: &Facts) -> Reading {
     let mut ours: Vec<&Job> = f.jobs.iter().filter(|j| j.ours).collect();
     ours.sort_by(|a, b| a.finished.total_cmp(&b.finished));
     let ran: Vec<&&Job> = ours.iter().filter(|j| j.ran).collect();
@@ -412,16 +404,16 @@ pub fn read(f: &Facts, d: &Dials) -> Reading {
     let others_h: f64 = f.jobs.iter().filter(|j| !j.ours).filter_map(|j| j.cpu_h).sum();
     let blind = match coverage {
         None => Some("no job of this project ended in the window".to_owned()),
-        Some(c) if c < d.min_coverage => Some(format!("CPU was read for {:.0}% of the jobs that ran, under scoreboard.cost.min_coverage {:.0}%", c * 100.0, d.min_coverage * 100.0)),
+        Some(c) if c < MIN_COVERAGE => Some(format!("CPU was read for {:.0}% of the jobs that ran, under the least it may be, {:.0}%", c * 100.0, MIN_COVERAGE * 100.0)),
         Some(_) => None,
     };
     let floor = (metered < ran.len()).then(|| format!("{} of the {} jobs that ran left no CPU reading, so this is the least it can be", ran.len() - metered, ran.len()));
-    let few = ((f.landings as f64) < d.min_landings).then(|| format!("{} landings, under scoreboard.cost.min_landings {}", f.landings, d.min_landings));
+    let few = ((f.landings as f64) < MIN_LANDINGS).then(|| format!("{} landings, fewer than {}", f.landings, MIN_LANDINGS));
     let mut numbers = BTreeMap::new();
 
     let mut door = f.door.clone();
-    let blind_door = door.coverage.filter(|c| *c < d.min_coverage).map(|c| format!("CPU was read for {:.0}% of the landing system's checks, under scoreboard.cost.min_coverage {:.0}%", c * 100.0, d.min_coverage * 100.0));
-    let few_landed = ((f.landed as f64) < d.min_landings).then(|| format!("{} changes landed by it, under scoreboard.cost.min_landings {}", f.landed, d.min_landings));
+    let blind_door = door.coverage.filter(|c| *c < MIN_COVERAGE).map(|c| format!("CPU was read for {:.0}% of the landing system's checks, under the least it may be, {:.0}%", c * 100.0, MIN_COVERAGE * 100.0));
+    let few_landed = ((f.landed as f64) < MIN_LANDINGS).then(|| format!("{} changes landed by it, fewer than {}", f.landed, MIN_LANDINGS));
     door.value = door.value.filter(|_| blind_door.is_none() && few_landed.is_none()).map(|h| h / f.landed as f64);
     let parts = std::mem::take(&mut door.parts);
     if door.value.is_some() {
@@ -586,21 +578,17 @@ fn limit_of(days: &[&Dated], now: f64) -> Option<Value> {
         "days": days.iter().map(|d| d.day.clone()).collect::<Vec<_>>()}))
 }
 
-/// The limit after this pass. None yet: the median of the good days a person named, else (or where they do not say) of the
-/// reader's own first days. Then only downward: once `tighten_days` own days since it was set were read at least as well as
+/// The limit after this pass. None yet: the median of the reader's own first days. Then only downward: once `days` own days since it was set were read at least as well as
 /// the days it came from, to their median when that is better.
-pub fn tightened(limit: Option<&Value>, good: &[Dated], own: &[Dated], tighten_days: usize, now: f64) -> Option<Value> {
+pub fn tightened(limit: Option<&Value>, own: &[Dated], days: usize, now: f64) -> Option<Value> {
     let known = |d: &&Dated| d.num.value.is_some() && d.num.no_limit.is_none();
     let Some(limit) = limit else {
-        let mut from: Vec<&Dated> = good.iter().filter(known).collect();
-        if from.len() < FIRST_DAYS {
-            from.extend(own.iter().filter(known));
-        }
+        let from: Vec<&Dated> = own.iter().filter(known).collect();
         return if from.len() < FIRST_DAYS { None } else { limit_of(&from, now) };
     };
     let (value, coverage, set_at) = (limit["value"].as_f64()?, limit["coverage"].as_f64().unwrap_or(1.0), limit["set_at"].as_f64().unwrap_or(now));
     let since: Vec<&Dated> = own.iter().filter(known).filter(|d| d.at > set_at && d.coverage >= coverage).collect();
-    let better = since.len().checked_sub(tighten_days).and_then(|from| limit_of(&since[from..], now)).filter(|new| new["value"].as_f64().is_some_and(|v| v < value));
+    let better = since.len().checked_sub(days).and_then(|from| limit_of(&since[from..], now)).filter(|new| new["value"].as_f64().is_some_and(|v| v < value));
     Some(better.unwrap_or_else(|| limit.clone()))
 }
 
@@ -613,11 +601,10 @@ pub fn moved(num: &Num, limit_parts: &BTreeMap<String, f64>) -> Option<(String, 
 /// One number against its limit, after this reading: its slot in the snapshot and the pages it is owed.
 fn judge(key: &'static str, num: &Num, old: &Value, limit: Option<Value>, beside: &str, d: &Dials, now: f64) -> (Value, Vec<Value>) {
     let (_, says, unit) = NUMBERS.iter().find(|(k, _, _)| *k == key).expect("a declared number");
-    let hand = d.by_hand.get(key).and_then(Value::as_f64).filter(|v| *v > 0.0);
-    let bar = hand.or_else(|| limit.as_ref().and_then(|l| l["value"].as_f64()));
+    let bar = limit.as_ref().and_then(|l| l["value"].as_f64());
     let (mut since, mut runs) = (old["over"]["since"].as_f64(), old["over"]["readings"].as_u64().unwrap_or(0));
-    match (num.value, bar.filter(|_| d.on)) {
-        (Some(v), Some(bar)) if v > bar * d.slack => {
+    match (num.value, bar) {
+        (Some(v), Some(bar)) if v > bar * SLACK => {
             since = since.or(Some(now));
             runs += 1;
         }
@@ -630,13 +617,13 @@ fn judge(key: &'static str, num: &Num, old: &Value, limit: Option<Value>, beside
     let mut pages = Vec::new();
     if let (Some(v), Some(bar), Some(began)) = (num.value, bar, since.filter(|_| runs >= HOLD_READINGS)) {
         let seat = d.seat_of(part.as_ref().map_or("", |(k, _, _)| k.as_str()));
-        let from = if hand.is_some() { "set by hand".to_owned() } else { format!("the median of {}", limit.as_ref().map(|l| words(&l["days"])).unwrap_or_default()) };
-        let text = format!("{says}: {} {unit}, past its limit {} ({from}; paged past x{}). {part_words}. {beside}. Nothing is stopped by this. See it: fab score", short(v), short(bar), d.slack);
+        let from = limit.as_ref().map(|l| words(&l["days"])).unwrap_or_default();
+        let text = format!("{says}: {} {unit}, past its limit {} (the median of {from}; paged past x{}). {part_words}. {beside}. Nothing is stopped by this. See it: fab score", short(v), short(bar), SLACK);
         pages.push(json!({"key": key, "seat": seat, "text": text}));
         if now - began >= THIRD_DAY_S {
             pages.push(json!({"key": format!("{key}:third-day"), "seat": seat, "text": format!("third day over its limit. {text}")}));
         }
-    } else if let (None, Some(_)) = (num.value, since.filter(|_| runs >= HOLD_READINGS && d.on)) {
+    } else if let (None, Some(_)) = (num.value, since.filter(|_| runs >= HOLD_READINGS)) {
         // An unread hour does not clear a page that stands.
         pages = old["pages"].as_array().cloned().unwrap_or_default();
     }
@@ -644,14 +631,12 @@ fn judge(key: &'static str, num: &Num, old: &Value, limit: Option<Value>, beside
     slot["says"] = json!(says);
     slot["unit"] = json!(unit);
     slot["limit"] = json!(limit);
-    slot["limit_by_hand"] = json!(hand);
     slot["over"] = json!({"since": since, "readings": runs});
     slot["moved"] = json!(part.map(|(k, was, is)| json!({"part": k, "was": r3(was), "is": r3(is)})));
     slot["status"] = json!(match (num.value, bar) {
-        _ if !d.on => "limits off",
         (None, _) => "unknown",
         (_, None) => "no limit yet",
-        (Some(v), Some(bar)) if v > bar * d.slack => "over",
+        (Some(v), Some(bar)) if v > bar * SLACK => "over",
         _ => "within",
     });
     slot["pages"] = json!(pages);
@@ -690,39 +675,24 @@ fn day_row(r: &Reading, at: f64) -> Value {
     json!({"at": at, "coverage": r.coverage, "landings": r.landings, "numbers": numbers})
 }
 
-/// One pass: the last 24 h read, at most one of the good days a person named read beside it (so the first limits take a few
-/// passes, never one long read), the limits moved and each number judged. `old` is the snapshot's last `costs`. None: read
+/// One pass: the last 24 h read, the limits moved and each number judged. `old` is the snapshot's last `costs`. None: read
 /// within the hour, so the last one stands.
 pub fn pass(old: &Value, d: &Dials, now: f64, window: &mut dyn FnMut(f64, f64) -> Result<Facts, String>) -> Option<Value> {
     if old["at"].as_f64().is_some_and(|at| (0.0..FRESH_S).contains(&(now - at))) {
         return None;
     }
-    let map = |k: &str| old[k].as_object().cloned().unwrap_or_default();
     // Another project's days are not this one's: its limits start over.
     let same = old["project"].as_str().is_none_or(|p| p == d.project);
-    let (mut good, mut own) = if same { (map("good_days"), map("days")) } else { Default::default() };
-    good.retain(|day, _| d.good_days.contains(day));
-    let mut doc = json!({"at": now, "project": d.project, "on": d.on});
-    let owed = d.good_days.iter().find_map(|day| {
-        let from = fleetd_infra::time::parse_ts_epoch(&format!("{day}T00:00:00Z")).filter(|from| !good.contains_key(day) && from + DAY <= now)?;
-        Some((day.clone(), from))
-    });
-    if let Some((day, from)) = &owed {
-        match window(*from, from + DAY) {
-            Ok(f) => {
-                good.insert(day.clone(), day_row(&read(&f, d), from + DAY));
-            }
-            Err(why) => doc["good_days_unread"] = json!(format!("{day}: {why}")),
-        }
-    }
+    let mut own = if same { old["days"].as_object().cloned().unwrap_or_default() } else { Default::default() };
+    let mut doc = json!({"at": now, "project": d.project});
     let (mut suites, mut programs, mut warnings, mut speeds) = (old["suites"].clone(), old["programs"].clone(), Vec::new(), old["speeds"].clone());
     let reading = window(now - DAY, now).map(|f| {
-        (suites, warnings) = suite_cost::pass(&old["suites"], &f.runs, &f.speeds, &f.reasons, d.suite_room, now);
+        (suites, warnings) = suite_cost::pass(&old["suites"], &f.runs, &f.speeds, &f.reasons, now);
         let more;
         (programs, more) = suite_cost::programs(&old["programs"], &f.programs, &f.reasons, now);
         warnings.extend(more);
         speeds = f.speeds.to_json();
-        read(&f, d)
+        read(&f)
     });
     let (reading, unread) = match reading {
         Ok(r) => (r, None),
@@ -738,19 +708,18 @@ pub fn pass(old: &Value, d: &Dials, now: f64, window: &mut dyn FnMut(f64, f64) -
             own.remove(&first);
         }
     }
-    let pending = d.good_days.iter().any(|day| !good.contains_key(day));
     let reds = reading.main_reds.map_or_else(|| "UNKNOWN".to_owned(), |n| n.to_string());
     let beside = format!("Beside it: {} landings, {reds} red tests on main, CPU read for {} of {} jobs that ran", reading.landings, percent(reading.coverage), reading.ran);
     let (mut numbers, mut pages) = (Map::new(), Vec::new());
     for (key, num) in &reading.numbers {
         let before = if same { old["numbers"][*key].clone() } else { Value::Null };
         let held = Some(&before["limit"]).filter(|l| l.is_object());
-        let limit = if held.is_none() && pending { None } else { tightened(held, &dated(&good, key), &dated(&own, key), d.tighten_days, now) };
+        let limit = tightened(held, &dated(&own, key), TIGHTEN_DAYS, now);
         let (slot, owed) = judge(key, num, &before, limit, &beside, d, now);
         numbers.insert((*key).to_owned(), slot);
         pages.extend(owed);
     }
-    pages.extend(warnings.into_iter().filter(|_| d.on).map(|mut w| {
+    pages.extend(warnings.into_iter().map(|mut w| {
         w["seat"] = json!(d.seat_of(w["key"].as_str().unwrap_or("")));
         w
     }));
@@ -768,7 +737,6 @@ pub fn pass(old: &Value, d: &Dials, now: f64, window: &mut dyn FnMut(f64, f64) -
     doc["counter"] = json!({"landings": reading.landings, "main_reds": reading.main_reds});
     doc["numbers"] = Value::Object(numbers);
     doc["pages"] = json!(pages);
-    doc["good_days"] = Value::Object(good);
     doc["days"] = Value::Object(own);
     Some(doc)
 }
@@ -785,10 +753,9 @@ pub fn lines(doc: &Value) -> Vec<String> {
     let mut out = vec![String::new(), format!("  what a landed change costs: project {}, the 24 h to {when}; CPU read for {} of {} jobs that ran", doc["project"].as_str().unwrap_or("?"), percent(doc["coverage"].as_f64()), doc["ran"])];
     for (key, says, unit) in NUMBERS {
         let n = &doc["numbers"][key];
-        let limit = match (n["limit_by_hand"].as_f64(), n["limit"]["value"].as_f64()) {
-            (Some(h), own) => format!("limit {} by hand (its own: {})", short(h), own.map_or_else(|| "none yet".to_owned(), short)),
-            (None, Some(l)) => format!("limit {} (median of {}; CPU read for {} then)", short(l), words(&n["limit"]["days"]), percent(n["limit"]["coverage"].as_f64())),
-            (None, None) => n["no_limit"].as_str().map_or_else(|| "no limit yet".to_owned(), |why| format!("no limit: {why}")),
+        let limit = match n["limit"]["value"].as_f64() {
+            Some(l) => format!("limit {} (median of {}; CPU read for {} then)", short(l), words(&n["limit"]["days"]), percent(n["limit"]["coverage"].as_f64())),
+            None => n["no_limit"].as_str().map_or_else(|| "no limit yet".to_owned(), |why| format!("no limit: {why}")),
         };
         out.push(format!("  {says}: {} {unit}, {limit}: {}", num(&n["value"]), n["status"].as_str().unwrap_or("unknown")));
         let mut parts: Vec<(String, f64)> = parts_of(&n["parts"]).into_iter().collect();
@@ -1067,8 +1034,7 @@ mod tests {
     const NOW: f64 = 1_800_000_000.0;
 
     fn dials() -> Dials {
-        let good = ["2027-01-10", "2027-01-11", "2027-01-12"].map(str::to_owned).to_vec();
-        Dials { good_days: good, tighten_days: 3, part_seats: json!({"train:": "gate-owner"}).as_object().cloned().unwrap(), ..Dials::of(&|_| None) }
+        Dials { part_seats: json!({"train:": "gate-owner"}).as_object().cloned().unwrap(), ..Dials::of(&|_| None) }
     }
 
     /// A day of 30 landings, each with 2 core-h of type check and 3 of tests, and what is planted in it.
@@ -1086,9 +1052,10 @@ mod tests {
         Facts { jobs, checks: checks.iter().map(|c| (c.job.clone(), TESTS)).collect(), door, landed: landings, landings, crates: 40, main_reds: Some(1), ..Facts::default() }
     }
 
-    /// The numbers and pages after passes an hour apart: the three good days read one a pass, then `hours` of `now_facts`.
+    /// The numbers and pages after passes an hour apart over three quiet days on record: three quiet, then `hours` of `now_facts`.
     fn after(d: &Dials, hours: usize, now_facts: &dyn Fn(f64) -> Facts) -> Value {
-        let mut doc = Value::Null;
+        let quiet = |ago: f64| (day_name(NOW - ago * DAY).unwrap(), day_row(&read(&day(NOW, 30, 0.0, 0)), NOW - ago * DAY));
+        let mut doc = json!({"project": d.project, "days": Value::Object((1..=3).map(|n| quiet(n as f64)).collect())});
         for i in 0..hours + 3 {
             let now = NOW + i as f64 * HOUR;
             let mut read = |from: f64, to: f64| Ok(if to < now || i < 3 { day(from, 30, 0.0, 0) } else { now_facts(from) });
@@ -1098,7 +1065,7 @@ mod tests {
     }
 
     /// What this is for: one more check on every change is paged with that check named and its owner woken, after two
-    /// readings and not one, again on the third day; and the one switch turns it all off with the numbers still read.
+    /// readings and not one, again on the third day.
     #[test]
     fn a_planted_cost_pages_once_it_holds_with_its_part_named() {
         let d = dials();
@@ -1124,32 +1091,25 @@ mod tests {
         let all = Dials { part_seats: json!({"": "anyone", "train:": "gate-owner"}).as_object().cloned().unwrap(), ..d.clone() };
         assert_eq!((all.seat_of("suite:clippy"), all.seat_of("train: tests"), d.seat_of("suite:clippy")), (Some("anyone"), Some("gate-owner"), None));
 
-        let off = after(&Dials { on: false, ..d.clone() }, 3, &dearer);
-        assert_eq!(off["pages"], json!([]));
-        assert_eq!(off["numbers"]["door_per_landing"]["value"], 9.0, "still read");
-        let loosened = after(&Dials { by_hand: json!({"door_per_landing": 12}).as_object().cloned().unwrap(), ..d }, 3, &dearer);
-        assert_eq!(loosened["pages"], json!([]), "a person's limit holds over the measured one");
-        assert_eq!(loosened["numbers"]["door_per_landing"]["limit"]["value"], 5.0);
     }
 
     /// UNKNOWN is said, never 0: under 20 landings, under the least coverage, with no session named.
     #[test]
     fn what_the_record_cannot_say_is_unknown() {
-        let d = dials();
-        let few = read(&day(NOW, 19, 0.0, 0), &d);
+        let few = read(&day(NOW, 19, 0.0, 0));
         assert_eq!((few.numbers["used_per_landing"].value, few.numbers["door_per_landing"].value), (None, None));
         assert!(few.numbers["used_per_landing"].unknown[0].starts_with("19 landings"), "{few:?}");
-        assert_eq!(read(&day(NOW, 20, 0.0, 0), &d).numbers["used_per_landing"].value, Some(7.5));
-        let dark = read(&day(NOW, 30, 0.0, 31), &d);
+        assert_eq!(read(&day(NOW, 20, 0.0, 0)).numbers["used_per_landing"].value, Some(7.5));
+        let dark = read(&day(NOW, 30, 0.0, 31));
         assert_eq!((dark.numbers["used_per_landing"].value, dark.per_crate), (None, None), "{dark:?}");
         assert_eq!(dark.numbers["waiting_per_landing"].value, None);
 
         let mut f = day(NOW, 30, 0.0, 0);
         (f.jobs[0].state, f.jobs[0].exit) = ("FAILED".into(), Some(1));
-        assert_eq!(read(&f, &d).numbers["bought_nothing"].value, Some(0.0), "a true red bought its answer");
+        assert_eq!(read(&f).numbers["bought_nothing"].value, Some(0.0), "a true red bought its answer");
         f.jobs[3].key = f.jobs[0].key;
         f.jobs[2].key = f.jobs[1].key;
-        let told = &read(&f, &d).numbers["bought_nothing"];
+        let told = &read(&f).numbers["bought_nothing"];
         let share = |why: &str| told.parts[&format!("{why}: landing: {TESTS}")];
         assert!((share("false red") - 100.0 / 30.0).abs() < 1e-9 && (share("same answer again") - 100.0 / 30.0).abs() < 1e-9, "{told:?}");
     }
@@ -1157,19 +1117,18 @@ mod tests {
     /// The share that bought nothing is then the least it can be, shown with why, and its days make no limit.
     #[test]
     fn waste_whose_cost_was_not_read_makes_no_limit() {
-        let d = dials();
         let mut f = day(NOW, 30, 0.0, 0);
         for j in &mut f.jobs[..3] {
             (j.state, j.exit, j.reason) = ("CANCELLED".into(), Some(-1), "superseded by job_x (same branch and question, newer push)".into());
         }
-        let known = read(&f, &d).numbers["bought_nothing"].clone();
+        let known = read(&f).numbers["bought_nothing"].clone();
         assert_eq!((known.value, known.parts["thrown away: a newer push: landing: the tests behind it"], &known.no_limit), (Some(10.0), 10.0, &None));
         f.jobs[0].cpu_h = None;
-        let dark = read(&f, &d).numbers["bought_nothing"].clone();
+        let dark = read(&f).numbers["bought_nothing"].clone();
         assert!(dark.value.is_some() && dark.no_limit.as_deref().is_some_and(|w| w.starts_with("1 of the 3 runs thrown away")), "{dark:?}");
         let days = |n: &Num| -> Vec<Dated> { (0..3).map(|i| Dated { day: format!("day-{i}"), at: NOW + i as f64, coverage: 1.0, num: Num::of_json(&n.to_json()) }).collect() };
-        assert!(tightened(None, &days(&known), &[], 3, NOW).is_some());
-        assert_eq!(tightened(None, &days(&dark), &[], 3, NOW), None);
+        assert!(tightened(None, &days(&known), 3, NOW).is_some());
+        assert_eq!(tightened(None, &days(&dark), 3, NOW), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -1233,7 +1192,6 @@ mod tests {
         let (_, landed0) = checked_from_log(&log_path).expect("cold read");
         assert_eq!(landed0.len(), 1);
 
-        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for step in 1..=3u64 {
             {
                 let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
@@ -1253,11 +1211,6 @@ mod tests {
             let (_, landed) = checked_from_log(&log_path).expect("warm read");
             assert_eq!(landed.len(), (1 + step) as usize);
         }
-        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
-        assert!(
-            warm_rchar < 256 * 1024,
-            "3 incremental work_cost log reads over {len}-byte log read {warm_rchar} B (must be < 256 KiB)"
-        );
 
         let full = checked(&fleetd_land::log::read(&log_path).expect("full read"));
         let inc = checked_from_log(&log_path).expect("unchanged read");

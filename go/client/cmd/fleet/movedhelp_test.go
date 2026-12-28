@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,7 +73,7 @@ func ranOld(out string) bool {
 // The control is the negative half: the tripwire run directly MUST print the marker, proving the arm can see it.
 func TestMovedVerbsKeylessHelpNeverExecsTheOldRelease(t *testing.T) {
 	client := buildClient(t)
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", routesFile))
+	raw, err := os.ReadFile(filepath.Join(testdir.Dir(t), routesFile))
 	if err != nil {
 		t.Fatal(err)
 	}

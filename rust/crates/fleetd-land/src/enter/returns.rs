@@ -31,6 +31,8 @@ pub(super) struct Back {
     pub suspected: BTreeSet<TestId>,
     /// True when the take-out holds this lane read-first until another family reads the new tip.
     pub read_first: bool,
+    /// The file that says so.
+    pub file: String,
 }
 
 /// What the tests that took it out say of the change now.
@@ -50,6 +52,9 @@ struct Lines {
     /// The same of the lines alone that the landing wrote: what another change deletes too is not this one's.
     wrote: usize,
     wrote_again: usize,
+    /// Of the lines the landing alone brought in or took away whole: so many it made, so many come again.
+    /// A line that the file has elsewhere too ("return None;") says nothing of who wrote it.
+    own: [usize; 2],
 }
 
 impl Lines {
@@ -67,6 +72,11 @@ impl Lines {
             let wrote_again = new.saturating_sub(main).min(wrote);
             let deleted = main.saturating_sub(landed).min(before.saturating_sub(landed));
             let deleted_again = main.saturating_sub(new).min(deleted);
+            let whole = (before == 0) != (landed == 0);
+            all.own[0] += usize::from(whole);
+            if whole {
+                all.own[1] += wrote_again + deleted_again;
+            }
             all.gone += wrote + deleted;
             all.again += wrote_again + deleted_again;
             all.wrote += wrote;
@@ -75,9 +85,10 @@ impl Lines {
         all
     }
 
-    /// Half of a file, with something that the landing wrote. Of a change's own branch any line will do: it may bring the cure too.
+    /// Half of a file, with something that the landing wrote. Where it had lines of its own, one of those has to come back: main
+    /// can have them all again by another landing, and what is left are lines that anybody writes. Of a change's own branch any line will do: it may bring the cure too.
     fn are_back(&self, own: bool) -> bool {
-        self.again > 0 && (own || (self.again * 2 >= self.gone && (self.wrote == 0 || self.wrote_again > 0)))
+        self.again > 0 && (own || ((self.own[0] == 0 || self.own[1] > 0) && self.again * 2 >= self.gone && (self.wrote == 0 || self.wrote_again > 0)))
     }
 }
 
@@ -91,14 +102,18 @@ impl Door<'_> {
             }
             let on = |stay: &Stay| paths.is_none_or(|paths| !paths.is_disjoint(&stay.landed.touched.paths));
             let because = |stay: &Stay| book.because(&stay.out.as_ref()?.place.commit).filter(|b| !matches!(b, Because::Word { by, .. } if is_own_word(by))).cloned();
-            book.outs().filter(|stay| on(stay)).filter_map(|stay| Some(Back { because: because(stay)?, proved: book.proved(stay), suspected: book.suspected(stay), read_first: book.is_sticky_undo(stay), stay: stay.clone() })).take(LOOKED_AT).collect()
+            book.outs().filter(|stay| on(stay)).filter_map(|stay| Some(Back { because: because(stay)?, proved: book.proved(stay), suspected: book.suspected(stay), read_first: book.is_sticky_undo(stay), file: String::new(), stay: stay.clone() })).take(LOOKED_AT).collect()
         };
         // A file that is not there has no lines; a read that fails is not an empty file — what came back cannot be ruled out.
         let text = |commit: &Oid, path: &str| self.git.contents_or_none(&format!("{commit}:{path}")).map(|t| t.unwrap_or_default());
-        let is_back = |back: &Back| {
+        let has_own = |back: &Back| {
+            let was = &back.stay.landed.place;
+            back.stay.landed.touched.paths.iter().any(|p| matches!((text(&was.parent, p), text(&was.commit, p)), (Ok(b), Ok(l)) if Lines::of(&b, &l, &b, &l).own[0] > 0))
+        };
+        let back_in = |back: &Back| {
             let was = &back.stay.landed.place;
             let own = over && branch_of(&back.stay.landed.change) == branch_of(&c.id);
-            back.stay.landed.touched.paths.iter().filter(|p| paths.is_none_or(|paths| paths.contains(*p))).any(|p| {
+            back.stay.landed.touched.paths.iter().filter(|p| paths.is_none_or(|paths| paths.contains(*p))).find(|p| {
                 let (landed, main, new) = match (text(&was.commit, p), text(&new.parent, p), text(&new.commit, p)) {
                     (Ok(l), Ok(m), Ok(n)) => (l, m, n),
                     _ => return true,
@@ -107,12 +122,13 @@ impl Door<'_> {
                 // change makes again, not a file that happens to end as the taken-out landing left it.
                 new != main
                     && match text(&was.parent, p) {
-                        Ok(before) => Lines::of(&before, &landed, &main, &new).are_back(own),
+                        // Where it made no line of its own, it is known by those it made in its other files, if it made any.
+                        Ok(before) => { let l = Lines::of(&before, &landed, &main, &new); l.are_back(own) && (own || l.own[0] > 0 || !has_own(back)) }
                         Err(_) => true,
                     }
-            })
+            }).cloned()
         };
-        outs.into_iter().filter(is_back).collect()
+        outs.into_iter().filter_map(|back| Some(Back { file: back_in(&back)?, ..back })).collect()
     }
 }
 
@@ -123,7 +139,7 @@ impl Way<'_> {
         self.back.get_or_init(|| {
             let backs = self.door.backs(c, self.take.over.is_some(), new, paths);
             if !backs.is_empty() {
-                let did = words::say_back(c, backs.iter().filter_map(|b| Some((&b.stay.landed.change, b.stay.out.as_deref()?, &b.because, b.read_first))));
+                let did = words::say_back(c, backs.iter().filter_map(|b| Some((&b.stay.landed.change, b.stay.out.as_deref()?, &b.because, b.read_first, b.file.as_str()))));
                 // fail-open-allow: the author reads one line less
                 let _ = self.door.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None });
             }

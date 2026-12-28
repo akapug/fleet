@@ -103,7 +103,15 @@ fn retention(ctx: &Ctx) -> Option<Value> {
         names(&ctx.cache(&["config-backups"]), all),
         names(&ctx.cache(&["skills-trash"]), all),
     ]);
-    let budgets = ["gcloop.size_budgets", "gcloop.age_budgets", "gcloop.count_budgets"].map(|k| ctx.setting(k));
+    let size_budgets: serde_json::Map<String, Value> = crate::gc_retain::SIZE_BUDGETS
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), json!(v)))
+        .collect();
+    let count_budgets: serde_json::Map<String, Value> = crate::gc_retain::COUNT_BUDGETS
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), json!(v)))
+        .collect();
+    let budgets = [Value::Object(size_budgets), ctx.setting("gcloop.age_budgets"), Value::Object(count_budgets)];
     let bound = |stream: &str| budgets[0].get(stream).and_then(Value::as_u64);
     let sized: Vec<Value> = [
         ("inject-ledger", ctx.state(&["inject-ledger.jsonl"])), ("coinages", ctx.state(&["coinages.json"])),
@@ -125,8 +133,8 @@ fn retention(ctx: &Ctx) -> Option<Value> {
 /// Only a room past the shorter bound: a new meld or a post to a live one moves no verdict, and the time a young room could
 /// first cross a bound is the step's own `due`.
 fn retire_rooms(ctx: &Ctx, idle_days: Option<f64>) -> Option<Value> {
-    let closed_days = ctx.number("gcloop.finished_meld_idle_days");
-    let idle_days = idle_days.unwrap_or_else(|| ctx.number("gcloop.room_idle_days"));
+    let closed_days = crate::gc_rooms::FINISHED_MELD_IDLE_DAYS;
+    let idle_days = idle_days.unwrap_or(crate::gc_rooms::ROOM_IDLE_DAYS);
     let young = ctx.now - closed_days.min(idle_days) * crate::gc_rooms::DAY;
     let rooms: Vec<Value> = crate::gc_rooms::list_rooms(&ctx.chat_dir).into_iter().filter(|r| crate::gc_rooms::meld_room(r)).filter_map(|room| {
         let log = room_key_path(&ctx.chat_dir, &slug(&room));

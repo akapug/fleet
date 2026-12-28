@@ -100,12 +100,12 @@ fn read_kept_set(global: &Path) -> Result<HashSet<String>, String> {
 /// Optional per-project live release pointer (`<global>/land/<project>.live.json`) or fleet's own
 /// live release manifest (`console_follow::live_release_dir` / current exe's `artifact-manifest.json`).
 #[derive(Clone, Debug)]
-struct LiveRelease {
-    commit: String,
-    flipped_at_s: Option<i64>,
+pub(crate) struct LiveRelease {
+    pub(crate) commit: String,
+    pub(crate) flipped_at_s: Option<i64>,
 }
 
-fn read_live_release(global: &Path, project: &str) -> Option<LiveRelease> {
+pub(crate) fn read_live_release(global: &Path, project: &str) -> Option<LiveRelease> {
     let pointer = global.join("land").join(format!("{project}.live.json"));
     if let Ok(Some((Value::Object(doc), _))) = read_json_opt(&pointer, 1 << 20) {
         let commit = doc.get("commit").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_owned();
@@ -163,7 +163,7 @@ fn project_checkout(global: &Path, project: &str) -> Option<PathBuf> {
     p.is_dir().then_some(p)
 }
 
-fn project_repo(global: &Path, project: &str) -> Option<PathBuf> {
+pub(crate) fn project_repo(global: &Path, project: &str) -> Option<PathBuf> {
     let store = global.join("land").join(project);
     if store.is_dir() { Some(store) } else { project_checkout(global, project) }
 }
@@ -315,24 +315,44 @@ fn prefetch_subjects(repo: &Path, tips: &[&str]) {
     }
 }
 
+/// How many merges of main at the end of a lane are stepped over to its own newest commit.
+const MERGES_STEPPED: usize = 4;
+
 /// The first line of the author's own commit of each of these landings, by its tip, in one git call for all projects:
-/// git walks the first project's repository and reads the others' objects beside it.
+/// git walks the first project's repository and reads the others' objects beside it. A lane that ends in merges of main
+/// is told by the newest commit before them, asked in a second such call.
 pub(crate) fn first_lines(global: &Path, lands: &[(&str, &Land)]) -> BTreeMap<String, String> {
     let projects: BTreeSet<&str> = lands.iter().map(|(project, _)| *project).collect();
     let repos: Vec<PathBuf> = projects.into_iter().filter_map(|p| project_repo(global, p)).collect();
     let Some((first, others)) = repos.split_first() else { return BTreeMap::new() };
-    let beside = others.iter().map(|r| if r.join(".git/objects").is_dir() { r.join(".git/objects") } else { r.join("objects") });
+    let beside: Vec<PathBuf> = others.iter().map(|r| if r.join(".git/objects").is_dir() { r.join(".git/objects") } else { r.join("objects") }).collect();
+    let read = |names: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(first).args(["cat-file", "--batch"]).env("GIT_CONFIG_GLOBAL", "/dev/null");
+        if let Ok(beside) = std::env::join_paths(beside.clone()) {
+            cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", beside);
+        }
+        // A list cut at the cap keeps what was read whole.
+        match capped(&mut cmd, Some(format!("{}\n", names.join("\n")).as_bytes()), GIT_TIMEOUT, SUBJECT_BATCH_CAP) {
+            Ok(out) if out.ok() => parse_cat_file_batch(&out.out, names),
+            _ => Vec::new(),
+        }
+    };
     let tips: Vec<&str> = lands.iter().map(|(_, l)| tip_of(l)).filter(|t| !t.is_empty() && !t.contains('\n')).collect();
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(first).args(["cat-file", "--batch"]).env("GIT_CONFIG_GLOBAL", "/dev/null");
-    if let Ok(beside) = std::env::join_paths(beside) {
-        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", beside);
+    let mut subjects: BTreeMap<String, String> = read(&tips).into_iter().filter_map(|(tip, s)| Some((tip, s?))).collect();
+    // Only a merge into the lane has the lane as its first parent: a landing's own commit has main there.
+    let into_lane = |s: &str| s.to_ascii_lowercase().starts_with("merge ") && s.contains(" into ");
+    let merged: Vec<&str> = tips.iter().copied().filter(|t| subjects.get(*t).is_some_and(|s| into_lane(s))).collect();
+    if !merged.is_empty() {
+        let back: Vec<String> = merged.iter().flat_map(|t| (1..=MERGES_STEPPED).map(move |n| format!("{t}~{n}"))).collect();
+        let before = read(&back.iter().map(String::as_str).collect::<Vec<_>>());
+        for (tip, chain) in merged.iter().zip(before.chunks(MERGES_STEPPED)) {
+            if let Some(own) = chain.iter().filter_map(|(_, s)| s.as_deref()).find(|s| !into_lane(s)) {
+                subjects.insert((*tip).to_owned(), own.to_owned());
+            }
+        }
     }
-    // A list cut at the cap keeps what was read whole.
-    match capped(&mut cmd, Some(format!("{}\n", tips.join("\n")).as_bytes()), GIT_TIMEOUT, SUBJECT_BATCH_CAP) {
-        Ok(out) if out.ok() => parse_cat_file_batch(&out.out, &tips).into_iter().filter_map(|(tip, s)| Some((tip, s?))).collect(),
-        _ => BTreeMap::new(),
-    }
+    subjects
 }
 
 /// The commit a landing's author handed in: the key of [first_lines].
@@ -473,7 +493,11 @@ fn plain_sentence(land: &Land) -> Option<String> {
 
 fn read_sentence(land: &Land) -> String {
     if !land.finding_by.is_empty() {
-        format!("Another model family read it and found a problem (reported by {}).", land.finding_by.join(", "))
+        let found = format!("Another model family read it and found a problem (reported by {}).", land.finding_by.join(", "));
+        match &land.cured {
+            Some((who, commit)) => format!("{found} {who} says commit {} fixes it.", commit.as_str().get(..12).unwrap_or(commit.as_str())),
+            None => format!("{found} No fix is named yet."),
+        }
     } else if land.read_by.is_empty() {
         "No other model family has read it yet.".to_owned()
     } else if land.clean_read_at_ms.is_none() {

@@ -107,11 +107,16 @@ struct Config {
     pane_memory_high_gb: u64,
 }
 
+/// Default CPUWeight / IOWeight for units without an explicit weight.
+const DEFAULT_WEIGHT: i64 = 40;
+/// Seconds boxweight waits for the user manager's daemon-reload / set-property calls.
+const RELOAD_TIMEOUT_S: u64 = 90;
+
 impl Default for Config {
     fn default() -> Self {
         let words = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect();
         Self {
-            weight: 40,
+            weight: DEFAULT_WEIGHT,
             units: words(&[
                 "fleet-.service",
                 "fleet-fleetd-current.service=1000",
@@ -131,7 +136,7 @@ impl Default for Config {
                 "fleet-proxy-.service=400,8,infinity",
             ]),
             dropin: "10-agent-weight.conf".to_owned(),
-            reload_timeout_s: 90,
+            reload_timeout_s: RELOAD_TIMEOUT_S,
             pane_slices: words(&["orca_ptys_*.slice=1"]),
             pane_memory_high_gb: 32,
         }
@@ -151,14 +156,14 @@ impl Config {
         fleetd_infra::settings_keyed::merge_shipped(&mut flat, fleetd_store::settings::catalog::shipped_fleet_json());
         let d = Self::default();
         Ok(Self {
-            weight: read_int(&flat, "box_weight.weight", d.weight, 1, 100)?,
+            weight: DEFAULT_WEIGHT,
             units: read_words(&flat, "box_weight.units", d.units)?,
             cpu_quota_pct: read_int(&flat, "box_weight.cpu_quota_pct", d.cpu_quota_pct, 25, 9600)?,
-            memory_max_gb: read_int(&flat, "box_weight.memory_max_gb", d.memory_max_gb, 1, 1024)?,
-            cpu_max_s: read_int(&flat, "box_weight.cpu_max_s", d.cpu_max_s, 0, 2_592_000)?,
+            memory_max_gb: d.memory_max_gb,
+            cpu_max_s: d.cpu_max_s,
             caps: read_words(&flat, "box_weight.caps", d.caps)?,
-            dropin: read_dropin_name(&flat, "box_weight.dropin", d.dropin)?,
-            reload_timeout_s: read_int(&flat, "box_weight.reload_timeout_s", d.reload_timeout_s as i64, 5, 600)? as u64,
+            dropin: d.dropin,
+            reload_timeout_s: RELOAD_TIMEOUT_S,
             pane_slices: read_words(&flat, "box_weight.pane_slices", d.pane_slices)?,
             pane_memory_high_gb: read_int(&flat, "box_weight.pane_memory_high_gb", d.pane_memory_high_gb as i64, 0, 1024)? as u64,
         })
@@ -179,14 +184,6 @@ fn read_words(flat: &Map<String, Value>, key: &str, default: Vec<String>) -> Res
     arr.iter()
         .map(|item| item.as_str().map(str::to_owned).ok_or_else(|| format!("{key} is {val}; it must be a list of words")))
         .collect()
-}
-
-fn read_dropin_name(flat: &Map<String, Value>, key: &str, default: String) -> Result<String, String> {
-    let Some(val) = flat.get(key) else { return Ok(default); };
-    match val.as_str() {
-        Some(s) if !s.is_empty() && !s.contains('/') && s.ends_with(".conf") => Ok(s.to_owned()),
-        _ => Err(format!("{key} is {val}; it must be a plain .conf file name")),
-    }
 }
 
 fn unit_section(unit: &str) -> Option<&'static str> {

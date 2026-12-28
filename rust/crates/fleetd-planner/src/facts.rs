@@ -1,4 +1,4 @@
-//! The facts the kept TS rules read about capacity (rules/subagent_cap.ts, lead_hand.ts, plan_pace.ts): each door fact is a rendering of the one resolver's door (`capacity::Inputs::door`), and each `planpace.*` fact is the plan-pace reading (`pace`) or a text over it; all are served from the resident's held reading (`resident::Resident::fact`).
+//! The facts the kept TS rules read about capacity (rules/subagent_cap.ts, lead_hand.ts): each door fact is a rendering of the one resolver's door (`capacity::Inputs::door`); all are served from the resident's held reading (`resident::Resident::fact`).
 //!
 //! Each object answer also carries `age_s`: how long ago the held reading was taken.
 
@@ -7,7 +7,7 @@ use crate::reading::{homed_pools, refill_waste};
 use serde_json::{json, Value};
 
 /// The names this duty answers for the rule host.
-pub const NAMES: [&str; 17] = [
+pub const NAMES: [&str; 11] = [
     "subagent_cap.qualification",
     "subagent_cap.limit",
     "familylanes.share",
@@ -15,12 +15,6 @@ pub const NAMES: [&str; 17] = [
     RESUMES,
     FULL,
     PARENT,
-    PACE,
-    READING,
-    LINE,
-    SUMMARY,
-    TOKENS,
-    ERROR_PRESSURE,
     READ,
     CAPACITY_LINE,
     SEAT_RECORD,
@@ -51,12 +45,6 @@ pub(crate) fn capacity_note_read(mut reading: Value) -> Value {
     reading
 }
 
-pub const PACE: &str = "planpace.pace";
-pub const READING: &str = "planpace.reading";
-pub const LINE: &str = "planpace.line";
-pub const SUMMARY: &str = "planpace.summary";
-pub const TOKENS: &str = "planpace.tokens";
-pub const ERROR_PRESSURE: &str = "planpace.error_pressure";
 
 /// The live census (`census::Census::live`): `{live, why, parts}` for the calling session, read at the call, never aged.
 pub const CENSUS: &str = "subagents.live";
@@ -115,9 +103,9 @@ pub fn homed_waste_for(inputs: &Inputs, room: &crate::reading::Room, seat: &str,
     }
     let share = s.number("capacity.mode.refill_waste_pct").unwrap_or(10.0);
     let within_h = s.number("capacity.mode.refill_waste_within_h").unwrap_or(24.0).max(0.0);
-    let max_age_s = s.number("capacity.mode.refill_waste_max_age_s").unwrap_or(1800.0);
-    let short_wall_s = s.number("capacity.mode.short_wall_h").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("capacity.mode.short_wall_h")).max(0.0) * 3600.0;
-    let default_rate = s.number("lane_plan.default_burn_pct_per_lane_h").unwrap_or(0.4);
+    let max_age_s = 1800.0_f64;
+    let short_wall_s = crate::modes::MODE_SHORT_WALL_H * 3600.0;
+    let default_rate = crate::modes::DEFAULT_BURN_PCT_PER_LANE_H;
     let modes = crate::reading::look_modes(inputs, room, now).unwrap_or_default();
     let named_rate = |p: &crate::pools::Pool| -> Option<f64> {
         s.words("lane_plan.burn_per_lane").into_iter().find_map(|word| {

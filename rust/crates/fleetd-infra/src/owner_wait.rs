@@ -8,6 +8,7 @@
 //! Once he has answered the row such words ask nothing again: only its card ([`CARD_ANSWERS`]), reading differently than it
 //! did when he answered, does ([`answered`]).
 
+use crate::guardmodes::{only_a_note, GuardModes, BYPASS_PREFIX, OWNER_CHOICE};
 use crate::regex::{python, Regex};
 use serde_json::{Map, Value};
 
@@ -160,7 +161,7 @@ pub const CARD_ANSWERS: [(&str, &str); 4] = [
 pub const TRIED_KEY: &str = "tried";
 
 /// The plain name [`judge_card`] asks `tried` under, in the refusal it already prints.
-const TRIED_PLAIN: &str = "what was tried without him and by which means";
+const TRIED_PLAIN: &str = "what was tried without him, by which means, and what the search in our own history found";
 
 /// How long the what-to-do sentence may be, in words.
 const DO_MAX_WORDS: usize = 25;
@@ -178,15 +179,18 @@ const EXAMPLE: [(&str, &str); 4] = [
     ("if_not", "the copy fails again tonight"),
 ];
 
-/// The filled-in `tried`, shown beside the four when [`judge_card`] asks for it.
-const TRIED_EXAMPLE: &str = "signed in to the machine and ran the test ourselves on a device of ours";
+/// The filled-in `tried`, shown beside the four when [`judge_card`] asks for it. It carries the three the ask now
+/// names: what was tried, by which means, and what the search in our own history found (the command and what it found).
+/// The command is written without backticks: the refusal prints the example inside a double-quoted `--tried`, and a
+/// backtick there would let a shell that pastes it run `git grep` before the card is filed.
+const TRIED_EXAMPLE: &str = "signed in to the machine and ran the test ourselves on a device of ours; the search in our own history (git grep -n the act) found the lead did it before without him";
 
 /// The means a card may say it reached by, each a word or short phrase the card's own words carry when it names one
 /// (sign in to the machine, computer use, a test device of ours, a decision of the lead). A card that says none of
 /// these is not asked for `tried`: it never reached past his page into his hands or a yes on how we work.
 const MEANS: &[&str] = &[
     "sign in", "signed in", "sign-on", "sign on", "login", "log in", "logged in", "credential",
-    "computer use", "computer-use", "computer", "remote", "ssh", "terminal", "shell", "cli",
+    "computer use", "computer-use", "remote", "ssh", "terminal", "shell", "cli",
     "test device", "test box", "test machine", "test seat", "test vm", "test vps", "test server",
     "our own device", "our device", "a device of ours", "our machine", "our box", "our server",
     "our vm", "our vps", "our computer", "our test", "decision of the lead", "lead decided", "lead decided it",
@@ -217,20 +221,35 @@ fn says_a_means(text: &str) -> bool {
 /// of working). Money, logins, public pushes and deletions are his own call and are never asked for `tried` (the row's
 /// keep); a card that asks his hands for one of those is held by his call alone, and a card that asks his yes on how we
 /// work for one of those still owes the fifth answer. A card that owes nothing goes through as it always has.
-fn needs_tried(row: &Value) -> bool {
-    // The card's own words, the title standing where the seat left the what-to-do to the title.
+/// His own call: money, logins, public pushes, deletions. A card that says one of these (as a whole word) is his alone
+/// and never owes the fifth answer. One list, one reading ([`says_whole`]), for the judge and for the replay that reads
+/// the judge's answer back: a card that says it will `push` the change is his call, a card whose words merely carry
+/// `push` inside another word is not.
+const OWN_CALL_WORDS: [&str; 21] = ["money", "pay", "paid", "payment", "refund", "dollar", "login", "log in",
+    "log-in", "sign in", "signed in", "credential", "password", "public push", "push", "release", "publish", "delete",
+    "deletion", "wipe", "evict"];
+
+/// The card's own words: `do` (else `title`, where the seat left the what-to-do to the title), `where`, and the two
+/// with `if_not` joined and lowercased. [`is_own_call`] and [`needs_tried`] read these, so the reading stays one.
+fn own_words(row: &Value) -> (String, String, String) {
     let do_ = row.get("do").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
-        .or_else(|| row.get("title").and_then(Value::as_str)).unwrap_or("");
-    let where_ = row.get("where").and_then(Value::as_str).unwrap_or("");
-    let whole = format!("{do_} {where_} {}", row.get("if_not").and_then(Value::as_str).unwrap_or(""));
-    let low = whole.to_lowercase();
+        .or_else(|| row.get("title").and_then(Value::as_str)).unwrap_or("").to_owned();
+    let where_ = row.get("where").and_then(Value::as_str).unwrap_or("").to_owned();
+    let low = format!("{do_} {where_} {}", row.get("if_not").and_then(Value::as_str).unwrap_or("")).to_lowercase();
+    (do_, where_, low)
+}
+
+/// Whether the card is his own call: one of [`OWN_CALL_WORDS`] as a whole word in its own words ([`own_words`]).
+pub fn is_own_call(row: &Value) -> bool {
+    let (_, _, low) = own_words(row);
+    OWN_CALL_WORDS.iter().any(|w| says_whole(&low, w))
+}
+
+fn needs_tried(row: &Value) -> bool {
+    let (do_, where_, low) = own_words(row);
     // His own call: money, logins, public pushes, deletions. A card that says one of these is his alone and goes in as
-    // today, never asked for the fifth answer. Each is read as a WHOLE word ([`says_whole`]): a card that says it will
-    // `push` the change is his call, and a card whose words merely carry `push` inside another word is not.
-    let his_own_call = ["money", "pay", "paid", "payment", "refund", "dollar", "login", "log in", "log-in",
-        "sign in", "signed in", "credential", "password", "public push", "push", "release", "publish", "delete",
-        "deletion", "wipe", "evict"].iter().any(|w| says_whole(&low, w));
-    if his_own_call {
+    // today, never asked for the fifth answer ([`is_own_call`], one list and one reading with the replay's).
+    if is_own_call(row) {
         return false;
     }
     let yes_on_how_we_work = ["let", "allow", "keep", "stop", "change", "switch", "warn", "decide", "rule", "permit",
@@ -447,7 +466,7 @@ pub fn card_note(door: &str, judged: &CardJudged) -> Option<String> {
 /// How far before a question a word that turns it ("no question for him") is looked for, in characters.
 const TURNED_WITHIN: usize = 60;
 
-/// The sentence of `text` that hands the owner a question, or None. `patterns` (`asked_before.question_patterns`) are read
+/// The sentence of `text` that hands the owner a question, or None. `patterns` are read
 /// case-blind with `{owner}` standing for any of `owners` or "the owner". What stands in double quotes is somebody's words and hands
 /// over nothing, and a sentence that says there is none ("no", "not", "answered" shortly before, in the same clause) neither.
 pub fn hands_a_question(text: &str, owners: &[String], patterns: &[String]) -> Option<String> {
@@ -494,6 +513,248 @@ pub fn question_in(text: &str, owners: &[String], patterns: &[String]) -> Option
 
 fn escaped(name: &str) -> String {
     name.chars().flat_map(|c| (!c.is_alphanumeric() && c != ' ').then_some('\\').into_iter().chain([c])).collect()
+}
+
+/// Uppercase word-boundary marker check (no ASCII letter or digit on either side, matching `stop_clean.ts:carries`).
+fn carries_word(text: &str, marker: &str) -> bool {
+    if marker.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(marker) {
+        let pos = start + rel;
+        let end = pos + marker.len();
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Strip fenced code blocks, `>` blockquotes, and paired inline `` `...` `` / `"..."` spans so quoted examples
+/// and code blocks never trigger the pre-send owner hand-back check.
+fn unquoted_prose(text: &str) -> String {
+    let mut fenced = false;
+    let mut out = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || trimmed.starts_with('>') {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if (b == b'`' || b == b'"') && line[i + 1..].contains(b as char) {
+                let close = i + 1 + line[i + 1..].find(b as char).unwrap_or(0);
+                out.push(' ');
+                i = close + 1;
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn word_bounded_match(haystack: &str, needle: &str, negatable: bool) -> bool {
+    let bytes = haystack.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.is_empty() {
+        return false;
+    }
+    let check_left = nbytes[0].is_ascii_alphanumeric();
+    let check_right = nbytes[nbytes.len() - 1].is_ascii_alphanumeric();
+    let step = needle.chars().next().map_or(1, char::len_utf8);
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = !check_left || pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = !check_right || end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok && (!negatable || !negated_before(&haystack[..pos])) {
+            return true;
+        }
+        start = pos + step;
+    }
+    false
+}
+
+fn negated_before(before: &str) -> bool {
+    let clause = before.rsplit(['.', '!', '?', ';', ':', '\n']).next().unwrap_or("");
+    let tail = match clause.char_indices().rev().nth(31) {
+        Some((idx, _)) => &clause[idx..],
+        None => clause,
+    };
+    [
+        "not",
+        "don't",
+        "dont",
+        "doesn't",
+        "doesnt",
+        "isn't",
+        "isnt",
+        "never",
+        "no need",
+        "no longer",
+        "instead of",
+    ]
+    .iter()
+    .any(|neg| word_bounded_match(tail, neg, false))
+}
+
+fn blocked_without(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.is_empty() {
+        return false;
+    }
+    let step = needle.chars().next().map_or(1, char::len_utf8);
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            let clause = haystack[..pos].rsplit(['.', '!', '?', ';', ':', '\n']).next().unwrap_or("");
+            let tail = match clause.char_indices().rev().nth(31) {
+                Some((idx, _)) => &clause[idx..],
+                None => clause,
+            };
+            if [
+                "blocked", "block", "cannot", "can't", "cant", "won't", "wont", "wait", "waiting", "waits", "held",
+                "hold", "stopped", "stop", "refuse", "refuses", "refused",
+            ]
+            .iter()
+            .any(|lead| word_bounded_match(tail, lead, false))
+            {
+                return true;
+            }
+        }
+        start = pos + step;
+    }
+    false
+}
+
+/// Detect third-person / owner-directed hand-backs in outgoing chat rows or task comments.
+/// Deliberately NEVER matches first/second-person peer phrasing (`your call`, `shall I`, `want me to`),
+/// which had 93.3% FP in peer-to-peer chat where "you" is another seat.
+/// Skips `>` blockquotes, fenced code blocks, paired `"..."` / `` `...` `` spans, and passes whenever
+/// the unquoted body carries the uppercase `ASKED` escape marker (`ASKED: <where you looked>`).
+pub fn hands_back_to_owner(text: &str, owners: &[String]) -> Option<&'static str> {
+    let plain = unquoted_prose(text);
+    if plain.trim().is_empty() || carries_word(&plain, "ASKED") {
+        return None;
+    }
+    let low = crate::ownerwords::fold(&plain).to_lowercase();
+    if word_bounded_match(&low, "[owner decision]", false) {
+        return Some("[owner decision]");
+    }
+    const NEGATABLE_HANDBACKS: &[(&str, &str)] = &[
+        ("ask him in your pane", "ask him in your pane"),
+        ("ask him there", "ask him there"),
+        ("ask him directly", "ask him directly"),
+        ("ask the owner", "ask the owner"),
+        ("he is in your pane", "he is in your pane"),
+        ("he's in your pane", "he's in your pane"),
+        ("needs his yes", "needs his yes"),
+        ("need his yes", "needs his yes"),
+        ("the owner's call", "owner's call"),
+        ("needs the owner's yes", "needs owner's yes"),
+        ("need the owner's yes", "needs owner's yes"),
+        ("needs an owner decision", "owner decision"),
+        ("needs owner decision", "owner decision"),
+        ("need an owner decision", "owner decision"),
+        ("need owner decision", "owner decision"),
+        ("for an owner decision", "owner decision"),
+        ("for owner decision", "owner decision"),
+        ("pending owner decision", "owner decision"),
+        ("awaiting owner decision", "owner decision"),
+    ];
+    for &(needle, label) in NEGATABLE_HANDBACKS {
+        if word_bounded_match(&low, needle, true) {
+            return Some(label);
+        }
+    }
+    if blocked_without(&low, "without his word") {
+        return Some("without his word");
+    }
+    if blocked_without(&low, "without the owner's word") {
+        return Some("without owner's word");
+    }
+    for raw in owners {
+        let name = raw.trim().trim_start_matches('@').to_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        if name != "owner" && word_bounded_match(&low, &format!("ask {name}"), true) {
+            return Some("ask owner");
+        }
+        if word_bounded_match(&low, &format!("{name}'s call"), true) {
+            return Some("owner's call");
+        }
+        if blocked_without(&low, &format!("without {name}'s word")) {
+            return Some("without owner's word");
+        }
+        if word_bounded_match(&low, &format!("needs {name}'s yes"), true)
+            || word_bounded_match(&low, &format!("need {name}'s yes"), true)
+        {
+            return Some("needs owner's yes");
+        }
+    }
+    None
+}
+
+/// Refusal wording when `hands_back_to_owner` triggers on a chat row or task comment without `ASKED:`.
+pub fn handback_refusal(door: &str, matched: &str) -> String {
+    format!(
+        "{door}: REFUSED — this hands a question back to the owner ({matched}) without checking his prior words first \
+         (YOYE: yes once, yes everywhere — premise:never-manufacture-an-owner-gate-for-your-own-job). Nothing was sent.\n  \
+         Check owner-words / standing rules first; if it is already covered, decide and act without handing it back.\n  \
+         If this is genuinely owner-only (money, logins, public release, irreversible delete) or still unresolved after checking, \
+         resend with `ASKED: <where you looked>` in the text.\n  \
+         If the text asks nothing and only names these words, put them in \"double quotes\" or backticks and resend: quoted words are not read."
+    )
+}
+
+/// The hand-back check's id in `judge.guard_modes` and on the friction ledger. In the owner's words: "Stops an agent whose
+/// message seems to hand you a question you already answered. In its first 14 hours ten of eleven stops were wrong."
+pub const HAND_BACK_GUARD: &str = "hand-back";
+
+/// [`hands_back_to_owner`] at a door, under the owner's setting. `Err` is the refusal, counted; `Ok` is the note of a
+/// guard he turned down. `counted` is false when the door asks the same text again later, so it is counted once.
+#[cfg(unix)]
+pub fn hand_back_at(
+    text: &str, owners: &[String], door: &str, modes: impl FnOnce() -> GuardModes, global_dir: &std::path::Path, seat: &str, counted: bool,
+) -> Result<Option<String>, String> {
+    let Some(hit) = hands_back_to_owner(text, owners) else { return Ok(None) };
+    let mut turned = Vec::new();
+    if let Some(refusal) = modes().stands(HAND_BACK_GUARD, handback_refusal(door, hit), &mut turned) {
+        let why = format!("hands a question back to the owner ({hit}); cure: resend with ASKED: <where you looked> (on {door})");
+        // Evidence never holds the refusal it counts.
+        let _ = crate::friction::append(global_dir, serde_json::json!({"guard": HAND_BACK_GUARD, "seat": seat, "session": seat, "reason": HAND_BACK_GUARD, "why": why}));
+        return Err(refusal);
+    }
+    let Some(down) = turned.pop() else { return Ok(None) };
+    if counted {
+        down.count(global_dir, BYPASS_PREFIX, Some(seat));
+    }
+    // The refusal's own first sentence says REFUSED, of a text that goes through.
+    Ok(down.said.map(|_| only_a_note(HAND_BACK_GUARD, OWNER_CHOICE, &format!("This hands a question back to the owner ({hit})."))))
 }
 
 /// The owner's name as the settings give it: the first of [`owner_names`].
@@ -605,7 +866,14 @@ mod tests {
             assert!(!judged.enters(), "{missing} missing must not enter: {:?}", judged.faults);
             assert!(judged.faults.iter().any(|f| f.contains(said)), "{missing} missing: {:?}", judged.faults);
         }
-        assert!(judge_card(&card("")).enters(), "a full card enters: {:?}", judge_card(&card("")));
+        // A full card that owes nothing enters.
+        let owes_nothing = json!({"do": "Pick the tag for the gate", "where": "the Settings page", "takes": "about a minute", "if_not": "the gate stays untagged"});
+        assert!(judge_card(&owes_nothing).enters(), "a full card enters: {:?}", judge_card(&owes_nothing));
+        let judged = judge_card(&card(""));
+        assert!(!judged.enters(), "the EXAMPLE is a hands card: {:?}", judged.faults);
+        assert!(judged.faults.iter().any(|f| f.contains("what was tried without him")), "{judged:?}");
+        let refusal = card_refusal("fleet decide", &card(""), &judged);
+        assert!(refusal.contains("--tried "), "{refusal}");
         // What is wrong is named, and the refusal shows one filled-in example and the card as it would look.
         for (over, said) in [
             ("task/5674", "a row number"),
@@ -643,6 +911,7 @@ mod tests {
         let refusal = card_refusal("fleet decide", &off_page, &judged);
         assert!(refusal.contains("--tried "), "{refusal}");
         assert!(refusal.contains("Tried without you:"), "{refusal}");
+        assert!(!refusal.contains('`'), "the printed --tried example holds no backtick: {refusal}");
         // The same card with the line goes through.
         let with_tried = json!({"do": "Approve the new backup plan", "where": "the Settings page", "takes": "5 minutes", "if_not": "the plan stays unruled", "tried": "signed in to the machine and checked the plan ourselves"});
         let judged = judge_card(&with_tried);
@@ -666,6 +935,18 @@ mod tests {
             let judged = judge_card(&card);
             assert!(judged.enters(), "{do_} is his own call, never asked for tried: {judged:?}");
         }
+        let bare_computer = json!({"do": "Plug the cable into your computer", "where": "the kitchen", "takes": "5 minutes", "if_not": "the copy fails again"});
+        let judged = judge_card(&bare_computer);
+        assert!(!judged.enters(), "bare 'computer' must not count as a means: {judged:?}");
+        assert!(judged.faults.iter().any(|f| f.contains("what was tried without him")), "{judged:?}");
+        // "computer use" still counts as a means: the same card with it, and with the line, goes through.
+        let said_computer_use = json!({"do": "Plug the cable into your computer", "where": "the kitchen", "takes": "5 minutes", "if_not": "we ran computer use on the bench"});
+        let judged = judge_card(&said_computer_use);
+        assert!(judged.enters(), "'computer use' counts as a means: {judged:?}");
+        // A hands word standing on its own still owes the fifth answer (must not change).
+        let hands_word = json!({"do": "plug the cable into the bench laptop", "where": "the lab", "takes": "5 minutes", "if_not": "the copy fails"});
+        let judged = judge_card(&hands_word);
+        assert!(!judged.enters(), "a hands word on its own still owes: {judged:?}");
     }
 
     // danger: login: an agent that carries a name of the owner is taken for him at every door that asks for his name alone
@@ -698,5 +979,42 @@ mod tests {
         assert!(marked_waits_on_owner(&json!({"waits": "owner"})));
         assert!(marked_waits_on_owner(&json!({"refs": ["waits:owner"]})));
         assert!(!marked_waits_on_owner(&json!({"labels": ["post-0.1"]})));
+    }
+
+    // danger: refusal: third-person owner hand-back matcher must catch pane/owner hand-backs without ASKED: and never trip on peer phrasing or quotes
+    #[test]
+    fn hands_back_to_owner_matches_third_person_and_skips_asked_quotes_and_peer_phrasing() {
+        let owners = vec!["robin".to_string()];
+        for hit in [
+            "He is in your pane now, so ask him there",
+            "Ask him directly before changing settings",
+            "Ask Robin whether we can land this",
+            "That is Robin's call",
+            "Can't move without his word",
+            "This needs his yes first",
+            "[OWNER DECISION] pick A or B",
+            "This needs an owner decision before shipping",
+        ] {
+            assert!(hands_back_to_owner(hit, &owners).is_some(), "expected hit: {hit:?}");
+        }
+        for pass in [
+            "He is in your pane now, so ask him there. ASKED: checked owner-words, owner-only.",
+            "Your call on whether we land first.",
+            "Shall I rebase onto main?",
+            "Want me to run the suite?",
+            "HOLD deadbeef: the owner decision stands",
+            "> He is in your pane now, so ask him there",
+            "```\nask him there\n```",
+            "The guard catches \"ask him there\" and `in your pane`.",
+            "Do not ask the owner; standing go applies.",
+            "Never ask Robin about routine config.",
+            "Do not ask him in your pane",
+            "Check the log in your pane",
+            "This does not need Robin's yes and is not Robin's call",
+            "We can proceed without his word",
+            "No longer pending owner decision",
+        ] {
+            assert_eq!(hands_back_to_owner(pass, &owners), None, "expected pass: {pass:?}");
+        }
     }
 }

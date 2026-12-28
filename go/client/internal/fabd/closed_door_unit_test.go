@@ -22,11 +22,13 @@ func TestAClosedDoorOnThisMachineCostsNoUnitAndIsAskedLessAndLess(t *testing.T) 
 	number, _ := strconv.Atoi(port)
 	d := newFakeDoor(t, map[string]any{"host": "127.0.0.1", "port": number})
 	t.Setenv("FAKE_FABD", t.TempDir()+"/none")
+	was := ending.Swap(false) // an earlier test may have ended this process's sharing
 	masterUnitOff.Store(false)
 	units := 0
 	masterUnit = func() []string { units++; return nil }
 	oldWait, oldRedial, oldDraw := restartWait, drainRedial, reconnectDraw
 	t.Cleanup(func() {
+		ending.Store(was)
 		restartWait, drainRedial, reconnectDraw = oldWait, oldRedial, oldDraw
 	})
 	call := func() {

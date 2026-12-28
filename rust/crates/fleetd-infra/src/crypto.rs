@@ -420,6 +420,92 @@ pub fn ed25519_verify(public: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     vk.verify_strict(msg, &signature).is_ok()
 }
 
+fn ssh_wire_string(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+pub fn openssh_ed25519_private(seed: &[u8; 32], public: &[u8; 32], comment: &[u8]) -> String {
+    const KIND: &[u8] = b"ssh-ed25519";
+    const MAGIC: &[u8] = b"openssh-key-v1\0";
+    const LABEL: &str = "OPENSSH PRIVATE KEY";
+    let mut public_blob = Vec::new();
+    public_blob.extend_from_slice(&ssh_wire_string(KIND));
+    public_blob.extend_from_slice(&ssh_wire_string(public));
+
+    let check = u32::from_be_bytes([public[0], public[1], public[2], public[3]]).to_be_bytes();
+    let mut keypair = Vec::with_capacity(64);
+    keypair.extend_from_slice(seed);
+    keypair.extend_from_slice(public);
+
+    let mut section = Vec::new();
+    section.extend_from_slice(&check);
+    section.extend_from_slice(&check);
+    section.extend_from_slice(&ssh_wire_string(KIND));
+    section.extend_from_slice(&ssh_wire_string(public));
+    section.extend_from_slice(&ssh_wire_string(&keypair));
+    section.extend_from_slice(&ssh_wire_string(comment));
+    let rem = section.len() % 8;
+    if rem != 0 {
+        for pad in 1..=(8 - rem) {
+            section.push(pad as u8);
+        }
+    }
+
+    let mut body = Vec::new();
+    body.extend_from_slice(MAGIC);
+    body.extend_from_slice(&ssh_wire_string(b"none"));
+    body.extend_from_slice(&ssh_wire_string(b"none"));
+    body.extend_from_slice(&ssh_wire_string(b""));
+    body.extend_from_slice(&1u32.to_be_bytes());
+    body.extend_from_slice(&ssh_wire_string(&public_blob));
+    body.extend_from_slice(&ssh_wire_string(&section));
+
+    let encoded = base64_encode(&body);
+    let mut out = format!("-----BEGIN {LABEL}-----\n");
+    for chunk in encoded.as_bytes().chunks(70) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!("-----END {LABEL}-----\n"));
+    out
+}
+
+pub fn openssh_ed25519_public_line(public: &[u8; 32]) -> String {
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&ssh_wire_string(b"ssh-ed25519"));
+    blob.extend_from_slice(&ssh_wire_string(public));
+    format!("ssh-ed25519 {}", base64_encode(&blob))
+}
+
+/// Parse a fleet `<seat>.json` key file (`seed_hex` + `public_key_hex`) and derive its verified Ed25519 keypair.
+pub fn derive_seat_ed25519(raw: &[u8]) -> Result<([u8; 32], [u8; 32]), String> {
+    let doc: serde_json::Value = serde_json::from_slice(raw).map_err(|e| format!("parse seat key: {e}"))?;
+    let seed_hex = doc
+        .get("seed_hex")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "missing seed_hex".to_owned())?;
+    let recorded_pub = doc
+        .get("public_key_hex")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let master_vec = hex_decode_lower(&seed_hex.to_ascii_lowercase())
+        .ok_or_else(|| "invalid seed_hex".to_owned())?;
+    let master: [u8; 64] = master_vec
+        .try_into()
+        .map_err(|_| "seed_hex must be 64 bytes".to_owned())?;
+    let seed = dregg_seed_key(&master, SDK_KEY_PATH);
+    let public = ed25519_public_key(&seed);
+    if hex_encode(&public) != recorded_pub {
+        return Err("the seed does not derive the recorded public key".to_owned());
+    }
+    Ok((seed, public))
+}
+
 
 /// SHA-1 of `data`, lowercase hex.
 pub fn sha1(data: &[u8]) -> [u8; 20] {

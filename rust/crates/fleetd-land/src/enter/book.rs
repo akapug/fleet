@@ -673,8 +673,7 @@ mod tests {
                     job: "j".into(),
                     started_ms: 0,
                     ended_ms: 0,
-                    core_ms: 10,
-                }),
+                    core_ms: 10, tests_ms: 0 }),
             )
         };
 

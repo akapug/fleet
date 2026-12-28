@@ -3,26 +3,47 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use fleetd_chat::pending::{epoch as chat_epoch, Pending};
-use fleetd_chat::store::ChatStore;
-use fleetd_infra::time::ago_words;
 use serde_json::Value;
 
-/// Asks and melds that wait on one seat, each already rendered as a short clause.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwedCounts {
+    /// INBOUND rows you owe an answer to in `fleet chat pending` (excludes OUTBOUND asks others owe you).
+    pub chat_pending: usize,
+    /// Melds whose move is yours in `fleet chat meld status`.
+    pub melds: usize,
+}
+
+impl OwedCounts {
+    pub(crate) fn total(self) -> usize {
+        self.chat_pending + self.melds
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OwedBy {
+    /// INBOUND rows the seat owes an answer to (`fleet chat pending`).
+    pub owed_rows: Vec<String>,
+    /// OUTBOUND asks the seat sent that stand unanswered (recipient owes ME; never counted in `counts()`).
     pub asks: Vec<String>,
+    /// Melds waiting on the seat (`fleet chat meld status`).
     pub melds: Vec<String>,
+    /// An arm that did not read. Never folded into `count()`; shown as `NOT READ` instead.
+    pub faults: Vec<String>,
 }
 
 impl OwedBy {
-    pub(crate) fn count(&self) -> usize {
-        self.asks.len() + self.melds.len()
+    pub(crate) fn counts(&self) -> OwedCounts {
+        OwedCounts { chat_pending: self.owed_rows.len(), melds: self.melds.len() }
     }
 
-    /// The `[fleet owed]` line, at most `max_chars` characters; None when nothing waits.
+    pub(crate) fn count(&self) -> usize {
+        self.counts().total()
+    }
+
+    /// The `[fleet owed]` line, at most `max_chars` characters; None when nothing waits, no ask stands unanswered, and no read failed.
     pub(crate) fn line(&self, max_chars: usize) -> Option<String> {
-        if self.count() == 0 || max_chars == 0 {
+        let total = self.count();
+        if (total == 0 && self.asks.is_empty() && self.faults.is_empty()) || max_chars == 0 {
             return None;
         }
         let part = |what: &str, items: &[String]| -> Option<String> {
@@ -33,17 +54,22 @@ impl OwedBy {
             })
         };
         let parts: Vec<String> = [
-            part("asks you sent, unanswered (fleet chat pending)", &self.asks),
+            part("rows you owe an answer to (fleet chat pending, INBOUND)", &self.owed_rows),
             part("melds waiting on you (fleet chat meld status)", &self.melds),
+            part("asks you sent, unanswered (fleet chat pending, OUTBOUND)", &self.asks),
+            (!self.faults.is_empty()).then(|| format!("NOT READ {}", self.faults.join("; "))),
         ]
         .into_iter()
         .flatten()
         .collect();
-        let line = format!(
-            "[fleet owed] {} waiting on you, started or sent by you: {}. Each stays yours until you chase, reroute or close it.",
-            self.count(),
-            parts.join(" | ")
-        );
+        let line = if total == 0 {
+            format!("[fleet owed] {}", parts.join(" | "))
+        } else {
+            format!(
+                "[fleet owed] {total} waiting on you: {}. Each stays yours until you answer, chase, reroute or close it.",
+                parts.join(" | ")
+            )
+        };
         Some(clip(&line, max_chars))
     }
 }
@@ -83,16 +109,16 @@ fn cache() -> &'static OwedCache {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The `[fleet state]` count: delegates to [`owed_by`] so neither a cold start nor an expired
+/// The `[fleet state]` per-command counts: delegates to [`owed_by`] so neither a cold start nor an expired
 /// reading blocks the `UserPromptSubmit` answer path when `refocus.owed_cache_s > 0`.
-pub(crate) fn count_for_state(
+pub(crate) fn counts_for_state(
     global_dir: &Path,
     chat_dir: &Path,
     settings: &BTreeMap<String, Value>,
     seat: &str,
     now: f64,
-) -> usize {
-    owed_by(global_dir, chat_dir, settings, seat, now).count()
+) -> OwedCounts {
+    owed_by(global_dir, chat_dir, settings, seat, now).counts()
 }
 
 /// The seats whose reading a refresh thread is taking now, so a burst of prompts starts one.
@@ -179,34 +205,22 @@ pub(crate) fn owed_by(
     }
 }
 
-pub(crate) fn read_uncached(
-    global_dir: &Path,
-    chat_dir: &Path,
-    seat: &str,
-    now: f64,
-) -> OwedBy {
-    let store = ChatStore::new(chat_dir, global_dir);
-    let chat_settings = fleetd_chat::settings::Settings::new(global_dir);
-    let asks = Pending { store: &store, settings: &chat_settings }
-        .owed_asks(seat, now)
-        .into_iter()
-        .map(|it| {
-            let id: String = it.id.chars().take(8).collect();
-            let waited = chat_epoch(it.ts.as_ref()).map(|t| format!(" {}", ago_words(now as i64 - t))).unwrap_or_default();
-            format!("{id} → {}{waited}", it.to)
-        })
-        .collect();
-    let take_after = chat_settings.int("meld.converge_entry_window_s").max(0);
-    let melds = fleetd_chat::meld::owed_melds(&store, &chat_settings, seat, take_after, now as i64)
-        .into_iter()
-        .map(|m| format!("{} ({}, {})", m.room, m.why, ago_words(m.waited_m * 60)))
-        .collect();
-    OwedBy { asks, melds }
+pub(crate) fn read_uncached(global_dir: &Path, chat_dir: &Path, seat: &str, now: f64) -> OwedBy {
+    let reading = fleetd_tasks::waits::on_seat(global_dir, chat_dir, seat, now);
+    let of = |kind| reading.waits.iter().filter(|w| w.kind == kind).map(|w| w.what.clone()).collect();
+    OwedBy {
+        owed_rows: of(fleetd_tasks::waits::Kind::Row),
+        asks: reading.outbound_asks.into_iter().map(|w| w.what).collect(),
+        melds: of(fleetd_tasks::waits::Kind::Meld),
+        faults: reading.faults,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleetd_chat::pending::Pending;
+    use fleetd_chat::store::ChatStore;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
 

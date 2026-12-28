@@ -52,11 +52,10 @@ impl FrontSpec {
     pub fn global_dir(&self) -> PathBuf { self.fleet_home.join("_global") }
     fn s_str(&self, k: &str, d: &str) -> String { self.settings.get(k).and_then(Value::as_str).unwrap_or(d).to_owned() }
     fn s_f64(&self, k: &str, d: f64) -> f64 { self.settings.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d) }
-    fn s_usize(&self, k: &str, d: usize) -> usize { self.settings.get(k).and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()).unwrap_or(d) }
-    fn health_path(&self) -> String { self.s_str("proxy.freeze_front_health_path", "/_fleet/wallhold") }
-    fn upstream_timeout_s(&self) -> f64 { self.s_f64("proxy.freeze_upstream_timeout_s", 900.0).clamp(0.5, MAX_DURATION_S) }
+    fn health_path(&self) -> String { "/_fleet/wallhold".to_owned() }
+    fn upstream_timeout_s(&self) -> f64 { 900.0 }
     fn max_wait_s(&self) -> f64 { self.s_f64("proxy.freeze_max_seconds", 3900.0).max(0.0) }
-    fn request_max_bytes(&self) -> usize { self.s_usize("proxy.freeze_request_max_bytes", 67_108_864) }
+    fn request_max_bytes(&self) -> usize { 67_108_864 }
     fn reprobe_s(&self) -> f64 { self.s_f64("proxy.freeze_reprobe_s", 300.0).max(0.0) }
     fn follow_settle_s(&self) -> Result<f64, String> {
         match self.settings.get("proxy.freeze_front_follow_settle_s") {
@@ -340,7 +339,18 @@ fn seat_family_candidates(get: &dyn Fn(&str) -> Option<Value>, rec: &Map<String,
         if out.iter().any(|x| x == f) && !out.iter().any(|x| x == p) { out.push(p.to_owned()); }
         if out.iter().any(|x| x == p) && !out.iter().any(|x| x == f) { out.push(f.to_owned()); }
     }
-    (out, rec.get("antigravity_group").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+    let explicit_agy = rec.get("antigravity_group").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let agy = explicit_agy.or_else(|| {
+        out.iter().any(|f| f == "antigravity").then(|| {
+            let model_groups: Vec<String> = get("vendorread.antigravity_model_groups")
+                .as_ref()
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
+            fleetd_infra::seatfamily::antigravity_model_group(rec, &model_groups)
+        }).flatten()
+    });
+    (out, agy)
 }
 
 fn finite_f64(v: Option<&Value>) -> Option<f64> { v.and_then(Value::as_f64).filter(|x| x.is_finite()) }
@@ -370,7 +380,7 @@ pub fn pool_headroom(global: &Path, state_root: &Path, seat: &str, get: &dyn Fn(
     let matched: Vec<&Value> = pools.iter().filter(|p| {
         let qg = p.get("quota_group").and_then(Value::as_str).filter(|s| !s.is_empty());
         p.get("family").and_then(Value::as_str).is_some_and(|pf| fams.iter().any(|f| f == pf))
-            && agy.as_deref().map_or_else(|| qg.is_none() && p.get("scope").and_then(Value::as_str).unwrap_or("shared") == "shared", |w| qg == Some(w))
+            && agy.as_deref().map_or_else(|| qg.is_none() && p.get("scope").and_then(Value::as_str).unwrap_or("shared") == "shared", |w| qg.is_some_and(|g| g.eq_ignore_ascii_case(w)))
     }).collect();
     if matched.len() != 1 { return HeadroomStatus::Unknown; }
     let p = matched[0];
@@ -1675,8 +1685,7 @@ mod hardening_tests {
             assert!(res.is_err(), "expected io error (not panic) for timeout_s={bad}");
         }
 
-        let mut settings = BTreeMap::new();
-        settings.insert("proxy.freeze_upstream_timeout_s".to_owned(), json!(1e30));
+        let settings = BTreeMap::new();
         let spec = FrontSpec {
             seat: "seat-a".to_owned(),
             upstream_port: 0,
@@ -1954,5 +1963,29 @@ mod hardening_tests {
         assert!(matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof),
             "expected a read-side failure, got {err}");
         assert!(peak < HEAP_BOUND, "a 256 MiB declared chunk with none delivered took the heap up {peak} bytes");
+    }
+
+    #[test]
+    fn seat_family_candidates_derives_agy_quota_group_from_running_model() {
+        let opus = serde_json::json!({"family": "gemini-agy", "model": "claude-opus-5-5-medium"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let (_, agy) = seat_family_candidates(&|_| None, &opus);
+        assert_eq!(agy.as_deref(), Some("claude and gpt models"));
+
+        let neon = serde_json::json!({"family": "gemini-agy", "model": "gemini-4-neon-high"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let (_, agy) = seat_family_candidates(&|_| None, &neon);
+        assert_eq!(agy.as_deref(), Some("gemini models"));
+
+        let claude = serde_json::json!({"family": "claude", "model": "claude-opus-4-6"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let (_, agy) = seat_family_candidates(&|_| None, &claude);
+        assert_eq!(agy, None);
     }
 }

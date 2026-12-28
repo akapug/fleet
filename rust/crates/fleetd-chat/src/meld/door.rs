@@ -18,15 +18,11 @@ use fleetd_infra::pyjson::{self, PyJson};
 type R<T> = Result<T, Refused>;
 
 mod contests;
-mod dissent;
 mod help;
 mod pack;
 mod pair;
-mod rapid;
 mod stallwake;
 mod verdict;
-pub use dissent::lines as dissent_lines;
-pub use rapid::{commit_check as rapid_commit_check, lines as rapid_melds_lines, wait as rapid_wait};
 pub use stallwake::Watch;
 pub(crate) use stallwake::UNTIL as MELD_UNTIL;
 /// `review(tip, peers)`: each peer's review eligibility (the seat domain's answer).
@@ -40,7 +36,7 @@ pub const MARKERS: [&str; 4] = ["YIELD", "HOLD", "DONE", "ABORT"];
 pub const EXIT_NOTHING: i64 = 3;
 pub const EXIT_ABORT: i64 = 4;
 const SUBMIT: &str = "MELD SUBMIT";
-const SETTING_STATUS_H: &str = "meld.owed_turn_window_h";
+const STATUS_WINDOW_H: i64 = 24;
 const EVERY_VERB: [&str; 5] = ["--seat", "--room", "--wait", "-h", "--help"];
 
 // ---------------------------------------------------------------------------------------------------------------- text
@@ -231,6 +227,15 @@ fn invited(seed: &str) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// The seat a `[MELD-LEFT]` row names: the `seat=` value after the mark, a ` [\w.-]` run (the leave post is
+/// `@<seat> [MELD-LEFT] seat=<seat>`; the run ends at the first whitespace, `|` or other non-name byte).
+fn left_seat(text: &str) -> Option<String> {
+    let at = text.find("[MELD-LEFT]")? + "[MELD-LEFT]".len();
+    let at = text[at..].find("seat=").map(|i| at + i + "seat=".len())?;
+    let end = name_run(text, at, "");
+    (end > at).then(|| text[at..end].to_string())
 }
 
 /// `pk.AtToken([A-Za-z0-9._-]{1,64})`: each `@name` not glued to a name before it.
@@ -503,6 +508,36 @@ fn blind_parties_of(room: &Room, epoch: i64, convener: Option<&str>, invited: &[
     (parties, required)
 }
 
+/// The seats of `epoch` whose latest join/leave event is a `[MELD-LEFT] seat=<name>` row of their own, each with
+/// the row's position in `said`: a leave is the seat's own act, so only a row the named seat posted counts — a
+/// member cannot post another seat out of the meeting — and a later READY row of the same seat joins it again,
+/// last event wins. What the seat said BEFORE the leave is real history; only its rows after it are inert.
+fn left_seats(room: &Room, epoch: i64) -> BTreeMap<String, usize> {
+    let span = room.epoch_span(epoch);
+    let mut left = BTreeMap::new();
+    for (i, s) in room.said.iter().enumerate() {
+        let Some(s) = s.as_ref().filter(|s| Room::row_in_epoch(span, epoch, i, s)) else { continue };
+        if let Some(name) = left_seat(&s.text).filter(|name| name == &s.from) {
+            left.insert(name, i);
+        } else if s.ready == Some(epoch) && s.epoch == Some(epoch) && s.marker.is_none() {
+            left.remove(&s.from);
+        }
+    }
+    left
+}
+
+/// Place `seat`'s delivery cursor at `room`'s current end, under the room's cursor lock, so the rows behind it are not
+/// owed back to the seat. A room with no log (or no readable size) leaves the cursor untouched: nothing to step out of.
+fn place_at_end(store: &crate::store::ChatStore, room: &str, seat: &str, session: Option<&str>) -> Result<(), Refused> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(store.room_path(room)) else { return Ok(()) };
+    let (dev, ino) = (meta.dev(), meta.ino());
+    let size = meta.len();
+    let _held = crate::cursor::minting(store, room, seat, session).map_err(|e| refused(format!("chat.post: {e}")))?;
+    let end = crate::cursor::state(dev, ino, size, None, None, false, size, crate::cursor::Anchor::Unknown);
+    crate::cursor::commit(store, room, seat, session, Some(end), None).map_err(|e| refused(format!("chat.post: {e}")))
+}
+
 /// `_room_ref`: ROOM or ROOM@EPOCH.
 fn room_ref(reference: &str, via: &str) -> R<(String, Option<i64>)> {
     let Some((room, epoch)) = reference.split_once('@') else { return Ok((reference.to_string(), None)) };
@@ -526,6 +561,8 @@ struct St {
     role: &'static str,
     invited: Vec<String>,
     accept: BTreeSet<String>,
+    /// seat -> the `said` position of its `[MELD-LEFT]` row: out of the meeting from there on, its earlier rows live.
+    left: BTreeMap<String, usize>,
     done: BTreeSet<String>,
     spoke: BTreeSet<String>,
     joined: BTreeSet<String>,
@@ -559,8 +596,8 @@ impl Door<'_> {
         self.side().state(room, epoch, idx)
     }
 
-    fn step(&self, st: &mut St, got: &Said) -> Option<(&'static str, Option<&'static str>, String)> {
-        self.side().step(st, got)
+    fn step(&self, st: &mut St, got: &Said, pos: usize) -> Option<(&'static str, Option<&'static str>, String)> {
+        self.side().step(st, got, pos)
     }
 
     fn outside_mentions(&self, text: &str, members: &BTreeSet<String>) -> Vec<String> {
@@ -618,21 +655,50 @@ impl Side<'_> {
             st.accept.extend(room.door_turns().into_iter().filter(|(_, e)| *e == epoch).map(|(f, _)| f));
             st.accept.remove(seat);
         }
+        // A `[MELD-LEFT]` row is the seat's own act: from it on the seat is out of the meeting — out of `accept`
+        // and of every member list, and its rows past the leave are inert to `step` (what it said while still
+        // in is real history the replay reads).
+        st.left = left_seats(room, epoch);
+        for left in st.left.keys() {
+            st.accept.remove(left);
+        }
         for (i, s) in room.said[..idx.min(room.said.len())].iter().enumerate() {
             let Some(s) = s.as_ref().filter(|s| Room::row_in_epoch(span, epoch, i, s)) else { continue };
-            self.step(&mut st, s);
+            self.step(&mut st, s, i);
+        }
+        // The replay rebuilds a leaver's earlier membership — its READY re-adds it to `accept` while its rows
+        // are still live. The member lists read the live set only, so the leave stands at the end as at the start.
+        for left in st.left.keys() {
+            st.accept.remove(left);
         }
         st
     }
 
-    /// `_step`: one row read by this seat -> what it is to the reader: None, or (kind, marker, sender).
-    fn step(&self, st: &mut St, got: &Said) -> Option<(&'static str, Option<&'static str>, String)> {
+    /// `_step`: one row read by this seat at `said` position `pos` -> what it is to the reader: None, or
+    /// (kind, marker, sender).
+    fn step(&self, st: &mut St, got: &Said, pos: usize) -> Option<(&'static str, Option<&'static str>, String)> {
         let seat = self.seat;
         if got.from == seat || got.epoch.is_some_and(|e| e != st.epoch) {
             return None;
         }
+        // A seat that left the meeting is out of it FROM its leave row on: what it posted while still in is
+        // real history the others read and deliver, its READY never re-adds it past the leave.
+        if st.left.get(&got.from).is_some_and(|&at| pos > at) {
+            return None;
+        }
+        // The leave row itself is the exit: a READY earlier in this same pass put the seat back in `accept`;
+        // the leave takes it out again, so every read after it in the pass sees the seat as gone. The row
+        // itself stays inert like the ones past it — members learn of the leave from the member lists.
+        if st.left.get(&got.from).is_some_and(|&at| pos == at) {
+            st.accept.remove(&got.from);
+            return None;
+        }
         let (frm, text, marker) = (got.from.clone(), got.text.as_str(), got.marker);
-        let party = st.accept.contains(&frm) || st.convener.as_deref() == Some(frm.as_str());
+        // Membership is judged AT THE ROW'S POSITION: a seat that has since left was still in
+        // when this row was written, so its pre-leave rows are member rows — never outsiders,
+        // and party rows for the blind gates — no matter what the live member list says now.
+        let member_then = st.accept.contains(&frm) || st.left.get(&frm).is_some_and(|&at| pos < at);
+        let party = member_then || st.convener.as_deref() == Some(frm.as_str());
         if st.blind.is_some() && converge::is_reveal(text, st.epoch) && (party || frm == converge::SENDER) {
             if st.revealed && !(st.revealed_by.as_deref() == Some(converge::SENDER) && frm != converge::SENDER) {
                 return None;
@@ -651,14 +717,17 @@ impl Side<'_> {
             st.joined.insert(frm.clone());
             return first.then_some(("ready", None, frm));
         }
-        if !st.accept.is_empty() && !st.accept.contains(&frm) {
+        if !st.accept.is_empty() && !member_then {
             return (got.ready.is_some() || marker.is_some()).then_some(("outsider", None, frm));
         }
         let marker = marker?;
         if st.own_done && matches!(marker, "YIELD" | "HOLD") {
             return Some(("late", Some(marker), frm));
         }
-        let members: BTreeSet<String> = st.accept.iter().cloned().chain([seat.to_string()]).collect();
+        // A seat that left was a member while the rows around its leave were written: its @-name in an
+        // earlier YIELD/HOLD is no outsider mention. It stays out of `accept` and every member list —
+        // this set is read only by `outside_mentions`.
+        let members: BTreeSet<String> = st.accept.iter().cloned().chain(st.left.keys().cloned()).chain([seat.to_string()]).collect();
         let outside = if matches!(marker, "YIELD" | "HOLD") { self.outside_mentions(text, &members) } else { Vec::new() };
         st.spoke.insert(frm.clone());
         if !outside.is_empty() {
@@ -712,7 +781,10 @@ impl Side<'_> {
 
 /// `_status`: where this seat's side stands.
 fn status(st: &St) -> &'static str {
-    let all_done = !st.accept.is_empty() && st.accept.is_subset(&st.done);
+    // A seat that left after DONE-ing still counts as done: its DONE was real history written while it was
+    // in, so the meeting can still reach peer-done/done-mutual without it ever answering again.
+    let left_done = st.left.keys().any(|s| st.done.contains(s));
+    let all_done = st.accept.is_subset(&st.done) && (!st.accept.is_empty() || left_done);
     if st.aborted || st.own_done {
         return if st.aborted { "aborted" } else if all_done { "done-mutual" } else { "done" };
     }
@@ -1000,9 +1072,9 @@ fn load_cached_meld_room(store: &ChatStore, room_name: &str) -> Option<Arc<Cache
 /// Each (checkout, tip)'s diff lines, cleared whole past 64 tips.
 static TIP_LINES: OnceLock<std::sync::Mutex<BTreeMap<(String, String), TipLines>>> = OnceLock::new();
 
-/// The meld door's held tip diffs, active-epoch room cache, and rapid meld's locks.
+/// The meld door's held tip diffs and active-epoch room cache.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let mut out = rapid::census();
+    let mut out = Vec::new();
     if let Some(held) = TIP_LINES.get() {
         out.push(fleetd_infra::heap::Reading::new("chat.meld.tip_lines", "meld/door.rs:TIP_LINES", "64 tips, cleared whole").bound(64).read(held, |r, held| r.of(held.len(), held)));
     }
@@ -1154,8 +1226,8 @@ impl Door<'_> {
         meeting::Norms {
             style: Some(s.text(meeting::STYLE)),
             stall_m: Some(s.int(meeting::STALL)),
-            abandon_h: Some(s.int(meeting::ABANDON)),
-            quote: Some(s.flag(meeting::QUOTE)),
+            abandon_h: Some(meeting::ABANDON_AFTER_H),
+            quote: Some(meeting::QUOTE_RULE),
             ..meeting::Norms::default()
         }
     }
@@ -1168,7 +1240,7 @@ impl Door<'_> {
             style: Some(s.text(meeting::STYLE)),
             stall_m: Some(s.int(coordinate::SETTING_STALL)),
             abandon_h: Some(s.int(coordinate::SETTING_ABANDON)),
-            quote: Some(s.flag(meeting::QUOTE)),
+            quote: Some(meeting::QUOTE_RULE),
             kind: Some(coordinate::KIND.to_string()),
             ..meeting::Norms::default()
         }
@@ -1236,7 +1308,7 @@ impl Door<'_> {
             .collect();
         let convener = st.convener.clone().unwrap_or_else(|| self.seat.clone());
         let n = self.seed_norms(&st.seed);
-        let parties: Vec<String> = std::iter::once(convener).chain(st.invited.iter().cloned()).collect();
+        let parties: Vec<String> = std::iter::once(convener).chain(st.invited.iter().cloned()).filter(|p| !st.left.contains_key(p)).collect();
         meeting::lifecycle(&spoken, &parties, now_s(), &n, self.record(room_name).as_ref())
     }
 
@@ -1251,7 +1323,10 @@ impl Door<'_> {
             }
             match s.marker {
                 Some(mk @ ("YIELD" | "HOLD")) if s.from == self.seat => floor = if mk == "YIELD" { "them" } else { "you" },
-                Some(mk @ ("YIELD" | "HOLD")) if i < idx && st.accept.contains(&s.from) => floor = if mk == "YIELD" { "you" } else { "them" },
+                // A seat that left was still in when its earlier YIELD/HOLD was written: the floor
+                // that row passed is real history, so the leave's position — not the live member
+                // list — decides whether the row counts.
+                Some(mk @ ("YIELD" | "HOLD")) if i < idx && (st.accept.contains(&s.from) || st.left.get(&s.from).is_some_and(|&at| i < at)) => floor = if mk == "YIELD" { "you" } else { "them" },
                 _ => {}
             }
         }
@@ -1311,7 +1386,9 @@ impl Door<'_> {
     }
 
     fn blind_parties(&self, room: &Room, st: &St) -> (Vec<String>, Vec<String>) {
-        blind_parties_of(room, st.epoch, st.convener.as_deref(), &st.invited)
+        let (parties, required) = blind_parties_of(room, st.epoch, st.convener.as_deref(), &st.invited);
+        let live = |v: Vec<String>| v.into_iter().filter(|p| !st.left.contains_key(p)).collect();
+        (live(parties), live(required))
     }
 
     /// `_next`: the one `next:` line every recv, say, agree, invite and join ends with.
@@ -1332,17 +1409,28 @@ impl Door<'_> {
             _ => key,
         };
         let open: BTreeSet<String> = st.accept.difference(&st.done).cloned().collect();
-        let who = if !open.is_empty() { sorted(&open) } else if !st.accept.is_empty() { sorted(&st.accept) } else { st.invited.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect() };
-        let agree = tip.as_deref().map(|tip| meldblock::agree_command(room_name, tip, st.role == "convener", &st.invited)).unwrap_or_default();
+        let invited: Vec<String> = st.invited.iter().filter(|i| !st.left.contains_key(*i)).cloned().collect();
+        let who = if !open.is_empty() { sorted(&open) } else if !st.accept.is_empty() { sorted(&st.accept) } else { invited.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect() };
+        let agree = tip.as_deref().map(|tip| meldblock::agree_command(room_name, tip, st.role == "convener", &invited)).unwrap_or_default();
         let who = names(&who, ", ");
         t_next(&key, &[kv("via", &self.via), kv("room", room_name), kv("who", if who.is_empty() { "the peer".into() } else { who }),
                        kv("tip", tip.as_deref().unwrap_or("SHA")), kv("agree", agree), kv("about", about), kv("trunk", safe(&trunk)), kv("why", safe(&why))])
     }
 
-    /// `_members`: who is in this seat's epoch.
+    /// `_members`: who is in this seat's epoch — never one that left it.
     fn members(&self, room: &Room, st: &St) -> BTreeSet<String> {
-        let mut out: BTreeSet<String> = st.accept.iter().cloned().chain(st.convener.clone()).chain([self.seat.clone()]).collect();
-        out.extend(room.said().filter(|s| s.ready == Some(st.epoch) && s.epoch == Some(st.epoch) && s.marker.is_none()).map(|s| s.from.clone()));
+        let mut out: BTreeSet<String> = st
+            .accept
+            .iter()
+            .cloned()
+            .chain(st.convener.clone().filter(|c| !st.left.contains_key(c)))
+            .chain([self.seat.clone()].into_iter().filter(|s| !st.left.contains_key(s)))
+            .collect();
+        out.extend(
+            room.said()
+                .filter(|s| s.ready == Some(st.epoch) && s.epoch == Some(st.epoch) && s.marker.is_none() && !st.left.contains_key(&s.from))
+                .map(|s| s.from.clone()),
+        );
         out
     }
 
@@ -1506,7 +1594,7 @@ impl Door<'_> {
         for i in start..room.rows.len() {
             let closing = st.own_done;
             let Some(said) = room.said[i].as_ref().filter(|s| Room::row_in_epoch(span, st.epoch, i, s)) else { continue };
-            let event = self.step(st, said);
+            let event = self.step(st, said, i);
             let Some((kind, marker, frm)) = event.clone().filter(|e| !matches!(e.0, "outsider" | "late")) else {
                 match event {
                     Some(("outsider", _, frm)) => got.ignored.push(frm),
@@ -1558,7 +1646,10 @@ impl Door<'_> {
         let span = room.epoch_span(st.epoch);
         let here = |i: usize, s: &Said| Room::row_in_epoch(span, st.epoch, i, s) && s.marker.is_some() && seed_stamp(&s.text).is_none();
         let Some(mine) = room.said.iter().enumerate().rposition(|(i, s)| s.as_ref().is_some_and(|s| s.from == self.seat && here(i, s))) else { return Vec::new() };
-        let theirs = |i: usize, s: &Said| s.from != self.seat && here(i, s) && matches!(s.marker, Some("YIELD" | "HOLD")) && (st.accept.contains(&s.from) || st.convener.as_deref() == Some(s.from.as_str()));
+        // Membership at the row's position again: a seat that has since left was still in when its
+        // earlier YIELD/HOLD was written, so that row reopens the side like any member's would.
+        let theirs = |i: usize, s: &Said| s.from != self.seat && here(i, s) && matches!(s.marker, Some("YIELD" | "HOLD"))
+            && (st.accept.contains(&s.from) || st.convener.as_deref() == Some(s.from.as_str()) || st.left.get(&s.from).is_some_and(|&at| i < at));
         (mine + 1..room.said.len()).filter(|&i| room.said[i].as_ref().is_some_and(|s| theirs(i, s))).collect()
     }
 
@@ -1707,8 +1798,6 @@ struct Answer {
     posts: Vec<Map<String, Value>>,
     recv_after: Option<String>,
     read: Option<(String, Vec<Row>, usize, Seen)>,
-    /// The wait the client makes once the posts are in (`rapid`): {room, hold_ms}.
-    rapid_wait: Option<Value>,
     extra: Vec<(String, PyJson)>,
 }
 
@@ -2096,15 +2185,24 @@ impl Door<'_> {
         let current = room.seat_epoch(&self.seat);
         let c = [kv("via", &self.via), kv("room", room_name), kv("seat", &self.seat), kv("epoch", epoch), kv("convener", safe(&convener)),
                  kv("current", current.map_or("None".into(), |c| c.to_string()))];
-        if convener == self.seat || current.is_some_and(|c| c >= epoch) {
+        // A seat whose latest join/leave event in this epoch is its own `[MELD-LEFT]` joins again: the READY it
+        // posts is the later event `left_seats` reads, so the leave ends and the seat is back in. Without this the
+        // leave is final for the epoch and a `say` after it would post a row every peer drops. The READY's words
+        // differ from the first join's (`ready_again`) because the same words inside chat.dup_send_window_s are a
+        // resend the post door refuses — and a rejoin inside the window is exactly the case this path serves.
+        let rejoin = current == Some(epoch) && left_seats(room, epoch).contains_key(&self.seat);
+        if convener == self.seat || (current.is_some_and(|c| c >= epoch) && !rejoin) {
             let key = if convener == self.seat { "join_own" } else if current == Some(epoch) { "join_same" } else { "join_past" };
             return Err(self.refuse(key, &c));
         }
         let mut lines = vec![t("joined", &c)];
+        if rejoin {
+            lines.push(t("rejoined", &c));
+        }
         if room.seeds().len() > 1 {
             lines.push(t("log", &c));
         }
-        Ok((epoch, t("ready", &c), lines))
+        Ok((epoch, t(if rejoin { "ready_again" } else { "ready" }, &c), lines))
     }
 
     fn join(&self, reference: &str) -> R<Answer> {
@@ -2114,6 +2212,30 @@ impl Door<'_> {
         self.save_position(&room_name, &[], epoch, 0, None);
         let post = self.seal(&room_name, &text, None)?;
         let after = room.with(post.get("row").and_then(Value::as_object).cloned());
+        lines.push(self.next(&room_name, &after, &self.state(&after, epoch, 0), 0, None));
+        Ok(Answer { lines, posts: vec![post], ..Answer::default() })
+    }
+
+    /// `leave` on a non-standing meld room (a converge or pair meld the seat joined): seal a `[MELD-LEFT]` that @-names
+    /// the seat, so the room's others read the leave in status, and place this seat's delivery cursor at the room's
+    /// current end. The room is the state: the left row is the record, and the cursor placed at the end is what stops
+    /// the wake plane and owed reads from offering the room's rows to the seat again — it has stepped out. The
+    /// standing-room leave (`pair::leave`) is unchanged.
+    fn meld_leave(&self, reference: &str) -> R<Answer> {
+        let (room_name, _want) = room_ref(reference, &self.via)?;
+        let room = Room::read(self.store, &room_name)?;
+        let epoch = room.seat_epoch(&self.seat);
+        let Some(epoch) = epoch else {
+            let c = [kv("via", &self.via), kv("room", &room_name), kv("seat", &self.seat)];
+            return Err(self.refuse("no_state", &c));
+        };
+        let post = self.seal(&room_name, &format!("@{} [MELD-LEFT] seat={}", safe(&self.seat), safe(&self.seat)), None)?;
+        // The room is the state: place this seat's delivery cursor at the room's current end, so the rows it leaves
+        // behind (and the `[MELD-LEFT]` it just posted) are not owed back to it. The wake plane reads the seat's owed
+        // through its cursor, so a cursor at the end means the room wakes the seat no more.
+        let after = room.with(post.get("row").and_then(Value::as_object).cloned());
+        place_at_end(self.store, &room_name, &self.seat, self.session.as_deref())?;
+        let mut lines = tl("left", &[kv("room", &room_name)]);
         lines.push(self.next(&room_name, &after, &self.state(&after, epoch, 0), 0, None));
         Ok(Answer { lines, posts: vec![post], ..Answer::default() })
     }
@@ -2344,6 +2466,10 @@ impl Door<'_> {
         let parties: BTreeSet<String> = std::iter::once(convener.to_string()).chain(invited(seed)).collect();
         if !matches!(marker, "DONE" | "ABORT") {
             return Err(self.refuse("past_floor", &c));
+        }
+        // Same leave as the live epoch's: a close posted after the seat's `[MELD-LEFT]` is inert to every peer.
+        if left_seats(room, epoch).contains_key(&self.seat) {
+            return Err(self.refuse("say_left", &[c.as_slice(), &[kv("via", &self.via)]].concat()));
         }
         let closes: Vec<(&str, &str)> = room.said().filter(|s| parties.contains(&s.from) && s.epoch == Some(epoch)).filter_map(|s| s.marker.filter(|m| matches!(*m, "DONE" | "ABORT")).map(|m| (s.from.as_str(), m))).collect();
         let done: BTreeSet<&str> = closes.iter().filter(|(_, m)| *m == "DONE").map(|(f, _)| *f).collect();
@@ -2576,6 +2702,11 @@ impl Door<'_> {
         let s = status(&st);
         if over(&st) {
             return Err(self.refuse(&format!("say_{s}"), &[kv("room", &room_name)]));
+        }
+        // A seat that left this epoch is out of it: every peer's replay drops its rows past the leave, so a say
+        // answered success here would reach nobody. Refuse and name the way back (join again).
+        if st.left.contains_key(&self.seat) {
+            return Err(self.refuse("say_left", &[kv("room", &room_name), kv("epoch", epoch), kv("seat", &self.seat), kv("via", &self.via)]));
         }
         let mut text = say_text(raw, &self.via)?;
         let mut members = self.members(&room, &st);
@@ -2814,7 +2945,7 @@ impl Door<'_> {
     /// `_status_lines`: one line per meld room this seat read inside the status window.
     fn status_lines(&self) -> Vec<String> {
         let suffix = format!(".meldread.{}.json", seat_key(&self.seat));
-        let window = self.poster.settings.int(SETTING_STATUS_H) * 3600;
+        let window = STATUS_WINDOW_H * 3600;
         let rooms: BTreeSet<String> = std::fs::read_dir(&self.store.chat_dir)
             .into_iter()
             .flatten()
@@ -2854,8 +2985,8 @@ fn status_team(settings: &crate::settings::Settings) -> meeting::Norms {
     meeting::Norms {
         style: Some(settings.text(meeting::STYLE)),
         stall_m: Some(settings.int(meeting::STALL)),
-        abandon_h: Some(settings.int(meeting::ABANDON)),
-        quote: Some(settings.flag(meeting::QUOTE)),
+        abandon_h: Some(meeting::ABANDON_AFTER_H),
+        quote: Some(meeting::QUOTE_RULE),
         ..meeting::Norms::default()
     }
 }
@@ -2897,7 +3028,8 @@ fn seat_meeting(store: &ChatStore, team: &meeting::Norms, seat: &str, room_name:
     };
     let (_, convener, seed) = room.seed(Some(epoch), true);
     let seed = seed.unwrap_or_default();
-    let parties: Vec<String> = convener.into_iter().chain(invited(&seed)).collect();
+    let left = left_seats(&room, epoch);
+    let parties: Vec<String> = convener.into_iter().chain(invited(&seed)).filter(|p| !left.contains_key(p)).collect();
     if !parties.iter().any(|p| p == seat) {
         return None;
     }
@@ -2948,7 +3080,7 @@ pub fn meeting_ended(store: &ChatStore, settings: &crate::settings::Settings, se
 /// facts/owed_by.rs) reads it.
 pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, take_after_s: i64, now: i64) -> Vec<OwedMeld> {
     let suffix = format!(".meldread.{}.json", seat_key(seat));
-    let window = settings.int(SETTING_STATUS_H) * 3600;
+    let window = STATUS_WINDOW_H * 3600;
     let rooms: BTreeSet<String> = std::fs::read_dir(&store.chat_dir)
         .into_iter()
         .flatten()
@@ -2990,8 +3122,8 @@ pub(super) fn review_of(store: &ChatStore, room: &str) -> std::io::Result<Option
     Ok(author.zip(tip))
 }
 
-pub(super) fn conveners_of_tip(store: &ChatStore, settings: &crate::settings::Settings, tip: &str) -> std::io::Result<BTreeSet<String>> {
-    let window = settings.int(SETTING_STATUS_H).saturating_mul(3600);
+pub(super) fn conveners_of_tip(store: &ChatStore, _settings: &crate::settings::Settings, tip: &str) -> std::io::Result<BTreeSet<String>> {
+    let window = STATUS_WINDOW_H.saturating_mul(3600);
     let mut authors = BTreeSet::new();
     for room in crate::readop::rooms(store, false)? {
         if !(is_minted(&room) || is_pair(&room)) { continue; }
@@ -3080,7 +3212,7 @@ pub enum Text {
 pub type VerbFlags = (&'static str, &'static [&'static str], &'static [&'static str], Text, &'static [&'static str]);
 
 /// The one table the door refuses an unknown flag by.
-pub const VERB_FLAGS: [VerbFlags; 15] = [
+pub const VERB_FLAGS: [VerbFlags; 14] = [
     ("standing", &[], &[], Text::Topic, &["--say"]),
     ("pull", &[], &[], Text::Topic, &[]),
     ("advise", &[], &["--class", "--hold-class"], Text::Topic, &[]),
@@ -3095,7 +3227,6 @@ pub const VERB_FLAGS: [VerbFlags; 15] = [
     ("cases", &["--json", "--build"], &["--file", "--project", "--part", "--place", "--at", "--refuse", "--why"], Text::Names, &[]),
     ("agree", &["--author"], &["--bar", "--falsifiers", "--findings", "--next", "--project", "--fabd-repo"], Text::Names, &[]),
     ("help", &[], &["--lane", "--decision", "--option", "--read", "--turns"], Text::Names, &[]),
-    ("rapid", &["--open", "--agree", "--split"], &["--hold"], Text::Topic, &[]),
 ];
 
 /// One `chat.meld` request, as the door reads it.
@@ -3196,7 +3327,6 @@ pub fn answer(store: &ChatStore, poster: &Poster<'_>, req: Request<'_>, review: 
         ("rc", PyJson::int(got.rc)),
         ("posts", PyJson::Array(posts.iter().map(PyJson::from).collect())),
         ("recv_after", got.recv_after.map_or(PyJson::Null, |room| PyJson::obj([("room", PyJson::str(&room))]))),
-        ("rapid_wait", got.rapid_wait.as_ref().map_or(PyJson::Null, PyJson::from)),
         ("receipts", PyJson::Array(receipts.iter().map(PyJson::from).collect())),
     ]);
     for (key, value) in got.extra {
@@ -3220,7 +3350,7 @@ impl Door<'_> {
         if wait && verb != "invite" {
             return Err(refused(format!("fleet chat {via} {verb}: --wait is only {q}invite{q}'s (it arms the room waiter after an invite); {verb} does not wait. To park on a room: fleet chat wait --seat SEAT --room ROOM", via = self.via, q = '\u{60}')));
         }
-        if let Some(room) = room_flag.filter(|_| matches!(verb.as_str(), "say" | "recv" | "join" | "leave" | "agree" | "advise" | "pull" | "rapid" | "status" | "cases")) {
+        if let Some(room) = room_flag.filter(|_| matches!(verb.as_str(), "say" | "recv" | "join" | "leave" | "agree" | "advise" | "pull" | "status" | "cases")) {
             if args.get(1) != Some(&room) {
                 args.insert(1, room);
             }
@@ -3228,7 +3358,9 @@ impl Door<'_> {
         if args.iter().take(2).any(|a| a == "-h" || a == "--help") {
             return Ok(said_lines(vec![usage(&self.via)]));
         }
-        let (_, switches, valued, text, rest) = VERB_FLAGS.iter().find(|row| row.0 == verb).copied().unwrap_or(("", &[], &[], Text::Names, &[]));
+        let Some((_, switches, valued, text, rest)) = VERB_FLAGS.iter().find(|row| row.0 == verb).copied() else {
+            return Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() });
+        };
         let known: Vec<&str> = switches.iter().chain(EVERY_VERB.iter()).copied().collect();
         let text_at = match text { Text::Body(at) => Some(at), Text::Topic | Text::Names => None };
         if let Some(refusal) = fleetd_infra::argv::unknown_flag(&format!("fleet chat {} {verb}", self.via), args.get(1..).unwrap_or(&[]), &known, valued, text_at, rest) {
@@ -3269,6 +3401,11 @@ impl Door<'_> {
                 _ => self.standing_recv(&args[1]),
             };
         }
+        // `leave` works on ANY meld room the seat joined, not only a standing room: a seat invited to a converge (or
+        // pair) meld steps out of it and is woken by it no more. The standing-room leave above stays as it was.
+        if verb == "leave" && args.len() >= 2 {
+            return self.meld_leave(&args[1]);
+        }
         match verb.as_str() {
             "invite" if args.len() >= 3 => self.invite_verb(args, wait),
             "join" if args.len() >= 2 => self.join(&args[1]),
@@ -3300,7 +3437,7 @@ impl Door<'_> {
                     return Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() });
                 }
                 crate::postop::refuse_leading_words(&mut args, 2, &["--marker", "--seat", "--class", "--hold-class", "--hold-why", "--until", "--project", "--fabd-repo", crate::rowask::FLAG], &format!("{} say", self.via), "<room> [--marker M] [--class C] [--hold-why REASON] <text...>")?;
-                let mut text = crate::postop::one_body(args[2..].join(" "), body, &format!("{} say", self.via))?;
+                let mut text = crate::postop::one_body(args[2..].join(" "), body, &format!("{} say", self.via), None, false)?;
                 if let Some(cls) = hold_cls {
                     text = crate::holdclass::format_hold_text(&text, cls).map_err(|why| refused(format!("fleet chat {}: {why}", self.via)))?;
                 }
@@ -3327,7 +3464,6 @@ impl Door<'_> {
             "contests" => self.contests(args),
             "pack" => self.pack(args),
             "cases" => self.cases_verb(args),
-            "rapid" => door_notes(self.rapid(args[1..].to_vec(), body)?),
             "help" => self.help(args[1..].to_vec()),
             "advise" => self.advise(args[1..].to_vec(), body),
             _ => Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() }),
@@ -3593,7 +3729,7 @@ mod prod_panic_audit2_tests {
         // Force chat.rows.hold eviction pressure (256 KiB cap vs ~1.4 MiB standing meld room).
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"chat.rows_hold_bytes": 262144, "meld.owed_turn_window_h": 48}).to_string(),
+            serde_json::json!({"chat.rows_hold_bytes": 262144}).to_string(),
         )
         .unwrap();
         let store = ChatStore::new(&chat, &global);
@@ -3812,7 +3948,7 @@ mod prod_panic_audit2_tests {
         std::fs::create_dir_all(&chat).unwrap();
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"chat.rows_hold_bytes": 262144, "meld.owed_turn_window_h": 48}).to_string(),
+            serde_json::json!({"chat.rows_hold_bytes": 262144}).to_string(),
         )
         .unwrap();
         let store = ChatStore::new(&chat, &global);
@@ -3957,7 +4093,7 @@ mod prod_panic_audit2_tests {
         let (global, chat) = (dir.join("global"), dir.join("chat"));
         std::fs::create_dir_all(&global).unwrap();
         std::fs::create_dir_all(&chat).unwrap();
-        std::fs::write(global.join("settings.json"), serde_json::json!({"meld.owed_turn_window_h": 48}).to_string()).unwrap();
+        std::fs::write(global.join("settings.json"), serde_json::json!({}).to_string()).unwrap();
         let store = ChatStore::new(&chat, &global);
         let settings = crate::settings::Settings::new(&global);
         let now = crate::readop::now_epoch();

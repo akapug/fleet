@@ -28,17 +28,9 @@ pub fn racy_s(state_root: &Path) -> f64 {
 /// Named default for `store.held_lenses`: the most lanes held at once (LRU eviction past it).
 pub const DEFAULT_HELD_LENSES: usize = 8;
 
-/// The most lanes held at once: `store.held_lenses`, else shipped default.
-pub fn held_lenses(state_root: &Path) -> usize {
-    crate::settings::products::host_setting_usize(state_root, "store.held_lenses")
-        .filter(|n| (1..=64).contains(n))
-        .unwrap_or_else(|| {
-            crate::settings::catalog::Catalog::shipped_fleet_arc()
-                .default_of("store.held_lenses")
-                .and_then(crate::settings::val::as_i64)
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0)
-        })
+/// The most lanes held at once (LRU eviction past it).
+pub fn held_lenses(_state_root: &Path) -> usize {
+    DEFAULT_HELD_LENSES
 }
 pub const DEFAULT_RESOLVE_CAP: usize = 4;
 
@@ -73,6 +65,7 @@ struct StatMeta {
 }
 
 impl StatMeta {
+/// own-stamp: holds the mode beside the identity, and mtime as one ns number
     fn from_meta(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         {
@@ -1331,12 +1324,8 @@ mod tests {
     }
 
     #[test]
-    fn the_held_lane_count_is_the_store_held_lenses_setting() {
+    fn the_held_lane_count_is_default_held_lenses() {
         let (state_root, _) = root("heldcap");
-        assert_eq!(held_lenses(&state_root), DEFAULT_HELD_LENSES);
-        fs::write(state_root.join("settings.json"), r#"{"store.held_lenses": 3}"#).unwrap();
-        assert_eq!(held_lenses(&state_root), 3);
-        fs::write(state_root.join("settings.json"), r#"{"store.held_lenses": 0}"#).unwrap();
         assert_eq!(held_lenses(&state_root), DEFAULT_HELD_LENSES);
         let _ = fs::remove_dir_all(state_root.parent().unwrap().parent().unwrap());
     }

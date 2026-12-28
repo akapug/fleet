@@ -46,10 +46,10 @@ pub(crate) fn prompt_budget(settings: &Settings) -> usize {
         .unwrap_or(0)
 }
 
-/// Pinned share of `prompt_budget` under `inject.prompt_pinned_pct`, capped by `pinned_budget`.
-pub(crate) fn prompt_pinned_budget(settings: &Settings, budget: usize, pinned_budget: usize) -> usize {
-    let pct = setting_usize(settings, "inject.prompt_pinned_pct").min(100);
-    let share = budget.saturating_mul(pct) / 100;
+/// Pinned share of `prompt_budget` (60%), capped by `pinned_budget`.
+pub(crate) fn prompt_pinned_budget(_settings: &Settings, budget: usize, pinned_budget: usize) -> usize {
+    const PROMPT_PINNED_PCT: usize = 60;
+    let share = budget.saturating_mul(PROMPT_PINNED_PCT) / 100;
     pinned_budget.min(share)
 }
 
@@ -68,12 +68,8 @@ pub(crate) fn pointer_gloss_chars(settings: &Settings) -> usize {
     fleetd_infra::settings_read::off_if_unread(setting_usize_opt(settings, "inject.pointer_gloss_chars")).min(300)
 }
 
-pub(crate) fn cooldown_escape(settings: &Settings) -> f64 {
-    let pct = setting(settings, "inject.cooldown_escape_pct")
-        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
-        .filter(|v| v.is_finite() && *v >= 100.0)
-        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("inject.cooldown_escape_pct"));
-    pct / 100.0
+pub(crate) fn cooldown_escape(_settings: &Settings) -> f64 {
+    2.0
 }
 
 /// Whether an entry already fired in this context at `prior_score` with the same `prior_fp` stays suppressed.
@@ -181,22 +177,13 @@ fn find_exception_word(rest: &str, words: &[String]) -> Option<String> {
     None
 }
 
-pub(crate) fn cut_mark(settings: &Settings, full_text: &str, shown: &str) -> String {
-    let enabled = setting(settings, "inject.cut_marker")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("inject.cut_marker"));
-    if !enabled {
-        return String::new();
-    }
-    let words: Vec<String> = match setting(settings, "inject.cut_exception_words").and_then(Value::as_array) {
-        Some(arr) => arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        None => fleetd_infra::settings_read::fleet_default_words("inject.cut_exception_words"),
-    };
+const CUT_EXCEPTION_WORDS: &[&str] = &[
+    "unless", "except", "exception", "but", "however", "override", "otherwise", "instead",
+    "only when", "only if", "until", "allowed", "permitted", "is fine",
+];
+
+pub(crate) fn cut_mark(_settings: &Settings, full_text: &str, shown: &str) -> String {
+    let words: Vec<String> = CUT_EXCEPTION_WORDS.iter().map(|s| (*s).to_string()).collect();
     let clean = shown.trim_end_matches('…').trim_end();
     if !full_text.starts_with(clean) {
         return String::new();

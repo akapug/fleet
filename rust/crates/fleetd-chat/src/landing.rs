@@ -15,8 +15,8 @@ use std::time::Duration;
 const TRUNK: &str = "refs/remotes/origin/main";
 /// The shipped defaults and bounds of the run-next keys (fleetd-store shipped_fleet.json): (key, default, min, max).
 const FRESH_S: (&str, i64, i64, i64) = ("runnext.land_fresh_s", 900, 30, 86_400);
-/// Here the budget of the whole answer, every clone together: a meld call waits on it.
-const GIT_TIMEOUT_S: (&str, i64, i64, i64) = ("runnext.git_timeout_s", 5, 1, 60);
+/// Budget of the whole ancestry answer across every clone: a meld call waits on it.
+const GIT_TIMEOUT_S: u64 = 5;
 const REFLOG_TAIL_BYTES: u64 = 16 << 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,9 +40,9 @@ pub fn of_tip(global_dir: &Path, settings: &Settings, tip: &str) -> Landing {
         Ok(clones) => clones,
         Err(why) => return Landing::Unknown(why),
     };
-    let git_s = bounded(settings, GIT_TIMEOUT_S);
-    let Some(deadline) = u64::try_from(git_s).ok().and_then(|s| Deadline::after(Duration::from_secs(s))) else {
-        return Landing::Unknown(format!("{} is out of range", GIT_TIMEOUT_S.0));
+    let git_s = GIT_TIMEOUT_S;
+    let Some(deadline) = Deadline::after(Duration::from_secs(git_s)) else {
+        return Landing::Unknown("git timeout is out of range".into());
     };
     let fresh_s = bounded(settings, FRESH_S);
     let (mut off_trunk, mut stale, mut silent) = (false, Vec::new(), Vec::new());
@@ -82,6 +82,18 @@ pub fn of_tip(global_dir: &Path, settings: &Settings, tip: &str) -> Landing {
     Landing::Unknown(format!("none of the {} clones asked holds the tip and a trunk", clones.len()))
 }
 
+/// The whole message of commit `sha`, from whichever of the clones holds it, by one git process.
+pub(crate) fn message_of(global_dir: &Path, settings: &Settings, sha: &str) -> Option<String> {
+    let clones = clones(global_dir, settings).ok()?;
+    let (first, rest) = clones.split_first()?;
+    let objects: Vec<String> = rest.iter().filter_map(|(repo, _)| gitdirs_no_spawn(repo))
+        .map(|(_, common)| common.join("objects").to_string_lossy().into_owned())
+        .collect();
+    let commit = format!("{sha}^{{commit}}");
+    let (rc, out) = crate::gitread::git_across(&first.0.to_string_lossy(), &objects.join(":"), &["show", "-s", "--format=%B", &commit, "--"]);
+    (rc == Some(0)).then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
 /// Whether a registered clone holds the branch `lane/NAME`. Err names the clones whose refs do not read, so a lane is never
 /// said to be absent from a clone nobody could read. No git process: the ref files answer.
 pub fn holds_lane(global_dir: &Path, settings: &Settings, name: &str) -> Result<bool, String> {
@@ -103,7 +115,7 @@ fn bounded(settings: &Settings, (key, default, min, max): (&str, i64, i64, i64))
 }
 
 fn words(settings: &Settings, key: &str) -> Vec<String> {
-    settings.foreign(key).as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+    settings.words(key)
 }
 
 /// The clones to ask, each with the trunk it tracks: `runnext.land_repos` (`ABS_REPO[#REF]`) when set, else every registered

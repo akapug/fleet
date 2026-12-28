@@ -9,7 +9,7 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: [
     "seat.of", "payload:tool_input", "payload:cwd", "capacity.read", "capacity.seat_record", "registry.cwd_project",
-    "setting:capacity.teammate_steer", "setting:capacity.teammate_families", "setting:capacity.qc_only_families",
+    "setting:capacity.teammate_steer", "setting:capacity.teammate_families",
     "setting:capacity.pair_same_project", "width.owing",
     "homed.waste",
   ],
@@ -60,7 +60,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
   const input = dict(host.fact("payload", "tool_input")) ?? {};
   const brief = (text(input["description"]) + " " + text(input["prompt"])).toLowerCase();
   const mates = words(host, "capacity.teammate_families", ["savant", "qwen4", "devin"]);
-  const qc = words(host, "capacity.qc_only_families", ["codex"]);
+  const qc = ["codex"];
   const seats = seatsOf(reading);
   const familyOf = (s: Map): string => (text(s["family"]) || text(s["name"])).toLowerCase();
   const inFamily = (s: Map, families: string[]): boolean => families.some((f) => familyOf(s).includes(f));

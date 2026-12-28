@@ -28,6 +28,7 @@ mod gc_witness;
 pub mod gc_work;
 pub mod his_asks;
 pub mod incidents;
+pub mod member_rights;
 pub mod incidents_dark;
 pub mod incidents_probes;
 pub mod leftovers;
@@ -146,12 +147,6 @@ pub(crate) fn py_os_error(e: &std::io::Error, path: Option<&str>) -> String {
     }
 }
 
-/// File `(dev, ino)` identity on Unix.
-pub fn dev_ino(path: &Path) -> std::io::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let md = std::fs::symlink_metadata(path)?;
-    Ok((md.dev(), md.ino()))
-}
 
 /// CLI dispatch result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,8 +311,9 @@ impl HousekeepingDuty {
     }
 
     /// Bind what the gc loop's his-asks and devin-stores steps are handed: the front's reader and its notifier.
-    pub fn with_gc_doors(mut self, ask: std::sync::Arc<his_asks::AskRouteFn>, push: devin_stores::OwnerPushDoor) -> Self {
+    pub fn with_gc_doors(mut self, ask: std::sync::Arc<his_asks::AskRouteFn>, push: devin_stores::OwnerPushDoor, said: std::sync::Arc<his_asks::AnsweredFn>) -> Self {
         self.gc.home.ask_route = Some(ask);
+        self.gc.home.answered = Some(said);
         self.gc.home.owner_push = Some(push);
         self
     }
@@ -569,7 +565,8 @@ impl HousekeepingDuty {
             "incidents" if rest.first() == Some(&"dark") => {
                 let dark_path = incidents_dark::dark_file_path(&self.global, Some(&settings.text("incidents.dark_file")));
                 let by = caller_name.unwrap_or("");
-                incidents_dark::serve_dark(&rest[1..], &dark_path, settings.int("incidents.dark_max_s"), by, unix_now_f64())
+                const INCIDENTS_DARK_MAX_S: i64 = 172_800;
+                incidents_dark::serve_dark(&rest[1..], &dark_path, INCIDENTS_DARK_MAX_S, by, unix_now_f64())
             }
             "upgrades" => {
                 let room = Some(settings.text("chat.alerts_room")).filter(|r| !r.is_empty());
@@ -673,7 +670,8 @@ impl HousekeepingDuty {
                     .into_iter()
                     .map(|seat| { let checks = self.seat_checks(&seat, &settings, &exemptions, &estate, now_f); (seat, checks) })
                     .collect();
-                let retired = settings.words("seatdoctor.retired_mechanisms");
+                const RETIRED_MECHANISMS: &[&str] = &["autofold"];
+                let retired: Vec<String> = RETIRED_MECHANISMS.iter().map(|s| (*s).to_owned()).collect();
                 doctor::render_doctor(&rows, Some(&checks), &retired, unread, rest.contains(&"--json"))
             }
             "seat" if rest.first() == Some(&"doctor") => {
@@ -699,7 +697,8 @@ impl HousekeepingDuty {
                     .into_iter()
                     .map(|seat| { let checks = self.seat_checks(&seat, &settings, &exemptions, &estate, now_f); (seat, checks) })
                     .collect();
-                let retired = settings.words("seatdoctor.retired_mechanisms");
+                const RETIRED_MECHANISMS: &[&str] = &["autofold"];
+                let retired: Vec<String> = RETIRED_MECHANISMS.iter().map(|s| (*s).to_owned()).collect();
                 doctor::render_doctor(&rows, None, &retired, unread, sub.contains(&"--json"))
             }
             "session" if rest.first() == Some(&"doctor") => {

@@ -144,6 +144,15 @@ pub fn registered(global: &Path, fab_home: &Path) -> Result<Vec<PathBuf>, String
     Ok(out.into_iter().collect())
 }
 
+/// Whether `path` holds no repository: neither a HEAD nor an object store in its `.git` (or in itself, for a bare one).
+/// The guard record keeps a link for every clone ever armed, scratch ones too, and nobody can commit or push in a folder
+/// that is gone or whose `.git` was emptied, though its frozen hooks folder outlives an `rm`. A worktree's `.git` file is
+/// another read error than "not found".
+pub fn no_repository(path: &Path) -> bool {
+    [".git/HEAD", ".git/objects", "HEAD"].iter()
+        .all(|name| matches!(std::fs::metadata(path.join(name)), Err(e) if e.kind() == io::ErrorKind::NotFound))
+}
+
 /// The folders a guard of the checkout at `top` can sit in: under `<top>/.git`, or under the folder a `.git` file names. A
 /// linked worktree's own git directory holds no hooks, so its answer is folders that are not there.
 pub fn venues(top: &Path) -> io::Result<Vec<PathBuf>> {

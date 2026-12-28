@@ -8,31 +8,67 @@ use std::fmt::Write as _;
 /// The file, under the fleet global folder.
 pub(crate) const FILE: &str = ".state/his-asks.jsonl";
 
-/// The six states as the file writes them, each with the word shown; late ones first.
-const STATES: [(&str, &str); 6] = [
+/// The seven states as the file writes them, each with the word shown; late ones first.
+const STATES: [(&str, &str); 7] = [
     ("nobody", "nobody has it"), ("waits", "waits for you"), ("work", "in work"),
-    ("built", "built and unseen"), ("works", "works"), ("dropped", "dropped"),
+    ("built", "built and unseen"), ("answered", "answered, no task"), ("works", "works"), ("dropped", "dropped"),
 ];
 
-/// The page's rows: the file's last row per id, each in the state its open task gives it. `owner_waits` says whether an
-/// open task row waits for him. The missing line goes as `note`, a name whose words a reader without a session never gets.
-pub(crate) fn rows(latest: &BTreeMap<String, Value>, tasks: &[Value], owner_waits: impl Fn(&Value) -> bool) -> Vec<Value> {
+/// Whether every owner-word record backing `row` stands withdrawn. A row with no `records` stands (it names no record to
+/// withdraw); a row backed by several records stands while at least one of them is not withdrawn.
+pub(crate) fn withdrawn_row(row: &Value, is_withdrawn: &impl Fn(&str) -> bool) -> bool {
+    let Some(records) = row.get("records").and_then(Value::as_array) else { return false };
+    let mut any = false;
+    for id in records.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+        any = true;
+        if !is_withdrawn(id) { return false; }
+    }
+    any
+}
+
+/// Whether a row's gist says nothing: every word of it is a bare token of eight or more hex characters, as an id is.
+fn token_gist(gist: &str) -> bool {
+    let words: Vec<&str> = gist.split_whitespace().collect();
+    !words.is_empty()
+        && words.iter().all(|w| w.len() >= 8 && w.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The page's rows: the file's last row per id whose backing records are not all withdrawn, each in the state its open
+/// task gives it. `owner_waits` says whether an open task row waits for him. The missing line goes as `note`, a name
+/// whose words a reader without a session never gets.
+///
+/// A row whose gist is only an id is no ask he can read, so it stands nowhere on the page: not in the table, not in
+/// [`tile`]'s counts, not in the late count. A row with no gist at all stands: a missing gist is a gap to fill, while an
+/// id in its place is a number pretending to be a sentence.
+pub(crate) fn rows(
+    latest: &BTreeMap<String, Value>,
+    tasks: &[Value],
+    owner_waits: impl Fn(&Value) -> bool,
+    is_withdrawn: impl Fn(&str) -> bool,
+) -> Vec<Value> {
     let open: HashMap<&str, &Value> = tasks.iter().filter_map(|t| Some((t.get("id")?.as_str()?, t))).collect();
-    latest.values().map(|row| {
+    latest.values().filter(|row| !withdrawn_row(row, &is_withdrawn) && !token_gist(row.get("gist").and_then(Value::as_str).unwrap_or("")))
+        .map(|row| {
         let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
         let state = match open.get(text("task")) {
             Some(task) if owner_waits(task) => "waits",
             Some(_) => "work",
             None => STATES.iter().map(|(key, _)| *key).find(|key| *key == text("state")).unwrap_or("nobody"),
         };
-        json!({"id": text("id"), "at": text("at"), "gist": text("gist"), "state": state, "task": text("task"), "note": text("missing")})
+        let card = text("card");
+        json!({"id": text("id"), "at": text("at"), "gist": text("gist"), "state": state, "task": text("task"), "note": text("missing"), "card": card})
     }).collect()
 }
 
 fn state(row: &Value) -> &str { row["state"].as_str().unwrap_or("") }
 
+/// The word a state reads as on the page: the one [`STATES`] gives it, or "" for a word the file does not hold.
+pub(crate) fn state_word(key: &str) -> &'static str {
+    STATES.iter().find(|(s, _)| *s == key).map_or("", |(_, word)| word)
+}
+
 /// How many rows stand in each of [`STATES`], in that order.
-fn counts(rows: &[Value]) -> [usize; 6] {
+fn counts(rows: &[Value]) -> [usize; 7] {
     STATES.map(|(key, _)| rows.iter().filter(|r| state(r) == key).count())
 }
 
@@ -50,23 +86,14 @@ fn late(rows: &[Value], now: i64) -> usize {
 
 /// Home's numbers: the asks that are late, the ones nobody has, those that wait for him, and all that are not finished.
 pub(crate) fn tile(rows: &[Value]) -> Value {
-    let [nobody, waits, work, built, ..] = counts(rows);
+    let [nobody, waits, work, built, answered, ..] = counts(rows);
     let now = now_epoch() as i64;
-    json!({"state": "ok", "record": true, "late": late(rows, now), "nobody": nobody, "waits": waits, "open": nobody + waits + work + built})
+    json!({"state": "ok", "record": true, "late": late(rows, now), "nobody": nobody, "waits": waits, "open": nobody + waits + work + built + answered})
 }
 
-/// The counts in one line: the late ones first, then the six states. With `only` each is a press that shows those rows
-/// alone (`late` shows the late ones), and the one that is on shows all.
-fn count_line(rows: &[Value], only: Option<Option<&str>>, now: i64) -> String {
+/// The seven counts in one line. With `only` each is a press that shows those rows alone, and the one that is on shows all.
+fn count_line(rows: &[Value], only: Option<Option<&str>>) -> String {
     let mut line = String::new();
-    let n = late(rows, now);
-    let (mark, more) = match only {
-        Some(Some("late")) => (" ok\" aria-current=\"true", String::new()),
-        Some(_) => ("", "&only=late".to_owned()),
-        None => ("", String::new()),
-    };
-    let pill = if only.is_none() { format!("<span class=\"pill\">{n} late</span>") } else { format!("<a class=\"pill{mark}\" href=\"/on-you?tab=asked{more}\">{n} late</a>") };
-    line.push_str(&pill);
     for ((key, word), n) in STATES.iter().zip(counts(rows)) {
         match only {
             Some(only) => {
@@ -78,14 +105,6 @@ fn count_line(rows: &[Value], only: Option<Option<&str>>, now: i64) -> String {
         }
     }
     format!("<div class=\"chips\">{line}</div>")
-}
-
-/// The one line On You's first tab keeps in place of a second list; None while the file did not read.
-pub(crate) fn link_line(facts: &Map<String, Value>) -> Option<String> {
-    let rows = facts.get("his_asks")?.as_array()?;
-    let said: Vec<String> = STATES.iter().zip(counts(rows)).filter(|(_, n)| *n > 0).map(|((_, word), n)| format!("{n} {word}")).collect();
-    let said = if said.is_empty() { "nothing on record".to_owned() } else { said.join(", ") };
-    Some(format!("<p class=\"sub\"><a href=\"/on-you?tab=asked\">What you asked</a>: {said}.</p>"))
 }
 
 fn table(out: &mut String, rows: &[&Value], zone: &Zone, now: i64) {
@@ -110,23 +129,31 @@ fn table(out: &mut String, rows: &[&Value], zone: &Zone, now: i64) {
 /// The view's body, for rows that read. A reader without a session gets the counts alone.
 pub(crate) fn draw(out: &mut String, rows: &[Value], facts: &Map<String, Value>, only: Option<&str>, zone: &Zone, now: i64) {
     let n = rows.len();
-    let _ = write!(out, "<p class=\"lead\">{n} thing{} you asked, and what became of each.</p>", if n == 1 { "" } else { "s" });
-    if facts.contains_key("hidden") {
-        out.push_str(&count_line(rows, None, now));
+    let late = late(rows, now);
+    // The attribute is the number for a program that reads this page, such as his front door: also when it is 0.
+    let _ = write!(out, "<p class=\"lead\" data-asks-late=\"{late}\">{n} thing{} you asked, and what became of each.</p>", if n == 1 { "" } else { "s" });
+    let visitor = facts.contains_key("hidden");
+    if late > 0 {
+        let said = if visitor { format!("{late} late") } else { format!("<a href=\"/on-you?tab=asked&only=late\">{late} late</a>") };
+        let _ = write!(out, "<p>{said}: nobody has had {} for more than an hour since you asked.</p>", if late == 1 { "it" } else { "them" });
+    }
+    if visitor {
+        out.push_str(&count_line(rows, None));
         out.push_str("<p class=\"sub\">Sign in to read them.</p>");
         return;
     }
     let only = only.filter(|only| *only == "late" || STATES.iter().any(|(key, _)| key == only));
-    out.push_str(&count_line(rows, Some(only), now));
+    out.push_str(&count_line(rows, Some(only)));
     if facts.get("tasks_unread") == Some(&Value::Bool(true)) {
         out.push_str("<p class=\"sub\">The tasks were not read: each state is as it was last written.</p>");
     }
-    // Nobody's first, then his own move, then what is being done by age, oldest first; what is over comes last.
-    let group = |row: &Value| match state(row) { "nobody" => 0, "waits" => 1, "work" | "built" => 2, "works" => 3, _ => 4 };
+    // Nobody's first, then his own move, then what is being done by age, oldest first, then what was answered but has no
+    // task (it may still be open work, so it is not folded away); what is over comes last.
+    let group = |row: &Value| match state(row) { "nobody" => 0, "waits" => 1, "work" | "built" => 2, "answered" => 3, "works" => 4, _ => 5 };
     let mut shown: Vec<&Value> = rows.iter().filter(|r| only.is_none_or(|only| if only == "late" { late_row(r, now) } else { state(r) == only })).collect();
     shown.sort_by_cached_key(|r| (group(r), stamp_epoch(r["at"].as_str().unwrap_or("")).map_or(0, |at| at as i64), r["id"].as_str().unwrap_or("").to_owned()));
     if only.is_some() { return table(out, &shown, zone, now); }
-    let over = shown.split_off(shown.partition_point(|r| group(r) < 3));
+    let over = shown.split_off(shown.partition_point(|r| group(r) < 4));
     table(out, &shown, zone, now);
     for (key, title) in [("works", "Works"), ("dropped", "Dropped")] {
         let rows: Vec<&Value> = over.iter().copied().filter(|r| state(r) == key).collect();
@@ -147,10 +174,40 @@ mod tests {
         assert_eq!(late(&rows, now), 1, "nobody holds it and he asked it over an hour ago");
         assert_eq!(tile(&rows)["late"], json!(1), "Home's tile must hear what the page shows");
         assert_eq!(tile(&rows)["nobody"], json!(2));
-        // The page shows the same number: the count line carries the late pill, and the `late` press shows the late rows alone.
+        // The page shows the same number, in a line and for a program, and its press shows the late rows alone.
         let mut out = String::new();
         draw(&mut out, &rows, &Map::new(), Some("late"), &Zone::utc(), now);
-        assert!(out.contains(">1 late</a>"), "{out}");
-        assert_eq!(out.matches("no task").count(), 1, "{out}");
+        assert!(out.contains(">1 late</a>: nobody has had it for more than an hour") && out.contains("data-asks-late=\"1\""), "{out}");
+        assert_eq!(out.matches(">no task</td>").count(), 1, "{out}");
+        // An ask answered in its own session is not late and not nobody's, and it stays on the open part of the page.
+        let rows = vec![row("answered", now - 7200), row("works", now - 7200)];
+        assert_eq!((late(&rows, now), tile(&rows)["open"].as_u64()), (0, Some(1)));
+        let mut out = String::new();
+        draw(&mut out, &rows, &Map::new(), None, &Zone::utc(), now);
+        assert!(out.contains("1 answered, no task<") && out.find(">answered, no task</td>").is_some_and(|at| at < out.find("<details").unwrap_or(out.len())), "{out}");
+    }
+
+    #[test]
+    fn a_gist_that_is_only_an_id_stands_on_no_part_of_his_page() {
+        let now = now_epoch() as i64;
+        let ask = |id: &str, gist: &str, state: &str, at: i64| {
+            (id.to_owned(), json!({"id": id, "at": at.to_string(), "records": [format!("{id}-record")], "gist": gist, "state": state, "task": "", "card": ""}))
+        };
+        // Control: the same shape with a real gist stands, so a filter that dropped every row would not pass either half.
+        let latest: BTreeMap<String, Value> = [
+            ask("aa0000000001", "799fefd4cb83", "nobody", now - 7200),
+            ask("aa0000000002", "mend the ledger status", "nobody", now - 7200),
+        ].into_iter().collect();
+        let kept = rows(&latest, &[], |_| false, |_| false);
+        assert_eq!(kept.len(), 1, "the id-as-gist row must stand nowhere: {kept:?}");
+        assert_eq!(kept[0]["gist"], json!("mend the ledger status"));
+        // The tile and the late count read the same rows, so neither counts an id as an ask he is owed an answer to:
+        // one row stands and is late, where the file holds two.
+        let mut out = String::new();
+        draw(&mut out, &kept, &Map::new(), None, &Zone::utc(), now);
+        assert!(!out.contains("799fefd4cb83"), "a bare id must not be printed as the ask: {out}");
+        assert!(out.contains("mend the ledger status"), "{out}");
+        let tile = tile(&kept);
+        assert_eq!((tile["nobody"].as_u64(), tile["late"].as_u64()), (Some(1), Some(1)), "the tile counts the row the file holds, not the one it hides: {tile}");
     }
 }

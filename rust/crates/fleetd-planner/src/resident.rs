@@ -5,7 +5,6 @@ use crate::capacity::Inputs;
 use crate::census::{Census, Knobs};
 use crate::facts;
 use crate::board::{HelpersReader, LiveReader};
-use crate::pace::{self, Pace};
 use crate::reading::{self, Room, MEMO_PREFIX};
 use crate::settings::{Settings, OVERRIDES};
 use fleetd_infra::wait::{Signal, Waiter, Waker};
@@ -15,12 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 
-/// One round's reading: the inputs as they read at `at`, and the plan-pace reading over them.
+/// One round's reading: the inputs as they read at `at`.
 pub struct Held {
     pub at: f64,
     pub inputs: Inputs,
-    pub knobs: pace::Knobs,
-    pub pace: pace::Reading,
     /// The capacity reading's records: the pools, the seats' free-slots memos, the modes ledger's last rows.
     pub room: Room,
     /// When the held pool publication can still witness live branch execution (same predicate as `modes_sample_at`).
@@ -28,9 +25,8 @@ pub struct Held {
 }
 
 impl Held {
-    /// Read every input at `at`; the plan-pace shelf moves from its cursors in `state`, and its family census asks
-    /// `program` (duty 2's process census) which seats with no fresh memo are gone.
-    fn read(root: &Path, at: f64, state: &mut Pace, program: Option<&LiveReader>, verdicts: Option<&LiveReader>) -> Held {
+    /// Read every input at `at`; `program` (duty 2's process census) says which seats with no fresh memo are gone.
+    fn read(root: &Path, at: f64, program: Option<&LiveReader>, verdicts: Option<&LiveReader>) -> Held {
         let (mut inputs, shared) = Inputs::load_with_shared(root, at);
         let publication_fresh_until = shared
             .as_ref()
@@ -39,46 +35,25 @@ impl Held {
         if let Some(verdicts) = verdicts {
             inputs = inputs.with_verdicts(Arc::clone(verdicts));
         }
-        let records: pace::Records = match &inputs.register {
-            Ok(seats) => Ok(seats.iter().filter_map(|(n, s)| Some((n.clone(), s.record.clone()?))).collect()),
-            Err(why) => Err(why.clone()),
-        };
-        // Settings that do not read read nothing under the defaults: the plan-pace reading says so (its knobs only format
-        // the lines that say it), and so does every capacity record.
+        // Settings that do not read read nothing under the defaults, and every capacity record says so.
         let mut room = Room::load_with_shared(root, &inputs.settings, at, shared);
-        let (knobs, pace) = match &inputs.settings {
-            Ok(s) => {
-                let knobs = pace::Knobs::of(root, s);
-                let mut census = pace::Census {
-                    dir: s.path(root, "planner.slots_dir"),
-                    max_bytes: s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64,
-                    stopped: Default::default(),
-                };
-                if let Some(program) = program {
-                    let unproven: std::collections::BTreeSet<String> = records
-                        .as_ref()
-                        .map_or_else(|_| Default::default(), |r| census.unproven(r.keys().cloned(), at, &knobs).into_iter().collect());
-                    let mut ask = unproven.clone();
-                    ask.extend(reading::roster_asks(&inputs, &room, s));
-                    if !ask.is_empty() {
-                        let seats: Vec<String> = ask.into_iter().collect();
-                        let gone = reading::proven_gone(program(&seats));
-                        census.stopped = gone.iter().filter(|seat| unproven.contains(*seat)).cloned().collect();
-                        room.gone = gone;
-                    }
-                }
-                let pace = state.refresh(at, &knobs, &records, &census);
-                (knobs, pace)
+        if let (Ok(s), Some(program)) = (&inputs.settings, program) {
+            let fresh: std::collections::BTreeSet<String> =
+                room.fresh(s, at).map(|memos| memos.iter().map(|m| m.name.to_lowercase()).collect()).unwrap_or_default();
+            let mut ask = reading::roster_asks(&inputs, &room, s);
+            ask.extend(inputs.register.iter().flatten()
+                .filter(|(name, seat)| seat.record.is_some() && !fresh.contains(&name.to_lowercase()))
+                .map(|(name, _)| name.clone()));
+            if !ask.is_empty() {
+                let seats: Vec<String> = ask.into_iter().collect();
+                room.gone = reading::proven_gone(program(&seats));
+                let _ = inputs.gone.set(room.gone.clone());
             }
-            Err(why) => (pace::Knobs::of(root, &Settings::empty()), pace::Reading::unread(at, format!("settings unread ({why})"))),
-        };
+        }
         if !room.gone.is_empty() {
-            // The board's own window (`planpace.error_window_s` through Knobs::window_s), in whole minutes.
-            let window_min = if knobs.window_s > 0.0 {
-                ((knobs.window_s / 60.0).round() as i64).max(1)
-            } else {
-                crate::proxy429::DEFAULT_WINDOW_MIN
-            };
+            // The board's own error window, in whole minutes.
+            const ERROR_WINDOW_S: f64 = 600.0;
+            let window_min = ((ERROR_WINDOW_S / 60.0).round() as i64).max(1);
             // Owned, because the closure outlives this call: `read` takes `&Path` and the Activity it returns lives in
             // the `Held` beside it.
             let reader_root: std::path::PathBuf = root.to_path_buf();
@@ -99,16 +74,16 @@ impl Held {
                 }).collect();
             }
         }
-        Held { at, inputs, knobs, pace, room, publication_fresh_until }
+        Held { at, inputs, room, publication_fresh_until }
     }
 
-    /// The next instant this reading moves with no input moving: a standing word's or budget's end, a plan-pace row
-    /// leaving its window or turning stale, or the pool publication crossing `fresh_until`.
+    /// The next instant this reading moves with no input moving: a standing word's or budget's end, a memo aging out,
+    /// or the pool publication crossing `fresh_until`.
     fn next_expiry(&self) -> Option<f64> {
         let s = self.inputs.settings.as_ref().ok();
         let memo = s.and_then(|s| self.room.next_expiry(s, self.at));
         let pub_expiry = self.publication_fresh_until.filter(|t| *t > self.at);
-        [self.inputs.next_expiry(), self.pace.next_expiry, memo, pub_expiry].into_iter().flatten().reduce(f64::min)
+        [self.inputs.next_expiry(), memo, pub_expiry].into_iter().flatten().reduce(f64::min)
     }
 }
 
@@ -151,8 +126,6 @@ struct Shared {
     rounds: AtomicU64,
     /// The live census's incremental memos (stop-envelope cursors, shell owners), kept across calls.
     census: Mutex<Census>,
-    /// The plan-pace shelf's cursors and rows and the kept targets, moved by each round.
-    pace: Mutex<Pace>,
     /// Duty 2's process census, asked which seats are gone (the front's composition binds it; None: none proven gone).
     program: Option<LiveReader>,
     /// Duty 2's seat verdicts (the front's `live` reader): each spawn-reading row's liveness word.
@@ -165,7 +138,8 @@ impl Shared {
     /// Read every input once and hold the answer; readers keep the old one until the swap.
     fn round(&self) -> Arc<Held> {
         let at = now();
-        let held = Arc::new(Held::read(&self.root, at, &mut self.pace.lock().unwrap_or_else(|p| p.into_inner()), self.program.as_ref(), self.verdicts.as_ref()));
+        let inputs = Held::read(&self.root, at, self.program.as_ref(), self.verdicts.as_ref());
+        let held = Arc::new(inputs);
         *self.held.write().unwrap_or_else(|p| p.into_inner()) = Arc::clone(&held);
         self.rounds.fetch_add(1, Ordering::SeqCst);
         held
@@ -255,7 +229,7 @@ impl Resident {
         Resident::start_with(root, None)
     }
 
-    /// `start`, with duty 2's process census the plan-pace family census asks which memo-less seats are gone.
+    /// `start`, with duty 2's process census, asked which memo-less seats are gone.
     pub fn start_with(root: &Path, program: Option<LiveReader>) -> Resident {
         Resident::start_full(root, program, None)
     }
@@ -271,7 +245,6 @@ impl Resident {
         let waiter = Waiter::new(buffer).map(|mut w| {
             for (dir, _) in watched_with(root, &init_settings)
                 .into_iter()
-                .chain(pace_watched_with(root, &init_settings))
                 .chain(memo_watched_with(root, &init_settings))
             {
                 if dir.is_dir() {
@@ -280,15 +253,13 @@ impl Resident {
             }
             w
         });
-        let mut state = Pace::default();
-        let held = Held::read(root, now(), &mut state, program.as_ref(), verdicts.as_ref());
+        let held = Held::read(root, now(), program.as_ref(), verdicts.as_ref());
         let shared = Arc::new(Shared {
             root: root.to_path_buf(),
             held: RwLock::new(Arc::new(held)),
             stop: AtomicBool::new(false),
             rounds: AtomicU64::new(1),
-            census: Mutex::new(Census::default()),
-            pace: Mutex::new(state),
+            census: Mutex::new(Census::default().with_shared_walks()),
             program,
             verdicts,
             helpers: OnceLock::new(),
@@ -382,7 +353,7 @@ impl Resident {
                                                                                        "reader": reader}, "parts": {}});
         let named = ["_fleet_seat", "seat"].iter().find_map(|key| payload.get(*key)?.as_str()).unwrap_or(seat);
         let record = held.inputs.register.as_ref().ok().and_then(|r| r.get(named)?.record.as_ref());
-        let devin = crate::census::devin_live(record, payload);
+        let devin = crate::census::devin_live(record, payload).or_else(|| crate::census::pi_live(record, std::path::Path::new("/proc")));
         let is_devin = devin.is_some();
         let mut census = match held.inputs.settings.as_ref() {
             Ok(_) if is_devin => devin.unwrap_or_default(),
@@ -481,16 +452,9 @@ impl Resident {
         if name == facts::FULL {
             return Some(Ok(self.nearly_full(&held, seat, canonical_census_payload(&held, "", payload, at).as_ref()).unwrap_or(Value::Null)));
         }
-        let k = &held.knobs;
         let seat_px = held.inputs.settings.as_ref().ok()
             .map(|s| crate::ceilings::parked_x(s, Some(seat), held.inputs.family_of(seat).ok().as_deref()));
         let answer = match name {
-            facts::PACE => pace::pace(&held.pace.held, seat, now(), k),
-            facts::READING => pace::reading(&held.pace, seat, now(), k),
-            facts::LINE => pace::line(args, k),
-            facts::SUMMARY => Value::from(pace::summary(args)),
-            facts::TOKENS => Value::from(pace::tokens(args)),
-            facts::ERROR_PRESSURE => Value::from(pace::error_pressure(&args["own"], &args["tokens"], k)),
             facts::CAPACITY_LINE => Value::from(reading::line(args, seat_px)),
             facts::HOMED_WASTE => facts::homed_waste_for(&held.inputs, &held.room, seat, now())
                 .map_or(Value::Null, Value::String),
@@ -526,9 +490,7 @@ impl Resident {
         let at = now();
         let effective = canonical_census_payload(&held, "", payload, at);
         let mut k = Knobs::of(s).reserving(&self.hooks_state_root());
-        k.shell_snapshot_s = k
-            .shell_snapshot_s
-            .max(s.number("stopguard.slots_shell_snapshot_s").unwrap_or_default());
+        k.shell_snapshot_s = k.shell_snapshot_s.max(15.0);
         self.shared
             .census
             .lock()
@@ -659,21 +621,7 @@ fn memo_watched_with(root: &Path, s: &Settings) -> WatchList {
     vec![(s.path(root, "planner.slots_dir"), Some(vec![WatchEntry::Prefix(MEMO_PREFIX.to_owned())]))]
 }
 
-/// The plan-pace inputs' directories: the collector's usage folder (every entry), the limits record's and the kept
-/// targets' (their own names).
-fn pace_watched_with(root: &Path, s: &Settings) -> WatchList {
-    let k = pace::Knobs::of(root, s);
-    let mut out = vec![(k.usage_dir.clone(), None)];
-    // The usage folder's own entry in its parent too, so a folder made after the start is seen.
-    for file in [&k.usage_dir, &k.limits_file, &k.state_file] {
-        if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
-            out.push((dir.to_path_buf(), Some(vec![WatchEntry::Exact(name.to_owned())])));
-        }
-    }
-    out
-}
-
-fn watch_sets(root: &Path, settings: &Result<Settings, String>) -> (WatchList, WatchList, WatchList) {
+fn watch_sets(root: &Path, settings: &Result<Settings, String>) -> (WatchList, WatchList) {
     let fallback;
     let s = match settings {
         Ok(s) => s,
@@ -682,7 +630,7 @@ fn watch_sets(root: &Path, settings: &Result<Settings, String>) -> (WatchList, W
             &fallback
         }
     };
-    (watched_with(root, s), pace_watched_with(root, s), memo_watched_with(root, s))
+    (watched_with(root, s), memo_watched_with(root, s))
 }
 
 /// `planner.memo_round_floor_s` under the held settings (0: a memo is read at once, the old behaviour).
@@ -709,14 +657,13 @@ fn names(dirs: &[(PathBuf, Option<Vec<WatchEntry>>)], sig: &Signal) -> bool {
 }
 
 /// The thread: watch every input directory that exists, wait for a change or the next expiry, recompute. A bursty input
-/// is read at its floor past the last round, never once per write: a plan-pace input at `planpace.refresh_s` (the
-/// collector appends in bursts), a free-slots memo at `planner.memo_round_floor_s`. Settings, register and catalog
+/// is read at its floor past the last round, never once per write: a free-slots memo at `planner.memo_round_floor_s`. Settings, register and catalog
 /// changes are read at once.
 fn watch(shared: &Shared, mut waiter: Waiter) {
-    let (mut dirs, mut pace_dirs, mut memo_dirs) = watch_sets(&shared.root, &shared.held().inputs.settings);
+    let (mut dirs, mut memo_dirs) = watch_sets(&shared.root, &shared.held().inputs.settings);
     let mut pending: Option<f64> = None;
     loop {
-        for (dir, _) in dirs.iter().chain(&pace_dirs).chain(&memo_dirs) {
+        for (dir, _) in dirs.iter().chain(&memo_dirs) {
             if !waiter.watching(dir) && dir.is_dir() {
                 let _ = waiter.watch_dir(dir);
             }
@@ -738,29 +685,24 @@ fn watch(shared: &Shared, mut waiter: Waiter) {
         }
         let timed_out = signals.is_empty() || end.is_some_and(|e| now() >= e);
         let moved = signals.iter().any(|sig| names(&dirs, sig));
-        let paced = signals.iter().any(|sig| names(&pace_dirs, sig));
         let memo = signals.iter().any(|sig| names(&memo_dirs, sig));
-        // The earliest floor among the bursty inputs that moved: one round then reads them all.
-        let floor = [paced.then_some(held.knobs.refresh_s), memo.then(|| memo_floor_s(&held))]
-            .into_iter()
-            .flatten()
-            .reduce(f64::min)
-            .map(|f| held.at + f);
+        // The floor of the one bursty input, a memo, when it moved: one round then reads all that wrote.
+        let floor = memo.then(|| held.at + memo_floor_s(&held));
         if let (Some(floor), false, false) = (floor, moved, timed_out) {
             if now() < floor {
                 pending = Some(pending.map_or(floor, |p| p.min(floor)));
                 continue;
             }
         }
-        if moved || paced || memo || timed_out {
+        if moved || memo || timed_out {
             pending = None;
             let sets = fleetd_infra::dutyio::fold("planner-resident", || {
                 let fresh = shared.round();
-                // A settings change may move the register, the catalog or a plan-pace input to another directory;
+                // A settings change may move the register or the catalog to another directory;
                 // reuse the Settings already loaded by this round instead of re-reading settings.json 3x.
                 watch_sets(&shared.root, &fresh.inputs.settings)
             });
-            (dirs, pace_dirs, memo_dirs) = sets;
+            (dirs, memo_dirs) = sets;
         }
     }
 }
@@ -808,6 +750,43 @@ mod tests {
         }
     }
 
+    // danger: money: a second agent of one paid account is let start past the account's word.
+    #[test]
+    fn a_family_word_takes_off_the_helpers_a_sibling_runs_itself() {
+        let root = root();
+        fs::write(root.join("seats/seat-b.json"), br#"{"family": "flash", "project": "p"}"#).unwrap();
+        put_words(&root, &["flash=6"]);
+        let s = Settings::load(&root).unwrap();
+        let slots = s.path(&root, "planner.slots_dir");
+        fs::create_dir_all(&slots).unwrap();
+        let memo = |seat: &str, at: f64, running: Value| {
+            let doc = json!({"v": 1, "at": at, "seat": seat, "running": running});
+            fs::write(slots.join(format!("stopguard-slots-{seat}.json")), fleetd_infra::json::encode(&doc).unwrap()).unwrap();
+        };
+        memo("seat-b", now(), json!(3));
+        let r = Resident::start(&root);
+        r.count_helpers(Arc::new(|_: &str| Ok(0)));
+        r.refresh();
+        let limit = || r.fact("subagent_cap.limit", &json!("seat-a"), &Value::Null).unwrap().unwrap();
+        assert_eq!(limit()["limit"], json!(3), "{}", limit());
+        assert!(limit()["source"].as_str().unwrap().contains("seat-b=3"), "{}", limit());
+        // A damaged memo must not erase the counts of other seats, nor turn its own count into zero.
+        fs::write(crate::reading::memo_path(&slots, "unrelated"), b"{").unwrap();
+        r.refresh();
+        assert_eq!(limit()["limit"], json!(3), "{}", limit());
+        memo("seat-a", now(), json!(2));
+        fs::write(crate::reading::memo_path(&slots, "seat-b"), b"{").unwrap();
+        r.refresh();
+        assert_eq!(limit()["limit"], json!(2), "{}", limit());
+        assert!(limit()["source"].as_str().unwrap().contains("seat-b unread"));
+        // Counted a while ago and not since: unread, so seat-a keeps the two it runs.
+        memo("seat-b", now() - 3600.0, json!(3));
+        r.refresh();
+        assert_eq!(limit()["limit"], json!(2), "{}", limit());
+        r.stop();
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn the_first_answer_is_held_before_start_returns_and_a_change_moves_it() {
         let root = root();
@@ -853,7 +832,7 @@ mod tests {
         let root = Path::new("/planner");
         let doc = json!({"autoswitch.state_file": "cuts.json"});
         let settings = Settings::from_doc(doc.as_object().unwrap().clone());
-        let (dirs, _, _) = watch_sets(root, &Ok(settings));
+        let (dirs, _) = watch_sets(root, &Ok(settings));
         let changed = |name: &str| Signal::Dir { dir: root.join(".state"), name: Some(name.into()), settled: true };
         assert!(!names(&dirs, &changed("unrelated.json")));
         assert!(names(&dirs, &changed("cuts.json")));
@@ -983,16 +962,15 @@ mod tests {
 
         let at = 1_800_000_010.0;
         // Measure one deduplicated round + watch_sets refresh.
-        let mut pace_state = Pace::default();
         let b0 = rchar();
-        let held = Held::read(&root, at, &mut pace_state, None, None);
-        let (d1, p1, m1) = watch_sets(&root, &held.inputs.settings);
+        let held = Held::read(&root, at, None, None);
+        let (d1, m1) = watch_sets(&root, &held.inputs.settings);
         let delta = rchar().saturating_sub(b0);
 
         // Single pass reads ~60 KiB settings + ~80 KiB even-pace + tiny files (~150 KiB total).
         // Duplicate 4x settings (~240 KiB) + 2x even-pace (~160 KiB) would exceed 400 KiB.
         assert!(delta < 230_000, "deduped round + watch_sets read {delta} B (expected single read < 230 KiB)");
-        assert!(!d1.is_empty() && !p1.is_empty() && !m1.is_empty());
+        assert!(!d1.is_empty() && !m1.is_empty());
 
         // Output matches uncached Inputs::load + Room::load identically.
         let uncached_inputs = Inputs::load(&root, at);
@@ -1189,8 +1167,7 @@ mod tests {
         };
 
         let at = 1_800_000_010.0;
-        let mut pace_state = Pace::default();
-        let held = Held::read(&root, at, &mut pace_state, None, None);
+        let held = Held::read(&root, at, None, None);
         assert_eq!(held.publication_fresh_until, Some(fresh_until), "real even-pace.json must expose Some(fresh_until)");
         assert!(
             held.next_expiry().is_some_and(|exp| exp <= fresh_until),

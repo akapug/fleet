@@ -76,6 +76,21 @@ pub fn disposable_cwd(cwd: &str) -> bool {
     path.is_absolute() && names.windows(DISPOSABLE_TMPDIR.len()).any(|w| w.iter().zip(DISPOSABLE_TMPDIR).all(|(a, b)| *a == b))
 }
 
+/// Append `row` to the estate's ledger, `<global>/.state/friction.jsonl`, under a new id and this second's time: one line in one write, 0600.
+#[cfg(unix)]
+pub fn append(global_dir: &Path, mut row: Value) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let state = global_dir.join(".state");
+    std::fs::create_dir_all(&state)?;
+    row["id"] = crate::crypto::hex_encode(&crate::crypto::random_bytes::<8>()?).into();
+    row["ts"] = crate::time::epoch_ts_f64(crate::time::now_epoch()).into();
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true).mode(0o600);
+    let mut file = crate::fs::open_no_follow(&state.join("friction.jsonl"), &mut options, false)?;
+    file.write_all(format!("{row}\n").as_bytes())
+}
+
 pub fn category(row: &Value, prefix: &str) -> Option<&'static str> {
     let kind = row.get("kind").and_then(Value::as_str);
     if kind == Some(DECLARED) {

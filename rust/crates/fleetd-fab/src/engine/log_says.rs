@@ -3,6 +3,7 @@
 //! And a job that failed because it had no docker reads as its own red.
 
 use fleetd_infra::regex::Regex;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::LazyLock;
@@ -14,6 +15,50 @@ use crate::job_kinds::StepUse;
 pub(super) const LOG_END_BYTES: usize = 65_536;
 
 pub(super) const WIDE_END_BYTES: usize = 1 << 20;
+pub(crate) const RED_TESTS_KEY: &str = "red_tests";
+/// On a finished job whose log ends in `land-tests`' count of red rows: `tests: 1 of 9796 red: NAME`.
+pub(crate) const TESTS_RED_KEY: &str = "tests_red";
+
+pub(crate) fn tests_red(tail: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(tail);
+    let (count, names) = text.lines().rev().find_map(|l| l.strip_prefix("land-tests: ")?.split_once(" failed: "))?;
+    count.split_once(" of ").filter(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<u64>().is_ok())?;
+    Some(format!("tests: {count} red: {}", names.trim_end()))
+}
+
+/// On a finished failed Clippy job: warning spans when no `error[E....]` occurred (empty array when
+/// compiler errors were present or no warning spans existed; absent for non-JSON-compiler logs).
+pub(crate) const CLIPPY_WARNINGS_KEY: &str = "clippy_warnings";
+/// Maximum red test entries stored per job so compact job docs remain bounded.
+pub(crate) const MAX_RED_TESTS: usize = 64;
+/// Maximum Clippy warning entries stored per job so compact job docs remain bounded.
+const MAX_CLIPPY_WARNINGS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClippyWarning {
+    pub(crate) file: String,
+    pub(crate) line: u64,
+    pub(crate) code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "runner", rename_all = "lowercase")]
+pub(crate) enum RedTest {
+    Cargo {
+        #[serde(rename = "crate", skip_serializing_if = "Option::is_none")]
+        crate_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        suite: Option<String>,
+        test: String,
+    },
+    Go {
+        #[serde(skip_serializing_if = "String::is_empty", default)]
+        package: String,
+        test: String,
+    },
+}
 
 pub(crate) fn read_log_tail(path: &str, max_bytes: usize) -> Vec<u8> {
     // fail-open-allow: reading own attempt log tail to inspect for ENOSPC/SIGBUS or a red under exit 0
@@ -31,8 +76,13 @@ pub(super) struct EndLog {
     pub(super) wide: Vec<u8>,
     pub(super) lacks_tool: bool,
     pub(super) lacks_tool_move: bool,
+    pub(super) cut_at_wall: bool,
     pub(super) box_refused: bool,
-    pub(super) only_red: Option<String>,
+    /// Of a run of a part: the job that answered the rest (crate::reds_first).
+    pub(super) again_of: Option<String>,
+    pub(super) red_tests: Vec<RedTest>,
+    pub(super) tests_red: Option<String>,
+    pub(super) clippy_warnings: Option<Vec<ClippyWarning>>,
     pub(super) disk_full_hit: Option<String>,
     pub(super) full_disk_end: Option<String>,
     pub(super) reason: Option<String>,
@@ -40,6 +90,7 @@ pub(super) struct EndLog {
     pub(super) zero_tests_fail: bool,
     pub(super) test_summary: Option<String>,
     pub(super) tests_ran: Option<usize>,
+    pub(super) wall_word: Option<String>,
 }
 
 impl EndLog {
@@ -47,27 +98,63 @@ impl EndLog {
     pub(super) fn inspect<E>(run_result: &Result<ExecutionOutput, E>, filters: &[Vec<String>]) -> Self {
         let Ok(o) = run_result else { return Self::default() };
         let wide = read_log_tail(&o.log_path, WIDE_END_BYTES);
-        if o.cancelled || o.overrun { return Self { wide, ..Self::default() }; }
+        if o.cancelled || o.overrun {
+            let wall_word = o.overrun.then(|| wall_cut_word(&wide)).flatten();
+            return Self { wide, wall_word, ..Self::default() };
+        }
         let wide_cut = wide.len() == WIDE_END_BYTES;
         let buf = &wide[wide.len().saturating_sub(LOG_END_BYTES)..];
-        let only_red = crate::reds_first::only_red(buf);
+        let again_of = crate::reds_first::again_of(buf);
         let summary = test_summary(&wide, wide_cut);
         let (test_summary, tests_ran) = match summary {
             Some(s) => (Some(s.line), Some(s.ran)),
             None => (None, None),
         };
-        let (lacks_tool, lacks_tool_move, disk_full_hit, full_disk_end, reason, failed, zero_tests_fail) = if o.exit_code != 0 {
+        let (lacks_tool, lacks_tool_move, cut_at_wall, disk_full_hit, full_disk_end, reason, failed, zero_tests_fail) = if o.exit_code != 0 {
             let move_ok = matches!(o.exit_code, 126 | 127) && missing_tool_in_log(buf);
-            (no_tool(o.exit_code, buf), move_ok, disk_full_line(buf), full_disk_end(buf), no_docker(buf).or_else(|| no_namespace(buf)).or_else(|| no_kvm(buf)), false, false)
+            // `timeout`'s own 124, with no word of whose timeout it was: the job's command ran past a bound it named.
+            let cut = o.exit_code == 124 && !cut_named_in_log(buf);
+            (no_tool(o.exit_code, buf), move_ok, cut, disk_full_line(buf), full_disk_end(buf), no_docker(buf).or_else(|| no_namespace(buf)).or_else(|| no_kvm(buf)), false, false)
         } else {
-            match with_empty_filter(log_says(&wide, wide_cut), &wide, wide_cut, filters) {
-                Some(ls) => (false, false, None, None, Some(ls.reason), ls.failed, ls.zero_tests_fail),
-                None => (false, false, None, None, None, false, false),
+            // A part of a whole ask may hold a changed module that has no test of its own.
+            match with_empty_filter(log_says(&wide, wide_cut), &wide, wide_cut, filters).filter(|ls| ls.failed || again_of.is_none()) {
+                Some(ls) => (false, false, false, None, None, Some(ls.reason), ls.failed, ls.zero_tests_fail),
+                None => (false, false, false, None, None, None, false, false),
             }
         };
         let box_refused = o.exit_code == 97 && box_refused(buf);
-        Self { wide, lacks_tool, lacks_tool_move, box_refused, only_red, disk_full_hit, full_disk_end, reason, failed, zero_tests_fail, test_summary, tests_ran }
+        let (red_tests, clippy_warnings) = if o.exit_code != 0 || failed {
+            (extract_red_tests(&wide, wide_cut), extract_clippy_warnings(&wide, wide_cut))
+        } else {
+            (Vec::new(), None)
+        };
+        let tests_red = tests_red(&wide);
+        Self { tests_red, wide, lacks_tool, lacks_tool_move, cut_at_wall, box_refused, again_of, red_tests, clippy_warnings, disk_full_hit, full_disk_end, reason, failed, zero_tests_fail, test_summary, tests_ran, wall_word: None }
     }
+}
+
+/// This is no verdict. The wall cut the run, so `test_summary` stays None beside it (inspect above); what it says is how
+/// much of the work was done before the wall, not what the tests came to.
+pub(super) fn wall_cut_word(wide: &[u8]) -> Option<String> {
+    static COLOUR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap());
+    // One line a runner closed with an outcome: libtest's `test <name> ... ok`, and `go test -v`'s `--- PASS: TestX`.
+    // A test still running at the wall has no such line and is not counted.
+    static OUTCOME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^test \S+ \.\.\. (?:ok|FAILED|ignored)\b|^--- (?:PASS|FAIL): ").unwrap());
+    let lossy = String::from_utf8_lossy(wide);
+    let text = COLOUR.replace_all(&lossy, "");
+    let ran = text.lines().filter(|l| OUTCOME.is_match(l.trim_end())).count();
+    // Part of the log was not read: the count is a floor, as `test_summary` says of a cut log.
+    let floor = if wide.len() == WIDE_END_BYTES { "at least " } else { "" };
+    (ran > 0).then(|| format!("{floor}{} had finished before", plural(ran, "test", "tests")))
+}
+
+/// Whether the log names whose timeout cut the run (a `timeout:` line, or a runner's own wall word), so 124 is the job's
+/// own verdict and not a box that was slow under it.
+fn cut_named_in_log(tail: &[u8]) -> bool {
+    static CUT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)timeout: (?:sending|the command)|wall exceeded|exceeded its \d+ ?s wall|timed out after").unwrap()
+    });
+    CUT.is_match(&String::from_utf8_lossy(tail))
 }
 
 /// `job.get` carries it as the job's reason and `job.wait` prints it on one line.
@@ -112,14 +199,17 @@ pub(super) fn no_tool(exit: i32, tail: &[u8]) -> bool {
     matches!(exit, 126 | 127) || LOST.is_match(&String::from_utf8_lossy(tail))
 }
 
+/// The words of [no_docker].
+pub(super) const ASK_DOCKER: &str = "its log says docker could not be reached: a job has the node's docker only when it asks. To ask, add --docker to the fab command (it needs the right job.docker)";
+
 /// What to do, when `tail` holds a line of a docker client that found no docker. For a failed job that ran without the
 /// node's socket (`fab.docker_requires_ask`): one that had it failed on something else.
 pub(super) fn no_docker(tail: &[u8]) -> Option<String> {
     static LOST: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)cannot connect to the docker daemon|failed to connect to the docker api|docker\.sock\b.*(?:no such file|enoent|could not connect)|\bdocker: (?:command )?not found").unwrap()
+        // A docker client's own words: a job that only lists or names docker.sock has not tried to reach a server.
+        Regex::new(r"(?i)cannot connect to the docker daemon|failed to connect to the docker api|permission denied.*docker\.sock|\bdocker: (?:command )?not found").unwrap()
     });
-    LOST.is_match(&String::from_utf8_lossy(tail))
-        .then(|| "its log says docker could not be reached: a job has the node's docker only when it asks. To ask, add --docker to the fab command (it needs the right job.docker)".to_owned())
+    LOST.is_match(&String::from_utf8_lossy(tail)).then(|| ASK_DOCKER.to_owned())
 }
 
 /// What to do, when `tail` holds a line of a browser, bwrap or unshare that may not make a namespace inside the job's sandbox.
@@ -147,6 +237,12 @@ pub(super) struct TestSummary {
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
+
+/// The program a trimmed `Running ... (<exe>)` line names: what one `test result:` line counts. Empty for `Doc-tests` and
+/// for a `Running` line of no other form.
+fn cargo_program(trimmed: &str) -> String {
+    trimmed.strip_prefix("Running ").and_then(|rest| rest.rsplit_once(" (")).map(|(_, exe)| exe.trim_end_matches(')').to_owned()).unwrap_or_default()
 }
 
 /// Extract the Cargo crate (or fallback target) name from a trimmed `Running ... (<exe>)` or `Doc-tests <crate>` line.
@@ -183,6 +279,340 @@ fn cargo_crate_name(trimmed: &str) -> Option<String> {
     (!stripped.is_empty()).then(|| stripped.to_owned())
 }
 
+fn cargo_target_from_running(trimmed: &str) -> Option<String> {
+    if trimmed.starts_with("Doc-tests ") {
+        return Some("--doc".to_owned());
+    }
+    let after_running = trimmed.strip_prefix("Running ")?;
+    let (src_part, _) = after_running.rsplit_once(" (")?;
+    let src = src_part.rsplit(' ').next().unwrap_or(src_part);
+    if src == "src/lib.rs" || src.ends_with("/src/lib.rs") {
+        return Some("--lib".to_owned());
+    }
+    for (marker, flag) in [
+        ("src/bin/", "--bin"),
+        ("/src/bin/", "--bin"),
+        ("tests/", "--test"),
+        ("/tests/", "--test"),
+        ("benches/", "--bench"),
+        ("/benches/", "--bench"),
+        ("examples/", "--example"),
+        ("/examples/", "--example"),
+    ] {
+        let rest = if marker.starts_with('/') {
+            src.rsplit_once(marker).map(|(_, r)| r)
+        } else {
+            src.strip_prefix(marker)
+        };
+        if let Some(stem) = rest.and_then(|r| r.strip_suffix(".rs")).filter(|s| !s.is_empty() && !s.contains('/')) {
+            return Some(format!("{flag} {stem}"));
+        }
+    }
+    None
+}
+
+fn target_suite_name(crate_name: Option<&str>, target: Option<&str>) -> Option<String> {
+    match target? {
+        "--lib" | "--doc" => crate_name.map(|c| c.replace('-', "_")),
+        t => ["--test ", "--bin ", "--bench ", "--example "]
+            .iter()
+            .find_map(|p| t.strip_prefix(p))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    }
+}
+
+fn parse_cargo_rerun_hint(hint: &str) -> (Option<String>, Option<String>) {
+    let words: Vec<&str> = hint.split_whitespace().collect();
+    let (crate_name, rest) = match words.as_slice() {
+        ["-p", pkg, rest @ ..] => (Some((*pkg).to_owned()), rest),
+        all => (None, all),
+    };
+    let target = match rest {
+        ["--lib"] => Some("--lib".to_owned()),
+        ["--doc"] => Some("--doc".to_owned()),
+        [flag @ ("--test" | "--bin" | "--bench" | "--example"), name] => Some(format!("{flag} {name}")),
+        _ => None,
+    };
+    (crate_name, target)
+}
+
+fn is_plain_test_id(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:./-".contains(&b))
+}
+
+/// Extracts failed Cargo and Go test names from a finished job's log (up to `MAX_RED_TESTS`).
+/// Ignores nested
+/// child `cargo test` output inside `---- <test> stdout ----`, and collapses Go parent containers
+/// (`TestSuites`, `TestParent`) to their failing leaf subtests.
+pub(crate) fn extract_red_tests(tail: &[u8], cut: bool) -> Vec<RedTest> {
+    static COLOUR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap());
+    static CARGO_FAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^test ([^ ]+) (?:- should panic )?\.\.\. FAILED$").unwrap());
+    static CARGO_TERSE_FAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^([^ ]+) --- FAILED$").unwrap());
+    static CARGO_RESULT_FAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^test result: FAILED\. [0-9]+ passed; ([0-9]+) failed").unwrap());
+    static CARGO_RERUN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^error: test failed, to rerun pass `([^`]+)`$").unwrap());
+    static GO_FAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*--- FAIL: ([^\s]+)(?: \([0-9.]+s\))?$").unwrap());
+    static GO_PKG_FAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^FAIL\t([^\t]+)\t").unwrap());
+    static GO_PKG_OK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ok  ?\t[^\t]+\t").unwrap());
+
+    let text = String::from_utf8_lossy(tail);
+    let text = COLOUR.replace_all(&text, "");
+    let mut out: Vec<RedTest> = Vec::new();
+    let push_unique = |out: &mut Vec<RedTest>, item: RedTest| {
+        if out.len() < MAX_RED_TESTS && !out.contains(&item) {
+            out.push(item);
+        }
+    };
+    let flush_cargo = |out: &mut Vec<RedTest>,
+                       pending: &mut Option<(Option<String>, Option<String>, Vec<String>)>,
+                       hint_crate: Option<String>,
+                       hint_target: Option<String>| {
+        let Some((ic, it, tests)) = pending.take() else { return };
+        let crate_name = hint_crate.or(ic);
+        let target = hint_target.or(it);
+        let suite = target_suite_name(crate_name.as_deref(), target.as_deref());
+        for test in tests {
+            push_unique(
+                out,
+                RedTest::Cargo {
+                    crate_name: crate_name.clone(),
+                    target: target.clone(),
+                    suite: suite.clone(),
+                    test,
+                },
+            );
+        }
+    };
+    let flush_go = |out: &mut Vec<RedTest>, go_pending: &mut Vec<String>, package: String| {
+        if go_pending.is_empty() {
+            return;
+        }
+        let snapshot = std::mem::take(go_pending);
+        for test in &snapshot {
+            let prefix = format!("{test}/");
+            if snapshot.iter().any(|other| other.starts_with(&prefix)) {
+                continue;
+            }
+            push_unique(
+                out,
+                RedTest::Go {
+                    package: package.clone(),
+                    test: test.clone(),
+                },
+            );
+        }
+    };
+
+    let mut inferred_crate: Option<String> = None;
+    let mut inferred_target: Option<String> = None;
+    let mut seen_failed: Vec<String> = Vec::new();
+    let mut listed_failed: Vec<String> = Vec::new();
+    let mut pending_test: Option<String> = None;
+    let mut in_stdout = false;
+    let mut listing = false;
+    let mut pending_target_reds: Option<(Option<String>, Option<String>, Vec<String>)> = None;
+    let mut go_pending: Vec<String> = Vec::new();
+
+    for raw in text.lines().skip(usize::from(cut)) {
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if let Some(crate_name) = cargo_crate_name(trimmed) {
+            flush_cargo(&mut out, &mut pending_target_reds, None, None);
+            inferred_crate = Some(crate_name);
+            inferred_target = cargo_target_from_running(trimmed);
+            seen_failed.clear();
+            listed_failed.clear();
+            pending_test = None;
+            in_stdout = false;
+            listing = false;
+            continue;
+        }
+        if line.starts_with("---- ") && line.ends_with(" stdout ----") {
+            in_stdout = true;
+            listing = false;
+            continue;
+        }
+        if line == "failures:" {
+            listing = true;
+            listed_failed.clear();
+            continue;
+        }
+        if listing {
+            if let Some(rest) = line.strip_prefix("    ") {
+                if !rest.is_empty() && !rest.contains(' ') && is_plain_test_id(rest) {
+                    if !in_stdout || seen_failed.is_empty() || seen_failed.iter().any(|s| s == rest) {
+                        in_stdout = false;
+                        if !listed_failed.iter().any(|s| s == rest) {
+                            listed_failed.push(rest.to_owned());
+                        }
+                    }
+                    continue;
+                }
+            }
+            if !line.is_empty() {
+                listing = false;
+            }
+        }
+        if !in_stdout {
+            if let Some(c) = CARGO_FAIL.captures(line).or_else(|| CARGO_TERSE_FAIL.captures(line)) {
+                let name = &c[1];
+                if is_plain_test_id(name) && !seen_failed.iter().any(|s| s == name) {
+                    seen_failed.push(name.to_owned());
+                }
+                pending_test = None;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("test ").and_then(|s| s.strip_suffix(" ...")) {
+                if !rest.contains(' ') && is_plain_test_id(rest) {
+                    pending_test = Some(rest.to_owned());
+                    continue;
+                }
+            }
+            if line == "ok" {
+                pending_test = None;
+                continue;
+            }
+            if line == "FAILED" {
+                if let Some(name) = pending_test.take() {
+                    if !seen_failed.iter().any(|s| s == &name) {
+                        seen_failed.push(name);
+                    }
+                }
+                continue;
+            }
+            if let Some(c) = CARGO_RESULT_FAIL.captures(line) {
+                let failed_count: usize = c[1].parse().unwrap_or(0);
+                flush_cargo(&mut out, &mut pending_target_reds, None, None);
+                let chosen = if !listed_failed.is_empty() && listed_failed.len() == failed_count {
+                    std::mem::take(&mut listed_failed)
+                } else if !seen_failed.is_empty() && seen_failed.len() == failed_count {
+                    std::mem::take(&mut seen_failed)
+                } else if !listed_failed.is_empty() {
+                    std::mem::take(&mut listed_failed)
+                } else {
+                    std::mem::take(&mut seen_failed)
+                };
+                if !chosen.is_empty() {
+                    pending_target_reds = Some((inferred_crate.clone(), inferred_target.clone(), chosen));
+                }
+                seen_failed.clear();
+                listed_failed.clear();
+                listing = false;
+                pending_test = None;
+                continue;
+            }
+            if let Some(c) = CARGO_RERUN.captures(line) {
+                let (hc, ht) = parse_cargo_rerun_hint(&c[1]);
+                flush_cargo(&mut out, &mut pending_target_reds, hc, ht);
+                continue;
+            }
+            if let Some(c) = GO_FAIL.captures(line) {
+                let name = &c[1];
+                if is_plain_test_id(name) && !go_pending.iter().any(|s| s == name) {
+                    go_pending.push(name.to_owned());
+                }
+                continue;
+            }
+            if GO_PKG_OK.is_match(line) {
+                go_pending.clear();
+                continue;
+            }
+            if let Some(c) = GO_PKG_FAIL.captures(line) {
+                flush_go(&mut out, &mut go_pending, c[1].trim().to_owned());
+                continue;
+            }
+        }
+    }
+    flush_cargo(&mut out, &mut pending_target_reds, None, None);
+    flush_go(&mut out, &mut go_pending, String::new());
+    out
+}
+
+fn is_rustc_error_code(code: &str) -> bool {
+    code.len() == 5 && code.starts_with('E') && code[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Extracts Cargo `--message-format=json` Clippy/lint warning spans from a failed job's log.
+/// Returns `None` when the log holds no `compiler-message` JSON lines; returns `Some(vec![])` when
+/// any compiler error (`error[E....]` or uncoded primary-span error) is present; otherwise returns
+/// up to `MAX_CLIPPY_WARNINGS` unique `(file, line, code)` entries.
+pub(crate) fn extract_clippy_warnings(tail: &[u8], cut: bool) -> Option<Vec<ClippyWarning>> {
+    let text = String::from_utf8_lossy(tail);
+    let mut saw_compiler_msg = false;
+    let mut has_compile_err = false;
+    let mut out: Vec<ClippyWarning> = Vec::new();
+    for raw in text.lines().skip(usize::from(cut)) {
+        let line = raw.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-message") {
+            continue;
+        }
+        saw_compiler_msg = true;
+        let msg = &v["message"];
+        let level = msg.get("level").and_then(serde_json::Value::as_str).unwrap_or("");
+        let code = msg
+            .get("code")
+            .and_then(|c| c.get("code"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        let rendered = msg.get("rendered").and_then(serde_json::Value::as_str).unwrap_or("");
+        let primary_spans: Vec<(&str, u64)> = msg
+            .get("spans")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|s| s.get("is_primary").and_then(serde_json::Value::as_bool) == Some(true))
+            .filter_map(|s| {
+                let file = s.get("file_name").and_then(serde_json::Value::as_str).filter(|f| !f.is_empty())?;
+                let ln = s.get("line_start").and_then(serde_json::Value::as_u64).filter(|&n| n > 0)?;
+                Some((file, ln))
+            })
+            .collect();
+        if code.is_some_and(is_rustc_error_code)
+            || rendered.contains("error[E")
+            || ((level == "error" || level.starts_with("error:")) && code.is_none() && !primary_spans.is_empty())
+        {
+            has_compile_err = true;
+            continue;
+        }
+        if !(level == "warning" || level == "error" || level.starts_with("error:")) {
+            continue;
+        }
+        let Some(lint) = code else { continue };
+        for (file, line_no) in primary_spans {
+            let item = ClippyWarning {
+                file: file.to_owned(),
+                line: line_no,
+                code: lint.to_owned(),
+            };
+            if out.len() < MAX_CLIPPY_WARNINGS && !out.contains(&item) {
+                out.push(item);
+            }
+        }
+    }
+    if !saw_compiler_msg {
+        return None;
+    }
+    if has_compile_err {
+        return Some(Vec::new());
+    }
+    Some(out)
+}
+
 /// Merge a crate count into an insertion-ordered list, collapsing Cargo's `foo_bar` (lib/doc-tests) into `foo-bar`.
 fn add_unit_count(units: &mut Vec<(String, usize)>, name: String, count: usize) {
     if let Some((_, n)) = units.iter_mut().find(|(k, _)| *k == name) {
@@ -207,7 +637,15 @@ fn add_unit_count(units: &mut Vec<(String, usize)>, name: String, count: usize) 
     units.push((name, count));
 }
 
-fn format_unit_summary(units: &[(String, usize)], unnamed_ran: usize, total_ran: usize, unit_one: &str, unit_many: &str) -> String {
+/// How many tests a run held: those it ran and those its filter left out (`with_empty_filter` reads the same line).
+fn ran_word(ran: usize, of: Option<usize>, unit_many: &str) -> String {
+    match of.filter(|&all| all > ran) {
+        Some(all) => format!("{ran} of {all} {unit_many}"),
+        None => plural(ran, "test", unit_many),
+    }
+}
+
+fn format_unit_summary(units: &[(String, usize)], unnamed_ran: usize, total_ran: usize, unit_one: &str, unit_many: &str, of: Option<usize>) -> String {
     let nonzero: Vec<&(String, usize)> = units.iter().filter(|(_, n)| *n > 0).collect();
     let zero_count = units.iter().filter(|(_, n)| *n == 0).count();
     if nonzero.is_empty() && unnamed_ran == 0 {
@@ -218,7 +656,7 @@ fn format_unit_summary(units: &[(String, usize)], unnamed_ran: usize, total_ran:
         };
     }
     let mut out = if unnamed_ran > 0 {
-        let mut s = plural(total_ran, "test", "tests");
+        let mut s = ran_word(total_ran, of, "tests");
         if !nonzero.is_empty() && nonzero.len() <= 4 {
             let parts: Vec<String> = nonzero.iter().map(|(c, n)| format!("{n} in {c}")).collect();
             s.push_str(&format!(" ({})", parts.join(", ")));
@@ -228,14 +666,14 @@ fn format_unit_summary(units: &[(String, usize)], unnamed_ran: usize, total_ran:
         let mut parts = Vec::with_capacity(nonzero.len());
         for (i, (c, n)) in nonzero.iter().enumerate() {
             if i == 0 {
-                parts.push(format!("{} in {c}", plural(*n, "test", "tests")));
+                parts.push(format!("{} in {c}", ran_word(*n, of, "tests")));
             } else {
                 parts.push(format!("{n} in {c}"));
             }
         }
         parts.join(", ")
     } else {
-        format!("{} across {}", plural(total_ran, "test", "tests"), plural(nonzero.len(), unit_one, unit_many))
+        format!("{} across {}", ran_word(total_ran, of, "tests"), plural(nonzero.len(), unit_one, unit_many))
     };
     if zero_count > 0 {
         out.push_str(&format!("; 0 in {}", plural(zero_count, unit_one, unit_many)));
@@ -260,16 +698,26 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
     let mut programs: Vec<(Option<String>, Option<usize>)> = if cut { vec![(None, None)] } else { Vec::new() };
     let mut current: Option<usize> = cut.then_some(0);
     let mut cargo_failed = 0usize;
+    static ENDED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^test result: \w+\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; ([0-9]+) measured; ([0-9]+) filtered out").unwrap());
+    let mut exe = String::new();
+    let mut held_by_program: BTreeMap<String, usize> = BTreeMap::new();
 
     let mut go_pkgs: Vec<(String, usize)> = Vec::new();
     let (mut go_ran, mut go_failed, mut go_pending_ran, mut go_nonverbose_ok, mut saw_go) = (0usize, 0usize, 0usize, 0usize, false);
+    let part = text.lines().any(|l| l.starts_with(crate::reds_first::AGAIN_LINE));
 
     for raw in text.lines().skip(usize::from(cut)) {
         let line = raw.trim_end();
         let trimmed = line.trim_start();
+        if let Some(c) = ENDED.captures(line) {
+            let held: usize = (1..=5).filter_map(|i| c.get(i)).filter_map(|m| m.as_str().parse::<usize>().ok()).sum();
+            held_by_program.insert(exe.clone(), held);
+        }
         if let Some(crate_name) = cargo_crate_name(trimmed) {
             current = Some(programs.len());
             programs.push((Some(crate_name), None));
+            exe = cargo_program(trimmed);
             continue;
         }
         if let Some(c) = CARGO.captures(line) {
@@ -333,13 +781,15 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
     // Another runner `test_summary` does not count (unittest, pytest, node --test, cargo bench) ran tests beside a 0 here.
     if total_ran == 0 && other_tests_ran(text) { return None; }
     let total_failed = cargo_failed + go_failed;
+    let (of, tail) = if part && saw_cargo && !saw_go { (Some(held_by_program.values().sum()), format!(", those of what you changed; all: {}", crate::reds_first::WHOLE)) } else { (None, String::new()) };
     let mut line = if saw_cargo && !saw_go {
-        format_unit_summary(&cargo_crates, unnamed_cargo_ran, cargo_ran, "crate", "crates")
+        format_unit_summary(&cargo_crates, unnamed_cargo_ran, cargo_ran, "crate", "crates", of)
     } else if saw_go && !saw_cargo {
-        format_unit_summary(&go_pkgs, go_pending_ran, go_ran, "package", "packages")
+        format_unit_summary(&go_pkgs, go_pending_ran, go_ran, "package", "packages", None)
     } else {
         plural(total_ran, "test", "tests")
     };
+    line.push_str(&tail);
     // Part of the log was not read: the count is a floor, and no crate can be said to have run 0.
     if cut {
         line = format!("at least {}", plural(total_ran, "test", "tests"));
@@ -531,8 +981,6 @@ pub(super) fn with_empty_filter(said: Option<LogSays>, read: &[u8], cut: bool, f
     }
     // A build or a check ends on a Finished line too, and runs no test program.
     calls.retain(|call| !call.is_empty());
-    // The red tests of the lane's last run go first, each in a cargo test of their own (failure_debug.sh).
-    if text.contains("[fab.test.reds_first] first ") { calls.drain(..calls.len().saturating_sub(filters.len())); }
     if calls.len() != filters.len() {
         return said.or_else(|| (cut && calls.len() < filters.len()).then(|| LogSays {
             reason: "the log's start was not read: whether each cargo test's filter matched a test cannot be told".into(),
@@ -596,7 +1044,7 @@ pub(super) fn cargo_phases(tail: &[u8]) -> Vec<StepUse> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cargo_phases, log_says, test_summary};
+    use super::{cargo_phases, log_says, test_summary, tests_red};
 
     #[test]
     fn a_cargo_tests_log_says_how_long_it_compiled_and_how_long_it_tested() {
@@ -666,6 +1114,13 @@ mod tests {
     }
 
     #[test]
+    fn rows_that_are_red_in_a_job_that_ends_0_are_said() {
+        let log = b"| test result: FAILED\nland-tests: 1 of 9796 failed: a/b/c::d\nfabd-node: warm target slot 4 swept\n";
+        assert_eq!(tests_red(log).as_deref(), Some("tests: 1 of 9796 red: a/b/c::d"));
+        assert_eq!(tests_red(b"land-tests: all 9796 passed\n"), None);
+    }
+
+    #[test]
     fn test_summary_names_crates_and_zero_test_runs() {
         let mut ws = String::new();
         for c in ["fleetd-actuators", "fleetd-bones", "fleetd-chat", "fleetd-planner"] {
@@ -690,6 +1145,49 @@ mod tests {
         );
         let got = test_summary(merged.as_bytes(), false).expect("merged crate");
         assert_eq!((got.ran, got.line.as_str()), (3, "3 tests in fleetd-fab"));
+
+        let part = format!(
+            concat!(
+                "    Finished `test` profile [unoptimized] target(s) in 1m 06s\n",
+                "     Running unittests src/lib.rs (/tmp/fab-sccache/target/debug/build/fleetd-tasks/30a0cedb9f1b7079/out/fleetd_tasks-30a0cedb9f1b7079)\n",
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 542 filtered out; finished in 0.57s\n",
+                "    Finished `test` profile [unoptimized] target(s) in 0.11s\n",
+                "     Running unittests src/lib.rs (/tmp/fab-sccache/target/debug/build/fleetd-tasks/30a0cedb9f1b7079/out/fleetd_tasks-30a0cedb9f1b7079)\n",
+                "running 12 tests\n",
+                "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 531 filtered out; finished in 0.72s\n{}\n",
+            ),
+            crate::reds_first::AGAIN_LINE,
+        );
+        let got = test_summary(part.as_bytes(), false).expect("part summary");
+        assert_eq!((got.ran, got.line.as_str()), (13, "13 of 543 tests in fleetd-tasks, those of what you changed; all: FAB_WHOLE=1"));
+        // A whole ask again says only what ran: no log line begins with AGAIN_LINE.
+        let whole = part.replace(crate::reds_first::AGAIN_LINE, "");
+        assert_eq!(test_summary(whole.as_bytes(), false).expect("whole summary").line, "13 tests in fleetd-tasks");
+        // A part runs one command per target (reds_first::Again::part), so it can hold a program other than the last one's:
+        // `--lib` holds 543 and `--test suite` holds 783, and both are of the ask.
+        let two = format!(
+            concat!(
+                "    Finished `test` profile [unoptimized] target(s) in 1m 06s\n",
+                "     Running unittests src/lib.rs (/tmp/fab-sccache/target/debug/build/fleetd-tasks/30a0cedb9f1b7079/out/fleetd_tasks-30a0cedb9f1b7079)\n{}\n",
+                "    Finished `test` profile [unoptimized] target(s) in 0.11s\n",
+                "     Running tests/suite.rs (/tmp/fab-sccache/target/debug/build/fleetd-tasks/30a0cedb9f1b7079/out/suite-30a0cedb9f1b7079)\n{}\n{}\n",
+            ),
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 542 filtered out; finished in 0.57s",
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 782 filtered out; finished in 0.72s",
+            crate::reds_first::AGAIN_LINE,
+        );
+        assert_eq!(test_summary(two.as_bytes(), false).expect("two programs").line, "2 of 1326 tests in fleetd-tasks, those of what you changed; all: FAB_WHOLE=1");
+        let child = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 339 filtered out; finished in 0.00s\n";
+        let under = format!(
+            concat!(
+                "     Running unittests src/lib.rs (/tmp/fab-sccache/target/debug/build/fleetd-infra/665f98adaee62710/out/fleetd_infra-665f98adaee62710)\n{}\n{}\n{}\n",
+            ),
+            child,
+            child,
+            "test result: ok. 331 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 33.82s",
+        );
+        let under = format!("{under}{}\n", crate::reds_first::AGAIN_LINE);
+        assert_eq!(test_summary(under.as_bytes(), false).expect("child under a program").line, "331 tests in fleetd-infra, those of what you changed; all: FAB_WHOLE=1");
 
         // 0 tests in a single named crate vs across multiple crates.
         let zero_one = "     Running tests/suite.rs (/tmp/fab-sccache/target/debug/build/fleetd-planner/bff653d0ed2ff95b/out/suite-bff653d0ed2ff95b)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 783 filtered out; finished in 0.00s\n";
@@ -772,8 +1270,6 @@ mod tests {
         }
         let cut = said(&format!("cut line\n{found}"), true, &["gone", "here"]).expect("a cut log says so");
         assert!(cut.reason.contains("cannot be told") && !cut.zero_tests_fail, "{cut:?}");
-        let reds = format!("[fab.test.reds_first] first the tests that were red\n{found}{empty}");
-        assert!(said(&reds, false, &["gone"]).is_some_and(|l| l.reason.starts_with("no test ran in a, a-suite for gone ")), "{reds}");
     }
 
     #[test]
@@ -804,5 +1300,26 @@ mod tests {
         assert!(super::missing_tool_in_log(b"sh: 1: cargo: not found\n"));
         assert!(super::missing_tool_in_log(b"bash: ./bin: Permission denied\n"));
         assert!(!super::missing_tool_in_log(b"custom assertion failed with status 127\n"));
+        // >12 failing Cargo tests (ignoring nested stdout failure) and Go tests (collapsing TestSuites container to leaf subtests).
+        let mut clog = String::from("     Running tests/suite.rs (/tmp/t/build/fleetd-fab/0123456789abcdef/out/suite-0123456789abcdef)\nrunning 20 tests\n");
+        for i in 1..=15 { clog.push_str(&format!("test m::t{i:02} ... FAILED\n")); }
+        clog.push_str("\nfailures:\n\n---- m::t01 stdout ----\ntest fake_inner ... FAILED\n\nfailures:\n    fake_inner\n\ntest result: FAILED. 0 passed; 1 failed\nerror: test failed, to rerun pass `-p inner --lib`\n\nfailures:\n");
+        for i in 1..=15 { clog.push_str(&format!("    m::t{i:02}\n")); }
+        clog.push_str("\ntest result: FAILED. 5 passed; 15 failed; 0 ignored\n\nerror: test failed, to rerun pass `-p fleetd-fab --test suite`\n");
+        let got = super::extract_red_tests(clog.as_bytes(), false);
+        assert_eq!(got.len(), 15);
+        assert_eq!(got[0], super::RedTest::Cargo { crate_name: Some("fleetd-fab".into()), target: Some("--test suite".into()), suite: Some("suite".into()), test: "m::t01".into() });
+        assert!(!got.iter().any(|r| matches!(r, super::RedTest::Cargo { test, .. } if test == "fake_inner")));
+        let glog = "--- FAIL: TestA (0.01s)\nFAIL\nFAIL\tfleet/checks\t0.02s\n--- FAIL: TestSuites (1.2s)\n    --- FAIL: TestSuites/scripts/a (0.4s)\n    --- FAIL: TestSuites/scripts/b (0.5s)\nFAIL\nFAIL\tfleet/go/suites\t1.2s\n";
+        assert_eq!(super::extract_red_tests(glog.as_bytes(), false), vec![
+            super::RedTest::Go { package: "fleet/checks".into(), test: "TestA".into() },
+            super::RedTest::Go { package: "fleet/go/suites".into(), test: "TestSuites/scripts/a".into() },
+            super::RedTest::Go { package: "fleet/go/suites".into(), test: "TestSuites/scripts/b".into() },
+        ]);
+        // Clippy warning extraction: denied clippy lint captured; error[E....] suppresses warnings to empty vec.
+        let warn_msg = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"clippy::unnecessary_to_owned"},"spans":[{"file_name":"crates/fleetd-fab/src/server.rs","line_start":42,"is_primary":true}]}}"#;
+        let err_msg = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0716"},"spans":[{"file_name":"crates/fleetd-fab/src/server.rs","line_start":43,"is_primary":true}]}}"#;
+        assert_eq!(super::extract_clippy_warnings(warn_msg.as_bytes(), false), Some(vec![super::ClippyWarning { file: "crates/fleetd-fab/src/server.rs".into(), line: 42, code: "clippy::unnecessary_to_owned".into() }]));
+        assert_eq!(super::extract_clippy_warnings(format!("{warn_msg}\n{err_msg}").as_bytes(), false), Some(vec![]));
     }
 }

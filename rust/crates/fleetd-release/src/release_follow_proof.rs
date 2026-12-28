@@ -5,15 +5,10 @@
 //! release.follow.release_proof_per_day starts in 24 h; 0 turns it off.
 //!
 //! The unit appends one row to the record when the job ends: {release, at, exit, job, end}, end being "pass", "red" (the
-//! release's own run judged it, or the checks leg did) or "none" (nothing judged it: a refused launch, a lost job, a
-//! set-up fault, a red of the reference). The last STARTED release is judged whatever is live by then. A red is paged
-//! once. A run that left no verdict (no row and no unit, or "none") is started once more, then paged as "no result". A
-//! release the daily limit passes over gets one row, end "passed_over".
-//!
-//! The same job also runs the whole checks suite over the release's own tree, `checks/run --base` the release
-//! proved before it (proved_before: the newest pass-or-red row of the record for another release whose checks leg
-//! did not go red; none on the first proof, and the leg is skipped): main's own check keeps a clock now that the
-//! lander is gone. A checks red is the proof's red, said "proof: checks red", and does not advance the base.
+//! release's own run judged it) or "none" (nothing judged it: a refused launch, a lost job, a set-up fault, a red of the
+//! reference). The last STARTED release is judged whatever is live by then. A red is paged once. A run that left no
+//! verdict (no row and no unit, or "none") is started once more, then paged as "no result". A release the daily limit
+//! passes over gets one row, end "passed_over".
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,43 +40,22 @@ const TIMEOUT_S: u64 = 43_200;
 const DAY_S: u64 = 86_400;
 
 /// The unit: the checkout's launch.sh on the release directory, its output kept beside the record, then the row.
-pub fn start_argv(s: &ReleaseFollowerSettings, live: &str, record: &Path, checks_base: &str) -> Vec<String> {
+pub fn start_argv(s: &ReleaseFollowerSettings, live: &str, record: &Path) -> Vec<String> {
     let release = s.estate_root.join("releases").join(live);
     // The last run's log goes first: a run that could not write its own must not be read off the old one.
     let run = r#"rm -f "$4" || { printf '{"release":"%s","at":%s,"exit":1,"job":"","end":"none"}\n' "$2" "$(date +%s)" >>"$3"; exit 1; }
 sh go/staging/launch.sh live "$1" >"$4" 2>&1; rc=$?; cat "$4"
 job=$(grep -o 'job_[0-9a-f]\{24\}' "$4" | head -n 1)
-checks=skip
-! grep -qx 'proof: checks passed' "$4" || checks=pass
-! grep -qx 'proof: checks red' "$4" || checks=red
 end=none
 ! grep -qx 'proof: release red' "$4" || end=red
-! grep -qx 'proof: checks red' "$4" || end=red
 [ "$rc" != 0 ] || ! grep -qx 'proof: release passed' "$4" || end=pass
-printf '{"release":"%s","at":%s,"exit":%s,"job":"%s","end":"%s","checks":"%s"}\n' "$2" "$(date +%s)" "$rc" "$job" "$end" "$checks" >>"$3"
+printf '{"release":"%s","at":%s,"exit":%s,"job":"%s","end":"%s"}\n' "$2" "$(date +%s)" "$rc" "$job" "$end" >>"$3"
 exit $rc"#;
-    let checks_base = format!("STAGING_LIVE_CHECKS_BASE={checks_base}");
     ["systemd-run", "--user", "--quiet", "--collect", &format!("--unit={UNIT}"),
         "-p", &format!("RuntimeMaxSec={TIMEOUT_S}"), &format!("--working-directory={}", s.repo.display()), "-E", "PATH",
-        "-E", checks_base.as_str(), "--", "sh", "-c", run, UNIT, &release.display().to_string(), live,
+        "--", "sh", "-c", run, UNIT, &release.display().to_string(), live,
         &record.display().to_string(), &record.with_extension("log").display().to_string()]
         .map(str::to_owned).to_vec()
-}
-
-/// The release proved before `release`: the newest record row with a real verdict (pass or red) for another release
-/// whose checks leg did not go red. `checks/run --base` it inside the proof's job covers every commit landed since,
-/// while holding the base across a checks-red release so its ratcheted findings are not bleached on the next proof;
-/// "" when the record holds none (the first proof, or a record that never judged: none, passed_over and paged rows
-/// prove nothing).
-fn proved_before(record: &Path, release: &str) -> String {
-    let Ok(body) = fleetd_infra::fs::read_regular(record) else { return String::new() }; // fail-open-allow: no record names no base, and the leg is skipped
-    String::from_utf8_lossy(&body).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter_map(|r| match (r["release"].as_str(), r["end"].as_str(), r["checks"].as_str()) {
-            (Some(of), Some("pass" | "red"), checks) if of != release && checks != Some("red") => Some(of.to_owned()),
-            _ => None,
-        })
-        .next_back()
-        .unwrap_or_default()
 }
 
 /// The row of the run of `release` started at `since`, when it left one.
@@ -93,7 +67,17 @@ fn run_row(record: &Path, release: &str, since: u64) -> Option<Value> {
         .find(|r| r["release"] == release && r["end"] != "passed_over" && r["end"] != "paged" && r["at"].as_u64().is_some_and(|at| at >= since))
 }
 
-/// The checks leg's own last lines (checks/runners.go): whose change each file it names is, so the page says who cures it.
+/// The newest answer the staging proof of `release` left in `RECORD` at or after `since`, as its `end` and the fab job
+/// that ran it: `pass (job_…)`, `red (job_…)`. `None` when the record holds no such row, which is a proof still running,
+/// a proof that was paged, or one that left no record at all — the state's own `settled` says settled for all three, so
+/// a reader that only reads it cannot tell them apart.
+pub fn outcome(state_dir: &Path, release: &str, since: u64) -> Option<String> {
+    let row = run_row(&state_dir.join(RECORD), release, since)?;
+    let job = row["job"].as_str().filter(|j| !j.is_empty()).unwrap_or("no job named");
+    Some(format!("{} ({job})", row["end"].as_str().unwrap_or("no end named")))
+}
+
+/// Any WHOSE lines the log holds (checks/runners.go writes them): whose change each file it names is, so the page says who cures it.
 fn whose(log: &Path) -> String {
     let body = fleetd_infra::fs::read_regular(log).unwrap_or_default(); // fail-open-allow: the page names the log itself
     let text = String::from_utf8_lossy(&body);
@@ -115,22 +99,34 @@ fn append(record: &Path, row: &Value) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", record.display()))
 }
 
+/// What a tick proves: the live release, or the one it rehearses while a row holds every version back, which spends nothing of
+/// the day's limit (its own is release.follow.hold_rehearsal_s) and whose newest answer every line says.
+#[derive(Clone, Copy)]
+pub enum Of<'a> { Live(&'a str), Held(&'a str) }
+
 /// One follow tick's step: what it did, in the follow line's words ("" when nothing is owed), and the page it owes, as
 /// (release, words).
-pub fn converge(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut ReleaseProof, state_dir: &Path, live: &str, now: u64,
+pub fn converge(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut ReleaseProof, state_dir: &Path, of: Of<'_>, now: u64,
     save: &mut dyn FnMut(&ReleaseProof) -> Result<(), String>) -> (String, Option<(String, String)>) {
     if !s.enabled { return (String::new(), None); }
     let record: PathBuf = state_dir.join(RECORD);
     let mut page = None;
-    let said = step(s, host, state, &record, live, now, save, &mut page).unwrap_or_else(|why| why);
+    let mut said = step(s, host, state, &record, of, now, save, &mut page).unwrap_or_else(|why| why);
+    if let (Of::Held(sha), true) = (of, said.is_empty()) {
+        said = match run_row(&record, sha, 0) {
+            Some(r) => format!("{}, held back, played: {} ({})", short(sha), r["end"].as_str().unwrap_or("unread"), r["job"].as_str().unwrap_or("no job named")),
+            None => format!("{}, held back, is being played", short(sha)),
+        };
+    }
     (if said.is_empty() { said } else { format!("; release proof: {said}") }, page)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut ReleaseProof, record: &Path, live: &str, now: u64,
+fn step(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut ReleaseProof, record: &Path, of: Of<'_>, now: u64,
     save: &mut dyn FnMut(&ReleaseProof) -> Result<(), String>, page: &mut Option<(String, String)>) -> Result<String, String> {
     state.starts.retain(|at| now < at.saturating_add(DAY_S));
-    let spent = state.starts.len() as u64 >= s.release_proof_per_day;
+    let (live, held) = match of { Of::Live(live) => (live, false), Of::Held(sha) => (sha, true) };
+    let spent = !held && state.starts.len() as u64 >= s.release_proof_per_day;
     let limit = format!("{} run(s) started in the last 24 h (release.follow.release_proof_per_day {})", state.starts.len(), s.release_proof_per_day);
     if !state.release.is_empty() && !state.settled {
         // Ask the unit before reading: a row written between the two is then read, not lost.
@@ -161,7 +157,7 @@ fn step(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut ReleasePro
             return Ok(format!("{} has no result", short(&of)));
         }
     }
-    if s.release_proof_per_day == 0 || state.release == live { return Ok(String::new()); }
+    if (s.release_proof_per_day == 0 && !held) || state.release == live { return Ok(String::new()); }
     if spent {
         if state.passed_over == live { return Ok(String::new()); }
         let row = serde_json::json!({"release": live, "at": now, "end": "passed_over"});
@@ -170,7 +166,10 @@ fn step(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut ReleasePro
         return Ok(format!("{} is passed over: {limit}", short(live)));
     }
     if active(s, host) { return Ok(format!("{} waits for the run of {}", short(live), short(&state.release))); }
-    start(s, host, state, record, live, false, now, save).map(|()| format!("started {UNIT} for release {}", short(live)))
+    start(s, host, state, record, live, false, now, save).map(|()| {
+        if held { state.starts.pop(); }
+        format!("started {UNIT} for release {}", short(live))
+    })
 }
 
 fn active(s: &ReleaseFollowerSettings, host: &mut dyn Host) -> bool {
@@ -186,7 +185,7 @@ fn start(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut ReleasePr
     (state.release, state.started, state.retried, state.settled) = (release.to_owned(), now, retry, false);
     state.starts.push(now);
     save(state)?;
-    let (code, out) = host.run(&start_argv(s, release, record, &proved_before(record, release)), &s.repo);
+    let (code, out) = host.run(&start_argv(s, release, record), &s.repo);
     if code != 0 {
         *state = before;
         save(state)?;

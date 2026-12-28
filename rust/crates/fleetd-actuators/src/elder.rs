@@ -188,6 +188,7 @@ impl Elder {
 
     fn git(&self, repo: &Path, args: &[&str]) -> Result<Bounded, Refused> {
         const HARDEN: [&str; 10] = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", "-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+        const HISTORY_GIT_TIMEOUT_S: f64 = 30.0;
         let git_dir = repo.join(".git");
         let mut argv: Vec<&OsStr> = vec![OsStr::new("--git-dir"), git_dir.as_os_str()];
         argv.extend(HARDEN.into_iter().map(OsStr::new));
@@ -196,7 +197,7 @@ impl Elder {
             ("GIT_CONFIG_NOSYSTEM", "1".into()), ("GIT_CONFIG_GLOBAL", "/dev/null".into()), ("GIT_TERMINAL_PROMPT", "0".into()),
             ("GIT_NO_LAZY_FETCH", "1".into()), ("GIT_OPTIONAL_LOCKS", "0".into())]
             .into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
-        run("git", &argv, &env, self.setting("history.git_timeout_s").as_f64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("history.git_timeout_s"))).map_err(|e| match e {
+        run("git", &argv, &env, HISTORY_GIT_TIMEOUT_S).map_err(|e| match e {
             "missing" => no("git-missing", "git not installed"),
             "overflow" => no("git-failed", "git history output exceeded size limit"),
             _ => no("git-timeout", "git history request timed out"),

@@ -85,13 +85,6 @@ func unknownChatFlagWord(known chatFlags, args []string) string {
 	return ""
 }
 
-// flagShaped says a word is a flag rather than text: a dash and then a letter, as fleetd reads it
-// (rust/crates/fleetd-infra/src/argv/flag.rs flag_shaped). A lone dash, `--` and a negative number are text.
-func flagShaped(word string) bool {
-	name := strings.TrimLeft(word, "-")
-	return name != "" && (name[0]|0x20) >= 'a' && (name[0]|0x20) <= 'z'
-}
-
 // flagDistance is the edit distance between two flag names, the measure of "nearest": `--room` is nearest to `--rom`,
 // and `--zz-made-up` to nothing closer than every flag the verb has.
 func flagDistance(a, b string) int {

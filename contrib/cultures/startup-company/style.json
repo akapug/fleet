@@ -1,0 +1,32 @@
+{
+  "name": "startup-company",
+  "places": {
+    "person": "Founder",
+    "chief": "CEO",
+    "lead": "CTO",
+    "expert": "Principal Engineer",
+    "reviewer": "QA Lead",
+    "builder": "Engineer",
+    "worker": "Associate",
+    "helper": "Intern",
+    "front door": "Office Manager"
+  },
+  "areas": {
+    "console": "Product Designer",
+    "change to main": "Release Manager",
+    "landing": "Release Manager",
+    "accounts": "IT Admin",
+    "rules": "Head of Policy",
+    "boxes": "Infrastructure",
+    "local models": "ML Platform",
+    "memory": "Knowledge Manager",
+    "cv search": "Knowledge Manager",
+    "orca": "Developer Tools",
+    "seat guides": "People Ops",
+    "chat": "Community Manager",
+    "voice": "Community Manager",
+    "tasks": "Project Manager",
+    "planning": "Head of Strategy",
+    "review": "Code Reviewer"
+  }
+}

@@ -26,28 +26,12 @@ fn setting<'a>(ctx: &'a LiveFactContext, key: &str) -> Option<&'a Value> {
         .or_else(|| catalog_default(key))
 }
 
-fn set_f64(ctx: &LiveFactContext, key: &str, default: f64) -> f64 {
-    match setting(ctx, key) {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
-        Some(Value::Bool(b)) => f64::from(u8::from(*b)),
-        Some(Value::String(s)) => s.trim().parse().unwrap_or(default),
-        _ => default,
-    }
-}
-
 fn set_i64(ctx: &LiveFactContext, key: &str, default: i64) -> i64 {
     match setting(ctx, key) {
         Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)).unwrap_or(default),
         Some(Value::Bool(b)) => i64::from(*b),
         Some(Value::String(s)) => s.trim().parse().unwrap_or(default),
         _ => default,
-    }
-}
-
-fn set_list(ctx: &LiveFactContext, key: &str, default: &[&str]) -> Vec<String> {
-    match setting(ctx, key).and_then(Value::as_array) {
-        Some(list) => list.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
-        _ => default.iter().map(|s| s.to_string()).collect(),
     }
 }
 
@@ -130,12 +114,11 @@ fn worktree_pattern(ctx: &LiveFactContext, path: &str) -> bool {
 }
 
 /// `words(text)`: the label's content words, stopwords and short or numeric ones dropped, a plural folded.
-fn words(ctx: &LiveFactContext, text: &str) -> BTreeSet<String> {
-    let stop: BTreeSet<String> = set_list(ctx, "lane_ledger.overlap_stopwords", STOPWORDS).into_iter().collect();
+fn words(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let low = text.to_lowercase();
     for w in low.split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit())).filter(|w| !w.is_empty()) {
-        if w.len() < 3 || stop.contains(w) || w.bytes().all(|b| b.is_ascii_digit()) {
+        if w.len() < 3 || STOPWORDS.contains(&w) || w.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         out.insert(if w.len() > 4 && w.ends_with('s') { w[..w.len() - 1].to_string() } else { w.to_string() });
@@ -212,7 +195,7 @@ fn brief_subject(ctx: &LiveFactContext, label: &str, brief: &str) -> Subject {
         }
     }
     let text = std::iter::once(label.to_string()).chain(trees.iter().cloned()).collect::<Vec<_>>().join(" ");
-    Subject { words: words(ctx, &text), trees: trees.into_iter().filter(|t| !t.is_empty()).collect(), class: class_of(brief) }
+    Subject { words: words(&text), trees: trees.into_iter().filter(|t| !t.is_empty()).collect(), class: class_of(brief) }
 }
 
 /// `overlap(new, row, other)`: why the new spawn's subject overlaps a live lane's, or None.
@@ -227,8 +210,9 @@ fn overlap(ctx: &LiveFactContext, new: &Subject, other: &Subject) -> Option<Stri
     }
     let shared: Vec<&String> = new.words.intersection(&other.words).collect();
     let least = new.words.len().min(other.words.len()).max(1);
+    const OVERLAP_MIN_SHARE: f64 = 0.5;
     let min_words = usize::try_from(set_i64(ctx, "lane_ledger.overlap_min_words", 2)).unwrap_or(0);
-    let min_share = set_f64(ctx, "lane_ledger.overlap_min_share", 0.5);
+    let min_share = OVERLAP_MIN_SHARE;
     if !shared.is_empty() && shared.len() >= min_words.min(least) && shared.len() as f64 / least as f64 >= min_share {
         let named: Vec<&str> = shared.iter().take(4).map(|s| s.as_str()).collect();
         return Some(format!("shared words {}", named.join(", ")));

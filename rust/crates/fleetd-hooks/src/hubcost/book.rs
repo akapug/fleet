@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions, StagedReplace};
 use fleetd_infra::heap::HeapSize;
 use fleetd_infra::pyjson::float_repr;
+use fleetd_infra::shell::quote as shlex_quote;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer as _};
 use serde::Serialize;
 use serde_json::{json, Map, Number, Value};
@@ -613,18 +614,6 @@ fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<Str
         parts.push("@paths".to_owned());
     }
     Some(parts.join(" "))
-}
-
-fn shlex_quote(arg: &str) -> String {
-    if arg.is_empty() {
-        return "''".to_owned();
-    }
-    if arg.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
-    }) {
-        return arg.to_owned();
-    }
-    format!("'{}'", arg.replace('\'', "'\"'\"'"))
 }
 
 fn tree_bucket(files: u64, doublings: u32) -> String {
@@ -1829,35 +1818,6 @@ impl Book {
     pub fn fold_due(&self, conf: &BookConf) -> bool {
         (conf.ledger_max_bytes > 0 && self.pending > conf.ledger_max_bytes)
             || self.over_cap_with_repos(conf.book_max_shapes, conf.max_repo_cells)
-    }
-
-    /// Tail `conf.fab_cost_journal` past `self.cursor` (`[ino, offset]`, following `.1` rotation),
-    /// fold events with `node = true` via [`node_keys`] and [`node_cpu`], and advance `self.cursor`.
-    pub fn feed_fab_cost(&mut self, conf: &BookConf) -> usize {
-        let Some(batch) = read_fab_cost_batch(&self.cursor, conf) else {
-            return 0;
-        };
-        let count = batch.raw_lines;
-        let next_cursor = json!([batch.ino, batch.offset]);
-        if append_native_fab_batch(&self.root, &batch.events, &next_cursor).is_ok() {
-            let before = self.native.offset;
-            let native_ino = self.native.ino;
-            self.tail_native(conf);
-            if self.native.ino == native_ino {
-                self.pending = self.pending.saturating_add(self.native.offset.saturating_sub(before));
-            } else {
-                self.pending = self.pending.saturating_add(self.native.offset);
-            }
-            self.cursor = next_cursor;
-            self.has_data = true;
-        } else {
-            for (keys, cpu, t) in batch.events {
-                self.fold(keys, Some(cpu), None, t, conf, true, None);
-            }
-            self.cursor = next_cursor;
-            self.has_data = true;
-        }
-        count
     }
 }
 

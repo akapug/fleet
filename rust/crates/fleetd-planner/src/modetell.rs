@@ -96,7 +96,7 @@ struct Known {
     name: String,
     family: Option<String>,
     project: Option<String>,
-    role: Option<String>,
+    record: Option<Map<String, Value>>,
     registered_only: bool,
 }
 
@@ -108,18 +108,25 @@ fn known(root: &Path, inputs: &Inputs, room: &Room, s: &Settings, now: f64) -> V
     let mut out: Vec<Known> = room.fresh(s, now).unwrap_or_default().into_iter().map(|m| {
         let rec = register.get(&m.name);
         Known { name: m.name.clone(), family: m.family.clone(), project: text(rec, "project").or_else(|| m.project.clone()),
-                role: text(rec, "role"), registered_only: false }
+                record: rec.cloned(), registered_only: false }
     }).collect();
     let live: BTreeSet<String> = out.iter().map(|k| k.name.clone()).collect();
     for (name, rec) in &register {
         if !live.contains(name) && !rec.get("desired_down").is_some_and(|d| d.as_bool().unwrap_or(!d.is_null())) {
             out.push(Known { name: name.clone(), family: text(Some(rec), "family"), project: text(Some(rec), "project"),
-                             role: text(Some(rec), "role"), registered_only: true });
+                             record: Some(rec.clone()), registered_only: true });
         }
     }
     // A rested seat reads the mode when it resumes: a notice to it only woke the rest relay (seats.rest_rows_to), which
     // carried each rested recipient's copy to its lead. A rest record that does not read is no rest here; the notice goes.
-    out.retain(|k| fleetd_seats::lifecycle::read_rest(root, &k.name).standing(now).is_none());
+    // Resolve rest_dir once from `s` (never calling `read_rest` per seat, which re-reads settings.json on every seat when
+    // settings.json is inside the 2s racy window).
+    let rest_dir = fleetd_seats::lifecycle::rest_dir_at(root, s.get(fleetd_seats::lifecycle::REST_DIR_KEY).as_str());
+    out.retain(|k| {
+        fleetd_seats::lifecycle::RestReading::from(fleetd_seats::wake::read::rest_record_in(&rest_dir, &k.name))
+            .standing(now)
+            .is_none()
+    });
     out
 }
 
@@ -150,27 +157,50 @@ fn announced(prev: Option<&Announced>, mode: &str, read_pct: Option<f64>, now: f
 }
 
 /// Who hears one family's edge: a seat with a fresh memo that spends the pool, and a lead that spends the pool even
-/// when only its register record is live. A lead who does not spend the pool is not in either set.
-fn told_names(seats: &[Known], spends: impl Fn(&Known) -> bool) -> (BTreeSet<&str>, BTreeSet<&str>) {
+/// when only its register record is live. A lead who does not spend the pool is not in either set. Whether a seat leads
+/// is asked of its project's team (`fleetd_seats::duty::leads`), the record's role answering only where there is no team.
+fn told_names_with(
+    seats: &[Known],
+    spends: impl Fn(&Known) -> bool,
+    mut is_lead: impl FnMut(&str, &Map<String, Value>) -> bool,
+) -> (BTreeSet<&str>, BTreeSet<&str>) {
     let mut names = BTreeSet::new();
     let mut leads = BTreeSet::new();
     for k in seats {
-        let lead = k.role.as_deref() == Some("lead");
-        if spends(k) && (!k.registered_only || lead) {
+        if !spends(k) {
+            continue;
+        }
+        let lead = k.record.as_ref().is_some_and(|rec| is_lead(&k.name, rec));
+        if !k.registered_only || lead {
             names.insert(k.name.as_str());
         }
-        if spends(k) && lead {
+        if lead {
             leads.insert(k.name.as_str());
         }
     }
     (names, leads)
 }
 
-/// Who hears one family's rows: `told_names` over the seats that spend the family's pool.
-fn told_of<'a>(seats: &'a [Known], m: &Mode, s: &Settings) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+#[cfg(test)]
+fn told_names<'a>(global: &Path, seats: &'a [Known], spends: impl Fn(&Known) -> bool) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+    told_names_with(seats, spends, |seat, rec| fleetd_seats::duty::leads(global, seat, rec))
+}
+
+/// Who hears one family's rows: `told_names_with` over the seats that spend the family's pool,
+/// reusing one pass-scoped [`fleetd_seats::duty::LeadLookup`] so `registry.json`,
+/// `registry-authored.json`, and `settings.json` are never re-read per seat.
+fn told_of<'a>(
+    lookup: &mut fleetd_seats::duty::LeadLookup,
+    seats: &'a [Known],
+    m: &Mode,
+    s: &Settings,
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
     let base = m.family.split('@').next().unwrap_or(&m.family);
-    told_names(seats, |k: &Known| modes::spends_parts(k.family.as_deref(), k.project.as_deref(), base, &m.members, m.project.as_deref(),
-                                                    &m.not_projects, s, false))
+    told_names_with(
+        seats,
+        |k: &Known| modes::spends_parts(k.family.as_deref(), k.project.as_deref(), base, &m.members, m.project.as_deref(), &m.not_projects, s, false),
+        |seat, rec| lookup.leads(seat, rec),
+    )
 }
 
 /// A refill (modes.rs reading_events' `windfall`: room rose past capacity.mode.band_tol_pct with no dated reset passed, or a member's weekly reset moved later while its old date is still ahead — the week began anew) is said ONCE, to `incidents.lead_seat`, the keeper of the tokens layer and each lead who draws the pool: the row that carries it is always recorded, so the next pass compares with the refilled reading.
@@ -227,21 +257,15 @@ impl Pass {
                owed: BTreeMap::new() }
     }
 
-    fn every(s: &Settings) -> Duration {
-        let pass = s.number("lane_plan.pass_s").unwrap_or(600.0);
-        let secs = if pass.is_finite() && pass > 0.0 {
-            pass.clamp(60.0, 86_400.0 * 365.0)
-        } else {
-            3600.0
-        };
-        fleetd_infra::time::safe_duration_secs(secs)
+    fn every(_s: &Settings) -> Duration {
+        fleetd_infra::time::safe_duration_secs(600.0)
     }
 
     /// Delivery faults go to the event ring; only recording and derivation faults fail the pass.
     fn pass(&mut self, now: f64, ctx: &mut Ctx) -> Result<(usize, Vec<String>), String> {
-        let (inputs, shared) = Inputs::load_with_shared(&self.root, now);
+        let (mut inputs, shared) = Inputs::load_for_modetell(&self.root, now);
         let s = inputs.settings.clone().map_err(|why| format!("settings unread ({why}): no mode judged"))?;
-        let room = Room::load_with_shared(&self.root, &inputs.settings, now, shared);
+        let room = Room::load_with_shared_opts(&self.root, &inputs.settings, now, shared, self.prev.is_none());
         if self.prev.is_none() {
             self.prev = Some(room.prev.clone().map_err(|why| format!("the modes ledger {why}: nothing recorded"))?);
         }
@@ -254,13 +278,15 @@ impl Pass {
                 (r.0.family.clone(), Delivery { since: r.0.since, pending: BTreeSet::new() })
             }));
         }
-        let table = modes::table(&s);
-        let quiet = s.number("capacity.mode.notice_quiet_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("capacity.mode.notice_quiet_s"));
-        let seats = known(&self.root, &inputs, &room, &s, now);
+        const MODE_NOTICE_QUIET_S: f64 = 3600.0;
+        let quiet = MODE_NOTICE_QUIET_S;
+        let mut seats: Option<Vec<Known>> = None;
+        let mut lead_lookup: Option<fleetd_seats::duty::LeadLookup> = None;
+        let mut table: Option<Vec<modes::Row>> = None;
+        let mut inputs_finished = false;
         let mut sent = 0;
         let lead_seat = s.text("incidents.lead_seat");
-        let keeper = crate::settings::read_doc_raw(&self.root).ok()
-            .and_then(|doc| fleetd_bones::holder::Holders::read(&doc, now).named("layer:tokens").map(str::to_owned));
+        let mut keeper: Option<Option<String>> = None;
         let mut due = std::mem::take(&mut self.owed);
         for (m, _, _) in rows.iter().filter(|r| r.1) {
             for (kind, page) in [("capacity.refill", refill_page(m)), ("capacity.lane_jump", jump_page(m))] {
@@ -272,10 +298,18 @@ impl Pass {
                 // A refill is also the pool's users' and the tokens keeper's news; a jump goes to the users only where no
                 // lead seat is named.
                 if kind == "capacity.refill" {
-                    to.extend(keeper.clone());
+                    let k = keeper.get_or_insert_with(|| {
+                        fleetd_bones::holder::Holders::read(s.doc(), now).named("layer:tokens").map(str::to_owned)
+                    });
+                    to.extend(k.clone());
                 }
                 if kind == "capacity.refill" || to.is_empty() {
-                    to.extend(told_of(&seats, m, &s).1.into_iter().map(str::to_owned));
+                    let known_seats = seats.get_or_insert_with(|| known(&self.root, &inputs, &room, &s, now));
+                    let lookup = lead_lookup.get_or_insert_with(|| {
+                        let policy = fleetd_seats::team::Policy::of(|k| s.doc().get(k).cloned());
+                        fleetd_seats::duty::LeadLookup::with_policy(&self.root, policy)
+                    });
+                    to.extend(told_of(lookup, known_seats, m, &s).1.into_iter().map(str::to_owned));
                 }
                 ctx.emit(kind, &m.family, json!({"key": key, "to": to.iter().cloned().collect::<Vec<_>>().join(", "), "why": words}));
                 // A newer page of one kind and family supersedes the one still owed.
@@ -309,13 +343,23 @@ impl Pass {
                 || (quiet > 0.0 && said.is_some_and(|s| s.mode == m.mode && now - s.at < quiet))) {
                 continue;
             }
-            let (mut names, leads) = told_of(&seats, m, &s);
+            let known_seats = seats.get_or_insert_with(|| known(&self.root, &inputs, &room, &s, now));
+            let lookup = lead_lookup.get_or_insert_with(|| {
+                let policy = fleetd_seats::team::Policy::of(|k| s.doc().get(k).cloned());
+                fleetd_seats::duty::LeadLookup::with_policy(&self.root, policy)
+            });
+            let (mut names, leads) = told_of(lookup, known_seats, m, &s);
             if let Some(pending) = retry {
                 names.retain(|name| pending.contains(*name));
             }
+            if !inputs_finished && names.iter().any(|name| inputs.words.contains_key(*name)) {
+                inputs.finish_for_modetell(now);
+                inputs_finished = true;
+            }
+            let mode_table = table.get_or_insert_with(|| modes::table(&s));
             let mut pending = BTreeSet::new();
             for name in &names {
-                let body = seat_text(m, was.as_deref(), &table, &inputs, name, leads.contains(name));
+                let body = seat_text(m, was.as_deref(), mode_table, &inputs, name, leads.contains(name));
                 // Read ages, rates and even the lead suffix can change without moving `since`.
                 let digest = fleetd_infra::crypto::sha256_hex(body.as_bytes());
                 let key = format!("capacity-mode/{}@{}/{name}/{digest}", m.family, m.since as i64);
@@ -403,8 +447,7 @@ fn append(path: &Path, row: &Value) -> std::io::Result<()> {
 
 impl Body for Pass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let s = Settings::load(&self.root).unwrap_or_else(|_| Settings::empty());
-        ctx.wake_in(Pass::every(&s));
+        ctx.wake_in(Pass::every(&Settings::empty()));
         let now = ctx.now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         match self.pass(now, ctx) {
             Err(why) => Outcome::Failed(why),
@@ -452,8 +495,14 @@ mod audit16_tests {
     }
 
     fn seat(name: &str, family: &str, project: &str, role: Option<&str>, registered_only: bool) -> Known {
+        let mut record = Map::new();
+        record.insert("seat".into(), serde_json::Value::String(name.to_owned()));
+        record.insert("project".into(), serde_json::Value::String(project.to_owned()));
+        if let Some(r) = role {
+            record.insert("role".into(), serde_json::Value::String(r.to_owned()));
+        }
         Known { name: name.to_owned(), family: Some(family.to_owned()), project: Some(project.to_owned()),
-                role: role.map(str::to_owned), registered_only }
+                record: Some(record), registered_only }
     }
 
     /// A Claude-only lead of a project that also has a Gemini seat does not hear an antigravity wall.
@@ -467,7 +516,7 @@ mod audit16_tests {
             seat("idle-gemini", "gemini", "example", None, true),
         ];
         let spends = |k: &Known| k.family.as_deref() == Some("gemini");
-        let (names, leads) = told_names(&seats, spends);
+        let (names, leads) = told_names(std::path::Path::new("/nonexistent"), &seats, spends);
         assert!(!names.contains("example-claude"), "a seat that cannot draw the pool is not told");
         assert!(names.contains("example-gemini"));
         assert!(names.contains("example-gemini-lead"), "the pool's own lead is told even with no fresh memo");
@@ -491,5 +540,146 @@ mod audit16_tests {
         assert!(!hold_unchanged_wall(said.as_ref(), Some(0.0)), "the next wall at 0% is told once");
         said = Some(announced(said.as_ref(), "WALLED", Some(0.0), 3.0));
         assert!(hold_unchanged_wall(said.as_ref(), Some(0.0)));
+    }
+}
+
+#[cfg(test)]
+mod perf_16001_tests {
+    use super::*;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Instant;
+
+    fn rchar() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io").expect("io").lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok()).expect("rchar")
+    }
+    fn put_json(path: &Path, val: &Value) {
+        if let Some(p) = path.parent() { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(path, fleetd_infra::json::encode(val).unwrap()).unwrap();
+    }
+    fn put_jsonl(path: &Path, rows: &[Value]) {
+        if let Some(p) = path.parent() { std::fs::create_dir_all(p).unwrap(); }
+        let out: Vec<u8> = rows.iter().flat_map(|r| fleetd_infra::json::encode(r).unwrap().into_iter().chain(Some(b'\n'))).collect();
+        std::fs::write(path, out).unwrap();
+    }
+    fn pace_doc(now: f64, state: &str, left: f64) -> Value {
+        json!({"v": 5, "ts": now, "fresh_until": now + 3600.0, "families": {}, "pools": [{"name": "claude max pool", "family": "anthropic", "scope": "shared", "state": state, "quota_known": true, "remaining_pct": left, "capacity_pct": 400.0, "actual_pct_per_h": 1.0, "ts": now, "next_reset_at": now + 72.0 * 3600.0, "reset_walk": {"known": true, "dry_at": (state == "SPENT").then_some(now), "through": now + 72.0 * 3600.0, "break_even_pct_per_h": if state == "SPENT" { 0.0 } else { 2.0 }}}]})
+    }
+    fn build_estate(root: &Path, now: f64) -> Value {
+        let (seats, rest) = (root.join("fleetd-front/seats"), root.join(".state/seat-rest"));
+        for s in ["work-claude", "lead-claude"] { put_json(&seats.join(format!("{s}.json")), &json!({"v": 2, "seat": s, "family": "claude", "project": "proj-alpha", "role": "worker"})); }
+        let fams = ["codex", "gemini-agy", "deepseek"];
+        for i in 0..248 {
+            let (name, fam) = (format!("seat-{i:03}"), fams[i % 3]);
+            put_json(&seats.join(format!("{name}.json")), &json!({"v": 2, "seat": name, "family": fam, "project": format!("proj-{}", i % 10), "role": "worker"}));
+            if i < 100 { put_json(&rest.join(format!("{name}.json")), &json!({"v": 1, "seat": name, "by": "owner", "because": "done", "at": now - 7200.0, "until": now - 3600.0, "ended": {"at": now - 3600.0, "by": "owner"}})); }
+        }
+        let proj = root.join("repos/proj-alpha");
+        std::fs::create_dir_all(&proj).unwrap();
+        let (mut projs, mut auth) = (Map::new(), Map::new());
+        projs.insert("proj-alpha".into(), json!({"name": "proj-alpha", "path": proj.to_string_lossy()}));
+        auth.insert("proj-alpha".into(), json!({"path": proj.to_string_lossy(), "team": {"v": 1, "members": [{"seat": "lead-claude", "family": "claude", "role": "lead"}, {"seat": "work-claude", "family": "claude", "role": "builder"}]}}));
+        for i in 0..20 {
+            let (k, p) = (format!("proj-{i}"), root.join(format!("repos/proj-{i}")));
+            projs.insert(k.clone(), json!({"name": k, "path": p.to_string_lossy(), "pad": "r".repeat(2500)}));
+            auth.insert(k, json!({"path": p.to_string_lossy(), "pad": "a".repeat(4000)}));
+        }
+        put_json(&root.join("registry.json"), &json!({"projects": projs}));
+        put_json(&root.join("registry-authored.json"), &json!({"projects": auth}));
+        let mut cfg = json!({"capacity.provider_families": ["anthropic=claude", "codex=codex", "gemini-agy=antigravity"], "subagent_cap.by_family": ["work-claude=4"], "stopguard.slots_memo_s": 1800, "capacity.api_credit_budgets": ["fleet-astra-demosb=200/cycle@15,reserve=8"], "planner.usage_record": root.join(".cache/fleet/usage-reader.json").display().to_string(), "_padding": "s".repeat(168_000)});
+        put_json(&root.join("settings.json"), &cfg);
+        let pad = "x".repeat(1500);
+        put_jsonl(&root.join("settings-changes.jsonl"), &(0..600).map(|i| json!({"ts": "2026-12-20T00:00:00Z", "key": format!("other.{i}"), "pad": &pad})).collect::<Vec<_>>());
+        let mut cm: Vec<Value> = (0..500).map(|i| json!({"family": format!("other{}", i % 4), "mode": "MIDDLE", "since": now - 7200.0, "at": now - 7200.0, "pad": &pad})).collect();
+        cm.push(json!({"family": "claude", "pool": "claude max pool", "mode": "MIDDLE", "since": now - 3600.0, "at": now - 3600.0, "auto": true, "lanes": 1, "lanes_since": now - 3600.0, "read_pct": 160.0, "hold_room": 160.0, "kinds": []}));
+        put_jsonl(&root.join(".state/capacity-modes.jsonl"), &cm);
+        put_jsonl(&root.join(".state/lane-capacity.jsonl"), &(0..300).map(|i| json!({"at": now - 3600.0 + i as f64 * 5.0, "seats": [["work-claude", "proj-alpha", "claude", 1, 0]], "pad": &pad})).collect::<Vec<_>>());
+        put_jsonl(&fleetd_infra::ledger_resume::daily_path_for_day(&root.join("proxy-usage.jsonl"), fleetd_infra::ledger_resume::utc_day(now)), &(0..300).map(|i| json!({"v": 1, "kind": "request", "ts": now - 3600.0 + i as f64, "at": now - 3600.0 + i as f64, "seat": "other-seat", "model": "m", "pad": &pad})).collect::<Vec<_>>());
+        put_json(&root.join(".state/stopguard-slots-work-claude.json"), &json!({"v": 1, "at": now - 10.0, "seat": "work-claude", "family": "claude", "project": "proj-alpha", "free": 3, "running": 1, "effective": 4}));
+        put_json(&root.join(".state/even-pace.json"), &pace_doc(now - 30.0, "AHEAD", 160.0));
+        cfg["_padding"] = json!("s".repeat(168_001));
+        cfg
+    }
+    struct Probe { pass: Pass, tx: mpsc::Sender<(Outcome, u64, f64)>, shift: Arc<Mutex<Option<Duration>>> }
+    impl Body for Probe {
+        fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+            let _g = self.shift.lock().unwrap().map(fleetd_infra::time::advance_test_clock);
+            let (b0, t0) = (rchar(), Instant::now());
+            let out = self.pass.run(ctx);
+            let _ = self.tx.send((out.clone(), rchar().saturating_sub(b0), t0.elapsed().as_secs_f64() * 1000.0));
+            out
+        }
+    }
+    type PassRx = mpsc::Receiver<(Outcome, u64, f64)>; type Delivered = Arc<Mutex<Vec<(String, String, String)>>>;
+    fn mount_probe(root: &Path, shift: Arc<Mutex<Option<Duration>>>) -> (fleetd_bones::Bones, PassRx, Delivered) {
+        let del: Delivered = Arc::new(Mutex::new(Vec::new()));
+        let (sink, (tx, rx)) = (Arc::clone(&del), mpsc::channel());
+        let tell: crate::agentcost::Tell = Arc::new(move |s, t, k| { sink.lock().unwrap().push((s.to_owned(), t.to_owned(), k.to_owned())); Ok(()) });
+        let bones = fleetd_bones::Bones::start_in(root, &|_| None).unwrap();
+        bones.mount(PASS_ID, fleetd_bones::clock::Mount { inputs: vec![], due_in: None, at_start: true, doc: "16001".into(), body: Box::new(Probe { pass: Pass::new(root, Some(tell)), tx, shift }) }).unwrap();
+        (bones, rx, del)
+    }
+    #[test]
+    fn lane_plan_pass_reads_only_growth_and_matches_fresh_pass() {
+        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let root = std::env::temp_dir().join(format!("g5-modetell-16001-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let next_cfg = build_estate(&root, now);
+        let shift = Arc::new(Mutex::new(None));
+        let (bones, rx, delivered) = mount_probe(&root, Arc::clone(&shift));
+        let recv = || rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let (o1, p1_b, p1_ms) = recv();
+        assert!(matches!(o1, Outcome::Unchanged | Outcome::Changed), "{o1:?}");
+        put_json(&root.join("settings.json"), &next_cfg);
+        bones.ask(PASS_ID).unwrap();
+        let (o2, p2_b, p2_ms) = recv();
+        assert_eq!(o2, Outcome::Unchanged);
+        let ledger_before_edge = std::fs::read(root.join(".state/capacity-modes.jsonl")).unwrap();
+        delivered.lock().unwrap().clear();
+        put_json(&root.join("settings.json"), &next_cfg);
+        put_json(&root.join(".state/even-pace.json"), &pace_doc(now, "SPENT", 0.0));
+        bones.ask(PASS_ID).unwrap();
+        let (o3, p3_b, p3_ms) = recv();
+        assert_eq!(o3, Outcome::Changed);
+        let got_edges = delivered.lock().unwrap().clone();
+        let got_ledger = std::fs::read_to_string(root.join(".state/capacity-modes.jsonl")).unwrap();
+        assert_eq!(got_edges.iter().map(|(s, _, _)| s.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["lead-claude", "work-claude"]));
+        *shift.lock().unwrap() = Some(Duration::from_secs(10));
+        bones.ask(PASS_ID).unwrap();
+        assert_eq!(recv().0, Outcome::Unchanged);
+        let (mut sb, mut sm) = (0u64, 0.0f64);
+        for _ in 0..6 { bones.ask(PASS_ID).unwrap(); let (o, b, m) = recv(); assert_eq!(o, Outcome::Unchanged); sb += b; sm += m; }
+        put_jsonl(&root.join(".state/lane-capacity.jsonl"), &[json!({"at": now - 60.0, "seats": [["work-claude", "proj-alpha", "claude", 2, 0]]})]);
+        bones.ask(PASS_ID).unwrap();
+        assert_eq!(recv().0, Outcome::Unchanged);
+        bones.stop();
+        let (settled_b, settled_ms) = (sb / 6, sm / 6.0);
+        eprintln!("MEASURED 16001: p1_boot={p1_b}B/{p1_ms:.1}ms p2_racy_unchanged={p2_b}B/{p2_ms:.1}ms p3_racy_edge={p3_b}B/{p3_ms:.1}ms settled_avg={settled_b}B/{settled_ms:.1}ms");
+        let fresh = std::env::temp_dir().join(format!("g5-modetell-16001-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresh);
+        let next_cfg2 = build_estate(&fresh, now);
+        std::fs::write(fresh.join(".state/capacity-modes.jsonl"), &ledger_before_edge).unwrap();
+        put_json(&fresh.join("settings.json"), &next_cfg2);
+        put_json(&fresh.join(".state/even-pace.json"), &pace_doc(now, "SPENT", 0.0));
+        let (fbones, frx, fdel) = mount_probe(&fresh, Arc::new(Mutex::new(None)));
+        assert_eq!(frx.recv_timeout(Duration::from_secs(30)).unwrap().0, Outcome::Changed);
+        fbones.stop();
+        let fresh_edges = fdel.lock().unwrap().clone();
+        assert_eq!(got_edges.len(), fresh_edges.len());
+        let norm = |s: &str| {
+            let s = s.find(" since ").zip(s.find(": pool ")).map_or_else(|| s.to_owned(), |(a, b)| format!("{} since <T>{}", &s[..a], &s[b..]));
+            s.find(", read ").zip(s.find(" ago.")).map_or(s.clone(), |(a, b)| format!("{}, read <A>{}", &s[..a], &s[b..]))
+        };
+        for ((s1, t1, _), (s2, t2, _)) in got_edges.iter().zip(fresh_edges.iter()) { assert_eq!((s1, norm(t1)), (s2, norm(t2))); }
+        let strip = |raw: &str| {
+            let mut v: Value = fleetd_infra::json::decode(raw.lines().last().unwrap().as_bytes()).unwrap();
+            for k in ["at", "since", "lanes_since"] { v.as_object_mut().unwrap().remove(k); }
+            if let Some(o) = v.get_mut("state").and_then(Value::as_object_mut) { o.remove("at"); }
+            for o in v.get_mut("states").and_then(Value::as_object_mut).into_iter().flatten().filter_map(|(_, x)| x.as_object_mut()) { o.remove("at"); }
+            for o in v.get_mut("main_pace").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) { o.remove("even_used_pct"); }
+            v
+        };
+        assert_eq!(strip(&got_ledger), strip(&std::fs::read_to_string(fresh.join(".state/capacity-modes.jsonl")).unwrap()));
+        assert!(p2_b < 2_000_000 && p3_b < 4_000_000 && settled_b < 50_000, "p2={p2_b} p3={p3_b} settled={settled_b}");
+        for d in [&root, &fresh] { let _ = std::fs::remove_dir_all(d); }
     }
 }

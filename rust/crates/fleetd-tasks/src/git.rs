@@ -78,6 +78,7 @@ impl Git {
             let how = How::default();
             if let Some(ran) = crate::gitfiles::answer(dir, args, how, DEFAULT_GIT_FILE_BYTES)
                 .or_else(|| crate::gitfiles::answer_config_get(dir, args, how, DEFAULT_GIT_FILE_BYTES))
+                .or_else(|| self.cached_merge_base(dir, args, how))
             {
                 return ran;
             }
@@ -99,12 +100,83 @@ impl Git {
 
     /// Spawn `git` directly without re-checking `crate::gitfiles` (used by callers that already checked
     /// `gitfiles::answer` under their own `work.git_file_bytes` setting, including rollback `0`).
+    /// Immutable commit-pair `merge-base` reads still ride `fleetd_infra::revlist_cache` (goal/12).
     pub(crate) fn call_exec(&self, dir: &Path, args: &[&str], how: How) -> Ran {
+        if !has_git_bin_override() {
+            if let Some(ran) = self.cached_merge_base(dir, args, how) {
+                return ran;
+            }
+        }
+        self.spawn_call(dir, args, how)
+    }
+
+    fn spawn_call(&self, dir: &Path, args: &[&str], how: How) -> Ran {
         let mut cmd = command(dir, args, false, std::env::var_os("GIT_CONFIG_GLOBAL").as_deref());
         if how.read { cmd.env("GIT_OPTIONAL_LOCKS", "0"); }
         for name in how.unset { cmd.env_remove(name); }
         for (name, value) in how.env { cmd.env(name, value); }
         self.exec(cmd, args, how)
+    }
+
+    /// Route two-commit `merge-base` and `merge-base --is-ancestor` queries through the shared immutable
+    /// `fleetd_infra::revlist_cache` so repeated passes do not re-spawn `git` (goal/12).
+    /// Declines when steering env vars, custom env/stdin, or unresolved revspecs are present; errors are never cached.
+    fn cached_merge_base(&self, dir: &Path, args: &[&str], how: How) -> Option<Ran> {
+        if how.stdin.is_some() || !how.env.is_empty() || has_merge_base_steering_env(how) {
+            return None;
+        }
+        let (repo_buf, rest): (Option<PathBuf>, &[&str]) = match args {
+            ["--git-dir", gd, tail @ ..] => {
+                let p = Path::new(*gd);
+                (Some(if p.is_absolute() { p.to_path_buf() } else { dir.join(p) }), tail)
+            }
+            _ => (None, args),
+        };
+        let repo = repo_buf.as_deref().unwrap_or(dir);
+        match rest {
+            ["merge-base", "--is-ancestor", a, b]
+            | ["merge-base", "--is-ancestor", "--end-of-options", a, b] => {
+                let a_sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(repo, a)?;
+                let b_sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(repo, b)?;
+                match fleetd_infra::revlist_cache::is_ancestor(repo, &a_sha, &b_sha, || {
+                    let ran = self.spawn_call(dir, args, how);
+                    match ran.code {
+                        0 => Ok(true),
+                        1 => Ok(false),
+                        _ => Err(ran),
+                    }
+                }) {
+                    Ok(true) => Some(Ran { code: 0, out: String::new(), err: String::new() }),
+                    Ok(false) => Some(Ran { code: 1, out: String::new(), err: String::new() }),
+                    Err(ran) => Some(ran),
+                }
+            }
+            ["merge-base", a, b] | ["merge-base", "--end-of-options", a, b] => {
+                let a_sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(repo, a)?;
+                let b_sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(repo, b)?;
+                match fleetd_infra::revlist_cache::merge_base_oid(repo, &a_sha, &b_sha, || {
+                    let ran = self.spawn_call(dir, args, how);
+                    if ran.code == 0 {
+                        let trimmed = ran.out.trim();
+                        if is_hex_oid(trimmed) {
+                            return Ok(Some(trimmed.to_ascii_lowercase()));
+                        }
+                    } else if ran.code == 1 && ran.out.trim().is_empty() {
+                        return Ok(None);
+                    }
+                    Err(ran)
+                }) {
+                    Ok(Some(oid)) => Some(Ran {
+                        code: 0,
+                        out: if how.raw { format!("{oid}\n") } else { oid },
+                        err: String::new(),
+                    }),
+                    Ok(None) => Some(Ran { code: 1, out: String::new(), err: String::new() }),
+                    Err(ran) => Some(ran),
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Pipe a read-only `producer` git command's stdout directly into `consumer`'s stdin via OS kernel pipe,
@@ -159,6 +231,18 @@ fn command(dir: &Path, args: &[&str], remote: bool, caller_global: Option<&std::
 /// Whether a `GIT_CONFIG_GLOBAL` value is the sandbox override that hides the stored credential helper.
 fn hides_credentials(value: Option<&std::ffi::OsStr>) -> bool { value.is_some_and(|v| v == "/dev/null") }
 
+fn is_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn has_merge_base_steering_env(how: How) -> bool {
+    const VARS: [&str; 8] = [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_CEILING_DIRECTORIES",
+    ];
+    VARS.iter().any(|k| !how.unset.contains(k) && std::env::var_os(k).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +285,64 @@ mod tests {
         let own = Some(std::ffi::OsStr::new("/home/u/.gitconfig"));
         assert!(!removes_global(&command(dir, &fetch, true, own)), "a real global config is the caller's own");
         assert!(!removes_global(&command(dir, &fetch, true, None)), "nothing to drop");
+    }
+
+    #[test]
+    fn merge_base_is_ancestor_and_oid_ride_revlist_cache_without_re_spawning_git() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let repo = std::env::temp_dir().join(format!("fleet-git-mb-cache-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = Git { timeout: Duration::from_secs(30) };
+        let run = |args: &[&str]| {
+            let r = git.call(&repo, args, How { env: &[("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")], ..How::default() });
+            assert!(r.ok(), "{args:?}: {r:?}");
+            r.out
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a"), "1\n").unwrap();
+        run(&["add", "a"]);
+        run(&["commit", "-q", "-m", "c1"]);
+        let c1 = run(&["rev-parse", "HEAD"]);
+        run(&["branch", "base", &c1]);
+        std::fs::write(repo.join("a"), "2\n").unwrap();
+        run(&["add", "a"]);
+        run(&["commit", "-q", "-m", "c2"]);
+        let c2 = run(&["rev-parse", "HEAD"]);
+
+        // First is-ancestor (true) spawns once; second (OID and ref name) spawns 0.
+        let b0 = thread_git_execs();
+        assert_eq!(git.run(&repo, &["merge-base", "--is-ancestor", &c1, &c2]).code, 0);
+        assert_eq!(thread_git_execs() - b0, 1);
+        let b1 = thread_git_execs();
+        assert_eq!(git.call(&repo, &["merge-base", "--is-ancestor", "--end-of-options", &c1, "HEAD"], How { read: true, ..How::default() }).code, 0);
+        assert_eq!(thread_git_execs() - b1, 0, "warm is-ancestor hit must spawn 0 git processes");
+
+        // False ancestry cached too.
+        let b2 = thread_git_execs();
+        assert_eq!(git.run(&repo, &["merge-base", "--is-ancestor", &c2, &c1]).code, 1);
+        assert_eq!(thread_git_execs() - b2, 1);
+        let b3 = thread_git_execs();
+        assert_eq!(git.run(&repo, &["merge-base", "--is-ancestor", &c2, &c1]).code, 1);
+        assert_eq!(thread_git_execs() - b3, 0, "warm false is-ancestor hit must spawn 0 git processes");
+
+        // merge-base OID is symmetric and preserves raw newline mode.
+        let b4 = thread_git_execs();
+        let mb1 = git.call(&repo, &["merge-base", "--end-of-options", &c1, &c2], How { read: true, ..How::default() });
+        assert_eq!((mb1.code, mb1.out.as_str()), (0, c1.as_str()));
+        assert_eq!(thread_git_execs() - b4, 1);
+        let b5 = thread_git_execs();
+        let mb2 = git.call(&repo, &["merge-base", "main", "base"], How { read: true, raw: true, ..How::default() });
+        assert_eq!((mb2.code, mb2.out), (0, format!("{c1}\n")));
+        assert_eq!(thread_git_execs() - b5, 0, "symmetric warm merge-base hit must spawn 0 git processes");
+
+        // Missing OID (exit 128) is never cached.
+        let missing = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let b6 = thread_git_execs();
+        assert_eq!(git.run(&repo, &["merge-base", "--is-ancestor", missing, &c2]).code, 128);
+        assert_eq!(git.run(&repo, &["merge-base", "--is-ancestor", missing, &c2]).code, 128);
+        assert_eq!(thread_git_execs() - b6, 2, "missing OID errors must never be cached");
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

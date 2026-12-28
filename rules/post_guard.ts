@@ -1,7 +1,7 @@
 // Reads `post_guard.rules` (`["<project>:<regex>=>refuse|note"]`), matches against all candidate
 // projects for the caller (registry `cwd_project` and `seat.record.project`, with `*` or trailing
 // `<prefix>*` project selectors), extracts outbound chat body text from `fleet chat post`,
-// `fleet chat dm`, `fleet chat meld say`, and `fleet chat meld rapid`, and refuses or notes
+// `fleet chat dm` and `fleet chat meld say`, and refuses or notes
 // matching posts. Empty disables the guard.
 import type { Facts, Host, Json, RungDescriptor, ShellCommand, Verdict } from "../host.d.ts";
 
@@ -43,9 +43,7 @@ const CHAT_ACTS: readonly ActSpec[] = [
   { prefix: ["fleet", "chat", "post"], skipFirstPos: "never" },
   { prefix: ["fleet", "chat", "dm"], skipFirstPos: "always", skipFlags: ["--read"] },
   { prefix: ["fleet", "chat", "meld", "say"], skipFirstPos: "unless_room_flag" },
-  { prefix: ["fleet", "chat", "meld", "rapid"], skipFirstPos: "unless_room_flag" },
   { prefix: ["fleet", "chat", "meeting", "say"], skipFirstPos: "unless_room_flag" },
-  { prefix: ["fleet", "chat", "meeting", "rapid"], skipFirstPos: "unless_room_flag" },
 ];
 
 interface ParsedRule {

@@ -313,6 +313,49 @@ pub fn commit_time_opt<E>(repo: &Path, sha: &str, compute: impl FnOnce() -> Resu
     commit_time(repo, sha, compute).ok().filter(|t| *t > 0).map(|t| t as f64)
 }
 
+static COMMIT_EXISTS_CACHE: OnceLock<Mutex<OidPairCache<()>>> = OnceLock::new();
+
+fn commit_exists_cache() -> &'static Mutex<OidPairCache<()>> {
+    COMMIT_EXISTS_CACHE.get_or_init(|| {
+        crate::heap::register(|| {
+            use crate::heap::Reading;
+            let r = Reading::new(
+                "infra.revlist_cache.commit_exists_cache",
+                "revlist_cache.rs:COMMIT_EXISTS_CACHE",
+                "immutable positive commit-existence cache",
+            )
+            .bound(ANCESTOR_CACHE_CAP);
+            let Some(held) = COMMIT_EXISTS_CACHE.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.entries.len()))])
+        });
+        Mutex::new(OidPairCache::default())
+    })
+}
+
+/// Cached positive existence check (`cat-file -e <sha>^{commit}` / `rev-parse --verify -q <sha>^{commit}`) for an
+/// immutable full 40/64-hex commit OID in `repo`.
+///
+/// - Only full 40/64-hex OIDs use the cache; symbolic refs and short prefixes always run live.
+/// - Only positive (`true`) answers are cached (once a full-OID commit exists in a repository, it remains a valid
+///   commit object there). Negative (`false`) answers are never cached and are asked again on the next call.
+pub fn commit_exists(repo: &Path, sha: &str, compute: impl FnOnce() -> bool) -> bool {
+    let Some(sha) = normalize_oid(sha) else {
+        return compute();
+    };
+    let repo_key = gitdirs_no_spawn(repo)
+        .map(|(_, common)| common)
+        .unwrap_or_else(|| cache_repo_key(repo));
+    OidPairCache::get_or_compute(
+        commit_exists_cache(),
+        ANCESTOR_CACHE_CAP,
+        (repo_key, sha.clone(), sha),
+        || if compute() { Ok(()) } else { Err(()) },
+    )
+    .is_ok()
+}
+
 fn cache_repo_key(repo: &Path) -> PathBuf {
     std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf())
 }
@@ -361,6 +404,7 @@ fn insert(key: CacheKey, val: CachedCount, stamp: Option<ObjectStoreStamp>) {
     state.entries.insert(key, CacheEntry { seq, val, stamp });
 }
 
+/// own-stamp: a directory's identity: the revlist holds the dir, not a file
 fn stamp_of(path: &Path) -> Option<DirStamp> {
     let m = std::fs::symlink_metadata(path).ok()?;
     Some(DirStamp {
@@ -664,7 +708,7 @@ fn toplevel_walk(start: &Path, declines: &dyn Fn(&Path, bool) -> bool) -> Option
 /// with a readable HEAD, objects and refs, and a config that moves no worktree and asks for no unknown format. None
 /// everywhere else (no repository, bare, submodule, another owner, anything unread): the caller starts git. The
 /// environment is the caller's to judge ([`crate::child`]).
-pub(crate) fn certain_toplevel(dir: &Path) -> Option<PathBuf> {
+pub fn certain_toplevel(dir: &Path) -> Option<PathBuf> {
     if !dir.is_dir() {
         return None;
     }

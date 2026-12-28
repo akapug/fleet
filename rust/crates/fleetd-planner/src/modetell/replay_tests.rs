@@ -177,7 +177,7 @@ fn hm(t: f64) -> String {
 fn the_1217_readings_replay_without_flapping_or_restamping() {
     let seen = replay("1217");
     let s = Settings::empty();
-    let dwell = s.number("capacity.mode_min_dwell_s").unwrap_or_default();
+    let dwell = modes::MODE_MIN_DWELL_S;
     assert!(dwell > 0.0, "the dwell is a shipped default");
     for x in &seen {
         eprintln!("{} {:<7} lanes {:?} since {} {}{}{} creds {:?} | {}", hm(x.at), x.mode, x.lanes, hm(x.since),
@@ -239,7 +239,7 @@ fn the_1218_readings_step_the_lanes_on_a_steady_drain() {
     let seen = replay_with("1218", "antigravity", START_1218, last,
                            &|root, now| readings(root, now, &resets, &samples, running_at(&head, now)));
     let s = Settings::empty();
-    let (step, dwell) = (s.number("capacity.lane_step_max").unwrap_or_default() as i64, s.number("capacity.mode_min_dwell_s").unwrap_or_default());
+    let (step, dwell) = (s.number("capacity.lane_step_max").unwrap_or_default() as i64, modes::MODE_MIN_DWELL_S);
     assert!(step > 0 && dwell > 0.0, "the step and dwell are shipped defaults");
     for x in &seen {
         eprintln!("{} {:<7} lanes {:?} window {:?} running {} {}| {}", hm(x.at), x.mode, x.lanes, x.window,
@@ -323,7 +323,7 @@ fn family_replay(family: &str) -> (Vec<Seen>, i64, Vec<String>) {
     let (start, last) = (rows[0]["at"].as_f64().unwrap(), rows.last().unwrap()["at"].as_f64().unwrap());
     let seen = replay_with(&format!("fam-{family}"), family, start, last, &|root, now| ledger_pool(root, now, family, &word, &head, &rows));
     let s = Settings::empty();
-    let (step, dwell) = (s.number("capacity.lane_step_max").unwrap_or_default() as i64, s.number("capacity.mode_min_dwell_s").unwrap_or_default());
+    let (step, dwell) = (s.number("capacity.lane_step_max").unwrap_or_default() as i64, modes::MODE_MIN_DWELL_S);
     assert!(step > 0 && dwell > 0.0, "the step and dwell are shipped defaults");
     for x in &seen {
         eprintln!("{} {:<7} lanes {:?} window {:?} {}| {}", hm(x.at), x.mode, x.lanes, x.window, if x.edge { "EDGE " } else { "" },
@@ -445,7 +445,7 @@ fn waste_events(seen: &[Seen]) -> Vec<String> {
 fn the_room_a_near_refill_would_strand_steps_the_lanes_up() {
     let seen = team_replay("waste-near", "near", None, 0.0, json!({}));
     let s = Settings::empty();
-    let (step, dwell) = (s.number("capacity.lane_step_max").unwrap_or_default() as i64, s.number("capacity.mode_min_dwell_s").unwrap_or_default());
+    let (step, dwell) = (s.number("capacity.lane_step_max").unwrap_or_default() as i64, modes::MODE_MIN_DWELL_S);
     assert!(step > 0 && dwell > 0.0, "the step and dwell are shipped defaults");
     let first = &seen[0].row;
     let waste = first["waste"]["pct"].as_f64().unwrap_or_default();
@@ -476,7 +476,7 @@ fn the_room_a_near_refill_would_strand_steps_the_lanes_up() {
 fn inside_its_window_the_reserve_no_longer_holds_the_stranded_room_back() {
     // Owner canon (store claude-pool-ration-to-the-reset): near the reset spend every remaining percent.
     let s = Settings::empty();
-    let (reserve, share) = (s.number("evenpace.reserve_pct").unwrap_or_default(), s.number("capacity.mode.refill_waste_pct").unwrap_or_default());
+    let (reserve, share) = (crate::publisher::RESERVE_PCT, s.number("capacity.mode.refill_waste_pct").unwrap_or_default());
     let seen = team_replay("waste-reserve-in", "near", Some(reserve), 0.0, json!({}));
     assert!(seen[0].row["waste"]["pct"].as_f64().unwrap_or_default() > share, "{}", seen[0].row);
     assert!(lifted(&seen) && !waste_events(&seen).is_empty(), "at the reserve inside the window the stranded room moved no lane: {:?}",
@@ -486,9 +486,9 @@ fn inside_its_window_the_reserve_no_longer_holds_the_stranded_room_back() {
 #[test]
 fn outside_its_window_or_stale_or_behind_a_long_wall_the_stranded_room_moves_nothing() {
     let s = Settings::empty();
-    let (reserve, share) = (s.number("evenpace.reserve_pct").unwrap_or_default(), s.number("capacity.mode.refill_waste_pct").unwrap_or_default());
-    let max_age = s.number("capacity.mode.refill_waste_max_age_s").unwrap_or_default();
-    let short_wall_h = s.number("capacity.mode.short_wall_h").unwrap_or_default();
+    let (reserve, share) = (crate::publisher::RESERVE_PCT, s.number("capacity.mode.refill_waste_pct").unwrap_or_default());
+    let max_age = 1800.0_f64;
+    let short_wall_h = modes::MODE_SHORT_WALL_H;
     // The same reading at the reserve, its refill 11.5h out, past a window drawn at 6h: the reserve stands.
     let reserve_out = team_replay("waste-reserve-out", "near", Some(reserve), 0.0, json!({"capacity.mode.refill_waste_within_h": 6}));
     assert!(reserve_out[0].row["waste"]["pct"].as_f64().unwrap_or_default() > share, "{}", reserve_out[0].row);

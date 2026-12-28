@@ -16,6 +16,7 @@ use crate::publisher::kernel::{forecast, same_reset, segment, Row as WalkRow, HO
 use crate::publisher::{bind_plan, measured_key, policy, round, Cfg as PaceCfg, Point};
 use crate::settings::Settings;
 use fleetd_infra::child;
+use fleetd_infra::curlcfg::curl_quote;
 use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::json::{decode, encode, truthy, truthy_opt};
 use fleetd_infra::ledger_resume::{self, bits_json, bits_of, checkpoint_path, fold_kept_since, pace_this_thread, window_start_with, Checkpoint, LedgerCursor};
@@ -78,22 +79,6 @@ fn valid_http_url(url: &str) -> bool {
 
 fn valid_header_token(value: &str) -> bool {
     !value.is_empty() && !value.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-fn curl_quote(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(b'"');
-    for &b in bytes {
-        match b {
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            0x0b => out.extend_from_slice(b"\\v"),
-            _ => out.push(b),
-        }
-    }
-    out.push(b'"');
 }
 
 fn build_curl_config(url: &str, token: &str, account_id: Option<&str>) -> Option<Vec<u8>> {
@@ -1086,18 +1071,28 @@ fn deadline_advice(zone: &Zone, record: &Value, credits: &Value) -> String {
     if text.is_empty() { text } else { format!(". {text}") }
 }
 
+const WINDOW_H: f64 = 6.0;
+const WEIGHT_MIN_DELTA_PCT: f64 = 3.0;
+const TOP_SEATS_S: f64 = 10_800.0;
+const TOP_SEATS: usize = 3;
+const TOP_SEAT_MIN_SHARE: f64 = 0.05;
+const WEIGHT_CARRY_MAX_AGE_S: f64 = 604_800.0;
+const PROBE_TIMEOUT_S: f64 = 15.0;
+const HISTORY_MAX_BYTES: u64 = 4_194_304;
+const HISTORY_KEEP_S: f64 = 691_200.0;
+const WEIGHT_SPAN_S: f64 = 604_800.0;
+const PROXYUSAGE_BUCKET_S: i64 = 60;
+
 fn read_runway(
     s: &Settings, user_home: Option<&Path>, lines: &[Value], usage: Option<&UsageFold>,
     now: f64, policies: &Result<(), String>, pool_policy: &Value,
 ) -> Value {
     let pace_cfg = PaceCfg::of(s);
     let zone = Zone::load(Path::new(&s.text("clock.zoneinfo_dir")), &s.text("clock.zone")).unwrap_or_else(|_| Zone::utc());
-    let (window_h, weight_min_delta, top_seats_s, top_seats, top_seat_min_share, _restore_fraction) = (
-        s.number("codexpace.window_h").unwrap_or(6.0).max(0.1), s.number("codexpace.weight_min_delta_pct").unwrap_or(3.0),
-        s.number("codexpace.top_seats_s").unwrap_or(10_800.0).max(1.0), s.number("codexpace.top_seats").unwrap_or(3.0).max(0.0) as usize,
-        s.number("codexpace.top_seat_min_share").unwrap_or(0.05), s.number("codexpace.restore_fraction").unwrap_or(0.5),
+    let (window_h, weight_min_delta, top_seats_s, top_seats, top_seat_min_share) = (
+        WINDOW_H, WEIGHT_MIN_DELTA_PCT, TOP_SEATS_S, TOP_SEATS, TOP_SEAT_MIN_SHARE,
     );
-    let carry_max_s = s.number("codexpace.weight_carry_max_age_s").unwrap_or(604_800.0).max(0.0);
+    let carry_max_s = WEIGHT_CARRY_MAX_AGE_S;
     let mut ordered: Vec<&Value> = lines.iter().filter(|l| l.is_object() && num(l.get("ts")).is_some()).collect();
     ordered.sort_by(|a, b| num(a.get("ts")).unwrap_or(0.0).total_cmp(&num(b.get("ts")).unwrap_or(0.0)));
     let mut series: BTreeMap<String, Vec<(f64, Value)>> = BTreeMap::new();
@@ -1225,9 +1220,9 @@ fn read_runway(
     })
 }
 
-fn build_seat_burn(s: &Settings, usage: Option<&UsageFold>, now: f64) -> Value {
+fn build_seat_burn(usage: Option<&UsageFold>, now: f64) -> Value {
     // The window the pace's burn is read over (modes.rs MainPace): the shares divide that burn, so they span the same hours.
-    let window_s = s.number("pace.main_window_s").unwrap_or(7200.0).max(1.0);
+    let window_s = crate::modes::MAIN_PACE_WINDOW_S;
     let Some(u) = usage else {
         return json!({"v": V, "ts": now, "window_s": window_s, "families": {}, "why": "the proxy-usage ledger could not be read"});
     };
@@ -1340,7 +1335,7 @@ impl Budget {
         let Some(token) = acct.access_token.as_deref().filter(|t| !t.is_empty()) else {
             return Self::unknown_row(acct, "no-credentials", "pooled record carries no access token".into(), None, None);
         };
-        let data = match (self.fetch)(&s.text("codexbudget.usage_url"), token, acct.account_id.as_deref(), s.number("codexbudget.probe_timeout_s").unwrap_or(15.0)) {
+        let data = match (self.fetch)(&s.text("codexbudget.usage_url"), token, acct.account_id.as_deref(), PROBE_TIMEOUT_S) {
             FetchReply::HttpError(401 | 403) => return Self::unknown_row(acct, "needs_reauth",
                 "pooled access token rejected; the proxy refreshes its own copy, codex refreshes the home's; re-pool with `fleet codex pool <name>`".into(), None, None),
             FetchReply::HttpError(code) => return Self::unknown_row(acct, &format!("http_{code}"), format!("usage endpoint answered http_{code}"), None, None),
@@ -1444,15 +1439,15 @@ impl Budget {
     }
 
     // writes: fleet's own
-    fn append_history(&self, s: &Settings, line: &Value) -> Result<(), String> {
+    fn append_history(&self, line: &Value) -> Result<(), String> {
         let path = self.state_path(HISTORY_NAME);
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?; }
         let lock_path = PathBuf::from(format!("{}.lock", path.display()));
         let _guard = LockGuard::exclusive_until(&lock_path, Instant::now() + Duration::from_secs(10), Duration::from_millis(20))
             .map_err(|e| format!("{}: {e}", lock_path.display()))?;
-        let max_bytes = s.number("codexpace.history_max_bytes").unwrap_or(4_194_304.0).max(1024.0) as u64;
+        let max_bytes = HISTORY_MAX_BYTES;
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > max_bytes) {
-            let (keep_s, line_ts) = (s.number("codexpace.history_keep_s").unwrap_or(691_200.0), num(line.get("ts")).unwrap_or(0.0));
+            let (keep_s, line_ts) = (HISTORY_KEEP_S, num(line.get("ts")).unwrap_or(0.0));
             let file = open_no_follow(&path, OpenOptions::new().read(true), true)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1506,7 +1501,7 @@ impl Budget {
             Err(why) => (Err(why), json!({"v": 1, "account_classes": s.get("capacity_pool.account_classes"),
                                           "wall_min_hours": s.get("capacity_pool.wall_min_hours")})),
         };
-        let ceiling = s.number("codexbudget.soft_ceiling_pct").unwrap_or(90.0);
+        let ceiling = 90.0;
         let (accounts, census) = self.census(&s, &policies, now);
         if census == CENSUS_UNREAD {
             return Ok(json!({"census": census, "accounts": 0, "probes": 0, "written": false, "runway": false,
@@ -1517,14 +1512,14 @@ impl Budget {
         self.write_budget(&rows, ceiling, now, census)?;
         let bound: Vec<Value> = rows.iter().map(|r| bind_row(r, &policies, now)).collect();
         let pane = self.pane_logins(&s, &rows, now, ceiling, &policies);
-        let appended = self.append_history(&s, &Self::history_line(&bound, now, &policies, &pane)).is_ok();
-        let (lines, history_why) = match self.history.read(&self.state_path(HISTORY_NAME), now, s.number("codexpace.weight_span_s").unwrap_or(604_800.0)) {
+        let appended = self.append_history(&Self::history_line(&bound, now, &policies, &pane)).is_ok();
+        let (lines, history_why) = match self.history.read(&self.state_path(HISTORY_NAME), now, WEIGHT_SPAN_S) {
             Ok(l) => (l, Value::Null),
             Err(why) => (Vec::new(), json!(why)),
         };
         let (usage_ok, ledger_bytes) = match self.usage.read(
-            &self.root.join("proxy-usage.jsonl"), now, s.number("proxyusage.bucket_s").unwrap_or(60.0) as i64,
-            s.number("proxyusage.retain_s").unwrap_or(691_200.0), s.number("proxyusage.seek_slack_s").unwrap_or(86_400.0),
+            &self.root.join("proxy-usage.jsonl"), now, PROXYUSAGE_BUCKET_S,
+            691_200.0, 86_400.0,
             s.number("seats.facts_cold_fold_mb_s").unwrap_or(8.0),
         ) {
             Ok(n) => (true, n),
@@ -1535,7 +1530,7 @@ impl Budget {
             crate::looptest::publish(&self.root, "codex", spent);
         }
         write_record(&self.state_path(RUNWAY_NAME), &read_runway(&s, self.user_home.as_deref(), &lines, usage_ref, now, &policies, &pool_policy))?;
-        write_record(&self.state_path(SEAT_BURN_NAME), &build_seat_burn(&s, usage_ref, now))?;
+        write_record(&self.state_path(SEAT_BURN_NAME), &build_seat_burn(usage_ref, now))?;
         Ok(json!({"census": census, "accounts": rows.len(), "pane_logins": pane.len(), "probes": probes,
                   "written": true, "runway": true, "history": appended, "history_why": history_why,
                   "ledger_bytes": ledger_bytes, "ms": t0.elapsed().as_millis() as i64}))
@@ -1546,7 +1541,7 @@ impl Budget {
 
 fn pass_period_s(s: &Settings) -> f64 {
     let base = s.number("proxywatch.interval_s").unwrap_or(900.0);
-    let (mut period, unit) = (safe_duration_secs(base, 900.0, 10.0, MAX_WORKER_DELAY_S).as_secs_f64(), s.text("burn.pass_unit"));
+    let (mut period, unit) = (safe_duration_secs(base, 900.0, 10.0, MAX_WORKER_DELAY_S).as_secs_f64(), "fleet-proxywatch");
     for w in s.words("timerhealth.cadence") {
         if let Some((stem, span)) = w.split_once('=') {
             if stem.trim().strip_suffix(".timer").unwrap_or(stem.trim()) == unit {
@@ -1902,7 +1897,7 @@ mod tests {
             let ledger = dir.join("proxy-usage.jsonl");
             let read = |fold: &mut UsageFold| fold.read(&ledger, now, 60, 3600.0, 0.0, 0.0).unwrap();
             let failed = |fold: &UsageFold| {
-                let doc = build_seat_burn(&Settings::empty(), Some(fold), now);
+                let doc = build_seat_burn(Some(fold), now);
                 doc["families"]["codex"]["failed"]["seat"]["tokens"].as_f64()
             };
             std::fs::write(&ledger, format!("{head}{}", middle.trim_end())).unwrap();
@@ -2067,7 +2062,7 @@ mod tests {
 
         let budget = Budget::new(&dir, None, Arc::new(|_, _, _, _| unreachable!()));
         let new_line = json!({"v": V, "id": "codex-budget:new", "ts": 1_800_000_060.0, "accounts": []});
-        let res = budget.append_history(&Settings::empty(), &new_line);
+        let res = budget.append_history(&new_line);
         let trimmed = fleetd_infra::fs::read_regular(&history).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
 

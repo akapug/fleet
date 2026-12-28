@@ -43,6 +43,38 @@ pub const TERMINAL_SUFFIXES: [&str; 2] = [".exit", ".orphaned"];
 /// The refusal an archive or cold candidate reads while duty 3's eviction pair is not wired.
 pub const EVICTION_PAIR_UNWIRED: &str = "the archive-then-evict pair is not wired in fleet 0.1 yet";
 
+const TOOL_CACHES_IDLE_DAYS: i64 = 1;
+const IDLE_UNOWNED_IDLE_DAYS: i64 = 14;
+const RAM_SCRATCH_IDLE_DAYS: i64 = 2;
+const SEAT_SCRATCH_IDLE_DAYS: i64 = 2;
+const JOB_SCRATCH_IDLE_DAYS: i64 = 2;
+const MAX_MOVES_PER_RUN: i64 = 4;
+const TOOL_CACHES_MAX_MOVES: i64 = 256;
+const SLICES_BATCH: usize = 200;
+const FLEET_ESTATE_WORK_FILES: &[&str] = &[".patch", ".diff", ".md", ".bundle"];
+
+#[derive(Clone, Copy, Debug)]
+pub enum IdleDays {
+    Fixed(i64),
+    Setting(&'static str),
+}
+
+impl IdleDays {
+    fn days(self, settings: &Settings) -> f64 {
+        match self {
+            IdleDays::Fixed(d) => d as f64,
+            IdleDays::Setting(k) => settings.number(k),
+        }
+    }
+
+    fn display(self, settings: &Settings) -> String {
+        match self {
+            IdleDays::Fixed(d) => d.to_string(),
+            IdleDays::Setting(k) => py_value(&settings.value(k)),
+        }
+    }
+}
+
 pub struct Class {
     pub name: &'static str,
     pub unit: &'static str,
@@ -51,23 +83,23 @@ pub struct Class {
     pub seat: bool,
     pub records: Option<&'static str>,
     pub paths: &'static str,
-    pub idle: &'static str,
+    pub idle: IdleDays,
     pub estate: bool,
 }
 
 pub const CLASSES: [Class; 6] = [
     Class { name: "tool_caches", unit: "child", act: "delete", ram: false, seat: false, records: None,
-            paths: "disk.class.tool_caches.paths", idle: "disk.class.tool_caches.idle_days", estate: false },
+            paths: "disk.class.tool_caches.paths", idle: IdleDays::Fixed(TOOL_CACHES_IDLE_DAYS), estate: false },
     Class { name: "idle_unowned", unit: "match", act: "cold", ram: false, seat: false, records: None,
-            paths: "disk.class.idle_unowned.paths", idle: "disk.class.idle_unowned.idle_days", estate: false },
+            paths: "disk.class.idle_unowned.paths", idle: IdleDays::Fixed(IDLE_UNOWNED_IDLE_DAYS), estate: false },
     Class { name: "ram_scratch", unit: "match", act: "archive", ram: true, seat: false, records: None,
-            paths: "disk.class.ram_scratch.paths", idle: "disk.class.ram_scratch.idle_days", estate: false },
+            paths: "disk.class.ram_scratch.paths", idle: IdleDays::Fixed(RAM_SCRATCH_IDLE_DAYS), estate: false },
     Class { name: "seat_scratch", unit: "match", act: "archive", ram: false, seat: true, records: Some("disk.class.seat_scratch.records"),
-            paths: "disk.class.seat_scratch.paths", idle: "disk.class.seat_scratch.idle_days", estate: false },
+            paths: "disk.class.seat_scratch.paths", idle: IdleDays::Fixed(SEAT_SCRATCH_IDLE_DAYS), estate: false },
     Class { name: "job_scratch", unit: "match", act: "archive", ram: false, seat: false, records: Some("disk.class.job_scratch.records"),
-            paths: "disk.class.job_scratch.paths", idle: "disk.class.job_scratch.idle_days", estate: false },
+            paths: "disk.class.job_scratch.paths", idle: IdleDays::Fixed(JOB_SCRATCH_IDLE_DAYS), estate: false },
     Class { name: "fleet_estate", unit: "match", act: "trash", ram: false, seat: false, records: None,
-            paths: "disk.class.fleet_estate.paths", idle: "disk.class.fleet_estate.idle_days", estate: true },
+            paths: "disk.class.fleet_estate.paths", idle: IdleDays::Setting("disk.class.fleet_estate.idle_days"), estate: true },
 ];
 
 #[derive(Default, Debug)]
@@ -627,8 +659,8 @@ fn run_caches(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut Repo
     if entries.is_empty() {
         return;
     }
-    let bound = settings.number(class.idle) * DAY;
-    let max_moves = settings.int("disk.class.tool_caches.max_moves").max(0);
+    let bound = class.idle.days(settings) * DAY;
+    let max_moves = TOOL_CACHES_MAX_MOVES;
     let trash = match declared_trash(settings) {
         Ok(t) => t,
         Err(e) => {
@@ -680,7 +712,7 @@ fn run_caches(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut Repo
                 continue;
             }
             if gone >= max_moves {
-                rep.note(format!("  move budget (disk.class.tool_caches.max_moves) spent; {} waits", path.display()));
+                rep.note(format!("  move budget ({TOOL_CACHES_MAX_MOVES}) spent; {} waits", path.display()));
                 return;
             }
             let ident = match scanned(&rp) {
@@ -763,10 +795,11 @@ fn not_as_planned(row: &Row, act: Act, ident: Ident) -> Option<String> {
 pub fn run_classes(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut Report, proc: &Path, mounts: &str, global_dir: Option<&Path>, hooks: &EstateHooks) {
     let mut fences = fences(settings);
     let me = getuid();
-    let moves_left = settings.int("disk.max_moves_per_run");
+    let moves_left = MAX_MOVES_PER_RUN;
     let cold_path = settings.text("disk.cold_path");
     if !cold_path.is_empty() {
-        fences.push(real(&Path::new(&expand(&cold_path)).join(settings.text("disk.cold_subdir"))));
+        const COLD_SUBDIR: &str = "fab-disk";
+        fences.push(real(&Path::new(&expand(&cold_path)).join(COLD_SUBDIR)));
     }
     if plan.is_some() {
         return run_caches(settings, plan, now, rep, proc, global_dir, fences, hooks);
@@ -774,12 +807,12 @@ pub fn run_classes(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut
     let mut table: Option<Vec<(String, String)>> = None;
     for class in CLASSES.iter().filter(|c| !c.estate) {
         let name = class.name;
-        rep.note(format!("disk class {name}: {}, idle {} d", class.act, py_value(&settings.value(class.idle))));
+        rep.note(format!("disk class {name}: {}, idle {} d", class.act, class.idle.display(settings)));
         if class.act == "delete" {
             run_caches(settings, None, now, rep, proc, global_dir, fences.clone(), hooks);
             continue;
         }
-        let bound = settings.number(class.idle) * DAY;
+        let bound = class.idle.days(settings) * DAY;
         let (mut seat_named, mut seat_recs) = (None, None);
         if class.seat {
             let recs = seat_records(settings);
@@ -907,7 +940,7 @@ pub fn run_classes(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut
                     continue;
                 }
                 if moves_left <= 0 {
-                    rep.note(format!("  move budget (disk.max_moves_per_run) spent; {} waits", path.display()));
+                    rep.note(format!("  move budget ({MAX_MOVES_PER_RUN}) spent; {} waits", path.display()));
                     continue;
                 }
                 rep.unknown(format!("{name}: {EVICTION_PAIR_UNWIRED}"));
@@ -918,8 +951,9 @@ pub fn run_classes(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut
 
 /// fleet_estate's trash subdirectory: a move lands at `<disk.trash_path>/fleet-disk/<UTC stamp>-<n>/<its absolute path>`, the stamp
 /// unit trash-reap ages by its name and deletes past `trash.retention_days`.
-/// Each entry has a stamp unit of its own, so one the trash reap must hold never holds the others its pass moved.
-pub const ESTATE_SUBDIR: &str = "fleet-disk";
+/// Each entry has a stamp unit of its own, so one the trash reap must hold never holds the others its pass moved. The job outputs
+/// only a released room held lie here too, for 30 days (fleetd-tasks trash_release).
+pub const ESTATE_SUBDIR: &str = fleetd_tasks::trash_release::SHELF;
 /// tool_caches' trash subdirectory, the same shape. The trash reap asks `cache_moved` about git metadata under it.
 pub const CACHE_SUBDIR: &str = "fleet-cache";
 /// The moves ledger's file name under `<fleet global>/.state` when `gc.moves_ledger` names none.
@@ -1188,7 +1222,7 @@ struct TreeWalk {
 /// One walk that never follows a link. It stops at the first entry written after `young_after` (a live tree is never walked
 /// whole: its newest write then reads young, and nothing else is needed). Err on any unreadable entry: unreadable is never
 /// idle. `work_ends` are the names work files end in, for a class that asks (gc_keep::is_work).
-fn tree_walk(path: &Path, young_after: f64, records: &Records, work_ends: Option<&[String]>) -> Result<TreeWalk, String> {
+fn tree_walk(path: &Path, young_after: f64, records: &Records, work_ends: Option<&[&str]>) -> Result<TreeWalk, String> {
     let (mut w, mut stack) = (TreeWalk::default(), vec![path.to_path_buf()]);
     while let Some(here) = stack.pop() {
         let md = fs::symlink_metadata(&here).map_err(|e| format!("{} unreadable ({})", here.display(), exc(&e)))?;
@@ -1644,7 +1678,7 @@ fn reconcile(ledger: &Path, class: &str, apply: bool, now: f64, rep: &mut Report
 /// Why fleet_estate keeps one match (None when it may move), or "young": write age, a record a setting names, work inside it, an open
 /// lease, a process that holds or names it. Err is UNKNOWN: the match stays.
 #[allow(clippy::too_many_arguments)] // the match, its age, and the four readings that may keep it
-fn estate_refusal(real: &str, leaf: &str, bound: f64, now: f64, census: &mut EstateCensus, lanes: &BTreeSet<String>, records: &Records, work_ends: &[String])
+fn estate_refusal(real: &str, leaf: &str, bound: f64, now: f64, census: &mut EstateCensus, lanes: &BTreeSet<String>, records: &Records, work_ends: &[&str])
                   -> Result<(Option<String>, TreeWalk), String> {
     let walk = tree_walk(Path::new(real), now - bound, records, Some(work_ends))?;
     if now - walk.newest < bound {
@@ -1700,7 +1734,7 @@ pub fn run_estate_with(settings: &Settings, plan: Option<&Plan>, now: f64, rep: 
     if entries.is_empty() {
         return;
     }
-    let idle = settings.number(class.idle);
+    let idle = class.idle.days(settings);
     let bound = idle * DAY;
     let max_moves = settings.int("disk.class.fleet_estate.max_moves").clamp(0, 1_000_000);
     rep.note(format!("disk class {name}: rename to the trash, idle {} d (max_moves {max_moves})", crate::py_g(idle)));
@@ -1737,7 +1771,7 @@ pub fn run_estate_with(settings: &Settings, plan: Option<&Plan>, now: f64, rep: 
             return;
         }
     };
-    let work_ends = settings.words("disk.class.fleet_estate.work_files");
+    let work_ends = FLEET_ESTATE_WORK_FILES;
     let mut fences = fences(settings);
     fences.push(real(Path::new(&trash)));
     fences.push(real(ledger.parent().unwrap_or(Path::new("/"))));
@@ -1795,7 +1829,7 @@ pub fn run_estate_with(settings: &Settings, plan: Option<&Plan>, now: f64, rep: 
                 kept += 1;
                 continue;
             }
-            let (why, walk) = match estate_refusal(&rp, &leaf, bound, now, &mut census, &lanes, &records, &work_ends) {
+            let (why, walk) = match estate_refusal(&rp, &leaf, bound, now, &mut census, &lanes, &records, work_ends) {
                 Ok(got) => got,
                 Err(e) => {
                     rep.unknown(format!("{name} {}: {e}", path.display()));
@@ -1847,8 +1881,10 @@ pub fn run_estate_with(settings: &Settings, plan: Option<&Plan>, now: f64, rep: 
 
 /// The empty `<prefix><pid>.slice` units under `disk.slices.root`, reaped through `disk.slices.stop_argv` in batches.
 pub fn run_slices(settings: &Settings, apply: bool, now: f64, rep: &mut Report, proc: &Path) {
+    const SLICES_PREFIX: &str = "agents-pid";
+    const SLICES_IDLE_S: f64 = 600.0;
     let root = expand(&settings.text("disk.slices.root"));
-    let prefix = settings.text("disk.slices.prefix");
+    let prefix = SLICES_PREFIX;
     rep.note(format!("disk slices: empty {prefix}*.slice under {root}"));
     let names = match fs::read_dir(&root) {
         Ok(rd) => {
@@ -1861,10 +1897,10 @@ pub fn run_slices(settings: &Settings, apply: bool, now: f64, rep: &mut Report, 
             return;
         }
     };
-    let idle = settings.number("disk.slices.idle_s");
+    let idle = SLICES_IDLE_S;
     let mut empty = Vec::new();
     for name in names {
-        let Some(pid) = name.strip_prefix(prefix.as_str()).and_then(|r| r.strip_suffix(".slice")) else { continue };
+        let Some(pid) = name.strip_prefix(prefix).and_then(|r| r.strip_suffix(".slice")) else { continue };
         if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
@@ -1901,7 +1937,7 @@ pub fn run_slices(settings: &Settings, apply: bool, now: f64, rep: &mut Report, 
         rep.act("slices", format!("reap {} empty slice units ({} ... {})", empty.len(), empty[0], empty[empty.len() - 1]), false);
         return;
     }
-    let size = settings.int("disk.slices.batch").max(1) as usize;
+    let size = SLICES_BATCH;
     let argv = settings.words("disk.slices.stop_argv");
     let mut reaped = 0;
     for batch in empty.chunks(size) {

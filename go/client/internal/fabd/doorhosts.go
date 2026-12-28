@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -47,11 +48,19 @@ func hostsFromConf(raw any) ([]string, error) {
 
 // confSetting is transport.py's door_setting: a whole number >= 0 in the door, else the shipped default.
 func confSetting(gw map[string]any, key string, shipped int64) int64 {
-	if _, ok := gw[key]; !ok {
-		return shipped
-	}
-	if value := confInt(gw, key); value >= 0 {
-		return value
+	switch v := gw[key].(type) {
+	case json.Number:
+		if value, err := strconv.ParseInt(v.String(), 10, 64); err == nil && value >= 0 {
+			return value
+		}
+	case int:
+		if v >= 0 {
+			return int64(v)
+		}
+	case int64:
+		if v >= 0 {
+			return v
+		}
 	}
 	return shipped
 }

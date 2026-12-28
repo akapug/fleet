@@ -5,7 +5,7 @@
 //! `next_retry_after`, `updated_at`); an auth of an allowed file that the proxy still holds unavailable, whose hold the
 //! reading postdates, gets `POST /v0/management/reset-quota {"auth_index": ...}` (quota.go ResetQuota). Right after an
 //! autoreset CONSUME the spent account's file is cleared on every proxy whatever the older reading says. Each clear is one
-//! [FYI] row in `proxywatch.outbox_fyi_room`. The calls go through proxymgmt.rs, the proxyusage meter's own client, with
+//! [FYI] row in the `seats` room. The calls go through proxymgmt.rs, the proxyusage meter's own client, with
 //! the proxy's own `proxyusage.secret_file`; the key is never logged, and a row names the auth by its index, never by
 //! the file (a file name can carry the account's address).
 
@@ -23,7 +23,7 @@ pub const PROXIES: &str = "proxywatch.quota_clear_proxies";
 /// Where the codex proxy instances live, one folder each with its `config.yaml` and management secret.
 pub const INSTANCES_REL: &str = "seats/codex/instances";
 const SECRET_FILE: &str = "proxyusage.secret_file";
-const TIMEOUT: &str = "proxyusage.timeout_s";
+const TIMEOUT_S: f64 = 2.0;
 const AUTH_FILES: &str = "/v0/management/auth-files";
 const RESET_QUOTA: &str = "/v0/management/reset-quota";
 const CONFIG_MAX: u64 = 1 << 20;
@@ -125,7 +125,7 @@ pub fn proxies(root: &Path, s: &Settings) -> Vec<String> {
 pub fn live(root: &Path, s: &Settings) -> Box<Call<'static>> {
     let base = root.join(INSTANCES_REL);
     let secret_file = s.text(SECRET_FILE);
-    let timeout = fleetd_infra::time::safe_duration_secs(s.number(TIMEOUT).unwrap_or(2.0).clamp(0.1, 60.0));
+    let timeout = fleetd_infra::time::safe_duration_secs(TIMEOUT_S);
     Box::new(move |proxy, method, path, body| {
         let dir = base.join(proxy);
         let (raw, _) = fleetd_infra::fs::read_no_follow(&dir.join("config.yaml"), CONFIG_MAX, false).map_err(|e| format!("config unreadable ({e})"))?;

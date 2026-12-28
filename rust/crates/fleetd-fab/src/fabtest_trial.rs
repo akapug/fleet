@@ -44,12 +44,12 @@ const LOG_NAME: &str = "fabtest-trial.jsonl";
 const LOGGED_KEY: &str = "fabtest_logged";
 
 #[derive(Debug, Default)]
-struct Rules {
+pub(crate) struct Rules {
     on: bool,
     projects: BTreeSet<String>,
 }
 
-fn rules(v: &Value) -> Result<Rules, String> {
+pub(crate) fn rules(v: &Value) -> Result<Rules, String> {
     let bad = |w: &str| format!("policy.{SETTING}: {w} is none of on, off or project=NAME");
     let mut out = Rules { on: true, ..Rules::default() };
     for word in v.as_array().ok_or_else(|| format!("policy.{SETTING} must be a list of words"))? {
@@ -103,12 +103,10 @@ fn side_of(lane: &str) -> Side {
     if byte.is_multiple_of(2) { Side::Even } else { Side::Odd }
 }
 
-/// The project scope: no `project=` words covers every project; else the project's display name must be named.
-fn in_scope(snap: &StoreSnapshot, req: &SubmitRequest, rules: &Rules) -> bool {
-    if rules.projects.is_empty() { return true; }
-    let display = snap.projects.get(&req.project)
-        .and_then(|p| p.extra.get("display_name")).and_then(Value::as_str);
-    display.is_some_and(|d| rules.projects.contains(d))
+/// The project scope: no `project=` words covers every project; else a word must name the project, by its display name or
+/// one it had before a rename.
+pub(crate) fn in_scope(snap: &StoreSnapshot, project: &str, rules: &Rules) -> bool {
+    rules.projects.is_empty() || rules.projects.iter().any(|name| crate::server::RpcDispatcher::canonical_project(snap, name) == project)
 }
 
 /// A land, gate or engine job never takes part: what it compiles of the project's own code it compiles from its source
@@ -151,7 +149,7 @@ fn loop_or_unstable(command: &[String]) -> bool {
 /// that differ on any of them are different questions even on one tree. `resources` is not one: its asks are placed,
 /// never answered differently, and the job record keeps none of it.
 const SHAPING: &[&str] = &[
-    "isolated_home", "isolated_network", "isolated_toolchain", "unsandboxed", "user_manager", "docker",
+    "isolated_home", "isolated_network", "isolated_toolchain", "unsandboxed", "docker",
     "hub_ports", "executor", "strict_reason", crate::engine::AVOID_HOSTS_KEY, "min_core_speed_milli",
     "floor_hard",
 ];
@@ -171,13 +169,12 @@ fn same_answer_work(job: &JobRecord, req: &SubmitRequest) -> bool {
         && SHAPING.iter().all(|k| job.extra.get(*k) == req.extra.get(*k))
 }
 
-/// The newest GREEN job that answers this submit: same lane, same work, unpinned, a fab test, never red/killed/lost
-/// or carrying a warning reason (only cleanly SUCCEEDED answers; a FAILED, CANCELLED, UNKNOWN, or log-warned one did not).
+/// The newest GREEN job that answers this submit: same lane, same work, unpinned, a fab test, never red/killed/lost or carrying a warning reason (only cleanly SUCCEEDED answers; a FAILED, CANCELLED, UNKNOWN, or log-warned one did not).
 fn reusable(snap: &StoreSnapshot, req: &SubmitRequest, lane: &str) -> Option<JobRecord> {
     snap.jobs.values()
         .filter(|j| j.state == JobState::Succeeded
             && j.extra.get("reason").and_then(Value::as_str).is_none_or(str::is_empty)
-            && j.extra.get("tests_ran").and_then(Value::as_u64) != Some(0)
+            && j.extra.get("tests_ran").and_then(Value::as_u64).is_some_and(|n| n != 0)
             && !pinned_job(j) && !crate::incremental::judges(j)
             && j.extra.get("is_gate").and_then(Value::as_bool) != Some(true)
             && j.extra.get("kind").and_then(Value::as_str) == Some("TEST")
@@ -217,7 +214,7 @@ pub(crate) fn at_submit(ctx: &RpcContext<'_>, actor: &str, req: &mut SubmitReque
     let Ok(rules) = rules(value) else { return Ok(AtSubmit::Proceed(None)) };
     if !rules.on { return Ok(AtSubmit::Proceed(None)) }
     let Some(lane) = lane_of(req).map(str::to_owned) else { return Ok(AtSubmit::Proceed(None)) };
-    if !in_scope(snap, req, &rules) || !is_fab_test(req) { return Ok(AtSubmit::Proceed(None)) }
+    if !in_scope(snap, &req.project, &rules) || !is_fab_test(req) { return Ok(AtSubmit::Proceed(None)) }
     let keyed = req.keyed.clone();
     let land_key = keyed.as_ref().map(|(k, _)| ctx.engine.key_names_land(k)).unwrap_or(false);
     if judges(req, land_key) { return Ok(AtSubmit::Proceed(None)) }

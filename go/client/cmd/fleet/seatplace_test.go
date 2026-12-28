@@ -5,12 +5,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/ownkey"
 )
 
 const (
 	paneCgroup    = "0::/user.slice/user-1000.slice/user@1000.service/orca_ptys_d.slice/orca_pty_d_9.scope\n"
 	otherPane     = "0::/user.slice/user-1000.slice/user@1000.service/orca_ptys_d.slice/orca_pty_d_31.scope\n"
-	movedCall     = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-gemini_demotc_2.slice/fleet-call-77-1.scope\n"
+	movedCall     = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-gemini_demobd_2.slice/fleet-call-77-1.scope\n"
 	loginSession  = "0::/user.slice/user-1000.slice/session-3.scope\n"
 	unitCgroup    = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-tools.slice/fleet-gc.service\n"
 	strayCall     = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/fleet-call-77-1.scope\n"
@@ -21,23 +23,23 @@ const (
 func placeRig(t *testing.T, seats ...string) string {
 	t.Helper()
 	global := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(global, launchKeyDir), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(global, ownkey.KeyDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, seat := range seats {
-		if err := os.WriteFile(filepath.Join(global, launchKeyDir, seat+".json"), []byte(`{"public_key_hex": "00"}`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(global, ownkey.KeyDir, seat+".json"), []byte(`{"public_key_hex": "00"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	return global
 }
 
-func keyOf(global, seat string) string { return filepath.Join(global, launchKeyDir, seat+".json") }
+func keyOf(global, seat string) string { return filepath.Join(global, ownkey.KeyDir, seat+".json") }
 
 // A place is the pane's scope, or a moved call's seat slice; a login session, a unit, the manager and a stray call are none.
 func TestSeatPlaceIsThePaneScopeOrTheSeatSlice(t *testing.T) {
 	cases := map[string]string{
-		paneCgroup: "orca_pty_d_9.scope", movedCall: "agents-gemini_demotc_2.slice",
+		paneCgroup: "orca_pty_d_9.scope", movedCall: "agents-gemini_demobd_2.slice",
 		loginSession: "", unitCgroup: "", strayCall: "", managerItself: "", "": "",
 		"0::/user.slice/user-1000.slice/user@1000.service/x/run-p1-i2.scope\n": "run-p1-i2.scope",
 	}
@@ -123,11 +125,11 @@ func TestADeclaredNameTakesOnlyItsOwnKey(t *testing.T) {
 func TestSeatIdentityMarksAPlaceResolvedKey(t *testing.T) {
 	home := t.TempDir()
 	global := filepath.Join(home, "_global")
-	if err := os.MkdirAll(filepath.Join(global, launchKeyDir), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(global, ownkey.KeyDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, seat := range []string{"muse", "grok"} {
-		if err := os.WriteFile(filepath.Join(global, launchKeyDir, seat+".json"), []byte(`{"public_key_hex": "00"}`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(global, ownkey.KeyDir, seat+".json"), []byte(`{"public_key_hex": "00"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -192,8 +194,8 @@ func TestTheEnrolDoorRunsOnlyForASeatWithNoKey(t *testing.T) {
 }
 
 func TestAUnitNeverTakesASeatKeyByName(t *testing.T) {
-	global := placeRig(t, "fleet-demoxb-expert", "morph-node")
-	key, name, why := placeKey(unitCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-demoxb-expert"}))
+	global := placeRig(t, "fleet-democc-expert", "morph-node")
+	key, name, why := placeKey(unitCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-democc-expert"}))
 	if key != "" || name != "" {
 		t.Fatalf("a unit declaring a seat name took key=%q name=%q", key, name)
 	}
@@ -207,7 +209,7 @@ func TestAUnitNeverTakesASeatKeyByName(t *testing.T) {
 	if key, _, _ := placeKey(loginSession, global, envOf(map[string]string{"FLEET_CHAT_NAME": "morph-node"})); key != keyOf(global, "morph-node") {
 		t.Fatalf("a login shell declaring its seat lost its key: %q", key)
 	}
-	if key, _, _ := placeKey(paneCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-demoxb-expert"})); key != keyOf(global, "fleet-demoxb-expert") {
+	if key, _, _ := placeKey(paneCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-democc-expert"})); key != keyOf(global, "fleet-democc-expert") {
 		t.Fatalf("a seat pane declaring its name lost its key: %q", key)
 	}
 }

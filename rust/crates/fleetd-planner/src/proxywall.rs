@@ -60,8 +60,6 @@ pub const ENABLED_KEY: &str = "seats.proxy_dead_wall";
 pub const WINDOW_KEY: &str = "seats.proxy_dead_window_s";
 /// `seats.proxy_dead_min_requests` — the request floor a judgment needs.
 pub const MIN_KEY: &str = "seats.proxy_dead_min_requests";
-/// The fewest rate-limit, overload or hold answers that wall a window holding a hold (THE HOLD).
-pub const HOLD_MIN_KEY: &str = "seats.proxy_hold_min";
 pub const CANCEL: &str = "499";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,7 +422,7 @@ fn judge_fold(
         Some(r) => (r, "its Retry-After"),
         None => (((now / 60.0).floor() + 1.0) * 60.0, "its per-minute limit's next minute; it sent no Retry-After"),
     });
-    let v = verdict(&t, settings.number(MIN_KEY).unwrap_or(20.0), settings.number(HOLD_MIN_KEY).unwrap_or(2.0));
+    let v = verdict(&t, settings.number(MIN_KEY).unwrap_or(20.0), 2.0);
     Some((t, v, window))
 }
 
@@ -511,6 +509,7 @@ enum StatedStamp {
     File(u64, u64, u64, i64, i64, i64, i64),
 }
 
+/// own-stamp: StatedStamp keeps mtime as seconds beside the identity
 fn stated_stamp(path: &Path) -> Option<StatedStamp> {
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(path) {
@@ -565,23 +564,16 @@ pub fn page_text(seat: &str, words: &str) -> String {
 
 impl WallPass {
     pub fn new(root: &Path) -> WallPass {
-        let (window_s, save_every_s) = Settings::load(root)
+        let save_every_s = Settings::load(root)
             .ok()
-            .map(|s| {
-                let w = s
-                    .number("bones.seathealth.api_window_s")
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(API_WINDOW_S);
-                let c = s
-                    .number("bones.seathealth.checkpoint_every_s")
+            .and_then(|s| {
+                s.number("bones.seathealth.checkpoint_every_s")
                     .filter(|v| v.is_finite() && *v >= 0.0)
-                    .unwrap_or(300.0);
-                (w, c)
             })
-            .unwrap_or((API_WINDOW_S, 300.0));
+            .unwrap_or(300.0);
         WallPass {
             root: root.to_path_buf(),
-            fold: Arc::new(Mutex::new(ApiFold::new(root, window_s, save_every_s))),
+            fold: Arc::new(Mutex::new(ApiFold::new(root, API_WINDOW_S, save_every_s))),
             page: None,
             stated: None,
             emitted: BTreeMap::new(),

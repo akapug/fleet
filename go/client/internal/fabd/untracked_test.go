@@ -37,8 +37,12 @@ func TestAnUntrackedSecretStaysAndTheRestIsNamed(t *testing.T) {
 	put(filepath.Join(repo, ".gitignore"), "ignored.txt\n")
 	run("add", ".")
 	run("commit", "-q", "-m", "one")
+	put(filepath.Join(repo, "ignored.txt"), "body")
+	if _, _, err := SnapshotSafe(repo, nil, Sending{Named: []string{"ignored.txt"}}); err == nil || !strings.Contains(err.Error(), "no untracked file") {
+		t.Errorf("a clean checkout passed over --send of an ignored file without a word: %v", err)
+	}
 	put(filepath.Join(repo, "tracked.key"), "a fixture, edited\n")
-	for _, name := range []string{".env", " .env", "deploy/id_ed25519", "api.KEY", "mine/notes.txt", "ignored.txt", "new file.txt", "src/token.go"} {
+	for _, name := range []string{".env", " .env", "prod.env", "deploy/id_ed25519", "api.KEY", "mine/notes.txt", "ignored.txt", "new file.txt", "src/token.go"} {
 		put(filepath.Join(repo, name), "body of "+name)
 	}
 	send := func(named ...string) (string, string, error) {
@@ -54,7 +58,7 @@ func TestAnUntrackedSecretStaysAndTheRestIsNamed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{".env", "id_ed25519", "api.KEY", "mine/", "ignored.txt"} {
+	for _, name := range []string{".env", "prod.env", "id_ed25519", "api.KEY", "mine/", "ignored.txt"} {
 		if strings.Contains(sent, name) {
 			t.Errorf("%s was sent: %q", name, sent)
 		}
@@ -65,7 +69,8 @@ func TestAnUntrackedSecretStaysAndTheRestIsNamed(t *testing.T) {
 		}
 	}
 	if want := "not tracked by git, goes along: 2 files: new file.txt, src/token.go\n" +
-		"not tracked by git, STAYS HERE (a secret by its name, or on the never-track list): 5 files:  .env, .env, api.KEY, deploy/id_ed25519, mine/notes.txt (to send one: --send FILE)"; said != want {
+		"not tracked by git, STAYS HERE (a secret by its name, or on the never-track list): 6 files:  .env, .env, api.KEY, deploy/id_ed25519, mine/notes.txt and 1 more (to send one: --send FILE)\n" +
+		"this is not commit " + strings.TrimSpace(run("rev-parse", "HEAD"))[:12] + " alone: it runs with 3 uncommitted files"; said != want {
 		t.Errorf("said %q\nwant %q", said, want)
 	}
 	if strings.Contains(said, "body of") {
@@ -182,7 +187,7 @@ func TestTheSizeOfUntrackedFilesIsSaidAndBounded(t *testing.T) {
 	send := func(warn, most int64, how Sending) (string, string, error) {
 		var said []string
 		how.Say = func(line string) { said = append(said, line) }
-		how.Limits = func() (int64, int64, error) { return warn, most, nil }
+		how.Warn, how.Most = warn, most
 		tip, _, err := Snapshot(repo, how)
 		if err != nil {
 			return "", strings.Join(said, "\n"), err
@@ -191,7 +196,8 @@ func TestTheSizeOfUntrackedFilesIsSaidAndBounded(t *testing.T) {
 	}
 	put("small.txt", 10)
 	const small = "not tracked by git, goes along: 1 file: small.txt"
-	if _, said, err := send(1, 3, Sending{}); err != nil || said != small {
+	shortHead := strings.TrimSpace(run("rev-parse", "HEAD"))[:12]
+	if _, said, err := send(1, 3, Sending{}); err != nil || said != small+"\nthis is not commit "+shortHead+" alone: it runs with 1 uncommitted files" {
 		t.Errorf("a small file: said %q, %v", said, err)
 	}
 	put("a.bin", 1<<20)
@@ -211,5 +217,56 @@ func TestTheSizeOfUntrackedFilesIsSaidAndBounded(t *testing.T) {
 	}
 	if sent, said, err := send(0, 0, Sending{}); err != nil || !strings.Contains(sent, "big.bin") || strings.Contains(said, "MiB") {
 		t.Errorf("both bounds off: sent %q, said %q, %v", sent, said, err)
+	}
+}
+
+func TestAnEditedTrackedFileIsSaidAndStillGoes(t *testing.T) {
+	repo, home := t.TempDir(), t.TempDir()
+	t.Setenv("FLEET_HOME", home)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid"}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := os.WriteFile(filepath.Join(repo, "tracked.go"), []byte("before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("init", "-q")
+	run("add", "tracked.go")
+	run("commit", "-q", "-m", "one")
+	if err := os.WriteFile(filepath.Join(repo, "tracked.go"), []byte("after\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var said []string
+	var ran Ran
+	tip, _, err := Snapshot(repo, Sending{Dirty: &ran, Say: func(line string) { said = append(said, line) }})
+	if err != nil {
+		t.Fatalf("Snapshot of an edited tracked file: %v", err)
+	}
+	if got := run("show", tip+":tracked.go"); got != "after" {
+		t.Errorf("the sent tree holds %q, want the edit", got)
+	}
+	found := false
+	for _, line := range said {
+		if strings.Contains(line, "1 uncommitted file") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the run said nothing of its uncommitted files: %q", strings.Join(said, "\n"))
+	}
+	if ran.Files != 1 || ran.Head != run("rev-parse", "HEAD")[:12] {
+		t.Errorf("Ran = %+v, want 1 file and HEAD %s", ran, run("rev-parse", "HEAD")[:12])
+	}
+	// A commit during the job does not rewrite what ran: HEAD moves, the count stays the one the snapshot counted.
+	run("add", "tracked.go")
+	run("commit", "-q", "-m", "two")
+	if ran.Files != 1 {
+		t.Errorf("a commit during the run changed the count to %d, want the snapshot's 1", ran.Files)
 	}
 }

@@ -101,7 +101,7 @@ pub fn serve(call: &Call<'_>, args: &[String]) -> CliAnswer {
         let key = refusal_key(call, &args.guard);
         why = key.as_deref().and_then(|k| why_text(k, number(call.settings, "friction.why_max_chars", 240.0) as i64));
         let rung = format!("{}:{}", args.guard, args.reason.as_deref().unwrap_or("-"));
-        let (n, fp) = repeat_bump(call, session, &rung, key.as_deref());
+        let (n, fp) = repeat_bump(call, session, seat.as_deref(), &rung, key.as_deref());
         if let Some(fp) = fp {
             facts.push(("fp".into(), PyJson::Str(fp)));
         }
@@ -129,7 +129,10 @@ pub fn serve(call: &Call<'_>, args: &[String]) -> CliAnswer {
         let whose = match counted_agent(call) {
             Some(agent) => format!("for agent {agent} this session"),
             None if counted_checkout(call).is_some() => "in this checkout".to_owned(),
-            None => "this session, its helpers included (how many of them were yours is not recorded)".to_owned(),
+            None => match seat {
+                Some(seat) => format!("for {seat} this session"),
+                None => "this session".to_owned(),
+            },
         };
         lines.push(format!("[fleet {}] RETRY STOP: this exact refusal already fired {} times {whose} \u{2014} retrying it \
                             unchanged cannot pass; the door is the one the refusal names.", args.guard, repeat.unwrap_or(0)));
@@ -219,7 +222,7 @@ fn refusal_key(call: &Call<'_>, guard: &str) -> Option<String> {
         data.truncate(cap);
     }
     let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
-    let stale = call.now - mtime > number(call.settings, "friction.why_fresh_s", 120.0);
+    let stale = call.now - mtime > 120.0;
     let (owner, line) = match data.iter().position(|b| *b == b'\t') {
         Some(at) => (&data[..at], Some(&data[at + 1..])),
         None => (&data[..], None),
@@ -233,15 +236,33 @@ fn refusal_key(call: &Call<'_>, guard: &str) -> Option<String> {
     Some(line.iter().map(|b| if b.is_ascii() { *b as char } else { '\u{FFFD}' }).collect::<String>().trim().to_owned())
 }
 
-fn repeat_bump(call: &Call<'_>, session: Option<&str>, rung: &str, key: Option<&str>) -> (Option<u64>, Option<String>) {
+fn named_file_stamp(cwd: &Path, line: &str) -> Option<String> {
+    let named = line.split_whitespace().find_map(|word| {
+        let (path, digits) = word.rsplit_once(':')?;
+        let is_line = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        let looks_like_path = path.contains('/') || path.contains('.');
+        (is_line && looks_like_path && !path.is_empty()).then(|| path.to_owned())
+    })?;
+    let path = Path::new(&named);
+    let joined = cwd.join(path);
+    let bytes = read_no_follow(if path.is_absolute() { path } else { joined.as_path() }, 1 << 20, false).ok()?.0;
+    Some(blake2b_hex(&bytes, 16))
+}
+
+fn repeat_bump(call: &Call<'_>, session: Option<&str>, seat: Option<&str>, rung: &str, key: Option<&str>) -> (Option<u64>, Option<String>) {
     let (Some(session), Some(key)) = (session.filter(|s| token(s)), key.filter(|k| !k.is_empty())) else {
         return (None, None);
     };
-    let scope = match counted_agent(call) {
-        Some(agent) => format!("{session}\u{0}{agent}"),
-        None => counted_checkout(call).map_or(session.to_owned(), |top| format!("{session}\u{0}{top}")),
+    let checkout = counted_checkout(call);
+    let scope = match counted_agent(call).or(checkout.as_deref()).or_else(|| seat.filter(|s| token(s))) {
+        Some(caller) => format!("{session}\u{0}{caller}"),
+        None => session.to_owned(),
     };
-    let digest = blake2b_hex(format!("{scope}\u{0}{rung}\u{0}{key}").as_bytes(), 16);
+    let content = call.cwd.and_then(|cwd| named_file_stamp(Path::new(cwd), key));
+    let digest = match content {
+        Some(c) => blake2b_hex(format!("{scope}\u{0}{rung}\u{0}{key}\u{0}{c}").as_bytes(), 16),
+        None => blake2b_hex(format!("{scope}\u{0}{rung}\u{0}{key}").as_bytes(), 16),
+    };
     let sess = blake2b_hex(session.as_bytes(), 8);
     let bumped = || -> Option<u64> {
         fleetd_infra::fs::create_private_dirs(call.chat_dir).ok()?;
@@ -251,13 +272,8 @@ fn repeat_bump(call: &Call<'_>, session: Option<&str>, rung: &str, key: Option<&
         if !meta.is_file() || std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
             return None;
         }
-        let wait_ms = number(call.settings, "friction.lock_wait_ms", 50.0);
-        let wait = if wait_ms.is_finite() && wait_ms > 0.0 {
-            fleetd_infra::time::safe_duration_secs((wait_ms / 1000.0).min(3600.0))
-        } else {
-            Duration::ZERO
-        };
-        let deadline = Instant::now().checked_add(wait).unwrap_or_else(Instant::now);
+        const LOCK_WAIT: Duration = Duration::from_millis(50);
+        let deadline = Instant::now().checked_add(LOCK_WAIT).unwrap_or_else(Instant::now);
         let _held = LockGuard::exclusive_until(&path, deadline, Duration::from_millis(1)).ok()?;
         let mut head = Vec::new();
         (&mut file).take(1025).read_to_end(&mut head).ok()?;
@@ -719,11 +735,10 @@ mod hardening_w3_tests {
     }
 
     #[test]
-    fn repeat_bump_does_not_panic_on_huge_lock_wait_ms() {
+    fn repeat_bump_succeeds_with_fixed_lock_wait() {
         let dir = fresh_dir("lockwait");
         let chat = dir.join("chat");
-        let mut settings = BTreeMap::new();
-        settings.insert("friction.lock_wait_ms".into(), json!(1e30));
+        let settings = BTreeMap::new();
         let call = Call {
             global_dir: &dir,
             chat_dir: &chat,
@@ -734,7 +749,7 @@ mod hardening_w3_tests {
             cwd: None,
             now: 1_700_000_000.0,
         };
-        let (count, fp) = repeat_bump(&call, Some("sess-1"), "guard:reason", Some("why-key"));
+        let (count, fp) = repeat_bump(&call, Some("sess-1"), Some("alpha"), "guard:reason", Some("why-key"));
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(count, Some(1));
         assert!(fp.as_deref().is_some_and(|s| s.starts_with("blake2b:")));
@@ -918,6 +933,27 @@ mod repeat_agent_tests {
         serve(&call, &["edit-checks".to_owned(), "--reason".to_owned(), "pre-commit".to_owned()])
     }
 
+    /// One `friction record edit-checks --reason pre-commit` from a caller the front proved as `name`.
+    fn record_as(dir: &Path, chat: &Path, settings: &BTreeMap<String, Value>, cwd: &str,
+                 session: &str, name: &str, agent: Option<&str>) -> CliAnswer {
+        fs::write(Path::new(cwd).join(".git").join("FAB_REFUSAL_WHY"), b"edit-checks\tsome reason\n").unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let call = Call {
+            global_dir: dir,
+            chat_dir: chat,
+            settings,
+            name: Some(name),
+            session: Some(session),
+            agent,
+            cwd: Some(cwd),
+            now,
+        };
+        serve(&call, &["edit-checks".to_owned(), "--reason".to_owned(), "pre-commit".to_owned()])
+    }
+
     /// The `facts.repeat` the last ledger row carries (None when the count is still one).
     fn last_repeat(dir: &Path) -> Option<u64> {
         let text = fs::read_to_string(dir.join(".state/friction.jsonl")).unwrap();
@@ -954,8 +990,8 @@ mod repeat_agent_tests {
         assert_eq!(stop.lines.len(), 1, "{stop:?}");
         assert!(stop.lines[0].contains("helper-seat-a-2") && stop.lines[0].contains("3 times"), "{}", stop.lines[0]);
 
-        // The session's own count (a caller carrying no agent id) shares none of the helpers' latches:
-        // its first try counts one, and its STOP line says the count includes the session's helpers.
+        // The caller's own count (one carrying no agent id) shares none of the helpers' latches: its
+        // first try counts one, and its STOP line names the caller whose tries it counted.
         let session_first = record(&dir, &chat, &settings, &cwd, "sess-1", None);
         assert!(session_first.lines.is_empty(), "{session_first:?}");
         assert_eq!(last_repeat(&dir), None);
@@ -963,17 +999,49 @@ mod repeat_agent_tests {
         let session_stop = record(&dir, &chat, &settings, &cwd, "sess-1", None);
         assert_eq!(session_stop.lines.len(), 1, "{session_stop:?}");
         assert!(
-            session_stop.lines[0].contains("this session, its helpers included"),
-            "a count with no agent id says it includes the session's helpers: {}",
+            session_stop.lines[0].contains("for seat-a this session") && session_stop.lines[0].contains("3 times"),
+            "a count with no agent id names whose tries it counted: {}",
             session_stop.lines[0]
         );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // danger: refusal: a count that cannot name its agents tells a helper's first try was a session repeat.
-    /// Where the hook carries no agent id the count stays the session's — and the line says so, naming
-    /// the helpers it includes rather than implying the session alone retried.
+    // danger: refusal: one caller's ten refusals stopped another caller's first in the same session.
+    #[test]
+    fn one_callers_ten_refusals_never_stop_another_callers_first() {
+        let dir = fresh_dir("callers");
+        let chat = dir.join("chat");
+        let settings = BTreeMap::new();
+        let cwd = dir.join("lane-a").to_string_lossy().into_owned();
+        fs::create_dir_all(Path::new(&cwd).join(".git")).unwrap();
+        // caller-a's own first two tries pass, its third stops under its own name (friction.repeat_stop 3), and
+        // its tries after that stay its own count — never the session's whole.
+        for i in 1..=10 {
+            let a = record_as(&dir, &chat, &settings, &cwd, "sess-c", "caller-a", None);
+            if i < 3 {
+                assert!(a.lines.is_empty(), "caller-a's try {i} is its own, not stopped: {a:?}");
+            } else {
+                assert_eq!(a.lines.len(), 1, "caller-a's try {i} stops under its own count: {a:?}");
+                assert!(
+                    a.lines[0].contains("for caller-a this session") && a.lines[0].contains(&format!("{i} times")),
+                    "caller-a's line names whose tries it counted: {}",
+                    a.lines[0]
+                );
+            }
+        }
+
+        // caller-b's FIRST refusal in the same session is its own first: caller-a's ten never stop it.
+        let first_of_b = record_as(&dir, &chat, &settings, &cwd, "sess-c", "caller-b", None);
+        assert!(first_of_b.lines.is_empty(), "caller-b's first refusal is its own first: {first_of_b:?}");
+        assert_eq!(last_repeat(&dir), None, "caller-b counts one, not caller-a's eleventh: {first_of_b:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: refusal: a count that cannot name its caller tells its first try was a repeat.
+    /// Where the hook carries no agent id the count is the caller's seat's — and the line names it,
+    /// rather than implying the session's helpers retried with it.
     #[test]
     fn a_session_count_with_no_agent_id_says_its_helpers_are_included() {
         let dir = fresh_dir("session");
@@ -986,13 +1054,13 @@ mod repeat_agent_tests {
         let stop = record(&dir, &chat, &settings, &cwd, "sess-2", None);
         assert_eq!(stop.lines.len(), 1, "{stop:?}");
         let line = &stop.lines[0];
-        assert!(line.contains("already fired 3 times this session, its helpers included"), "{line}");
+        assert!(line.contains("already fired 3 times for seat-a this session"), "{line}");
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // danger: refusal: an agent mark that is no token must fall back to the session count, never print.
-    /// An agent mark that is no ledger token names no agent: the count stays the session's, helpers
-    /// included, and the line never prints the untrusted string.
+    // danger: refusal: an agent mark that is no token must fall back to the caller's seat, never print.
+    /// An agent mark that is no ledger token names no agent: the count falls to the caller's seat, and
+    /// the line never prints the untrusted string.
     #[test]
     fn an_agent_mark_that_is_no_token_counts_as_the_session() {
         let dir = fresh_dir("junkagent");
@@ -1004,7 +1072,7 @@ mod repeat_agent_tests {
         }
         let stop = record(&dir, &chat, &settings, &cwd, "sess-3", Some("not a token!"));
         assert_eq!(stop.lines.len(), 1, "{stop:?}");
-        assert!(stop.lines[0].contains("this session, its helpers included"), "{}", stop.lines[0]);
+        assert!(stop.lines[0].contains("for seat-a this session"), "{}", stop.lines[0]);
         assert!(!stop.lines[0].contains("not a token"), "the junk mark is never printed: {}", stop.lines[0]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1053,6 +1121,43 @@ mod repeat_agent_tests {
         let mark_stop = record(&dir, &chat, &settings, &b, "sess-1", Some("helper-1"));
         assert_eq!(mark_stop.lines.len(), 1, "{mark_stop:?}");
         assert!(mark_stop.lines[0].contains("for agent helper-1 this session"), "{}", mark_stop.lines[0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Three refusals with a changed file between them give no RETRY STOP; three with the same file do.
+    #[test]
+    fn a_changed_file_is_a_new_try() {
+        let dir = fresh_dir("content");
+        let chat = dir.join("chat");
+        let settings = BTreeMap::new();
+        let cwd = dir.join("lane").to_string_lossy().into_owned();
+        let lane = Path::new(&cwd);
+        fs::create_dir_all(lane.join(".git")).unwrap();
+        fs::write(lane.join(".git").join("config"), b"[core]\n\trepositoryformatversion = 0\n").unwrap();
+        fs::write(lane.join("land_flow.rs"), b"fn f() { std::fs::read(\"p\") }\n").unwrap();
+
+        // The pre-commit path: a fresh note naming the file the refusal refused on. The file's working-tree
+        // content, not HEAD, is what makes one try the same as the next.
+        let note = |why: &str| {
+            fs::write(lane.join(".git").join("FAB_REFUSAL_WHY"), format!("edit-checks\tFAIL_OPEN_READ land_flow.rs:2 {why}\n")).unwrap();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+            let call = Call { global_dir: &dir, chat_dir: &chat, settings: &settings, name: Some("seat-a"),
+                              session: Some("sess-15844"), agent: None, cwd: Some(&cwd), now };
+            serve(&call, &["edit-checks".to_owned(), "--reason".to_owned(), "pre-commit".to_owned()])
+        };
+
+        // Three tries with the same file: the third stops, as three equal tries still stop.
+        assert!(note("unchanged").lines.is_empty(), "first equal try counts one");
+        assert!(note("unchanged").lines.is_empty(), "second equal try counts two");
+        let stop = note("unchanged");
+        assert_eq!(stop.lines.len(), 1, "{stop:?}");
+        assert!(stop.lines[0].contains("3 times"), "{}", stop.lines[0]);
+
+        // Edit the file (HEAD never moves): a new try, so the count starts over.
+        fs::write(lane.join("land_flow.rs"), b"fn f() { std::fs::read(\"q\") }\n").unwrap();
+        let first_after_change = note("changed");
+        assert!(first_after_change.lines.is_empty(), "a changed file is a new try: {first_after_change:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

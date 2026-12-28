@@ -16,9 +16,10 @@ use super::markdown::{best_section, md_title};
 use super::render::SourceRecord;
 use super::wordindex::parse_ts_epoch_str;
 use super::{
-    coverage, entry_typed_id, has_all, jparse, read_bounded, relock, room_project, search_word,
-    seat_claude_roots, short_path, wcount, ReaderOutcome, STATE_UNREADABLE, CHAT_TRIES,
-    MAX_FILE_READ_BYTES, OPEN_STATUSES,
+    coverage, entry_typed_id, has_all, jparse, map_source_cap, read_bounded, relock, room_project,
+    search_word, seat_claude_roots, short_path, wcount, ReaderOutcome, CHAT_TRIES, MAP_CAP_CHAT,
+    MAP_CAP_COMMITS, MAP_CAP_TASKS, MAP_CV_LIMIT, MAP_CV_MAX_INFLIGHT, MAP_MD_PARSE_FACTOR,
+    MAP_PARSE_CAP_BYTES, MAX_FILE_READ_BYTES, OPEN_STATUSES, STATE_UNREADABLE,
 };
 use crate::store_model::load_all_rows_shared;
 
@@ -125,7 +126,7 @@ impl super::MapIndex {
         };
         let floor = self.floor(terms);
         let (counts, exact) = self.tasks.words.counted(terms);
-        let cap = self.int_setting("map.cap.tasks");
+        let cap = MAP_CAP_TASKS;
 
         if let (Some(counts), true) = (counts, exact) {
             let mut ranked: Vec<(i64, f64, usize, String)> = Vec::new();
@@ -335,10 +336,10 @@ impl super::MapIndex {
             nb.cmp(&na).then_with(|| vb.cmp(&va))
         });
 
-        let cap_src = self.int_setting(&format!("map.cap.{source}"));
-        let factor = self.int_setting("map.md_parse_factor");
+        let cap_src = map_source_cap(source);
+        let factor = MAP_MD_PARSE_FACTOR;
         let takes_len = (cap_src * factor).min(found.len());
-        let parse_cap = self.int_setting("map.parse_cap_bytes") as u64;
+        let parse_cap = MAP_PARSE_CAP_BYTES;
 
         let mut hits = Vec::new();
         let mut cut: Option<String> = None;
@@ -410,7 +411,7 @@ impl super::MapIndex {
         if capped > 0 {
             let plural = if capped == 1 { "" } else { "s" };
             let over = format!(
-                "{capped} file{plural} over the {parse_cap}-byte parse cap (map.parse_cap_bytes) named by title, not read for a section"
+                "{capped} file{plural} over the {parse_cap}-byte parse cap named by title, not read for a section"
             );
             cut = match cut {
                 None => Some(over),
@@ -561,7 +562,7 @@ impl super::MapIndex {
         }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
         let total = ranked.len();
-        let cap = self.int_setting("map.cap.commits");
+        let cap = MAP_CAP_COMMITS;
         let mut hits = Vec::new();
         for (score, _, _, k) in ranked.into_iter().take(cap) {
             let short_sha: String = k.sha.chars().take(10).collect();
@@ -608,7 +609,7 @@ impl super::MapIndex {
         } else {
             Vec::new()
         };
-        let cap = self.int_setting("map.cap.chat");
+        let cap = MAP_CAP_CHAT;
 
         let (order, room_names, offsets, lengths, stamps) = {
             let g = relock(&self.rooms.state);
@@ -760,7 +761,7 @@ impl super::MapIndex {
                 return ReaderOutcome::Ok { hits: Vec::new(), count: 0, exact: true, as_of: None, reason };
             }
         };
-        let limit = self.int_setting("map.cv_limit");
+        let limit = MAP_CV_LIMIT;
         let now = Instant::now();
         if now >= until {
             return ReaderOutcome::Timeout;
@@ -783,14 +784,14 @@ impl super::MapIndex {
                 ),
             };
         }
-        let ceiling = self.int_setting("map.cv_max_inflight");
+        let ceiling = MAP_CV_MAX_INFLIGHT;
         {
             let mut seats = relock(&self.cv_seats);
             if *seats >= ceiling {
                 return ReaderOutcome::Unready {
                     state: STATE_UNREADABLE,
                     why: format!(
-                        "cv is already running {ceiling} searches (map.cv_max_inflight); this one was refused, not queued"
+                        "cv is already running {ceiling} searches; this one was refused, not queued"
                     ),
                 };
             }
@@ -1052,7 +1053,7 @@ impl super::MapIndex {
         let mut room = budget.saturating_sub(recs.len());
         let caps: Vec<usize> = recs
             .iter()
-            .map(|r| self.int_setting(&format!("map.cap.{}", r.source)).min(r.hits.len()))
+            .map(|r| map_source_cap(&r.source).min(r.hits.len()))
             .collect();
         let mut take = vec![0usize; recs.len()];
         let mut moved = true;

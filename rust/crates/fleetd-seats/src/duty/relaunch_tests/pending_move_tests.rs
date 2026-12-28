@@ -16,6 +16,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 struct Rooms { env: Env, repo: PathBuf, old: String, new: String, told: Arc<Mutex<Vec<(String, String)>>> }
 
 impl Rooms {
+    // writes: fleet's own
     fn new(tag: &str, exits: bool, closes: bool) -> Rooms {
         let mut env = Env::new(tag, "", exits, closes, json!({"seats.integrator_seat": "operator"}));
         let (repo, old, new) = (env.root.join("main"), env.root.join("rooms/me"), env.root.join("moved/me"));
@@ -54,6 +55,47 @@ impl Rooms {
         assert!(self.registered(&self.old) && fs::symlink_metadata(&self.new).is_err(), "nothing moved yet");
         assert!(self.env.events().is_empty(), "nothing was typed, stopped or started: {:?}", self.env.events());
     }
+}
+
+impl Rooms {
+    /// `me` as a claude seat whose own home trusts only its old room: no entry for NEW nor for the repository that holds it.
+    // writes: fleet's own
+    fn claude(tag: &str) -> Rooms {
+        let r = Rooms::new(tag, true, false);
+        let cfg = r.env.root.join("claude-cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join(".claude.json"), json!({"projects": {r.old.clone(): {"hasTrustDialogAccepted": true}}}).to_string()).unwrap();
+        let path = r.env.root.join("_global/fleetd-front/seats/me.json");
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let m = doc.as_object_mut().unwrap();
+        for k in ["cli", "agent_cmd"] { m.remove(k); }
+        m.insert("harness".into(), json!("claude-native"));
+        m.insert("family".into(), json!("claude"));
+        m.insert("config_home".into(), json!(cfg.to_string_lossy()));
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        r
+    }
+}
+
+#[test]
+fn a_pending_move_to_an_untrusted_claude_folder_starts_in_the_old_room() {
+    let r = Rooms::claude("pend-untrusted");
+    let (rc, text) = r.env.seat(&["set", "me", "--cwd", &r.new, "--move"]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(text.contains("is not trusted in this home; the move waits") && text.contains("starts in"), "{text}");
+    let rec = r.record();
+    assert_eq!((rec["worktree"].as_str(), rec["pending_move"]["to"].as_str()), (Some(r.old.as_str()), Some(r.new.as_str())), "queued, nothing moved: {rec}");
+    assert!(r.told.lock().unwrap().iter().any(|(_, t)| t.contains("is not trusted in this home; the move waits")), "{:?}", r.told.lock().unwrap());
+    let (rc, text) = r.env.relaunch(&["--now"]);
+    assert_eq!(rc, 0, "{text}");
+    assert_eq!(r.start_cwds(), [r.old.as_str()], "the seat starts in its old room: {text}");
+    let rec = r.record();
+    assert_eq!(rec["worktree"].as_str(), Some(r.old.as_str()), "{rec}");
+    assert_eq!(rec["pending_move"]["to"].as_str(), Some(r.new.as_str()), "the move stays queued: {rec}");
+    assert!(r.registered(&r.old) && !r.registered(&r.new), "nothing moved: {text}");
+    let doc: Value = serde_json::from_slice(&fs::read(r.env.root.join("claude-cfg/.claude.json")).unwrap()).unwrap();
+    let trusts = |p: &str| doc["projects"][p]["hasTrustDialogAccepted"] == json!(true);
+    assert!(trusts(&r.old) && !trusts(&r.new) && !trusts(r.repo.to_str().unwrap()), "the old room stays trusted and no trust is given for NEW or its repository: {doc}");
 }
 
 #[test]

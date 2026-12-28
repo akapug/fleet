@@ -11,16 +11,14 @@ use crate::settings::Settings;
 use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The shipped meter file under HOME (`capacity.local_meter_path`'s default).
 const DEFAULT_METER_PATH: &str = ".fleet/_global/.state/local-engine-meter.json";
 const DEFAULT_MIN_LANE_TPS: f64 = 20.0;
-/// Three times the publisher's 60 s cadence (`capacity.local_meter_max_age_s`'s default).
+/// Three times the publisher's 60 s cadence (180 s).
 const DEFAULT_MAX_AGE_S: f64 = 180.0;
-/// A future `written_at` (the publisher's clock ahead of the reader's) is no stale reading.
-const STALE_FUTURE_S: f64 = 60.0;
 /// The bound one meter-file read is held to (a small JSON document; past any real reading by a wide margin).
 const METER_MAX_BYTES: u64 = 1 << 20;
 /// The file the previous ceiling lives in between board passes, under `<state root>/.state`.
@@ -54,11 +52,6 @@ pub fn meter_path(home: &Path, s: &Settings) -> PathBuf {
     }
 }
 
-/// The age bound a `written_at` must fall inside (`capacity.local_meter_max_age_s`, shipped 180 s).
-fn max_age_s(s: &Settings) -> f64 {
-    s.number("capacity.local_meter_max_age_s").filter(|n| *n > 0.0).unwrap_or(DEFAULT_MAX_AGE_S)
-}
-
 /// The per-lane tok/s bar (`capacity.local_min_lane_tps`, shipped 20).
 fn min_lane_tps(s: &Settings) -> f64 {
     s.number("capacity.local_min_lane_tps").unwrap_or(DEFAULT_MIN_LANE_TPS)
@@ -76,7 +69,7 @@ fn authorized_cap(seat: &Seat<'_>, s: &Settings) -> Option<i64> {
 
 /// The fresh engine row for `seat`, or why it did not read (missing, malformed, a stale `written_at`, no row, `unread`, an ok row
 /// with no speed).
-pub fn read_meter(path: &Path, seat: &str, now: f64, s: &Settings) -> Result<EngineRow, String> {
+pub fn read_meter(path: &Path, seat: &str, now: f64, _s: &Settings) -> Result<EngineRow, String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("local-engine-meter.json");
     let (bytes, _) = read_no_follow(path, METER_MAX_BYTES, false)
         .map_err(|e| format!("the local-engine meter {name} did not read ({}): its path is {}", e, path.display()))?;
@@ -89,9 +82,9 @@ pub fn read_meter(path: &Path, seat: &str, now: f64, s: &Settings) -> Result<Eng
     let age = now - written_at;
     // A `written_at` further ahead than the publisher's cadence is a clock disagreement, not a fresh reading; only a
     // reading older than the bound is stale.
-    if age > max_age_s(s) && age > -STALE_FUTURE_S {
-        return Err(format!("the local-engine meter {name} is stale: written {} s ago, over capacity.local_meter_max_age_s {} s",
-                           age as i64, max_age_s(s) as i64));
+    if age > DEFAULT_MAX_AGE_S {
+        return Err(format!("the local-engine meter {name} is stale: written {} s ago, over {} s",
+                           age as i64, DEFAULT_MAX_AGE_S as i64));
     }
     let engines = doc.get("engines").and_then(Value::as_array)
         .ok_or_else(|| format!("the local-engine meter {name} is malformed: no engines array"))?;
@@ -207,7 +200,7 @@ pub fn read_prev(state_root: &Path, seat: &str) -> Option<(i64, String)> {
 /// does not land leaves the previous file whole (the next pass then starts from what runs); the read side never errors on it.
 /// Entries this call did not measure (a filtered `--project`/`--all` board, a seat whose meter did not read) stay as they
 /// were: the file merges this call's seats into the stored ones, never replaces them.
-pub fn write_prev(state_root: &Path, ceilings: &BTreeMap<String, (i64, String)>) {
+fn write_prev(state_root: &Path, ceilings: &BTreeMap<String, (i64, String)>, roster: &[Seat<'_>], fresh: &BTreeSet<&str>) {
     let path = state_root.join(PREV_FILE);
     let mut seats: serde_json::Map<String, Value> = read_no_follow(&path, METER_MAX_BYTES, false)
         .ok()
@@ -217,8 +210,20 @@ pub fn write_prev(state_root: &Path, ceilings: &BTreeMap<String, (i64, String)>)
         .into_iter()
         .filter(|(_, v)| v.get("lanes").and_then(Value::as_i64).is_some() && v.get("at").and_then(Value::as_str).is_some())
         .collect();
+    // The board includes every spender even under --project. Replace only the card shares
+    // of freshly measured families, including holders that disappeared from that roster.
+    let families: BTreeMap<_, _> = roster.iter().filter_map(|x| Some((x.name, x.family?))).collect();
+    seats.retain(|k, v| {
+        let Some(name) = k.strip_prefix("card:") else { return true };
+        // Older entries had no family. Retire them only for a seat we can place.
+        !v["family"].as_str().or_else(|| families.get(name).copied()).is_some_and(|f| fresh.contains(f))
+    });
     for (k, (lanes, at)) in ceilings {
-        seats.insert(k.clone(), serde_json::json!({"lanes": lanes, "at": at}));
+        let mut entry = serde_json::json!({"lanes": lanes, "at": at});
+        if let Some(family) = k.strip_prefix("card:").and_then(|name| families.get(name)) {
+            entry["family"] = Value::from(*family);
+        }
+        seats.insert(k.clone(), entry);
     }
     let doc = serde_json::json!({"v": 1, "seats": seats});
     let Ok(encoded) = fleetd_infra::json::encode(&doc) else { return };
@@ -240,6 +245,114 @@ fn hold_ceiling(seat: &Seat<'_>, lanes: i64, row: &EngineRow, s: &Settings) -> C
         source: Some(why),
         ..Ceiling::default()
     }
+}
+
+/// Where the store keeps the share of an agent with no word; the door reads it back (crate::capacity).
+fn card_key(seat: &str) -> String {
+    format!("card:{seat}")
+}
+
+/// Zero with a reading binds; the old off-card marker (0, "") does not.
+pub(crate) fn card_share(root: &Path, seat: &str) -> Option<(i64, String)> {
+    read_prev(root, &card_key(seat)).filter(|(n, at)| *n >= 0 && !at.is_empty())
+}
+
+fn share_cards<'a>(ceilings: &mut BTreeMap<String, Ceiling>, next: &mut BTreeMap<String, (i64, String)>, seats: &[Seat<'a>],
+               path: &Path, state_root: &Path, now: f64, s: &Settings) -> BTreeSet<&'a str> {
+    let mut fresh = BTreeSet::new();
+    let doc = read_no_follow(path, METER_MAX_BYTES, false).ok().and_then(|(b, _)| fleetd_infra::json::decode::<Value>(&b).ok());
+    let rows: Vec<&str> = doc.iter().filter_map(|d| d.get("engines")?.as_array()).flatten().filter_map(|r| r.get("seat")?.as_str()).collect();
+    let held = |name: &str| card_share(state_root, name);
+    // With no meter file at all, the shares held say who is on a card.
+    let on_card = |x: &&Seat<'_>| if rows.is_empty() { held(x.name).is_some() } else { rows.contains(&x.name) };
+    let families: BTreeSet<&str> = seats.iter().filter(on_card).filter_map(|x| x.family).collect();
+    let step = s.number("capacity.lane_step_max").or_else(|| Settings::empty().number("capacity.lane_step_max"))
+        .filter(|n| *n >= 1.0).map(|n| n as i64);
+    for family in families {
+        let users: Vec<&Seat<'_>> = seats.iter().filter(|x| x.family == Some(family)).collect();
+        let (sharers, others): (Vec<&Seat<'_>>, Vec<&Seat<'_>>) =
+            users.iter().copied().partition(|x| !x.word && !x.parked && x.running.is_some() && x.need.is_some());
+        let cards: Vec<&str> = users.iter().map(|x| x.name).filter(|n| rows.contains(n)).collect();
+        if sharers.is_empty() {
+            // Retire the last holder without stepping an engine nobody is sharing.
+            if !cards.is_empty() && cards.iter().all(|name| read_meter(path, name, now, s).is_ok()) {
+                fresh.insert(family);
+            }
+            continue;
+        }
+        let total: i64 = users.iter().filter_map(|x| x.running).sum();
+        let mut card = if cards.is_empty() { Err("the local-engine meter holds no row for this card".to_owned()) }
+                       else { Ok((0, String::new(), String::new())) };
+        for name in &cards {
+            card = card.and_then(|(sum, engines, _)| {
+                let row = read_meter(path, name, now, s)?;
+                let (key, stamp) = (format!("engine:{}", row.engine), reading_stamp(row.read_at));
+                let prev = read_prev(state_root, &key);
+                let running = total / cards.len() as i64;
+                let lanes = match &prev {
+                    Some((lanes, at)) if *at == stamp => *lanes,
+                    _ => {
+                        let all = Seat { running: Some(running), ..Seat::default() };
+                        let got = next_ceiling(&all, prev.as_ref().map(|p| p.0), Ok(&row), s).cap.unwrap_or(1);
+                        prev.map_or(got, |(had, _)| got.min(had.max(running + step.unwrap_or(1))))
+                    }
+                };
+                next.insert(key, (lanes, stamp.clone()));
+                Ok((sum + lanes, format!("{engines} {}", row.engine), stamp))
+            });
+        }
+        match card {
+            Ok((lanes, engines, stamp)) => {
+                fresh.insert(family);
+                let room = (lanes - others.iter().filter_map(|x| x.running).sum::<i64>()).max(0);
+                // Bound growth before filling. A repeated reading cannot grow a share at all.
+                let open: Vec<Seat<'_>> = sharers.iter().map(|x| {
+                    let before = held(x.name);
+                    let from = before.as_ref().map_or(x.running.unwrap_or(0).max(1), |b| b.0);
+                    let same = before.is_some_and(|(_, at)| at == stamp);
+                    let cap = if same { Some(from) } else { step.map(|k| from.saturating_add(k)) };
+                    Seat { cap, step_from: Some(from), ..(*x).clone() }
+                }).collect();
+                // A spare lane per seat must not force a larger cut elsewhere. Keep the
+                // step alone if that fits; only a tighter budget forces a faster drop.
+                let minimum = |x: &Seat<'_>| step.map_or(0, |k| (x.step_from.unwrap_or(0) - k).max(0));
+                let cushion = |x: &Seat<'_>| {
+                    if x.cap == x.step_from { x.step_from.unwrap_or(0) } else { minimum(x).max(1) }
+                };
+                let start: &dyn Fn(&Seat<'_>) -> i64 = if open.iter().map(cushion).sum::<i64>() <= room {
+                    &cushion
+                } else if open.iter().map(minimum).sum::<i64>() <= room {
+                    &minimum
+                } else {
+                    &|_| 0
+                };
+                let split = crate::ceilings::follow_work(&open.iter().collect::<Vec<_>>(), room, &BTreeMap::new(), start, step, &|_| false);
+                for x in &sharers {
+                    let share = split[x.name];
+                    next.insert(card_key(x.name), (share, stamp.clone()));
+                    // The row's own seat keeps one stored number, which the lead's plan reads under its name.
+                    if rows.contains(&x.name) {
+                        next.insert(x.name.to_owned(), (share, stamp.clone()));
+                    }
+                    let source = format!("{share} of the {lanes} places the local card{engines} carries, shared by waiting work (read {stamp})");
+                    ceilings.insert(x.name.to_owned(), Ceiling { cap: Some(share), pool_id: Some(engines.trim().to_owned()),
+                                                                 source: Some(source), ..Ceiling::default() });
+                }
+            }
+            Err(why) => {
+                for x in &sharers {
+                    let c = match held(x.name) {
+                        Some((share, at)) => Ceiling { cap: Some(share), source: Some(format!("no fresh card reading ({why}): the last share {share} stands, read {at}")),
+                                                       ..Ceiling::default() },
+                        None if cards.is_empty() => continue,
+                        None => Ceiling { why: Some(format!("UNKNOWN: {why}; the default place stands")), ..Ceiling::default() },
+                    };
+                    ceilings.insert(x.name.to_owned(), c);
+                }
+            }
+        }
+    }
+    fresh
 }
 
 /// The board's local seats (board.rs, over crate::ceilings::seat_caps): a seat whose meter row reads takes the stepped
@@ -278,8 +391,9 @@ pub fn apply(mut ceilings: BTreeMap<String, Ceiling>, seats: &[Seat<'_>], state_
         }
         ceilings.insert(seat.name.to_owned(), c);
     }
+    let fresh = share_cards(&mut ceilings, &mut next, seats, &path, state_root, now, s);
     if !next.is_empty() {
-        write_prev(state_root, &next);
+        write_prev(state_root, &next, seats, &fresh);
     }
     ceilings
 }

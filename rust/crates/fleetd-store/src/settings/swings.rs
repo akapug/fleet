@@ -7,7 +7,7 @@
 //! prints them with who and why, and asks for the harm on the OTHER side (`--other-side TEXT`) and the number that
 //! watches it (`--watches TEXT`); both store with the change. Fewer than three returns print nothing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -71,26 +71,6 @@ pub fn returns(product: &Product, key: &str) -> Vec<Swing> {
     returns_of(rows, key.to_owned())
 }
 
-/// The returns of every key the two ledgers hold whose LATER write falls between `first` and `last`, oldest first: the one sweep [`returns`] runs for a single key, run over all of them at once.
-///
-/// A key's history is read whole, so a return is paired with the value it came back to wherever that value was last
-/// held: the window bounds what is COUNTED, never what a key may remember.
-pub fn returns_between(product: &Product, first: &str, last: &str) -> Vec<Swing> {
-    let mut out = Vec::new();
-    let ledgers = [product.changes_path()].into_iter().chain(product.other_changes_path());
-    for path in ledgers {
-        for (key, rows) in rows_by_key(&path) {
-            for swing in returns_of(rows, key) {
-                if swing.ts.as_str() >= first && swing.ts.as_str() <= last {
-                    out.push(swing);
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| a.ts.cmp(&b.ts));
-    out
-}
-
 /// Whether a ledger row ENDS an exception rather than turning a decision back: `op` `lapse` is the gc loop's own `--until` deadline passing, and `ended_until` marks the revert that restores the value a hold put aside (`products_write`'s `mark`).
 pub(super) fn paused_end(op: &str, has_ended_until: bool) -> bool {
     op == "lapse" || has_ended_until
@@ -144,79 +124,6 @@ fn returns_of(mut rows: Vec<SwingRow>, key: String) -> Vec<Swing> {
     out
 }
 
-/// Every key the ledger at `path` holds, with its rows oldest first. The cached read answers it by index; a ledger past
-/// the cache's cap is read once, a line at a time, and grouped here (never once per key: that would stream it per key).
-fn rows_by_key(path: &Path) -> BTreeMap<String, Vec<SwingRow>> {
-    let mut out: BTreeMap<String, Vec<SwingRow>> = BTreeMap::new();
-    match super::changes_cache::load(path) {
-        Ok(super::changes_cache::LedgerRead::Cached(cached)) => {
-            for (key, items) in &cached.change_rows_by_key {
-                for row in items {
-                    let Some(hist) = cached.history.get(row.history_idx) else { continue };
-                    out.entry(key.clone()).or_default().push(SwingRow {
-                        ts: hist.ts.clone(),
-                        product: hist.product.clone().unwrap_or_default(),
-                        project: row.project.clone(),
-                        op: row.op.clone(),
-                        who: row.who.clone(),
-                        from: hist.change_from.clone(),
-                        to: hist.change_to.clone(),
-                        span: hist.change_from.is_none().then(|| (path.to_path_buf(), hist.line_at, hist.line_len)),
-                        why: hist.why.clone(),
-                        was_fp: row.was_fp,
-                        new_fp: row.new_fp,
-                        words_added: row.words_added.clone(),
-                        paused_end: row.paused_end,
-                    });
-                }
-            }
-            return out;
-        }
-        Ok(super::changes_cache::LedgerRead::Absent) | Err(_) | Ok(super::changes_cache::LedgerRead::TooLarge) => {}
-    }
-    // fail-open-allow: a count is a count; a ledger that does not open adds nothing rather than refusing the reader
-    let Ok(file) = fs::File::open(path) else {
-        return out;
-    };
-    for line in fleetd_infra::lines::Lines::new(file, 0).text() {
-        let Ok(line) = line else {
-            return out;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(obj) = val::loads_strict(trimmed) else {
-            continue;
-        };
-        let Some(key) = obj.get("key").and_then(Value::as_str) else { continue };
-        let Some([was, new]) = obj.get("change").and_then(val::as_list) else { continue };
-        let text = |field: &str| obj.get(field).and_then(Value::as_str).unwrap_or("").to_string();
-        let mut why = text("why");
-        if why.is_empty() {
-            why = text("because");
-        }
-        out.entry(key.to_owned()).or_default().push(SwingRow {
-            ts: text("ts"),
-            product: text("product"),
-            project: obj.get("project").and_then(Value::as_str).map(str::to_string),
-            op: obj.get("op").or_else(|| obj.get("action")).and_then(Value::as_str).unwrap_or("").to_string(),
-            from: Some(val::repr_py(was)),
-            to: Some(val::repr_py(new)),
-            span: None,
-            who: obj.get("who").or_else(|| obj.get("by")).and_then(Value::as_str).map(str::to_string),
-            why,
-            was_fp: py_eq_fingerprint(was),
-            new_fp: py_eq_fingerprint(new),
-            words_added: words_added(was, new),
-            paused_end: paused_end(
-                obj.get("op").or_else(|| obj.get("action")).and_then(Value::as_str).unwrap_or(""),
-                obj.get("ended_until").is_some(),
-            ),
-        });
-    }
-    out
-}
 
 /// The writes of `key` in one product's settings ledger, oldest first, for the host (`project` None) or one project: a refused write and a dial's reading back are none.
 pub fn changes_of(ledger: &Path, product: &str, key: &str, project: Option<&str>) -> Vec<Json> {
@@ -363,23 +270,29 @@ pub fn stood_before(rows: &[Json], default: &Json, subject: &str, holds: impl Fn
 /// one key holds only that key's rows (the tooth `history_lines` carries). Every product's row in the ledger reads, as
 /// `history_lines` reads them: the row names the store that recorded it.
 pub(super) fn read_rows(path: &Path, key: &str) -> Vec<SwingRow> {
+    let mut out = Vec::new();
+    visit_rows(path, Some(key), |_, row| out.push(row));
+    out
+}
+
+/// One row decoder for the console's all-key scan and the writer's single-key lookup.
+/// Never walk the full cache for a single key. Only the console retries a missing or failed cache read.
+fn visit_rows(path: &Path, only: Option<&str>, mut visit: impl FnMut(&str, SwingRow)) {
+    use super::changes_cache::{CachedSwingRow, LedgerRead};
     match super::changes_cache::load(path) {
-        Ok(super::changes_cache::LedgerRead::Cached(cached)) => {
-            let mut out = Vec::new();
-            if let Some(items) = cached.change_rows_by_key.get(key) {
+        Ok(LedgerRead::Cached(cached)) => {
+            let mut emit = |key: &str, items: &[CachedSwingRow]| {
                 for row in items {
-                    let Some(hist) = cached.history.get(row.history_idx) else {
-                        continue;
-                    };
-                    out.push(SwingRow {
+                    let Some(hist) = cached.history.get(row.history_idx) else { continue };
+                    visit(key, SwingRow {
                         ts: hist.ts.clone(),
                         product: hist.product.clone().unwrap_or_default(),
                         project: row.project.clone(),
                         op: row.op.clone(),
+                        who: row.who.clone(),
                         from: hist.change_from.clone(),
                         to: hist.change_to.clone(),
                         span: hist.change_from.is_none().then(|| (path.to_path_buf(), hist.line_at, hist.line_len)),
-                        who: row.who.clone(),
                         why: hist.why.clone(),
                         was_fp: row.was_fp,
                         new_fp: row.new_fp,
@@ -387,30 +300,39 @@ pub(super) fn read_rows(path: &Path, key: &str) -> Vec<SwingRow> {
                         paused_end: row.paused_end,
                     });
                 }
+            };
+            if let Some(key) = only {
+                if let Some(items) = cached.change_rows_by_key.get(key) {
+                    emit(key, items);
+                }
+            } else {
+                for (key, items) in &cached.change_rows_by_key {
+                    emit(key, items);
+                }
             }
-            return out;
+            return;
         }
-        Ok(super::changes_cache::LedgerRead::Absent) | Err(_) => return vec![],
-        Ok(super::changes_cache::LedgerRead::TooLarge) => {}
+        Ok(LedgerRead::Absent) | Err(_) if only.is_some() => return,
+        Ok(LedgerRead::Absent | LedgerRead::TooLarge) | Err(_) => {}
     }
     // fail-open-allow: a swings note is a note; a ledger that does not open prints nothing rather than refusing the write
     let Ok(file) = fs::File::open(path) else {
-        return vec![];
+        return;
     };
-    let mut out = Vec::new();
     // fail-open-allow: a swings note is a note; a ledger that does not read prints nothing rather than refusing the write
     for line in fleetd_infra::lines::Lines::new(file, 0).text() {
         let Ok(line) = line else {
-            return out;
+            return;
         };
         let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains(key) {
+        if trimmed.is_empty() || only.is_some_and(|key| !trimmed.contains(key)) {
             continue;
         }
         let Ok(obj) = val::loads_strict(trimmed) else {
             continue;
         };
-        if obj.get("key").and_then(Value::as_str) != Some(key) {
+        let Some(key) = obj.get("key").and_then(Value::as_str) else { continue };
+        if only.is_some_and(|wanted| wanted != key) {
             continue;
         }
         let Some([was, new]) = obj.get("change").and_then(val::as_list) else {
@@ -432,7 +354,7 @@ pub(super) fn read_rows(path: &Path, key: &str) -> Vec<SwingRow> {
         if why.is_empty() {
             why = text("because");
         }
-        out.push(SwingRow {
+        visit(key, SwingRow {
             ts: text("ts"),
             product: text("product"),
             project: obj.get("project").and_then(Value::as_str).map(str::to_string),
@@ -448,5 +370,4 @@ pub(super) fn read_rows(path: &Path, key: &str) -> Vec<SwingRow> {
             op,
         });
     }
-    out
 }

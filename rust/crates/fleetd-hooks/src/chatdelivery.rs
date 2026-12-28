@@ -2,7 +2,7 @@
 use crate::host::{Effect, Fault, RuleAnswer, RuleVerdict};
 use fleetd_chat::boundary::RoomStamps;
 use fleetd_chat::render::{self, Index, Row, Verifier, ID_SHOWN};
-use fleetd_chat::store::{dm_room, ChatStore, DM_PREFIX};
+use fleetd_chat::store::{dm_room, seat_key, ChatStore, DM_PREFIX};
 use fleetd_chat::{cursor, delivery};
 use fleetd_infra::wait::{Signal, Waiter};
 use serde_json::{json, Map, Value};
@@ -18,7 +18,7 @@ use std::time::Duration;
 pub const RULE: &str = "chat-delivery";
 /// The rule's deferral prefix.
 const PREFIX: &str = "not_moved:chat-delivery.";
-pub const NATIVE_REASONS: &[&str] = &["chat-dir", "discharge", "heads", "key", "owed", "ripe", "rest", "seat", "stale", "unpublished"];
+pub const NATIVE_REASONS: &[&str] = &["chat-dir", "discharge", "heads", "helper", "key", "owed", "ripe", "rest", "seat", "stale", "unpublished"];
 /// `chat_delivery.SNAPSHOT_VERSION`.
 pub const SNAPSHOT_VERSION: i64 = 1;
 /// `chat_delivery.SEAT_TTL_S`.
@@ -41,6 +41,7 @@ pub struct BoundaryAsk<'a> {
     pub cwd: Option<&'a str>,
     /// A subagent's boundary.
     pub sidechain: bool,
+    pub helper_to: Option<&'a str>,
     /// The seat's rest record stands.
     pub resting: bool,
     /// Pre-pass room-log stamps from [`heads_snapshot`] for quiet proof verification.
@@ -109,6 +110,7 @@ pub struct Boundary<'a> {
     /// The hook call's payload (`tool_name`, `tool_input`, `tool_response`) for `boundary.discharge`.
     pub payload: Option<&'a Map<String, Value>>,
     pub helper_agent: Option<&'a str>,
+    pub helper_to: Option<&'a str>,
     pub tasks: Option<&'a Arc<fleetd_tasks::Tasks>>,
 }
 
@@ -142,6 +144,7 @@ pub fn answer(seam: &ChatSeam, call: &Boundary<'_>, answer: &mut RuleAnswer) {
                 session: call.session,
                 cwd: call.cwd,
                 sidechain: call.sidechain,
+                helper_to: call.helper_to,
                 resting,
                 stamps: before.as_ref().map(|(_, s)| s.as_ref()),
             });
@@ -174,6 +177,17 @@ pub fn answer(seam: &ChatSeam, call: &Boundary<'_>, answer: &mut RuleAnswer) {
                 }
             }
         }
+    } else if matches!(answer.verdict, RuleVerdict::Abstain) {
+        let resting = call.held || call.rest.is_err();
+        if !resting && !call.sidechain {
+            if let (Some(seat), Some(session), Some(payload)) = (
+                call.seat.filter(|s| !s.is_empty()),
+                call.session.filter(|s| !s.is_empty()),
+                call.payload,
+            ) {
+                discharge(seam, call.global_dir, payload, seat, session, call.cwd);
+            }
+        }
     }
     if resolved && !matches!(answer.verdict, RuleVerdict::CannotDecide { .. }) {
         if let Some(effect) = publish(seam, call, quiet.as_ref().map(|(h, u)| (h.as_str(), *u))) {
@@ -181,6 +195,16 @@ pub fn answer(seam: &ChatSeam, call: &Boundary<'_>, answer: &mut RuleAnswer) {
         }
     }
     if !matches!(answer.verdict, RuleVerdict::CannotDecide { .. } | RuleVerdict::Refuse { .. }) {
+        if let Some((note, effect)) = helper_dm_row(seam.0.state_root(), call) {
+            match &mut answer.verdict {
+                RuleVerdict::Note { text: existing } => {
+                    existing.push_str("\n\n");
+                    existing.push_str(&note);
+                }
+                _ => answer.verdict = RuleVerdict::Note { text: note },
+            }
+            answer.effects.push(effect);
+        }
         if let Some((note, effect)) = helper_row_comments(call) {
             if let Some(text) = note {
                 match &mut answer.verdict {
@@ -424,6 +448,43 @@ pub fn seed_helper_row_start(
     }
     drop(cache);
     Some(helper_row_seen_effect(HelperRowKey { session, helper_agent, row_id: &row_id }, now, &seen, true))
+}
+
+pub fn helper_dm_row(state_root: Option<&std::path::Path>, call: &Boundary<'_>) -> Option<(String, Effect)> {
+    let helper_agent = call.helper_agent.map(str::trim).filter(|s| !s.is_empty())?;
+    let helper_to = call.helper_to.map(str::trim).filter(|s| !s.is_empty())?;
+    // The address is typed from the label a read printed: the full id or its short form (`render::helper_sender_label`).
+    let short = render::helper_short_id(call.seat?, helper_agent);
+    if !helper_to.eq_ignore_ascii_case(helper_agent) && !helper_to.eq_ignore_ascii_case(&short) {
+        return None;
+    }
+    let seat = call.seat?;
+    let session = call.harness.or(call.session)?;
+    let row_id = format!("chat-dm/{}", seat_key(seat));
+    let path = state_root?.join("chat").join("dm").join(format!("{}.jsonl", seat_key(seat)));
+    let bytes = fleetd_infra::filecache::read_bounded(&path, 1 << 24).ok()?;
+    let cursor_path = helper_row_seen_path(call.global_dir, session, helper_agent, &row_id);
+    let seen: BTreeSet<String> = load_helper_cursor(&cursor_path).map(|c| c.seen).unwrap_or_default();
+    let mut picked = Vec::new();
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.is_empty() { continue; }
+        let Ok(row) = serde_json::from_slice::<Map<String, Value>>(line) else { continue };
+        let Some(rid) = row.get("id").and_then(Value::as_str) else { continue };
+        if !row.get("helper_to").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case(helper_agent) || h.eq_ignore_ascii_case(&short)) {
+            continue;
+        }
+        let fp = comment_fingerprint(helper_agent, rid);
+        if !seen.contains(&fp) && !picked.contains(&fp) {
+            picked.push(fp);
+        }
+    }
+    if picked.is_empty() {
+        return None;
+    }
+    let mut all = seen;
+    all.extend(picked.iter().cloned());
+    let text = format!("a row from {seat}/helper/{helper_agent} reaches you: {}", picked.join(", "));
+    Some((text, helper_row_seen_effect(HelperRowKey { session, helper_agent, row_id: &row_id }, call.now, &all, false)))
 }
 
 pub fn helper_row_comments(call: &Boundary<'_>) -> Option<(Option<String>, Effect)> {
@@ -963,6 +1024,7 @@ fn as_asked(raw: &str) -> String {
 /// The words of the one `fleet chat read` a command runs, alone or joined to others by `;`, `&&`, `||` or a new line; None
 /// where there are more, or none, or a piece no word settles.
 fn read_argv(raw: &str) -> Option<Vec<String>> {
+    if !raw.contains("chat") || !raw.contains("read") { return None; }
     let command = as_asked(raw).replace("\\\n", "").replace(" 2>&1", "").replace(" 2>/dev/null", "");
     if command.contains(['$', '`']) { return None; }
     let words = shlex_words(&command.replace('\n', " ; "))?;
@@ -1290,7 +1352,7 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
         .and_then(|cwd| fleetd_chat::readop::room_of(&store.global_dir, cwd))
         .unwrap_or_else(|| "main".to_string());
     let scan = settings.usize("chat.scan_cap_bytes");
-    let passes = settings.int("chat.delivery_passes").max(0) as usize;
+    let passes = fleetd_chat::delivery::DELIVERY_PASSES;
     let start = json!({"off": 0});
     let mut crossed_any = false;
     for room in named_rooms(&store, &words, text, &own, seat) {
@@ -1301,8 +1363,8 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
             continue;
         }
         // Skip rooms already caught up at EOF (nothing to discharge), and on rooms larger than
-        // `scan` read from `delivery_cur` instead of offset 0 so discharge stays warm in
-        // `room_tails` without evicting the tail window and actually sees rows near `delivery_cur`.
+        // `scan` read from `delivery_cur` instead of offset 0, so discharge sees the
+        // rows near `delivery_cur`.
         let window_cur = match fs::symlink_metadata(store.room_path(&room)) {
             Ok(st) if st.file_type().is_file() => {
                 if at_of(&delivery_cur) == (Some(st.dev()), Some(st.ino()), Some(st.size())) {
@@ -1411,6 +1473,7 @@ mod tests {
             payload: Some(&payload),
             tool_use_id: None,
             helper_agent: None,
+            helper_to: None,
             tasks: None,
         };
 
@@ -1572,6 +1635,7 @@ mod d6_chat_delivery_quiet {
                     session: ask.session,
                     primary: &primary,
                     sidechain: ask.sidechain,
+                    helper_to: ask.helper_to,
                 },
                 ask.resting,
                 ask.stamps,
@@ -2459,4 +2523,36 @@ mod d6_chat_delivery_quiet {
         let friction = fs::read_to_string(e.root.join(".state/friction.jsonl")).unwrap_or_default();
         assert!(!friction.contains("cant-tell.chat-delivery"), "must record zero cant-tell friction: {friction}");
     }
+
+    #[test]
+    fn a_row_addressed_to_a_native_helper_by_its_short_form_reaches_it_at_its_own_call() {
+        let e = estate("helper-native-short", json!({"chat.wake_coalesce_s": 0}));
+        let (duty, _passes) = open_duty(&e);
+        let seed = hook_post(&duty, &e, "PostToolUse", "toolu_seed").unwrap();
+        settle(&duty, &seed);
+
+        let to = "agent-runner-of-the-long-night";
+        let short = fleetd_chat::render::helper_short_id(SEAT, to);
+        assert_eq!(short, "agent-runner", "the label a read prints is the first 12 characters: {short}");
+        let ts = fleetd_infra::time::UtcTimestamp::now().unwrap().format_utc_seconds();
+        let lane = e.store.room_path(&fleetd_chat::store::dm_room(SEAT));
+        let row = json!({"ts": ts, "from": "bob/helper/caller", "helper": "caller", "helper_to": short, "text": "come look", "id": "ff5500000001"});
+        let mut line = serde_json::to_vec(&row).unwrap();
+        line.push(b'\n');
+        std::io::Write::write_all(&mut fs::OpenOptions::new().create(true).append(true).open(&lane).unwrap(), &line).unwrap();
+
+        // The helper's own call: a native subagent, so the payload carries `agent_id` and no `FLEET_HELPER_AGENT`.
+        let transcript = e.root.join("agent-agent-runner-of-the-long-night.jsonl");
+        let ans = hook_subagent_post(&duty, &e, "toolu_helper_1", to, &transcript).unwrap();
+        let ctx = additional_context(&ans).unwrap_or_default();
+        assert!(ctx.contains("ff5500000001"), "a row addressed to this helper by its short form reaches it: {ans}");
+        settle(&duty, &ans);
+
+        // Its next call has no row waiting, so it is said nothing again.
+        let again = hook_subagent_post(&duty, &e, "toolu_helper_2", to, &transcript).unwrap();
+        let ctx2 = additional_context(&again).unwrap_or_default();
+        assert!(!ctx2.contains("ff5500000001"), "a row is said once: {again}");
+        settle(&duty, &again);
+    }
+
 }

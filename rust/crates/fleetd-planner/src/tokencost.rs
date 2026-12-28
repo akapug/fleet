@@ -75,13 +75,27 @@ pub fn model_prices() -> Vec<(&'static str, Value)> {
         ("gpt-6.2-sol", src(json!({"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write_5m": 2.0, "cache_write_1h": 2.0, "note": SHORT_CONTEXT}), OPENAI)),
         ("gpt-6-luna", src(json!({"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write_5m": 0.10, "cache_write_1h": 0.10, "note": SHORT_CONTEXT}), OPENAI)),
         ("gpt-6.2-astra", src(json!({"input": 8.0, "output": 40.0, "cache_read": 0.40, "cache_write_5m": 8.0, "cache_write_1h": 8.0, "note": SHORT_CONTEXT}), OPENAI)),
+        ("gpt-6.3-astra", read("2026-12-27", src(json!({
+            "input": 8.0, "output": 40.0, "cache_read": 0.40, "cache_write_5m": 10.0, "cache_write_1h": 20.0,
+            "long": {"above": 272000, "input": 16.0, "output": 60.0, "cache_read": 0.80, "cache_write_5m": 20.0, "cache_write_1h": 40.0},
+            "note": "the two write columns are 30 minutes and 12 hours for this model; \"Above 272,000 input tokens, Long rates apply to all input and output tokens in that request.\""}), OPENAI))),
         ("gpt-image-2", src(json!({"input": 8.0, "output": 30.0, "note": "standard Image modality row (Text input is $5/M with no text output)"}), OPENAI)),
     ]
 }
 
-/// The shipped words of `tokencost.model_prices`: `<model>:<input>/<output>` for each sourced row.
+/// The shipped price words. Astra also ships its cache columns, in short/extended write order.
 pub fn default_model_prices() -> Vec<String> {
-    model_prices().iter().map(|(name, row)| format!("{name}:{}/{}", g(f0(row.get("input"))), g(f0(row.get("output"))))).collect()
+    model_prices().iter().map(|(name, row)| {
+        let rate = |key: &str| g(f0(row.get(key)));
+        let mut word = format!("{name}:{}/{}", rate("input"), rate("output"));
+        if *name == "gpt-6.3-astra" {
+            for key in ["cache_read", "cache_write_5m", "cache_write_1h"] {
+                word.push('/');
+                word.push_str(&rate(key));
+            }
+        }
+        word
+    }).collect()
 }
 
 fn price_row(model: &str) -> Option<Value> { model_prices().into_iter().find(|(name, _)| *name == model).map(|(_, row)| row) }
@@ -365,6 +379,13 @@ pub fn model_price(model: &str, setting: Option<Setting<'_>>) -> Option<Value> {
                                          "ratios": cache_ratios(long)}));
     }
     Some(Value::Object(got))
+}
+
+/// Whether one request of `model` holds more input than its sourced row's `long` step, for a fold that sums requests and
+/// has to keep the long ones apart ([`price`] prices a sum at the base tier).
+pub fn is_long(model: &str, kinds: &BTreeMap<&'static str, f64>) -> bool {
+    let above = price_row(model).and_then(|row| num(row["long"].get("above")));
+    above.is_some_and(|above| KINDS[..3].iter().filter_map(|k| kinds.get(k)).sum::<f64>() > above)
 }
 
 /// What `price` answers: input-equivalent tokens, output tokens, and dollars only where a price was given.

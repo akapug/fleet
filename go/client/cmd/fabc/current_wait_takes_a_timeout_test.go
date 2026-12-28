@@ -10,7 +10,7 @@ import (
 )
 
 // TestWaitTakesATimeoutAndEndsOnIt: `fab job wait JOB --timeout SECONDS` ends the wait there with exit 124 and the
-// one line that the job still runs, and each job.wait it sends asks the deadline's window, never the 30 s default.
+// one line naming the last observed state, and each job.wait it sends asks the deadline's window, never the 30 s default.
 // A job that ends first still exits with its result.
 func TestWaitTakesATimeoutAndEndsOnIt(t *testing.T) {
 	var asked []int64
@@ -29,9 +29,9 @@ func TestWaitTakesATimeoutAndEndsOnIt(t *testing.T) {
 	if code != 124 {
 		t.Fatalf("wait --timeout 1 on a running job: exit %d, want 124 (stderr %q)", code, said)
 	}
-	// The follow prints its state lines as it polls; the cure adds the one line that the job still runs.
-	if strings.Count(said, "still runs") != 1 {
-		t.Fatalf("wait --timeout 1: stderr %q, want the one line that the job still runs", said)
+	// The follow prints its state lines as it polls; the cure adds the one line naming the last observed state.
+	if strings.Count(said, "last observed state: RUNNING") != 1 {
+		t.Fatalf("wait --timeout 1: stderr %q, want the one line naming the last observed state", said)
 	}
 	if !strings.Contains(said, "--timeout 1") {
 		t.Fatalf("wait --timeout 1: stderr %q, want it to name --timeout", said)
@@ -47,7 +47,7 @@ func TestWaitTakesATimeoutAndEndsOnIt(t *testing.T) {
 }
 
 // TestWaitEndsFirstOnAnEndedJob: a job that ends before the deadline still exits with its result; the deadline ends
-// only a wait whose job still runs.
+// only a wait whose job has not ended.
 func TestWaitEndsFirstOnAnEndedJob(t *testing.T) {
 	s := fabdtest.New(t, func(op string, fields map[string]any) map[string]any {
 		return map[string]any{"ok": true, "job": fabdtest.Job("SUCCEEDED", map[string]any{"job_id": "job_x", "revision": 1})}

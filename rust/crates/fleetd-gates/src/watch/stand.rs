@@ -42,13 +42,32 @@ const TOLD_LINES: usize = 12;
 const BLAME_SPAN: usize = 16;
 /// Upper bound on one git blame or tree lookup in a project's land store.
 const BLAME_LIMIT: Duration = Duration::from_secs(15);
+/// Test seam (goal/12): `ls-tree` reads the blame path has spawned, keyed by (store, commit) so a
+/// parallel test's reads never count against this one, so a test can prove that the missed paths of
+/// one commit share a single tree read.
+#[cfg(test)]
+static LS_TREE_READS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+fn ls_tree_reads(store: &Path, commit: &str) -> usize {
+    LS_TREE_READS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(s, c)| s == store && c == commit)
+        .count()
+}
 /// Max uncached prior lint job logs read in one cold-start backward walk to locate when a finding first appeared.
 const PREV_LOG_PROBE_MAX: usize = 16;
 /// What the way out owes is read from the whole log, and this often.
 const OWES_MS: u64 = 600_000;
 /// A landing-speed metric over this multiple of its own 7-day baseline for `SLOW_LOOKS` consecutive looks is told once.
 const SLOW_FACTOR: f64 = 1.5;
+/// And by at least this many minutes: a landing of 42 s where the week has 30 keeps nobody waiting.
+const SLOW_LEAST_MIN: f64 = 1.0;
 const SLOW_LOOKS: u32 = 2;
+/// A told speed spell is retold only after the metric has been well for this long (fault 1).
+const HOUR_MS: u64 = 3_600_000;
+const TOLD_PARTS_INCOMPLETE: u64 = 3;
 
 pub type Held = Arc<Mutex<Stands>>;
 
@@ -308,7 +327,17 @@ impl Follow {
                 } else if t.due == 0 && t.late == 0 && t.unanswered == 0 && t.skipped == 0 {
                     if allow_green { "green".to_owned() } else { "all passed".to_owned() }
                 } else {
-                    format!("{} of {} answered, {} due", ended.answered, ended.asked, t.due)
+                    let mut outcome = format!("{} of {} answered, {} due", ended.answered, ended.asked, t.due);
+                    if t.skipped > 0 {
+                        outcome.push_str(&format!(", {} skipped", t.skipped));
+                    }
+                    if t.unanswered > 0 {
+                        outcome.push_str(&format!(", {} unanswered", t.unanswered));
+                    }
+                    if t.late > 0 {
+                        outcome.push_str(&format!(", {} late", t.late));
+                    }
+                    outcome
                 };
                 format!("; whole round last ended at {} ({}): {outcome}", t.head.as_str().get(..12).unwrap_or_default(), pt(*at, now))
             }
@@ -545,9 +574,20 @@ impl Stands {
             return Err(format!("main UNKNOWN: {why}"));
         }
         let json = args.iter().any(|a| a == "--json");
-        let args: Vec<&String> = args.iter().filter(|a| *a != "--json").collect();
+        let (mut args, mut words) = (Vec::new(), args.iter().filter(|a| *a != "--json"));
+        while let Some(word) = words.next() {
+            // An option it does not have is refused: looked for as a test's name it reads "no open red matches".
+            match word.as_str() {
+                "--project" => args.push(self.named_project(words.next())?),
+                option if option.starts_with("--") => return Err(format!("no option {option}; fleet q main [PROJECT...] [TEST...] [--json]")),
+                _ => args.push(word),
+            }
+        }
+        // Beside a project's name every other word is a test to look for in that project, never dropped.
+        let (named, tests): (Vec<&String>, Vec<&String>) = args.iter().copied().partition(|a| self.projects.contains_key(*a));
+        let among = || self.projects.iter().filter(|(name, _)| named.is_empty() || named.contains(name));
         let mut said = Vec::new();
-        for (name, f) in self.projects.iter().filter(|(name, _)| args.is_empty() || args.contains(name)) {
+        for (name, f) in among().filter(|_| tests.is_empty()) {
             // The head is the newest commit that landed, an undo's too: `lands` keeps no landing of
             // its own for one, and the answers said of it are of that commit.
             let head = f.head_short();
@@ -617,16 +657,16 @@ impl Stands {
         // each found one is its red line. None found: "no open red matches WORD, main at HEAD", which is true for a
         // typo as well, so it must not say "not red": the watch holds no list of test names.
         if said.is_empty() {
-            // No landing system, or none of that name: an empty array, never a red test's line.
-            if json {
-                return Ok(vec!["[]".into()]);
-            }
             if args.is_empty() {
+                // No landing system, or none of that name: an empty array in JSON, never a red test's line.
+                if json {
+                    return Ok(vec!["[]".into()]);
+                }
                 return Err("main UNKNOWN: no landing system stands here for that".into());
             }
-            let words = args.iter().map(|a| a.as_str()).collect::<Vec<_>>();
+            let words = tests.iter().map(|a| a.as_str()).collect::<Vec<_>>();
             let mut hits = Vec::new();
-            for (name, f) in &self.projects {
+            for (name, f) in among() {
                 for r in f.watch.reds.open.iter() {
                     let test = r.test.to_string();
                     if words.iter().any(|w| test.contains(*w) || r.test.name().contains(*w)) {
@@ -635,16 +675,28 @@ impl Stands {
                 }
             }
             if hits.is_empty() {
-                let head_of = |f: &Follow| f.watch.head_commit.as_ref().map_or_else(
-                    || f.watch.landed.last().map_or("a main where nothing has landed yet", |l| l.commit.as_str().get(..12).unwrap_or_default()),
-                    |c| c.as_str().get(..12).unwrap_or_default(),
-                ).to_owned();
-                let where_at = match self.projects.len() {
-                    0 => "a main where nothing has landed yet".to_owned(),
-                    1 => format!("main at {}", head_of(self.projects.values().next().unwrap())),
-                    _ => self.projects.iter().map(|(name, f)| format!("{name} at {}", head_of(f))).collect::<Vec<_>>().join(", "),
+                let where_at = |f: &Follow| {
+                    let head = f.watch.head_commit.as_ref().map_or_else(
+                        || f.watch.landed.last().map_or("a main where nothing has landed yet".to_owned(), |l| l.commit.as_str().get(..12).unwrap_or_default().to_owned()),
+                        |c| c.as_str().get(..12).unwrap_or_default().to_owned(),
+                    );
+                    if !f.still(now).is_empty() {
+                        format!("UNKNOWN at {head}: the landing system stands still")
+                    } else if f.not_tested(now, bar).is_some() {
+                        format!("NOT TESTED at {head}: no test has answered its landings")
+                    } else {
+                        format!("at {head}")
+                    }
+                };
+                let where_at = match among().collect::<Vec<_>>().as_slice() {
+                    [] => "a main where nothing has landed yet".to_owned(),
+                    [(_, f)] => format!("main {}", where_at(f)),
+                    many => many.iter().map(|(name, f)| format!("{name} {}", where_at(f))).collect::<Vec<_>>().join(", "),
                 };
                 return Err(format!("no open red matches {}, {where_at}", words.join(" ")));
+            }
+            if json {
+                return Ok(vec![Value::Array(hits.into_iter().map(Value::String).collect()).to_string()]);
             }
             return Ok(hits);
         }
@@ -655,27 +707,48 @@ impl Stands {
         Ok(said.into_iter().flat_map(|((_, first), more, _)| std::iter::once(first).chain(more)).collect())
     }
 
-    /// `fleet q lands [--hours H] [--json]`.
+    /// The project a word names. One that is none here is told which ones are, never an empty list that reads as no lands.
+    fn named_project<'a>(&self, word: Option<&'a String>) -> Result<&'a String, String> {
+        let here = || self.projects.keys().cloned().collect::<Vec<_>>().join(", ");
+        let word = word.ok_or_else(|| format!("--project takes a name; the ones here are {}", here()))?;
+        if self.projects.contains_key(word) { Ok(word) } else { Err(format!("no landing system of {word} stands here; the ones here are {}", here())) }
+    }
+
+    /// `fleet q lands [PROJECT] [--hours H] [--project P|--all] [--json]`.
     fn lands(&self, args: &[String], now: f64) -> Result<Vec<String>, String> {
-        let hours = match args.iter().position(|a| a == "--hours").map(|i| args.get(i + 1).and_then(|h| h.parse::<f64>().ok())) {
-            None => 24.0,
-            Some(Some(h)) if h > 0.0 && h.is_finite() => h,
-            Some(_) => return Err("--hours takes a number above 0".into()),
-        };
+        let (mut hours, mut only, mut words) = (24.0, None, args.iter());
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                "--json" => {}
+                "--all" => only = None,
+                "--hours" => hours = words.next().and_then(|h| h.parse::<f64>().ok()).filter(|h| *h > 0.0 && h.is_finite()).ok_or("--hours takes a number above 0")?,
+                "--project" => only = Some(self.named_project(words.next())?),
+                option if option.starts_with("--") => return Err(format!("no option {option}; fleet q lands [PROJECT] [--hours H] [--all] [--json]")),
+                // As in `fleet q main PROJECT`. Dropped, it gave every project's count for the one asked of.
+                _ => only = Some(self.named_project(Some(word))?),
+            }
+        }
         let asleep = self.asleep(now);
         let from = now - hours * DAY_S / 24.0;
         let (mut took, mut mended) = (Vec::new(), Vec::new());
         let (mut open, mut judged, mut landed, mut pushed, mut out) = (0, 0, 0, 0, 0);
         let mut rows = Vec::new();
-        for (name, f) in &self.projects {
-            for l in f.watch.landed.iter().filter(|l| s(l.at_ms) >= from) {
-                landed += 1;
-                judged += usize::from(f.watch.reds.judged.contains(&l.commit));
-                out += usize::from(l.out.is_some());
-                let min = l.asked.as_ref().map(|(_, at)| (s(l.at_ms) - s(*at)).max(0.0) / 60.0);
-                pushed += usize::from(min.is_none());
-                took.extend(min);
-                rows.push((l.at_ms, json!({"project": name, "at": s(l.at_ms), "commit": l.commit, "change": l.change, "author": l.author, "took_min": min, "out": l.out})));
+        for (name, f) in self.projects.iter().filter(|(name, _)| only.is_none_or(|p| p == *name)) {
+            for l in &f.watch.landed {
+                let (at, asked) = (s(l.at_ms), l.asked.as_ref().map(|(_, a)| (s(l.at_ms) - s(*a)).max(0.0) / 60.0));
+                let in_window = at >= from;
+                let out_in = l.out.is_some() && s(l.out_at_ms) >= from;
+                if !in_window && !out_in {
+                    continue;
+                }
+                if in_window {
+                    landed += 1;
+                    judged += usize::from(f.watch.reds.judged.contains(&l.commit));
+                    pushed += usize::from(asked.is_none());
+                    took.extend(asked);
+                }
+                out += usize::from(out_in);
+                rows.push((l.at_ms, json!({"project": name, "at": at, "commit": l.commit, "change": l.change, "author": l.author, "took_min": asked, "out": l.out})));
             }
             open += f.watch.reds.open.len();
             mended.extend(f.watch.reds.mended.iter().filter(|(_, to)| s(*to) >= from).map(|(since, to)| (s(*to) - s(*since)).max(0.0) / 60.0));
@@ -702,7 +775,15 @@ impl Stands {
         ];
         let blind = self.projects.iter().filter(|(_, f)| !f.still(now).is_empty());
         lines.extend(blind.map(|(name, _)| format!("UNKNOWN whether anybody pushed past the landing system of {name}: it stands still, see fleet q main {name}")));
-        lines.extend(rows.iter().rev().take(20).map(|(_, r)| {
+        let kept = |(_, r): &(u64, Value)| !r["out"].is_null();
+        let shown: Vec<&Value> = rows.iter().rev().take(20).map(|(_, r)| r)
+            .chain(rows.iter().rev().skip(20).filter(|r| kept(r)).map(|(_, r)| r)).collect();
+        if rows.len() > 20 {
+            let left_out = rows.iter().rev().skip(20).filter(|r| kept(r)).count();
+            let rest = if left_out > 0 { format!(", and the {left_out} of the rest that went out in the window") } else { String::new() };
+            lines.push(format!("newest 20 of {}, --json for all{rest}", rows.len()));
+        }
+        lines.extend(shown.into_iter().map(|r| {
             let word = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
             // The project's name in front of the line: one list carries all projects, and a reader who cannot
             // tell whose change it is looking at attributes work to the wrong project (the JSON row's "project").
@@ -753,6 +834,7 @@ pub(super) struct Watch {
     /// Per `(project, metric)`: consecutive looks over 1.5x of its 7-day baseline and whether this episode was told.
     slow: HashMap<(String, SpeedMetric), SlowState>,
     not_tested: HashMap<String, String>,
+    parts_incomplete: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -789,6 +871,12 @@ impl SpeedMetric {
 struct SlowState {
     streak: u32,
     told: bool,
+    /// The ms from which this metric has been continuously well since it was last told; None when it is not, or has
+    /// not been told yet. A told spell is retold only after this has run a whole hour (fault 1).
+    well_since: Option<u64>,
+    /// The fixed start ms of the spell this state told, held so a later spell of the same metrics gets its own key
+    /// (the chat refuses a written key with new words, so a shared key would silence every later slowdown).
+    spell_start: Option<u64>,
 }
 
 struct SlowHit {
@@ -798,28 +886,50 @@ struct SlowHit {
     end_ms: u64,
 }
 
-fn check_speed_metric(samples: &[(u64, f64)], recent_n: usize, q: f64, now_ms: u64) -> Option<SlowHit> {
-    let week: Vec<(u64, f64)> = samples
+fn check_speed_metric(samples: &[(u64, f64, u64)], recent_n: usize, q: f64, now_ms: u64) -> Option<SlowHit> {
+    let week: Vec<(u64, f64, u64)> = samples
         .iter()
         .copied()
-        .filter(|(at, _)| *at <= now_ms && now_ms.saturating_sub(*at) <= WEEK_MS)
+        .filter(|(at, _, _)| *at <= now_ms && now_ms.saturating_sub(*at) <= WEEK_MS)
         .collect();
     if week.len() <= recent_n {
         return None;
     }
     let recent = &week[week.len() - recent_n..];
-    let week_vals: Vec<f64> = week.iter().map(|(_, v)| *v).collect();
-    let recent_vals: Vec<f64> = recent.iter().map(|(_, v)| *v).collect();
+    let week_vals: Vec<f64> = week.iter().map(|(_, v, _)| *v).collect();
+    let recent_vals: Vec<f64> = recent.iter().map(|(_, v, _)| *v).collect();
     let week_val = pct(&week_vals, q)?;
     let recent_val = pct(&recent_vals, q)?;
-    let bar = week_val * SLOW_FACTOR;
+    let bar = (week_val * SLOW_FACTOR).max(week_val + SLOW_LEAST_MIN);
     if week_val <= 0.0 || recent_val <= bar {
         return None;
     }
-    let since_ms = recent.iter().find(|(_, v)| *v > bar).map_or(recent[0].0, |(at, _)| *at);
-    let end_ms = recent.last().map_or(now_ms, |(at, _)| *at);
+    let since_ms = recent.iter().find(|(_, v, _)| *v > bar).map_or(recent[0].0, |(at, _, _)| *at);
+    let end_ms = recent.last().map_or(now_ms, |(at, _, _)| *at);
     Some(SlowHit { recent: recent_val, week: week_val, since_ms, end_ms })
 }
+
+/// The middle of the recent rounds' work beside the middle of the week's, as a ratio. None when the work did not read
+/// (no round with a core-s, or the week's middle is not positive). The rounds cost the same work when this is within
+/// [`WORK_TOLERANCE`] of 1; only a ratio above it says the work itself grew.
+fn round_work_ratio(rounds: &[(u64, f64, u64)], recent_n: usize, now_ms: u64) -> Option<f64> {
+    let week: Vec<(u64, f64, u64)> = rounds
+        .iter()
+        .copied()
+        .filter(|(at, _, _)| *at <= now_ms && now_ms.saturating_sub(*at) <= WEEK_MS && *at != 0)
+        .filter(|(_, _, core)| *core > 0)
+        .collect();
+    if week.len() <= recent_n {
+        return None;
+    }
+    let recent = &week[week.len() - recent_n..];
+    let week_mid = pct(&week.iter().map(|(_, _, c)| *c as f64).collect::<Vec<f64>>(), 0.5)?;
+    let recent_mid = pct(&recent.iter().map(|(_, _, c)| *c as f64).collect::<Vec<f64>>(), 0.5)?;
+    (week_mid > 0.0).then(|| recent_mid / week_mid)
+}
+
+/// How far the middle of a round's work may sit from the week's middle and still be read as the same work.
+const WORK_TOLERANCE: f64 = 0.25;
 
 #[derive(Debug, Default)]
 struct ProjectLints {
@@ -1054,14 +1164,14 @@ struct LintSummary {
 }
 
 fn is_lint_summary(line: &str) -> bool {
-    line.starts_with("front-starts-once ") && line.contains(", clippy ")
+    line.starts_with("front-starts-once ") && line.contains(", checks/run ")
 }
 
 fn parse_lint_summary(line: &str) -> Option<LintSummary> {
     if !is_lint_summary(line) {
         return None;
     }
-    let mut s = LintSummary { mac_ok: true, ..LintSummary::default() };
+    let mut s = LintSummary { clippy_ok: true, mac_ok: true, ..LintSummary::default() };
     for part in line.split(',').map(str::trim) {
         if let Some(v) = part.strip_prefix("front-starts-once ") {
             s.front_ok = v == "0";
@@ -1080,6 +1190,27 @@ fn parse_lint_summary(line: &str) -> Option<LintSummary> {
 
 fn is_compiler_warning(line: &str) -> bool {
     line.contains(": warning:") || line.trim_start().starts_with("warning:")
+}
+
+fn is_warning_sum(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("warning:") else { return false };
+    let mut words = rest.split_whitespace();
+    // The crate stands first (`fleetd-chat`, or `fleetd-chat (lib)`); the sum ends with the count it printed.
+    words.next().is_some_and(|head| !head.starts_with('(')) && words.any(|w| w.starts_with("generated"))
+}
+
+fn finding_place(line: &str) -> bool {
+    line.split_whitespace().any(|w| {
+        w == "-->" || fleetd_land::lints::named_file(w).is_some_and(|(_, n)| n.is_some())
+    })
+}
+
+fn warning_words(line: &str) -> Option<String> {
+    if let Some((_, msg)) = line.split_once(": warning:") {
+        Some(normalize_finding_line(msg))
+    } else {
+        line.trim_start().strip_prefix("warning:").map(normalize_finding_line)
+    }
 }
 
 fn is_lint_noise(line: &str) -> bool {
@@ -1226,11 +1357,10 @@ fn parse_findings(log: &str) -> ParsedFindings {
         return out;
     }
 
-    // 2) Fallback for unstructured lint failures (e.g. compiler warnings, awk/shell/clippy/mac errors).
     let diag: Vec<&str> = raw
         .iter()
         .copied()
-        .filter(|l| !is_lint_noise(l) && !is_lint_summary(l) && !l.starts_with("exit status "))
+        .filter(|l| !is_lint_noise(l) && !is_lint_summary(l) && !l.starts_with("exit status ") && !is_warning_sum(l))
         .collect();
     let warnings_only = summary.is_some_and(|s| s.front_ok && s.clippy_ok && s.checks_ok && s.mac_ok && s.warnings > 0);
     let warning_lines: Vec<&str> = diag.iter().copied().filter(|l| is_compiler_warning(l)).collect();
@@ -1241,7 +1371,7 @@ fn parse_findings(log: &str) -> ParsedFindings {
     {
         (diag.into_iter().filter(|l| !is_compiler_warning(l)).collect(), false)
     } else if diag.is_empty() {
-        (raw.iter().copied().filter(|l| !is_lint_noise(l)).collect(), false)
+        (raw.iter().copied().filter(|l| !is_lint_noise(l) && !is_warning_sum(l)).collect(), false)
     } else {
         let all_warnings = !diag.is_empty() && diag.iter().all(|l| is_compiler_warning(l));
         (diag, all_warnings)
@@ -1251,11 +1381,20 @@ fn parse_findings(log: &str) -> ParsedFindings {
     } else {
         &kept[kept.len().saturating_sub(TOLD_LINES)..]
     };
+    let same_words_placed = |line: &str| {
+        let Some(words) = warning_words(line) else { return false };
+        chosen.iter().any(|l| !std::ptr::eq(*l, line) && finding_place(l) && warning_words(l).is_some_and(|w| w == words))
+    };
+    let chosen: Vec<&str> = chosen
+        .iter()
+        .copied()
+        .filter(|l| !is_compiler_warning(l) || finding_place(l) || !same_words_placed(l))
+        .collect();
     for line in chosen {
         let key = format!("line:{}", normalize_finding_line(line));
         out.exact_keys.insert(key.clone());
         if seen_keys.insert(key.clone()) {
-            out.findings.push(LintFinding { key, kind: FindingKind::Exact { check: None }, display: vec![(*line).to_owned()] });
+            out.findings.push(LintFinding { key, kind: FindingKind::Exact { check: None }, display: vec![line.to_owned()] });
         }
     }
     out
@@ -1265,7 +1404,7 @@ type JobLog = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 fn job_log(from: &Path) -> JobLog {
     let from = from.to_path_buf();
-    Arc::new(move |job| super::projectlands::fab_cli(&from, &["job", "log", job]))
+    Arc::new(move |job| super::fab_cli(&from, &["job", "log", job]))
 }
 
 type BlamedLines = Vec<(String, String)>;
@@ -1451,6 +1590,12 @@ fn blamed_window_lanes(
 }
 
 fn git_in_store(store: &Path, args: &[&str], input: Option<&[u8]>) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    if args.first() == Some(&"ls-tree") {
+        if let Some(commit) = args.last() {
+            LS_TREE_READS.lock().unwrap().push((store.to_path_buf(), commit.to_string()));
+        }
+    }
     let mut cmd = std::process::Command::new("git");
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"] {
         cmd.env_remove(name);
@@ -1461,7 +1606,14 @@ fn git_in_store(store: &Path, args: &[&str], input: Option<&[u8]>) -> Option<Vec
     out.status.is_some_and(|s| s.success()).then_some(out.out)
 }
 
-fn resolve_path_in_store(store: &Path, commit: &str, raw_path: &str) -> Option<String> {
+/// The `ls-tree -r --name-only` listing of each commit already read, per store: a path that misses `cat-file
+/// --batch-check` shares its commit's one listing instead of walking the whole tree again. A commit's tree is
+/// immutable, so an entry never stales; only the newest few of each store are kept.
+type StoreTrees = HashMap<PathBuf, HashMap<String, Arc<HashSet<String>>>>;
+/// Tree listings kept per store: a red stretch blames its newest commit and a handful beside it.
+const STORE_TREE_COMMITS: usize = 8;
+
+fn resolve_path_in_store(trees: &Mutex<StoreTrees>, store: &Path, commit: &str, raw_path: &str) -> Option<String> {
     let rust_path = format!("rust/{raw_path}");
     let query = format!("{commit}:{raw_path}\n{commit}:{rust_path}\n");
     if let Some(out) = git_in_store(store, &["cat-file", "--batch-check=%(objecttype)"], Some(query.as_bytes())) {
@@ -1473,15 +1625,31 @@ fn resolve_path_in_store(store: &Path, commit: &str, raw_path: &str) -> Option<S
             return Some(rust_path);
         }
     }
-    let tree = git_in_store(store, &["ls-tree", "-r", "--name-only", commit], None)?;
+    let listed = {
+        let mut all = hold(trees);
+        let per_store = all.entry(store.to_path_buf()).or_default();
+        match per_store.get(commit) {
+            Some(hit) => Arc::clone(hit),
+            None => {
+                let tree = git_in_store(store, &["ls-tree", "-r", "--name-only", commit], None)?;
+                let paths: HashSet<String> = String::from_utf8_lossy(&tree).lines().map(str::to_owned).collect();
+                if per_store.len() >= STORE_TREE_COMMITS {
+                    per_store.clear();
+                }
+                let hit = Arc::new(paths);
+                per_store.insert(commit.to_owned(), Arc::clone(&hit));
+                hit
+            }
+        }
+    };
     let suffix = format!("/{raw_path}");
     let mut found: Option<String> = None;
-    for path in String::from_utf8_lossy(&tree).lines() {
-        if path == raw_path || path.ends_with(&suffix) {
+    for path in listed.iter() {
+        if path.as_str() == raw_path || path.ends_with(suffix.as_str()) {
             if found.is_some() {
                 return None;
             }
-            found = Some(path.to_owned());
+            found = Some(path.clone());
         }
     }
     found
@@ -1517,12 +1685,13 @@ fn parse_blame_porcelain(out: &[u8], start_line: usize) -> Option<Vec<(String, S
 
 fn blame_in_store(fleet_home: &Path) -> BlameOf {
     let fleet_home = fleet_home.to_path_buf();
+    let trees: Arc<Mutex<StoreTrees>> = Arc::new(Mutex::new(HashMap::new()));
     Arc::new(move |project, commit, raw_path, line| {
         let store = fleetd_land::desk::store_of(&fleet_home, project).join(".git");
         if !store.exists() {
             return None;
         }
-        let path = resolve_path_in_store(&store, commit, raw_path)?;
+        let path = resolve_path_in_store(&trees, &store, commit, raw_path)?;
         let range = format!("{line},+{BLAME_SPAN}");
         let out = git_in_store(&store, &["blame", "--first-parent", "--porcelain", "-L", &range, commit, "--", &path], None)?;
         parse_blame_porcelain(&out, line)
@@ -1562,14 +1731,14 @@ impl RedLints {
 
 impl Watch {
     fn new(held: &Held, binds: &Binds, conf: &Conf, room: Option<Arc<dyn RoomPost>>) -> Self {
-        Self { held: Arc::clone(held), binds: binds.clone(), conf: conf.clone(), room, told: HashMap::new(), lints: HashMap::new(), log_of: job_log(&binds.fleet_home), blame_of: blame_in_store(&binds.fleet_home), unsigned: (0, None), left: HashMap::new(), slow: HashMap::new(), not_tested: HashMap::new() }
+        Self { held: Arc::clone(held), binds: binds.clone(), conf: conf.clone(), room, told: HashMap::new(), lints: HashMap::new(), log_of: job_log(&binds.fleet_home), blame_of: blame_in_store(&binds.fleet_home), unsigned: (0, None), left: HashMap::new(), slow: HashMap::new(), not_tested: HashMap::new(), parts_incomplete: HashMap::new() }
     }
 
     fn round(&mut self, now: f64) -> Result<(), String> {
         let conf = self.conf.now();
         let after_ms = ms(conf.left_after_s);
         let bar = conf.not_tested_bar();
-        let (needs, lints, left, past, speed, not_tested) = fleetd_bones::clock::note_spent("stands_look", || {
+        let (needs, lints, left, past, speed, parts, not_tested) = fleetd_bones::clock::note_spent("stands_look", || {
             let mut held = hold(&self.held);
             held.look_with(&self.binds.fleet_home, now, Some(after_ms));
             let needs: Vec<_> = held.projects.iter().map(|(name, f)| (name.clone(), f.needs(now))).collect();
@@ -1579,6 +1748,7 @@ impl Watch {
             }).collect();
             let past: Vec<_> = held.projects.iter().filter(|(_, f)| f.why.is_none()).map(|(name, f)| (name.clone(), f.watch.past.clone())).collect();
             let speed: Vec<_> = held.projects.iter().filter(|(_, f)| f.why.is_none()).map(|(name, f)| (name.clone(), f.watch.speed.clone())).collect();
+            let parts: Vec<_> = held.projects.iter().filter(|(_, f)| f.why.is_none()).map(|(name, f)| (name.clone(), f.watch.round_parts_incomplete.clone())).collect();
             let not_tested: Vec<_> = held
                 .projects
                 .iter()
@@ -1589,7 +1759,7 @@ impl Watch {
                     (name.clone(), due)
                 })
                 .collect();
-            (needs, lints, left, past, speed, not_tested)
+            (needs, lints, left, past, speed, parts, not_tested)
         });
         let front = needs.is_empty() || fleetd_bones::clock::note_spent("tell_front", || self.tell_front(ms(now) / 3_600_000));
         let front = if front { Ok(()) } else { Err("nobody was told that the front can not sign".to_owned()) };
@@ -1600,6 +1770,7 @@ impl Watch {
             fleetd_bones::clock::note_spent("tell_left", || self.tell_left(left, ms(now), after_ms)),
             fleetd_bones::clock::note_spent("tell_past", || self.tell_past(&past, ms(now))),
             fleetd_bones::clock::note_spent("tell_speed", || self.tell_speed(speed, now)),
+            fleetd_bones::clock::note_spent("tell_parts_incomplete", || self.tell_parts_incomplete(parts, now)),
             fleetd_bones::clock::note_spent("tell_not_tested", || self.tell_not_tested(not_tested)),
         ];
         let failed: Vec<String> = all.into_iter().filter_map(Result::err).collect();
@@ -1947,6 +2118,31 @@ impl Watch {
         if failed.is_empty() { Ok(()) } else { Err(format!("nobody was told that main is not tested: {}", failed.join(" "))) }
     }
 
+    #[allow(clippy::type_complexity, reason = "the same shape heads::WatchShown gives it")]
+    fn tell_parts_incomplete(&mut self, projects: Vec<(String, Option<(u64, u64, String)>)>, now: f64) -> Result<(), String> {
+        let mut failed = Vec::new();
+        for (project, spell) in projects {
+            let Some((first, n, words)) = spell.filter(|(_, n, _)| *n >= TOLD_PARTS_INCOMPLETE) else {
+                continue;
+            };
+            // Keyed by the spell's own first beat: told once per spell, and a spell that began after this one
+            // (a part listed, or a round whose parts came whole) is new news.
+            if self.parts_incomplete.get(&project) == Some(&first) {
+                continue;
+            }
+            let seat = self.landing_seat();
+            let text = format!("@{seat} {project}: {n} rounds in a row have listed their parts incomplete since {}, {words}", pt(first, now));
+            let key = format!("land-parts-incomplete/{project}/{first}");
+            let told = if seat.is_empty() { (self.binds.push)(&text) } else { (self.binds.tell)(&seat, &text, &key).is_ok() };
+            if told {
+                self.parts_incomplete.insert(project, first);
+            } else {
+                failed.push(project);
+            }
+        }
+        if failed.is_empty() { Ok(()) } else { Err(format!("nobody was told that the parts listing is incomplete: {}", failed.join(" "))) }
+    }
+
     /// Emits one line to the landing engine's owner whenever a speed metric stays over 1.5x its 7-day baseline
     /// for two looks in a row. No per-project setting, no phone push/page.
     fn tell_speed(&mut self, projects: Vec<(String, SpeedSamples)>, now: f64) -> Result<(), String> {
@@ -1956,20 +2152,34 @@ impl Watch {
             let mut due: Vec<(SpeedMetric, SlowHit)> = Vec::new();
             for metric in SpeedMetric::ALL {
                 let hit = match metric {
-                    SpeedMetric::AskP50 => check_speed_metric(&samples.ask_to_main, LAND_WINDOW, 0.5, now_ms),
-                    SpeedMetric::AskP90 => check_speed_metric(&samples.ask_to_main, LAND_WINDOW, 0.9, now_ms),
+                    SpeedMetric::AskP50 => check_speed_metric(&samples.ask_to_main.iter().map(|(a, v)| (*a, *v, 0)).collect::<Vec<_>>(), LAND_WINDOW, 0.5, now_ms),
+                    SpeedMetric::AskP90 => check_speed_metric(&samples.ask_to_main.iter().map(|(a, v)| (*a, *v, 0)).collect::<Vec<_>>(), LAND_WINDOW, 0.9, now_ms),
                     SpeedMetric::RoundMin => check_speed_metric(&samples.rounds, ROUND_WINDOW, 0.5, now_ms),
-                    SpeedMetric::RedToOut => check_speed_metric(&samples.red_to_out, OUT_WINDOW, 0.5, now_ms),
+                    SpeedMetric::RedToOut => check_speed_metric(&samples.red_to_out.iter().map(|(a, v)| (*a, *v, 0)).collect::<Vec<_>>(), OUT_WINDOW, 0.5, now_ms),
                 };
                 let state = self.slow.entry((project.clone(), metric)).or_default();
+                // Fault 1: a told spell is retold only after the metric has been well for a whole hour, so a single
+                // look under the bar never re-fires the line.
+                if state.told && state.well_since.is_some_and(|w| now_ms.saturating_sub(w) >= HOUR_MS) {
+                    state.told = false;
+                    state.streak = 0;
+                    state.well_since = None;
+                    state.spell_start = None;
+                }
                 if let Some(hit) = hit {
+                    state.well_since = None;
                     state.streak = state.streak.saturating_add(1);
                     if state.streak >= SLOW_LOOKS && !state.told {
+                        if state.spell_start.is_none() {
+                            state.spell_start = Some(hit.since_ms);
+                        }
                         due.push((metric, hit));
                     }
                 } else {
                     state.streak = 0;
-                    state.told = false;
+                    if state.told && state.well_since.is_none() {
+                        state.well_since = Some(now_ms);
+                    }
                 }
             }
             if due.is_empty() {
@@ -1980,23 +2190,35 @@ impl Watch {
                 continue;
             }
             let since_ms = due.iter().map(|(_, h)| h.since_ms).min().unwrap_or(now_ms);
-            let end_ms = due.iter().map(|(_, h)| h.end_ms).max().unwrap_or(now_ms);
-            let (before, since_ver) = samples.version_before_and_since(since_ms, end_ms, now_ms.saturating_sub(WEEK_MS));
             let parts: Vec<String> = due
                 .iter()
-                .map(|(m, h)| format!("{} {:.1} min (7d {:.1} min)", m.label(), h.recent, h.week))
+                .map(|(m, h)| {
+                    let (before, since_ver) = samples.version_before_and_since(h.since_ms, h.end_ms, now_ms.saturating_sub(WEEK_MS));
+                    let engine = format!("engine {before} -> {since_ver}");
+                    let tail = if *m == SpeedMetric::RoundMin {
+                        match round_work_ratio(&samples.rounds, ROUND_WINDOW, now_ms) {
+                            Some(ratio) if ((1.0 - WORK_TOLERANCE)..=(1.0 + WORK_TOLERANCE)).contains(&ratio) => {
+                                format!("the rounds cost the same work, so why they take longer is not known, {engine}")
+                            }
+                            _ => engine,
+                        }
+                    } else {
+                        engine
+                    };
+                    format!("{} {:.1} min (7d {:.1} min), since {}, {}", m.label(), h.recent, h.week, pt(h.since_ms, now), tail)
+                })
                 .collect();
-            let text = format!(
-                "@{seat} {project} landing slower: {}; since {}; engine {before} -> {since_ver}",
-                parts.join(", "),
-                pt(since_ms, now)
-            );
+            let text = format!("@{seat} {project} landing slower: {}", parts.join("; "));
             let tags: Vec<&str> = due.iter().map(|(m, _)| m.key()).collect();
-            let key = format!("land-speed/{project}/{}/{since_ms}", tags.join("+"));
+            // The key holds the spell's own fixed start, kept in state, so one spell is one line and a later spell of
+            // the same metrics gets its own key (the chat refuses a written key with new words).
+            let spell_start = due.iter().filter_map(|(m, _)| self.slow.get(&(project.clone(), *m)).and_then(|s| s.spell_start)).min().unwrap_or(since_ms);
+            let key = format!("land-speed/{project}/{spell_start}/{}", tags.join("+"));
             if (self.binds.tell)(&seat, &text, &key).is_ok() {
                 for (metric, _) in due {
                     if let Some(state) = self.slow.get_mut(&(project.clone(), metric)) {
                         state.told = true;
+                        state.well_since = None;
                     }
                 }
             } else {
@@ -2027,7 +2249,6 @@ struct View {
     held: Held,
     which: Which,
     conf: Conf,
-    registry: PathBuf,
 }
 
 impl Body for View {
@@ -2042,7 +2263,6 @@ impl Body for View {
                 let conf = self.conf.now();
                 hold(&self.held).main_lines_with(args, now, conf.not_tested_bar(), conf.bars())
             },
-            Which::Lands if super::projectlands::asks(args) => super::projectlands::answer(args, now, self.conf.now().project_lands_hours, &self.registry, &super::projectlands::fab_cli),
             Which::Lands => hold(&self.held).lands(args, now),
         })
     }
@@ -2058,9 +2278,9 @@ pub(super) fn mount(bones: &Bones, held: &Held, conf: &Conf, binds: &Binds, room
     bones.mount(WATCH, Mount { inputs: Vec::new(), due_in: None, at_start: true, doc: "every minute: what stands still in a landing system and what its way out owes, by its log".into(), body: Box::new(watch) })?;
     for (name, which, doc) in [
         ("main", Which::Main, "whether a test is red on main, since when, and what stands still in the landing; [PROJECT] [--json], or a TEST name, which the open reds answer by name"),
-        ("lands", Which::Lands, "what landed, from ask to main and from a red test to its cure [--hours H] [--json]; --project P|--all reads another project's lands from fab job records"),
+        ("lands", Which::Lands, "what landed, from ask to main and from a red test to its cure [--hours H] [--json]; --project P reads that project's lands, --all every project"),
     ] {
-        let view = View { held: Arc::clone(held), which, conf: conf.clone(), registry: super::projectlands::registry_path(&binds.fleet_home) };
+        let view = View { held: Arc::clone(held), which, conf: conf.clone() };
         bones.project(name, 4, Mount { inputs: Vec::new(), due_in: None, at_start: false, doc: doc.into(), body: Box::new(view) })?;
     }
     Ok(())
@@ -2132,6 +2352,20 @@ mod tests {
 
     fn oid(c: char) -> String {
         c.to_string().repeat(40)
+    }
+
+    /// `git` in `dir` under a fixed identity, with any ambient `GIT_*` store vars scrubbed (the blame-store tests).
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let mut cmd = std::process::Command::new("git");
+        for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"] {
+            cmd.env_remove(k);
+        }
+        let out = cmd.current_dir(dir).args(args)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "dev@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "dev@example.invalid")
+            .output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
     fn landed(id: &str, c: char, parent: char, min: u64) -> (u64, Value) {
@@ -2381,9 +2615,8 @@ mod tests {
         // A word that is no project is a TEST name: the open reds answer it by name, with its job and its first red.
         let by_name = hold(&held).main_lines(&["m::it_holds".to_owned()], at(4)).unwrap().join("; ");
         assert!(by_name.starts_with("toy: RED p suite m::it_holds for ") && by_name.contains("job_1") && by_name.contains("lane/b"), "{by_name}");
-        // And one no open red matches says so, never "not red": the watch holds no list of test names.
         let unmatched = hold(&held).main_lines(&["no_such_test".to_owned()], at(4)).unwrap_err();
-        assert!(unmatched.starts_with("no open red matches no_such_test, main at bbbbbbbbbbbb"), "{unmatched}");
+        assert!(unmatched.starts_with("no open red matches no_such_test, main UNKNOWN at bbbbbbbbbbbb"), "{unmatched}");
         hold(&held).look(&home.0, at(24));
         let (well, said) = hold(&held).main_red(at(24), 20.0);
         assert_eq!(well, Some(false));
@@ -2446,7 +2679,11 @@ mod tests {
         assert!(day.contains("bars 24h: half 10 min (bar 3 min), nine-of-ten 30 min (bar 8 min)"), "{day}");
         assert!(day.contains("prev 24h: unknown"), "a window the replay never read says unknown, not green: {day}");
         // With the bars asked of the settings, the numbers stand beside their bars, and a setting moves a bar.
-        let tight = Conf::read(&|k| match k { "main_watch.bars_half_min" => Some(json!(1.0)), "main_watch.bars_nine_min" => Some(json!(2.0)), "main_watch.bars_no_red_pct" => Some(json!(95)), "main_watch.bars_spells" => Some(json!(5)), _ => None });
+        let mut tight = Conf::read(&|_| None);
+        tight.bars_half_min = 1.0;
+        tight.bars_nine_min = 2.0;
+        tight.bars_no_red_pct = 95.0;
+        tight.bars_spells = 5;
         let day = hold(&held).main_lines_with(&[], at(47), NotTestedBar::default(), tight.bars()).unwrap().remove(1);
         assert!(day.contains("half 10 min (bar 1 min), nine-of-ten 30 min (bar 2 min)"), "{day}");
         assert!(day.contains("spells over 15 min 1 (bar 5)"), "{day}");
@@ -2609,6 +2846,52 @@ mod tests {
         assert!(first.starts_with("main green at bbbbbbbbbbbb: no test of toy is red, 2 of 2 have answered there; whole round last ended at bbbbbbbbbbbb ("), "{first}");
         assert!(first.ends_with("): green"), "{first}");
         assert!(first.contains(" PT"), "{first}");
+    }
+
+    #[test]
+    fn the_round_line_names_skipped_and_unanswered_when_a_round_left_any() {
+        let home = Home::new("round-skipped");
+        let held = Held::default();
+        let place = |c: char, parent: char| json!({"commit": oid(c), "tree": oid('d'), "parent": oid(parent)});
+        let test = |name: &str| json!(["p", "suite", name]);
+        let listed = |min: u64, c: char, parent: char, reads: Value| {
+            (min, json!({"listed": {"place": place(c, parent), "reads": reads, "guards": [], "gone": []}}))
+        };
+        let passed_on = |min: u64, c: char, parent: char, name: &str, inputs: &str| {
+            (min, json!({"answered": {"check": {"test": test(name)}, "place": place(c, parent), "answer": "passed", "inputs": inputs,
+                "runner": "r", "job": "job_1", "started_ms": T, "ended_ms": T + min * MIN, "core_ms": 1}}))
+        };
+        let part_beat = |min: u64, part: &str| (min, json!({"beat": {"part": part, "round": 2, "did": "went round"}}));
+        let reads_ab = json!([[test("one"), "d1"], [test("two"), "d2"]]);
+        home.log(1, &beats());
+        home.log(5, &[
+            landed("lane/a", 'a', 'e', 1),
+            listed(2, 'a', 'e', reads_ab.clone()),
+            passed_on(3, 'a', 'e', "one", "d1"),
+            landed("lane/b", 'b', 'a', 4),
+            listed(5, 'b', 'a', reads_ab),
+            part_beat(5, "enter"),
+            part_beat(5, "behind"),
+            part_beat(5, "take_out"),
+            part_beat(5, "line"),
+        ]);
+        hold(&held).look(&home.0, at(6));
+        // One round with two skipped and one unanswered: the outcome names both past the answered/due head.
+        // The seq continues from the first block (seq 1..13 used there).
+        let did = format!("head {}: 5 passed, 0 failed, 1 not answered in 1 core s; 0 due, 0 late, 0 red, 2 skipped by themselves", oid('b'));
+        home.log(14, &[
+            passed_on(6, 'a', 'e', "two", "d2"),
+            (7, json!({"beat": {"part": "behind", "round": 3, "did": did, "ended": {"asked": 7, "answered": 6}}})),
+            part_beat(7, "enter"),
+            part_beat(7, "take_out"),
+            part_beat(7, "line"),
+        ]);
+        // Fresh beats at minute 8 keep the parts from standing still, so the line reads the round, not UNKNOWN.
+        home.log(19, &beats_at(8).into_iter().chain(std::iter::once((8, json!({"beat": {"part": "line", "round": 3, "did": "went round"}})))).collect::<Vec<_>>());
+        hold(&held).look(&home.0, at(8));
+        let first = hold(&held).main_lines(&[], at(8)).unwrap().remove(0);
+        assert!(first.contains("6 of 7 answered, 0 due, 2 skipped, 1 unanswered"), "{first}");
+        assert!(!first.ends_with("): green"), "a round that skipped or left unanswered is not green: {first}");
     }
 
     /// danger: stuck: the front has no key, so every order is lost before the engine, and the page about it needs that key too
@@ -2804,11 +3087,16 @@ mod tests {
             std::fs::create_dir_all(home.0.join("fab/_global")).unwrap();
             std::fs::write(home.0.join("fab/_global/settings.json"), r#"{"tasks.trunk_keeper.escalation_seat": "seat-e"}"#).unwrap();
             let told: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+            let keys: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
             let pushed: Arc<Mutex<Vec<String>>> = Arc::default();
-            let (s_told, s_push) = (Arc::clone(&told), Arc::clone(&pushed));
+            let (s_told, s_keys, s_push) = (Arc::clone(&told), Arc::clone(&keys), Arc::clone(&pushed));
             let binds = Binds {
                 tell: Arc::new(move |seat, text, key| {
                     if key.starts_with("land-speed/") {
+                        // A tell that dedupes by key, as the chat store does: a key already written is refused.
+                        if !hold(&s_keys).insert(key.into()) {
+                            return Err("KeyReused".into());
+                        }
                         hold(&s_told).push((seat.into(), text.into(), key.into()));
                     }
                     Ok(())
@@ -2819,7 +3107,7 @@ mod tests {
                 }),
                 ..binds_of(&home.0)
             };
-            (Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None), told, pushed)
+            (Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None), told, keys, pushed)
         };
         let write_ms = |home: &Home, from: u64, rows: &[(u64, Value)]| {
             let path = home.0.join(fleetd_land::desk::DIR).join("toy.jsonl");
@@ -2838,7 +3126,7 @@ mod tests {
 
         // 1) Falsifier A: rounds 1..25 ending with today's 23..25 (9.9, 6.3, 5.0 min) against a ~8.6 min week stay silent.
         let home_a = Home::new("speed-rounds-23-25");
-        let (mut watch_a, told_a, push_a) = mk_watch(&home_a);
+        let (mut watch_a, told_a, _keys_a, push_a) = mk_watch(&home_a);
         let v1 = oid('a');
         let mut t = T;
         let mut rows_a = vec![
@@ -2872,7 +3160,7 @@ mod tests {
         // 2) Falsifier B: a week's log with type check made 5x slower (1.0 min -> 5.0 min) under engine v2 emits ONE line
         // on look 2 (not look 1, not look 3) to engine owner seat-e with number, 7d baseline, since when, and v1 -> v2.
         let home_b = Home::new("speed-5x-week");
-        let (mut watch_b, told_b, push_b) = mk_watch(&home_b);
+        let (mut watch_b, told_b, _keys_b, push_b) = mk_watch(&home_b);
         let v2 = oid('b');
         let mut rows_b = vec![
             beat_ms(T, "enter", 0, &format!("begins, built from {v1}"), None),
@@ -2929,7 +3217,7 @@ mod tests {
         // 3) First red to out: 20 fast take-outs (2.0 min) over 6 days then 10 slow take-outs (8.0 min, including
         // Landed(undo) immediately before TakenOut) emits ONE line on look 2, then clears on recovery.
         let home_c = Home::new("speed-red-to-out");
-        let (mut watch_c, told_c, _) = mk_watch(&home_c);
+        let (mut watch_c, told_c, _keys_c, _) = mk_watch(&home_c);
         let mut rows_c = vec![
             beat_ms(T, "enter", 0, &format!("begins, built from {v1}"), None),
             beat_ms(T, "behind", 0, &format!("begins, built from {v1}"), None),
@@ -2962,6 +3250,172 @@ mod tests {
         let got_c2 = hold(&told_c).clone();
         assert_eq!(got_c2.len(), 1, "red-to-out look 2 must emit once: {got_c2:?}");
         assert!(got_c2[0].1.contains("first red to out 8.0 min (7d 2.0 min)"), "{}", got_c2[0].1);
+
+        // 4) Fault 2 (same work): rounds slow to ~13.5 min (7d ~8.6) but the work is flat (1,249 core-s against the
+        // week's 1,084, within a quarter) -> ONE line, "the rounds cost the same work, so why they take longer is not
+        // known" + the engine versions. "the boxes are full" is out wholly: nothing here measures a wait for a box.
+        let home_d = Home::new("speed-same-work");
+        let (mut watch_d, told_d, _keys_d, _) = mk_watch(&home_d);
+        let mut rows_d = vec![
+            beat_ms(T, "enter", 0, &format!("begins, built from {v1}"), None),
+            beat_ms(T, "behind", 0, &format!("begins, built from {v1}"), None),
+            beat_ms(T, "take_out", 0, &format!("begins, built from {v1}"), None),
+        ];
+        let mut td = T;
+        let mut rd = 1u64;
+        let core = |s: u64| format!("head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: 100 passed, 0 failed, 0 not answered in {s} core s; 0 due, 0 late, 0 red");
+        // 30 week rounds around 8.6 min at 1,084 core-s.
+        for _ in 0..30u64 {
+            td += 8 * MIN + 48_000;
+            rows_d.push(beat_ms(td, "behind", rd, &core(1_084), Some((100, 100))));
+            rd += 1;
+        }
+        // 10 recent rounds at ~13.5 min (1.57x) but 1,249 core-s: the same work, the boxes full.
+        for _ in 0..10u64 {
+            td += 13 * MIN + 30_000;
+            rows_d.push(beat_ms(td, "behind", rd, &core(1_249), Some((100, 100))));
+            rd += 1;
+        }
+        write_ms(&home_d, 1, &rows_d);
+        watch_d.round(s(td + MIN)).unwrap();
+        watch_d.round(s(td + 2 * MIN)).unwrap();
+        let got_d = hold(&told_d).clone();
+        assert_eq!(got_d.len(), 1, "same work must tell once: {got_d:?}");
+        let text_d = &got_d[0].1;
+        assert!(text_d.contains("the rounds cost the same work, so why they take longer is not known"), "{text_d}");
+        assert!(!text_d.contains("the boxes are full"), "the boxes are full is out wholly: {text_d}");
+        assert!(text_d.contains("engine "), "same work still names the engine versions: {text_d}");
+        // Fault 1: a further look while the spell still stands must not re-tell the same line.
+        watch_d.round(s(td + MIN)).unwrap();
+        let got_d1 = hold(&told_d).clone();
+        assert_eq!(got_d1.len(), 1, "a spell already told must not be re-told: {got_d1:?}");
+        // Fault 1: a told spell comes again only once the metric has been well for a whole hour, and then under a key
+        // of its own. Well rounds (7 min, under the 13.2 bar) turn the recent middle well at once, so the well clock
+        // starts at the fifth look. The beats are written one before each look that reads it, a minute apart, so the
+        // part never stands still; twelve of them span 72 minutes.
+        // rows_d holds 43 lines written from seq 1, so the beats that follow go on from seq 44 with rounds after the
+        // last one. Each beat is written before the look that reads it and a minute after the last one, so the part
+        // never stands still and the round gap stays one, which is what folds a round. `rw` is the round number and
+        // `seq` the line number: rows_d holds 43 lines, so the lines that follow start at 44.
+        let mut rw = rd;
+        let mut seq = 44u64;
+        let mut tw = td + 8 * MIN;
+        for _ in 0..12u64 {
+            write_ms(&home_d, seq, &[beat_ms(tw, "behind", rw, &core(1_084), Some((100, 100)))]);
+            seq += 1;
+            rw += 1;
+            watch_d.round(s(tw + MIN)).unwrap();
+            tw += MIN;
+        }
+        let got_d2 = hold(&told_d).clone();
+        assert_eq!(got_d2.len(), 1, "an hour of well looks alone must not tell: {got_d2:?}");
+        // A later spell: six slow rounds again, then two looks a minute after the last of them, so the part is fresh.
+        let mut ts = tw + 10 * MIN;
+        let mut last = ts;
+        for _ in 0..6u64 {
+            write_ms(&home_d, seq, &[beat_ms(ts, "behind", rw, &core(1_249), Some((100, 100)))]);
+            seq += 1;
+            rw += 1;
+            last = ts;
+            ts += 13 * MIN + 30_000;
+        }
+        watch_d.round(s(last + MIN)).unwrap();
+        watch_d.round(s(last + 2 * MIN)).unwrap();
+        let got_d3 = hold(&told_d).clone();
+        assert_eq!(got_d3.len(), 2, "a later spell after an hour well must be told again: {got_d3:?}");
+
+        // 5) Fault 2 (work grown): the same slow rounds but the work grew by half (1,626 against 1,084) -> names the engine.
+        let home_e = Home::new("speed-work-grown");
+        let (mut watch_e, told_e, _keys_e, _) = mk_watch(&home_e);
+        let v2e = oid('b');
+        let mut rows_e = vec![
+            beat_ms(T, "enter", 0, &format!("begins, built from {v1}"), None),
+            beat_ms(T, "behind", 0, &format!("begins, built from {v1}"), None),
+            beat_ms(T, "take_out", 0, &format!("begins, built from {v1}"), None),
+        ];
+        let mut te = T;
+        let mut re = 1u64;
+        for _ in 0..30u64 {
+            te += 8 * MIN + 48_000;
+            rows_e.push(beat_ms(te, "behind", re, &core(1_084), Some((100, 100))));
+            re += 1;
+        }
+        rows_e.push(beat_ms(te, "enter", 0, &format!("begins, built from {v2e}"), None));
+        rows_e.push(beat_ms(te, "behind", 0, &format!("begins, built from {v2e}"), None));
+        rows_e.push(beat_ms(te, "take_out", 0, &format!("begins, built from {v2e}"), None));
+        for _ in 0..10u64 {
+            te += 13 * MIN + 30_000;
+            rows_e.push(beat_ms(te, "behind", re, &core(1_626), Some((100, 100))));
+            re += 1;
+        }
+        write_ms(&home_e, 1, &rows_e);
+        watch_e.round(s(te + MIN)).unwrap();
+        watch_e.round(s(te + 2 * MIN)).unwrap();
+        let got_e = hold(&told_e).clone();
+        assert_eq!(got_e.len(), 1, "work grown must tell once: {got_e:?}");
+        let text_e = &got_e[0].1;
+        assert!(text_e.contains(&v1[..12]) && text_e.contains(&v2e[..12]), "work grown must name the engine: {text_e}");
+        assert!(!text_e.contains("the rounds cost the same work"), "{text_e}");
+
+        // 6) Both slow at once: round length and ask-to-main are both slow. One tail serves both; the ask-to-main
+        //    number loses its engine versions. Red: each number must get its own tail, so ask-to-main keeps its versions.
+        let home_f = Home::new("speed-both-slow");
+        let (mut watch_f, told_f, _keys_f, _) = mk_watch(&home_f);
+        let v2f = oid('b');
+        let core = |s: u64| format!("head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: 100 passed, 0 failed, 0 not answered in {s} core s; 0 due, 0 late, 0 red");
+        let mut rows_f = vec![
+            beat_ms(T, "enter", 0, &format!("begins, built from {v1}"), None),
+            beat_ms(T, "behind", 0, &format!("begins, built from {v1}"), None),
+            beat_ms(T, "take_out", 0, &format!("begins, built from {v1}"), None),
+        ];
+        let mut tf = T;
+        let mut rf = 1u64;
+        // Week: 40 fast landings (1 min each), so the ask-to-main week median stays at the fast side.
+        for i in 0..40u64 {
+            let ask_ms = tf;
+            let land_ms = ask_ms + MIN;
+            tf = land_ms + MIN;
+            let lane = format!("lane/w{i}");
+            let tip = format!("{:040x}", 3000 + i);
+            rows_f.push((ask_ms, json!({"asked": {"id": lane, "project": "toy", "author": "ann", "author_family": "x", "tip": tip, "base": oid('c'), "asked_at_ms": ask_ms}})));
+            rows_f.push((land_ms, json!({"landed": {"change": lane, "author": "ann", "place": {"commit": tip, "tree": oid('d'), "parent": oid('c')}, "touched": {"paths": ["a.rs"], "parts": [], "dangers": []}, "chosen": [], "asked_at_ms": ask_ms, "waited": []}})));
+        }
+        // Week: 30 rounds at ~8.6 min (1084 core-s), consecutive so the round chain holds.
+        for _ in 0..30u64 {
+            tf += 8 * MIN + 36_000;
+            rows_f.push(beat_ms(tf, "behind", rf, &core(1_084), Some((100, 100))));
+            rf += 1;
+        }
+        // Version upgrade v1 -> v2. The "begins" beat resets the round chain, so recent rounds restart at 1.
+        tf += 10 * MIN;
+        rows_f.push(beat_ms(tf, "enter", 0, &format!("begins, built from {v2f}"), None));
+        rows_f.push(beat_ms(tf, "behind", 0, &format!("begins, built from {v2f}"), None));
+        rows_f.push(beat_ms(tf, "take_out", 0, &format!("begins, built from {v2f}"), None));
+        rf = 1;
+        // Recent: 30 slow landings (5 min each).
+        for i in 0..30u64 {
+            let ask_ms = tf;
+            let land_ms = ask_ms + 5 * MIN;
+            tf = land_ms + MIN;
+            let lane = format!("lane/s{i}");
+            let tip = format!("{:040x}", 4000 + i);
+            rows_f.push((ask_ms, json!({"asked": {"id": lane, "project": "toy", "author": "ann", "author_family": "x", "tip": tip, "base": oid('c'), "asked_at_ms": ask_ms}})));
+            rows_f.push((land_ms, json!({"landed": {"change": lane, "author": "ann", "place": {"commit": tip, "tree": oid('d'), "parent": oid('c')}, "touched": {"paths": ["a.rs"], "parts": [], "dangers": []}, "chosen": [], "asked_at_ms": ask_ms, "waited": []}})));
+        }
+        // Recent: 10 slow rounds at ~13.5 min (1249 core-s, flat work).
+        for _ in 0..10u64 {
+            tf += 13 * MIN + 30_000;
+            rows_f.push(beat_ms(tf, "behind", rf, &core(1_249), Some((100, 100))));
+            rf += 1;
+        }
+        write_ms(&home_f, 1, &rows_f);
+        watch_f.round(s(tf + MIN)).unwrap();
+        watch_f.round(s(tf + 2 * MIN)).unwrap();
+        let got_f = hold(&told_f).clone();
+        assert_eq!(got_f.len(), 1, "both slow must tell once: {got_f:?}");
+        let text_f = &got_f[0].1;
+        // Red: the ask-to-main number must keep its engine versions, not lose them to the round's "boxes are full" tail.
+        assert!(text_f.contains(&v1[..12]) && text_f.contains(&v2f[..12]), "ask-to-main must name engine versions: {text_f}");
     }
 
     #[test]
@@ -3264,6 +3718,16 @@ mod tests {
         let parsed_rule = parse_findings("FAIL store-placement: 1 finding(s)\n  STORE_UNDECLARED lanefill.rs:3606: unlisted raw details\n");
         assert_eq!(finding_name(&parsed_rule.findings[0]), "STORE_UNDECLARED lanefill.rs:3606");
 
+        let parsed_sum = parse_findings("warning: mycrate (lib) generated 1 warning (run `cargo fix --lib -p mycrate` to apply 1 suggestion)\n");
+        assert!(parsed_sum.findings.is_empty(), "cargo's generated-N sum is no finding: {:?}", parsed_sum.findings);
+        let parsed_second = parse_findings("crates/mycrate/src/x.rs:10:5: warning: unused variable: `asker`\nwarning: unused variable: `asker`\n");
+        assert_eq!(parsed_second.findings.len(), 1, "the placeless second print stands no finding of its own: {:?}", parsed_second.findings);
+        assert_eq!(finding_name(&parsed_second.findings[0]), "crates/mycrate/src/x.rs:10:5", "the placed one is the finding: {:?}", parsed_second.findings);
+        // A placeless warning whose words no placed line carries stands its own finding: only a second print of the
+        // SAME warning is dropped, never a different one that happens to lack a place (fleet-demowb-claude-32's read-first).
+        let parsed_different = parse_findings("crates/mycrate/src/x.rs:10:5: warning: unused variable: `asker`\nwarning: unused manifest key: mycrate.lints\n");
+        assert_eq!(parsed_different.findings.len(), 2, "a placeless warning of different words stands its own finding, it is not another warning's second print: {:?}", parsed_different.findings);
+
         let parsed_long = parse_findings(&format!("{}\n{}\n", "A".repeat(200), "B".repeat(200)));
         let lead_long = lead_finding_names(&parsed_long.findings);
         assert!(lead_long.chars().count() <= 120 && lead_long.ends_with(" (+1 more)"), "lead must be <= 120 chars: len={} {lead_long}", lead_long.chars().count());
@@ -3399,18 +3863,7 @@ LEG clippy ended 0 after 68 s
         let home = Home::new("lints-15390-blame");
         let work = home.0.join(fleetd_land::desk::DIR).join("toy");
         std::fs::create_dir_all(&work).unwrap();
-        let git = |args: &[&str]| -> String {
-            let mut cmd = std::process::Command::new("git");
-            for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"] {
-                cmd.env_remove(k);
-            }
-            let out = cmd.current_dir(&work).args(args)
-                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "dev@example.invalid")
-                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "dev@example.invalid")
-                .output().unwrap();
-            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
+        let git = |args: &[&str]| git_in(&work, args);
         let put = |rel: &str, body: &str| {
             let p = work.join(rel);
             if let Some(d) = p.parent() { std::fs::create_dir_all(d).unwrap(); }
@@ -3544,6 +3997,36 @@ LEG clippy ended 0 after 68 s
         assert!(rows.iter().all(|(_, t)| t.contains("OLD") && t.contains("NO_LINE")), "{rows:?}");
     }
 
+    /// danger: reached-people (goal/12): every finding whose path missed the store's `cat-file` used to pay a
+    /// whole-tree `ls-tree -r` of the blamed commit — one per path per round. The listing is now read once per commit
+    /// and shared by every blame of it, while `cat-file` hits and suffix-resolved paths answer exactly as before.
+    #[test]
+    fn missed_paths_of_one_commit_share_one_tree_read() {
+        let home = Home::new("blame-tree-read");
+        let work = home.0.join(fleetd_land::desk::DIR).join("toy");
+        std::fs::create_dir_all(work.join("rust/crates/fleetd-gates/src")).unwrap();
+        std::fs::write(work.join("rust/crates/fleetd-gates/src/real.rs"), "fn r() {\n    let a = 1;\n}\n").unwrap();
+        std::fs::write(work.join("u.txt"), "0\n").unwrap();
+        let git = |args: &[&str]| git_in(&work, args);
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        let blame = blame_in_store(&home.0);
+        let store = fleetd_land::desk::store_of(&home.0, "toy").join(".git");
+        let reads = || ls_tree_reads(&store, &base);
+        let before = reads();
+        // What a round's findings cost the store: four paths the commit does not hold, one `rust/` hit,
+        // one suffix hit. Before the cure the four misses were four whole-tree reads.
+        for i in 0..4 {
+            assert_eq!(blame("toy", &base, &format!("zzz/miss{i}.rs"), 3), None);
+        }
+        assert!(blame("toy", &base, "rust/crates/fleetd-gates/src/real.rs", 3).is_some(), "cat-file hit must still blame");
+        assert!(blame("toy", &base, "fleetd-gates/src/real.rs", 3).is_some(), "suffix hit must still resolve through the shared listing");
+        assert_eq!(blame("toy", &base, "zzz/miss9.rs", 3), None);
+        assert_eq!(reads() - before, 1, "every missed path of one commit must share ONE ls-tree read");
+    }
+
     #[test]
     fn stale_whole_round_says_not_tested_and_tells_keeper_once_per_spell() {
         let home = Home::new("not-tested-15398");
@@ -3586,7 +4069,9 @@ LEG clippy ended 0 after 68 s
         watch.round(at(316)).unwrap();
         let lf = hold(&held).main_lines(&[], at(316)).unwrap().remove(0);
         assert!(lf.starts_with(&format!("main green at {}", &prev[..12])) && hold(&told).is_empty(), "{lf}");
-        let tight = Conf::read(&|k| match k { "land.not_tested_landings" => Some(json!(2)), "land.not_tested_after_s" => Some(json!(300)), _ => None });
+        let mut tight = Conf::read(&|_| None);
+        tight.not_tested_landings = 2;
+        tight.not_tested_after_s = 300.0;
         let lt = hold(&held).main_lines_with(&[], at(316), tight.not_tested_bar(), MainBars::default()).unwrap().remove(0);
         assert!(lt.starts_with("main NOT TESTED since 799bf860ad4c, 3 landings") && !lt.contains("green"), "{lt}");
 
@@ -3701,5 +4186,94 @@ LEG clippy ended 0 after 68 s
         assert!(r2[0].1.contains("STORE_UNDECLARED lanefill.rs:3606"), "{}", r2[0].1);
         assert!(r2[0].1.contains("(last check without this finding): lane/late of dan"), "{}", r2[0].1);
         assert!(!r2[0].1.contains("lane/mid2") && !r2[0].1.contains("lane/mid") && !r2[0].1.contains("lane/first"), "{}", r2[0].1);
+    }
+    /// danger: reached-people: `fleet q main TEST --json` answered [] before it ever searched by name, so a reader took no red for none.
+    #[test]
+    fn a_test_name_answers_the_same_in_json_as_in_the_plain_form() {
+        let home = Home::new("qmain-json");
+        let held = Held::default();
+        home.log(1, &[landed("lane/a", 'a', 'e', 0), answered('a', 'e', "failed", 1)]);
+        hold(&held).look(&home.0, at(4));
+        let plain = hold(&held).main_lines(&["m::it_holds".to_owned()], at(4)).unwrap();
+        assert!(plain[0].contains("RED p suite m::it_holds"), "{plain:?}");
+        let by_json = hold(&held).main_lines(&["m::it_holds".to_owned(), "--json".to_owned()], at(4)).unwrap();
+        let said: Value = serde_json::from_str(&by_json[0]).unwrap();
+        assert_eq!(said, Value::Array(plain.clone().into_iter().map(Value::String).collect()), "{by_json:?} against {plain:?}");
+    }
+
+    /// danger: reached-people: a take-out inside the window of a change that landed before it was never counted, so a reader saw a clean window.
+    #[test]
+    fn a_take_out_inside_the_window_is_counted_whether_the_landing_was() {
+        let home = Home::new("lands-out");
+        let held = Held::default();
+        let undo = format!("{:040x}", 3000);
+        home.log(1, &[landed("lane/old", 'a', 'e', 0),
+            (30, json!({"taken_out": {"change": "lane/old", "commit": undo, "because": {"test": json!(["p", "suite", "m::it_holds"])} }}))]);
+        hold(&held).look(&home.0, at(31));
+        let doc: Value = serde_json::from_str(&hold(&held).lands(&["--hours".to_owned(), "0.25".to_owned(), "--json".to_owned()], at(31)).unwrap()[0]).unwrap();
+        assert_eq!((&doc["landed"], &doc["taken_out"]), (&json!(0), &json!(1)), "{doc}");
+        assert_eq!(doc["rows"].as_array().map_or(0, Vec::len), 1, "{doc}");
+        assert_eq!(doc["rows"][0]["change"], json!("lane/old"), "{doc}");
+    }
+
+    #[test]
+    fn three_rounds_in_a_row_with_an_incomplete_parts_listing_are_told_once() {
+        let home = Home::new("parts-incomplete-16028");
+        std::fs::create_dir_all(home.0.join("fab/_global")).unwrap();
+        std::fs::write(home.0.join("fab/_global/settings.json"), r#"{"tasks.trunk_keeper.escalation_seat": "seat-land"}"#).unwrap();
+        let told: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            // `hold` is this tree's own locker and `tell` runs under a look that already holds it; a plain lock
+            // keeps the two apart.
+            tell: Arc::new(move |s: &str, t: &str, k: &str| {
+                if k.starts_with("land-parts-incomplete/") { sink.lock().unwrap().push((s.into(), t.into(), k.into())); }
+                Ok(())
+            }),
+            ..binds_of(&home.0)
+        };
+        let said = || told.lock().unwrap().clone();
+        let mut watch = Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None);
+        // The words of a sibling project's last beat of the spell: the commit it ran on, its job, and why it ended.
+        let bad = format!("parts listing incomplete on {} (job job_a11c ended before its whole listing); falling back to list then ask", oid('b'));
+        let beat = |m: u64, r: u64| (m, json!({"beat": {"part": "behind", "round": r, "did": bad.clone()}}));
+        let listed = |m: u64| (m, json!({"listed": {"place": {"commit": oid('b'), "tree": oid('d'), "parent": oid('e')}, "reads": [[["src/a.rs", "pkg", "m::it_holds"], null]]}}));
+        let whole = |m: u64| (m, json!({"beat": {"part": "behind", "round": m + 1, "did": format!("head {}: 9 passed, 0 carried, 0 failed, 0 not answered in 10 core s; 0 due, 0 late, 0 red", oid('b')), "ended": {"asked": 9, "answered": 9}}}));
+        let mut seq = 1u64;
+        let mut add = |rows: &[(u64, Value)]| { home.log(seq, rows); seq += rows.len() as u64; };
+
+        // One or two such rounds say nothing: the seat that lands hears nothing yet.
+        add(&[beat(1, 1), beat(2, 2)]);
+        watch.round(at(3)).unwrap();
+        assert!(said().is_empty(), "two rounds of an incomplete listing are no spell yet: {:?}", said());
+
+        // Three in a row: ONE line, to the seat that lands, naming the project, the last why with its job and since when.
+        add(&[beat(3, 3)]);
+        watch.round(at(4)).unwrap();
+        let one = said();
+        assert_eq!(one.len(), 1, "three rounds in a row are one line: {one:?}");
+        let (seat, text, key) = &one[0];
+        assert_eq!(seat, "seat-land", "{seat}");
+        assert!(!text.contains('\n'), "one line, never many: {text}");
+        assert!(text.contains("toy") && text.contains("3 rounds in a row"), "{text}");
+        assert!(text.contains("job job_a11c") && text.contains("ended before its whole listing"), "{text}");
+        assert!(text.contains(&pt(T + MIN, at(4))), "since when: {text}");
+        assert!(key.ends_with(&format!("/{}", T + MIN)), "one spell is one line, keyed by its first beat: {key}");
+
+        // A look more of the same spell says nothing again: the spell was told, not the beat.
+        watch.round(at(5)).unwrap();
+        assert_eq!(said().len(), 1, "one spell is one line: {:?}", said());
+
+        // A round whose parts came whole ends the spell, and the spell that follows is told on its own.
+        add(&[whole(6), beat(7, 7), beat(8, 8), beat(9, 9)]);
+        watch.round(at(10)).unwrap();
+        let twice = said();
+        assert_eq!(twice.len(), 2, "a round whose parts came whole ends the spell: {twice:?}");
+        assert_ne!(twice[1].2, one[0].2, "each spell keys a line of its own: {:?}", twice[1].2);
+
+        // So does a part that listed: the spell that follows is told too.
+        add(&[listed(11), beat(12, 12), beat(13, 13), beat(14, 14)]);
+        watch.round(at(15)).unwrap();
+        assert_eq!(said().len(), 3, "a part that listed ends the spell too: {:?}", said());
     }
 }

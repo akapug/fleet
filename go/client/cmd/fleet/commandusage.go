@@ -32,18 +32,20 @@ func localUsage(verb string) (usage string) {
 	case "fleet door":
 		usage = doorUsage
 	case "fleet chat read":
-		usage = "usage: fleet chat read [SEAT | --dm [SEAT] | --room ROOM] [--last N] [--since N | --after ID] [--caught-up [--room ROOM]]\n" +
-			"[n] numbers messages within one room and skips reactions. It is not a time or wait cursor. --since N is a zero-based row offset including reactions.\n" +
+		usage = "usage: fleet chat read [SEAT | --dm [SEAT] | --room ROOM] [--id ID[,ID]] [--last N] [--since N | --after ID] [--caught-up [--room ROOM]]\n" +
+			"[n] numbers messages within one room and skips reactions. --json answers one object per row: id, room, from, at, text, reply-to, acts. It is not a time or wait cursor. --since N is a zero-based row offset including reactions.\n" +
 			"Resume with --after ID using the exact row ID from the room's continuation command. For mentions, use fleet chat wait: confirming a ring advances the wake cursor, not the read cursor.\n" +
 			"--dm alone is your inbox: your DM lane, then every row addressed to you in a room that you have not acked. A positional names a seat's DM lane, not a room. Use --room ROOM for a shared room.\n--caught-up MOVES your read position in every room you read (or the one --room names) to now and prints how many rows it passed over, by sender; it prints no row, and an ask among them stays yours to answer."
 	case "fleet chat post":
 		usage = "usage: fleet chat post [--idempotency-key KEY] [--room ROOM] [--dm SEAT] [--reply-to ID] [--hold-why design-fork|owner|large] TEXT...\n--idempotency-key before the body binds one authenticated caller operation to the same body and room across process retries; changed requests refuse. Requires an upgraded signed-prepare handler; never falls back on an older server.\n--hold-why declares the allowed reason on a review HOLD verdict that names no cure sha; without it or a cure sha the post refuses.\nPass chat text on stdin or in single quotes (`<<'EOF'` or `'...'`). Use --stdin or --body-file PATH for a body, or -- before literal body flags. A service identity enrolled for it may name a foreign source with --foreign-service S --foreign-channel C --foreign-author A --foreign-id M; a seat passing one is refused by name.\n" + tagsHowTo + "\nNothing is sent by help."
+	case "fleet chat send":
+		usage = "usage: fleet chat send ROOM TEXT...\nA seat's spelling of a post: the call goes out as `fleet chat post --room ROOM TEXT...`, the room its first word. A call that already names --room keeps it.\nNothing is sent by help.\n"
 	case "fleet chat reply":
 		usage = "usage: fleet chat reply ID TEXT... [--room ROOM]\nNothing is sent by help."
 	case "fleet chat dm", "fleet dm":
 		usage = "usage: fleet chat dm SEAT TEXT...\n       fleet chat dm [SEAT] --read [--last N]\n" + askHowTo + "\n" + dmRepliesHowTo + "\nNothing is sent by help."
 	case "fleet chat pending":
-		usage = "usage: fleet chat pending [--seat SEAT]\nBoth directions: OUTBOUND, the deliveries YOU SENT, and INBOUND, the rows you owe an answer to with their count and the oldest age. Read your whole inbox with fleet chat read --dm; list shared rooms with fleet chat rooms."
+		usage = "usage: fleet chat pending [--seat SEAT] [--outbound]\nThe rows you owe an answer to, each with the command that ends it, then one line counting what YOU SENT; --outbound lists those. Read your whole inbox with fleet chat read --dm; list shared rooms with fleet chat rooms."
 	case "fleet chat join":
 		usage = "usage: fleet chat join [--seat S] [--room R]\nPuts this seat on the chat roster, and in ROOM when one is named. Nothing joins by help."
 	case "fleet chat rooms":
@@ -80,7 +82,7 @@ func localUsage(verb string) (usage string) {
 	case "fleet chat retire-rooms":
 		usage = "usage: fleet chat retire-rooms [--apply WRITES the retirement] [--idle-days N] [--json]\nRuns the resident garbage collector's retire-rooms step; without --apply it reports what would be retired and changes nothing. Help retires nothing."
 	case "fleet chat restore-journal":
-		usage = "usage: fleet chat restore-journal [--apply WRITES the rebuild]\nRebuilds pre-wipe room history from the disk journal, as fleetd does once a boot: each room gets the journal rows it lacks above a marker row, its live rows kept below. Bare, it is a dry run that writes nothing; --apply writes. Help restores nothing."
+		usage = "usage: fleet chat restore-journal --positions | --apply WRITES the rebuild\nRebuilds pre-wipe room history from the disk journal, as fleetd does once a boot: each room gets the journal rows it lacks above a marker row, its live rows kept below. --positions reads only: which agents may hold asks a restart hid. Bare, it writes nothing. Help restores nothing."
 	case "fleet chat seat rename":
 		usage = "usage: fleet chat seat rename OLD NEW [--key K] [--dry-run]\nNothing is renamed by help."
 	case "fleet chat seat disown":
@@ -129,9 +131,9 @@ func localUsage(verb string) (usage string) {
 	case "fleet chat claims":
 		usage = "usage: fleet chat claims [--json]\nThe live lease board: each held resource, its holder, the seconds left on its lease and its fence, with a mark when the holder is dead (STALE, and the release that clears it) or unprovable (UNKNOWN, not releasable). The `lease` field is YOUR OWN token, shown only on rows this seat holds. --json is the same rows without the token. Help is local and reads nothing."
 	case "fab task standdown":
-		usage = "usage: fab task standdown ID REASON... --until WHEN | standdown ID --end WHY | standdown ID REASON... --ends TEXT\nHold a task until a future duration or UTC date/timestamp without changing its state; the hold is written where the row lives, in the native record or in its own ledger.\nOr end a hold and keep its reason in the row's history.\nOr stand it down with no end and record what ends it (--ends TEXT), in the words you said.\nBoth need the row's owner, its project's lead or the integrator. For an end, the owner himself may end any hold, and a hold he set himself is his alone to end."
+		usage = commandhelp.StanddownUsage
 	case "fab task place":
-		usage = "usage: fab task place ID (--on SEAT | --move-to SEAT | --hold WHY [--wait-for SEAT]) --role ROLE --brief REV [--why TEXT] | place ID --release WHY\nThe placement door: a listed row goes to a seat with room as the row's own claim, or is held or released; a hold may name the one seat it waits for, and holds only while that seat rests. A refusal is named and writes nothing."
+		usage = commandhelp.PlacePage
 	case "fab owed":
 		usage = "usage: fab owed [--seat S] [--rows] [--json]\n" +
 			"The review owner's unanswered FIX verdicts, oldest first, from the accepted native review snapshot.\n" +
@@ -144,7 +146,7 @@ func localUsage(verb string) (usage string) {
 		usage = "usage: fleet tuning [--json] [--dry]\n" +
 			"Each bracketed knob (fleetd/defaults/tuning-brackets.json plus the tuning.overlay_file overlay): its live value and source, its strict and loose edges (PROVEN or UNPROVEN), the sensors that fire, and the next value a move would try. A read: it posts nothing and writes nothing. --install-timer is refused by name (the door renders fleet-tuning-watch from routes.json timers.tuning). Help reads nothing."
 	case "fleet settings":
-		usage = "usage: fleet settings get [KEY] | explain [KEY] | search WORDS... | history [KEY] [--last N]\n       fleet settings set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME]\n       fleet settings set KEY VALUE --because TEXT [--until TIME] [--replace] [--held-by HOLDER | --accept-loss WHY]\n       fleet settings revert KEY --because TEXT [--held-by HOLDER | --accept-loss WHY]\n--until TIME (a span like 30m or an ISO instant) makes the write a dose: the clock reverts the key to its prior value, or the default, at the deadline.\n--add and --drop change those words of a list and no other word, and the list keeps its end.\nA VALUE is the whole list: one that takes out words another writer put there, or their end, is refused with the --add line to use; --replace writes it anyway.\nA write taking a key off the values that hold its duty (fleet settings explain KEY) names a live holder or accepts the loss.\nsearch finds a key by words in its name or description; bare explain lists every key with its description.\nhistory lists the writes fleet's and fab's settings ledgers recorded, merged by time, each naming its store; KEY may be a dotted prefix.\nNative diff and revert --all are not served; revert each key separately.\nHelp is local and grants no write authority."
+		usage = "usage: fleet settings get [KEY] | explain [KEY] | search WORDS... | history [KEY] [--last N]\n       fleet settings [--json]\n       fleet settings set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME]\n       fleet settings set KEY VALUE --because TEXT [--until TIME] [--replace] [--held-by HOLDER | --accept-loss WHY]\n       fleet settings revert KEY --because TEXT [--default] [--held-by HOLDER | --accept-loss WHY]\nAlone it lists the choices a person makes, by group, each in one sentence with its version; get lists every key.\nrevert puts back the value set before, when a write had set one; --default gives the shipped default.\n--until TIME (a span like 30m or an ISO instant) makes the write a dose: the clock reverts the key to its prior value, or the default, at the deadline.\n--add and --drop change those words of a list and no other word, and the list keeps its end.\nA VALUE is the whole list: one that takes out words another writer put there, or their end, is refused with the --add line to use; --replace writes it anyway.\nA write taking a key off the values that hold its duty (fleet settings explain KEY) names a live holder or accepts the loss.\nsearch finds a key by words in its name or description; bare explain lists every key with its description.\nhistory lists the writes fleet's and fab's settings ledgers recorded, merged by time, each naming its store; KEY may be a dotted prefix.\nNative diff and revert --all are not served; revert each key separately.\nHelp is local and grants no write authority."
 	}
 	return usage
 }

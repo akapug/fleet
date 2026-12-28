@@ -325,6 +325,7 @@ func TestHookWaitsOutAFrontsStartWindowAndIsAnswered(t *testing.T) {
 func TestHookDoesNotWaitOutAReadyFrontThatStalls(t *testing.T) {
 	state, sockPath := runDir(t)
 	selfPhase(t, state, "ready")
+	t.Setenv(stopWaitEnv, "48000") // the time a planned stop may use is not a hung server's
 	if sock.Starting(sockPath) {
 		t.Fatal("a resident that says ready read back as starting")
 	}
@@ -353,6 +354,7 @@ func TestHookIgnoresAPhaseRecordWhoseWriterIsGone(t *testing.T) {
 	}
 	state, sockPath := runDir(t)
 	t.Setenv(restartWaitEnv, "250")
+	t.Setenv(stopWaitEnv, "48000") // nor a dead one's
 	cmd := exec.Command("/bin/true")
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
@@ -378,6 +380,44 @@ func TestHookIgnoresAPhaseRecordWhoseWriterIsGone(t *testing.T) {
 	}
 	if rows := counterRows(t, state); len(rows) != 1 || rows[0]["why"] != "dial_failed" {
 		t.Fatalf("counter: %v", rows)
+	}
+}
+
+func TestHookWaitsOutAPlannedStop(t *testing.T) {
+	boot, _ := bootAndTick(t)
+	for name, tc := range map[string]struct {
+		phase, asked string
+		age          time.Duration
+		waits        bool
+	}{
+		"stopped":  {"stopping", "terminate", 0, true},
+		"started":  {"stopping", "start", 0, true},
+		"long ago": {"stopping", "terminate", 2 * time.Minute, false},
+		"killed":   {"ready", "", 0, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state, sockPath := runDir(t)
+			raw, err := json.Marshal(map[string]any{"pid": 4194305, "boot_id": boot, "start_ticks": 1, "phase": tc.phase,
+				"asked": tc.asked, "since": float64(time.Now().Add(-tc.age).UnixMilli()) / 1000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, phaseFile), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sock.MarkDown(sockPath) // an earlier call gave up
+			stop := startLater(t, state, 2500*time.Millisecond, nil)
+			began := time.Now()
+			out, errOut, rc := runCLIEnv(t, []string{restartWaitEnv + "=300", stopWaitEnv + "=20000"}, hookStdin,
+				"hook", "--sock", sockPath, "--timeout", "1500", "--hello", "1000")
+			took := time.Since(began)
+			stop()
+			if tc.waits {
+				assertWaitedAnswer(t, out, errOut, rc, took, 2*time.Second)
+			} else if !isUnread("UserPromptSubmit", out, errOut, rc) || took > 1500*time.Millisecond {
+				t.Fatalf("rc=%d stdout=%q stderr=%q took=%v; want today's unread answer at once", rc, out, errOut, took)
+			}
+		})
 	}
 }
 

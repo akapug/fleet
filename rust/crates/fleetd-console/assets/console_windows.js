@@ -94,7 +94,7 @@ function headers(){
 }
 // An EventSource sends no header, so an approved window reads the same change stream with its token.
 function follow(url){
-  const stop=new AbortController(), heard={};
+  const stop=new AbortController(), heard={};let wait=5000;
   (async()=>{
     while(!stop.signal.aborted){
       let sent;
@@ -106,10 +106,10 @@ function follow(url){
         for(let text="",part;!(part=await from.read()).done;){
           const said=(text+part.value).split("\n\n");
           text=said.pop();
-          for(const one of said){const [,name,data]=/event: (.*)\ndata: (.*)/.exec(one)||[];heard[name]?.({data})}
+          for(const one of said){wait=+(/retry: (\d+)/.exec(one)?.[1]??wait);const [,name,data]=/event: (.*)\ndata: (.*)/.exec(one)||[];heard[name]?.({data})}
         }
       }catch{}
-      await new Promise(go=>setTimeout(go,5000));
+      await new Promise(go=>setTimeout(go,wait));
     }
   })();
   return {addEventListener:(name,f)=>{heard[name]=f},close:()=>stop.abort()};

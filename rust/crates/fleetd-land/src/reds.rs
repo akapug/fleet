@@ -278,7 +278,7 @@ mod tests {
         for (n, _) in reds_at {
             for job in ["a1", "b2"] {
                 let job = format!("job_0123456789abcde{n}{job}");
-                say(Event::Answered(Proof { check: Check::Test(test.clone()), place: place(*n), answer: Answer::Failed, inputs: None, runner: "box".into(), job, started_ms: 1, ended_ms: *n, core_ms: 1 }));
+                say(Event::Answered(Proof { check: Check::Test(test.clone()), place: place(*n), answer: Answer::Failed, inputs: None, runner: "box".into(), job, started_ms: 1, ended_ms: *n, core_ms: 1 , tests_ms: 0 }));
             }
             reds.follow(&log).unwrap();
             for (test, until, line) in reds.new_words(&words, &|_| HashMap::new()) {
@@ -328,7 +328,7 @@ mod tests {
         say(Event::Listed { place: place(3), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] });
         let red = |n: u64| {
             let check = Check::Test(test.clone());
-            say(Event::Answered(Proof { check, place: place(n), answer: Answer::Failed, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 1, ended_ms: 1, core_ms: 1 }))
+            say(Event::Answered(Proof { check, place: place(n), answer: Answer::Failed, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 1, ended_ms: 1, core_ms: 1 , tests_ms: 0 }))
         };
         red(1);
         let why = Some(format!("green once on {}, so it was not hunted", oid(3)));

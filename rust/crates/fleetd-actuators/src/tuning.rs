@@ -198,13 +198,15 @@ struct PassReport {
     problems: Vec<String>,
 }
 
+const SENSOR_MAX_AGE_S: f64 = 3600.0;
+const SENSOR_WINDOW_S: f64 = 21_600.0;
+const SENSOR_OVER: i64 = 5;
+
+const OVERLAY_FILE: &str = "tuning-brackets.json";
+const INCIDENT_STATE_FILE: &str = "{global}/incident-status.json";
+
 fn load_settings(fleet: &Product) -> SettingsCfg {
     let get = |k: &str| fleet.lookup(k, None).map(|(v, _)| v);
-    let str_k = |k: &str| {
-        get(k)
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_text(k))
-    };
     let num_k = |k: &str| {
         get(k)
             .and_then(|v| py_to_num(&v))
@@ -215,11 +217,11 @@ fn load_settings(fleet: &Product) -> SettingsCfg {
         enabled: get("tuning.enabled")
             .and_then(|v| sval::as_bool(&v))
             .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("tuning.enabled")),
-        overlay_file: str_k("tuning.overlay_file"),
-        incident_state_file: str_k("tuning.incident_state_file"),
-        sensor_max_age_s: num_k("tuning.sensor_max_age_s"),
-        sensor_window_s: num_k("tuning.sensor_window_s"),
-        sensor_over: num_k("tuning.sensor_over") as i64,
+        overlay_file: OVERLAY_FILE.to_string(),
+        incident_state_file: INCIDENT_STATE_FILE.to_string(),
+        sensor_max_age_s: SENSOR_MAX_AGE_S,
+        sensor_window_s: SENSOR_WINDOW_S,
+        sensor_over: SENSOR_OVER,
         retain_days: if retain > 0 { retain } else { fleetd_infra::settings_read::fleet_default_i64("friction.retain_days") },
     }
 }

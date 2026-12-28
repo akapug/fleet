@@ -94,6 +94,39 @@ pub fn ensure(record: &Map<String, Value>, global_dir: &Path) -> Result<PathBuf,
     render_into(record, global_dir)
 }
 
+/// What an [`ensure`] would change, composed in memory by the same code: nothing is written and no value is answered.
+/// `then` is what the caller does to the rendered text before it is the file (the seats duty's notary gate).
+/// An empty answer is "the file is already that text"; else one line per differing key, `added`, `gone` or `changed` and
+/// the key's dotted path. An `Err` is a file or a setting that did not read, or a render `ensure` would refuse.
+pub fn plan(record: &Map<String, Value>, global_dir: &Path, then: &dyn Fn(String) -> String) -> Result<Vec<String>, String> {
+    let Desired { existing, text, .. } = desired(record, global_dir)?;
+    let text = then(text);
+    if existing.as_deref() == Some(text.as_str()) {
+        return Ok(Vec::new());
+    }
+    let held = existing.as_deref().map_or_else(|| Ok(Vec::new()), parse_yaml)?;
+    let mut lines = Vec::new();
+    differing("", &held, &parse_yaml(&text)?, &mut lines);
+    if lines.is_empty() {
+        lines.push("changed layout only (no key's value differs)".to_owned());
+    }
+    Ok(lines)
+}
+
+/// The paths under `at` where two mappings differ. A list is one value: its path is named, never a row of it.
+fn differing(at: &str, held: &[(String, YamlVal)], new: &[(String, YamlVal)], out: &mut Vec<String>) {
+    let path = |key: &str| if at.is_empty() { key.to_owned() } else { format!("{at}.{key}") };
+    for (key, value) in new {
+        match (map_get(held, key), value) {
+            (None, _) => out.push(format!("added {}", path(key))),
+            (Some(old), new) if old == new => {}
+            (Some(YamlVal::Map(old)), YamlVal::Map(new)) => differing(&path(key), old, new, out),
+            _ => out.push(format!("changed {}", path(key))),
+        }
+    }
+    out.extend(held.iter().filter(|(key, _)| map_get(new, key).is_none()).map(|(key, _)| format!("gone {}", path(key))));
+}
+
 const IDENTITY_CONFIG_MAX_BYTES: u64 = 256 * 1024;
 
 pub fn owned_upstream_identity(record: &Value) -> Option<(String, String)> {
@@ -319,9 +352,15 @@ fn compose(
     Ok((dump_yaml(&out), policy_path))
 }
 
-/// `ensure`'s half: the seat's bearer read from its folder, then the render written when it changed.
-// writes: fleet's own
-fn render_into(record: &Map<String, Value>, global_dir: &Path) -> Result<PathBuf, String> {
+/// A seat's config.yaml as it is and as today's settings render it: the text [`ensure`] writes and [`plan`] compares.
+struct Desired {
+    path: PathBuf,
+    existing: Option<String>,
+    text: String,
+    policy_path: Option<PathBuf>,
+}
+
+fn desired(record: &Map<String, Value>, global_dir: &Path) -> Result<Desired, String> {
     let dir = record
         .get("directory")
         .and_then(Value::as_str)
@@ -337,11 +376,18 @@ fn render_into(record: &Map<String, Value>, global_dir: &Path) -> Result<PathBuf
     let (dumped, policy_path) = compose(record, global_dir, &token, existing.as_deref(), None, || {
         read_regular(&dir.join("spawn.json"))
     })?;
+    Ok(Desired { path, existing, text: dumped, policy_path })
+}
+
+/// `ensure`'s half: the seat's bearer read from its folder, then the render written when it changed.
+// writes: fleet's own
+fn render_into(record: &Map<String, Value>, global_dir: &Path) -> Result<PathBuf, String> {
+    let Desired { path, existing, text, policy_path } = desired(record, global_dir)?;
     if let Some(policy_path) = policy_path.as_deref() {
         fleetd_infra::codex_pool_policy::ensure_valid(policy_path)?;
     }
-    if existing.as_deref() != Some(dumped.as_str()) {
-        replace_in_place(&path, dumped.as_bytes(), ReplaceOptions { mode: 0o600 })
+    if existing.as_deref() != Some(text.as_str()) {
+        replace_in_place(&path, text.as_bytes(), ReplaceOptions { mode: 0o600 })
             .map_err(|e| format!("config.yaml {e}"))?;
     }
     Ok(path)
@@ -761,21 +807,31 @@ fn render(
         let auth_dir = global_dir.join("seats").join(&oa.family).join("auth");
         out.push(kv("auth-dir", YamlVal::Str(auth_dir.display().to_string())));
     }
+    /// Default CLIProxyAPI config constants (previously untouched proxy.* settings).
+    const CONFIG_USAGE_STATISTICS: bool = true;
+    const CONFIG_USAGE_RETENTION_S: i64 = 3600;
+    const CONFIG_NONSTREAM_KEEPALIVE_S: i64 = 15;
+    const CONFIG_TRANSIENT_COOLDOWN_S: i64 = 5;
+    const CONFIG_STREAM_KEEPALIVE_S: i64 = 15;
+    const CONFIG_STREAM_BOOTSTRAP_RETRIES: i64 = 2;
+    const MAX_RETRY_INTERVAL_S: i64 = 30;
+    const DEVIN_STREAM_IDLE_TIMEOUT_S: i64 = 240;
+
     out.extend([
         kv("api-keys", YamlVal::Seq(vec![YamlVal::Str(token.to_owned())])),
         kv("debug", YamlVal::Bool(s.bool("proxy.config_debug")?)),
-        kv("usage-statistics-enabled", YamlVal::Bool(s.bool("proxy.config_usage_statistics")?)),
-        kv("redis-usage-queue-retention-seconds", YamlVal::Int(s.int("proxy.config_usage_retention_s")?)),
+        kv("usage-statistics-enabled", YamlVal::Bool(CONFIG_USAGE_STATISTICS)),
+        kv("redis-usage-queue-retention-seconds", YamlVal::Int(CONFIG_USAGE_RETENTION_S)),
         kv("remote-management", YamlVal::Map(vec![
             kv("allow-remote", YamlVal::Bool(s.bool("proxy.config_remote_allow")? && !is_openai)),
             kv("secret-key", YamlVal::Str(carried_secret)),
             kv("disable-control-panel", YamlVal::Bool(s.bool("proxy.config_control_panel_disabled")?)),
         ])),
-        kv("nonstream-keepalive-interval", YamlVal::Int(s.int("proxy.config_nonstream_keepalive_s")?)),
-        kv("transient-error-cooldown-seconds", YamlVal::Int(s.int("proxy.config_transient_cooldown_s")?)),
+        kv("nonstream-keepalive-interval", YamlVal::Int(CONFIG_NONSTREAM_KEEPALIVE_S)),
+        kv("transient-error-cooldown-seconds", YamlVal::Int(CONFIG_TRANSIENT_COOLDOWN_S)),
         kv("streaming", YamlVal::Map(vec![
-            kv("keepalive-seconds", YamlVal::Int(s.int("proxy.config_stream_keepalive_s")?)),
-            kv("bootstrap-retries", YamlVal::Int(s.int("proxy.config_stream_bootstrap_retries")?)),
+            kv("keepalive-seconds", YamlVal::Int(CONFIG_STREAM_KEEPALIVE_S)),
+            kv("bootstrap-retries", YamlVal::Int(CONFIG_STREAM_BOOTSTRAP_RETRIES)),
         ])),
     ]);
 
@@ -833,7 +889,7 @@ fn render(
     };
     // Devin upstream: `devin.stream-idle-timeout`.
     if has_alias(&out, "devin") {
-        let idle = s.int("proxy.devin_stream_idle_timeout_s")?;
+        let idle = DEVIN_STREAM_IDLE_TIMEOUT_S;
         let val = if idle > 0 { format!("{idle}s") } else { "0".to_owned() };
         set_nested(&mut out, "devin", "stream-idle-timeout", YamlVal::Str(val));
     }
@@ -854,7 +910,7 @@ fn render(
     if named.iter().any(|family| retry_families.iter().any(|word| word == family)) {
         for (key, val) in [
             ("request-retry", YamlVal::Int(s.int("proxy.request_retry")?)),
-            ("max-retry-interval", YamlVal::Int(s.int("proxy.max_retry_interval_s")?)),
+            ("max-retry-interval", YamlVal::Int(MAX_RETRY_INTERVAL_S)),
             // Never true: a refused request would go straight back into the same full minute (338 429s in 8.5 minutes).
             ("disable-cooling", YamlVal::Bool(false)),
             ("per-minute-rate-limit-max-absorbs", YamlVal::Int(s.int("proxy.per_minute_max_absorbs")?)),

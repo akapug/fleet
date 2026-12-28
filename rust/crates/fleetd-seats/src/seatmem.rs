@@ -25,8 +25,10 @@ pub const RECORD: &str = "seat-memory.json";
 pub const TICK: &str = "timer:kernel:tick:seat-memory";
 pub const CEILING_KEY: &str = "seats.memory_ceiling_mb";
 pub const LOOK_KEY: &str = "bones.seat_memory.look_s";
-pub const UNCHANGED_KEY: &str = "bones.seat_memory.unchanged_max";
-pub const BUSY_PAGE_KEY: &str = "bones.seat_memory.busy_page_s";
+/// Consecutive relaunches leaving a seat over its memory ceiling before holding off further restarts.
+const UNCHANGED_MAX: i64 = 1;
+const BUSY_PAGE_S: f64 = 1800.0;
+const RETRY_S: f64 = 3600.0;
 /// How many look intervals after its birth a replacement's first reading is still what the relaunch left.
 pub const FRESH_LOOKS: f64 = 2.0;
 /// The message nodes past which a Devin seat's relaunch starts a fresh conversation, and this bound asks for one (0: off).
@@ -332,7 +334,7 @@ impl<R: Readers> Watch<R> {
     }
 
     fn paged(&self, unit: Unit, kind: &str, seat: &str, what: &str, said: &str) -> Result<bool, String> {
-        let to = crate::relaunchwatch::escalation_seat(&self.seams.setting, &[]);
+        let to = crate::relaunchwatch::escalation_seat(self.duty.fleet_global(), &self.seams.setting, &[], crate::here!());
         let (Some(tell), Some(to)) = (&self.seams.tell, to) else { return Ok(false) };
         let body = format!("[ACT] @{to} {seat} is over its {} and the memory bound is not relaunching it. It was {said}. \
                             `fleet q seat-memory` reads it.", if unit == Unit::Nodes { "conversation's node limit" } else { "memory ceiling" });
@@ -548,7 +550,7 @@ impl<R: Readers> Watch<R> {
             let after = s.get("after_kb").and_then(Value::as_i64).unwrap_or(0);
             let said = format!("not relaunched again: its last {count} relaunch(es) in a row left it over its ceiling, a fresh process of \
                                 this conversation holding {} MB over {} MB ({CEILING_KEY}), so a relaunch does not end the condition it is \
-                                asked for ({UNCHANGED_KEY} {}). It is asked again once it reads under its ceiling: raise its family's word \
+                                asked for (unchanged cap {}). It is asked again once it reads under its ceiling: raise its family's word \
                                 above what a fresh process holds, or move it to a smaller conversation",
                                after / 1024, ceiling / 1024, st.unchanged_max);
             let mut entry = s.clone();
@@ -621,9 +623,9 @@ impl<R: Readers> Pass for Watch<R> {
         let initial_asked = asked.clone();
         let initial_unchanged = unchanged.clone();
         let initial_busy = busy.clone();
-        let mut st = PassState { asked, unchanged, busy, unchanged_max: num(&s, UNCHANGED_KEY, 1.0) as i64,
-                                 busy_page_s: num(&s, BUSY_PAGE_KEY, 1800.0),
-                                 retry_s: num(&s, "bones.seat_memory.retry_s", 3600.0) };
+        let mut st = PassState { asked, unchanged, busy, unchanged_max: UNCHANGED_MAX,
+                                 busy_page_s: BUSY_PAGE_S,
+                                 retry_s: RETRY_S };
         let idle_s = num(&s, "bones.seat_memory.idle_s", 120.0);
         let Some(scan) = crate::relaunchwatch::scan_seats(
             &self.duty,

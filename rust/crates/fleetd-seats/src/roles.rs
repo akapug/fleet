@@ -1,9 +1,11 @@
 //! THE CATALOG is the culture's `agents.json` (its manifest's `carries.roles`, else `agents.json` in a culture with no
-//! manifest): {role: {name, former_names, description, prompt, model, tools, delegates, disallowed_tools}} plus one
+//! manifest): {role: {name, former_names, description, prompt, model, tools, delegates, disallowed_tools, skills}} plus one
 //! `snippets` object of shared text a role includes as `{{name}}`. A role's text has its snippets filled when the catalog is
 //! read, then its settings slots ([`SLOT_KEYS`]) from this fleet's settings.
 //! The per-role model, tools and delegation come from the overlay `<global>/seat-catalog.json` `subagent_roles` over the
-//! catalog's own; an overlay that does not pass its law leaves the catalog's values standing, and the pass says why.
+//! catalog's own; an overlay that does not pass its law leaves the catalog's values standing, and the pass says why. A tool
+//! the role itself denies (`disallowed_tools`) stays out of an overlay's list too. A role's `skills` are the ones Claude Code
+//! puts whole into the helper's start; without the `Skill` tool it sends the helper no list of every skill.
 //!
 //! THE FILES are fleet's only when marked: one `<role>.md` per role whose header carries [`MARKER`]. An existing file
 //! fleet did not write (no marker, and not byte for byte what fleet would write) refuses the home, as does a link where a
@@ -54,6 +56,8 @@ pub struct Role {
     pub tools: Option<Vec<String>>,
     pub delegates: bool,
     pub disallowed_tools: Vec<String>,
+    pub skills: Vec<String>,
+    pub omit_claude_md: bool,
 }
 
 /// A role's live settings row: which model reads it, what it may touch, whether it may reach another agent.
@@ -192,6 +196,12 @@ pub fn parse(doc: &Value) -> Result<Catalog, String> {
             tools,
             delegates: row.get("delegates").and_then(Value::as_bool).unwrap_or(false),
             disallowed_tools: strings(row.get("disallowed_tools")).unwrap_or_default(),
+            skills: strings(row.get("skills")).unwrap_or_default(),
+            omit_claude_md: row
+                .get("omit_claude_md")
+                .or_else(|| row.get("omitClaudeMd"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         });
     }
     Ok(Catalog { roles, snippets })
@@ -269,8 +279,16 @@ fn fill_values(text: &str, slots: &BTreeMap<String, String>) -> Result<String, S
         .ok_or_else(|| format!("the culture names an unknown slot {{{{{n}}}}} (rust/crates/fleetd-seats/src/roles.rs SLOT_KEYS)")))
 }
 
-pub fn render_roles(catalog: &Catalog, slots: &BTreeMap<String, String>) -> Result<BTreeMap<String, Role>, String> {
+pub fn render_roles(
+    catalog: &Catalog,
+    recipe_slots: &BTreeMap<String, String>,
+    guide_slots: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, Role>, String> {
     catalog.roles.iter().map(|(key, role)| {
+        let slots = match guide_slots {
+            Some(g) if !role.omit_claude_md => g,
+            _ => recipe_slots,
+        };
         let mut r = role.clone();
         r.description = fill_values(&role.description, slots).map_err(|e| format!("role {key:?}: {e}"))?;
         r.prompt = fill_values(&role.prompt, slots).map_err(|e| format!("role {key:?}: {e}"))?;
@@ -323,7 +341,12 @@ fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub fn snippet_faults(prompts: &BTreeMap<String, String>, shared: &Map<String, Value>, slots: &BTreeMap<String, String>) -> Vec<String> {
+pub fn snippet_faults(
+    prompts: &BTreeMap<String, String>,
+    shared: &Map<String, Value>,
+    default_slots: &BTreeMap<String, String>,
+    per_role_slots: &BTreeMap<String, &BTreeMap<String, String>>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for (name, row) in shared {
         let has = |k: &str, ok: fn(&Value) -> bool| row.get(k).is_some_and(ok);
@@ -347,7 +370,8 @@ pub fn snippet_faults(prompts: &BTreeMap<String, String>, shared: &Map<String, V
                 continue;
             }
         };
-        let text = match fill_values(row["text"].as_str().unwrap_or(""), slots) {
+        let raw_text = row["text"].as_str().unwrap_or("");
+        let default_text = match fill_values(raw_text, default_slots) {
             Ok(t) => t,
             Err(e) => {
                 out.push(format!("snippet {name:?}: {e}"));
@@ -355,19 +379,28 @@ pub fn snippet_faults(prompts: &BTreeMap<String, String>, shared: &Map<String, V
             }
         };
         for (pattern, rx) in &forbid {
-            if rx.find(&squash(&text)).is_some() {
+            if rx.find(&squash(&default_text)).is_some() {
                 out.push(format!("snippet {name:?} teaches its own forbidden pattern {pattern:?}"));
             }
         }
+        let text_for = |role: &str| -> Result<String, String> {
+            let slots = per_role_slots.get(role).copied().unwrap_or(default_slots);
+            fill_values(raw_text, slots)
+        };
         for role in row["roles"].as_array().into_iter().flatten() {
             let role = role.as_str().unwrap_or("");
-            match prompts.get(role) {
-                None => out.push(format!("snippet {name:?} names role {role:?}, which the catalog does not hold")),
-                Some(p) if !p.contains(&text) => out.push(format!("role {role:?} does not include the {{{{{name}}}}} snippet")),
-                Some(_) => {}
+            match (prompts.get(role), text_for(role)) {
+                (None, _) => out.push(format!("snippet {name:?} names role {role:?}, which the catalog does not hold")),
+                (Some(p), Ok(text)) if !p.contains(&text) => out.push(format!("role {role:?} does not include the {{{{{name}}}}} snippet")),
+                (_, Err(e)) => out.push(format!("snippet {name:?}: {e}")),
+                (Some(_), Ok(_)) => {}
             }
         }
         for (role, prompt) in prompts {
+            let text = match text_for(role) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
             let rest = squash(&prompt.replace(&text, " "));
             if let Some(hit) = teaches.find(&rest) {
                 out.push(format!("role {role:?} teaches {:?} outside the {{{{{name}}}}} snippet: {hit:?}", row["teaches"].as_str().unwrap_or("")));
@@ -515,10 +548,16 @@ pub fn recipe(role: &Role, values: &Values) -> String {
             let mut allowed: Vec<&str> = Vec::new();
             let doors = if values.delegates { &DELEGATION_TOOLS[..] } else { &[][..] };
             for t in tools.iter().map(String::as_str).chain(doors.iter().copied()) {
-                if !allowed.contains(&t) { allowed.push(t); }
+                if !allowed.contains(&t) && !role.disallowed_tools.iter().any(|d| d == t) { allowed.push(t); }
             }
             lines.push(format!("tools: [{}]", allowed.iter().map(|t| quote(t)).collect::<Vec<_>>().join(", ")));
         }
+    }
+    if !role.skills.is_empty() {
+        lines.push(format!("skills: [{}]", role.skills.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", ")));
+    }
+    if role.omit_claude_md {
+        lines.push("omitClaudeMd: true".to_owned());
     }
     lines.push(MARKER.to_owned());
     format!("{}\n---\n{}\n", lines.join("\n"), role.prompt)
@@ -549,7 +588,7 @@ fn read_text(path: &Path) -> Result<Option<String>, String> {
     Ok(got.exists.then_some(got.content))
 }
 
-fn marked(previous: &str) -> bool {
+pub(crate) fn marked(previous: &str) -> bool {
     let Some((header, _)) = previous.split_once("\n---\n") else { return false };
     let lines: Vec<&str> = header.lines().collect();
     lines.first() == Some(&"---") && lines.contains(&MARKER)
@@ -610,13 +649,20 @@ pub fn apply(dir: &Path, changes: &[(String, Option<String>)], backups: &Path) -
 /// it too); [`RECIPE_ROUTE`] carries the words here, for a program with no rules file of its own.
 pub fn prepare(culture: &Path, global: &Path, settings: &Map<String, Value>, route: &'static str) -> Result<Option<Render>, String> {
     let Some(catalog) = load(culture)? else { return Ok(None) };
-    let mut slots = slot_values(settings);
-    if route == GUIDE_ROUTE { slots.insert("tool_guide".to_owned(), String::new()); }
-    let roles = render_roles(&catalog, &slots)?;
+    let recipe_slots = slot_values(settings);
+    let mut guide_slots = recipe_slots.clone();
+    guide_slots.insert("tool_guide".to_owned(), String::new());
+    let guide = (route == GUIDE_ROUTE).then_some(&guide_slots);
+    let roles = render_roles(&catalog, &recipe_slots, guide)?;
+    let per_role_slots: BTreeMap<String, &BTreeMap<String, String>> = catalog
+        .roles
+        .iter()
+        .map(|(k, r)| (k.clone(), if route == GUIDE_ROUTE && !r.omit_claude_md { &guide_slots } else { &recipe_slots }))
+        .collect();
     let num = |k: &str, d: u64| settings.get(k).and_then(Value::as_u64).unwrap_or(d);
     let mut faults = overlong(&catalog.roles, num(DESCRIPTION_CHARS_KEY, 180), num(PROMPT_CHARS_KEY, 7600));
     let prompts: BTreeMap<String, String> = roles.iter().map(|(k, r)| (k.clone(), r.prompt.clone())).collect();
-    faults.extend(snippet_faults(&prompts, &catalog.snippets, &slots));
+    faults.extend(snippet_faults(&prompts, &catalog.snippets, &recipe_slots, &per_role_slots));
     if !faults.is_empty() {
         return Err(format!("role recipes not rendered: {}", faults.join("; ")));
     }

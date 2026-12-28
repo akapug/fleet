@@ -937,10 +937,10 @@ pub fn judge_orca(reading: &Value, now: f64, bound: LagBound) -> Value {
 pub const CLIENT_DIR_KEY: &str = "seats.orca_client_version_dir";
 /// What is known about typing between two releases: words `CLIENT:HUB:ok` (tried) or `CLIENT:HUB:bad` (known to fail).
 pub const CLIENT_PAIRS_KEY: &str = "seats.orca_client_pairs";
-/// How old a client record may be, in seconds, before it is too old to judge.
-pub const CLIENT_STALE_KEY: &str = "seats.orca_client_stale_s";
+/// How old a client record may be, in seconds, before it is too old to judge (prior default of seats.orca_client_stale_s).
+pub const CLIENT_STALE_S: u64 = 900;
 
-/// The client rule: [`CLIENT_PAIRS_KEY`] and [`CLIENT_STALE_KEY`].
+/// The client rule: [`CLIENT_PAIRS_KEY`] and [`CLIENT_STALE_S`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientRule {
     pub pairs: Vec<String>,
@@ -1039,13 +1039,13 @@ pub fn judge_clients(judged: &mut Value, clients: &Value, now: f64, rule: Result
         let why = c.get("why").and_then(Value::as_str).map(|w| format!("; last try: {w}")).unwrap_or_default();
         let seen = read_at.map_or_else(|| "never read".to_owned(), |t| format!("read {}", utc(t)));
         let (color, detail) = match (&rule, &version, &hub_v) {
-            (Err(e), _, _) => ("yellow", format!("client {host}: {e}: UNKNOWN rule, never judged ({CLIENT_PAIRS_KEY}, {CLIENT_STALE_KEY})")),
+            (Err(e), _, _) => ("yellow", format!("client {host}: {e}: UNKNOWN rule, never judged ({CLIENT_PAIRS_KEY})")),
             (_, None, _) => ("yellow", format!("client {host}: UNKNOWN release, never judged ({seen}{why})")),
             (_, Some(cv), None) => ("yellow", format!("client {host} pid {pid} runs {cv} ({seen}); {hub_words}: UNKNOWN, never judged")),
             (Ok(r), Some(cv), Some(hv)) => {
                 let age = read_at.map(|t| (now - t).max(0.0));
                 if age.is_none_or(|a| a > r.stale_s as f64) {
-                    ("yellow", format!("client {host} pid {pid} ran {cv} when last {seen} ({:.0} s ago, past {CLIENT_STALE_KEY} {}{why}); {hub_words}: \
+                    ("yellow", format!("client {host} pid {pid} ran {cv} when last {seen} ({:.0} s ago, past {} s{why}); {hub_words}: \
                                         too old to judge, the orca-client-check job has not read it since", age.unwrap_or(0.0), r.stale_s))
                 } else {
                     match semver(cv).zip(semver(hv)).map(|(a, b)| a.cmp(&b)) {

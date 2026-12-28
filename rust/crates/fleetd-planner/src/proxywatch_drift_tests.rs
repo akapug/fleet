@@ -9,8 +9,6 @@ fn root(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join(".state")).unwrap();
     std::fs::create_dir_all(root.join("seats")).unwrap();
-    // A baseline that ends where the hour's window begins, inside the same day.
-    std::fs::write(root.join("settings.json"), json!({"proxydrift.baseline_s": 20000}).to_string()).unwrap();
     root
 }
 

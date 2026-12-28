@@ -44,6 +44,44 @@ impl fmt::Display for Oid {
     }
 }
 
+/// A digest of all that a check read, as its runner told it. Held once, as a commit: tests of one crate often read the same, and
+/// each fold of a log names them again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct Digest(Arc<str>);
+
+impl From<String> for Digest {
+    fn from(s: String) -> Self {
+        static DIGESTS: Once<str> = LazyLock::new(Default::default);
+        Self(held_once(&DIGESTS, s))
+    }
+}
+
+impl From<&str> for Digest {
+    fn from(s: &str) -> Self {
+        s.to_owned().into()
+    }
+}
+
+impl From<Digest> for String {
+    fn from(d: Digest) -> String {
+        d.0.as_ref().to_owned()
+    }
+}
+
+impl PartialEq<str> for Digest {
+    fn eq(&self, other: &str) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl std::ops::Deref for Digest {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// One change for its whole life: it keeps its id when it is taken out and comes back with a new tip.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ChangeId(pub String);
@@ -158,6 +196,17 @@ impl Danger {
             Danger::Guard => "guard",
             Danger::Door => "door",
             Danger::Asked => "asked",
+        }
+    }
+
+    pub fn human_words(self) -> &'static str {
+        match self {
+            Danger::Deletes => "touches code that deletes data",
+            Danger::OneWayMigration => "changes data one way",
+            Danger::Money => "touches money",
+            Danger::Login => "touches logins",
+            Danger::Guard => "touches a guard",
+            Danger::Public | Danger::Door | Danger::Asked => self.name(),
         }
     }
 
@@ -541,6 +590,15 @@ impl Touched {
         self.dangers.iter().map(|&d| self.danger_label(d)).collect()
     }
 
+    /// [danger_labels] with the words for people ([Danger::human_words]) in place of the rule's name:
+    /// `WORDS: PATH` / `WORDS: FILE:LINE` when the flag names where it fired, else bare `WORDS`.
+    pub fn human_labels(&self) -> Vec<String> {
+        self.dangers.iter().map(|&d| match self.danger_where.get(&d).map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            Some(at) => format!("{}: {at}", d.human_words()),
+            None => d.human_words().to_owned(),
+        }).collect()
+    }
+
     /// Why no machine takes it out by itself. What deleted or migrated one way does not come back with the commit. Money and
     /// logins do, but putting their older code back while nobody looks can cost more than a red test.
     pub fn needs_a_word(&self) -> Option<&'static str> {
@@ -612,12 +670,15 @@ pub struct Proof {
     pub answer: Answer,
     /// A digest of everything the check read (files, command, tool versions). None: not recorded, so it counts only here.
     #[serde(default)]
-    pub inputs: Option<String>,
+    pub inputs: Option<Digest>,
     pub runner: String,
     pub job: String,
     pub started_ms: u64,
     pub ended_ms: u64,
     pub core_ms: u64,
+    /// What the runner itself spent on the tests, not the whole wall of the job.
+    #[serde(default, skip_serializing_if = "none_of_it")]
+    pub tests_ms: u64,
 }
 
 /// All that a change may wait for on its way in. A line, a slot and another change have no word here.
@@ -633,9 +694,9 @@ pub enum WaitedOn {
 }
 
 /// One command, several legs: for fleet's own project `scripts/land-secrets-check` runs checks' leak,
-/// outside-writers and danger-tests and the kept-client patch check, and a failure of either answers as this one
-/// check. Every name of it has to say both legs, or a patch that no longer applies reads as a secret finding.
-pub const SECRETS: &str = "the look at what the change adds (names, secrets, kept patches, danger tests)";
+/// outside-writers, danger-tests and export-decides and the source checks, and a failure of any answers as this one
+/// check. Its name has to say more than the leak scan, or another leg's refusal reads as a secret finding.
+pub const SECRETS: &str = "the look at what the change adds (names, secrets, danger tests, source checks)";
 
 impl fmt::Display for WaitedOn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -760,7 +821,7 @@ pub enum Refusal {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         words: BTreeMap<String, String>,
     },
-    /// The look at what the change adds (names, secrets, kept patches, danger tests) or the type check of the merged tree failed.
+    /// The look at what the change adds (names, secrets, danger tests, source checks) or the type check of the merged tree failed.
     Red(Box<Proof>),
     /// Another family reads this tip first.
     ReadFirst(BTreeSet<Danger>),

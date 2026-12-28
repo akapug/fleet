@@ -3,7 +3,7 @@ name = "fleetd-actuators"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Current Duty 14: fire trajectories, actuators, secrets/notify, clarity, and superfan."
+description = "Current Duty 14: fire trajectories, actuators, secrets/notify, clarity, and the model-reader doors."
 autotests = false
 
 [dependencies]

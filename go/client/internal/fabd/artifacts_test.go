@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -73,5 +74,21 @@ func TestABuildThenATestShipsNoArtifact(t *testing.T) {
 	sort.Strings(names)
 	if strings.Join(names, ",") != "a.txt,dirty.txt" {
 		t.Fatalf("the snapshot carries %v", names)
+	}
+}
+
+// A delivery takes its name once; the same bytes again are the same delivery, other bytes never replace it.
+func TestPublishArtifactsNeverReplacesOtherBytes(t *testing.T) {
+	base := t.TempDir()
+	final := filepath.Join(base, "final")
+	for i, c := range []struct {
+		body string
+		want bool
+	}{{"x", true}, {"x", true}, {"y", false}} {
+		tree := filepath.Join(base, "tree"+strconv.Itoa(i))
+		write(t, filepath.Join(tree, "f"), c.body)
+		if got := publishArtifacts(tree, final); got != c.want {
+			t.Fatalf("delivery %d (%s): published %v, want %v", i, c.body, got, c.want)
+		}
 	}
 }

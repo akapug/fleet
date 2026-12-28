@@ -17,9 +17,11 @@ moves to holds the session's tokens, else at the session's next turn end or comp
 is changed by help.";
 
 const SUFFIX_KEY: &str = "seat.model_window_suffix";
-const WIDE_KEY: &str = "seat.model_window_wide";
-const BASE_KEY: &str = "seat.model_window_base";
-const TTL_KEY: &str = "seat.model_probe_ttl_s";
+/// Context window token count for wide-window (`[1m]`) models.
+const MODEL_WINDOW_WIDE: i64 = 1_000_000;
+/// Context window token count for standard-window models.
+const MODEL_WINDOW_BASE: i64 = 200_000;
+const MODEL_PROBE_TTL_S: f64 = 3600.0;
 pub(super) const TIERS_KEY: &str = "seat.model_tiers";
 pub(super) const TIER_MODELS_KEY: &str = "seat.model_tier_models";
 const WINDOWS_KEY: &str = "seat.model_windows";
@@ -71,9 +73,9 @@ impl Knobs {
         Ok(Knobs {
             // `str(home.setting(SUFFIX_KEY) or "")`: a null suffix is empty, an absent one the shipped `[1m]`.
             suffix: match s.get(SUFFIX_KEY) { Some(Value::String(v)) => v.clone(), Some(_) => String::new(), None => "[1m]".into() },
-            wide: int(WIDE_KEY, 1_000_000),
-            base: int(BASE_KEY, 200_000),
-            ttl_s: num(TTL_KEY, 3600.0),
+            wide: MODEL_WINDOW_WIDE,
+            base: MODEL_WINDOW_BASE,
+            ttl_s: MODEL_PROBE_TTL_S,
             tiers: words(TIERS_KEY, &["haiku", "sonnet", "opus", "fable"]),
             tier_models: words(TIER_MODELS_KEY, &["haiku=claude-haiku-5-5", "sonnet=claude-sonnet-5-5", "opus=claude-opus-5-5", "fable=claude-fable-5-2"]),
             windows: words(WINDOWS_KEY, &["devin/swe-2-flash=262000", "devin/deepseek-v4-1-flash-1017-high=1050000", "deepseek-v4.1-flash-free=1000000"]),

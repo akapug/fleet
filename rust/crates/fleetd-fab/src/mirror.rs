@@ -24,15 +24,20 @@ pub struct MirrorConfig {
     pub root: PathBuf,
     pub probe_ledger: PathBuf,
     pub read_branches: Vec<String>,
-    pub lane_prefix: String,
-    pub stale_s: u64,
     pub git_timeout_s: u64,
     pub refresh_timeout_s: u64,
     pub low_speed_limit_bytes: u64,
     pub low_speed_time_s: u64,
-    pub ref_max_age_days: u64,
-    pub ship_grace_min: u64,
 }
+
+/// The only refs a push into a store mirror may write; main and the origin's own refs come from the origin alone.
+const LANE_PREFIX: &str = "refs/heads/lane/";
+/// Half an hour after its last refresh a mirror may answer about a trunk that has moved on, so fab src asks for a refresh.
+const STALE_S: u64 = 1800;
+/// Fifteen minutes for the network calls that make a new mirror: the first fetch copies the whole history.
+const GIT_TIMEOUT_S: u64 = 900;
+/// Seven days a ref neither origin nor the record owns stays after its last ship; a push under way is never near it.
+const REF_MAX_AGE_S: f64 = 7.0 * 86_400.0;
 
 impl MirrorConfig {
     pub fn for_state_dir(state_dir: &Path) -> Self {
@@ -40,14 +45,10 @@ impl MirrorConfig {
             root: state_dir.join("store"),
             probe_ledger: state_dir.join("store-src-probe.jsonl"),
             read_branches: vec!["main".into()],
-            lane_prefix: "refs/heads/lane/".into(),
-            stale_s: 1800,
-            git_timeout_s: 900,
+            git_timeout_s: GIT_TIMEOUT_S,
             refresh_timeout_s: 120,
             low_speed_limit_bytes: 1000,
             low_speed_time_s: 60,
-            ref_max_age_days: 7,
-            ship_grace_min: 60,
         }
     }
 
@@ -81,19 +82,16 @@ impl MirrorConfig {
             fleetd_infra::fabhome::absolute(&replaced, home.as_deref(), cwd.as_deref())
         };
         if let Some(v) = obj.get("fab.store.root").and_then(Value::as_str) { cfg.root = expand(v); }
-        if let Some(v) = obj.get("fab.store.probe_ledger").and_then(Value::as_str) { cfg.probe_ledger = expand(v); }
-        if let Some(v) = obj.get("fab.store.lane_prefix").and_then(Value::as_str) { cfg.lane_prefix = v.to_string(); }
-        if let Some(arr) = obj.get("fab.store.read_branches").and_then(Value::as_array) {
-            let words: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
-            if !words.is_empty() { cfg.read_branches = words; }
+        if let Some(raw) = obj.get("fab.store.read_branches") {
+            let resolved = fleetd_infra::settings_keyed::resolve_delta(&cfg.read_branches, raw)
+                .or_else(|| raw.as_array().map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect()));
+            if let Some(words) = resolved.filter(|w| !w.is_empty()) {
+                cfg.read_branches = words;
+            }
         }
-        if let Some(v) = obj.get("fab.store.stale_s").and_then(Value::as_u64) { cfg.stale_s = v; }
-        if let Some(v) = obj.get("fab.store.git_timeout_s").and_then(Value::as_u64) { cfg.git_timeout_s = v; }
         if let Some(v) = obj.get("fab.store.refresh_timeout_s").and_then(Value::as_u64) { cfg.refresh_timeout_s = v; }
         if let Some(v) = obj.get("fab.store.low_speed_limit_bytes").and_then(Value::as_u64) { cfg.low_speed_limit_bytes = v; }
         if let Some(v) = obj.get("fab.store.low_speed_time_s").and_then(Value::as_u64) { cfg.low_speed_time_s = v; }
-        if let Some(v) = obj.get("fab.store.ref_max_age_days").and_then(Value::as_u64) { cfg.ref_max_age_days = v; }
-        if let Some(v) = obj.get("fab.store.ship_grace_min").and_then(Value::as_u64) { cfg.ship_grace_min = v; }
         Ok(cfg)
     }
 }
@@ -849,9 +847,9 @@ fn run_src(cfg: &MirrorConfig, argv: &[String], now: Option<f64>, cwd: Option<&P
     let at = read_record(&where_m.path).get("refreshed").and_then(Value::as_f64);
     let ts = now.unwrap_or_else(fleetd_infra::time::now_epoch);
     let age = at.map(|t| ts - t);
-    if age.is_none_or(|a| a > cfg.stale_s as f64) {
+    if age.is_none_or(|a| a > STALE_S as f64) {
         let age_s = age.map(|a| format!("{}s ago", a as i64)).unwrap_or_else(|| "never".into());
-        return SrcResult::fail(1, verb.clone(), Some(where_m.name), format!("fab src: the store mirror {} is stale (last refreshed {age_s}, fab.store.stale_s {}s); refresh it: {}", where_m.path.display(), cfg.stale_s, where_m.ensure));
+        return SrcResult::fail(1, verb.clone(), Some(where_m.name), format!("fab src: the store mirror {} is stale (last refreshed {age_s}, over {STALE_S} s); refresh it: {}", where_m.path.display(), where_m.ensure));
     }
     let check_names: Vec<String> = verify.iter().map(|v| if v.contains(':') { v.clone() } else { format!("{v}^{{commit}}") }).collect();
     let lost = missing_refs(&where_m.path, &check_names);
@@ -947,7 +945,7 @@ impl NetBudget {
     }
 
     fn for_ensure(cfg: &MirrorConfig, made: bool) -> Self {
-        let (key, secs) = if made { ("fab.store.git_timeout_s", cfg.git_timeout_s) } else { ("fab.store.refresh_timeout_s", cfg.refresh_timeout_s) };
+        let (key, secs) = if made { ("a new mirror's bound", cfg.git_timeout_s) } else { ("fab.store.refresh_timeout_s", cfg.refresh_timeout_s) };
         Self {
             key,
             timeout: fleetd_infra::time::safe_duration_secs(secs.max(1) as f64),
@@ -975,11 +973,6 @@ fn write_record(path: &Path, rec: &Map<String, Value>) -> Result<(), String> {
     text.push('\n');
     replace_atomic(&path.join(RECORD), text.as_bytes(), ReplaceOptions { mode: 0o644 })
         .map_err(|e| format!("writing {}: {e}", path.join(RECORD).display()))
-}
-
-fn is_valid_ref_prefix(prefix: &str) -> bool {
-    let Some(body) = prefix.strip_prefix("refs/").and_then(|s| s.strip_suffix('/')) else { return false };
-    !body.is_empty() && body.split('/').all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
 }
 
 fn mirror_hook_text(shown: &Path, prefix: &str) -> String {
@@ -1056,14 +1049,11 @@ fn ship_times(path: &Path, local: &BTreeMap<String, String>) -> BTreeMap<String,
     times
 }
 
-fn aged_refs(cfg: &MirrorConfig, path: &Path, covered: &BTreeMap<String, String>, remote: &BTreeMap<String, String>, local: &BTreeMap<String, String>, now: f64) -> Vec<String> {
-    if cfg.ref_max_age_days == 0 { return Vec::new(); }
-    let grace_s = cfg.ship_grace_min.saturating_mul(60) as f64;
-    let max_age_s = cfg.ref_max_age_days.saturating_mul(86_400) as f64;
+fn aged_refs(path: &Path, covered: &BTreeMap<String, String>, remote: &BTreeMap<String, String>, local: &BTreeMap<String, String>, now: f64) -> Vec<String> {
     let times = ship_times(path, local);
     local.keys()
         .filter(|r| !remote.contains_key(*r) && !covered.contains_key(*r))
-        .filter(|r| times.get(*r).is_some_and(|&s| { let age = now - s as f64; age >= grace_s && age >= max_age_s }))
+        .filter(|r| times.get(*r).is_some_and(|&s| now - s as f64 >= REF_MAX_AGE_S))
         .cloned()
         .collect()
 }
@@ -1075,7 +1065,7 @@ fn read_origin_head(path: &Path, budget: &NetBudget) -> Result<String, RefreshEr
     Ok(head)
 }
 
-fn refresh_core(path: &Path, url: &str, budget: &NetBudget, config_writes: usize, ensure_ctx: Option<(&MirrorConfig, f64, Option<&Path>)>) -> Result<RefreshOutcome, RefreshError> {
+fn refresh_core(path: &Path, url: &str, budget: &NetBudget, config_writes: usize, ensure_ctx: Option<(f64, Option<&Path>)>) -> Result<RefreshOutcome, RefreshError> {
     let mut stats = RefreshStats { config_writes, ..RefreshStats::default() };
     let (remote, head, mut need_fetch, remote_complete) = match budget.net(path, &["ls-remote", "--symref", "origin", "HEAD", "refs/heads/*", "refs/tags/*"]) {
         Ok((lrc, lout, lerr)) => {
@@ -1107,7 +1097,7 @@ fn refresh_core(path: &Path, url: &str, budget: &NetBudget, config_writes: usize
         if hrc != 0 { return Err(RefreshError { why: format!("setting origin HEAD failed: {}", herr.trim()), unreachable: false }); }
         stats.head_written = true;
     }
-    let Some((cfg, ts, repo)) = ensure_ctx else {
+    let Some((ts, repo)) = ensure_ctx else {
         return Ok(RefreshOutcome { stats, refs: 0, origin: remote.len(), pruned: 0 });
     };
     let mut local = refs_of(path).map_err(|why| RefreshError { why, unreachable: false })?;
@@ -1117,7 +1107,7 @@ fn refresh_core(path: &Path, url: &str, budget: &NetBudget, config_writes: usize
         .unwrap_or_default();
     let (gone, aged) = if remote_complete {
         let gone: Vec<String> = before.iter().filter(|(r, sha)| !remote.contains_key(*r) && local.get(*r) == Some(*sha)).map(|(r, _)| r.clone()).collect();
-        (gone, aged_refs(cfg, path, &before, &remote, &local, ts))
+        (gone, aged_refs(path, &before, &remote, &local, ts))
     } else {
         (Vec::new(), Vec::new())
     };
@@ -1147,9 +1137,6 @@ pub fn refresh_mirror(path: &Path, url: &str) -> Result<RefreshStats, String> {
 }
 
 fn ensure_at(cfg: &MirrorConfig, where_m: &ResolvedMirror, now: Option<f64>) -> (i32, Vec<String>, bool) {
-    if !is_valid_ref_prefix(&cfg.lane_prefix) {
-        return (1, vec![format!("fab mirror: fab.store.lane_prefix {:?} is not a ref prefix like refs/heads/lane/", cfg.lane_prefix)], false);
-    }
     if where_m.url.is_empty() {
         return (1, vec![format!("fab mirror: {} records no origin url; recreate it from a checkout: fab mirror ensure --repo PATH", where_m.path.display())], false);
     }
@@ -1179,9 +1166,9 @@ fn ensure_at(cfg: &MirrorConfig, where_m: &ResolvedMirror, now: Option<f64>) -> 
     };
     let ts = now.unwrap_or_else(fleetd_infra::time::now_epoch);
     let budget = NetBudget::for_ensure(cfg, made);
-    let outcome = configure_mirror(&work, &where_m.url, path, Some(&cfg.lane_prefix))
+    let outcome = configure_mirror(&work, &where_m.url, path, Some(LANE_PREFIX))
         .map_err(|why| RefreshError { why, unreachable: false })
-        .and_then(|cw| refresh_core(&work, &where_m.url, &budget, cw, Some((cfg, ts, where_m.repo.as_deref()))));
+        .and_then(|cw| refresh_core(&work, &where_m.url, &budget, cw, Some((ts, where_m.repo.as_deref()))));
     let out = match outcome {
         Ok(o) => o,
         Err(err) => {
@@ -1282,7 +1269,7 @@ pub fn cmd_mirror(cfg: &MirrorConfig, argv: &[String], now: Option<f64>, cwd: Op
 }
 
 #[cfg(test)]
-mod hang_timeout_cure_teeth {
+pub(crate) mod hang_timeout_cure_teeth {
     use super::*;
     use crate::wire::verify_ssh_signature_with;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1290,10 +1277,10 @@ mod hang_timeout_cure_teeth {
     use std::thread;
     use std::time::Duration;
 
-    pub(super) struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        pub(super) fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             static SEQ: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "fleetd-fab-hang-{tag}-{}-{}",
@@ -1305,7 +1292,7 @@ mod hang_timeout_cure_teeth {
             Self(dir)
         }
 
-        pub(super) fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -1867,6 +1854,22 @@ mod mirror_completeness_cure_teeth {
             "overflowed for-each-ref must report refs=null (UNKNOWN), got: {over_desc}"
         );
         assert_eq!(over_desc["refs_status"], json!("UNKNOWN"), "overflowed describe must flag UNKNOWN: {over_desc}");
+    }
+
+    #[test]
+    fn mirror_config_resolves_read_branches_delta() {
+        let root = std::env::temp_dir().join(format!("mirror-delta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            json!({"fab.store.read_branches": {"add": ["develop"], "drop": ["master"]}}).to_string(),
+        ).unwrap();
+        let cfg = MirrorConfig::from_fab_home_or(Some(root.clone()), &global).expect("from_fab_home_or");
+        assert!(cfg.read_branches.iter().any(|b| b == "main") && cfg.read_branches.iter().any(|b| b == "develop"), "read_branches: {:?}", cfg.read_branches);
+        assert!(!cfg.read_branches.iter().any(|b| b == "master"), "dropped branch must be omitted: {:?}", cfg.read_branches);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }

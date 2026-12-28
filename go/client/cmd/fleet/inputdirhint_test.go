@@ -23,6 +23,7 @@ func TestInputDirFilledInByTheCallersShellIsSaid(t *testing.T) {
 		{"", []string{"test", "--input=" + script, "--", "python3", "/measure.py"}, true},
 		{"/jobs/a/in", []string{"test", "--input", dir, "--", "python3", "/jobs/a/in/measure.py"}, true},
 		{"", []string{"test", "--input", dir, "--", "sh", "-c", "python3 $FAB_INPUT_DIR/measure.py"}, false},
+		{"", []string{"test", "--input", dir, "--", "bash", "-c", `python3 "$FAB_INPUT_DIR"/measure.py`}, false},
 		{"", []string{"test", "--input", dir, "--", "/usr/bin/env", "true"}, false},
 		{"", []string{"test", "--", "python3", "/measure.py"}, false},
 	} {

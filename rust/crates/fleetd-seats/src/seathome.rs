@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Seconds one home's reading is served before it is read again.
-pub const TTL_KEY: &str = "seats.home_reading_ttl_s";
 const TTL_DEFAULT_S: u64 = 300;
 /// How many of those seconds a `git status` answer is good for while the home's HEAD and index stand still. A plain
 /// edit moves neither, so its dirt is told at most this late: an hour.
@@ -168,26 +167,15 @@ fn cached(path: &Path, ttl: Duration) -> Checkout {
 }
 
 /// The home of `seat`, its record's `worktree`. A seat on another node is unknown: its path is not this box's.
-pub fn home_of(global_dir: Option<&Path>, seat: &str, record: &Map<String, Value>) -> Home {
+pub fn home_of(_global_dir: Option<&Path>, seat: &str, record: &Map<String, Value>) -> Home {
     let Some(path) = record.get("worktree").and_then(Value::as_str).filter(|p| !p.is_empty()) else {
         return Home::unread("its record names no home folder");
     };
     if crate::duty::is_remote_node(record) {
         return Home::unread("its home is on another node");
     }
-    let settings = global_dir.and_then(|g| crate::duty::read_settings_cached(g).ok());
-    let ttl = settings
-        .as_deref()
-        .and_then(|s| s.get(TTL_KEY))
-        .and_then(Value::as_u64)
-        .unwrap_or(TTL_DEFAULT_S);
-    let got = cached(Path::new(path), Duration::from_secs(ttl));
-    let template = settings
-        .as_deref()
-        .and_then(|s| s.get(crate::seattree::BRANCH_KEY))
-        .and_then(Value::as_str)
-        .unwrap_or(crate::seattree::BRANCH_DEFAULT);
-    let own = template.replace("{seat}", seat).replace("{repo}", &got.repo);
+    let got = cached(Path::new(path), Duration::from_secs(TTL_DEFAULT_S));
+    let own = crate::seattree::BRANCH_DEFAULT.replace("{seat}", seat).replace("{repo}", &got.repo);
     let lane = got.branch.map(|b| b.filter(|b| b != "main" && b != "master" && *b != own).unwrap_or_default());
     Home { behind: got.behind, lane, dirty: got.dirty, why: got.why }
 }

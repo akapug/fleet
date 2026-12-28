@@ -9,8 +9,8 @@ use fleetd_store::settings::{
     products_write::{RevertOpts, SetOpts, WriteResult}, val,
 };
 use fleetd_store::store_model::{
-    act_route, host_generic_words, load_all_rows, routes as entry_routes, Generic, StoreEntry,
-    STATUS_LIVE, STATUS_PROVISIONAL,
+    act_route, cells as entry_prompt_cells, host_generic_words, load_all_rows,
+    routes as entry_routes, Generic, StoreEntry, STATUS_LIVE, STATUS_PROVISIONAL,
 };
 #[cfg(test)]
 use fleetd_store::store_model::StoreRoot;
@@ -48,8 +48,34 @@ fn entry_keywords(e: &StoreEntry) -> Vec<String> {
     e.keywords.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect()
 }
 
+fn is_prompt_keyword(k: &str) -> bool {
+    let l = k.trim().to_ascii_lowercase();
+    !l.is_empty() && !l.starts_with("route:") && !l.starts_with("notice:") && !l.starts_with("answer:")
+}
+
+fn is_owner_entry(state_root: &Path, e: &StoreEntry) -> bool {
+    let src = e.source().trim();
+    !e.owner_said.trim().is_empty()
+        || fleetd_store::warrant_names_owner(state_root, src)
+        || src.eq_ignore_ascii_case("human")
+}
+
+fn is_pinned(e: &StoreEntry) -> bool {
+    e.load_class == "always" || e.pin
+}
+
+/// The texts that must go on reaching the rule: what helped, and the `--fires` its add replayed. A case that is an act (JSON) is
+/// reached by a route, never by a word, so it is no witness for one.
+fn casebook_helped_fires(casebook: &Value, rule: &str) -> Vec<String> {
+    let book = casebook.get(rule);
+    let mut given = str_list(book.and_then(|b| b.get("given")).and_then(|g| g.get("fires")));
+    given.retain(|c| !c.trim_start().starts_with('{'));
+    dedup_strings(&[str_list(book.and_then(|b| b.get("helped_fires"))), given])
+}
+
 pub(crate) struct StoreSnap {
     pub(crate) entries: Vec<StoreEntry>,
+    state_root: PathBuf,
     by_key: HashMap<String, usize>,
     digests: Vec<Option<String>>,
     generic: Generic,
@@ -80,9 +106,9 @@ impl StoreSnap {
         let generic = Generic::new(&host_generic_words(&cfg.global));
         let census = Census::load(&cfg.global);
         let rm = rank_multi(&cfg.global);
-        let cap = cfg.usize("calibrate.replay_cap", 8).max(1);
+        let cap = REPLAY_CAP;
         let lane = Lane::new(&entries, None, &generic, now);
-        Some(Self { entries, by_key, digests, generic, census, rank_multi: rm, cap, now, lane })
+        Some(Self { entries, state_root: cfg.global.clone(), by_key, digests, generic, census, rank_multi: rm, cap, now, lane })
     }
 
     fn entry_by_ident(&self, ident: &str) -> Option<(usize, &StoreEntry)> { self.by_key.get(ident).map(|&i| (i, &self.entries[i])) }
@@ -102,6 +128,17 @@ impl StoreSnap {
         } else {
             self.lane.resolve(text, &self.census, self.rank_multi, self.cap).into_iter().map(|(e, _)| (e.clone(), self.lane.matched(e, &low))).collect()
         }
+    }
+
+    fn reaches_by_keywords(&self, text: &str, e: &StoreEntry, entries: &[StoreEntry]) -> bool {
+        let kw_cells: HashSet<String> = entry_prompt_cells(&e.keywords).into_iter().collect();
+        if kw_cells.is_empty() { return false; }
+        let generic_words = self.generic.of(e.entry_type == "heuristic");
+        self.resolve(text, Some(entries)).into_iter().any(|(h, matched)| {
+            h.id == e.id
+                && h.entry_type == e.entry_type
+                && matched.iter().any(|m| kw_cells.contains(m) && !generic_words.contains(m))
+        })
     }
 
     fn census_frac(&self, word: &str) -> f64 {
@@ -129,9 +166,28 @@ fn regex_escape(s: &str) -> String {
     out
 }
 
-fn is_protection(cfg: &Cfg, rule: &str, text: &str) -> bool {
+/// Maximum replay cases kept per rule in rehearsal and verification.
+const REPLAY_CAP: usize = 8;
+/// Minimum judged firings before proposing narrowing, softening, or strengthening a rule.
+const MIN_FIRES: usize = 5;
+/// Maximum helped share allowed when proposing to narrow a common keyword.
+const NARROW_MAX_HELPED_SHARE: f64 = 0.1;
+/// Minimum prompt-census document frequency for a keyword to count as common.
+const COMMON_WORD_SHARE: f64 = 0.04;
+/// Minimum legitimate-override share before proposing to soften a rule.
+const SOFTEN_MIN_OVERRIDDEN_SHARE: f64 = 0.5;
+/// Minimum ignored share before proposing to strengthen a rule.
+const STRONGER_MIN_IGNORED_SHARE: f64 = 0.6;
+/// Minimum harmful-miss labels before proposing to strengthen a rule.
+const STRONGER_MIN_MISSES: usize = 3;
+/// Minimum act share across precursor calls before proposing an act route.
+const ROUTE_MIN_SHARE: f64 = 0.5;
+/// Maximum candidate common keywords tried per narrowing proposal.
+const NARROW_CANDIDATES: usize = 3;
+
+fn is_protection(_cfg: &Cfg, rule: &str, text: &str) -> bool {
     let low = format!("{rule} {text}").to_lowercase();
-    cfg.words("calibrate.protection_words", &DEFAULT_PROTECTION_WORDS).iter()
+    DEFAULT_PROTECTION_WORDS.iter()
         .any(|p| py_regex(&format!(r"\b{}\b", regex_escape(p))).is_ok_and(|re| re.is_match(&low)))
 }
 
@@ -160,8 +216,8 @@ fn cases_of<'a>(rows: impl Iterator<Item = &'a Value>) -> Vec<String> {
     out
 }
 
-fn act_route_pick(cfg: &Cfg, acts_rows: &[Vec<String>], text: &str, min_share: f64, min_n: usize) -> Option<(String, usize, usize)> {
-    let skip: HashSet<String> = cfg.words("calibrate.route_skip_acts", &DEFAULT_ROUTE_SKIP_ACTS).into_iter().collect();
+fn act_route_pick(_cfg: &Cfg, acts_rows: &[Vec<String>], text: &str, min_share: f64, min_n: usize) -> Option<(String, usize, usize)> {
+    let skip: HashSet<&str> = DEFAULT_ROUTE_SKIP_ACTS.iter().copied().collect();
     let total = acts_rows.len();
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for acts in acts_rows {
@@ -241,18 +297,19 @@ fn with_base(base: &Map<String, Value>, extra: Value) -> Value {
 }
 
 pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_override: Option<&HashSet<String>>) -> Vec<Value> {
-    let min_fires = cfg.usize("calibrate.min_fires", 5).max(1);
-    let narrow_max = cfg.f64("calibrate.narrow_max_helped_share", 0.1);
-    let common = cfg.f64("calibrate.common_word_share", 0.04);
-    let soften_min = cfg.f64("calibrate.soften_min_overridden_share", 0.5);
-    let stronger_min = cfg.f64("calibrate.stronger_min_ignored_share", 0.6);
-    let stronger_misses = cfg.usize("calibrate.stronger_min_misses", 3).max(1);
-    let route_share = cfg.f64("calibrate.route_min_share", 0.5);
-    let narrow_cands = cfg.usize("calibrate.narrow_candidates", 3).max(1);
+    let min_fires = MIN_FIRES;
+    let narrow_max = NARROW_MAX_HELPED_SHARE;
+    let common = COMMON_WORD_SHARE;
+    let soften_min = SOFTEN_MIN_OVERRIDDEN_SHARE;
+    let stronger_min = STRONGER_MIN_IGNORED_SHARE;
+    let stronger_misses = STRONGER_MIN_MISSES;
+    let route_share = ROUTE_MIN_SHARE;
+    let narrow_cands = NARROW_CANDIDATES;
     let owned_door;
     let door = match door_override { Some(d) => d, None => { owned_door = door_rules(cfg).1; &owned_door } };
     let frac = |w: &str| snap.map_or(0.0, |s| s.census_frac(w));
     let mut out = Vec::new();
+    let casebook = read_json_or(&cfg.state_path("casebook.json"), json!({}));
 
     for t in tally(rows) {
         let judged = t.n.saturating_sub(count_lbl(&t, "unknown") + count_lbl(&t, "harmful-miss"));
@@ -263,21 +320,22 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
         let ident = t.rule.strip_prefix("store:");
         let entry = ident.and_then(|id| snap.and_then(|s| s.entry_by_ident(id)).map(|(_, e)| e));
 
-        if ident.is_some() && entry.is_some() && !entry.as_ref().is_some_and(|e| !e.owner_said.trim().is_empty()) {
+        if ident.is_some() && entry.is_some() && !entry.as_ref().is_some_and(|e| is_owner_entry(&cfg.global, e)) {
             if let (Some(ident), Some(e)) = (ident, entry) {
                 let (kws, rtext, declared) = (entry_keywords(e), rule_text(ident, e), entry_routes(&e.keywords));
+                let prompt_kws: Vec<String> = kws.iter().filter(|k| is_prompt_keyword(k)).cloned().collect();
                 let misses: Vec<&Value> = t.rows.iter().filter(|r| jstr(r, "label") == "harmful-miss").collect();
                 let fires = cases_of(t.rows.iter().filter(|r| jstr(r, "label") == "helped"));
                 let fires8: Vec<String> = fires.iter().take(8).cloned().collect();
 
-                if judged >= min_fires && (helped as f64) <= narrow_max * (judged as f64) && kws.len() >= 2 {
+                if judged >= min_fires && (helped as f64) <= narrow_max * (judged as f64) && !prompt_kws.is_empty() {
                     let mut ccnt: HashMap<String, usize> = HashMap::new();
                     for r in t.rows.iter().filter(|r| jstr(r, "label") == "ignored") {
                         for w in r.get("cell").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<HashSet<_>>() {
                             *ccnt.entry(w.to_string()).or_insert(0) += 1;
                         }
                     }
-                    let mut pick: Vec<(usize, String)> = ccnt.into_iter().filter(|(w, _)| kws.contains(w) && !w.contains(' ') && frac(w) >= common).map(|(w, n)| (n, w)).collect();
+                    let mut pick: Vec<(usize, String)> = ccnt.into_iter().filter(|(w, _)| prompt_kws.contains(w) && !w.contains(' ') && frac(w) >= common).map(|(w, n)| (n, w)).collect();
                     pick.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
                     pick.truncate(narrow_cands);
                     let exs: Vec<String> = t.rows.iter().filter(|r| matches!(jstr(r, "label"), "helped" | "harmful-miss"))
@@ -289,7 +347,7 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
                             && r.get("cell").and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| x.as_str() == Some(word.as_str())))))
                             .into_iter().take(8).collect();
                         let why = format!("{ignored} of {judged} judged firings ignored, {n} through the common word '{word}' (in {:.0}% of turns)", 100.0 * frac(&word));
-                        for ph in &phs {
+                        for ph in phs.iter().filter(|ph| is_prompt_keyword(ph)) {
                             variants.push(json!({
                                 "word": word, "phrase": ph, "quiet": q8, "reach": [ph],
                                 "tweak": ["keywords", ident, "--remove", word, "--add", ph],
@@ -297,14 +355,19 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
                                 "why": format!("{why}; swapped for the rarer phrase '{ph}' its own cases hold")
                             }));
                         }
-                        variants.push(json!({ "word": word, "quiet": q8, "reach": [], "tweak": ["keywords", ident, "--remove", word], "inverse": ["keywords", ident, "--add", word], "why": why }));
+                        if prompt_kws.iter().filter(|k| !k.eq_ignore_ascii_case(&word)).count() >= 1 {
+                            variants.push(json!({ "word": word, "quiet": q8, "reach": [], "tweak": ["keywords", ident, "--remove", word], "inverse": ["keywords", ident, "--add", word], "why": why }));
+                        }
                     }
                     if !variants.is_empty() {
                         let first = variants.remove(0);
                         let fw = jstr(&first, "word").to_string();
                         let mut m = base.clone();
                         m.insert("kind".into(), json!("narrower")); m.insert("fires".into(), json!(fires8));
-                        m.insert("applies".into(), json!(true)); m.insert("alternatives".into(), Value::Array(variants));
+                        // With no real helped fire case to keep, or pinned, it is a draft: offering it would only spend
+                        // the rehearsals the other tweaks need, to be refused by `replay_plan`.
+                        let kept = !fires8.is_empty() || !casebook_helped_fires(&casebook, &t.rule).is_empty();
+                        m.insert("applies".into(), json!(kept && !is_pinned(e))); m.insert("alternatives".into(), Value::Array(variants));
                         m.insert("score".into(), json!((ignored as f64) * (1.0 + frac(&fw))));
                         if let Value::Object(fo) = first { for (k, v) in fo { m.insert(k, v); } }
                         out.push(Value::Object(m));
@@ -332,7 +395,6 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
                 }
 
                 if !misses.is_empty() {
-                    let mfires: Vec<String> = cases_of(misses.iter().copied()).into_iter().take(8).collect();
                     let quiet: Vec<String> = cases_of(t.rows.iter().filter(|r| jstr(r, "label") == "ignored")).into_iter().take(8).collect();
                     let mut pwords: HashMap<String, usize> = HashMap::new();
                     for r in &misses {
@@ -350,7 +412,7 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
                         let reach: Vec<String> = vec![word.clone()];
                         out.push(with_base(&base, json!({
                             "kind": "earlier", "word": word, "tweak": ["keywords", ident, "--add", word],
-                            "inverse": ["keywords", ident, "--remove", word], "fires": mfires, "quiet": quiet,
+                            "inverse": ["keywords", ident, "--remove", word], "fires": fires8, "quiet": quiet,
                             "reach": reach,
                             "applies": true, "score": 2.0 * misses.len() as f64,
                             "why": format!("{} owner correction(s) matched it with no firing in the turns before; the act just before used '{word}', which its own text names", misses.len())
@@ -375,7 +437,7 @@ pub(crate) fn propose(cfg: &Cfg, rows: &[Value], snap: Option<&StoreSnap>, door_
                         })));
                     } else {
                         out.push(with_base(&base, json!({
-                            "kind": "earlier", "tweak": Value::Null, "inverse": Value::Null, "fires": mfires, "quiet": quiet,
+                            "kind": "earlier", "tweak": Value::Null, "inverse": Value::Null, "fires": fires8, "quiet": quiet,
                             "applies": false, "score": misses.len() as f64,
                             "why": format!("{} owner correction(s) matched it with no firing before; no precursor word or act its own text names (drafted, not written)", misses.len())
                         })));
@@ -498,17 +560,47 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
 
+fn apply_ops(e: &StoreEntry, remove: &[String], add: &[String]) -> (StoreEntry, Vec<String>) {
+    let drop_set: HashSet<String> = remove.iter().map(|k| k.to_lowercase()).collect();
+    let mut new: Vec<String> = entry_keywords(e).into_iter().filter(|k| !drop_set.contains(&k.to_lowercase())).collect();
+    let mut have: HashSet<String> = new.iter().map(|k| k.to_lowercase()).collect();
+    for k in add { if have.insert(k.to_lowercase()) { new.push(k.clone()); } }
+    let mut changed = e.clone();
+    changed.keywords = new.join(",");
+    (changed, new)
+}
+
 fn replay_plan(proposal: &Value, snap: &StoreSnap, casebook: &Value) -> Result<ReplayPlan, String> {
-    let (_, e) = target_entry(proposal, &snap.entries)?;
+    let (idx, e) = target_entry(proposal, &snap.entries)?;
     let (remove, add) = parse_ops(proposal.get("tweak").unwrap_or(&Value::Null))?;
     let reaches = |text: &str| snap.resolve(text, Some(&snap.entries)).iter().any(|(h, _)| h.id == e.id && h.entry_type == e.entry_type);
-    let book = casebook.get(jstr(proposal, "rule"));
-    let positive = dedup_strings(&[str_list(book.and_then(|b| b.get("fires"))), str_list(proposal.get("fires"))]);
+    let rule = jstr(proposal, "rule");
+    let book = casebook.get(rule);
+    let positive = dedup_strings(&[casebook_helped_fires(casebook, rule), str_list(proposal.get("fires"))]);
     let quiet = dedup_strings(&[str_list(book.and_then(|b| b.get("quiet"))), str_list(proposal.get("quiet"))]);
     let reach = dedup_strings(&[str_list(proposal.get("reach"))]);
+    // A removal owes a witness that the rule still fires where it should: with no recorded fire case there is none, and
+    // ignored firings alone would cut a rule's words with nothing to say it can still be reached (fleet/299).
+    if !remove.is_empty() && is_owner_entry(&snap.state_root, e) { return Err("replay refused: an owner entry is never narrowed".into()); }
+    if !remove.is_empty() && positive.is_empty() { return Err("replay refused: no recorded fire case the rule must keep".into()); }
+    if !remove.is_empty() && is_pinned(e) { return Err("replay refused: a pinned rule is never narrowed".into()); }
     let routes: Vec<String> = add.iter().filter(|c| route_cell(c).is_some()).cloned().collect();
     let words: Vec<String> = add.iter().filter(|c| route_cell(c).is_none()).cloned().collect();
-    if !remove.is_empty() && positive.iter().any(|c| !reaches(c)) { return Err("replay refused: positive baseline case does not reproduce".into()); }
+    if !remove.is_empty() {
+        let (changed, _) = apply_ops(e, &remove, &add);
+        if entry_prompt_cells(&changed.keywords).is_empty() {
+            return Err("replay refused: at least one prompt keyword must remain".into());
+        }
+        if positive.iter().any(|c| !snap.reaches_by_keywords(c, e, &snap.entries)) {
+            return Err("replay refused: positive baseline case does not reproduce".into());
+        }
+        let mut candidate = snap.entries.clone();
+        candidate[idx] = changed.clone();
+        let broken = positive.iter().filter(|c| !snap.reaches_by_keywords(c, &changed, &candidate)).count();
+        if broken > 0 {
+            return Err(format!("replay refused: {broken} positive/quiet case(s) break"));
+        }
+    }
     let silent: Vec<String> = quiet.iter().filter(|c| !reaches(c)).cloned().collect();
     let silence: Vec<String> = if !remove.is_empty() { quiet.iter().filter(|c| !silent.contains(c)).cloned().collect() } else { Vec::new() };
     let held: Vec<String> = positive.iter().filter(|c| reaches(c)).cloned().collect();
@@ -528,8 +620,16 @@ fn evaluate(proposal: &Value, entries: &[StoreEntry], snap: &StoreSnap, plan: &R
     if cur.entry_type != plan.entry.entry_type || cur.path != plan.entry.path {
         return (false, "replay refused: entry identity changed".into(), Vec::new());
     }
+    if !plan.remove.is_empty() && entry_prompt_cells(&cur.keywords).is_empty() {
+        return (false, "replay refused: at least one prompt keyword must remain".into(), Vec::new());
+    }
     let reaches = |text: &str| snap.resolve(text, Some(entries)).iter().any(|(h, _)| h.id == plan.entry.id && h.entry_type == plan.entry.entry_type);
-    let broken = plan.positive.iter().filter(|c| !reaches(c)).count() + plan.silent.iter().filter(|c| reaches(c)).count();
+    let broken_pos = if plan.remove.is_empty() {
+        plan.positive.iter().filter(|c| !reaches(c)).count()
+    } else {
+        plan.positive.iter().filter(|c| !snap.reaches_by_keywords(c, cur, entries)).count()
+    };
+    let broken = broken_pos + plan.silent.iter().filter(|c| reaches(c)).count();
     if broken > 0 { return (false, format!("replay refused: {broken} positive/quiet case(s) break"), Vec::new()); }
     let cured: Vec<String> = plan.silence.iter().filter(|c| !reaches(c)).cloned().collect();
     if (!plan.remove.is_empty() && cured.is_empty()) || (!plan.new_cases.is_empty() && !plan.new_cases.iter().any(|c| reaches(c))) {
@@ -549,13 +649,7 @@ fn evaluate(proposal: &Value, entries: &[StoreEntry], snap: &StoreSnap, plan: &R
 }
 
 fn changed_entry(e: &StoreEntry, plan: &ReplayPlan) -> (StoreEntry, Vec<String>) {
-    let drop_set: HashSet<String> = plan.remove.iter().map(|k| k.to_lowercase()).collect();
-    let mut new: Vec<String> = entry_keywords(e).into_iter().filter(|k| !drop_set.contains(&k.to_lowercase())).collect();
-    let mut have: HashSet<String> = new.iter().map(|k| k.to_lowercase()).collect();
-    for k in &plan.add { if have.insert(k.to_lowercase()) { new.push(k.clone()); } }
-    let mut changed = e.clone();
-    changed.keywords = new.join(",");
-    (changed, new)
+    apply_ops(e, &plan.remove, &plan.add)
 }
 
 fn rehearse_door(proposal: &Value, entries: &[StoreEntry], snap: &StoreSnap, doors: &(Vec<String>, HashSet<String>), casebook: &Value) -> (bool, String) {
@@ -573,9 +667,9 @@ fn rehearse_door(proposal: &Value, entries: &[StoreEntry], snap: &StoreSnap, doo
     if !doors.0.iter().any(|x| x == did) {
         return (false, "replay refused: not in the door.rules setting (a host's own door rule stays the host's)".into());
     }
-    let mut cases = dedup_strings(&[str_list(casebook.get(jstr(proposal, "rule")).and_then(|b| b.get("fires"))), str_list(proposal.get("fires"))]);
+    let mut cases = dedup_strings(&[casebook_helped_fires(casebook, jstr(proposal, "rule")), str_list(proposal.get("fires"))]);
     if cases.is_empty() {
-        let kws: Vec<String> = entry_keywords(e).into_iter().filter(|k| { let l = k.to_lowercase(); !l.starts_with("route:") && !l.starts_with("notice:") }).collect();
+        let kws: Vec<String> = entry_keywords(e).into_iter().filter(|k| is_prompt_keyword(k)).collect();
         let phr: Vec<String> = kws.iter().filter(|k| k.contains(' ')).take(4).cloned().collect();
         cases = if phr.is_empty() { kws.into_iter().take(2).collect() } else { phr };
     }
@@ -594,6 +688,9 @@ pub(crate) fn rehearse(proposal: &Value, snap: &StoreSnap, casebook: &Value, doo
         let (idx, e) = match target_entry(proposal, &snap.entries) { Ok(x) => x, Err(w) => return (false, w) };
         let (changed, new) = changed_entry(e, &plan);
         if new.is_empty() { return (false, "replay refused: canonical store forbids an empty keyword result".into()); }
+        if !plan.remove.is_empty() && entry_prompt_cells(&changed.keywords).is_empty() {
+            return (false, "replay refused: at least one prompt keyword must remain".into());
+        }
         candidate[idx] = changed;
         let (ok, detail, _) = evaluate(proposal, &candidate, snap, &plan);
         if !ok { return (false, detail); }
@@ -785,7 +882,7 @@ fn door_undo(cfg: &Cfg, rec: &Value) -> &'static str {
     // No list of this machine's own stood before: take ours away whole, so the culture's list is read again as it changes.
     if !d.get("override_before").and_then(Value::as_bool).unwrap_or(false) && compute_undo(&now_list) == before {
         let keys = vec!["door.rules".to_string()];
-        let _ = product.revert_keys(Some(&keys), false, "calibrate", &RevertOpts { because: &because, ..Default::default() }, &|_| Ok(()));
+        let _ = product.revert_keys(Some(&keys), false, "calibrate", &RevertOpts { because: &because, to_default: true, ..Default::default() }, &|_| Ok(()));
         return if door_read(cfg) == (before, false) { "undone" } else { "UNKNOWN" };
     }
     let rc = cas_set_door(cfg, &product, &because, compute_undo);
@@ -822,9 +919,9 @@ fn mutation_lock(cfg: &Cfg) -> Option<LockGuard> {
 pub(crate) fn apply<F>(cfg: &Cfg, proposals: &[Value], initial_snap: &StoreSnap, now: f64, limit: Option<usize>, doors_override: Option<&(Vec<String>, HashSet<String>)>, post: F) -> Vec<Value>
 where F: Fn(&Value) {
     let _lock = mutation_lock(cfg);
-    let limit = limit.unwrap_or_else(|| cfg.usize("calibrate.max_tweaks_per_run", 15));
+    let limit = limit.unwrap_or(super::MAX_TWEAKS_PER_RUN);
     let mut casebook = read_json_or(&cfg.state_path("casebook.json"), json!({}));
-    let (mut receipts, budget, mut rehearsals, mut touched) = (Vec::<Value>::new(), cfg.usize("calibrate.max_rehearsals_per_run", 45), 0usize, HashSet::<String>::new());
+    let (mut receipts, budget, mut rehearsals, mut touched) = (Vec::<Value>::new(), super::MAX_REHEARSALS_PER_RUN, 0usize, HashSet::<String>::new());
     let owned_doors;
     let doors = match doors_override { Some(d) => d, None => { owned_doors = door_rules(cfg); &owned_doors } };
     let mut owned_snap: Option<StoreSnap> = None;
@@ -919,8 +1016,8 @@ where F: Fn(&Value) {
         if let Some(sn) = next_snap { owned_snap = Some(sn); }
         if rec.get("status").and_then(Value::as_str) == Some("applied") {
             touched.insert(rule.clone());
-            if let Some(bo) = casebook.as_object_mut().and_then(|cb| cb.entry(rule.clone()).or_insert_with(|| json!({ "fires": [], "quiet": [] })).as_object_mut()) {
-                bo.insert("fires".into(), json!(dedup_strings(&[str_list(bo.get("fires")), str_list(chosen.get("fires")), str_list(chosen.get("reach"))])));
+            if let Some(bo) = casebook.as_object_mut().and_then(|cb| cb.entry(rule.clone()).or_insert_with(|| json!({ "helped_fires": [], "quiet": [] })).as_object_mut()) {
+                bo.insert("helped_fires".into(), json!(dedup_strings(&[str_list(bo.get("helped_fires")), str_list(chosen.get("fires"))])));
                 bo.insert("quiet".into(), json!(dedup_strings(&[str_list(bo.get("quiet")), str_list(rec.get("cured"))])));
             }
             let _ = write_json_atomic(&cfg.state_path("casebook.json"), &casebook);
@@ -1010,7 +1107,28 @@ mod steer_narrower_tests {
         df.insert("pacific".to_string(), 400_i64);
         let mut by_key = HashMap::new();
         by_key.insert(entry.id.clone(), 0usize);
-        StoreSnap { entries: vec![entry], by_key, digests: vec![None], generic: Generic::new(&[]), census: Census { turns: 10_000, df }, rank_multi: false, cap: 1, now: 0.0, lane: Lane::new(&[], None, &Generic::new(&[]), 0.0) }
+        StoreSnap { entries: vec![entry], state_root: dir.to_path_buf(), by_key, digests: vec![None], generic: Generic::new(&[]), census: Census { turns: 10_000, df }, rank_multi: false, cap: 1, now: 0.0, lane: Lane::new(&[], None, &Generic::new(&[]), 0.0) }
+    }
+
+    /// danger: lost-data: the loop cuts a rule's words by itself. A removal needs a case the rule keeps answering: with
+    /// none, or with one the removal would silence, nothing is cut (fleet/299).
+    #[test]
+    fn a_removal_needs_a_fire_case_and_silences_none() {
+        let dir = std::env::temp_dir().join(format!("fleetd-calibrate-keep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (cfg, snap) = (Cfg::new(dir.clone()), snap_of(&dir, false));
+        let said = |fires: &[&str]| {
+            let p = json!({ "rule": "store:times-in-pacific", "tweak": ["keywords", "times-in-pacific", "--remove", "pacific"],
+                "fires": fires, "quiet": ["a walk by the pacific"] });
+            rehearse(&p, &snap, &json!({}), &door_rules(&cfg))
+        };
+        let (ok, detail) = said(&["what zone is this"]);
+        assert!(ok, "control: a removal that keeps its fire case rehearses: {detail}");
+        let (ok, detail) = said(&["give it in pacific"]);
+        assert!(!ok && detail.contains("break"), "a removal that silences a fire case: {ok} {detail}");
+        let (ok, detail) = said(&[]);
+        assert!(!ok && detail.contains("no recorded fire case"), "a removal with no fire case: {ok} {detail}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// One `harmful-miss` firing of the rule below: its keyword `for now` matched the correction's
@@ -1036,7 +1154,7 @@ mod steer_narrower_tests {
         let entry = fleetd_store::store_model::parse_entry(&file, body, &root).unwrap();
         let mut by_key = HashMap::new();
         by_key.insert(entry.id.clone(), 0usize);
-        StoreSnap { entries: vec![entry], by_key, digests: vec![None], generic: Generic::new(&[]), census: Census { turns: 10_000, df: HashMap::new() }, rank_multi: false, cap: 1, now: 0.0, lane: Lane::new(&[], None, &Generic::new(&[]), 0.0) }
+        StoreSnap { entries: vec![entry], state_root: dir.to_path_buf(), by_key, digests: vec![None], generic: Generic::new(&[]), census: Census { turns: 10_000, df: HashMap::new() }, rank_multi: false, cap: 1, now: 0.0, lane: Lane::new(&[], None, &Generic::new(&[]), 0.0) }
     }
 
     /// danger: false-green: the write half tunes store rules by itself and another family reads before it lands.
@@ -1087,6 +1205,12 @@ mod steer_narrower_tests {
         let cfg = Cfg::new(dir.clone());
 
         let rows = tally_of(STEER, 8);
+        let bare = propose(&cfg, &rows, Some(&snap_of(&dir, false)), None);
+        assert!(!jbool(&bare[0], "applies"), "a narrowing with no fire case to keep was offered for a write");
+        fs::create_dir_all(cfg.state_dir()).unwrap();
+        fs::write(cfg.state_path("casebook.json"), r#"{"store:times-in-pacific":{"given":{"fires":["{\"tool_name\":\"Bash\"}"],"quiet":[]}}}"#).unwrap();
+        assert!(!jbool(&propose(&cfg, &rows, Some(&snap_of(&dir, false)), None)[0], "applies"), "an act case stood in for a text");
+        fs::write(cfg.state_path("casebook.json"), r#"{"store:times-in-pacific":{"given":{"fires":["what zone is this"],"quiet":[]}}}"#).unwrap();
         let reach = propose(&cfg, &rows, Some(&snap_of(&dir, false)), None);
         assert_eq!(reach.len(), 1, "a steer store rule did not reach the write branch");
         assert!(jbool(&reach[0], "applies"), "the branch reached it but offered nothing to write");
@@ -1193,5 +1317,115 @@ mod bound_retag_argv_tests {
         assert_eq!(answer["rc"], 0, "the bound retag/1 call was refused at the door: {answer}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod calibrate_4_invariants_tests {
+    use super::{super::WHISPER, *};
+    use std::{fs, sync::atomic::{AtomicU64, Ordering}};
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let dir = std::env::temp_dir().join(format!("cal-inv-{tag}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("priors")).unwrap();
+            fs::create_dir_all(dir.join(".state")).unwrap();
+            fs::write(dir.join(".state/prompt-census.json"), r#"{"turns":10000,"df":{"pacific":400}}"#).unwrap();
+            Self(dir)
+        }
+        fn prior(&self, name: &str, body: &str) { fs::write(self.0.join("priors").join(name), body).unwrap(); }
+    }
+    impl Drop for Tmp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+    fn rows(ignored: usize, helped: Option<&str>) -> Vec<Value> {
+        let mut r: Vec<Value> = (0..ignored).map(|_| json!({ "rule": "store:times-in-pacific", "force": WHISPER, "label": "ignored", "how": "INFERRED", "cell": ["pacific"] })).collect();
+        if let Some(h) = helped { r.push(json!({ "rule": "store:times-in-pacific", "force": WHISPER, "label": "helped", "how": "MEASURED", "cell": [h] })); }
+        r
+    }
+    fn narrow(fires: &[&str]) -> Value {
+        json!({ "rule": "store:times-in-pacific", "tweak": ["keywords", "times-in-pacific", "--remove", "pacific"], "fires": fires, "quiet": ["a walk by the pacific"] })
+    }
+
+    /// danger: refusal: entries whose `source` names the owner carry no `owner_said` and must never be narrowed.
+    #[test]
+    fn owner_source_entries_without_owner_said_are_never_narrowed() {
+        for (tag, src, allow) in [("owner", "OWNER VERBATIM: pacific", false), ("name", "Alice 2026-12-01: pacific", false), ("human", "human", false), ("agent", "agent-inferred", true)] {
+            let tmp = Tmp::new(tag);
+            fs::write(tmp.0.join("settings.json"), r#"{"store.owner_names":["Alice"]}"#).unwrap();
+            tmp.prior("prior-times.md", &format!("---\nid: times-in-pacific\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: pacific, zone\nsource: \"{src}\"\n---\nTimes are Pacific.\n"));
+            let (cfg, snap) = (Cfg::new(tmp.0.clone()), StoreSnap::load(&Cfg::new(tmp.0.clone()), 0.0).unwrap());
+            let doors = door_rules(&cfg);
+            let props = propose(&cfg, &rows(9, Some("what zone is this")), Some(&snap), Some(&doors.1));
+            let (ok, d) = rehearse(&narrow(&["what zone is this"]), &snap, &json!({}), &doors);
+            assert_eq!(props.iter().any(|p| jbool(p, "applies")), allow, "{tag}: propose={props:?}");
+            assert_eq!(ok, allow, "{tag}: rehearse={d}");
+        }
+    }
+
+    /// danger: refusal: legacy `casebook["fires"]`, `harmful-miss` cells, and synthetic `reach` words must never unlock narrowing.
+    #[test]
+    fn legacy_casebook_fires_and_earlier_miss_or_reach_do_not_unlock_removal() {
+        let tmp = Tmp::new("cb");
+        fs::write(tmp.0.join("settings.json"), r#"{"calibrate.door_rules_kinds":true}"#).unwrap();
+        tmp.prior("prior-times.md", "---\nid: times-in-pacific\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: pacific, zone, route:act.cmd.deploy\n---\nTimes are Pacific; check deploy.\n");
+        let cfg = Cfg::new(tmp.0.clone());
+        let (snap, doors) = (StoreSnap::load(&cfg, 0.0).unwrap(), door_rules(&cfg));
+        let legacy = json!({ "store:times-in-pacific": { "fires": ["what zone is this"], "quiet": [] } });
+        fs::create_dir_all(cfg.state_dir()).unwrap();
+        fs::write(cfg.state_path("casebook.json"), legacy.to_string()).unwrap();
+        let props = propose(&cfg, &rows(8, None), Some(&snap), Some(&doors.1));
+        assert!(props.iter().all(|p| !jbool(p, "applies")), "legacy casebook['fires'] unlocked propose: {props:?}");
+        let mut direct = narrow(&[]);
+        direct["reach"] = json!(["what zone is this"]);
+        assert!(!rehearse(&direct, &snap, &legacy, &doors).0, "legacy casebook['fires'] unlocked rehearse");
+        let miss = vec![json!({ "rule": "store:times-in-pacific", "force": WHISPER, "label": "harmful-miss", "how": "INFERRED", "cell": ["zone"], "precursor": ["check"], "precursor_act": "cmd.date" })];
+        let ep = propose(&cfg, &miss, Some(&snap), Some(&doors.1));
+        assert!(str_list(ep.iter().find(|p| jstr(p, "kind") == "earlier").unwrap().get("fires")).is_empty(), "earlier leaked miss cell: {ep:?}");
+        let _ = fs::remove_file(cfg.state_path("casebook.json"));
+        let dr = vec![json!({ "rule": "store:times-in-pacific", "kind": "stronger", "tweak": Value::Null, "inverse": Value::Null, "door": { "action": "add", "id": "times-in-pacific" }, "fires": [], "reach": ["what zone is this"], "quiet": [], "applies": true, "why": "t" })];
+        assert_eq!(jstr(&apply(&cfg, &dr, &snap, 0.0, None, Some(&doors), |_| {})[0], "status"), "applied");
+        assert!(!rehearse(&direct, &snap, &read_json_or(&cfg.state_path("casebook.json"), json!({})), &doors).0, "apply leaked reach into casebook");
+        let okp = propose(&cfg, &rows(9, Some("what zone is this")), Some(&snap), Some(&doors.1));
+        assert!(okp.iter().any(|p| jstr(p, "kind") == "narrower" && jbool(p, "applies")) && rehearse(&okp[0], &snap, &json!({}), &doors).0);
+    }
+
+    /// danger: refusal: removing the last real prompt keyword (leaving only declaring cells) or witnessing via `e.id`/`gate_probes` strips triggers.
+    #[test]
+    fn narrowing_must_keep_a_real_prompt_keyword_and_keyword_backed_fire_witness() {
+        let tmp_a = Tmp::new("decl");
+        tmp_a.prior("prior-times.md", "---\nid: times-in-pacific\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: pacific, route:act.fleet.land, notice:idle, answer:ASKED\n---\nTimes are Pacific.\n");
+        let cfg_a = Cfg::new(tmp_a.0.clone());
+        let (snap_a, doors_a) = (StoreSnap::load(&cfg_a, 0.0).unwrap(), door_rules(&cfg_a));
+        assert!(propose(&cfg_a, &rows(9, Some("times-in-pacific")), Some(&snap_a), Some(&doors_a.1)).iter().all(|p| jstr(p, "kind") != "narrower"));
+        assert!(!rehearse(&narrow(&["times-in-pacific"]), &snap_a, &json!({}), &doors_a).0);
+
+        let tmp_b = Tmp::new("gate");
+        tmp_b.prior("prior-donor.md", "---\nid: donor-rule\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: donorword\n---\nDonor.\n");
+        tmp_b.prior("prior-times.md", "---\nid: times-in-pacific\ntype: prior\nstatus: live\nconfidence: 0.90\nkeywords: pacific, zone\ngates: donor-rule\n---\nTimes are Pacific.\n");
+        let cfg_b = Cfg::new(tmp_b.0.clone());
+        let (snap_b, doors_b) = (StoreSnap::load(&cfg_b, 0.0).unwrap(), door_rules(&cfg_b));
+        for w in ["times-in-pacific", "pacific times-in-pacific", "donorword", "pacific donorword"] {
+            assert!(!rehearse(&narrow(&[w]), &snap_b, &json!({}), &doors_b).0, "witness `{w}` must not authorize removal");
+        }
+        assert!(rehearse(&narrow(&["what zone is this"]), &snap_b, &json!({}), &doors_b).0, "control keyword witness must hold");
+    }
+
+    /// danger: refusal: `e.pin = true` on a `jit` entry is pinned and must never be narrowed.
+    #[test]
+    fn pin_true_entry_counts_as_pinned_and_is_never_narrowed() {
+        for (tag, pin, allow) in [("pin-true", "true", false), ("pin-false", "false", true)] {
+            let tmp = Tmp::new(tag);
+            tmp.prior("prior-times.md", &format!("---\nid: times-in-pacific\ntype: prior\nstatus: live\nconfidence: 0.90\nload_class: jit\npin: {pin}\nkeywords: pacific, zone\n---\nTimes are Pacific.\n"));
+            let cfg = Cfg::new(tmp.0.clone());
+            let (snap, doors) = (StoreSnap::load(&cfg, 0.0).unwrap(), door_rules(&cfg));
+            let props = propose(&cfg, &rows(9, Some("what zone is this")), Some(&snap), Some(&doors.1));
+            let (ok, d) = rehearse(&narrow(&["what zone is this"]), &snap, &json!({}), &doors);
+            assert_eq!(props.iter().any(|p| jbool(p, "applies")), allow, "{tag}: propose={props:?}");
+            assert_eq!(ok, allow, "{tag}: rehearse={d}");
+            if !allow { assert!(d.contains("pinned"), "{tag}: expected pinned refusal, got {d}"); }
+        }
     }
 }

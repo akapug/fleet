@@ -175,10 +175,7 @@ impl Meter {
     // and no commit since changed. Retry missing evidence; never cache an error.
     fn origins(&self, census: &CensusReading, needs_branch: bool) -> Result<Landed, String> {
         let release = self.release.as_deref().ok_or("not an installed release")?;
-        let trunk = self
-            .settings
-            .text("keeper_lag.trunk_ref")
-            .ok_or("trunk ref unread")?;
+        let trunk = "refs/remotes/origin/main".to_owned();
         let timeout = self
             .settings
             .num("keeper_lag.git_timeout_s")
@@ -278,13 +275,13 @@ impl Meter {
                 return r;
             }
         };
-        let landing_bar = self.settings.num("bones.goal.ready_not_live_page_s");
+        let landing_bar = Some(7200.0);
         if let Some(sample) = sample {
             for family in &sample.families {
                 family.observe(&mut r, &dates, now, landing_bar);
             }
         }
-        let receipt_bar = self.settings.num("defaultoff.met_not_on_page_s");
+        let receipt_bar = Some(7200.0);
         let limits = receipt_limits(&self.settings);
         let mut receipts = BTreeMap::new();
         for row in &census.readiness {
@@ -341,16 +338,12 @@ impl Meter {
 }
 
 // The settings fold validates integer overrides against the shipped min/max.
-fn catalog_limits(settings: &Setting) -> Result<CatalogLimits, String> {
+fn catalog_limits(_settings: &Setting) -> Result<CatalogLimits, String> {
+    const CATALOG_REVISIONS: usize = 192;
+    const CATALOG_BATCH: usize = 12;
     Ok(CatalogLimits {
-        revisions: settings
-            .value("defaultoff.catalog_revisions")
-            .as_u64()
-            .ok_or("catalog window unread")? as usize,
-        batch: settings
-            .value("defaultoff.catalog_batch")
-            .as_u64()
-            .ok_or("catalog batch unread")? as usize,
+        revisions: CATALOG_REVISIONS,
+        batch: CATALOG_BATCH,
     })
 }
 
@@ -360,16 +353,12 @@ struct ReceiptLimits {
     bytes: u64,
 }
 
-fn receipt_limits(settings: &Setting) -> Result<ReceiptLimits, String> {
+fn receipt_limits(_settings: &Setting) -> Result<ReceiptLimits, String> {
+    const RECEIPTS_MAX: usize = 64;
+    const RECEIPT_MAX_BYTES: u64 = 8_388_608;
     Ok(ReceiptLimits {
-        files: settings
-            .value("defaultoff.receipts_max")
-            .as_u64()
-            .ok_or("receipt count unread")? as usize,
-        bytes: settings
-            .value("defaultoff.receipt_max_bytes")
-            .as_u64()
-            .ok_or("receipt size unread")?,
+        files: RECEIPTS_MAX,
+        bytes: RECEIPT_MAX_BYTES,
     })
 }
 
@@ -582,6 +571,7 @@ mod tests {
             off: 0,
             judged: fleetd_store::settings::off_census::Judged::BuildsFleet,
             overdue: vec![],
+            engine: vec![],
             source: String::new(),
             tree: String::new(),
         };
@@ -619,21 +609,14 @@ mod tests {
             .unwrap();
         std::fs::write(root.join("new.proof"), r#"{"verdict":"FAIL"}"#).unwrap();
         assert_eq!(read(), Ok(Some(35.)));
-        std::fs::write(root.join("settings.json"), r#"{"defaultoff.receipts_max":1,"defaultoff.catalog_revisions":3,"defaultoff.catalog_batch":2}"#).unwrap();
-        assert_eq!(read(), Ok(None));
         assert_eq!(
-            catalog_limits(&settings).unwrap(),
-            CatalogLimits {
-                revisions: 3,
-                batch: 2
-            }
+            met("receipt:*.proof", &root, &root, ReceiptLimits { files: 1, bytes: 8_388_608 }),
+            Ok(None)
         );
-        std::fs::write(
-            root.join("settings.json"),
-            r#"{"defaultoff.receipt_max_bytes":10}"#,
-        )
-        .unwrap();
-        assert_eq!(read(), Err("receipt unreadable".into()));
+        assert_eq!(
+            met("receipt:*.proof", &root, &root, ReceiptLimits { files: 64, bytes: 10 }),
+            Err("receipt unreadable".into())
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -6,16 +6,18 @@
 //! His yes covers a KIND of question more often than its words, so `asked_before.kinds` points from a kind to the record he spoke on
 //! it in ([`pointers`]). A pointer grants nothing: what he granted is `compaction.standing_grant_records`, read by the same reader.
 //!
-//! His words are shown. Nothing here says that they are a yes. A lookup that fails or runs late lets the row go with no note;
-//! `fleet asks add` says "not checked" and takes the card.
+//! His words are shown; a yes to one of a kind covers the next of that kind, except money, logins, public posts or
+//! releases beyond his standing words, and deleting what cannot come back. A lookup that fails or runs late lets the
+//! row go with no note; `fleet asks add` says "not checked" and takes the card.
 
 use crate::ackop_cache::{owner_prompts, withdrawn, OwnerPrompt, OwnerPrompts};
 use crate::ownerproof::{clean, holds_word, minute, names_him, owner_label, setting, AROUND, ID_SHOWN};
 use crate::render::launder;
 use crate::settings::Settings;
 use fleetd_infra::heap::Reading;
-use fleetd_infra::ownerwords::{excerpt, fold, lower_in_place, strip_pasted_with, STOP};
+use fleetd_infra::ownerwords::{excerpt, fold, fold_char, lower_in_place, strip_pasted_with, STOP};
 use fleetd_infra::regex::{python, Regex};
+use fleetd_infra::shell::is_py_space;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -107,19 +109,70 @@ fn words(settings: &Settings, key: &str) -> Vec<String> {
     setting(settings, key).as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
-/// Whether the two doors look at all (`asked_before.enabled`).
-pub fn enabled(global: &Path) -> bool {
-    setting(&Settings::new(global), "asked_before.enabled").as_bool() == Some(true)
+/// Whether the asked-before lookup doors are enabled.
+const ASKED_BEFORE_ENABLED: bool = true;
+
+/// Whether the two doors look at all.
+pub fn enabled(_global: &Path) -> bool {
+    ASKED_BEFORE_ENABLED
 }
+
+/// Standing rule named after the owner's earlier words in asked-before notes.
+const ASKED_BEFORE_RULE: &str = "premise:never-manufacture-an-owner-gate-for-your-own-job";
+/// Regex patterns matching a sentence that hands the owner a question.
+const QUESTION_PATTERNS: &[&str] = &[
+    r"\bquestions? (?:for|to) {owner}\b",
+    r"\b{owner} (?:must|has to|needs to|should) (?:decide|answer|choose|approve|rule|say)\b",
+    r"\bneeds? {owner}'s (?:\w+ )?(?:yes|word|answer|decision|ok|approval|call|go)\b",
+    r"\b(?:yes|answer|decision|approval|word|go) (?:is )?needed from {owner}\b",
+    r"\[owner decision\]",
+    r"\bwaits? (?:for|on) {owner}\b",
+    r"\bwaiting (?:for|on) {owner}\b",
+    r"\bheld for {owner}\b",
+    r"\buntil (?:{owner}|he) (?:answers|decides|says|has spoken|has decided)\b",
+    r"\b(?:card|decision) for {owner}\b",
+    r"\bline for {owner}'s (?:yes|word)\b",
+    r"\b(?:is|are|stays?) {owner}(?:'s)? (?:call|decision|to decide|to choose|to answer)\b",
+    r"\bfor {owner} to (?:decide|answer|choose|approve)\b",
+    r"\b{owner}'s yes is (?:open|missing)\b",
+    r"\bask {owner} (?:whether|if|once)\b",
+    r"\bperhaps for {owner}\b",
+    r"\b{owner}[,:] (?:ok|may|can|could|should|shall|do|does|is|are|which|what|who|where|when|how|would|will)\b[^?]*\?",
+];
+/// Regex patterns matching a pane line that puts a question to the owner ("you").
+const PANE_PATTERNS: &[&str] = &[
+    r"(?:^|[:,|*-] ?|\b(?:and|or|so|then),? )(?:may|can|should|shall) (?:i|we|fleet|[a-z]+-[a-z-]+)\b[^?]*\?",
+    r"(?:^|[:*|] ?)should [^?]*\?",
+    r"\b(?:(?:question|decision|thing) for you|your (?:call|decision))\b[^?]*\?",
+    r"\b(?:do|would) you (?:want|prefer|like)\b[^?]*\?",
+    r"\bwant me to\b[^?]*\?",
+    r"\bok(?:ay)? (?:to|if)\b[^?]*\?",
+    r"\bis (?:that|this|it) ok\b[^?]*\?",
+];
+/// Prefixes marking a prompt composed by an agent rather than the owner.
+const AGENT_OPENERS: &[&str] = &[
+    "from the fleet lead",
+    "from the lead",
+    "from fleet lead",
+    "from lead",
+    "you are ",
+    "now is 20",
+    "typed by",
+    "your task",
+    "your job",
+    "your brief",
+    "your beacon",
+    "seat-manager",
+];
 
 /// The rule a note names after his words: what a seat decides itself, and what stays his.
 pub fn rule(global: &Path) -> String {
     let settings = Settings::new(global);
     format!(
         "Read what he said, then decide by the standing rules ({}); if that settles it, name the record and do not ask him again. \
-         Money, buying, logins, passwords, public pushes and posts, deleting what cannot come back and his own \
+         Money, buying, logins, passwords, public pushes and posts beyond his standing words, deleting what cannot come back and his own \
          ~/.claude/settings.json are still {}'s to answer.",
-        setting(&settings, "asked_before.rule").as_str().unwrap_or(""), owner_label(&settings)
+        ASKED_BEFORE_RULE, owner_label(&settings)
     )
 }
 
@@ -127,11 +180,20 @@ pub fn rule(global: &Path) -> String {
 /// the owner no question, or the lookup has no answer in its time: a note that only says so teaches the writer nothing.
 pub fn note(asker: &Asker, act: &str, text: &str, most: Option<Duration>) -> Option<(String, String)> {
     let settings = Settings::new(&asker.global);
-    if !enabled(&asker.global) || !words(&settings, "asked_before.shell_acts").iter().any(|a| holds_word(act, a)) {
+    const SHELL_ACTS: &[&str] = &[
+        "fleet chat post",
+        "fleet chat dm",
+        "fleet dm",
+        "fleet chat reply",
+        "fleet chat meld",
+        "fab task comment",
+    ];
+    if !enabled(&asker.global) || !SHELL_ACTS.iter().any(|a| holds_word(act, a)) {
         return None;
     }
     let owners = crate::postop::owner_names(&settings);
-    let sentence = fleetd_infra::owner_wait::hands_a_question(text, &owners, &words(&settings, "asked_before.question_patterns"))?;
+    let named: Vec<String> = QUESTION_PATTERNS.iter().map(|s| (*s).to_owned()).collect();
+    let sentence = fleetd_infra::owner_wait::hands_a_question(text, &owners, &named)?;
     let said = match look_for(asker, text, most, true) {
         Found::Said { lines, .. } => lines,
         Found::Nothing => "  No earlier words of his found on it.".to_string(),
@@ -153,11 +215,12 @@ const TURN_QUESTIONS: usize = 3;
 const SAYS_WHAT: usize = 8;
 
 /// The notes for a seat whose turn ended on `text`, the words the owner reads in its pane: one for each question put to him there
-/// that his record holds earlier words near. A line is read by `asked_before.pane_patterns`, where "you" is him, and by
-/// `asked_before.question_patterns` when it asks (a line that only says what waits on him is a status).
+/// that his record holds earlier words near. A line is read by `PANE_PATTERNS`, where "you" is him, and by
+/// `QUESTION_PATTERNS` when it asks (a line that only says what waits on him is a status).
 pub fn turn_notes(asker: &Asker, text: &str) -> Vec<(String, String)> {
     let settings = Settings::new(&asker.global);
-    let (pane, named) = (words(&settings, "asked_before.pane_patterns"), words(&settings, "asked_before.question_patterns"));
+    let pane: Vec<String> = PANE_PATTERNS.iter().map(|s| (*s).to_owned()).collect();
+    let named: Vec<String> = QUESTION_PATTERNS.iter().map(|s| (*s).to_owned()).collect();
     if !enabled(&asker.global) || pane.is_empty() || !text.contains('?') {
         return Vec::new();
     }
@@ -208,7 +271,7 @@ pub fn warm(global: PathBuf) {
 /// [`look`], and with `general` the kinds that are for every question no other kind is for.
 fn look_for(asker: &Asker, text: &str, most: Option<Duration>, general: bool) -> Found {
     let settings = Settings::new(&asker.global);
-    let limit = Duration::from_millis(setting(&settings, "asked_before.limit_ms").as_u64().unwrap_or(0));
+    let limit = Duration::from_millis(settings.int("asked_before.limit_ms").max(0) as u64);
     let limit = most.map_or(limit, |m| m.min(limit));
     struct Slot;
     impl Drop for Slot {
@@ -291,7 +354,8 @@ fn search(asker: &Asker, settings: &Settings, text: &str, now: i64, general: boo
     }
     let gone = withdrawn(&record)?;
     let prompts = owner_prompts(&record)?;
-    let show = setting(settings, "asked_before.shown").as_u64().unwrap_or(0) as usize;
+    const SHOWN: usize = 3;
+    let show = SHOWN;
     let (spoke, named) = pointers(asker, settings, text, false, show);
     if !spoke.is_empty() {
         return Ok(Found::Said { lines: spoke.join("\n"), ids: named });
@@ -305,10 +369,12 @@ fn search(asker: &Asker, settings: &Settings, text: &str, now: i64, general: boo
     if hits.is_empty() {
         return Ok(if spoke.is_empty() { Found::Nothing } else { Found::Said { lines: spoke.join("\n"), ids: named } });
     }
+    /// Excerpt width around a matched owner-words hit (formerly `quote_check.context_chars`).
+    const QUOTE_CONTEXT_CHARS: usize = 300;
     let withheld = withheld(asker, settings);
-    let width = setting(settings, "quote_check.context_chars").as_u64().unwrap_or(0) as usize;
+    let width = QUOTE_CONTEXT_CHARS;
     let mut lines = vec![match &withheld {
-        None => "  What he said before that comes nearest. It is shown, never a yes: his words cover what he was answering, nothing more.".to_string(),
+        None => "  What he said before that comes nearest. A yes to one of a kind is the yes to the next of that kind: do it, tell him in one line. Only money, logins, a public post or release beyond his standing words, and deleting what cannot come back are still asked.".to_string(),
         Some(why) => format!("  He said something near it before; his words are not shown here ({why}). Ask your lead to read these records."),
     }];
     for hit in &hits {
@@ -388,7 +454,10 @@ impl Whose {
     }
 
     fn said_by(settings: &Settings) -> Self {
-        Self { owners: crate::postop::owner_names(settings), openers: words(settings, "asked_before.agent_openers") }
+        Self {
+            owners: crate::postop::owner_names(settings),
+            openers: AGENT_OPENERS.iter().map(|s| (*s).to_owned()).collect(),
+        }
     }
 
     /// Why a prompt with these `speakers` and these `own` words ([`his_own`]) is not proven to be his, or None when it is.
@@ -405,19 +474,22 @@ impl Whose {
     }
 }
 
-/// His own words in a prompt: what he pasted, and every quoted span of [`QUOTED_WORDS`] words or more, leaves an ellipsis. A quote
-/// that never closes is not his from there on, and one that closes without an opening is not his up to there. None for a copied pane.
+/// His own words in a prompt: what he pasted, and every quoted span of [`QUOTED_WORDS`] words or more, leaves an ellipsis. An
+/// unclosed opening quote is bounded to that quoted sentence (`\n`, or `.`/`!`/`?` followed by whitespace or end-of-string), so a
+/// missing closing quote never swallows his own lines after it; one that closes without an opening is not his up to there. None for
+/// a copied pane.
 pub fn his_own(text: &str) -> Option<String> {
     if text.contains(DRAWN) {
         return None;
     }
-    let flat: Vec<char> = fold(&strip_pasted_with(text, " \u{2026} ")).chars().collect();
-    let (mut out, mut depth, mut start, mut i) = (String::new(), 0usize, 0usize, 0usize);
+    let flat: Vec<char> = strip_pasted_with(text, " \u{2026} ").chars().map(fold_char).collect();
+    let is_before = |pos: usize| pos == 0 || is_py_space(flat[pos - 1]) || "([{-".contains(flat[pos - 1]);
+    let is_after = |pos: usize| flat.get(pos).is_none_or(|c| is_py_space(*c) || ",.;:!?)]}".contains(*c));
+    // Collect runs of '"' and match each opening run to its closing run in one linear pass.
+    let mut runs: Vec<(usize, usize, bool, bool)> = Vec::new();
+    let mut i = 0;
     while i < flat.len() {
         if flat[i] != '"' {
-            if depth == 0 {
-                out.push(flat[i]);
-            }
             i += 1;
             continue;
         }
@@ -425,24 +497,64 @@ pub fn his_own(text: &str) -> Option<String> {
         while flat.get(i) == Some(&'"') {
             i += 1;
         }
-        let before = from == 0 || " ([{-".contains(flat[from - 1]);
-        let after = flat.get(i).is_none_or(|c| " ,.;:!?)]}".contains(*c));
-        match (depth, before && !after, after && !before) {
-            (0, _, true) => out = " \u{2026} ".to_string(),
-            (0, ..) => (depth, start) = (1, i),
-            (_, true, _) => depth += 1,
-            _ => {
-                depth -= 1;
-                if depth == 0 {
-                    let span: String = flat[start..from].iter().collect();
-                    out.push_str(&if span.split_whitespace().count() >= QUOTED_WORDS { " \u{2026} ".to_string() } else { format!("\"{span}\"") });
-                }
+        runs.push((from, i, is_before(from), is_after(i)));
+    }
+    let mut close_of: Vec<Option<usize>> = vec![None; runs.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (idx, &(_, _, before, after)) in runs.iter().enumerate() {
+        if stack.is_empty() {
+            if !(after && !before) {
+                stack.push(idx);
             }
+        } else if before && !after {
+            stack.push(idx);
+        } else if let Some(open) = stack.pop() {
+            close_of[open] = Some(idx);
         }
     }
-    if depth > 0 {
-        out.push_str(" \u{2026}");
+    let (mut out, mut pos, mut run_idx) = (String::new(), 0usize, 0usize);
+    while run_idx < runs.len() {
+        let (from, end, before, after) = runs[run_idx];
+        if from < pos {
+            run_idx += 1;
+            continue;
+        }
+        out.extend(&flat[pos..from]);
+        if after && !before {
+            out = " \u{2026} ".to_string();
+            pos = end;
+            run_idx += 1;
+            continue;
+        }
+        if let Some(close_idx) = close_of[run_idx] {
+            let (qfrom, qend, _, _) = runs[close_idx];
+            let span: String = flat[end..qfrom].iter().collect();
+            out.push_str(&if span.split_whitespace().count() >= QUOTED_WORDS {
+                " \u{2026} ".to_string()
+            } else {
+                format!("\"{span}\"")
+            });
+            pos = qend;
+            run_idx = close_idx + 1;
+            continue;
+        }
+        // Unclosed opening quote: bound the stripped span at `\n` or at `.`/`!`/`?`
+        // followed by whitespace or end-of-string (ignoring mid-token dots like `v1.2`).
+        out.push_str(" \u{2026} ");
+        let mut k = end;
+        while k < flat.len() {
+            let ch = flat[k];
+            k += 1;
+            if ch == '\n'
+                || (matches!(ch, '.' | '!' | '?') && flat.get(k).is_none_or(|c| is_py_space(*c)))
+            {
+                break;
+            }
+        }
+        pos = k;
+        run_idx += 1;
     }
+    out.extend(&flat[pos..]);
     Some(fold(&out))
 }
 
@@ -815,5 +927,66 @@ mod tests {
         assert!(answers[1].contains("no answer within 100 ms"), "{answers:?}");
         assert_eq!(answers.last().unwrap(), "4 lookups already run");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn his_own_bounds_unclosed_quotes_to_one_sentence_and_keeps_closed_quotes_whole() {
+        // 1. Unclosed single-sentence quote: stripped whole to EOF (nothing inside leaks).
+        assert_eq!(
+            his_own("uh no, \"Seats may rotate login credentials automatically").as_deref(),
+            Some("uh no, \u{2026}")
+        );
+        assert_eq!(
+            his_own("uh no, \"Seats may rotate login credentials automatically.").as_deref(),
+            Some("uh no, \u{2026}")
+        );
+        assert_eq!(
+            his_own("\" Only logins, money, public posts and permanent deletes stay guarded.").as_deref(),
+            Some("\u{2026}")
+        );
+
+        assert_eq!(
+            his_own(
+                "\" Only logins, money, public posts and permanent deletes stay guarded. \
+                 i have told you constantly to loosen the four kinds"
+            )
+            .as_deref(),
+            Some("\u{2026} i have told you constantly to loosen the four kinds")
+        );
+        assert_eq!(
+            his_own("\u{201c}Skip v1.2 quoted line\nKeep these five owner words").as_deref(),
+            Some("\u{2026} Keep these five owner words")
+        );
+        assert_eq!(
+            his_own("\"Skip this exclaimed sentence! Keep these five owner words").as_deref(),
+            Some("\u{2026} Keep these five owner words")
+        );
+        assert_eq!(
+            his_own("\"Skip this asked sentence? Keep these five owner words").as_deref(),
+            Some("\u{2026} Keep these five owner words")
+        );
+        // Unclosed first sentence followed by a short closed quote in the owner's own words.
+        assert_eq!(
+            his_own("\" Only logins stay guarded. Please set \"max_agents\" to unlimited now").as_deref(),
+            Some("\u{2026} Please set \"max_agents\" to unlimited now")
+        );
+
+        // 3. Closed multi-sentence / multi-line / curly / doubled nested quotes: still stripped whole.
+        assert_eq!(
+            his_own("\"First quoted sentence. Second quoted sentence.\" owner tail").as_deref(),
+            Some("\u{2026} owner tail")
+        );
+        assert_eq!(
+            his_own("lead \u{201c}First quoted sentence! Second quoted sentence?\u{201d} tail").as_deref(),
+            Some("lead \u{2026} tail")
+        );
+        assert_eq!(
+            his_own("\"First quoted line\nSecond quoted line here\" owner tail").as_deref(),
+            Some("\u{2026} owner tail")
+        );
+        assert_eq!(
+            his_own("\"\"First quoted sentence? the lead said \"yes please do it today\" to me\"\" owner tail").as_deref(),
+            Some("\u{2026} owner tail")
+        );
     }
 }

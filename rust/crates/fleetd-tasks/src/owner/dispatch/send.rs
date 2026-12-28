@@ -25,6 +25,11 @@ fn refused(code: i32, why: &str) -> Say {
     Say::default().fail(code, &format!("fab dispatch send: REFUSED — {why}"))
 }
 
+/// How long a build row may run before the clock calls it overdue: four hours, the lease a build lane itself carries.
+pub(crate) const BUILD_DEADLINE_S: u64 = 14_400;
+/// The same for a row of any other kind: 45 minutes is a read or an answer.
+const DEADLINE_S: u64 = 2_700;
+
 struct Ask<'a> {
     recipient: &'a str,
     slot: Option<String>,
@@ -539,11 +544,9 @@ fn project_lead(t: &Tasks, seat: &str) -> Option<String> {
         .and_then(|project| fleetd_seats::duty::project_lead(t.root(), &project).ok().flatten())
 }
 
-/// A review ask names its project's authored lead, and the setting has not turned the redirect off.
-fn redirects(t: &Tasks, product: &Product, sender: &str, recipient: &str) -> bool {
-    let on = product.lookup("dispatch.review_lead_redirect", None)
-        .and_then(|(v, _)| val::to_serde(&v).as_bool()).unwrap_or(true);
-    on && project_lead(t, sender).is_some_and(|lead| lead == recipient)
+/// A review ask names its project's authored lead, who is busy leading: it goes to the paired family's reader instead.
+fn redirects(t: &Tasks, sender: &str, recipient: &str) -> bool {
+    project_lead(t, sender).is_some_and(|lead| lead == recipient)
 }
 
 /// Whether the named lead already is the reader the pairs choose; a lead of unknown family stays the reader.
@@ -798,7 +801,7 @@ fn send_as(
     let mut passed = Passed::default();
     let mut stays = None;
     let lead_ask = a.land.is_none() && !a.auto && a.kind == "review" && !a.to_named && a.slot.is_none()
-        && redirects(t, &product, sender, a.recipient);
+        && redirects(t, sender, a.recipient);
     if a.land.is_some() || a.auto || lead_ask {
         // A land or auto ask must find a reader; a redirect falls back to the lead it was given.
         let must = !lead_ask;
@@ -859,19 +862,12 @@ fn send_as(
             return Ok(say_line(&format!("{none}; nothing sent, and the land does not wait for one")));
         }
     }
-    let deadline_key = if a.land.is_some() {
-        "land.read.deadline_s"
-    } else if a.kind == "build" {
-        "dispatches.build_deadline_s"
-    } else {
-        "dispatches.default_deadline_s"
-    };
     let Some(deadline) = a
         .deadline
-        .or_else(|| {
-            product
-                .lookup(deadline_key, None)
-                .and_then(|(v, _)| val::to_serde(&v).as_u64())
+        .or_else(|| match (a.land.is_some(), a.kind) {
+            (true, _) => product.lookup("land.read.deadline_s", None).and_then(|(v, _)| val::to_serde(&v).as_u64()),
+            (_, "build") => Some(BUILD_DEADLINE_S),
+            _ => Some(DEADLINE_S),
         })
         .filter(|n| *n > 0)
     else {
@@ -1303,7 +1299,7 @@ mod tests {
         let members = [json!({"seat":"seat-lead","family":lead_family,"role":"lead"})];
         let policy = fleetd_seats::team::home_policy(&root).unwrap();
         fleetd_seats::team::write_team(&root, &fleetd_seats::team::TeamWrite { key: "alpha", expect: 0, members: &members,
-            by: "owner", reason: "fixture", no_lead: false, apply: true, lock_wait: Duration::ZERO }, &policy)
+            by: "owner", reason: "fixture", no_lead: false, wish: None, apply: true, lock_wait: Duration::ZERO }, &policy)
             .unwrap_or_else(|e| panic!("fixture team: {e:?}"));
         let tasks = Tasks::open(&root).with_land_bench(Arc::new(move |_, _, _| Ok(LandBench {
             author_family: "claude".into(),

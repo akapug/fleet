@@ -16,6 +16,11 @@ pub const TICK: &str = "timer:kernel:tick:bnw-rows";
 pub const SUB: &str = "timer:kernel:sub:bnw-live";
 pub const REMEDY: &str = "bnw-wake";
 
+/// The owed rows' first-observed instants beneath the state root (was `bones.bnw.owed_file`), so a restart keeps each
+/// window.
+const BNW_OWED_FILE: &str = ".state/bones-bnw-owed.json";
+const BNW_WAKE_RETRY: Duration = Duration::from_secs(300);
+
 pub type Row = Map<String, Value>;
 /// The task union, id to row; Err is UNKNOWN, naming why.
 pub type Rows = Arc<dyn Fn() -> Result<Arc<BTreeMap<String, Arc<Row>>>, String> + Send + Sync>;
@@ -45,7 +50,7 @@ pub struct Watch {
     pub window: f64,
     pub rows: BTreeMap<String, Marked>,
     pub unread: Option<String>,
-    /// Each owed row's first-observed instant as last kept (`bones.bnw.owed_file`), so a restart keeps its window.
+    /// Each owed row's first-observed instant as last kept (beneath the state root), so a restart keeps its window.
     pub owed_at: BTreeMap<String, f64>,
     /// Where `owed_at` is kept, and why its last read or write failed (said by the query, never silent).
     pub kept: Option<PathBuf>,
@@ -422,13 +427,13 @@ impl Body for Job {
     }
 }
 
-/// Mount the watch on `bones` under its settings (`bones.bnw.live_max_min`, `bones.bnw.wake_retry_s`); the pulse's clause
+/// Mount the watch on `bones` under its settings (`bones.bnw.live_max_min`); the pulse's clause
 /// over it (`Watch::phrase`, read by `fleet q pulse`).
 pub fn mount(bones: &Bones, rows: Rows, inputs: Vec<PathBuf>, tell: Tell) -> Result<Clause, String> {
     let live = bones.live();
     let bounds = move || {
         let s = live.now();
-        (s.bnw_window, s.bnw_wake_retry)
+        (s.bnw_window, BNW_WAKE_RETRY)
     };
     // A settings write is an input too: the next look then judges every row by the window as written.
     let inputs = inputs.into_iter().chain([bones.state_root().join("settings.json")]).collect();
@@ -446,8 +451,8 @@ pub fn mount_with(bones: &Bones, rows: Rows, inputs: Vec<PathBuf>, tell: Tell, w
 
 fn mount_bounded(bones: &Bones, rows: Rows, inputs: Vec<PathBuf>, tell: Tell, bounds: Bounds) -> Result<Clause, String> {
     let mut held = Watch { window: bounds().0.as_secs_f64(), ..Watch::default() };
-    // Kept where the start's `bones.bnw.owed_file` says: the instants are read from it once, here.
-    held.keep_at(bones.state_root().join(&bones.settings().bnw_owed_file));
+    // Kept beneath the state root (was `bones.bnw.owed_file`): the instants are read from it once, here.
+    held.keep_at(bones.state_root().join(BNW_OWED_FILE));
     let watch: Held = Arc::new(Mutex::new(held));
     let job = |tick, opener, cursors| Box::new(Job { watch: Arc::clone(&watch), bounds: Arc::clone(&bounds), tick, opener, cursors });
     let mount = |inputs, at_start, doc: &str, body| Mount { inputs, due_in: None, at_start, doc: doc.into(), body };

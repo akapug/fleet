@@ -7,7 +7,7 @@ import (
 )
 
 // The front now names the call (fleetd-store settings_prior_parity.rs holds its half); fabd's answer is what is
-// said. danger: false-green: a dead setting reads as live
+// said. danger: reached-people: a dead setting reads as live
 func TestAFabdKeyIsWrittenAndReadInFabd(t *testing.T) {
 	held, admin := any(json.Number("20")), true
 	s := setupEnv(t, func(op string, f map[string]any) map[string]any {

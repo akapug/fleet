@@ -39,6 +39,7 @@ struct McpFileStamp {
 }
 
 impl McpFileStamp {
+/// own-stamp: holds the mcp mode and uid beside the identity
     fn from_meta(meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         {
@@ -83,6 +84,9 @@ impl McpFileStamp {
 struct CachedMcpDoc {
     tick: u64,
     stamp: McpFileStamp,
+    /// Read past the racy window. An entry read inside it answers [`shown_document`] alone.
+    settled: bool,
+    read_ns: i128,
     doc: Arc<Map<String, Value>>,
     approx_bytes: usize,
 }
@@ -104,7 +108,7 @@ impl McpDocCache {
     fn insert(
         &mut self,
         path: PathBuf,
-        stamp: McpFileStamp,
+        (stamp, settled): (McpFileStamp, bool),
         doc: Arc<Map<String, Value>>,
         raw_bytes: usize,
     ) {
@@ -141,7 +145,7 @@ impl McpDocCache {
         self.bytes = self.bytes.saturating_add(approx_bytes);
         self.entries.insert(
             path,
-            CachedMcpDoc { tick, stamp, doc, approx_bytes },
+            CachedMcpDoc { tick, stamp, settled, read_ns: fleetd_infra::time::unix_now_ns().unwrap_or(0), doc, approx_bytes },
         );
     }
 }
@@ -280,16 +284,27 @@ fn project_claude_json(mut map: Map<String, Value>) -> Map<String, Value> {
 /// in `fleetd_infra::heap`): warm reads across 100+ seats sharing a config home incur zero disk reads
 /// while any symlink, edit, truncation, chmod, or limit violation fails closed through `confined_read_with_meta`.
 fn document(path: &Path, limit: u64, missing: bool) -> Result<Arc<Map<String, Value>>, String> {
+    read_document(path, limit, missing, false)
+}
+
+/// The document at `path` for a page that shows it, from the same held reads, never for a start or a refusal: a read of the last ten minutes answers.
+pub fn shown_document(path: &Path, limit: u64) -> Result<Arc<Map<String, Value>>, String> {
+    read_document(path, limit, false, true)
+}
+
+fn read_document(path: &Path, limit: u64, missing: bool, shown: bool) -> Result<Arc<Map<String, Value>>, String> {
     let pre = confined_settled_stamp(path);
     match pre {
         Some((stamp, settled)) => {
+            let recent = |e: &CachedMcpDoc| shown && fleetd_infra::time::unix_now_ns()
+                .is_some_and(|now| now - e.read_ns < fleetd_infra::filecache::IDLE.as_nanos() as i128);
             if stamp.len > limit {
                 if let Ok(mut c) = mcp_doc_cache().lock() {
                     c.remove_path(path);
                 }
-            } else if settled {
+            } else if settled || shown {
                 if let Ok(mut c) = mcp_doc_cache().lock() {
-                    if c.entries.get(path).is_some_and(|e| e.stamp == stamp) {
+                    if c.entries.get(path).is_some_and(|e| recent(e) || e.settled && settled && e.stamp == stamp) {
                         c.tick = c.tick.wrapping_add(1);
                         let tick = c.tick;
                         if let Some(entry) = c.entries.get_mut(path) {
@@ -327,17 +342,15 @@ fn document(path: &Path, limit: u64, missing: bool) -> Result<Arc<Map<String, Va
     };
     let doc = Arc::new(map);
     let post_stamp = McpFileStamp::from_meta(&meta);
-    if pre == Some((post_stamp, true))
-        && post_stamp.len == raw.len() as u64
-        && confined_settled_stamp(path) == Some((post_stamp, true))
-    {
+    if let Some((_, settled)) = pre.filter(|(stamp, _)| *stamp == post_stamp && post_stamp.len == raw.len() as u64
+        && confined_settled_stamp(path).is_some_and(|(now, _)| now == post_stamp)) {
         let cache_bytes = if is_claude_json {
             serde_json::to_vec(&*doc).map_or(raw.len(), |v| v.len())
         } else {
             raw.len()
         };
         if let Ok(mut c) = mcp_doc_cache().lock() {
-            c.insert(path.to_path_buf(), post_stamp, Arc::clone(&doc), cache_bytes);
+            c.insert(path.to_path_buf(), (post_stamp, settled), Arc::clone(&doc), cache_bytes);
         }
     }
     Ok(doc)
@@ -549,12 +562,22 @@ pub struct Inventory {
     pub had_raw: bool,
 }
 
-pub fn inventory(
+pub fn inventory(record: &Map<String, Value>, cwd: &Path, limit: u64, settings: &dyn Settings, global: &Path) -> Result<Inventory, String> {
+    read_inventory(record, cwd, limit, settings, global, false)
+}
+
+/// [`inventory`] for a page that shows it: the home's own `.claude.json` as [`shown_document`] reads it.
+pub fn shown_inventory(record: &Map<String, Value>, cwd: &Path, limit: u64, settings: &dyn Settings, global: &Path) -> Result<Inventory, String> {
+    read_inventory(record, cwd, limit, settings, global, true)
+}
+
+fn read_inventory(
     record: &Map<String, Value>,
     cwd: &Path,
     limit: u64,
     settings: &dyn Settings,
     global: &Path,
+    shown: bool,
 ) -> Result<Inventory, String> {
     let config_home = record.get("config_home").and_then(Value::as_str);
     let (named, _how) = explicit(record, config_home, settings, global);
@@ -605,7 +628,7 @@ pub fn inventory(
                 }
             }
         }
-        let user = document(&home.join(".claude.json"), limit, true)?;
+        let user = read_document(&home.join(".claude.json"), limit, true, shown)?;
         let project = document(&project_root.join(".mcp.json"), limit, true)?;
         if project.get("mcpServers").is_some_and(truthy) {
             return Err("MCP project scope needs an explicit complete mcp_inventory".to_owned());

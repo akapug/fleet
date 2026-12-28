@@ -177,8 +177,9 @@ pub(crate) fn load_settings(fleet_home: &Path) -> Result<Conf, String> {
             .map_err(|e| format!("fabd-node: {}: invalid JSON: {e}", path.display()))?.as_object().cloned().unwrap_or_default(),
         None => Map::new(),
     };
-    // A value past its --until is the one before it, as every other reader of the file has it.
-    let flat = fleetd_infra::settings_until::until_view(&flat, now_epoch_s() as f64);
+    // A value past its --until is the one before it, and list deltas resolve against shipped defaults.
+    let mut flat = fleetd_infra::settings_until::until_view(&flat, now_epoch_s() as f64);
+    fleetd_infra::settings_keyed::merge_shipped(&mut flat, fleetd_infra::settings_read::shipped_fleet_json());
     let mut conf = Conf::new();
     for &k in NON_INHERIT {
         let raw = flat.get(k).or_else(|| (k == ESTATE_ROOT_KEY).then(|| flat.get(ESTATE_ROOT_LEGACY)).flatten());
@@ -223,7 +224,12 @@ pub(crate) fn tail_chars(s: &str, max: usize) -> &str {
     while !s.is_char_boundary(i) { i += 1; }
     &s[i..]
 }
-fn is_native_elf(release: &Path) -> bool { matches!(read_regular(&release.join("bin").join("fabd")), Ok(b) if b.starts_with(b"\x7fELF")) }
+fn is_native_elf(release: &Path) -> bool {
+    use std::io::Read;
+    let Ok(Some((mut file, _))) = fleetd_infra::fs::open_regular(&release.join("bin/fabd")) else { return false };
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+}
 pub(crate) fn now_utc_iso() -> String { UtcTimestamp::now().map(UtcTimestamp::format_utc_seconds).unwrap_or_else(|| "1970-01-01T00:00:00Z".into()) }
 
 // ---------------------------------------------------------------------------
@@ -421,7 +427,7 @@ const PRIOR_FLOAT_POLICY_KEYS: &[&str] = &[
     "admit.circuit_headroom", "dispatch.load_fall_wake_cores", "fab.learn_factor",
     "fab.learn_family_factor", "fab.learn_family_quantile", "fab.learn_family_trial_share",
     "fab.overrun_move_min_gain", "job.grant_release_grow_share", "job.grant_release_margin",
-    "job.memory_high_ask_factor", "job.memory_max_ask_factor", "job.top_sample_s",
+    "job.top_sample_s",
     "job.underuse_share", "monitor.min_poll_s", "node.autosleep_load_max",
     "node.compute_memory_percent", "node.gc_store_share_min", "placement.admit_overcommit_max",
     "placement.finish_spread_max", "placement.gate_floor.min_core_speed",
@@ -1015,6 +1021,7 @@ fn named_release(link: &str) -> Option<&str> {
     (a == "releases" && !b.is_empty() && !b.contains(['/', '\0']) && !b.starts_with('.')).then_some(b)
 }
 
+/// native-only: the node's release follow, another file of that name
 fn previous_release(root: &Path, live: &str, names: &[String]) -> (Option<String>, Option<&'static str>) {
     if let Ok(text) = read_text(&root.join("follow.jsonl")) {
         for line in text.lines().rev() {
@@ -1662,6 +1669,7 @@ fn same_fabd(conf: &Conf, release: &Path, on_disk: &str, python: Option<&str>, b
 /// run: a pass that took `Starting` or `Unread` for it restarted a live fabd past every hold.
 enum FrontFabd { Up, Starting, Down, Unread(String) }
 
+/// native-only: the node's release follow, another file of that name
 // writes: fleet's own
 fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &mut dyn FnMut(&str)) -> Result<i32, String> {
     let commit = release_name(release);
@@ -2000,6 +2008,7 @@ fn oldest_first<'a>(jobs: impl Iterator<Item = &'a crate::store::JobRecord>, now
 }
 
 /// When a pass last restarted fabd: the newest follow.jsonl row naming the release it restarted onto (`now`), or None.
+/// native-only: the node's release follow, another file of that name
 fn last_restart_s(root: &Path) -> Option<u64> {
     let text = read_text_opt(&root.join("follow.jsonl")).ok()??;
     let row = text.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v.get("now").is_some())?;
@@ -2090,6 +2099,21 @@ pub fn onboard_member_project(fleet_home: &Path, box_root: &Path, project: &str,
     let body = Map::from_iter([("project", project), ("seat", seat), ("login", login.as_str()), ("reserved_prefix", reserved_prefix)].map(|(k, v)| (k.to_owned(), json!(v))));
     let answer = crate::client_cli::admin_rpc(&sock, token, "admin.project.onboard", body).map_err(|r| r.said)?;
     Ok(answer["onboarded"] == true || answer["result"]["onboarded"] == true)
+}
+
+pub fn take_back_member_project(fleet_home: &Path, box_root: &Path, project: &str, seat: &str, reserved_prefix: &str) -> Result<Option<u64>, String> {
+    let conf = load_settings(fleet_home)?;
+    let key = box_root.join("id_ed25519.pub");
+    let text = read_text_opt(&key).map_err(|e| format!("reading {}: {e}", key.display()))?.unwrap_or_default();
+    let login = text.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    if login.is_empty() { return Err(format!("the box has no shared fab login ({} is not there). Next: an admin enrolls one", key.display())); }
+    let (sock, token) = admin_door(&conf).map_err(|r| r.said)?;
+    // The box's shared login is not sent: op_member_take_back reads the login (the principal) and the time from the
+    // project's onboarded record, which the first test wrote; it never reads a login off the request.
+    let body = Map::from_iter([("project", project), ("seat", seat), ("reserved_prefix", reserved_prefix)].map(|(k, v)| (k.to_owned(), json!(v))));
+    let answer = crate::client_cli::admin_rpc(&sock, token, "admin.project.take_back", body).map_err(|r| r.said)?;
+    let took = answer.get("took_back").and_then(Value::as_u64).or_else(|| answer.get("result").and_then(|r| r.get("took_back").and_then(Value::as_u64)));
+    Ok(took)
 }
 
 /// One admin.dispatch call to the fabd this pass restarts (its lease is the one a
@@ -2296,6 +2320,7 @@ fn kept_over_a_setback(release_arg: Option<&Path>, live: &Path, conf: &Conf, fle
 }
 
 /// Append `row`, that fabd was kept on one release (`kept`) while another was `selected`, to follow.jsonl, once.
+/// native-only: the node's release follow, another file of that name
 fn note_kept(root: &Path, row: &Value) -> Result<(), String> {
     let follow = root.join("follow.jsonl");
     let last = last_row(&follow);
@@ -2311,6 +2336,7 @@ fn last_row(follow: &Path) -> Option<Value> {
 
 /// What `fab capacity` says when live is not the release this fabd runs from: both, and why. None: they are the same, or
 /// fabd runs from no estate.
+/// native-only: the node's release follow, another file of that name
 pub(crate) fn live_note(release: &Path, root: &Path) -> Option<(String, String)> {
     let releases = release.parent().filter(|p| p.ends_with("releases"))?;
     let (runs, live) = (release_name(release), release_name(&fs::canonicalize(releases.with_file_name("live")).ok()?));
@@ -2544,34 +2570,6 @@ pub fn tick_main_with_env(args: &[String], env: &TickEnv, out: &mut dyn Write, e
         other => Err(usage_err(format!("invalid choice: {other:?}"))),
     };
     match res { Ok(rc) => rc, Err((rc, msg)) => { let _ = writeln!(err, "{msg}"); rc } }
-}
-
-pub fn node_scope_check(params: &Value) -> Value {
-    const NODE_RUNS: &[(&str, &str)] = &[
-        ("console.port", "console off on node"), ("web.bind", "console off on node"),
-        ("owner_web.port", "kernel-chosen loopback port"), ("tuning.enabled", "no door timer on node"),
-        ("saiddone.enabled", "hook rung on a seat's own turn"), ("quote_check.enabled", "hook rung on a seat's own turn"),
-        ("bones.snapshot_publish.enabled", "node resident publishes rulehost snapshots for its own seats"),
-        ("lead.hand_steer_enabled", "hook rung on a seat's own turn"), ("unsourced.enabled", "hook rung on a seat's own turn"),
-        ("spawn_door.lastgood.enabled", "a spawn-door hook rung on a seat's own Agent or Task call (spawn_lastgood), a note only that reads git in the caller's own worktree: a node's resident answers its seats' hooks"),
-        ("refocus.enabled", "hook rung on a seat's own turn"), ("owner_directives.enabled", "hook rung on a seat's own turn"),
-        ("owner_asks.enabled", "hook rung on a seat's own turn"), ("inject.enabled", "hook rung on a seat's own turn"),
-        ("map.inject.enabled", "hook rung on a seat's own turn"), ("repeat.enabled", "hook rung on a seat's own turn"),
-        ("launch.workspace_enabled", "seat launch cache placement"), ("bones.idleseat.enabled", "in-memory read per seat on box"),
-        ("bones.enabled", "kernel answers fleet q on a node; hub acts carry node=false"),
-    ];
-    let hub = |k: &str| k == "enabled" || k.ends_with(".enabled") || k.ends_with("_enabled") || k.ends_with(".collect") || k.ends_with(".port") || k.ends_with(".bind") || k.ends_with("seat_wake") || k.ends_with("force_all_homes");
-    let (runs, ovr) = (NODE_RUNS.iter().copied().collect::<BTreeMap<_, _>>(), params.get("overrides").and_then(Value::as_object));
-    let (mut undisposed, mut effective) = (Vec::<String>::new(), Map::new());
-    if let Some(keys) = params.get("keys").and_then(Value::as_object) {
-        for (k, e) in keys {
-            if hub(k) && e.get("node").is_none() && !runs.contains_key(k.as_str()) { undisposed.push(k.clone()); }
-            effective.insert(k.clone(), ovr.and_then(|o| o.get(k)).or_else(|| e.get("node")).or_else(|| e.get("default")).cloned().unwrap_or(Value::Null));
-        }
-    }
-    undisposed.sort();
-    let nr: Map<String, Value> = runs.into_iter().map(|(k, v)| (k.into(), json!(v))).collect();
-    json!({"ok": undisposed.is_empty(), "undisposed": undisposed, "effective": effective, "node_runs": nr})
 }
 
 #[cfg(test)]
@@ -2827,8 +2825,8 @@ mod tests {
             json!({
                 "service": {
                     "fab.learn_family_trial_share": 0.5,
-                    "job.memory_high_ask_factor": 4.0,
-                    "job.memory_max_ask_factor": 0.0,
+                    "fab.learn_family_factor": 4.0,
+                    "monitor.min_poll_s": 0.0,
                     "node.compute_memory_percent": 90.0,
                     "placement.meter_factor": 2.0,
                     "custom.float_knob": 3.0,
@@ -2843,7 +2841,7 @@ mod tests {
 
         fs::write(
             &fabd_json,
-            r#"{"policy":{"fab.learn_family_trial_share":0.0,"job.cpu_quota_percent_per_core":125,"job.memory_high_ask_factor":4.0,"job.memory_max_ask_factor":0.0,"node.scheduler_host":"hubbox","placement.meter_factor":2.0}}"#,
+            r#"{"policy":{"fab.learn_family_trial_share":0.0,"job.cpu_quota_percent_per_core":125,"fab.learn_family_factor":4.0,"monitor.min_poll_s":0.0,"node.scheduler_host":"hubbox","placement.meter_factor":2.0}}"#,
         ).unwrap();
         let mut override_conf = conf.clone();
         override_conf.insert("fabd_node.busy_window_s".into(), json!(180));
@@ -2851,8 +2849,8 @@ mod tests {
         let raw_preserved = read_text(&fabd_json).unwrap();
         for needle in [
             "\"fab.learn_family_trial_share\": 0.0",
-            "\"job.memory_high_ask_factor\": 4.0",
-            "\"job.memory_max_ask_factor\": 0.0",
+            "\"fab.learn_family_factor\": 4.0",
+            "\"monitor.min_poll_s\": 0.0",
             "\"placement.meter_factor\": 2.0",
             "\"job.cpu_quota_percent_per_core\": 125",
         ] {
@@ -2860,14 +2858,14 @@ mod tests {
         }
         assert!(!raw_preserved.contains("\"job.cpu_quota_percent_per_core\": 125.0"));
         let parsed: Value = serde_json::from_str(&raw_preserved).unwrap();
-        for k in ["fab.learn_family_trial_share", "job.memory_high_ask_factor", "job.memory_max_ask_factor", "placement.meter_factor"] {
+        for k in ["fab.learn_family_trial_share", "fab.learn_family_factor", "monitor.min_poll_s", "placement.meter_factor"] {
             assert!(parsed["policy"][k].is_f64(), "{k} must stay JSON float: {parsed}");
         }
         assert!(parsed["policy"]["job.cpu_quota_percent_per_core"].is_u64());
 
         fs::write(
             &fabd_json,
-            r#"{"policy":{"custom.float_knob":3,"fab.learn_family_trial_share":0,"job.cpu_quota_percent_per_core":125,"job.grant_release_grow_share":1,"job.grant_release_margin":2,"job.memory_high_ask_factor":4,"node.compute_memory_percent":90,"node.scheduler_host":"hubbox","placement.admit_overcommit_max":2,"placement.mem_floor_gb":4,"placement.memory_claims":true,"placement.meter_factor":2,"placement.rank_tie_margin":0}}"#,
+            r#"{"policy":{"custom.float_knob":3,"fab.learn_family_trial_share":0,"job.cpu_quota_percent_per_core":125,"job.grant_release_grow_share":1,"job.grant_release_margin":2,"fab.learn_family_factor":4,"node.compute_memory_percent":90,"node.scheduler_host":"hubbox","placement.admit_overcommit_max":2,"placement.mem_floor_gb":4,"placement.memory_claims":true,"placement.meter_factor":2,"placement.rank_tie_margin":0}}"#,
         ).unwrap();
         let cfg_int = crate::daemon::load_fab_config(&state, None, None).unwrap();
         assert!((cfg_int.compute_memory_percent - 90.0).abs() < 1e-9);
@@ -2877,7 +2875,7 @@ mod tests {
         assert!((cfg_int.grant_policy.grant_release_grow_share - 1.0).abs() < 1e-9);
         assert!(cfg_int.rank_tie_margin.abs() < 1e-9);
         assert!(cfg_int.extra.get("fab.learn_family_trial_share").and_then(Value::as_f64).is_some_and(|v| v.abs() < 1e-9));
-        assert!(cfg_int.extra.get("job.memory_high_ask_factor").and_then(Value::as_f64).is_some_and(|v| (v - 4.0).abs() < 1e-9));
+        assert!(cfg_int.extra.get("fab.learn_family_factor").and_then(Value::as_f64).is_some_and(|v| (v - 4.0).abs() < 1e-9));
 
         assert!(apply_policy(&conf, &prior_rel, &mut |_| {}).unwrap(), "rollback pass must repair int-typed float keys");
         let raw_repaired = read_text(&fabd_json).unwrap();
@@ -2886,7 +2884,7 @@ mod tests {
             "\"fab.learn_family_trial_share\": 0.0",
             "\"job.grant_release_grow_share\": 1.0",
             "\"job.grant_release_margin\": 2.0",
-            "\"job.memory_high_ask_factor\": 4.0",
+            "\"fab.learn_family_factor\": 4.0",
             "\"node.compute_memory_percent\": 90.0",
             "\"placement.admit_overcommit_max\": 2.0",
             "\"placement.meter_factor\": 2.0",
@@ -2908,22 +2906,22 @@ mod tests {
         assert!((cfg_float.grant_policy.grant_release_grow_share - 1.0).abs() < 1e-9);
         assert!(cfg_float.rank_tie_margin.abs() < 1e-9);
         assert!(cfg_float.extra.get("fab.learn_family_trial_share").and_then(Value::as_f64).is_some_and(|v| v.abs() < 1e-9));
-        assert!(cfg_float.extra.get("job.memory_high_ask_factor").and_then(Value::as_f64).is_some_and(|v| (v - 4.0).abs() < 1e-9));
+        assert!(cfg_float.extra.get("fab.learn_family_factor").and_then(Value::as_f64).is_some_and(|v| (v - 4.0).abs() < 1e-9));
 
-        fs::write(&fabd_json, r#"{"policy":{"fab.learn_family_trial_share":0,"job.memory_high_ask_factor":4}}"#).unwrap();
+        fs::write(&fabd_json, r#"{"policy":{"fab.learn_family_trial_share":0,"fab.learn_family_factor":4}}"#).unwrap();
         assert!(apply_policy(&conf, &current_rel, &mut |_| {}).unwrap());
         let raw_current = read_text(&fabd_json).unwrap();
         assert!(raw_current.contains("\"fab.learn_family_trial_share\": 0.0"), "{raw_current}");
-        assert!(raw_current.contains("\"job.memory_high_ask_factor\": 4.0"), "{raw_current}");
+        assert!(raw_current.contains("\"fab.learn_family_factor\": 4.0"), "{raw_current}");
         assert!(!apply_policy(&conf, &current_rel, &mut |_| {}).unwrap());
 
-        fs::write(&fabd_json, r#"{"policy":{"fab.learn_family_trial_share":0,"job.memory_high_ask_factor":4}}"#).unwrap();
+        fs::write(&fabd_json, r#"{"policy":{"fab.learn_family_trial_share":0,"fab.learn_family_factor":4}}"#).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let rc = tick_main(&["policy".into(), fabd_json.to_string_lossy().into_owned(), "{}".into()], &mut out, &mut err);
         assert_eq!(rc, 0, "stderr={}", String::from_utf8_lossy(&err));
         let raw_cli = read_text(&fabd_json).unwrap();
         assert!(raw_cli.contains("\"fab.learn_family_trial_share\": 0.0"), "{raw_cli}");
-        assert!(raw_cli.contains("\"job.memory_high_ask_factor\": 4.0"), "{raw_cli}");
+        assert!(raw_cli.contains("\"fab.learn_family_factor\": 4.0"), "{raw_cli}");
     }
 }
 
@@ -3310,7 +3308,7 @@ mod fabd_node_hardening_tests {
     // STOP_MARGIN_S) before its SIGKILL, and the next fabd has DEFAULT_STARTUP_WAIT_MS to bind.
     #[test]
     fn shipped_client_door_wait_covers_the_unit_stop_and_the_next_start() {
-        let shipped: Value = serde_json::from_str(include_str!("../../../../go/fabclient/client-settings.json")).unwrap();
+        let shipped: Value = serde_json::from_str(include_str!("../../../../go/client/internal/fabd/client-settings.json")).unwrap();
         let wait = shipped["client.door_restart_wait_s"].as_i64().expect("client.door_restart_wait_s is shipped");
         let s = Scratch::new("door-wait-window");
         let window = stop_budget_s(s.path())
@@ -3398,5 +3396,23 @@ mod fabd_node_hardening_tests {
             .collect();
         expected.sort_unstable();
         assert_eq!(lines, expected.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn load_settings_resolves_words_deltas() {
+        let s = Scratch::new("fabd-node-delta");
+        let global = s.path().join("_global");
+        fs::create_dir_all(&global).unwrap();
+        fs::write(
+            global.join("settings.json"),
+            serde_json::json!({"fabd_node.reboot_boxes": {"add": ["box-a"], "drop": []}}).to_string(),
+        )
+        .unwrap();
+        let conf = load_settings(s.path()).expect("load_settings");
+        assert_eq!(
+            conf.get("fabd_node.reboot_boxes"),
+            Some(&serde_json::json!(["box-a"])),
+            "fabd_node words delta must resolve to a list"
+        );
     }
 }

@@ -114,8 +114,9 @@ verdict (`fab dispatch verdict <row> <tip> --concur|--fix <evidence>`).
 
 ### 4. Land a tip
 
-Build in the lane. Before your work goes in, run the red test, then the tests of the code you touched, once: the
-rest runs by itself, so no whole gate by hand.
+Build in the lane. Before your work goes in, run the red test if the change needs one (a fault that would hurt;
+anything else is shown by use), then the tests of the code you touched, once, all in one command: the rest runs by
+itself, so no whole gate by hand.
 
 ```
 fab test --repo . -- <the tests of what you touched>
@@ -147,7 +148,7 @@ tip. A routine event is: process it, post it, end your turn. The beacon re-wakes
 - **A wake is proof the beacon works.** Do not re-arm on wake.
 - **UNKNOWN is not empty.** An unreadable fold, a warming resident or a refused read means your obligations
   are unknown, never that you have none. Say UNKNOWN and name what could not be read.
-- **Only the owner clears** visibility flips, public pushes and PRs, money, and inputs only a human holds
+- **Only the owner clears** visibility flips, public pushes and PRs beyond his standing gos, money, and inputs only a human holds
   (logins, credentials). Everything reversible you decide yourself and record.
 - **Pass chat text in single quotes or on stdin**, never in double quotes that evaluate backticks or `$`.
 

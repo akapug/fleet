@@ -34,7 +34,7 @@ var unitLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`)
 var unitNever = []string{"meld.block", "seats.manage", "settings.set", "settings.scoped_set", "settings.revert", "identity.add",
 	"identity.revoke", "identity.bind", "identity.rename", "chat.read_any_lane", "history.rewind"}
 
-// validUnitName is unitOf's own rule (unitkey.go): a leaf systemd .service name, the only shape the reader ever looks up. It is
+// validUnitName is ownkey.UnitOf's own rule: a leaf systemd .service name, the only shape the reader ever looks up. It is
 // also a file name under unit-keys, so anything with a path separator, a NUL or another suffix is refused, never joined.
 func validUnitName(unit string) bool {
 	return !strings.ContainsAny(unit, "/\x00") && strings.HasSuffix(unit, ".service") && unit != ".service"

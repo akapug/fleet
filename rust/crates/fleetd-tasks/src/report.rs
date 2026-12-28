@@ -68,6 +68,7 @@ pub(crate) fn command(
 type Answer = (String, bool, Option<(String, String)>);
 
 /// `Answer` or the refusal.
+/// native-only: a report's open episode, which the door files natively
 fn report(
     record: &mut Record,
     args: &[String],
@@ -103,9 +104,9 @@ fn report(
     }
     got.insert("title".into(), Value::from(parsed.text.join(" ")));
     got.insert("verb".into(), Value::from("report"));
-    let ranks = record.settings.priorities.clone();
+    let ranks = fleetd_infra::intent::PRIORITIES;
     let priority = text("priority");
-    if !ranks.contains(&priority) {
+    if !ranks.contains(&priority.as_str()) {
         return Err(format!("--priority is one of {}", ranks.join(", ")));
     }
     if ["cause", "event_id", "project"].iter().any(|k| text(k).trim().is_empty()) || got["title"].as_str().unwrap_or("").trim().is_empty() {
@@ -135,7 +136,7 @@ fn report(
                 if stated.is_some() {
                     row.insert("intent".into(), stated_intent.clone());
                 }
-                let held = ranks.iter().position(|p| p == s(&row, "priority"));
+                let held = ranks.iter().position(|p| *p == s(&row, "priority"));
                 let reported = ranks.iter().position(|p| *p == priority);
                 if held.is_none_or(|h| reported.is_some_and(|n| n < h)) {
                     row.insert("priority".into(), Value::from(priority.as_str()));

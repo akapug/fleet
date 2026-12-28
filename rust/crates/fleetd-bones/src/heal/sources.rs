@@ -216,19 +216,6 @@ impl Presence {
         }
         out
     }
-
-    #[allow(dead_code)]
-    pub fn show(&self, path: &str) -> Option<String> {
-        let (git, sha) = {
-            let inner = hold(&self.inner);
-            if !Self::bound(&inner) {
-                return None;
-            }
-            let Some((sha, _, _)) = &inner.published else { return None };
-            (inner.git.clone().expect("bound"), sha.clone())
-        };
-        git_show(&git, &format!("{sha}:{path}")).ok().flatten()
-    }
 }
 
 type Looked = Result<(Answer, Option<(String, Option<String>)>), String>;
@@ -454,7 +441,7 @@ impl Body for DeferredHeal {
         };
         hold(&self.fold).presence = Some(Arc::clone(&self.presence));
         let s = (self.now)();
-        // Presence binds the checkout's git at the commit whose code runs, over heal.guard_source_paths.
+        // Presence binds the checkout's git at the commit whose code runs, over the guard source paths.
         self.presence.bind(checkout.git.clone(), &checkout.present_ref, s.guard_source_paths.clone());
         // heal-presence: the code that runs at the published commit.
         let body = Box::new(PresenceJob::new(Arc::clone(&self.presence)));

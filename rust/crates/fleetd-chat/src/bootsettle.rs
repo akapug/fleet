@@ -18,7 +18,7 @@ use crate::store::ChatStore;
 use fleetd_infra::duty::CliAnswer;
 use serde_json::Value;
 
-/// The two settings the digest reads (both shipped in `fleetd-chat/src/settings.json`).
+/// The two settings the digest reads (both in the shipped catalog).
 pub struct DigestSettings {
     pub window_s: i64,
     pub rows: i64,
@@ -27,8 +27,9 @@ pub struct DigestSettings {
 impl DigestSettings {
     pub fn of(store: &ChatStore) -> Self {
         let s = store.settings();
+        const BOOT_DIGEST_WINDOW_S: i64 = 1_209_600;
         Self {
-            window_s: s.int("chat.boot_digest_window_s"),
+            window_s: BOOT_DIGEST_WINDOW_S,
             rows: s.int("chat.boot_digest_rows").max(1),
         }
     }
@@ -301,7 +302,7 @@ reboot may have hidden; moving positions and --apply are not served here yet)";
     }
     if !args.iter().any(|a| a == "--positions") {
         let why = match args.first() {
-            None => "fleet chat restore-journal: missing required --positions flag (dry-run digest only; journal restore runs via chat.restore_journal)".to_owned(),
+            None => "fleet chat restore-journal: missing required --positions flag (reads only) or --apply (writes the rebuild); nothing was written".to_owned(),
             Some(bad) => format!(
                 "fleet chat restore-journal: unknown argument {} — takes --positions",
                 crate::names::sentence_safe(bad)

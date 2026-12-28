@@ -600,7 +600,7 @@ fn holds_freed<R: std::borrow::Borrow<Map<String, Value>>>(
     now: f64,
     git: &Git,
 ) -> (Vec<HoldFreed>, Vec<String>) {
-    let lift_s = crate::resident::idleassigned::standdown_lift_s(&crate::resident::values(root));
+    let lift_s = crate::resident::idleassigned::STANDDOWN_LIFT_S;
     let (mut out, mut why) = (Vec::new(), Vec::new());
     // The shas the held rows' texts name are gathered first, so the live release is read once and git is asked
     // once over the whole list (the shape `landed_marks` and `version_waits` already take).
@@ -695,13 +695,7 @@ fn trunk_commits(repo: &Path, st: &Settings, git: &Git, since: f64, max: usize) 
 }
 
 fn fmt_age(seconds: i64) -> String {
-    if seconds >= 86_400 {
-        format!("{}d", seconds / 86_400)
-    } else if seconds >= 3600 {
-        format!("{}h", seconds / 3600)
-    } else {
-        format!("{}m", (seconds / 60).max(1))
-    }
+    fleetd_infra::time::ago_words(seconds.max(60))
 }
 
 pub mod late_probe {
@@ -734,7 +728,7 @@ fn digest(owner: &str, items: &[&Item], bound: u64, late: &[&Late], proposals: &
     // A row that LOOKS done: it names what to do with it, because a digest that names a thing and says nothing about
     // what to do is a nag, not a list.
     if !proposals.is_empty() {
-        out.push(format!("  {} close proposal(s) standing, oldest first — only the project lead may end one:", proposals.len()));
+        out.push(format!("  {} close proposal(s) standing, oldest first — another expert of the project may confirm one:", proposals.len()));
         for p in proposals {
             out.push(format!(
                 "  {:<14} {:<5} proposed by {}, {}d ago -> confirm it or say why not: {}",
@@ -764,7 +758,7 @@ fn digest(owner: &str, items: &[&Item], bound: u64, late: &[&Late], proposals: &
         out.push(format!("  {} hold(s) whose wait already happened:", holds.len()));
         for item in holds {
             let title = if item.title.is_empty() { String::new() } else { format!("\"{}\" ", item.title.chars().take(60).collect::<String>()) };
-            out.push(format!("  {:<14} {title}-> {}: end the hold (`fab task end {}`) or say why it still stands", item.id, item.kind, item.id));
+            out.push(format!("  {:<14} {title}-> {}: end the hold (`fab task standdown {} --end WHY`) or say why it still stands", item.id, item.kind, item.id));
         }
     }
     out.push("Reply CONCUR or OVERRULE per line, on the row in `fab task`.".into());
@@ -1166,6 +1160,7 @@ pub fn end_asks(root: &Path, tasks: &Tasks, dry: bool) -> Result<Vec<(String, St
 /// [`Tasks::task_union`], the one read the sweep and the timer age. The record is live: the resident appends to it while a
 /// cold read verifies its seal, so the append's race is re-proved a bounded few times before the read says it cannot. Any
 /// other Err — an absent record, a torn chain, a bound spent — is the record's own answer and refuses on the first read.
+/// native-only: whether the file is there; the rows are `Tasks::task_union`'s
 fn fold_read(st: &Settings, tasks: &Tasks) -> Result<TaskUnion, String> {
     let path = tasks.root().join(&st.ledger_file);
     let held = std::fs::metadata(&path).is_ok_and(|m| m.is_file());

@@ -1,13 +1,14 @@
-//! Live reads take ONE bounded `systemctl --user list-unit-files` plus batched `systemctl --user show` calls (one for
-//! non-ignored enabled triggers, one for their unique targets — at most 3 bounded child reads on a normal hub, never a
-//! 2N per-unit subprocess loop). Fixtures drive [`guard_batched`] and [`judge`] directly, so no tooth touches the live
-//! user manager.
+//! Live reads ride the shared per-window census in `fleetd_infra::unit_census` (goal/12): one bounded
+//! `systemctl --user list-unit-files` plus batched `systemctl --user show` calls per [`CENSUS_TTL_NS`](fleetd_infra::unit_census::CENSUS_TTL_NS)
+//! window serves every look, so repeat reads spawn nothing inside the window. Fixtures drive [`guard_batched`]
+//! and [`judge`] directly, so no tooth touches the live user manager.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-/// Maximum unit names per `systemctl --user show` invocation so argv stays far below `ARG_MAX`.
-const SHOW_CHUNK: usize = 200;
+/// `systemctl show` output (blocks separated by blank lines) keyed by `Id=` and every alias token in
+/// `Names=` — the shared census's parser, so the guard and named-unit reads index a block the same way.
+pub use fleetd_infra::unit_census::parse_show_blocks;
 
 /// One trigger's verdict: OK, or RED with the reason and the target's own state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,63 +146,14 @@ pub fn enabled_triggers(listing: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse a multi-unit `systemctl show` output (blocks separated by blank lines) into a map keyed by `Id=` and every
-/// alias token in `Names=`.
-pub fn parse_show_blocks(out: &str) -> BTreeMap<String, String> {
-    let mut blocks = BTreeMap::new();
-    let mut cur = String::new();
-    let mut flush = |block: &mut String| {
-        if block.trim().is_empty() {
-            block.clear();
-            return;
-        }
-        if let Some(id) = prop(block, "Id").filter(|s| !s.is_empty()) {
-            blocks.insert(id, block.clone());
-        }
-        if let Some(names) = prop(block, "Names") {
-            for name in names.split_whitespace() {
-                if !name.is_empty() {
-                    blocks.entry(name.to_owned()).or_insert_with(|| block.clone());
-                }
-            }
-        }
-        block.clear();
-    };
-    for line in out.lines() {
-        if line.trim().is_empty() {
-            flush(&mut cur);
-        } else {
-            cur.push_str(line);
-            cur.push('\n');
-        }
-    }
-    flush(&mut cur);
-    blocks
-}
+/// The properties the guard judges, as one census `--property=` list (normalized inside the census).
+const SHOW_PROPS: &str = "Id,Names,Triggers,Unit,UnitFileState,LoadState,ExecStart";
 
-/// Read a batch of units' `show` properties in bounded chunks (one `systemctl --user show` per chunk).
+/// Read a batch of units' `show` properties — the shared census's named-units probe
+/// ([`fleetd_infra::unit_census::user_unit_show_named`]), sorted, deduplicated, chunked and memoized per window.
 pub fn show_units(units: &[String], timeout: Duration) -> Result<BTreeMap<String, String>, String> {
-    let mut all = BTreeMap::new();
-    for chunk in units.chunks(SHOW_CHUNK) {
-        let mut cmd = std::process::Command::new("systemctl");
-        cmd.args([
-            "--user",
-            "show",
-            "--property=Id,Names,Triggers,Unit,UnitFileState,LoadState,ExecStart",
-            "--",
-        ]);
-        cmd.args(chunk);
-        let out = fleetd_infra::child::bounded(&mut cmd, None, timeout)
-            .map_err(|e| format!("systemctl show did not read ({e}): dead triggers are UNKNOWN"))?;
-        let status = out
-            .status
-            .ok_or_else(|| "systemctl show did not answer in time: dead triggers are UNKNOWN".to_owned())?;
-        if !status.success() {
-            return Err(format!("systemctl refused show ({status}): dead triggers are UNKNOWN"));
-        }
-        all.extend(parse_show_blocks(&String::from_utf8_lossy(&out.out)));
-    }
-    Ok(all)
+    fleetd_infra::unit_census::user_unit_show_named(units, SHOW_PROPS, timeout)
+        .map_err(|e| format!("{e}: dead triggers are UNKNOWN"))
 }
 
 /// The whole guard over a `list-unit-files` listing and a batched `show` reader (injected so teeth drive it with
@@ -264,19 +216,11 @@ pub fn guard_batched(
     Ok(out)
 }
 
-/// Live read over the user manager: one bounded `list-unit-files` plus batched `show_units` calls.
+/// Live read over the user manager: the shared per-window `list-unit-files` census
+/// ([`fleetd_infra::unit_census::user_trigger_files`]) plus batched `show_units` calls.
 pub fn read_live(ignore: &[String], timeout: Duration) -> Result<Vec<TriggerVerdict>, String> {
-    let mut cmd = std::process::Command::new("systemctl");
-    cmd.args(["--user", "list-unit-files", "--type=path,timer", "--no-legend", "--no-pager"]);
-    let out = fleetd_infra::child::bounded(&mut cmd, None, timeout)
-        .map_err(|e| format!("the unit listing did not read ({e}): dead triggers are UNKNOWN"))?;
-    let status = out
-        .status
-        .ok_or_else(|| "the unit listing did not answer in time: dead triggers are UNKNOWN".to_owned())?;
-    if !status.success() {
-        return Err(format!("systemctl refused the unit listing ({status}): dead triggers are UNKNOWN"));
-    }
-    let listing = String::from_utf8_lossy(&out.out).into_owned();
+    let listing = fleetd_infra::unit_census::user_trigger_files()
+        .map_err(|e| format!("{e}: dead triggers are UNKNOWN"))?;
     guard_batched(&listing, |units| show_units(units, timeout), ignore)
 }
 

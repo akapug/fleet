@@ -2,14 +2,15 @@
 use crate::argv::{Opt, Parsed};
 use crate::goals::{self, Stop};
 use crate::record::{closed, s, Expect, Record, Row};
-use crate::settings::Settings;
+use crate::settings::{Settings, FIELD_MAX};
+use fleetd_infra::intent::PRIORITIES;
 use crate::text::{collapse, repr};
-use crate::verbs::{self, flag, obj, said, stamp, Done};
+use crate::verbs::{self, flag, obj, said, stamp, switch, Done};
 use fleetd_infra::duty::Roster;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-pub(crate) const OPTS: [Opt; 20] = [
+pub(crate) const OPTS: [Opt; 21] = [
     Opt("--priority", "priority", true, false),
     Opt("--project", "project", true, false),
     Opt("--due", "due", true, false),
@@ -27,6 +28,7 @@ pub(crate) const OPTS: [Opt; 20] = [
     // What is different this time, owed by a card that changes on a row he has answered (`fleet decide file`'s name for it).
     Opt("--asked-before", "asked_before", true, false),
     Opt("--ref", "ref", true, false),
+    Opt("--replace-criterion", "replace_criteria", true, false),
     // What done is, ADDED to the row (never replaced, so a close's words cannot be loosened): the way a row filed
     // without it is made whole, alone or beside --ref.
     Opt("--criterion", "criteria", true, false),
@@ -39,23 +41,23 @@ pub(crate) const OPTS: [Opt; 20] = [
 /// append dest into a list (`push_field`) and any other dest into a scalar; `label_lists` reads `add_label`/
 /// `remove_label` as a list, so a label edit parsed without its append dest reads as no edit at all. One set names
 /// both, so a verb call cannot drop one while keeping the other.
-pub(crate) const UPDATE_APPENDS: [&str; 5] = ["add_label", "remove_label", "ref", "criteria", "after"];
+pub(crate) const UPDATE_APPENDS: [&str; 6] = ["add_label", "remove_label", "ref", "criteria", "replace_criteria", "after"];
 
 /// Maximum length of a user task/goal label.
 const LABEL_MAX: usize = 64;
 
 pub(crate) const OWN_PROJECT: &str = "fleet";
 
-/// argparse's `choices=` for --priority (the ranks `tasks.priorities` names) and for --intent, whose words are
+/// argparse's `choices=` for --priority (`intent::PRIORITIES`) and for --intent, whose words are
 /// the one copy's (fleetd-infra `intent::INTENTS`): the words a row may state are the words every reader knows.
-pub(crate) fn refused_choice(settings: &Settings, dest: &str, value: &str) -> Option<String> {
+pub(crate) fn refused_choice(dest: &str, value: &str) -> Option<String> {
     if dest == "intent" && fleetd_infra::intent::read(value).is_none() {
         return Some(format!("invalid choice: {} (choose from probe = local, never ships, or scale = meant to ship)", repr(value)));
     }
-    if dest != "priority" || settings.priorities.iter().any(|p| p == value) {
+    if dest != "priority" || PRIORITIES.contains(&value) {
         return None;
     }
-    let ranks: Vec<String> = settings.priorities.iter().map(|p| repr(p)).collect();
+    let ranks: Vec<String> = PRIORITIES.iter().map(|p| repr(p)).collect();
     Some(format!("invalid choice: {} (choose from {})", repr(value), ranks.join(", ")))
 }
 
@@ -76,13 +78,21 @@ pub(crate) fn criteria_asked(got: &Parsed) -> Vec<String> {
     got.opts.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
+pub(crate) fn replace_criterion_asked(got: &Parsed) -> Vec<String> {
+    got.opts.get("replace_criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
 /// The words `--after` named. Empty when not asked.
 pub(crate) fn after_asked(got: &Parsed) -> Vec<&str> {
     got.opts.get("after").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect()
 }
 
+pub(crate) fn unwait_asked(got: &Parsed) -> bool {
+    !clock_asked(got) && flag(&got.opts, "waits_for").is_some_and(|w| w.trim() == "none")
+}
+
 pub(crate) fn correction(got: &Parsed) -> Option<&'static str> {
-    if !criteria_asked(got).is_empty() {
+    if !criteria_asked(got).is_empty() || !replace_criterion_asked(got).is_empty() {
         return Some("criteria");
     }
     if !ref_asked(got).is_empty() {
@@ -96,7 +106,7 @@ pub(crate) fn ref_asked(got: &Parsed) -> Vec<String> {
     got.opts.get("ref").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
-fn clean_label(raw: &str, qa_label: &str) -> Result<String, String> {
+fn clean_label(raw: &str) -> Result<String, String> {
     if raw.chars().any(char::is_control) {
         return Err(format!("invalid label {}: control characters are not allowed", repr(raw)));
     }
@@ -113,9 +123,9 @@ fn clean_label(raw: &str, qa_label: &str) -> Result<String, String> {
             repr(t)
         ));
     }
-    if !qa_label.is_empty() && t == qa_label {
+    if t == crate::settings::QA_LABEL {
         return Err(format!(
-            "label {} is managed by the QA hold (tasks.qa_label); use `fab task observed` to clear it",
+            "label {} is managed by the QA hold; use `fab task observed` to clear it",
             repr(t)
         ));
     }
@@ -123,12 +133,11 @@ fn clean_label(raw: &str, qa_label: &str) -> Result<String, String> {
 }
 
 /// Validate, trim, deduplicate, and check add/remove label conflicts in-place on `fields`.
-pub(crate) fn validate_labels(fields: &mut Map<String, Value>, settings: &Settings) -> Result<(), String> {
-    let qa = settings.qa_label.trim();
+pub(crate) fn validate_labels(fields: &mut Map<String, Value>) -> Result<(), String> {
     let collect = |key: &str| -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         for item in fields.get(key).and_then(Value::as_array).into_iter().flatten() {
-            let label = clean_label(item.as_str().unwrap_or(""), qa)?;
+            let label = clean_label(item.as_str().unwrap_or(""))?;
             if !out.contains(&label) {
                 out.push(label);
             }
@@ -167,10 +176,13 @@ pub(crate) fn label_args(got: &Parsed) -> (Vec<String>, Vec<String>) {
     label_lists(&got.opts)
 }
 
+const ONE_OF: &str = "--priority RANK, --project NAME, --due WHEN, --recheck DUR, label edits (--add-label/--remove-label), --ref PATH [--ref PATH]..., --criterion TEXT [--criterion TEXT]..., --replace-criterion TEXT [--replace-criterion TEXT]..., --intent probe|scale, --after task/N|live:SHA|at:STAMP|his:call|none, --waits-for none, --do/--where/--takes/--if-not/--tried TEXT, or --look 'KIND ARG' --look-must 'PHRASE'";
+
 pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), String> {
     let labels = labels_asked(got);
     let refs = ref_asked(got);
     let criteria = criteria_asked(got);
+    let replacing = replace_criterion_asked(got);
     let look = got.opts.contains_key("look");
     if !look && got.opts.contains_key("look_must") {
         return Err("--look-must needs --look 'KIND ARG'".into());
@@ -181,7 +193,8 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
         .count()
         + usize::from(labels)
         + usize::from(!after_asked(got).is_empty())
-        + usize::from(!refs.is_empty() || !criteria.is_empty())
+        + usize::from(unwait_asked(got))
+        + usize::from(!refs.is_empty() || !criteria.is_empty() || !replacing.is_empty())
         + usize::from(look);
     if asked != 1 {
         if look {
@@ -199,7 +212,10 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
         if labels {
             return Err("update takes exactly one of --priority, --project, --due, --recheck, or label edits (--add-label/--remove-label)".into());
         }
-        return Err("update takes exactly one of --priority, --project, --due or --recheck".into());
+        let row = got.id.as_deref().unwrap_or("ID");
+        return Err(format!(
+            "update takes exactly one of {ONE_OF}, or `fleet step {row} --act TEXT` when the ask is a next step"
+        ));
     }
     // Fault 4: the look's reading and its must are checked when the row is WRITTEN (one argument, nonempty must).
     if look {
@@ -208,7 +224,7 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
         crate::resident::lookrun::check_at_write(reading, must)?;
     }
     if labels {
-        validate_labels(&mut got.opts, settings)?;
+        validate_labels(&mut got.opts)?;
     }
     let why = because(got);
     if look && why.is_empty() {
@@ -230,14 +246,34 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
             if text.is_empty() {
                 return Err("--criterion names what done is".into());
             }
-            if text.chars().count() > settings.field_max {
-                return Err(format!("--criterion carries {} characters, over the {}-character bound (tasks.field_max)", text.chars().count(), settings.field_max));
+            if text.chars().count() > FIELD_MAX {
+                return Err(format!("--criterion carries {} characters, over the {}-character bound", text.chars().count(), FIELD_MAX));
             }
             if !said.contains(&text) {
                 said.push(text);
             }
         }
         got.opts.insert("criteria".into(), Value::Array(said.into_iter().map(Value::from).collect()));
+    }
+    let replace_criteria = replace_criterion_asked(got);
+    if !replace_criteria.is_empty() {
+        if why.is_empty() {
+            return Err("--replace-criterion needs --because TEXT naming why done changes now".into());
+        }
+        let mut said: Vec<String> = Vec::new();
+        for raw in &replace_criteria {
+            let text = crate::text::field(raw.trim());
+            if text.is_empty() {
+                return Err("--replace-criterion names what done is".into());
+            }
+            if text.chars().count() > FIELD_MAX {
+                return Err(format!("--replace-criterion carries {} characters, over the {}-character bound", text.chars().count(), FIELD_MAX));
+            }
+            if !said.contains(&text) {
+                said.push(text);
+            }
+        }
+        got.opts.insert("replace_criteria".into(), Value::Array(said.into_iter().map(Value::from).collect()));
     }
     if !refs.is_empty() {
         if why.is_empty() {
@@ -247,7 +283,7 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
         for raw in &refs {
             // Accepts repo-relative paths and well-formed typed non-path refs (`mood:SEAT`, `meld:...`, `waits-on:...`)
             // while refusing bare/untyped non-path strings, URL schemes, and `claimed:` spoofing.
-            let item = match crate::commitproof::validate_task_ref(raw, settings.field_max)? {
+            let item = match crate::commitproof::validate_task_ref(raw)? {
                 crate::commitproof::TaskRef::Path(p) | crate::commitproof::TaskRef::Typed(p) => p,
             };
             if !validated.contains(&item) {
@@ -303,12 +339,55 @@ pub(crate) fn moved_project(root: &Path, name: &str) -> Result<String, String> {
     }
     names.sort();
     names.dedup();
-    if names.iter().any(|n| n == name) {
-        return Ok(name.into());
+    if let Some(known) = names.iter().find(|n| n.as_str() == name) {
+        return Ok(known.clone());
     }
+    let near = nearest(&names, name);
     let shown: Vec<&str> = names.iter().take(10).map(String::as_str).collect();
     let more = if names.len() > 10 { ", ..." } else { "" };
-    Err(format!("unknown project {} (the registry publishes: {}{more})", repr(name), shown.join(", ")))
+    Err(match near {
+        Some(near) => format!(
+            "unknown project {} (did you mean {}? the registry publishes: {}{more})",
+            repr(name), repr(near), shown.join(", ")
+        ),
+        None => format!("unknown project {} (the registry publishes: {}{more})", repr(name), shown.join(", ")),
+    })
+}
+
+/// The published name `name` most nearly reads as: the one with the smallest edit distance to it, when that distance
+/// is small enough to be a misspelling of ONE name rather than a coincedence. A case-insensitive match counts as
+/// distance 0 when the letters are the same and only the spelling differs.
+fn nearest<'a>(names: &'a [String], name: &str) -> Option<&'a str> {
+    let lower = name.to_lowercase();
+    if let Some(exact) = names.iter().find(|n| n.to_lowercase() == lower) {
+        return Some(exact);
+    }
+    let bound = (name.len() / 3).clamp(1, 4);
+    let mut best: Option<(usize, &str)> = None;
+    for candidate in names {
+        let distance = distance(candidate, name);
+        if distance > bound {
+            continue;
+        }
+        if best.is_none_or(|(best_at, _)| distance < best_at) {
+            best = Some((distance, candidate.as_str()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+/// Levenshtein distance between two names, bounded above by `bound` (a name further than that is not a near one).
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let mut prev: Vec<usize> = (0..=b.chars().count()).collect();
+    for (i, ac) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.chars().count() + 1];
+        for (j, bc) in b.chars().enumerate() {
+            cur[j + 1] = if ac == bc { prev[j] } else { 1 + prev[j].min(prev[j + 1]).min(cur[j]) };
+        }
+        prev = cur;
+    }
+    prev[b.chars().count()]
 }
 
 fn unread(why: &str, name: &str) -> String {
@@ -509,8 +588,10 @@ pub(crate) fn update(
     record.locked(|r| {
         let current = editable_row(r, id, scope)?;
         let now = crate::clock::now();
+        let maker = r.maker(id).map(str::to_owned);
+        let filer = |what: &str| filer_may_correct(maker.as_deref(), &current, by, what);
         let mut proposal_ended = false;
-        let (mut row, note, message) = if !criteria_asked(got).is_empty() {
+        let (mut row, note, message) = if !criteria_asked(got).is_empty() || !replace_criterion_asked(got).is_empty() {
             if !may_correct(r.root(), &r.settings, &current, by) {
                 return Err("only the row's owner, its project's lead or the integrator may correct its criteria".into());
             }
@@ -522,17 +603,38 @@ pub(crate) fn update(
             }
             let mut held: Vec<Value> = current.get("criteria").and_then(Value::as_array).cloned().unwrap_or_default();
             let before = held.len();
-            for text in criteria_asked(got) {
+            // What the row held BEFORE this ask, so "unchanged" is a fact about the LIST, never about a count: a
+            // replacement that leaves FEWER criteria than the row held is a write, not an "already unchanged".
+            let prior = held.clone();
+            let asked = criteria_asked(got);
+            let replaces = !replace_criterion_asked(got).is_empty();
+            let mut history: Vec<Value> = Vec::new();
+            if replaces {
+                let mut held_history = current.get("criteria_history").and_then(Value::as_array).cloned().unwrap_or_default();
+                if !held.is_empty() {
+                    held_history.push(json!({"criteria": held.clone(), "by": by, "at": now, "because": why}));
+                }
+                history = held_history;
+                // What this ask leaves: the criteria it names, beside any `--criterion` asked with them.
+                held = replace_criterion_asked(got).into_iter().map(Value::from).collect();
+            }
+            for text in asked {
                 if !held.iter().any(|h| h.as_str() == Some(&text)) {
                     held.push(Value::from(text));
                 }
             }
-            let added = held.len() - before;
+            let now_len = held.len();
+            let held_same = held == prior;
             let mut row = current.clone();
+            if !history.is_empty() {
+                row.insert("criteria_history".into(), Value::Array(history));
+            }
             row.insert("criteria".into(), Value::Array(held));
-            verbs::guard_text_over_bound(&r.settings, &row.iter().filter(|(k, _)| k.as_str() == "criteria").map(|(k, v)| (k.clone(), v.clone())).collect())?;
-            if row.get("close_proposal").filter(|p| p.is_object()).is_some_and(|p| {
-                !crate::verbs::close::reason_matches_criteria(&row, p.get("reason").and_then(Value::as_str).unwrap_or(""))
+            verbs::guard_text_over_bound(&row.iter().filter(|(k, _)| k.as_str() == "criteria").map(|(k, v)| (k.clone(), v.clone())).collect())?;
+            verbs::guard_text_over_bound(&row.iter().filter(|(k, _)| k.as_str() == "criteria_history").map(|(k, v)| (k.clone(), v.clone())).collect())?;
+            // A proposal was judged against the criteria it was made on; a lead must not confirm it against others.
+            if !held_same && row.get("close_proposal").filter(|p| p.is_object()).is_some_and(|p| {
+                crate::verbs::close::weighed_criteria(p.get("reason").and_then(Value::as_str).unwrap_or(""))
             }) {
                 row.remove("close_proposal");
                 proposal_ended = true;
@@ -540,27 +642,35 @@ pub(crate) fn update(
             let paths = ref_asked(got);
             let mut moved = false;
             if !paths.is_empty() {
-                if let Some((mut with, old)) = ref_fields(&row, &paths) {
+                if let Some((mut with, old)) = ref_fields(&row, &paths)? {
                     with.insert("ref_correction".into(), json!({"from": old, "to": paths, "by": by, "at": now, "because": why}));
                     row = with;
                     moved = true;
                 }
             }
-            if added == 0 && !moved && !proposal_ended {
+            if held_same && !moved && !proposal_ended {
                 return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
             }
             let refs = if moved { format!(", ref -> {}", paths.join(", ")) } else { String::new() };
             let ended = if proposal_ended { "; ended pending close proposal" } else { "" };
-            (row, format!("criteria +{added}{refs}{ended}: {why}"), format!("updated {id}: criteria +{added}{refs}{ended}"))
+            let delta = if replaces {
+                format!("criteria now {now_len} (replaced {before})")
+            } else {
+                format!("criteria +{}", now_len - before)
+            };
+            (row, format!("{delta}{refs}{ended}: {why}"), format!("updated {id}: {delta}{refs}{ended}"))
         } else if !ref_asked(got).is_empty() {
-            if !may_correct(r.root(), &r.settings, &current, by) {
+            let paths = ref_asked(got);
+            if !may_correct(r.root(), &r.settings, &current, by)
+                && !may_add_mood_ref(r.root(), &r.settings, &current, by, &paths)
+                && !filer("ref")
+            {
                 return Err("only the row's owner, its project's lead or the integrator may correct its ref".into());
             }
             if closed(&current) {
                 return Err(format!("{} is {}; its ref is stopped", s(&current, "id"), s(&current, "state")));
             }
-            let paths = ref_asked(got);
-            let Some((mut row, old)) = ref_fields(&current, &paths) else {
+            let Some((mut row, old)) = ref_fields(&current, &paths)? else {
                 return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
             };
             let shown = |list: &[String]| if list.is_empty() { "none".to_owned() } else { list.join(", ") };
@@ -576,7 +686,7 @@ pub(crate) fn update(
         } else if let Some(intent) = flag(&got.opts, "intent") {
             // Asked again on the row under the lock, as the ref leg is. A closed row is corrected too: the door reads the
             // intent of whatever row a lane is bound to, so a refusal here would leave that lane no way back.
-            if !may_correct(r.root(), &r.settings, &current, by) {
+            if !may_correct(r.root(), &r.settings, &current, by) && !filer("intent") {
                 return Err("only the row's owner, its project's lead or the integrator may correct its intent".into());
             }
             let old = current.get("intent").and_then(Value::as_str);
@@ -615,14 +725,24 @@ pub(crate) fn update(
             let note = format!("project {} -> {target}: {why}", old.as_deref().unwrap_or("unscoped"));
             (row, note, format!("moved {id} to project {target}"))
         } else if !after_asked(got).is_empty() {
-            if !may_correct(r.root(), &r.settings, &current, by) {
-                return Err("only the row's owner, its project's lead or the integrator may say what it waits for".into());
+            // `after_landed`: who asked landed every commit named, from this row's lane (`verbs::fenced`).
+            let landed = switch(&got.opts, "after_landed");
+            let corrects = may_correct(r.root(), &r.settings, &current, by);
+            if !corrects && !landed {
+                return Err(wait_refusal(id));
             }
             if closed(&current) {
                 return Err(format!("{} is {}; it waits for nothing", s(&current, "id"), s(&current, "state")));
             }
             // Judged and resolved before the lock (`verbs::fenced`); `none` arrives as itself.
-            let items: Vec<&str> = after_asked(got).into_iter().filter(|w| *w != "none").collect();
+            let mut items: Vec<&str> = after_asked(got).into_iter().filter(|w| *w != "none").collect();
+            // Who only landed the change adds to what the row waits for, and takes nothing off it.
+            if !corrects && fleetd_bones::row_block::after_wait(&current).is_some() {
+                let mut held = crate::resident::after::items_of(&current);
+                held.retain(|h| !items.contains(h));
+                held.append(&mut items);
+                items = held;
+            }
             let mut row = current.clone();
             row.remove("after_freed");
             row.remove("after_begun");
@@ -640,6 +760,21 @@ pub(crate) fn update(
             }
             let shown = if items.is_empty() { "nothing".to_owned() } else { items.join(", ") };
             (row, format!("waits for {shown}"), format!("updated {id}: waits for {shown}"))
+        } else if unwait_asked(got) {
+            if !may_correct(r.root(), &r.settings, &current, by) {
+                return Err(wait_refusal(id));
+            }
+            if closed(&current) {
+                return Err(format!("{} is {}; it waits for nothing", s(&current, "id"), s(&current, "state")));
+            }
+            let mut row = current.clone();
+            // A moved clock's `because` holds its row too while the date is ahead: a wait, taken off with the text.
+            row.remove("waits_for");
+            row.remove("clock_move");
+            if row == current {
+                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
+            }
+            (row, "waits for nothing".to_owned(), format!("updated {id}: waits for nothing"))
         } else if let Some(look) = flag(&got.opts, "look") {
             if !may_correct(r.root(), &r.settings, &current, by) {
                 return Err("only the row's owner, its project's lead or the integrator may set its look".into());
@@ -813,7 +948,7 @@ fn clock_wait_refusal(row: &Row, because: &str, roster: &dyn Roster) -> Option<S
 
 /// The refusal of a clock move that ran past `task.due_move_max_h`. The limit is not the mover's to loosen, so the
 /// text carries the way on: a stand-down holds the row until a duration or a UTC date WITHOUT moving its clock
-/// (argv.rs:111 gives `standdown` its `--until`; verbs.rs STANDDOWN_USAGE is its own page), and `--end` takes the
+/// (argv.rs:111 gives `standdown` its `--until`), and `--end` takes the
 /// hold off again. A refusal that names no way on sends the mover back to the same wall.
 fn far_move_refusal(row: &Row, hours: f64) -> String {
     let id = s(row, "id");
@@ -845,15 +980,12 @@ fn clock_fields(
             fields.insert(k.into(), v.clone());
         }
     }
-    let reason = verbs::waits_for(&got.opts);
+    let reason = flag(&got.opts, "waits_for").unwrap_or("").trim().to_owned();
     if !reason.is_empty() {
-        fields.insert("waits_for".into(), Value::from(reason.clone()));
+        fields.insert("waits_for".into(), Value::from(reason));
     }
     let mut notes = Vec::new();
     let mut new = goals::revised(r, row, &fields, by, roster, now, false, &mut notes)?;
-    if !reason.is_empty() {
-        new.insert("waits_for".into(), Value::from(reason));
-    }
     // The one line `revised` said when it brought a far date near, which `update` says and then forgets.
     let near = notes.iter().find_map(|n| n.strip_prefix("due_far ").map(str::to_owned));
     if let Some(refusal) = clock_wait_refusal(row, why, roster) {
@@ -913,6 +1045,9 @@ fn clock_fields(
     if let Some(day) = named_date {
         moved["named_date"] = Value::from(day);
     }
+    if let Some(waits) = flag(&got.opts, "waits_for").map(str::trim).filter(|w| !w.is_empty() && *w != "none") {
+        moved["waits_for"] = Value::from(waits);
+    }
     new.insert("clock_move".into(), moved);
     Ok((new, near))
 }
@@ -934,12 +1069,95 @@ pub(crate) fn move_fields(row: &Row, target: &str, by: &str, now: f64, why: &str
     Some((new, old))
 }
 
+/// Why a seat that may not say what `id` waits for is refused, with the way it has.
+fn wait_refusal(id: &str) -> String {
+    format!(
+        "only the row's owner, its project's lead or the integrator may say what it waits for, and who landed a change from this row's lane, that commit alone (--after live:SHA); say it on the row instead: fab task comment {id} \"landed SHA; to look at once it is live\""
+    )
+}
+
 pub(crate) fn may_correct(root: &Path, st: &Settings, row: &Row, by: &str) -> bool {
     crate::handoff::may_move(root, st, row, by)
 }
 
-/// Returns `None` when nothing would change (or the combined refs exceed `REFS_MAX`).
-pub(crate) fn ref_fields(row: &Row, wanted: &[String]) -> Option<(Row, Vec<String>)> {
+pub(crate) fn filer_may_correct(maker: Option<&str>, row: &Row, by: &str, what: &str) -> bool {
+    if !matches!(what, "intent" | "ref" | "end") {
+        return false;
+    }
+    let me = by.trim();
+    if me.is_empty() || !crate::record::owner_of(row).is_empty() {
+        return false;
+    }
+    maker.is_some_and(|m| m.eq_ignore_ascii_case(me))
+}
+
+pub(crate) fn may_add_mood_ref(root: &Path, st: &Settings, row: &Row, by: &str, wanted: &[String]) -> bool {
+    let me = by.trim();
+    if me.is_empty() || st.mood_lead_seat.trim().is_empty() || !st.mood_lead_seat.trim().eq_ignore_ascii_case(me) {
+        return false;
+    }
+    if wanted.is_empty() || !wanted.iter().all(|w| w.starts_with("mood:") && w.len() > "mood:".len()) {
+        return false;
+    }
+    let Some(project) = verbs::tagged_project(row) else {
+        return false;
+    };
+    if seat_in_project(root, me, project) {
+        return true;
+    }
+    // Also admit when `by` is an authored team member of `project` in the project registry.
+    let Ok(pop) = crate::lanes::projects(root) else {
+        return false;
+    };
+    let Some((key, rec)) = pop
+        .iter()
+        .find(|(k, r)| r.get("name").and_then(Value::as_str).unwrap_or(k).eq_ignore_ascii_case(project))
+    else {
+        return false;
+    };
+    let Some(path) = rec.get("path").and_then(Value::as_str) else {
+        return false;
+    };
+    let (Ok(share_min), Ok(share_max)) = (
+        i64::try_from(st.lanes.share_min),
+        i64::try_from(st.lanes.share_max),
+    ) else {
+        return false;
+    };
+    if share_min > share_max {
+        return false;
+    }
+    let policy = fleetd_seats::team::Policy { share_min, share_max, roles: st.lanes.team_roles.clone() };
+    fleetd_seats::team::team_at(root, key, path, &policy)
+        .ok()
+        .flatten()
+        .is_some_and(|team| {
+            team.members
+                .iter()
+                .any(|m| m.get("seat").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(me)))
+        })
+}
+
+fn seat_in_project(root: &Path, seat: &str, project: &str) -> bool {
+    if seat.contains(['/', '\\']) || seat.contains("..") {
+        return false;
+    }
+    let path = root.join("fleetd-front/seats").join(format!("{seat}.json"));
+    let Ok((raw, false)) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, false) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(&raw) else {
+        return false;
+    };
+    ["project", "room"].iter().any(|k| {
+        doc.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty() && v.eq_ignore_ascii_case(project))
+    })
+}
+
+pub(crate) fn ref_fields(row: &Row, wanted: &[String]) -> Result<Option<(Row, Vec<String>)>, String> {
     let mut new_paths: Vec<String> = Vec::new();
     let mut new_typed: Vec<String> = Vec::new();
     for item in wanted {
@@ -973,7 +1191,7 @@ pub(crate) fn ref_fields(row: &Row, wanted: &[String]) -> Option<(Row, Vec<Strin
         }
     }
     if !paths_changed && !typed_added {
-        return None;
+        return Ok(None);
     }
     let mut refs: Vec<Value> = if replace_paths {
         new_paths.into_iter().map(Value::from).collect()
@@ -982,16 +1200,22 @@ pub(crate) fn ref_fields(row: &Row, wanted: &[String]) -> Option<(Row, Vec<Strin
     };
     refs.extend(carried);
     if refs.len() > crate::verbs::REFS_MAX {
-        return None;
+        return Err(format!(
+            "{id} holds {} refs, the most a row holds ({}); nothing was written. \
+             Take one off with `fab task update {id} --remove-label WORD` for a label or a typed ref (`mood:`, `pain:`, `friction-cause:`, `task/N`), \
+             or correct the whole set with `fab task update {id} --ref PATH --ref PATH... --because TEXT`, which replaces the row's path refs.",
+            refs.len(),
+            crate::verbs::REFS_MAX,
+            id = row.get("id").and_then(Value::as_str).unwrap_or("this row"),
+        ));
     }
     let mut new = row.clone();
     new.insert("refs".into(), Value::Array(refs));
     let old = if replace_paths { held_paths } else { Vec::new() };
-    Some((new, old))
+    Ok(Some((new, old)))
 }
 
 /// Apply validated `--add-label` / `--remove-label` mutations idempotently with a `label_update` witness and audit note.
-/// Returns `None` when the row's labels already match the request (no-op).
 pub(crate) fn label_fields(
     row: &Row,
     add: &[String],
@@ -1001,12 +1225,20 @@ pub(crate) fn label_fields(
     why: &str,
 ) -> Option<(Row, String)> {
     let mut labels: Vec<Value> = row.get("labels").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut refs: Vec<Value> = row.get("refs").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut removed = Vec::new();
+    let mut removed_refs = Vec::new();
     for target in remove {
-        let before = labels.len();
+        let before_labels = labels.len();
         labels.retain(|l| l.as_str() != Some(target.as_str()));
-        if labels.len() != before {
+        if labels.len() != before_labels {
             removed.push(target.clone());
+            continue;
+        }
+        let before_refs = refs.len();
+        refs.retain(|r| !(r.as_str() == Some(target.as_str()) && !is_path_ref(r)));
+        if refs.len() != before_refs {
+            removed_refs.push(target.clone());
         }
     }
     let mut added = Vec::new();
@@ -1016,12 +1248,13 @@ pub(crate) fn label_fields(
             added.push(target.clone());
         }
     }
-    if added.is_empty() && removed.is_empty() {
+    if added.is_empty() && removed.is_empty() && removed_refs.is_empty() {
         return None;
     }
     let mut new = row.clone();
     new.insert("labels".into(), Value::Array(labels));
-    let mut witness = json!({"added": added, "removed": removed, "by": by, "at": now});
+    new.insert("refs".into(), Value::Array(refs));
+    let mut witness = json!({"added": added, "removed": removed, "removed_refs": removed_refs, "by": by, "at": now});
     if !why.is_empty() {
         witness["because"] = Value::from(why);
     }
@@ -1030,6 +1263,7 @@ pub(crate) fn label_fields(
         .iter()
         .map(|l| format!("+{l}"))
         .chain(removed.iter().map(|l| format!("-{l}")))
+        .chain(removed_refs.iter().map(|r| format!("-{r} (ref)")))
         .collect();
     let note = if why.is_empty() {
         format!("labels {}", summary.join(" "))
@@ -1037,6 +1271,140 @@ pub(crate) fn label_fields(
         format!("labels {}: {why}", summary.join(" "))
     };
     Some((new, note))
+}
+
+/// Whether a ref is a path ref (as opposed to a typed non-path ref like `mood:SEAT` or `task/N`).
+fn is_path_ref(ref_value: &Value) -> bool {
+    ref_value
+        .as_str()
+        .and_then(crate::commitproof::classify_ref)
+        .is_some_and(|c| matches!(c, crate::commitproof::TaskRef::Path(_)))
+}
+
+#[cfg(test)]
+mod remove_label_ref_tests {
+    use super::label_fields;
+    use serde_json::{json, Value};
+
+    // danger: refusal: refusing an absent-label removal breaks the idempotent "already unchanged" the front door expects.
+    #[test]
+    fn remove_label_takes_off_a_typed_ref_and_skips_a_word_that_stands_nowhere() {
+        let has = |v: &serde_json::Map<String, Value>, w: &str| v.get("refs").and_then(Value::as_array).unwrap().iter().any(|r| r.as_str() == Some(w));
+        let take = |row: Value, add: &[&str], off: &[&str]| {
+            let (a, o): (Vec<String>, Vec<String>) = (add.iter().map(|s| s.to_string()).collect(), off.iter().map(|s| s.to_string()).collect());
+            label_fields(row.as_object().unwrap(), &a, &o, "seat-a", 1000.0, "")
+        };
+        let typed = json!({"id": "task/25688", "refs": ["mood:slow-build", "pain:room-gone", "rust/crates/fleetd-tasks/src/update.rs"]});
+        let (updated, note) = take(typed, &[], &["mood:slow-build"]).unwrap();
+        assert!(!has(&updated, "mood:slow-build") && note.contains("-mood:slow-build"), "typed ref removed, note names it: {note}");
+        assert!(has(&updated, "pain:room-gone") && has(&updated, "rust/crates/fleetd-tasks/src/update.rs"), "the others stay: {updated:?}");
+        // A path ref goes only by --ref with --because, and a word that stands nowhere is skipped: both are the
+        // idempotent None, never a refusal.
+        let path_row = json!({"id": "task/1", "refs": ["rust/crates/fleetd-tasks/src/update.rs"]});
+        assert!(take(path_row, &[], &["rust/crates/fleetd-tasks/src/update.rs"]).is_none(), "a path ref stands nowhere: idempotent None");
+        let sparse = json!({"id": "task/2", "refs": ["mood:slow-build"]});
+        assert!(take(sparse.clone(), &[], &["nonexistent-word"]).is_none(), "a word that stands nowhere is skipped, not refused");
+        let (updated, note) = take(sparse, &["gate-4"], &["nonexistent-word"]).unwrap();
+        assert!(updated["labels"].as_array().unwrap().iter().any(|l| l.as_str() == Some("gate-4")) && note.contains("+gate-4"), "the add beside an absent removal must write: {updated:?} {note}");
+    }
+}
+
+#[cfg(test)]
+mod criteria_replace_tests {
+    use super::update;
+    use crate::argv;
+    use crate::record::{Expect, Record, Row};
+    use crate::settings::Settings;
+    use crate::verbs::Done;
+    use fleetd_infra::duty::Roster;
+    use serde_json::{json, Value};
+
+    struct NoRoster;
+    impl Roster for NoRoster {
+        fn known(&self, _name: &str) -> Option<bool> {
+            None
+        }
+    }
+
+    /// danger: refusal: without this a criterion a row has outgrown can never be taken off, and every close after
+    /// it must quote the withdrawn one word for word or be refused.
+    #[test]
+    fn a_criterion_given_with_a_reason_replaces_one_and_the_withdrawn_stays_in_history() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-criteria-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let filed = json!({
+            "id": "task/1", "kind": "task", "state": "open", "owner": "tester", "project": "fleet",
+            "at": 1_700_000_000.0, "created": 1_700_000_000.0, "ev": "add", "by": "tester", "title": "hello",
+            "criteria": ["the old criterion"],
+        });
+        let mut record = Record::open(&dir, Settings::load(&dir).unwrap()).unwrap();
+        record.publish(filed.as_object().unwrap().clone(), Expect::Absent).unwrap();
+        let cur: Row = record.full("task/1").unwrap().unwrap();
+        assert_eq!(cur.get("criteria").and_then(Value::as_array).map(Vec::len), Some(1));
+
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            argv::parse_with_appends(&args, &super::OPTS, false, &super::UPDATE_APPENDS, &|_, _| None)
+                .expect("the call parses")
+        };
+
+        // 1. `--criterion --because` ADDS: it owes a reason, and a reason withdraws NOTHING.
+        let got = parse(&["task/1", "--criterion", "the added one", "--because", "done is stated now"]);
+        let (done, _tell) = update(&mut record, "task/1", "tester", &got, None, &NoRoster, false).expect("the add lands");
+        assert!(matches!(done, Done::Wrote(_)), "an add writes");
+        let row = record.full("task/1").unwrap().unwrap();
+        assert_eq!(row.get("criteria").and_then(Value::as_array).map(Vec::len), Some(2), "with a reason it still adds");
+        assert!(row.get("criteria_history").is_none(), "a reason withdraws nothing");
+
+        // 2. `--replace-criterion` REPLACES: the row owes the new one only, and the two it withdrew are witnessed.
+        let got = parse(&["task/1", "--replace-criterion", "the one now owed", "--because", "the other two are done"]);
+        let (done, _tell) = update(&mut record, "task/1", "tester", &got, None, &NoRoster, false).expect("the replace lands");
+        assert!(matches!(done, Done::Wrote(_)), "a replace writes");
+        let row = record.full("task/1").unwrap().unwrap();
+        let held = row.get("criteria").and_then(Value::as_array).cloned().unwrap_or_default();
+        assert_eq!(held.len(), 1, "the row owes only what is held now: {held:?}");
+        assert_eq!(held[0].as_str(), Some("the one now owed"));
+        let history = row.get("criteria_history").and_then(Value::as_array).cloned().unwrap_or_default();
+        assert_eq!(history.len(), 1, "the withdrawn criteria stay on the row: {history:?}");
+        let withdrawn = history[0].get("criteria").and_then(Value::as_array).cloned().unwrap_or_default();
+        assert_eq!(withdrawn.len(), 2, "both withdrawn criteria are witnessed: {withdrawn:?}");
+        assert_eq!(history[0].get("because").and_then(Value::as_str), Some("the other two are done"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: refusal: without this any seat may wipe the criteria another seat's row owes, and the close that
+    /// follows quotes words the stranger took away.
+    #[test]
+    fn a_replace_criterion_by_a_stranger_is_refused() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-criteria-stranger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let filed = json!({
+            "id": "task/1", "kind": "task", "state": "open", "owner": "tester", "project": "fleet",
+            "at": 1_700_000_000.0, "created": 1_700_000_000.0, "ev": "add", "by": "tester", "title": "hello",
+            "criteria": ["the owed criterion"],
+        });
+        let mut record = Record::open(&dir, Settings::load(&dir).unwrap()).unwrap();
+        record.publish(filed.as_object().unwrap().clone(), Expect::Absent).unwrap();
+
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            argv::parse_with_appends(&args, &super::OPTS, false, &super::UPDATE_APPENDS, &|_, _| None)
+                .expect("the call parses")
+        };
+        let got = parse(&["task/1", "--replace-criterion", "a stranger's criterion", "--because", "no reason of mine"]);
+        // The fence before the lock names WHAT is being corrected, so a stranger is told what they may not touch.
+        assert_eq!(super::correction(&got), Some("criteria"), "a replace ask is a criteria ask, so the fence refuses it");
+        let err = update(&mut record, "task/1", "stranger", &got, None, &NoRoster, false)
+            .err()
+            .expect("a stranger may not correct another seat's criteria");
+        assert!(err.contains("only the row's owner"), "the refusal names who may: {err}");
+        let row = record.full("task/1").unwrap().unwrap();
+        let held = row.get("criteria").and_then(Value::as_array).cloned().unwrap_or_default();
+        assert_eq!(held.len(), 1, "the stranger's call wrote nothing: {held:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ pub struct Bars {
     pub disk_paths: Vec<String>,
     pub hook_start_grace_s: f64,
     pub hook_min_calls: usize,
+    /// The hook p99 sensor's second method's window in seconds, beside the ring's last calls by count.
     pub hook_recent_s: f64,
     pub call_walk: bool,
     pub pass_stale_multiple: f64,
@@ -36,16 +37,40 @@ pub struct Bars {
     pub layers: super::layers::LayerSettings,
 }
 
+/// Memory PSI percentage bar above which the hub item breaks.
+const PSI_MEMORY_PCT: f64 = 20.0;
+/// Minimum hours of disk fill runway before flagging broken.
+const DISK_RUNWAY_MIN_H: f64 = 48.0;
+/// Console page draw p50 latency bar in milliseconds.
+const PAGE_P50_MS: f64 = 100.0;
+/// Console page draw p95 latency bar in milliseconds.
+const PAGE_P95_MS: f64 = 250.0;
+/// Max age in seconds before a fab capacity snapshot reads stale.
+const FAB_MAX_AGE_S: f64 = 300.0;
+/// Minimum percentage of fab nodes up before flagging broken.
+const FAB_MIN_UP_PCT: f64 = 75.0;
+/// Maximum disk fill percentage on a fab node before flagging broken.
+const FAB_DISK_FILL_MAX_PCT: f64 = 95.0;
+/// Maximum infrastructure failure percentage on fab jobs before flagging broken.
+const FAB_INFRA_FAIL_MAX_PCT: f64 = 10.0;
+/// Maximum minutes the live release may lag behind main before flagging broken.
+const LIVE_MAX_BEHIND_MIN: f64 = 240.0;
+/// Window in seconds for the hook p99 sensor's second method.
+const HOOK_RECENT_S: f64 = 300.0;
+
 impl Bars {
     pub fn read(values: &Map<String, Value>) -> Result<Bars, String> {
         let num = |key: &str| value(values, key).map(|v| v.as_f64().unwrap_or_default());
         Ok(Bars {
             load_per_core: num("stack.hub.load_per_core")?,
             psi_cpu_pct: num("stack.hub.psi_cpu_pct")?,
-            psi_memory_pct: num("stack.hub.psi_memory_pct")?,
-            mem_available_min_pct: num("stack.hub.mem_available_min_pct")?,
+            psi_memory_pct: PSI_MEMORY_PCT,
+            mem_available_min_pct: {
+                const MEM_AVAILABLE_MIN_PCT: f64 = 10.0;
+                MEM_AVAILABLE_MIN_PCT
+            },
             disk_free_min_pct: num("stack.hub.disk_free_min_pct")?,
-            disk_runway_min_h: num("stack.hub.disk_runway_min_h")?,
+            disk_runway_min_h: DISK_RUNWAY_MIN_H,
             inodes_free_min_pct: num("stack.hub.inodes_free_min_pct")?,
             hook_p99_ms: num("stack.hub.hook_p99_ms")?,
             disk_paths: value(values, "stack.hub.disk_paths")?
@@ -54,20 +79,20 @@ impl Bars {
                 .unwrap_or_default(),
             hook_start_grace_s: num("stack.hub.hook_start_grace_s")?,
             hook_min_calls: num("stack.hub.hook_min_calls")? as usize,
-            hook_recent_s: num("sensors.hook_recent_s")?,
-            call_walk: value(values, "stack.hub.call_walk")?.as_bool().unwrap_or_default(),
+            hook_recent_s: HOOK_RECENT_S,
+            call_walk: true,
             pass_stale_multiple: num("stack.hub.pass_stale_multiple")?,
-            page_p50_ms: num("stack.hub.page_p50_ms")?,
-            page_p95_ms: num("stack.hub.page_p95_ms")?,
+            page_p50_ms: PAGE_P50_MS,
+            page_p95_ms: PAGE_P95_MS,
             page_min_draws: num("stack.hub.page_min_draws")? as usize,
             fab: FabSettings {
-                queue_wait_max_min: num("stack.fab.queue_wait_max_min")?,
-                max_age_s: num("stack.fab_max_age_s")?,
-                min_up_pct: num("stack.fab.min_up_pct")?,
-                disk_fill_max_pct: num("stack.fab.disk_fill_max_pct")?,
-                infra_fail_max_pct: num("stack.fab.infra_fail_max_pct")?,
+                queue_wait_max_min: 10.0,
+                max_age_s: FAB_MAX_AGE_S,
+                min_up_pct: FAB_MIN_UP_PCT,
+                disk_fill_max_pct: FAB_DISK_FILL_MAX_PCT,
+                infra_fail_max_pct: FAB_INFRA_FAIL_MAX_PCT,
             },
-            live_max_behind_min: num("stack.live.max_behind_min")?,
+            live_max_behind_min: LIVE_MAX_BEHIND_MIN,
             routes_max_old: num("stack.routes.max_old")? as u64,
             layers: super::layers::LayerSettings::read(values)?,
         })
@@ -560,7 +585,7 @@ impl CostSettings {
             Some(m) if !m.is_empty() => m.iter().filter_map(|(k, v)| v.as_f64().map(|v| (k.clone(), v))).collect(),
             _ => BTreeMap::from([("*".to_owned(), 250.0)]),
         };
-        Ok(CostSettings { window_s: num("bones.cost.window_s")?, share_pct: num("bones.cost.share_pct")?, start_grace_s: num("stack.hub.front_start_grace_s")?, tick_ms, family_calls: num("bones.cost.family_calls")? as u64 })
+        Ok(CostSettings { window_s: 600.0, share_pct: num("bones.cost.share_pct")?, start_grace_s: num("stack.hub.front_start_grace_s")?, tick_ms, family_calls: num("bones.cost.family_calls")? as u64 })
     }
 
     /// A job's CPU ms a call: the budget its job id (an obligation's family) names, else its legacy `fleet q clock` alias
@@ -843,11 +868,14 @@ pub fn phone_door_item(status: Option<&PhoneDoorStatus>) -> StackItem {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConsolePageReads {
     pub bytes: u64,
     pub measured: u64,
     pub unmeasured: u64,
+    /// Each measuring thread's summed rchar under its actor label (`name#tid`), per page — the item
+    /// merges them console-wide so the largest reader THREADS are named, same-named pool workers apart.
+    pub threads: BTreeMap<String, u64>,
 }
 
 /// One console page's warm draw timings, budget overruns and read totals (`fleetd-console`
@@ -892,12 +920,30 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
         .filter_map(|p| {
             // A total since the console started: said with its builds, or it reads as one draw's.
             p.reads
+                .as_ref()
                 .filter(|r| r.measured > 0)
                 .map(|r| (r.bytes, format!("{} {} in {} builds", p.page, fmt_read_bytes(r.bytes), r.measured)))
         })
         .collect();
     read_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let unmeasured: u64 = list.iter().filter_map(|p| p.reads).map(|r| r.unmeasured).sum();
+    let unmeasured: u64 = list.iter().filter_map(|p| p.reads.as_ref()).map(|r| r.unmeasured).sum();
+    let mut thread_bytes: BTreeMap<&str, u64> = BTreeMap::new();
+    for p in list {
+        if let Some(r) = p.reads.as_ref() {
+            for (actor, bytes) in &r.threads {
+                let slot = thread_bytes.entry(actor.as_str()).or_insert(0);
+                *slot = slot.saturating_add(*bytes);
+            }
+        }
+    }
+    let mut thread_rows: Vec<(u64, &str)> = thread_bytes.into_iter().map(|(a, b)| (b, a)).collect();
+    thread_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let threads_clause = if thread_rows.is_empty() {
+        String::new()
+    } else {
+        let said: Vec<String> = thread_rows.iter().map(|(bytes, actor)| format!("{actor} {}", fmt_read_bytes(*bytes))).collect();
+        format!("; reader threads: {}", join_few(&said))
+    };
     let reads_clause = if read_rows.is_empty() {
         if unmeasured > 0 {
             format!("; reads unmeasured ({unmeasured} builds)")
@@ -948,7 +994,7 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
         }
     }
     if !bad.is_empty() {
-        return StackItem::new("console pages", LayerState::Broken, format!("{}{reads_clause}{cold_clause}", join_few(&bad)), bar);
+        return StackItem::new("console pages", LayerState::Broken, format!("{}{reads_clause}{threads_clause}{cold_clause}", join_few(&bad)), bar);
     }
     if let Some(worst) = judged.iter().copied().max_by(|a, b| {
         a.p95_ms
@@ -961,13 +1007,14 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
             "console pages",
             LayerState::Ok,
             format!(
-                "{} page(s) within bar (slowest {}: p50 {:.0}ms, p95 {:.0}ms over {} warm draws){}{}",
+                "{} page(s) within bar (slowest {}: p50 {:.0}ms, p95 {:.0}ms over {} warm draws){}{}{}",
                 judged.len(),
                 worst.page,
                 worst.p50_ms.unwrap_or_default(),
                 worst.p95_ms.unwrap_or_default(),
                 worst.draws,
                 reads_clause,
+                threads_clause,
                 cold_clause
             ),
             bar,
@@ -975,10 +1022,10 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
     }
     let max_draws = list.iter().map(|p| p.draws).max().unwrap_or(0);
     let reading = if list.is_empty() {
-        format!("warm-up: 0 warm draws (needs {} per page){}{cold_clause}", bars.page_min_draws, reads_clause)
+        format!("warm-up: 0 warm draws (needs {} per page){}{threads_clause}{cold_clause}", bars.page_min_draws, reads_clause)
     } else {
         format!(
-            "warm-up: max {max_draws} warm draws across {} page(s) (needs {}){}{cold_clause}",
+            "warm-up: max {max_draws} warm draws across {} page(s) (needs {}){}{threads_clause}{cold_clause}",
             list.len(),
             bars.page_min_draws,
             reads_clause

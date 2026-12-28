@@ -2,8 +2,7 @@ package main
 
 
 import (
-	"os"
-	"path/filepath"
+	"github.com/akapug/fleet/client/internal/testdir"
 	"testing"
 )
 
@@ -21,11 +20,7 @@ func idempotentSpelling(t *testing.T, table *routeTable, args ...string) bool {
 }
 
 func TestTransportDropRetryFollowsTheWritesTable(t *testing.T) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	table, err := readRoutes(filepath.Clean(filepath.Join(cwd, "../../..")))
+	table, err := readRoutes(testdir.Dir(t))
 	if err != nil {
 		t.Fatalf("routes.json did not load: %v", err)
 	}

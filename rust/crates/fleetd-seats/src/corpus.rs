@@ -980,6 +980,11 @@ struct Report {
     cost: Cost,
 }
 
+/// The last part of a path: a transcript's own name, which holds its session's or helper's id.
+fn file_name(p: &str) -> String {
+    p.rsplit('/').next().unwrap_or(p).to_string()
+}
+
 /// The verb's engine; copies only when not dry. Per-file fail-open; the manifest is saved even on a partial run, and
 /// errored files stay out of it so they retry.
 // writes: ~/corpus-archive; shipped corpus.argv
@@ -1028,17 +1033,30 @@ fn backup(dest: &str, specs: &[Spec], dirs: &[(String, String)], global_dir: &st
             }
         }
         cost.read_bytes = Some(0);
-        for r in rep.pending.clone() {
-            match copy_one(&r, dest, &rep.date, &mut man, &mut refs, &mut cost, st) {
-                Ok((Landed::Copied, _)) => rep.copied += 1,
-                Ok((Landed::Refreshed, _)) => rep.refreshed += 1,
-                Ok((Landed::Superseded, freed)) => {
-                    rep.superseded += 1;
-                    rep.freed += freed;
+        // A seat that moves takes its transcripts with it, also while the copy runs: what is gone from where the scan met
+        // it is looked for once more, and copied from where it is now.
+        let mut gone: HashMap<String, String> = HashMap::new();
+        for again in [false, true] {
+            let round = if !again { rep.pending.clone() } else if gone.is_empty() { break } else {
+                let (now_there, _) = scan(specs, Some(&cursor), &mut cost, &man);
+                now_there.into_iter().filter(|r| gone.remove(&file_name(&r.p)).is_some()).collect()
+            };
+            for r in round {
+                match copy_one(&r, dest, &rep.date, &mut man, &mut refs, &mut cost, st) {
+                    Ok((Landed::Copied, _)) => rep.copied += 1,
+                    Ok((Landed::Refreshed, _)) => rep.refreshed += 1,
+                    Ok((Landed::Superseded, freed)) => {
+                        rep.superseded += 1;
+                        rep.freed += freed;
+                    }
+                    Err(e) if !again && e.kind() == io::ErrorKind::NotFound && !Path::new(&r.p).exists() => {
+                        gone.insert(file_name(&r.p), format!("{} ({e})", r.p));
+                    }
+                    Err(e) => rep.errors.push(format!("{} ({e})", r.p)),
                 }
-                Err(e) => rep.errors.push(format!("{} ({e})", r.p)),
             }
         }
+        rep.errors.extend(gone.into_values());
         if let Ok(path) = state_path(dest, "manifest.json") {
             if let Err(e) = save_json(&path, &Value::Object(man)) {
                 rep.errors.push(format!("{} ({e})", path.display()));

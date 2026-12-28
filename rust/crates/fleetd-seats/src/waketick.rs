@@ -52,6 +52,15 @@ pub struct Settings {
     pub panewake_watch_poll_s: f64,
 }
 
+/// Seconds after this boot's pass before the waker reports one width line per resumed seat.
+const WIDTH_REPORT_S: f64 = 600.0;
+/// Seconds before a live-set member still read live is re-stamped.
+const LIVE_SET_REFRESH_S: f64 = 3600.0;
+/// Seconds a panewake boot/nag watch waits for its pane line before reading UNKNOWN.
+const PANEWAKE_WATCH_TIMEOUT_S: f64 = 30.0;
+/// Seconds between a panewake watch's pane reads.
+const PANEWAKE_WATCH_POLL_S: f64 = 1.0;
+
 impl Settings {
     fn read(bones: &Bones) -> Self {
         Self::of(bones.settings())
@@ -66,16 +75,17 @@ impl Settings {
             resume_tries_per_boot: s.raw("fleet_wake.resume_tries_per_boot").and_then(Value::as_u64).unwrap_or(2) as usize,
             reattach_orphans: s.raw("seats.reattach_orphans").and_then(Value::as_bool).unwrap_or(true),
             live_set_every_s: num("seats.live_set_every_s", 300.0),
-            live_set_refresh_s: num("seats.live_set_refresh_s", 3600.0),
-            live_set_carry_s: num(crate::wake::live_set::CARRY_KEY, crate::wake::live_set::CARRY_DEFAULT_S),
+            live_set_refresh_s: LIVE_SET_REFRESH_S,
+            live_set_carry_s: crate::wake::live_set::CARRY_DEFAULT_S,
             boot_settle_s: num("fleet_wake.boot_settle_s", 90.0),
             proxy_wait_s: num("fleet_wake.proxy_wait_s", 20.0),
-            width_report_s: num("fleet_wake.width_report_s", 600.0),
-            rerender_follow: s.raw("proxy.rerender_follow").and_then(Value::as_bool).unwrap_or(false),
-            mass_crash_auto_resume: s.raw("seats.mass_crash_auto_resume").and_then(Value::as_bool).unwrap_or(true),
+            width_report_s: WIDTH_REPORT_S,
+            rerender_follow: s.raw("proxy.rerender_follow").and_then(Value::as_bool)
+                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("proxy.rerender_follow")),
+            mass_crash_auto_resume: true,
             mass_crash_window_s: num("seats.mass_crash_window_s", 300.0),
-            panewake_watch_timeout_s: num("seats.panewake.watch_timeout_s", 30.0),
-            panewake_watch_poll_s: num("seats.panewake.watch_poll_s", 1.0).max(PANEWAKE_WATCH_POLL_FLOOR_S),
+            panewake_watch_timeout_s: PANEWAKE_WATCH_TIMEOUT_S,
+            panewake_watch_poll_s: PANEWAKE_WATCH_POLL_S.max(PANEWAKE_WATCH_POLL_FLOOR_S),
         }
     }
 }
@@ -107,6 +117,8 @@ pub(crate) struct LiveHooks<'a> {
     reattach: bool,
     /// `fleet_wake.proxy_wait_s` for proxied seat resumes in this boot pass.
     proxy_wait_s: f64,
+    /// The pane host does not answer: only a seat that has no pane ([`paneless`]) can start.
+    no_panes: bool,
     /// What that rebind moved, for the reading.
     pub(crate) rebound: Vec<String>,
 }
@@ -115,12 +127,22 @@ pub(crate) struct LiveHooks<'a> {
 pub(crate) fn tick_hooks<'a>(duty: &'a SeatsDuty, members: &[String]) -> LiveHooks<'a> {
     let reg = duty.register();
     let records = members.iter().map(|s| (s.clone(), reg.get_map(s).ok().flatten())).collect();
-    LiveHooks { duty, census: duty.walk_census(), records, members: members.to_vec(), reattach: false, proxy_wait_s: 20.0, rebound: Vec::new() }
+    LiveHooks { duty, census: duty.walk_census(), records, members: members.to_vec(), reattach: false, proxy_wait_s: 20.0, no_panes: false, rebound: Vec::new() }
+}
+
+/// A seat that runs in no pane of the pane host (`pane_host` headless).
+fn paneless(record: &Map<String, Value>) -> bool {
+    record.get("pane_host").and_then(Value::as_str) == Some("headless")
 }
 
 impl LiveHooks<'_> {
     pub(crate) fn reattaching(mut self, on: bool) -> Self {
         self.reattach = on;
+        self
+    }
+
+    fn without_panes(mut self, none: bool) -> Self {
+        self.no_panes = none;
         self
     }
 
@@ -145,6 +167,9 @@ fn wait_for_proxy_port(port: u16, wait_s: f64) -> bool {
 }
 
 impl<'a> PassHooks for LiveHooks<'a> {
+    fn has_place(&self, seat: &str) -> bool {
+        !self.no_panes || self.records.get(seat).and_then(Option::as_ref).is_some_and(paneless)
+    }
     /// Each member's record pointed at the process and pane it runs in (crate::wake::rebind, the hand pass's own step),
     /// then the census and records read again so the judging sees what the rebind wrote.
     fn rebind(&mut self, _by: &str) {
@@ -178,6 +203,7 @@ impl<'a> PassHooks for LiveHooks<'a> {
             .records
             .get(seat)
             .and_then(|r| r.as_ref())
+            .filter(|r| !crate::proxy::start_brings_it(r))
             .and_then(crate::proxy::proxy_port)
             .and_then(|p| u16::try_from(p).ok())
         {
@@ -270,6 +296,46 @@ pub fn pre_boot(global: &Path, boot: &str) -> BTreeMap<String, Value> {
     }
 }
 
+/// Only ticks identify the manager within a boot. Keep its first epoch estimate for comparing dated live-set
+/// entries and legacy records: a clock correction can move /proc/stat's btime without changing the manager.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct ManagerStart {
+    ticks: u64,
+    epoch: f64,
+}
+
+/// None when this front's parent is not `systemd` (a front started by hand), or a stat does not read.
+fn session_began(proc_root: &Path, global: &Path, boot: &str) -> Option<ManagerStart> {
+    use crate::census::ProcFs;
+    let proc = crate::census::RealProc { root: proc_root.to_path_buf() };
+    let stat = |pid: i32| proc.stat(pid).ok().flatten();
+    let manager = stat(stat(i32::try_from(std::process::id()).ok()?)?.ppid)?;
+    if manager.comm != "systemd" { return None; }
+    let ticks = manager.starttime;
+    if let Ok(record) = read_record(global) {
+        let saved = record.get(BOOT_PROGRESS).filter(|p| p["boot"] == boot).and_then(|p| p.get("manager"))
+            .or_else(|| record.get("manager").filter(|_| ran_in(&record, boot)));
+        if let Some(epoch) = saved.filter(|m| m["ticks"] == ticks).and_then(|m| m["epoch"].as_f64()) {
+            return Some(ManagerStart { ticks, epoch });
+        }
+    }
+    Some(ManagerStart { ticks, epoch: crate::census::started_at(proc_root, ticks)? })
+}
+
+/// THE SEATS A STOP OF THE WHOLE SESSION ENDED. A member of this boot's set last read live before `began`
+/// ([`session_began`]) ended with the session, not by itself, so it is held as a mass crash's seats are: its entry
+/// and its record's dead pid stand until a pass brings it back or `seats.live_set_carry_s` ends it. Rest, stop,
+/// archive and the reboot plan are judged by the pass, as ever.
+fn stopped_with_session(global: &Path, boot: &str, began: Option<f64>) -> BTreeSet<String> {
+    let (Some(began), Ok(Some(set))) = (began, crate::wake::read::live_set(global, boot)) else { return BTreeSet::new() };
+    set.seats
+        .into_iter()
+        .filter(|(_, e)| matches!(e.get("via").and_then(Value::as_str), Some("live" | "process")))
+        .filter(|(_, e)| crate::wake::live_set::last_live(e).is_some_and(|at| at < began))
+        .map(|(seat, _)| seat)
+        .collect()
+}
+
 /// Each seat with a live main process this boot, and the sessions its mains hold (None: a main that names none).
 pub type Live = BTreeMap<String, Vec<Option<String>>>;
 
@@ -304,10 +370,11 @@ pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live
     let mut seats = Map::new();
     for (seat, sessions) in live {
         let mut entry = json!({"session": sessions.first().cloned().flatten(), "via": "live", "last_live": stamp(now)});
-        if let Some(held) = before.get(seat) {
+        // A held member read live is stamped now: its old stamp is what holds it, and it has come back.
+        if let Some(prior) = before.get(seat).filter(|_| !held.contains(seat)) {
             // Unchanged but for the clock: the stamp stands until the refresh bound, so the file is not rewritten each look.
-            if held.get("session") == Some(&entry["session"]) && held.get("via").and_then(Value::as_str) == Some("live") && last_live(held).is_some_and(|a| now - a < s.live_set_refresh_s) {
-                entry["last_live"] = held["last_live"].clone();
+            if prior.get("session") == Some(&entry["session"]) && prior.get("via").and_then(Value::as_str) == Some("live") && last_live(prior).is_some_and(|a| now - a < s.live_set_refresh_s) {
+                entry["last_live"] = prior["last_live"].clone();
             }
         }
         seats.insert(seat.clone(), entry);
@@ -323,13 +390,14 @@ pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live
             continue; // not read live within the carry bound: gone
         }
         let was_live = before.get(&seat).and_then(|e| e.get("via")).and_then(Value::as_str).is_some_and(|v| v == "live" || v == "process");
-        if complete && was_live {
-            // Live this boot, and a complete census finds it dead: no reboot to blame, unless a pending mass crash names it.
-            if held.contains(&seat) {
-                seats.insert(seat, entry);
-                n_held += 1;
-            }
+        // A partial look must not demote a held member: stopped_with_session derives the next hold from `via`.
+        if was_live && held.contains(&seat) {
+            seats.insert(seat, entry);
+            n_held += 1;
             continue;
+        }
+        if complete && was_live {
+            continue; // live this boot, now confirmed gone
         }
         let mut carried = entry;
         carried["via"] = json!("carried");
@@ -515,7 +583,7 @@ pub fn boot_due(global: &Path, boot: &str, orca: Option<&str>, now: f64, panes: 
         return Err(format!("the pane host answered {}s ago; waiting {}s for it to restore its own panes", (now - ready) as i64, settle_s as i64));
     }
     let progress = BootProgress::read(&record, boot)?;
-    let mut members = pre_boot(global, boot).into_keys().collect::<BTreeSet<_>>();
+    let mut members = if of_session(&record, boot, &progress) { BTreeSet::new() } else { pre_boot(global, boot).into_keys().collect::<BTreeSet<_>>() };
     members.extend(progress.pending);
     members.extend(progress.checking.into_keys());
     Ok(members.into_iter().collect())
@@ -544,6 +612,14 @@ struct BootProgress {
     /// The Orca service start that initiated this in-flight boot pass, preserved when the resident finishes later waves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     orca_start: Option<String>,
+    /// The manager this wave belongs to, not the time the last wave happens to finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manager: Option<ManagerStart>,
+    #[serde(default)]
+    session_only: bool,
+    /// A pane list answered but placement found no runtime. Let the next look try, not another caller at once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pane_wait: BTreeMap<String, f64>,
 }
 
 impl BootProgress {
@@ -561,7 +637,7 @@ impl BootProgress {
     }
 
     // writes: fleet's own
-    fn save(&mut self, global: &Path, done: Option<f64>, orca: Option<&str>) -> Result<(), String> {
+    fn save(&mut self, global: &Path, done: Option<f64>, orca: Option<&str>, unplaced: &[(String, usize)]) -> Result<(), String> {
         let release = fleetd_infra::proc::own_release();
         let booted = self.booted.get_or_insert_with(|| began(global, &self.boot));
         if done.is_some() {
@@ -571,8 +647,17 @@ impl BootProgress {
         let _record = crate::wake::lock_file(&state_dir(global).join(format!("{RECORD}.lock")))?;
         let mut record = (*read_record(global)?).clone();
         record.insert("v".into(), json!(1));
+        if let Some(start) = self.manager { crate::wake::boot::begin_manager(&mut record, &self.boot, start.ticks, start.epoch); }
+        // Return only our own reservation, atomically with requeue. A hand may have appended a later try.
+        for (seat, index) in unplaced {
+            let entries = record.get_mut("tries").filter(|t| t["boot"] == self.boot).and_then(|t| t["seats"].get_mut(seat)).and_then(Value::as_array_mut);
+            let expected = json!({"by": BOOT_BY, "at": stamp(self.pane_wait[seat])});
+            let Some(list) = entries.filter(|a| a.get(*index) == Some(&expected)) else { return Err(format!("the start reservation for {seat} changed")) };
+            list.remove(*index);
+        }
         if let Some(at) = done {
             record.remove(BOOT_PROGRESS);
+            if let Some(start) = self.manager { record.insert("manager".into(), json!(start)); } else { record.remove("manager"); }
             record.insert("boot_id".into(), json!(&self.boot));
             record.insert("done_at".into(), json!(stamp(at)));
             match orca.or(self.orca_start.as_deref()) {
@@ -598,18 +683,64 @@ fn began(global: &Path, boot: &str) -> Booted {
     Booted { boot_id: boot.to_owned(), ..Booted::here(global, Path::new("/proc"), fleetd_infra::proc::own_release()) }
 }
 
+/// Whether a pass of this boot ever finished, whatever began anew since.
+fn ran_in(record: &Map<String, Value>, boot: &str) -> bool {
+    record.get("boot_id").and_then(Value::as_str) == Some(boot) && record.contains_key("done_at")
+}
+
+/// Whether the pass in progress was begun by a stop of the session ([`mark_boot`]): it is over the seats it was begun for
+/// alone. One an Orca start began, or joined, is over the live set as ever.
+fn of_session(record: &Map<String, Value>, boot: &str, progress: &BootProgress) -> bool {
+    (progress.session_only || ran_in(record, boot)) && record.contains_key(BOOT_PROGRESS) && progress.orca_start.is_none()
+}
+
 /// Keep what this boot began with at the waker's first look, before the pane host answers: a release that takes over while
 /// the pass waits for it is not the one the machine booted.
-fn mark_boot(global: &Path, boot: &str, orca: Option<&str>) -> Result<(), String> {
+///
+/// A STOP OF THE WHOLE SESSION BEGINS THE PASS AGAIN. A running pass belongs to the manager it began under, not to
+/// a later one that happens to see its pending work. Only the final save publishes a completion. Older completions
+/// have just done_at.
+fn mark_boot(global: &Path, boot: &str, orca: Option<&str>, session: Option<ManagerStart>) -> Result<(), String> {
     let marked = |record: &Map<String, Value>| {
-        done_this_boot(record, boot, orca).is_some() || record.get(BOOT_PROGRESS).and_then(|p| p.get("boot")).and_then(Value::as_str) == Some(boot)
+        if let Some(p) = record.get(BOOT_PROGRESS).filter(|p| p["boot"] == boot) {
+            return session.is_none_or(|now| p["manager"]["ticks"].as_u64().is_some_and(|start| start >= now.ticks));
+        }
+        done_this_boot(record, boot, orca).is_some_and(|at| match (session, record.get("manager").and_then(|m| m["ticks"].as_u64())) {
+            (Some(now), Some(start)) => start >= now.ticks,
+            _ => !session.zip(fleetd_infra::time::parse_ts_epoch(at)).is_some_and(|(began, done)| done < began.epoch),
+        })
     };
-    if marked(read_record(global)?.as_ref()) {
-        return Ok(());
-    }
+    if marked(read_record(global)?.as_ref()) { return Ok(()); }
     let Some(_wave) = boot_lock(global)? else { return Ok(()) };
     let record = read_record(global)?;
-    if marked(&record) { Ok(()) } else { BootProgress::read(&record, boot)?.save(global, None, orca) }
+    if marked(&record) { return Ok(()); }
+    let mut progress = BootProgress::read(&record, boot)?;
+    let interrupted = record.get(BOOT_PROGRESS).is_some_and(|p| p["boot"] == boot);
+    if interrupted || ran_in(&record, boot) {
+        // Keep unfinished work, not the previous pass's verdicts on the seats the stop just took down.
+        let lost = stopped_with_session(global, boot, session.map(|m| m.epoch));
+        for seat in &lost {
+            progress.rows.remove(seat);
+            progress.checking.remove(seat);
+        }
+        progress.pending.extend(lost);
+        progress.pane_wait.clear();
+        progress.session_only = true;
+        progress.orca_start = None;
+    } else {
+        progress.pending = pre_boot(global, boot).into_keys().collect();
+    }
+    progress.manager = session;
+    progress.save(global, None, orca, &[])
+}
+
+/// The seats a pass in progress still waits for that need no pane host, for a look at which it does not answer.
+fn paneless_waiting(duty: &SeatsDuty, global: &Path, boot: &str) -> Vec<String> {
+    let Ok(progress) = read_record(global).and_then(|record| BootProgress::read(&record, boot)) else { return Vec::new() };
+    let register = duty.register();
+    progress.pending.into_iter().chain(progress.checking.into_keys())
+        .filter(|seat| matches!(duty.cached_seat_record(&register, seat), Ok(Some(record)) if paneless(&record)))
+        .collect()
 }
 
 /// The one lock of whoever advances the boot return; None while another caller holds it.
@@ -640,7 +771,7 @@ pub struct BootStep {
 /// Say in its project's room that the boot pass could not start a project's lead, once per boot (the key carries the boot, so a lead that fails twice gives one row).
 fn note_failed_lead(duty: &SeatsDuty, register: &crate::record::Register, boot: &str, seat: &str, how: &str, why: &str, row_why: &mut String) {
     let Ok(Some(rec)) = register.get_map(seat) else { return };
-    if rec.get("role").and_then(Value::as_str) != Some("lead") { return; }
+    if !crate::duty::leads(&register.global_dir(), seat, &rec) { return; }
     let Some(room) = rec.get("project").and_then(Value::as_str) else { return };
     let Some(post) = &duty.room_post else { return };
     let text = format!("[fleet boot] @{seat}: the boot pass could not start the lead of this project ({how}: {why}). A lead down is not retried once its tries are used up; start it by hand with `fleet seat resume {seat}`.");
@@ -654,6 +785,8 @@ fn note_failed_lead(duty: &SeatsDuty, register: &crate::record::Register, boot: 
 pub fn boot_acts(duty: &SeatsDuty, boot: &str, orca: Option<&str>, cfg: &PassConfig, members: &[String], hooks: &mut impl PassHooks) -> Result<BootStep, String> {
     let register = duty.register();
     let global = &register.global_dir();
+    // The Orca unit can get here before the resident has made its first look.
+    if let Some(session) = session_began(duty.proc_root(), global, boot) { mark_boot(global, boot, orca, Some(session))?; }
     let Some(_wave) = boot_lock(global)? else {
         return Ok(BootStep { rows: Vec::new(), reading: "the other boot caller is advancing this wave".into() });
     };
@@ -702,7 +835,13 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, orca: Option<&str>, cfg: &PassCon
     let order_records = progress.pending.iter().chain(progress.checking.keys()).filter_map(|s| {
         register.get_map(s).ok().flatten().map(|record| (s.clone(), record))
     }).collect();
-    let ordered = crate::nodedrain::return_order(&progress.pending.iter().cloned().collect::<Vec<_>>(), &order_records, &knobs.order);
+    let mut ordered = crate::nodedrain::return_order(global, &progress.pending.iter().cloned().collect::<Vec<_>>(), &order_records, &knobs.order);
+    // The resident sleeps at least a second between looks. A second caller may arrive sooner. A waiting
+    // placement yields its slot to untried members instead of monopolising a batch of one.
+    ordered.retain(|seat| hooks.has_place(seat) && progress.pane_wait.get(seat).is_none_or(|at| cfg.now - at >= 1.0));
+    if !progress.pane_wait.is_empty() {
+        ordered.sort_by_key(|seat| progress.pane_wait.get(seat).map(|at| *at as u64));
+    }
     if active { hooks.rebind(BOOT_BY); }
     let mut hooks = BoundBootHooks(hooks);
     let plan = crate::wake::boot::run_pass_with_mode(global, boot, BOOT_BY, cfg, false, &ordered, &mut hooks);
@@ -714,6 +853,7 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, orca: Option<&str>, cfg: &PassCon
         rows.push(row);
     }
     let checking = progress.checking.keys().cloned().collect::<Vec<_>>();
+    let mut unplaced = Vec::new();
     let wave = crate::nodedrain::return_wave(&ready, &checking, &order_records, &knobs);
     if !wave.is_empty() {
         // Write the reserved proof slots before doing anything. A front that dies inside a launch cannot cause the
@@ -724,7 +864,7 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, orca: Option<&str>, cfg: &PassCon
             progress.checking.insert(seat.clone(), BootProofSlot { since: cfg.now, attempts_before: Some(before) });
             progress.rows.insert(seat.clone(), PassRow { seat: seat.clone(), action: Action::Unproven, why: RESERVED.into() });
         }
-        progress.save(global, None, orca)?;
+        progress.save(global, None, orca, &[])?;
         let launched = duty.run_boot_pass(boot, BOOT_BY, cfg, &wave, &mut hooks);
         let rebind = cfg.reattach_orphans && launched.iter().any(|r| matches!(r.action, Action::Resumed | Action::Unproven));
         let tried = read_record(global).ok();
@@ -739,8 +879,18 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, orca: Option<&str>, cfg: &PassCon
             // started again at the next look while its tries last. One whose try was not counted is never repeated.
             let tries = tried.as_ref().and_then(|record| crate::wake::boot::attempt_count(record, boot, &row.seat));
             let again = tries.zip(before).is_some_and(|(now, before)| now > before && now < cfg.resume_tries_per_boot);
-            if active && row.action == Action::Failed && again && crate::wake::boot::start_failure_can_pass(&row.why) {
-                row.why.push_str(&format!("; it goes back in line while its tries last ({})", crate::wake::boot::TRIES_KEY));
+            // Only placed()'s refusal BEFORE host.start_saying proves there was no launch. The same runtime
+            // code after a write (e.g. a lost reply) must still cost a try.
+            let no_pane = before.filter(|_| row.why.starts_with("fleet seat resume: REFUSED - the pane host cannot place the pane (refused [runtime_unavailable]:")
+                && row.why.ends_with("); no session was started"));
+            if active && row.action == Action::Failed && (no_pane.is_some() || (again && crate::wake::boot::start_failure_can_pass(&row.why))) {
+                if let Some(index) = no_pane {
+                    progress.pane_wait.insert(row.seat.clone(), cfg.now);
+                    unplaced.push((row.seat.clone(), index));
+                    row.why.push_str("; waiting for the pane host, no try spent");
+                } else {
+                    row.why.push_str(&format!("; it goes back in line while its tries last ({})", crate::wake::boot::TRIES_KEY));
+                }
                 progress.rows.remove(&row.seat);
                 progress.pending.insert(row.seat.clone());
                 rows.push(row);
@@ -761,7 +911,7 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, orca: Option<&str>, cfg: &PassCon
     // hold, manual mode): an unspent plan would order a later reboot. A plan that does not read is said, and the boot
     // still finishes.
     let unspent = (done && !cfg.has_drain_manifest).then(|| crate::wake::boot::resolve_undrained_plan(global, boot, cfg.btime, cfg.now).err()).flatten();
-    progress.save(global, done.then_some(cfg.now), orca)?;
+    progress.save(global, done.then_some(cfg.now), orca, &unplaced)?;
     let mut reading: String = if cfg.held {
         "automatic boot return held; no seats started".into()
     } else if !active {
@@ -847,7 +997,7 @@ impl Tick {
                 Some(Err(why)) => Some((UNKNOWN_WORD, Some(why.as_str()))),
                 None => None,
             };
-            match latch.step(rec, &global, self.duty.proxy_ensure_ref(), v) {
+            match latch.step(rec, &global, self.duty.proxy_ensure_ref(), self.duty.proxy_plan_ref(), v) {
                 Ok((row, emitted)) => {
                     done += 1;
                     if emitted && said.len() < 8 { said.push(format!("{} {}", row.seat, row.action)); }
@@ -1068,6 +1218,7 @@ impl Tick {
         // Drain any mass crash raised since the last look BEFORE the live-set look so seats raised right before a
         // live-set cadence tick are held immediately rather than dropped and pid-cleared on the same tick.
         self.drain_mass_crashes(now);
+        let session = boot.as_deref().and_then(|b| session_began(self.duty.proc_root(), &global, b));
         let every = self.settings.live_set_every_s.max(1.0);
         if now >= *self.next_live.get_or_insert(now + every) {
             self.next_live = Some(now + every);
@@ -1079,11 +1230,16 @@ impl Tick {
                     // The seats a mass crash named and its pass has not yet passed over keep their live-set entry and their
                     // record's dead pid until it does: both are what its pass reads them Crashed by (neon HOLD 13-12 #2).
                     let mut held = self.crash.as_ref().map(|(_, seats)| seats.clone()).unwrap_or_default();
+                    held.extend(stopped_with_session(&global, b, session.map(|m| m.epoch)));
                     if let Ok(record) = read_record(&global) {
                         if done_this_boot(&record, b, None).is_none() {
-                            held.extend(pre_boot(&global, b).into_keys());
                             if let Ok(progress) = BootProgress::read(&record, b) {
-                                held.extend(progress.pending);
+                                // A pass begun by a stop of the session waits for the seats held above alone: one that
+                                // came back since and ended by itself is let go.
+                                if !of_session(&record, b, &progress) {
+                                    held.extend(pre_boot(&global, b).into_keys());
+                                    held.extend(progress.pending);
+                                }
                                 held.extend(progress.checking.into_keys());
                             }
                         }
@@ -1096,6 +1252,8 @@ impl Tick {
             ctx.note_part("live_set", &fleetd_bones::clock::Spent::finish(live_mark));
             hold(&self.state).live = Some(said);
         }
+        // A mass crash and a boot wave spend the same tries. Scope the ledger before either can reserve.
+        let marked = boot.as_deref().map_or(Ok(()), |id| mark_boot(&global, id, None, session));
         // THE MASS CRASH seat-health raised, on this look (it runs whatever the once-a-boot gate says).
         let crash_mark = fleetd_bones::clock::Spent::start();
         let crashed = self.mass_crash(ctx, now, boot.as_deref(), btime, &global);
@@ -1109,11 +1267,11 @@ impl Tick {
         };
         let boot_mark = fleetd_bones::clock::Spent::start();
         let duty = Arc::clone(&self.duty);
-        let due = mark_boot(&global, &boot, None)
-            .and_then(|()| boot_due(&global, &boot, None, now, || duty.read_panes().map(|_| ()), &mut self.ready_at, self.settings.boot_settle_s));
-        let members = match due {
-            Ok(m) => m,
-            Err(reading) => {
+        let due = marked.and_then(|()| boot_due(&global, &boot, None, now, || duty.read_panes().map(|_| ()), &mut self.ready_at, self.settings.boot_settle_s));
+        let (members, no_panes) = match due.map_err(|reading| (reading, paneless_waiting(&self.duty, &global, &boot))) {
+            Ok(m) => (m, false),
+            Err((_, waiting)) if !waiting.is_empty() => (waiting, true),
+            Err((reading, _)) => {
                 hold(&self.state).boot = Some(reading);
                 hold(&self.state).width = Some(self.width_reading(&global, &boot, now));
                 ctx.note_part("boot_pass", &fleetd_bones::clock::Spent::finish(boot_mark));
@@ -1130,6 +1288,7 @@ impl Tick {
         };
         let mut hooks = tick_hooks(&self.duty, &members)
             .reattaching(self.settings.reattach_orphans)
+            .without_panes(no_panes)
             .with_proxy_wait(self.settings.proxy_wait_s);
         let BootStep { rows, reading } = match boot_acts(&self.duty, &boot, None, &cfg, &members, &mut hooks) {
             Ok(step) => step,
@@ -1321,7 +1480,7 @@ mod carry_bound_tests {
 
     #[test]
     fn a_failed_start_is_retried_within_its_tries_before_anything_is_said() {
-        struct Flaky { fails_left: usize, starts: usize, up: bool }
+        struct Flaky { fails_left: usize, starts: usize, up: bool, failure: &'static str }
         impl PassHooks for Flaky {
             fn rebind(&mut self, _: &str) {}
             fn eval_seat(&mut self, _: &str) -> SeatEval {
@@ -1329,7 +1488,7 @@ mod carry_bound_tests {
             }
             fn start_seat(&mut self, _: &str) -> Result<String, String> {
                 self.starts += 1;
-                if self.fails_left > 0 { self.fails_left -= 1; Err("its pane is still ending".into()) } else { self.up = true; Ok("start accepted".into()) }
+                if self.fails_left > 0 { self.fails_left -= 1; Err(self.failure.into()) } else { self.up = true; Ok("start accepted".into()) }
             }
             fn prove_live(&mut self, _: &str) -> Result<(), String> { if self.up { Ok(()) } else { Err("no live process".into()) } }
         }
@@ -1344,15 +1503,27 @@ mod carry_bound_tests {
         let duty = SeatsDuty::new(&root, &root.join("fleetd-front"), None)
             .with_room_post(Arc::new(move |_: &str, _: &str, _: &str| { *sink.lock().unwrap() += 1; Ok(()) }));
         let mut cfg = PassConfig { btime: Some(50.0), now: 100.0, resume_tries_per_boot: 2, reattach_orphans: false, held: false, has_drain_manifest: false };
-        let mut flaky = Flaky { fails_left: 1, starts: 0, up: false };
+        let mut flaky = Flaky { fails_left: 1, starts: 0, up: false, failure: "its pane is still ending" };
         boot_acts(&duty, "boot-one", None, &cfg, &["proj-lead".to_owned()], &mut flaky).unwrap();
         assert_eq!((flaky.starts, *told.lock().unwrap()), (1, 0), "a passable failure is not announced");
         cfg.now += 1.0;
         let step = boot_acts(&duty, "boot-one", None, &cfg, &[], &mut flaky).unwrap();
         assert_eq!((flaky.starts, flaky.up), (2, true), "the next look starts it again: {:?}", step.rows);
         assert_eq!(*told.lock().unwrap(), 0, "it started on the second look");
-        // Every try fails: two starts, one row, and no look after that starts it again.
-        let mut flaky = Flaky { fails_left: 9, starts: 0, up: false };
+        let placement = "fleet seat resume: REFUSED - the pane host cannot place the pane (refused [runtime_unavailable]: orca worktree show: no runtime); no session was started";
+        let mut waiting = Flaky { fails_left: 3, starts: 0, up: false, failure: placement };
+        for n in 1..=4 {
+            cfg.now += 30.0;
+            for _ in 0..2 {
+                boot_acts(&duty, "no-pane", None, &cfg, &["proj-lead".to_owned()], &mut waiting).unwrap();
+            }
+            assert_eq!(waiting.starts, n, "only once per look");
+            assert_eq!(crate::wake::boot::attempt_count(&read_record(&root).unwrap(), "no-pane", "proj-lead"), Some(usize::from(n == 4)));
+        }
+        assert!(waiting.up);
+        assert_eq!(*told.lock().unwrap(), 0);
+        // A lost reply after placement is NOT proof nothing started. Two tries, one row, no further starts.
+        let mut flaky = Flaky { fails_left: 9, starts: 0, up: false, failure: "fleet seat resume: host start failed: refused [runtime_unavailable]: runtime closed before replying" };
         for _ in 0..4 {
             cfg.now += 1.0;
             boot_acts(&duty, "boot-two", None, &cfg, &["proj-lead".to_owned()], &mut flaky).unwrap();
@@ -1422,9 +1593,8 @@ mod carry_bound_tests {
                 (s.to_owned(), BootProofSlot { since: 100.0, attempts_before })
             }).into(),
             rows: [slot("lost", RESERVED), slot("made", "start accepted; process not present yet"), slot("ambiguous", RESERVED)].into(),
-            booted: None,
-            orca_start: None,
-        }.save(&root, None, None).unwrap();
+            ..BootProgress::default()
+        }.save(&root, None, None, &[]).unwrap();
         let mut record = (*read_record(&root).unwrap()).clone();
         record.insert("tries".into(), json!({"boot": boot, "seats": {
             "lost": [{"at": stamp(80.0), "by": BOOT_BY}],
@@ -1606,14 +1776,12 @@ mod mass_crash_tests {
     }
 
     #[test]
-    fn a_raised_crash_runs_the_pass_once_a_window_and_never_when_off() {
-        let on = json!({"bones.seat_wake.look_s": 1, "seats.seat_wake": true, "fleet_wake.boot_settle_s": 0, "seats.mass_crash_auto_resume": true});
+    fn a_raised_crash_runs_the_pass_once_a_window_and_settles_first() {
+        let on = json!({"bones.seat_wake.look_s": 1, "seats.seat_wake": true, "fleet_wake.boot_settle_s": 0});
         let said = said_after(on.clone(), 1);
         assert!(said.contains("mass crash 2 seat(s) crashed together; the pass resumed 0"), "{said}");
         let said = said_after(on, 2);
         assert!(said.contains("held: the mass-crash pass ran at"), "a second crash inside the window is held for its end: {said}");
-        let said = said_after(json!({"bones.seat_wake.look_s": 1, "seats.seat_wake": true, "fleet_wake.boot_settle_s": 0, "seats.mass_crash_auto_resume": false}), 1);
-        assert!(said.contains("none resumed: seats.mass_crash_auto_resume is off"), "{said}");
         let said = said_after(json!({"bones.seat_wake.look_s": 1, "seats.seat_wake": true, "fleet_wake.boot_settle_s": 600}), 1);
         assert!(said.contains("the pass runs in 600s"), "settles first: {said}");
     }
@@ -2285,12 +2453,12 @@ mod start_reads_no_live_set_tests {
 
         let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
         let mut ready = None;
-        mark_boot(&root, boot, None).unwrap();
+        mark_boot(&root, boot, None, None).unwrap();
         assert!(boot_due(&root, boot, None, 1_000.0, || Ok(()), &mut ready, 90.0).is_err());
 
         let mark = fleetd_infra::proc::thread_read_mark();
         for _ in 0..10 {
-            mark_boot(&root, boot, None).unwrap();
+            mark_boot(&root, boot, None, None).unwrap();
             let err = boot_due(&root, boot, None, 1_000.0, || Ok(()), &mut ready, 90.0).unwrap_err();
             assert!(err.contains("ran this boot"), "{err}");
             let r = read_record(&root).unwrap();
@@ -2304,7 +2472,7 @@ mod start_reads_no_live_set_tests {
 
         // Saving new boot progress invalidates the cache immediately.
         let mut prog = BootProgress { boot: "boot-next-72".into(), ..BootProgress::default() };
-        prog.save(&root, Some(2_000.0), None).unwrap();
+        prog.save(&root, Some(2_000.0), None, &[]).unwrap();
         let after = read_record(&root).unwrap();
         assert_eq!(after.get("boot_id").and_then(Value::as_str), Some("boot-next-72"));
 

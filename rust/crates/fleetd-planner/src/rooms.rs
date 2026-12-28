@@ -570,7 +570,7 @@ fn head(r: &Map<String, Value>) -> String {
     let get = |k: &str| r.get(k).cloned().unwrap_or(Value::Null);
     let name = get("name").as_str().filter(|n| !n.is_empty()).or(get("family").as_str()).unwrap_or("pool UNKNOWN").to_owned();
     let says = get("says");
-    if get("fold").is_object() {
+    if get("fold").get("room").is_some() {
         return format!("{name} {}", says.as_str().unwrap_or("None"));
     }
     if !get("aged").is_null() && get("aged") != false {
@@ -602,7 +602,7 @@ fn head(r: &Map<String, Value>) -> String {
 pub fn pool_text(r: &Map<String, Value>) -> String {
     let mut out = head(r);
     let rows: Vec<&Value> = r.get("account_rows").and_then(Value::as_array).into_iter().flatten().collect();
-    let folded = r.get("fold").is_some_and(Value::is_object);
+    let folded = r.get("fold").and_then(|f| f.get("room")).is_some();
     if !rows.is_empty() && !folded {
         out.push_str("; accounts: ");
         out.push_str(&rows.iter().map(|a| account_text(a)).collect::<Vec<_>>().join("; "));

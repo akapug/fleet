@@ -81,7 +81,10 @@ _own_apply() { # $1 a finishing gate's att. Under gate-hold.lock: each unit here
     now=; [ ! -r "$d/cpuset.cpus" ] || read -r now < "$d/cpuset.cpus"
     [ "$n" = 1 ] || [ -z "$now" ] || want=$full  # by name: told an empty list, systemd 257 leaves the old one in a running cgroup
     [ "$now" = "$want" ] && continue
-    systemctl --user set-property --runtime "$u" "AllowedCPUs=$want" 2>/dev/null || { [ ! -d "$d" ] || rc=1; continue; }
+    systemctl --user set-property --runtime "$u" "AllowedCPUs=$want" 2>/dev/null || {
+      # A folder with no unit and no process is a leftover: it goes, and says nothing about any job. A young one may be
+      # a job's whose process is not in it yet: it stays, and is a no until it is one or the other.
+      { [ -n "$a" ] && c=$(stat -c %Y -- "$d" 2>/dev/null) && [ $((EPOCHSECONDS - c)) -gt 10 ] && rmdir -- "$d" 2>/dev/null; } || [ ! -d "$d" ] || rc=1; continue; }
     [ "$rc" = 0 ] || continue  # one unit off is enough to say so, so only one is waited for
     # A user manager that has not re-executed since it was delegated cpuset says yes and writes nothing.
     for c in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 -; do
@@ -168,6 +171,7 @@ _own_give() { # $1 id, $2 the milliseconds of CPU it used, $3 of wall (what a st
 _own_did() { # $1 a step's kind, $2 its wall, $3 the CPU time it held for itself, $4 what it used, all milliseconds
   [ "${_OWN_DID:=0}" -lt 4096 ] || return 0; _OWN_DID=$((_OWN_DID + 1)); printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >> "$_LOG/$ATT.kinds"
 }
+# Past 30 s without the lock it goes on and says so: a look that waits for a stuck neighbour would leave cores held for nobody.
 _own_lock() { exec 9>>"$_LOG/gate-hold.lock"; "$_GH_LOCK" -w 30 9 2>/dev/null || echo "fabd-node: NOTE: own cores moved without gate-hold.lock"; }
 _own_watch() { # $1 the job's scope, $2 its launcher: once the scope is up it is off the cores held, whoever took them meanwhile;
   # then a look at every unit each _OWN_LOOK s, and one after the scope went. It outlives a runner killed outright.

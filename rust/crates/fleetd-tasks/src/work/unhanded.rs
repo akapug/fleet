@@ -531,6 +531,6 @@ fn owner_of(tasks: &crate::Tasks, root: &Path, seat: &str) -> Option<String> {
     }
     let projects = crate::lanes::projects(tasks.root()).ok()?;
     let project = projects.iter().find(|(_, r)| r.get("path").and_then(serde_json::Value::as_str).is_some_and(|p| Path::new(p) == root));
-    let lead = project.and_then(|(key, r)| tasks.project_lead(r.get("name").and_then(serde_json::Value::as_str).unwrap_or(key)).ok());
+    let lead = project.and_then(|(key, r)| tasks.lead_now(r.get("name").and_then(serde_json::Value::as_str).unwrap_or(key)).ok());
     lead.or_else(|| (!seat.is_empty()).then(|| seat.to_owned()))
 }

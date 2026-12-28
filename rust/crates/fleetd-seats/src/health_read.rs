@@ -30,18 +30,53 @@ impl<T> Default for StatCache<T> {
 }
 
 impl<T: Clone> StatCache<T> {
-    /// Check the cache for `key` at `path`. Returns `(hit, pre_read_stat)`.
-    pub(crate) fn get_if_fresh(&self, key: &str, path: &Path) -> (Option<T>, Option<(FileStamp, bool)>) {
-        let now = wall_now();
-        let before = fleetd_infra::filecache::settled_file_at(path, now);
-        if let Some((stamp, true)) = before {
+    /// Check the cache for `key` at `path` using a caller-supplied wall epoch `now`.
+    /// Returns `(hit, pre_read_stat, missing_enoent)` from one `symlink_metadata` call.
+    pub(crate) fn get_if_fresh_at(&self, key: &str, path: &Path, now: f64) -> (Option<T>, Option<(FileStamp, bool)>, bool) {
+        let md = match std::fs::symlink_metadata(path) {
+            Ok(md) => md,
+            Err(e) if e.kind() == ErrorKind::NotFound => return (None, None, true),
+            Err(_) => return (None, None, false),
+        };
+        if !md.file_type().is_file() {
+            return (None, None, false);
+        }
+        let stamp = FileStamp::from_meta(&md);
+        let settled = stamp.settled_at(now);
+        if settled {
             if let Some((cached_path, cached_stamp, val)) = self.entries.get(key) {
                 if cached_path == path && *cached_stamp == stamp {
-                    return (Some(val.clone()), before);
+                    return (Some(val.clone()), Some((stamp, true)), false);
                 }
             }
         }
-        (None, before)
+        (None, Some((stamp, settled)), false)
+    }
+
+    /// Check the cache for `key` at `path`. Returns `(hit, pre_read_stat)`.
+    pub(crate) fn get_if_fresh(&self, key: &str, path: &Path) -> (Option<T>, Option<(FileStamp, bool)>) {
+        let (hit, before, _) = self.get_if_fresh_at(key, path, wall_now());
+        (hit, before)
+    }
+
+    /// Store `val` for `key` only when `before` was settled and post-read stat still matches at `now_wall`.
+    pub(crate) fn store_if_settled_at(
+        &mut self,
+        key: &str,
+        path: &Path,
+        before: Option<(FileStamp, bool)>,
+        now_wall: f64,
+        val: T,
+    ) {
+        if let Some((stamp, true)) = before {
+            if let Some((after_stamp, true)) = fleetd_infra::filecache::settled_file_at(path, now_wall) {
+                if after_stamp == stamp {
+                    self.entries.insert(key.to_owned(), (path.to_path_buf(), stamp, val));
+                    return;
+                }
+            }
+        }
+        self.entries.remove(key);
     }
 
     /// Store `val` for `key` only when `before` was settled and post-read stat still matches.
@@ -52,16 +87,7 @@ impl<T: Clone> StatCache<T> {
         before: Option<(FileStamp, bool)>,
         val: T,
     ) {
-        if let Some((stamp, true)) = before {
-            let now = wall_now();
-            if let Some((after_stamp, true)) = fleetd_infra::filecache::settled_file_at(path, now) {
-                if after_stamp == stamp {
-                    self.entries.insert(key.to_owned(), (path.to_path_buf(), stamp, val));
-                    return;
-                }
-            }
-        }
-        self.entries.remove(key);
+        self.store_if_settled_at(key, path, before, wall_now(), val);
     }
 
     pub(crate) fn remove(&mut self, key: &str) {
@@ -275,10 +301,13 @@ pub fn seat_api_reading(
 /// One seat's api reading for a caller outside the Tick (`fleet seat doctor`): the Tick's fold, window, settings and hold,
 /// read as the settings file stands and writing nothing. `held` is why the Tick reads none of this seat's sensors firing
 /// ([`seat_hold`]); `Err` when the settings file does not read, so no default stands in for the site's own bars.
+/// Seconds of proxy-usage ledger history kept in the seat-health API fold.
+pub(crate) const SEATHEALTH_API_WINDOW_S: f64 = 1800.0;
+
 pub fn standing_api_reading(global: &Path, state_root: &Path, seat: &str, record: &Map<String, Value>, now: f64) -> Result<(ApiReading, Option<String>), String> {
     use crate::host::Settings as _;
     let host = crate::duty::DutyHostSettings { global, state_root };
-    let window_s = host.get("bones.seathealth.api_window_s")?.as_f64().unwrap_or(1800.0);
+    let window_s = SEATHEALTH_API_WINDOW_S;
     let settings = ApiSettings::read(|key| host.get(key).ok());
     let freeze_dir = host.get("proxy.freeze_record_dir")?;
     let held = seat_hold(global, seat, record, freeze_dir.as_str().unwrap_or("freeze"), now).unwrap_or(None);
@@ -553,13 +582,31 @@ pub fn own_row<'c>(record: &Map<String, Value>, census: &'c crate::census::Censu
     if pids.is_empty() {
         return None;
     }
-    let rec: crate::SeatRecord = serde_json::from_value(Value::Object(record.clone())).ok()?;
     let rows: Vec<crate::lifecycle::ProcessRow> = census.rows.iter().filter(|r| pids.contains(&r.pid)).map(|r| crate::lifecycle::ProcessRow {
         pid: i64::from(r.pid), session: r.session.clone(), pane: r.pane.clone(), child: r.child, headless: r.headless, cli: r.cli,
         seat: r.seat.clone(), home: r.home.clone(), comm: Some(r.comm.clone()),
     }).collect();
-    match crate::lifecycle::own_window(&rec, &rows).ok()?.as_slice() {
+    match crate::lifecycle::own_window_map(record, &rows)?.ok()?.as_slice() {
         [pid] => census.rows.iter().find(|r| i64::from(r.pid) == *pid),
+        _ => None,
+    }
+}
+
+/// [`own_row`] over pre-indexed `census.rows` positions for `seat`, avoiding O(census.rows) scans and record clones.
+pub(crate) fn own_row_for_indices<'c>(
+    record: &Map<String, Value>,
+    census: &'c crate::census::Census,
+    indices: &[usize],
+) -> Option<&'c crate::census::Row> {
+    if indices.is_empty() {
+        return None;
+    }
+    let rows: Vec<crate::lifecycle::ProcessRow> = indices.iter().filter_map(|&i| census.rows.get(i)).map(|r| crate::lifecycle::ProcessRow {
+        pid: i64::from(r.pid), session: r.session.clone(), pane: r.pane.clone(), child: r.child, headless: r.headless, cli: r.cli,
+        seat: r.seat.clone(), home: r.home.clone(), comm: Some(r.comm.clone()),
+    }).collect();
+    match crate::lifecycle::own_window_map(record, &rows)?.ok()?.as_slice() {
+        [pid] => indices.iter().filter_map(|&i| census.rows.get(i)).find(|r| i64::from(r.pid) == *pid),
         _ => None,
     }
 }
@@ -587,17 +634,58 @@ pub fn main_thread(proc: &Path, pid: i64) -> (i64, Option<String>) {
     }
 }
 
+/// Read a small `/proc` file into a stack buffer, falling back to a heap read only if it fills the buffer.
+fn read_proc_small<const N: usize>(path: &Path, buf: &mut [u8; N]) -> std::io::Result<usize> {
+    // fail-open-allow: returns io::Result to /proc callers which treat Err as UNREAD, never healthy.
+    let mut f = std::fs::File::open(path)?;
+    let mut n = 0;
+    while n < N {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+fn parse_proc_u64_field(raw: &[u8], prefix: &[u8]) -> Option<u64> {
+    for line in raw.split(|&b| b == b'\n') {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            let trimmed = std::str::from_utf8(rest).ok()?.trim();
+            return trimmed.parse().ok();
+        }
+    }
+    None
+}
+
 pub fn thread_sample(proc: &Path, pid: i64, tid: i64) -> Option<(u64, u64)> {
     let base = proc.join(pid.to_string()).join("task").join(tid.to_string());
     // fail-open-allow: an unread /proc file is None, which reads the hang sensor UNREAD, never a sample.
-    let stat = std::fs::read(base.join("stat")).ok()?;
-    // fail-open-allow: as above, an unread status is no sample.
-    let status = std::fs::read_to_string(base.join("status")).ok()?;
+    let mut stat_buf = [0u8; 512];
+    let stat_n = read_proc_small(&base.join("stat"), &mut stat_buf).ok()?;
+    let stat_owned;
+    let stat: &[u8] = if stat_n < stat_buf.len() {
+        &stat_buf[..stat_n]
+    } else {
+        // fail-open-allow: an unread /proc stat is None, which reads the hang sensor UNREAD.
+        stat_owned = std::fs::read(base.join("stat")).ok()?;
+        &stat_owned
+    };
     let close = stat.iter().rposition(|b| *b == b')')?;
     let rest = String::from_utf8_lossy(stat.get(close + 2..)?);
     let mut f = rest.split_whitespace();
     let ticks = f.nth(11)?.parse::<u64>().ok()? + f.next()?.parse::<u64>().ok()?;
-    let vol = status.lines().find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))?.trim().parse().ok()?;
+    let mut status_buf = [0u8; 4096];
+    let status_n = read_proc_small(&base.join("status"), &mut status_buf).ok()?;
+    let vol = if status_n < status_buf.len() {
+        parse_proc_u64_field(&status_buf[..status_n], b"voluntary_ctxt_switches:")?
+    } else {
+        // fail-open-allow: an unread /proc status is None, which reads the hang sensor UNREAD.
+        let status = std::fs::read_to_string(base.join("status")).ok()?;
+        status.lines().find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))?.trim().parse().ok()?
+    };
     Some((ticks, vol))
 }
 
@@ -705,6 +793,7 @@ pub fn thread_writes(proc: &Path, pid: i64) -> Option<BTreeMap<u64, u64>> {
     // fail-open-allow: an unread task folder is None, which reads the write sensor UNREAD, never a zero rate.
     let tasks = std::fs::read_dir(proc.join(pid.to_string()).join("task")).ok()?;
     let mut got = BTreeMap::new();
+    let mut buf = [0u8; 512];
     for entry in tasks {
         let t = entry.ok()?;
         let tid = t.file_name().to_str()?.parse().ok()?;
@@ -712,12 +801,23 @@ pub fn thread_writes(proc: &Path, pid: i64) -> Option<BTreeMap<u64, u64>> {
         // answers ESRCH). Dropping a live thread on a failed read would count zero now and its entire lifetime when its
         // counter next reads.
         // fail-open-allow: a failed read of a live thread makes the whole look None, so the sensor reads UNREAD.
-        let raw = match std::fs::read_to_string(t.path().join("io")) {
-            Ok(raw) => raw,
+        let io_path = t.path().join("io");
+        let n = match read_proc_small(&io_path, &mut buf) {
+            Ok(n) => n,
             Err(_) if matches!(t.path().try_exists(), Ok(false)) => continue,
             Err(_) => return None,
         };
-        let bytes = raw.lines().find_map(|l| l.strip_prefix("write_bytes:"))?.trim().parse().ok()?;
+        let bytes = if n < buf.len() {
+            parse_proc_u64_field(&buf[..n], b"write_bytes:")?
+        } else {
+            // fail-open-allow: a failed read of a live thread's /proc io makes the whole look None (UNREAD).
+            let raw = match std::fs::read_to_string(&io_path) {
+                Ok(raw) => raw,
+                Err(_) if matches!(t.path().try_exists(), Ok(false)) => continue,
+                Err(_) => return None,
+            };
+            raw.lines().find_map(|l| l.strip_prefix("write_bytes:"))?.trim().parse().ok()?
+        };
         got.insert(tid, bytes);
     }
     (!got.is_empty()).then_some(got)
@@ -808,20 +908,226 @@ impl ApiFold {
     pub fn census(&self) -> fleetd_infra::heap::Reading {
         let state = self.state();
         let rows: usize = state.seats.values().map(Vec::len).sum();
-        fleetd_infra::heap::Reading::new("seats.health.api_fold", "health_read.rs:ApiFold::slot", "bones.seathealth.api_window_s of proxy-usage rows")
+        fleetd_infra::heap::Reading::new("seats.health.api_fold", "health_read.rs:ApiFold::slot", "30m window of proxy-usage rows")
             .of(rows, state)
     }
 }
 
+/// Directory-stamp-indexed transcript resolver shared across seats in one `HealthReadCache`.
+///
+/// Many seats share a symlinked `projects/` folder (e.g. 18 live Claude seats pointing to a 957-dir
+/// `projects/` tree). Scanning all subdirs once per seat per tick costs ~35,000 `lstat` syscalls/tick.
+/// Instead, each canonical `projects/` folder is refreshed AT MOST ONCE per pass (statting subdirs once
+/// and noting which subdirs' `FileStamp` changed or remain unsettled), while each seat keeps only the
+/// project folder names known to hold `<session>.jsonl(.zst)` and checks newly changed subdirs + its
+/// known folders' live mtimes. Semantics are 100% identical to `fleetd_infra::transcript::newest_transcript`.
+#[derive(Debug, Default)]
+struct ProjectsDirState {
+    dir_stamp: Option<FileStamp>,
+    subdirs: BTreeMap<std::ffi::OsString, Option<FileStamp>>,
+    pass_seq: u64,
+    changed_subdirs: Vec<std::ffi::OsString>,
+}
+
+#[derive(Debug)]
+struct SeatTranscriptState {
+    canon_projects: PathBuf,
+    session: String,
+    slugs: Vec<std::ffi::OsString>,
+    scanned_pass: u64,
+}
+
+#[derive(Debug, Default)]
+struct TranscriptIndex {
+    projects_dirs: BTreeMap<PathBuf, ProjectsDirState>,
+    canon_cache: BTreeMap<PathBuf, (u64, PathBuf)>,
+    seats: BTreeMap<String, SeatTranscriptState>,
+}
+
+impl TranscriptIndex {
+    fn in_folder(folder: &Path, session: &str) -> Option<(PathBuf, std::fs::Metadata)> {
+        let plain = folder.join(format!("{session}.jsonl"));
+        if let Ok(meta) = std::fs::symlink_metadata(&plain) {
+            if meta.file_type().is_file() {
+                return Some((plain, meta));
+            }
+        }
+        let packed = folder.join(format!("{session}.jsonl.zst"));
+        if let Ok(meta) = std::fs::symlink_metadata(&packed) {
+            if meta.file_type().is_file() {
+                return Some((packed, meta));
+            }
+        }
+        None
+    }
+
+    fn resolve_canon(&mut self, projects_dir: &Path, pass_seq: u64) -> Option<PathBuf> {
+        if let Some((seq, canon)) = self.canon_cache.get(projects_dir) {
+            if *seq == pass_seq {
+                return Some(canon.clone());
+            }
+        }
+        let canon = std::fs::canonicalize(projects_dir).ok()?;
+        self.canon_cache.insert(projects_dir.to_path_buf(), (pass_seq, canon.clone()));
+        Some(canon)
+    }
+
+    fn refresh_projects_dir(&mut self, canon: &Path, pass_seq: u64, now_wall: f64) -> bool {
+        let entry = self.projects_dirs.entry(canon.to_path_buf()).or_default();
+        if entry.pass_seq == pass_seq {
+            return true;
+        }
+        let Ok(dir_md) = std::fs::symlink_metadata(canon) else {
+            self.projects_dirs.remove(canon);
+            return false;
+        };
+        let dir_stamp = FileStamp::from_meta(&dir_md);
+        let dir_settled = dir_stamp.settled_at(now_wall);
+        if !dir_settled || entry.dir_stamp != Some(dir_stamp) {
+            let Ok(rd) = std::fs::read_dir(canon) else {
+                self.projects_dirs.remove(canon);
+                return false;
+            };
+            let mut present: BTreeSet<std::ffi::OsString> = BTreeSet::new();
+            for item in rd.flatten() {
+                let name = item.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                present.insert(name);
+            }
+            entry.subdirs.retain(|k, _| present.contains(k));
+            for name in present {
+                entry.subdirs.entry(name).or_insert(None);
+            }
+            entry.dir_stamp = dir_settled.then_some(dir_stamp);
+        }
+        entry.changed_subdirs.clear();
+        for (name, prev_stamp) in &mut entry.subdirs {
+            let sub = canon.join(name);
+            match std::fs::symlink_metadata(&sub) {
+                Ok(md) => {
+                    let st = FileStamp::from_meta(&md);
+                    let settled = st.settled_at(now_wall);
+                    if !settled || *prev_stamp != Some(st) {
+                        entry.changed_subdirs.push(name.clone());
+                        *prev_stamp = settled.then_some(st);
+                    }
+                }
+                Err(_) => {
+                    entry.changed_subdirs.push(name.clone());
+                    *prev_stamp = None;
+                }
+            }
+        }
+        entry.pass_seq = pass_seq;
+        true
+    }
+
+    fn newest_transcript_cached(
+        &mut self,
+        seat: &str,
+        home: &str,
+        session: &str,
+        pass_seq: u64,
+        now_wall: f64,
+    ) -> Option<PathBuf> {
+        let projects_dir = Path::new(home).join("projects");
+        let canon = self.resolve_canon(&projects_dir, pass_seq)?;
+        if !self.refresh_projects_dir(&canon, pass_seq, now_wall) {
+            self.seats.remove(seat);
+            return None;
+        }
+        let dir_state = self.projects_dirs.get(&canon)?;
+        let contiguous = self.seats.get(seat).is_some_and(|st| {
+            st.canon_projects == canon
+                && st.session == session
+                && (st.scanned_pass == pass_seq || st.scanned_pass.saturating_add(1) == pass_seq)
+        });
+        let slugs = if contiguous {
+            let st = self.seats.get_mut(seat).expect("checked contiguous");
+            if st.scanned_pass != pass_seq {
+                for slug in &dir_state.changed_subdirs {
+                    if Self::in_folder(&canon.join(slug), session).is_some() && !st.slugs.contains(slug) {
+                        st.slugs.push(slug.clone());
+                    }
+                }
+                st.scanned_pass = pass_seq;
+            }
+            &mut st.slugs
+        } else {
+            let mut slugs = Vec::new();
+            for slug in dir_state.subdirs.keys() {
+                if Self::in_folder(&canon.join(slug), session).is_some() {
+                    slugs.push(slug.clone());
+                }
+            }
+            self.seats.insert(
+                seat.to_owned(),
+                SeatTranscriptState {
+                    canon_projects: canon.clone(),
+                    session: session.to_owned(),
+                    slugs,
+                    scanned_pass: pass_seq,
+                },
+            );
+            &mut self.seats.get_mut(seat).expect("just inserted").slugs
+        };
+
+        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+        let mut keep = Vec::with_capacity(slugs.len());
+        for slug in slugs.iter() {
+            let folder = projects_dir.join(slug);
+            let Some((candidate, meta)) = Self::in_folder(&folder, session) else { continue };
+            keep.push(slug.clone());
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(best, _)| mtime > *best) {
+                newest = Some((mtime, candidate));
+            }
+        }
+        *slugs = keep;
+        newest.map(|(_, path)| path)
+    }
+
+    fn remove_seat(&mut self, seat: &str) {
+        self.seats.remove(seat);
+    }
+
+    fn prune(&mut self, active_seats: &BTreeSet<String>, pass_seq: u64) {
+        self.seats.retain(|seat, _| active_seats.contains(seat));
+        self.projects_dirs.retain(|_, d| d.pass_seq == pass_seq);
+        self.canon_cache.retain(|_, (seq, _)| *seq == pass_seq);
+    }
+
+    fn len(&self) -> usize {
+        self.seats.len() + self.projects_dirs.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use fleetd_infra::heap::HeapSize;
+        let dirs_b: usize = self.projects_dirs.iter().map(|(k, v)| {
+            k.heap_bytes() + v.subdirs.len() * 64 + v.changed_subdirs.len() * 48
+        }).sum();
+        let seats_b: usize = self.seats.iter().map(|(k, v)| {
+            k.heap_bytes() + v.canon_projects.heap_bytes() + v.session.heap_bytes() + v.slugs.len() * 48
+        }).sum();
+        dirs_b + seats_b
+    }
+}
+
 /// Instance-owned stat-keyed cache for `healthtick::Tick`'s per-seat JSON state files (seat records,
-/// archive records, reflex-state counters, fold-transition receipts). Strictly pruned
-/// to the active seat/session set at the end of every pass.
+/// rest records, freeze records, archive records, reflex-state counters, fold-transition receipts,
+/// transcript index, and handstop transcript cuts). Strictly pruned to the active seat/session set at the end of every pass.
 #[derive(Debug, Default)]
 pub(crate) struct HealthReadCache {
     seats: StatCache<Arc<Map<String, Value>>>,
+    rests: StatCache<crate::wake::rest::RestRecord>,
+    freezes: StatCache<crate::lifecycle::FreezeRecord>,
     archives: StatCache<Option<String>>,
     counters: StatCache<Arc<Map<String, Value>>>,
     folds: StatCache<(FoldReceipt, Value)>,
+    handstops: StatCache<Option<f64>>,
+    transcripts: TranscriptIndex,
 }
 
 impl HealthReadCache {
@@ -833,6 +1139,12 @@ impl HealthReadCache {
         cached_seat_record(&mut self.seats, register, seat)
     }
 
+    /// Cached equivalent of `seat_hold`: stat-caches parsed rest, freeze, and archive records per seat while still
+    /// evaluating expiry (`rest::over`, `freeze.until`) at the live `now` every pass, and uses caller-resolved
+    /// `owners` (`rest::owner_names`) and `now_wall` so `settings.json` is never re-queried per seat.
+    /// Returns `(hold_result, archive_known_absent)` so the api sensor can skip a duplicate archive lookup when
+    /// `seat_hold_cached` already proved no live archive stands.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn seat_hold_cached(
         &mut self,
         global: &Path,
@@ -840,41 +1152,101 @@ impl HealthReadCache {
         seat: &str,
         record: &Map<String, Value>,
         freeze_dir: &str,
+        owners: &[String],
         now: f64,
+        now_wall: f64,
     ) -> (Result<Option<String>, String>, bool) {
-        use crate::wake::rest;
-        let records = crate::walldoor::Records { freeze_dir: Some(freeze_dir), rest_dir: Some(rest_dir), ..crate::walldoor::Records::global(global) };
-        let walled = match wall_hold(&records, seat, now) {
-            Ok((true, why)) => return (Ok(why), false),
-            Ok((false, why)) => why,
-            Err(why) => return (Err(why), false),
+        use crate::wake::{read, rest};
+        // 1. Rest record (highest precedence; cached parsed RestRecord, live expiry evaluated at `now`).
+        if crate::record::valid_name(seat) && !matches!(seat, "." | "..") {
+            let rest_path = crate::lifecycle::rest_path_in(rest_dir, seat);
+            let (rest_hit, rest_before, rest_missing) = self.rests.get_if_fresh_at(seat, &rest_path, now_wall);
+            let rest_rec = if let Some(r) = rest_hit {
+                Some(r)
+            } else if rest_missing {
+                self.rests.remove(seat);
+                None
+            } else {
+                match read::rest_record_in(rest_dir, seat) {
+                    crate::wake::Reader::Unknown(why) => {
+                        self.rests.remove(seat);
+                        return (Err(format!("its rest record does not read: {why}")), false);
+                    }
+                    crate::wake::Reader::Absent => {
+                        self.rests.remove(seat);
+                        None
+                    }
+                    crate::wake::Reader::Read(r) => {
+                        self.rests.store_if_settled(seat, &rest_path, rest_before, r.clone());
+                        Some(r)
+                    }
+                }
+            };
+            if let Some(r) = rest_rec {
+                if r.ended.is_none() && !rest::over(&r, now) {
+                    return (Ok(Some(format!("it is {}", rest::phrase_named(&r, owners)))), false);
+                }
+            }
+        }
+
+        // 2. Freeze record (stat-cached parsed FreezeRecord, live expiry evaluated at `now`; applied after archive & down).
+        let walled = if !crate::lifecycle::valid_seat_name(seat) {
+            return (Err(format!("its freeze record does not read: invalid freeze seat name {seat:?}")), false);
+        } else {
+            let freeze_path = crate::lifecycle::freeze_path(global, freeze_dir, seat);
+            let (fr_hit, fr_before, fr_missing) = self.freezes.get_if_fresh_at(seat, &freeze_path, now_wall);
+            let freeze_rec = if let Some(f) = fr_hit {
+                Some(f)
+            } else if fr_missing {
+                self.freezes.remove(seat);
+                None
+            } else {
+                match crate::lifecycle::read_freeze(global, freeze_dir, seat) {
+                    (_, Some(why)) => {
+                        self.freezes.remove(seat);
+                        return (Err(format!("its freeze record does not read: {why}")), false);
+                    }
+                    (Some(f), None) => {
+                        self.freezes.store_if_settled(seat, &freeze_path, fr_before, f.clone());
+                        Some(f)
+                    }
+                    (None, None) => {
+                        self.freezes.remove(seat);
+                        None
+                    }
+                }
+            };
+            freeze_rec.and_then(|f| {
+                (!f.until.is_some_and(|u| u <= now)).then(|| format!(
+                    "it is frozen: a freeze record stands, until {} (actor not recorded)",
+                    f.until.map_or_else(|| "thawed".to_owned(), rest::epoch_ts)
+                ))
+            })
         };
 
+        // 3. Archive record (single symlink_metadata on missing files).
         let arch_path = crate::record::archive_path(global, seat);
-        let (arch_hit, arch_before) = self.archives.get_if_fresh(seat, &arch_path);
+        let (arch_hit, arch_before, arch_missing) = self.archives.get_if_fresh_at(seat, &arch_path, now_wall);
         if let Some(cached_phrase) = arch_hit {
             if let Some(phrase) = cached_phrase {
                 return (Ok(Some(format!("it is {phrase}"))), false);
             }
+        } else if arch_missing {
+            self.archives.remove(seat);
         } else {
-            match std::fs::symlink_metadata(&arch_path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.archives.remove(seat);
+            match archive_live(global, seat) {
+                Ok((Some(rec), None)) => {
+                    let phrase = archive_phrase(&rec);
+                    self.archives.store_if_settled(seat, &arch_path, arch_before, Some(phrase.clone()));
+                    return (Ok(Some(format!("it is {phrase}"))), false);
                 }
-                _ => match archive_live(global, seat) {
-                    Ok((Some(rec), None)) => {
-                        let phrase = archive_phrase(&rec);
-                        self.archives.store_if_settled(seat, &arch_path, arch_before, Some(phrase.clone()));
-                        return (Ok(Some(format!("it is {phrase}"))), false);
-                    }
-                    Ok((None, None)) => {
-                        self.archives.store_if_settled(seat, &arch_path, arch_before, None);
-                    }
-                    Ok((_, Some(_))) | Err(_) => {
-                        self.archives.remove(seat);
-                        return (Err("its archive record does not read".to_owned()), false);
-                    }
-                },
+                Ok((None, None)) => {
+                    self.archives.store_if_settled(seat, &arch_path, arch_before, None);
+                }
+                Ok((_, Some(_))) | Err(_) => {
+                    self.archives.remove(seat);
+                    return (Err("its archive record does not read".to_owned()), false);
+                }
             }
         }
 
@@ -884,17 +1256,60 @@ impl HealthReadCache {
         (Ok(walled), true)
     }
 
+    /// Stat-cached [`crate::handstop::cut`] for a live Claude seat: resolves the transcript path via the
+    /// directory-stamp-indexed [`TranscriptIndex`] (sharing one `projects/` scan per pass across seats)
+    /// and skips re-reading 256 KB of an unchanged transcript.
+    pub(crate) fn handstop_cut_cached(
+        &mut self,
+        seat: &str,
+        record: &Map<String, Value>,
+        now: f64,
+        pass_seq: u64,
+        now_wall: f64,
+    ) -> Option<(f64, PathBuf)> {
+        if !crate::duty::claude_harness(record) {
+            self.handstops.remove(seat);
+            self.transcripts.remove_seat(seat);
+            return None;
+        }
+        let word = |k: &str| record.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+        let (Some(home), Some(session)) = (word("config_home"), word("session")) else {
+            self.handstops.remove(seat);
+            self.transcripts.remove_seat(seat);
+            return None;
+        };
+        let path = self.transcripts.newest_transcript_cached(seat, home, session, pass_seq, now_wall)?;
+        let (hit, before, missing) = self.handstops.get_if_fresh_at(seat, &path, now_wall);
+        if let Some(cut_at) = hit {
+            return cut_at.filter(|at| now - at < crate::handstop::NEWS_S).map(|at| (at, path));
+        }
+        if missing {
+            self.handstops.remove(seat);
+            return None;
+        }
+        match crate::handstop::cut_at_path(&path, now) {
+            Ok(cut_at) => {
+                self.handstops.store_if_settled_at(seat, &path, before, now_wall, cut_at);
+                cut_at.map(|at| (at, path))
+            }
+            Err(()) => {
+                self.handstops.remove(seat);
+                None
+            }
+        }
+    }
+
     pub(crate) fn recorded_failure_cached(&mut self, global: &Path, session: &str, now: f64) -> Option<Value> {
         if session.trim().is_empty() {
             return None;
         }
         let key = crate::duty::handoff::safe_session_key(session);
         let path = global.join(".state").join("reflex-state").join(&key).join("counters.json");
-        let (hit, before) = self.counters.get_if_fresh(&key, &path);
+        let (hit, before, missing) = self.counters.get_if_fresh_at(&key, &path, wall_now());
         if let Some(counters) = hit {
             return recorded_failure_from_counters(&counters, now);
         }
-        if matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == ErrorKind::NotFound) {
+        if missing {
             self.counters.remove(&key);
             return None;
         }
@@ -917,11 +1332,11 @@ impl HealthReadCache {
         }
         let cache_key = format!("{seat}\0{session}");
         let path = global.join(".state").join("fold-transitions").join(format!("{session}.json"));
-        let (hit, before) = self.folds.get_if_fresh(&cache_key, &path);
+        let (hit, before, missing) = self.folds.get_if_fresh_at(&cache_key, &path, wall_now());
         if let Some(got) = hit {
             return Ok(Some(got));
         }
-        if matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == ErrorKind::NotFound) {
+        if missing {
             self.folds.remove(&cache_key);
             return Ok(None);
         }
@@ -946,11 +1361,16 @@ impl HealthReadCache {
         active_seats: &BTreeSet<String>,
         active_counter_keys: &BTreeSet<String>,
         active_fold_keys: &BTreeSet<String>,
+        pass_seq: u64,
     ) {
         self.seats.retain_keys(active_seats);
+        self.rests.retain_keys(active_seats);
+        self.freezes.retain_keys(active_seats);
         self.archives.retain_keys(active_seats);
         self.counters.retain_keys(active_counter_keys);
         self.folds.retain_keys(active_fold_keys);
+        self.handstops.retain_keys(active_seats);
+        self.transcripts.prune(active_seats, pass_seq);
     }
 
     pub(crate) fn counter_key(session: &str) -> String {
@@ -963,9 +1383,22 @@ impl HealthReadCache {
 
     pub(crate) fn census(&self) -> fleetd_infra::heap::Reading {
         use fleetd_infra::heap::{bytes_of, sampled, HeapSize};
-        let total = self.seats.len() + self.archives.len() + self.counters.len() + self.folds.len();
+        let total = self.seats.len()
+            + self.rests.len()
+            + self.freezes.len()
+            + self.archives.len()
+            + self.counters.len()
+            + self.folds.len()
+            + self.handstops.len()
+            + self.transcripts.len();
         let seats_b = sampled(self.seats.entries.len(), self.seats.entries.iter(), |(k, (p, _, v))| {
             k.heap_bytes() + p.heap_bytes() + bytes_of(v.as_ref()) as usize
+        });
+        let rests_b = sampled(self.rests.entries.len(), self.rests.entries.iter(), |(k, (p, _, r))| {
+            k.heap_bytes() + p.heap_bytes() + r.seat.heap_bytes() + r.by.heap_bytes() + r.because.heap_bytes() + r.role.heap_bytes()
+        });
+        let freezes_b = sampled(self.freezes.entries.len(), self.freezes.entries.iter(), |(k, (p, _, f))| {
+            k.heap_bytes() + p.heap_bytes() + f.seat.heap_bytes()
         });
         let counters_b = sampled(self.counters.entries.len(), self.counters.entries.iter(), |(k, (p, _, v))| {
             k.heap_bytes() + p.heap_bytes() + bytes_of(v.as_ref()) as usize
@@ -976,11 +1409,14 @@ impl HealthReadCache {
         let folds_b = sampled(self.folds.entries.len(), self.folds.entries.iter(), |(k, (p, _, (r, v)))| {
             k.heap_bytes() + p.heap_bytes() + r.new_session.heap_bytes() + bytes_of(v) as usize
         });
-        let bytes = (seats_b + counters_b + archives_b + folds_b) as u64;
+        let handstops_b = sampled(self.handstops.entries.len(), self.handstops.entries.iter(), |(k, (p, _, _))| {
+            k.heap_bytes() + p.heap_bytes()
+        });
+        let bytes = (seats_b + rests_b + freezes_b + counters_b + archives_b + folds_b + handstops_b + self.transcripts.heap_bytes()) as u64;
         fleetd_infra::heap::Reading::new(
             "seats.health.read_cache",
             "health_read.rs:HealthReadCache",
-            "stat-keyed seat/archive/counters/fold records bounded by registered seats",
+            "stat-keyed seat/rest/freeze/archive/counters/fold/handstop records bounded by registered seats",
         )
         .entries(total)
         .bytes(bytes)
@@ -1103,4 +1539,164 @@ pub(crate) fn mains_of(c: &crate::census::Census, seat: &str, record: &Map<Strin
         return Vec::new();
     };
     crate::lifecycle::own_window(&rec, &rows).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RestorePerms(Vec<PathBuf>);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for p in &self.0 {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+
+    // danger: reached-people: caching None on a failed transcript read hides a live Esc cut until mtime/size changes or daemon restart, leaving a cut seat stuck un-nudged.
+    #[test]
+    fn handstop_cut_cached_does_not_cache_failed_transcript_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "fleet-handstop-cache-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let config_home = root.join("home");
+        let proj = config_home.join("projects").join("p");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let now = fleetd_infra::time::UtcTimestamp::now().expect("a clock").as_unix_f64();
+        let cut_at = (now - 700.0).trunc();
+        let stamp = fleetd_infra::time::UtcTimestamp::from_unix_parts(cut_at as i64, 0)
+            .expect("stamp")
+            .format_utc_seconds();
+        let cut_body = format!(
+            "{}\n{}\n",
+            json!({"type": "user", "timestamp": stamp, "message": {"role": "user", "content": "[Request interrupted by user for tool use]"}}),
+            json!({"type": "assistant", "timestamp": stamp, "message": {"role": "assistant", "content": [], "stop_reason": "end_turn"}}),
+        );
+
+        let transcript = proj.join("esc-err.jsonl");
+        let empty_transcript = proj.join("esc-empty.jsonl");
+        let evict_transcript = proj.join("esc-evict.jsonl");
+        std::fs::write(&transcript, &cut_body).unwrap();
+        std::fs::write(&empty_transcript, "").unwrap();
+        std::fs::write(&evict_transcript, &cut_body).unwrap();
+
+        let _restore = RestorePerms(vec![transcript.clone(), evict_transcript.clone()]);
+        std::fs::set_permissions(&transcript, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Advance now_wall past RACY_S (2s) so FileStamp::settled_at(now_wall) is true without sleeping.
+        let now_wall = wall_now() + 10.0;
+        assert!(
+            fleetd_infra::filecache::settled_file_at(&transcript, now_wall).is_some_and(|(_, s)| s),
+            "unreadable transcript must be settled so get_if_fresh_at sees missing=false and settled=true",
+        );
+
+        let seat_rec = |session: &str| {
+            let mut rec = Map::new();
+            rec.insert("harness".to_owned(), Value::String(crate::recipe::CLAUDE_NATIVE.to_owned()));
+            rec.insert("config_home".to_owned(), Value::String(config_home.to_string_lossy().into_owned()));
+            rec.insert("session".to_owned(), Value::String(session.to_owned()));
+            rec
+        };
+        let rec_err = seat_rec("esc-err");
+        let rec_empty = seat_rec("esc-empty");
+        let rec_evict = seat_rec("esc-evict");
+
+        let mut cache = HealthReadCache::default();
+
+        // 1. Unreadable transcript: cut_at_path returns Err(()), handstop_cut_cached returns None and MUST NOT populate handstops cache.
+        assert_eq!(crate::handstop::cut_at_path(&transcript, now), Err(()));
+        assert!(cache.handstop_cut_cached("s-err", &rec_err, now, 1, now_wall).is_none());
+        assert_eq!(
+            cache.handstops.len(),
+            0,
+            "failed transcript read must not populate handstops cache with None",
+        );
+        // Restoring read permission must immediately surface the cut on the next call.
+        std::fs::set_permissions(&transcript, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(crate::handstop::cut_at_path(&transcript, now), Ok(Some(cut_at)));
+        assert_eq!(
+            cache.handstop_cut_cached("s-err", &rec_err, now, 2, now_wall),
+            Some((cut_at, transcript.clone())),
+        );
+
+        // 2. Readable empty transcript (no cut): cut_at_path returns Ok(None), handstop_cut_cached returns None and IS cached as None.
+        assert_eq!(crate::handstop::cut_at_path(&empty_transcript, now), Ok(None));
+        assert!(cache.handstop_cut_cached("s-empty", &rec_empty, now, 2, now_wall).is_none());
+        assert_eq!(
+            cache.handstops.get_if_fresh_at("s-empty", &empty_transcript, now_wall).0,
+            Some(None),
+            "readable transcript with no cut must still be cached as None",
+        );
+
+        // 3. Previously cached cut is evicted (not retained or replaced with None) if a later read fails.
+        assert_eq!(
+            cache.handstop_cut_cached("s-evict", &rec_evict, now, 2, now_wall),
+            Some((cut_at, evict_transcript.clone())),
+        );
+        assert_eq!(
+            cache.handstops.get_if_fresh_at("s-evict", &evict_transcript, now_wall).0,
+            Some(Some(cut_at)),
+        );
+        std::fs::set_permissions(&evict_transcript, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(cache.handstop_cut_cached("s-evict", &rec_evict, now, 3, now_wall).is_none());
+        assert!(
+            !cache.handstops.entries.contains_key("s-evict"),
+            "failed transcript read must evict any prior cached entry",
+        );
+
+        std::fs::set_permissions(&evict_transcript, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transcript_index_tracks_existing_subdir_creation_new_subdir_and_pack() {
+        let root = std::env::temp_dir().join(format!("g5-tx-idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let p_a = root.join("home/projects/proj-a");
+        let p_b = root.join("home/projects/proj-b");
+        std::fs::create_dir_all(&p_a).unwrap();
+        std::fs::create_dir_all(&p_b).unwrap();
+        let home = root.join("home").to_string_lossy().into_owned();
+        let sess = "sess-idx";
+        let f_a = p_a.join(format!("{sess}.jsonl"));
+        std::fs::write(&f_a, "{}\n").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
+        std::fs::OpenOptions::new().write(true).open(&f_a).unwrap().set_modified(past).unwrap();
+
+        let mut idx = TranscriptIndex::default();
+        let now_wall = wall_now() + 10.0;
+        assert_eq!(idx.newest_transcript_cached("s1", &home, sess, 1, now_wall), Some(f_a.clone()));
+        assert_eq!(idx.newest_transcript_cached("s1", &home, sess, 2, now_wall), Some(f_a.clone()));
+
+        // Newer file created inside an EXISTING sibling subdir must be discovered on the next pass.
+        let f_b = p_b.join(format!("{sess}.jsonl"));
+        std::fs::write(&f_b, "{}\n").unwrap();
+        assert_eq!(idx.newest_transcript_cached("s1", &home, sess, 3, now_wall + 10.0), Some(f_b.clone()));
+
+        // Brand-new project subdir with newer transcript must be discovered too.
+        let p_c = root.join("home/projects/proj-c");
+        std::fs::create_dir_all(&p_c).unwrap();
+        let f_c = p_c.join(format!("{sess}.jsonl"));
+        std::fs::write(&f_c, "{}\n").unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::OpenOptions::new().write(true).open(&f_c).unwrap().set_modified(future).unwrap();
+        assert_eq!(idx.newest_transcript_cached("s1", &home, sess, 4, now_wall + 20.0), Some(f_c.clone()));
+
+        // Packing plain `.jsonl` -> `.jsonl.zst` keeps resolving to the packed twin.
+        std::fs::remove_file(&f_c).unwrap();
+        let f_c_zst = p_c.join(format!("{sess}.jsonl.zst"));
+        std::fs::write(&f_c_zst, b"zst").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&f_c_zst).unwrap().set_modified(future).unwrap();
+        assert_eq!(idx.newest_transcript_cached("s1", &home, sess, 5, now_wall + 30.0), Some(f_c_zst));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

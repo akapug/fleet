@@ -2,7 +2,8 @@
 //!
 //! Text is read as words and signs. The names a writer picks (variables, types, the function's own name) count only by where
 //! they come back, the names it calls count as they are: a copy whose variables were renamed is still a copy. Lines that
-//! start with `//` or `#` are left out.
+//! start with `//` or `#` are left out. A copy that also says the same in its types, paths and strings is told as one; where
+//! only the shape is the same, the note says that.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ pub struct Twice {
     pub here: Span,
     pub there: Span,
     pub words: usize,
+    /// Only names the writer picks for values differ, if any; else the two have no more than their shape in common.
+    pub exact: bool,
 }
 
 struct Text {
@@ -34,6 +37,8 @@ struct Text {
     line: Vec<usize>,
     /// One number per window of words that starts there.
     windows: Vec<u64>,
+    /// What each word or sign has to read in a copy that says the same ([`meant`]).
+    meant: Vec<u64>,
 }
 
 const PRIME: u64 = 0x0100_0000_01b3;
@@ -45,22 +50,30 @@ fn number(bytes: &[u8]) -> u64 {
     (h ^ (h >> 32)).wrapping_mul(STEP)
 }
 
-/// Each word or sign of a text with its line, blanks and whole-line comments left out.
-fn words(text: &str) -> Vec<(&str, usize)> {
+/// Each word or sign of a text with its 1-based line and byte offset, blanks and whole-line comments left out.
+fn words_at(text: &str) -> Vec<(&str, usize, usize)> {
     let part = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = Vec::with_capacity(text.len() / 5);
-    for (i, line) in text.lines().enumerate() {
+    let mut line_start = 0usize;
+    for (i, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let mut rest = line.trim_start();
-        if rest.starts_with("//") || rest.starts_with('#') {
-            continue;
+        if !rest.starts_with("//") && !rest.starts_with('#') {
+            while let Some(c) = rest.chars().next() {
+                let at = line_start + (line.len() - rest.len());
+                let end = if part(c) { rest.find(|c| !part(c)).unwrap_or(rest.len()) } else { c.len_utf8() };
+                out.push((&rest[..end], i + 1, at));
+                rest = rest[end..].trim_start();
+            }
         }
-        while let Some(c) = rest.chars().next() {
-            let end = if part(c) { rest.find(|c| !part(c)).unwrap_or(rest.len()) } else { c.len_utf8() };
-            out.push((&rest[..end], i + 1));
-            rest = rest[end..].trim_start();
-        }
+        line_start += raw_line.len() + 1;
     }
     out
+}
+
+/// Each word or sign of a text with its line, blanks and whole-line comments left out.
+fn words(text: &str) -> Vec<(&str, usize)> {
+    words_at(text).into_iter().map(|(w, l, _)| (w, l)).collect()
 }
 
 fn is_word(words: &[(&str, usize)], i: usize) -> bool {
@@ -73,8 +86,248 @@ fn called(words: &[(&str, usize)], i: usize) -> bool {
     is_word(words, i) && ((matches!(sign(i + 1), "(" | "!") && !(i > 0 && is_word(words, i - 1))) || (i > 0 && sign(i - 1) == "."))
 }
 
+/// Words a language gives and no writer picks: another one in their place says another thing.
+const GIVEN: &[&str] = &[
+    "bool", "char", "str", "string", "int", "uint", "float", "number", "boolean", "bytes", "byte", "rune", "error", "any", "object",
+    "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "int32", "int64", "uint32",
+    "uint64", "float32", "float64", "dict", "list", "set", "tuple", "map", "true", "false", "null", "nil", "undefined", "void", "self",
+    "super", "crate", "this", "if", "else", "elif", "while", "for", "loop", "in", "of", "match", "switch", "case", "return", "break",
+    "continue", "let", "const", "var", "mut", "static", "async", "await", "move", "ref", "unsafe", "and", "or", "not", "is", "try",
+    "except", "catch", "finally", "raise", "throw", "yield", "with", "go", "defer", "select", "chan", "new", "del",
+];
+
+/// Byte spans `[start, end)` of string and char literals in `text`, skipping line and block comments so quotes
+/// inside comments, Rust raw strings, Python triple quotes, Go raw backticks, escaped char literals, and JS
+/// template interpolations never desync [`meant`].
+fn literal_spans(path: &str, text: &str) -> Vec<(usize, usize)> {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let (is_rs, is_go) = (ext == "rs", ext == "go");
+    let has_triple = matches!(ext, "py" | "pyi" | "kt" | "kts" | "scala" | "swift" | "dart" | "ex" | "exs");
+    let hash_comment = matches!(ext, "py" | "pyi" | "sh" | "bash" | "zsh" | "rb" | "yml" | "yaml" | "toml");
+    let has_template = matches!(ext, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs");
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut spans = Vec::new();
+    let mut tpl_braces: Vec<usize> = Vec::new();
+    let mut i = 0;
+
+    let scan_template_chunk = |b: &[u8], mut p: usize, spans: &mut Vec<(usize, usize)>, tpl_braces: &mut Vec<usize>| -> usize {
+        let start = p;
+        while p < b.len() {
+            if b[p] == b'\\' && p + 1 < b.len() {
+                p += 2;
+            } else if b[p] == b'`' {
+                spans.push((start, p + 1));
+                return p + 1;
+            } else if b[p] == b'$' && p + 1 < b.len() && b[p + 1] == b'{' {
+                spans.push((start, p));
+                tpl_braces.push(0);
+                return p + 2;
+            } else {
+                p += 1;
+            }
+        }
+        spans.push((start, p));
+        p
+    };
+
+    while i < n {
+        if let Some(depth) = tpl_braces.last_mut() {
+            if b[i] == b'{' {
+                *depth += 1;
+                i += 1;
+                continue;
+            }
+            if b[i] == b'}' {
+                if *depth == 0 {
+                    tpl_braces.pop();
+                    i = scan_template_chunk(b, i + 1, &mut spans, &mut tpl_braces);
+                } else {
+                    *depth -= 1;
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if (!hash_comment && b[i] == b'/' && i + 1 < n && b[i + 1] == b'/') || (hash_comment && b[i] == b'#') {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !hash_comment && b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if is_rs && b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if is_rs && (i == 0 || !is_ident_cont(b[i - 1])) {
+            let r_at = if b[i] == b'r' {
+                Some(i)
+            } else if matches!(b[i], b'b' | b'c') && i + 1 < n && b[i + 1] == b'r' {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(r_pos) = r_at {
+                let mut h = r_pos + 1;
+                while h < n && b[h] == b'#' {
+                    h += 1;
+                }
+                if h < n && b[h] == b'"' {
+                    let hashes = h - (r_pos + 1);
+                    let start = i;
+                    i = h + 1;
+                    while i < n {
+                        if b[i] == b'"' && b[i + 1..].len() >= hashes && b[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#') {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    spans.push((start, i));
+                    continue;
+                }
+            }
+        }
+        if has_triple && (b[i] == b'"' || b[i] == b'\'') && i + 2 < n && b[i + 1] == b[i] && b[i + 2] == b[i] {
+            let q = b[i];
+            let start = i;
+            i += 3;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if b[i] == q && i + 2 < n && b[i + 1] == q && b[i + 2] == q {
+                    i += 3;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            spans.push((start, i));
+            continue;
+        }
+        if b[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else if !is_rs && b[i] == b'\n' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            spans.push((start, i));
+            continue;
+        }
+        if !is_rs && b[i] == b'`' {
+            if has_template {
+                i = scan_template_chunk(b, i + 1, &mut spans, &mut tpl_braces);
+            } else {
+                let start = i;
+                i += 1;
+                while i < n {
+                    if !is_go && b[i] == b'\\' && i + 1 < n {
+                        i += 2;
+                    } else if b[i] == b'`' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                spans.push((start, i));
+            }
+            continue;
+        }
+        if b[i] == b'\'' {
+            if is_rs || is_go {
+                let start = i;
+                if i + 2 < n && b[i + 1] == b'\\' {
+                    let mut p = i + 2;
+                    if p < n && b[p] != b'\n' {
+                        p += 1;
+                        while p < n && p - start <= 14 && b[p] != b'\'' && b[p] != b'\n' {
+                            p += 1;
+                        }
+                        if p < n && b[p] == b'\'' {
+                            i = p + 1;
+                            spans.push((start, i));
+                            continue;
+                        }
+                    }
+                } else if let Some(ch) = text[i + 1..].chars().next().filter(|&c| c != '\n' && c != '\'') {
+                    let after = i + 1 + ch.len_utf8();
+                    if after < n && b[after] == b'\'' {
+                        i = after + 1;
+                        spans.push((start, i));
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if b[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else if b[i] == b'\n' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            spans.push((start, i));
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// What each word or sign has to read in a copy that says the same: 0 for a name picked for a value or for the function
+/// itself, else the word. Types, paths, what is called, numbers and the words of a string count as they are written.
+fn meant(path: &str, text: &str, words_off: &[(&str, usize, usize)], words: &[(&str, usize)]) -> Vec<u64> {
+    let spans = literal_spans(path, text);
+    let sign = |i: usize| words.get(i).map_or("", |(w, _)| *w);
+    let mut span_idx = 0usize;
+    let mut out = Vec::with_capacity(words.len());
+    for (i, &(word, _, at)) in words_off.iter().enumerate() {
+        while span_idx < spans.len() && spans[span_idx].1 <= at {
+            span_idx += 1;
+        }
+        let inside = span_idx < spans.len() && at >= spans[span_idx].0;
+        let back = |n: usize| i.checked_sub(n).map_or("", sign);
+        let in_path = (sign(i + 1) == ":" && sign(i + 2) == ":") || (back(1) == ":" && back(2) == ":");
+        let picked = is_word(words, i) && !called(words, i) && !inside && !in_path
+            && !word.trim_start_matches('_').starts_with(char::is_uppercase) && !GIVEN.contains(&word);
+        out.push(if picked { 0 } else { number(word.as_bytes()) });
+    }
+    out
+}
+
 fn read(path: &str, text: &str, window: usize) -> Text {
-    let words = words(text);
+    let words_off = words_at(text);
+    let words: Vec<(&str, usize)> = words_off.iter().map(|&(w, l, _)| (w, l)).collect();
     // A picked name counts by how far back it stood before; one that did not stand before within the window counts as new.
     let new = number(b"a name");
     let mut value: Vec<u64> = Vec::with_capacity(words.len());
@@ -121,11 +374,11 @@ fn read(path: &str, text: &str, window: usize) -> Text {
         }
         unpower = unpower.wrapping_mul(back);
     }
-    Text { path: path.to_owned(), line: words.iter().map(|(_, l)| *l).collect(), windows }
+    Text { path: path.to_owned(), line: words.iter().map(|(_, l)| *l).collect(), windows, meant: meant(path, text, &words_off, &words) }
 }
 
-/// Runs of at least `window` words of `area` that stand a second time in it or in `rest`, the most lines first. `window` is
-/// at least 1. `rest` is read one file at a time.
+/// Runs of at least `window` words of `area` that stand a second time in it or in `rest`, those that say the same before
+/// those of one shape, then the most lines first. `window` is at least 1. `rest` is read one file at a time.
 pub fn twice(area: &[Source], rest: impl IntoIterator<Item = Source>, window: usize) -> Vec<Twice> {
     let window = window.max(1);
     let area: Vec<Text> = area.iter().map(|(p, t)| read(p, t, window)).collect();
@@ -155,7 +408,7 @@ pub fn twice(area: &[Source], rest: impl IntoIterator<Item = Source>, window: us
             i += first.get(&text.windows[i]).map_or(1, |&(o, j)| copy(&area[o], j, &text, i, usize::MAX, window, &mut found));
         }
     }
-    found.sort_by_key(|f| std::cmp::Reverse((f.here.to - f.here.from, f.words)));
+    found.sort_by_key(|f| std::cmp::Reverse((f.exact, f.here.to - f.here.from, f.words)));
     found
 }
 
@@ -164,7 +417,8 @@ fn copy(here: &Text, j: usize, there: &Text, i: usize, most: usize, window: usiz
     let same = here.windows[j..].iter().zip(&there.windows[i..]).take_while(|(a, b)| a == b).count();
     let words = (same + window - 1).min(most);
     let span = |text: &Text, at: usize| Span { path: text.path.clone(), from: text.line[at], to: text.line[at + words - 1] };
-    found.push(Twice { here: span(here, j), there: span(there, i), words });
+    let exact = here.meant[j..j + words] == there.meant[i..i + words];
+    found.push(Twice { here: span(here, j), there: span(there, i), words, exact });
     words
 }
 
@@ -227,7 +481,21 @@ fn holders<'a>(said: &'a str, stretches: &[Vec<&str>]) -> Vec<&'a str> {
     held.into_iter().filter(|(_, has)| stretches.iter().any(|names| holds(names, has))).map(|(path, _)| path).collect()
 }
 
-/// The runs of `file` that stand elsewhere and were for the most part written now, once for each place in it.
+/// Whether `line` of the file `name` is a test's, by the file's name or, in Rust, below its `#[cfg(test)]` module. Tests
+/// take one shape on purpose.
+fn in_tests(name: &str, text: &str, line: usize) -> bool {
+    let mut parts = name.rsplit('/');
+    let file = parts.next().unwrap_or(name);
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    parts.any(|dir| matches!(dir, "tests" | "test" | "__tests__" | "testdata" | "benches"))
+        || stem == "tests"
+        || ["test_", "test-"].iter().any(|with| stem.starts_with(with))
+        || ["_test", "_tests", "-test", ".test", ".spec"].iter().any(|with| stem.ends_with(with))
+        || (name.ends_with(".rs") && line > strip_cfg_test_mod(text).lines().count())
+}
+
+/// The runs of `file` that stand elsewhere and were for the most part written now, once for each place in it; in tests only
+/// those that say the same.
 fn written(file: &Path, words: usize) -> Result<Vec<Twice>, String> {
     // Build scripts cannot share code across crates cleanly; skip them as both source and target.
     if file.file_name().and_then(|n| n.to_str()) == Some("build.rs") {
@@ -265,19 +533,48 @@ fn written(file: &Path, words: usize) -> Result<Vec<Twice>, String> {
     let mut told: Vec<Twice> = Vec::new();
     for t in twice(&[(name.to_owned(), text.clone())], rest, words) {
         // Inside one file either end can be the new one.
-        let t = if t.there.path == name && !is_new(&t.here) { Twice { here: t.there, there: t.here, words: t.words } } else { t };
-        if is_new(&t.here) && !told.iter().any(|o| o.here.from <= t.here.to && t.here.from <= o.here.to) {
+        let t = if t.there.path == name && !is_new(&t.here) { Twice { here: t.there, there: t.here, ..t } } else { t };
+        let worth = t.exact || !in_tests(name, &text, t.here.from);
+        if worth && is_new(&t.here) && !told.iter().any(|o| o.here.from <= t.here.to && t.here.from <= o.here.to) {
             told.push(t);
         }
     }
     Ok(told)
 }
 
+/// What a note about lines that stand twice says: the lines of the file it is about, and where the others are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Told {
+    pub here: (usize, usize),
+    pub there: Span,
+    pub exact: bool,
+}
+
+/// What stands between the two places and after them, for a copy and for one shape.
+const COPY: (&str, &str) = (" stand already at ", ". Next: use that one, or move it where both reach it");
+const SHAPE: (&str, &str) = (" have the same shape as ", ", with other names: worth one function?");
+
+impl Told {
+    pub fn words(&self) -> String {
+        let (Self { here, there, .. }, (between, after)) = (self, if self.exact { COPY } else { SHAPE });
+        format!("lines {} to {}{between}{} lines {} to {}{after}", here.0, here.1, there.path, there.from, there.to)
+    }
+
+    /// Reads back what [`Told::words`] wrote; None for any other note.
+    pub fn read(words: &str) -> Option<Self> {
+        let lines = |two: &str| two.split_once(" to ").and_then(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)));
+        [(COPY, true), (SHAPE, false)].into_iter().find_map(|((between, after), exact)| {
+            let (here, there) = words.strip_prefix("lines ")?.strip_suffix(after)?.split_once(between)?;
+            let (path, at) = there.rsplit_once(" lines ")?;
+            let (from, to) = lines(at)?;
+            Some(Self { here: lines(here)?, there: Span { path: path.to_owned(), from, to }, exact })
+        })
+    }
+}
+
 fn format_finding(file: &str, t: &Twice) -> String {
-    format!(
-        "{file}:{}: hint: twin: lines {} to {} stand already at {} lines {} to {}. Next: use that one, or move it where both reach it",
-        t.here.from, t.here.from, t.here.to, t.there.path, t.there.from, t.there.to
-    )
+    let told = Told { here: (t.here.from, t.here.to), there: t.there.clone(), exact: t.exact };
+    format!("{file}:{}: hint: twin: {}", t.here.from, told.words())
 }
 
 const DEFAULT_WHOLE_MIN: usize = 50;
@@ -953,6 +1250,7 @@ struct CachedFile {
     fns: Vec<FnRecord>,
 }
 
+/// own-stamp: an (mtime, uid, len) cache key for the twice check, not an identity
 /// Left as it is on purpose: this is a mtime-and-length cache key for parsed function records,
 /// not a file-identity stamp — dev, ino and ctime are deliberately not carried.
 fn file_stamp(path: &Path) -> Option<(i64, u32, u64)> {
@@ -1381,7 +1679,7 @@ mod tests {
     #[test]
     fn cli_line_uses_plain_hint_twin_format() {
         let dir = std::env::temp_dir().join(format!("g5-twice-hint-test-{}", std::process::id()));
-        let body = "pub fn compute_total(items: &[u64]) -> u64 {\n    let mut total = items.iter().copied().fold(0u64, |acc, item| acc.saturating_add(item.wrapping_mul(3)));\n    total.saturating_add(items.len() as u64)\n}\n";
+        let body = "pub fn compute_total(items: &[u64]) -> u64 {\n    let mut total = items.iter().copied().fold(0u64, |acc, item| acc.saturating_add(item.wrapping_mul(3)));\n    total.saturating_add(items.len() as u64).note(\"sum\")\n}\n";
         git_init_commit(&dir, &[("existing.rs", body)]);
         let fresh = dir.join("fresh.rs");
         std::fs::write(&fresh, body).unwrap();
@@ -1392,11 +1690,84 @@ mod tests {
             line.starts_with(&format_expected_prefix(fresh.to_str().unwrap(), found[0].here.from)),
             "twice must emit FILE:LINE: hint: twin: ..., got: {line}"
         );
-        assert!(line.contains("existing.rs"), "{line}");
+        assert!(line.contains("lines 1 to 4 stand already at existing.rs lines 1 to 4. Next: use that one"), "{line}");
+        let told = Told::read(line.split_once("twin: ").unwrap().1).expect("the note reads back");
+        assert_eq!((told.here, told.exact), ((1, 4), true), "{told:?}");
+        // One line each: what the copy writes otherwise, the file it is in, and what the note says of it, if anything.
+        for (was, is, name, says) in [
+            ("items", "rows", "renamed.rs", "stand already at existing.rs"),
+            ("-> u64", "-> u32", "typed.rs", "have the same shape as existing.rs lines 1 to 4, with other names: worth one function?"),
+            ("\"sum\"", "\"all\"", "worded.rs", "have the same shape as existing.rs"),
+            ("\"sum\"", "\"all\"", "worded_test.rs", ""),
+            ("items", "rows", "renamed_test.rs", "stand already at existing.rs"),
+        ] {
+            let copy = dir.join(name);
+            std::fs::write(&copy, body.replace(was, is)).unwrap();
+            let lines: Vec<String> = written(&copy, 15).unwrap().iter().map(|t| format_finding(name, t)).collect();
+            assert_eq!(lines.len(), usize::from(!says.is_empty()), "{name}: {lines:?}");
+            assert!(lines.iter().all(|line| line.contains(says)), "{name}: {lines:?}");
+        }
         let build_rs = dir.join("build.rs");
         std::fs::write(&build_rs, body).unwrap();
         assert!(written(&build_rs, 15).expect("build.rs checks cleanly").is_empty(), "build.rs must emit no duplicate hint");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: reached-people: `meant` must not desync string state on Rust raw strings, backslash runs, inline
+    /// comments, Go backtick strings, Python line continuations or triple quotes, nor treat escaped char literals
+    /// (`'\n'` vs `'\t'`) or differing raw-string JSON payloads as exact copies.
+    #[test]
+    fn meant_handles_raw_strings_escapes_char_literals_triple_quotes_and_comments() {
+        let exact_of = |path: &str, a: &str, b: &str| -> bool {
+            let found = twice(&[(path.to_string(), a.to_string())], [(format!("other_{path}"), b.to_string())], 12);
+            assert!(!found.is_empty(), "{path}: expected a twin match between:\n{a}\n---\n{b}");
+            found[0].exact
+        };
+
+        // 1. Rust raw string containing an odd quote & backslashes (like `calibrate/scan.rs:53`) must not invert
+        //    string state for renamed-local copies below it.
+        let rs_prefix = "const RE: &str = r#\"(?:password|token)[\"'\\\\]*\\s*=\"#;\n";
+        let rs_a = format!("{rs_prefix}fn f(items: &[u64]) -> u64 {{ let mut acc = items.iter().copied().sum::<u64>(); acc.saturating_add(items.len() as u64) }}\n");
+        let rs_b = format!("{rs_prefix}fn g(rows: &[u64]) -> u64 {{ let mut tot = rows.iter().copied().sum::<u64>(); tot.saturating_add(rows.len() as u64) }}\n");
+        assert!(exact_of("scan.rs", &rs_a, &rs_b), "raw string with inner quote must not poison renamed copy below");
+
+        // 2. Rust raw string JSON with different values must NOT be exact.
+        let json_a = "fn make(items: &[u64]) -> (&'static str, usize) { let n = items.iter().count().saturating_add(1); (r#\"{\"key\":\"alpha\"}\"#, n) }\n";
+        let json_b = "fn make(items: &[u64]) -> (&'static str, usize) { let n = items.iter().count().saturating_add(1); (r#\"{\"key\":\"beta\"}\"#, n) }\n";
+        assert!(!exact_of("json.rs", json_a, json_b), "differing text inside r#\"...\"# must be shape-only, not exact");
+
+        // 3. Rust escaped char literals (`'\n'` vs `'\t'`) must NOT be exact.
+        let ch_a = "fn parts(text: &str) -> Vec<String> { text.split('\\n').map(str::trim).map(str::to_string).collect() }\n";
+        let ch_b = "fn parts(text: &str) -> Vec<String> { text.split('\\t').map(str::trim).map(str::to_string).collect() }\n";
+        assert!(!exact_of("ch.rs", ch_a, ch_b), "split('\\n') vs split('\\t') must not be exact");
+
+        // 4. Three backslashes before a quote (`\\\"`) and inline comment with unpaired quote must not desync state.
+        let esc_a = "fn p(items: &[u64]) -> u64 { let _s = \"\\\\\\\"\"; // \"unclosed\n let mut acc = items.iter().copied().sum::<u64>(); acc.saturating_add(1) }\n";
+        let esc_b = "fn q(rows: &[u64]) -> u64 { let _t = \"\\\\\\\"\"; // \"unclosed\n let mut tot = rows.iter().copied().sum::<u64>(); tot.saturating_add(1) }\n";
+        assert!(exact_of("esc.rs", esc_a, esc_b), "triple backslash and inline comment quote must not poison state");
+
+        // 5. Python line continuation before a string and multi-line triple-quoted single-quote string.
+        let py_cont_a = "def f(items):\n    msg = \\\n        \"alpha\"\n    total = sum(items)\n    return format_row(msg, total, len(items))\n";
+        let py_cont_b = "def g(rows):\n    msg = \\\n        \"beta\"\n    total = sum(rows)\n    return format_row(msg, total, len(rows))\n";
+        assert!(!exact_of("cont.py", py_cont_a, py_cont_b), "Python line-continued string diff must not be exact");
+        let py_cont_same = "def g(rows):\n    label = \\\n        \"alpha\"\n    count = sum(rows)\n    return format_row(label, count, len(rows))\n";
+        assert!(exact_of("cont.py", py_cont_a, py_cont_same), "Python line-continued renamed copy must stay exact");
+
+        let py_tri_a = "def f(items):\n    doc = '''first\n    alpha'''\n    return render_doc(doc, len(items), sum(items))\n";
+        let py_tri_b = "def f(items):\n    doc = '''first\n    beta'''\n    return render_doc(doc, len(items), sum(items))\n";
+        assert!(!exact_of("tri.py", py_tri_a, py_tri_b), "Python multiline '''...''' diff must not be exact");
+
+        // 6. Go raw backtick string ending with backslash must not poison renamed locals below it.
+        let go_a = "func f(items []int) int { sep := `foo\\`; acc := len(items); for _, item := range items { acc += item }; return acc }\n";
+        let go_b = "func g(rows []int) int { delim := `foo\\`; tot := len(rows); for _, row := range rows { tot += row }; return tot }\n";
+        assert!(exact_of("raw.go", go_a, go_b), "Go raw backtick string ending in backslash must not poison state");
+
+        // 7. JS template literal interpolation: renamed interpolated var is exact; changed literal text is shape-only.
+        let js_a = "function f(user, items) { const out = items.map(x => x.trim()).join(','); return `hello ${user}: ${out}`; }\n";
+        let js_b = "function g(person, rows) { const res = rows.map(y => y.trim()).join(','); return `hello ${person}: ${res}`; }\n";
+        let js_c = "function h(user, items) { const out = items.map(x => x.trim()).join(','); return `goodbye ${user}: ${out}`; }\n";
+        assert!(exact_of("tpl.js", js_a, js_b), "JS template with renamed interpolated variable must be exact");
+        assert!(!exact_of("tpl.js", js_a, js_c), "JS template with different literal text must not be exact");
     }
 
     /// danger: false-green: without this guard, `--whole 50` could miss renamed-local copies or spam `build.rs` and tests.

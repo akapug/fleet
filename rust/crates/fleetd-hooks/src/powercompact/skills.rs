@@ -60,19 +60,15 @@ fn skill_exists_in_hub(global_dir: &Path, name: &str) -> bool {
 /// Standing skills configured via `skills.front` (live `settings.json`, else loaded `settings`, else catalog default)
 /// whose `SKILL.md` exists under `<global_dir>/skills-hub/<name>/SKILL.md`.
 pub(crate) fn standing_skills(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Vec<String> {
-    let raw = super::live_settings_doc(global_dir)
+    let set = super::live_settings_doc(global_dir)
         .and_then(|doc| doc.get(SKILLS_FRONT_KEY).cloned())
-        .or_else(|| settings.get(SKILLS_FRONT_KEY).cloned())
-        .or_else(|| crate::facts::catalog_default(SKILLS_FRONT_KEY).cloned());
-    let Some(items) = raw.and_then(|v| v.as_array().cloned()) else {
-        return Vec::new();
-    };
+        .or_else(|| settings.get(SKILLS_FRONT_KEY).cloned());
+    let over = set.map(|v| (SKILLS_FRONT_KEY.to_owned(), v)).into_iter().collect();
     let mut out = Vec::new();
-    for item in items {
-        if let Some(name) = item.as_str().map(str::trim) {
-            if skill_exists_in_hub(global_dir, name) {
-                push_unique(&mut out, name);
-            }
+    for name in fleetd_infra::settings_read::ShippedSettings::with(over).words(SKILLS_FRONT_KEY) {
+        let name = name.trim();
+        if skill_exists_in_hub(global_dir, name) {
+            push_unique(&mut out, name);
         }
     }
     out
@@ -1445,6 +1441,9 @@ mod tests {
 
         let plain = carry_line(&dir, &settings, "", &[]);
         assert!(plain.contains("standing: away, commonsense, generalize, learn, meld, fix") && !plain.contains("retired-absent"), "got: {plain}");
+        let delta = BTreeMap::from([("skills.front".into(), json!({"add": ["read-only-skill"], "drop": ["away"]}))]);
+        let got = standing_skills(&dir, &delta);
+        assert!(got.iter().any(|s| s == "read-only-skill") && got.iter().any(|s| s == "commonsense") && !got.iter().any(|s| s == "away"), "got: {got:?}");
 
         let tr_full = dir.join("full.jsonl");
         let full = [

@@ -10,6 +10,36 @@ pub fn git(root: &str, args: &[&str]) -> (Option<i32>, Vec<u8>) {
     git_within(root, args, TIMEOUT)
 }
 
+/// `git -C ROOT ARGS` with `input` fed on stdin (the `cat-file --batch` shape), same env scrub,
+/// bounds and timeout as [`git`]: (exit code, stdout), or (None, empty) when git did not run or
+/// ran out of time. Read-only callers only, like [`git`].
+pub fn git_stdin(root: &str, args: &[&str], input: &[u8]) -> (Option<i32>, Vec<u8>) {
+    spawn_git_io(root, args, Some(input), None, TIMEOUT)
+}
+
+/// [`git`] with the objects of other clones readable beside ROOT's own (`objects` is a ':' list of their object folders), so
+/// one process answers for a commit whichever clone holds it.
+pub(crate) fn git_across(root: &str, objects: &str, args: &[&str]) -> (Option<i32>, Vec<u8>) {
+    spawn_git_io(root, args, None, Some(objects), TIMEOUT)
+}
+
+/// `rev-parse <spec>` answered from the ref files with no spawn, under the same ambient-env gate
+/// [`git_within`]'s no-spawn arms hold: a set `GIT_CEILING_DIRECTORIES`/`GIT_DISCOVERY_ACROSS_FILESYSTEM`
+/// can move git's own discovery, so the files are trusted only when both are unset. `None` means the
+/// caller spawns [`git`] exactly as before.
+pub(crate) fn rev_parse_no_spawn(root: &str, spec: &str) -> Option<String> {
+    if KEEP.iter().all(|k| std::env::var_os(k).is_none()) {
+        fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(std::path::Path::new(root), spec)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn execs() -> usize {
+    GITREAD_EXECS.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 thread_local! {
     static GITREAD_EXECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -20,6 +50,10 @@ fn is_full_oid(s: &str) -> bool {
 }
 
 fn spawn_git_within(root: &str, args: &[&str], timeout: Duration) -> (Option<i32>, Vec<u8>) {
+    spawn_git_io(root, args, None, None, timeout)
+}
+
+fn spawn_git_io(root: &str, args: &[&str], stdin: Option<&[u8]>, objects: Option<&str>, timeout: Duration) -> (Option<i32>, Vec<u8>) {
     #[cfg(test)]
     GITREAD_EXECS.with(|c| c.set(c.get() + 1));
     let mut cmd = Command::new("git");
@@ -31,7 +65,10 @@ fn spawn_git_within(root: &str, args: &[&str], timeout: Duration) -> (Option<i32
         }
     }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_OPTIONAL_LOCKS", "0");
-    match fleetd_infra::child::bounded(&mut cmd, None, timeout) {
+    if let Some(objects) = objects {
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
+    }
+    match fleetd_infra::child::bounded(&mut cmd, stdin, timeout) {
         Ok(got) if got.finished() => (got.code(), got.out),
         _ => (None, Vec::new()),
     }

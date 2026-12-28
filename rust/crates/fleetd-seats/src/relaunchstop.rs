@@ -88,9 +88,12 @@ pub(crate) fn confirm_exit_dialog(host: &dyn PaneHost, handle: &str, bounds: &Bo
     crate::cliprompt::answer(&answer, step_s, &read, &send, &mut |s| (clock.sleep)(s)).is_ok()
 }
 
-pub fn exit_text(record: &Map<String, Value>, settings: &dyn Settings) -> Option<String> {
+/// Text typed into a Claude Code pane to end its CLI cleanly (prior default of seats.relaunch_now_exit_text).
+const CLAUDE_EXIT_TEXT: &str = "/exit";
+
+pub fn exit_text(record: &Map<String, Value>, _settings: &dyn Settings) -> Option<String> {
     match record.get("harness").and_then(Value::as_str) {
-        Some("claude" | "claude-native" | "claude-proxy") => settings.text("seats.relaunch_now_exit_text").ok().filter(|t| !t.is_empty()),
+        Some("claude" | "claude-native" | "claude-proxy") => Some(CLAUDE_EXIT_TEXT.to_owned()),
         Some(crate::recipe::VENDOR_CLI) => crate::recipe::program_row(record).and_then(|f| f.exit_text).map(str::to_owned),
         _ => None,
     }

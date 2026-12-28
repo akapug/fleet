@@ -57,7 +57,6 @@ pub mod orcaread;
 pub mod overrides;
 pub mod offboard;
 pub mod offpeak;
-pub mod pace;
 pub mod plan;
 pub mod planlead;
 pub mod pools;
@@ -114,10 +113,10 @@ pub type RunningReader =
 /// The duty this crate owns, as PLAN.md names it.
 pub const DUTY: &str = "planner, capacity, creds, quota";
 
-pub const VERBS: [&str; 23] = [
+pub const VERBS: [&str; 22] = [
     "accounts", "accounts names", "accounts short", "accounts store",
     "autoswitch", "burn", "capacity", "codex capacity", "codex list", "codex pool", "codex pooled", "codex unpool", "creds",
-    "offpeak", "q context-cost", "q cost", "q cost-plan", "q family-lanes", "q overrides", "q planpace", "q width",
+    "offpeak", "q context-cost", "q cost", "q cost-plan", "q family-lanes", "q overrides", "q width",
     "plan", "q compat fleet plan",
 ];
 
@@ -185,7 +184,7 @@ impl Planner {
     }
 
     /// Start the duty over the other duties' readers (the front's composition, `fleetd_front::duties_at`): the board's
-    /// verdicts and task fold, and the process census the resident's plan-pace family census asks from round 0.
+    /// verdicts and task fold, and the process census the resident asks from round 0.
     pub fn with(state_root: &Path, sources: board::Sources) -> Planner {
         let resident = Arc::new(resident::Resident::start_full(state_root, sources.program.clone(), sources.live.clone()));
         if let Some(helpers) = sources.helpers.clone() {
@@ -313,6 +312,7 @@ impl Planner {
                     fill: self.sources.fill.clone(),
                     hand: seams.hand.clone(),
                     makers: self.sources.makers.clone(),
+                    full_rows: self.sources.full_rows.clone(),
                     lands: self.sources.lands.clone(),
                     carried: self.sources.carried.clone(),
                 })),
@@ -344,9 +344,14 @@ impl Planner {
                 due_in: Some(usagefold::FactsPass::first(root)),
                 at_start: false,
                 doc: usagefold::FACTS_PASS_DOC.to_owned(),
-                body: Box::new(usagefold::FactsPass::new(root, self.sources.clone(), Arc::clone(&self.usage_fold), Arc::clone(&self.go_fold), Arc::clone(&self.resident))),
+                body: Box::new(usagefold::FactsPass::new(root, self.sources.clone(), Arc::clone(&self.usage_fold), Arc::clone(&self.go_fold))),
             }),
         ]
+    }
+
+    /// Each seat's waiting work at `now`, from the mounted width's last pass ([`width::Width::waiting`]).
+    pub fn waiting(&self, now: f64) -> Option<std::collections::BTreeMap<String, fleetd_bones::lanecap_sample::SeatWaiting>> {
+        self.width.get()?.waiting(now)
     }
 
     /// The width sensor, with its producer already running inside duty 8's idle-seat tick. Mounts the remedies, the
@@ -487,12 +492,10 @@ impl Duty for Planner {
             }
             Some("burn") => burn::serve(&verb, &words[1..], &self.burn_fold),
             Some("capacity") if words.len() == 1 || words.get(1).map(String::as_str) == Some("board") => {
-                let held = self.resident.held();
                 board::serve_held(
                     &verb,
                     if words.len() > 2 { &words[2..] } else { &[] },
                     Some(Arc::clone(&self.usage_fold)),
-                    Some(held.pace.held.clone()),
                     Some(Arc::clone(&self.go_fold)),
                     Some(&self.board_budget),
                 )
@@ -520,16 +523,6 @@ impl Duty for Planner {
             }
             Some("q") if words.get(1).map(String::as_str) == Some("overrides") => overrides::serve(self.sources.custody.as_deref()),
             Some("q") if words.get(1).map(String::as_str) == Some("cost-plan") => self.costplan.lines(&words[2..], now),
-            Some("q") if words.get(1).map(String::as_str) == Some("planpace") => {
-                let held = self.resident.held();
-                if words.iter().any(|w| w == "--ledger") {
-                    return Ok(match pace::replay::report(&self.state_root, &words[2..], &held.pace.records, now, &held.knobs) {
-                        Ok(lines) => fleetd_infra::duty::CliAnswer::out(0, lines),
-                        Err(why) => fleetd_infra::duty::CliAnswer::refuse(1, format!("fleet q planpace --ledger: {why}")),
-                    }.to_value());
-                }
-                fleetd_infra::duty::CliAnswer::out(0, pace::readout(&held.pace.held, &words[2..], now, &held.knobs))
-            }
             _ => return Err(Refusal::new("unsupported_operation")),
         };
         // This duty's own write moves the door at once, before its answer is read.

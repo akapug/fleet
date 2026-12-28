@@ -25,10 +25,6 @@ pub const SESSIONS_KEY: &str = "hooktext.sessions_kept";
 pub const STOP_LINE_KEY: &str = "hooktext.stop_line_chars";
 /// Characters the passive-ending posture line may take before emitting an over-budget receipt (default 200, `40..=10_000`).
 pub const POSTURE_LINE_KEY: &str = "hooktext.posture_line_chars";
-/// Directory holding `<pk_slug(session)>.json` taught-kind files (default `"{global}/.state/hooktaught"`).
-pub const TAUGHT_DIR_KEY: &str = "hooktext.taught_dir";
-/// Default value of `hooktext.taught_dir`.
-pub const TAUGHT_DEFAULT: &str = "{global}/.state/hooktaught";
 /// Prefix stripped from a Stop hold line before measuring against `hooktext.stop_line_chars`.
 pub const TAG: &str = "[fleet stop-guard] ";
 /// Receipt event name written to `.state/hook-events.jsonl` when a line exceeds its char budget.
@@ -126,19 +122,13 @@ pub fn posture_line_chars(settings: &BTreeMap<String, Value>) -> usize {
         .unwrap_or(DEFAULT_POSTURE_LINE_CHARS)
 }
 
-/// Resolve `hooktext.taught_dir`, expanding `{global}`, `{fleet}` and leading `~/`.
+/// Resolve the taught-kind directory under `global_dir`.
 pub fn taught_dir(
     global_dir: &Path,
-    settings: &BTreeMap<String, Value>,
-    daemon_home: Option<&str>,
+    _settings: &BTreeMap<String, Value>,
+    _daemon_home: Option<&str>,
 ) -> PathBuf {
-    crate::settle::expand_dir(
-        global_dir,
-        settings,
-        daemon_home,
-        TAUGHT_DIR_KEY,
-        Some(TAUGHT_DEFAULT),
-    )
+    global_dir.join(".state").join("hooktaught")
 }
 
 /// File path for one session's taught-kind record under `dir`.
